@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use fluxmail_proto::Correspondent;
 use fluxmail_rtf as rtf;
 
-use super::charsets;
+use super::{MAX_UNPACKED_FILES, charsets};
 use crate::compose::{self, Outgoing, mime_type_for};
 
 /// The first four bytes of every TNEF stream, little-endian.
@@ -490,7 +490,8 @@ fn finish<'a>(
     let Some(pending) = pending else {
         return;
     };
-    if pending.ole {
+    // What is past the limit stays in the container, which is kept.
+    if pending.ole || files.len() >= MAX_UNPACKED_FILES {
         return;
     }
     let embedded = pending.method == Some(ATTACH_EMBEDDED_MESSAGE);
@@ -1202,6 +1203,16 @@ See you"
         let tnef = decode(&whole[..cut]).unwrap();
         assert_eq!(tnef.files.len(), 1);
         assert_eq!(tnef.files[0].data, &b"first"[..]);
+    }
+
+    #[test]
+    fn files_past_the_limit_are_not_listed() {
+        let one = file_attributes("a", b"x", &[]);
+        let attributes: Vec<Vec<u8>> = std::iter::repeat_n(one, MAX_UNPACKED_FILES + 1)
+            .flatten()
+            .collect();
+        let bytes = stream(&attributes);
+        assert_eq!(decode(&bytes).unwrap().files.len(), MAX_UNPACKED_FILES);
     }
 
     #[test]

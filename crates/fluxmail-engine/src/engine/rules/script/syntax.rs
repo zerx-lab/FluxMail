@@ -188,6 +188,17 @@ impl Test {
             tests: Vec::new(),
         }
     }
+
+    fn holds(&self, text: &str) -> bool {
+        any_holds(&self.args, text) || self.tests.iter().any(|test| test.holds(text))
+    }
+}
+
+/// Whether a string among `args` holds `text`.
+fn any_holds(args: &[Arg], text: &str) -> bool {
+    args.iter().any(|arg| {
+        matches!(arg, Arg::Strings(strings) if strings.iter().any(|string| string.contains(text)))
+    })
 }
 
 #[derive(Debug)]
@@ -199,6 +210,16 @@ pub(super) struct Command {
     /// What an `if` or `elsif` tests.
     pub(super) test: Option<Test>,
     pub(super) block: Option<Vec<Command>>,
+}
+
+impl Command {
+    /// Whether a string anywhere in the command, its test or its block holds
+    /// `text`.
+    pub(super) fn holds(&self, text: &str) -> bool {
+        any_holds(&self.args, text)
+            || self.test.as_ref().is_some_and(|test| test.holds(text))
+            || self.block.iter().flatten().any(|inner| inner.holds(text))
+    }
 }
 
 /// The commands of the script `source`; `None` when it is not Sieve.

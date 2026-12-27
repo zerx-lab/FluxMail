@@ -23,6 +23,8 @@
 //! * An `if` with nothing but one `vacation`, whose test is `true` or about
 //!   `currentdate` in UTC, is the automatic reply (at most one, and before
 //!   any rule that stops).
+//! * A script that requires `variables` or `encoded-character` and has a
+//!   string holding `${` has no reading: that string may not be what it says.
 //!
 //! Actions are `fileinto`, `addflag`, `redirect`, `reject`, `ereject`,
 //! `discard`, `addheader`, `deleteheader` and `notify` by `mailto:`, and a
@@ -55,13 +57,26 @@ pub(super) fn script(content: &str, account: &Account<'_>, naming: Naming) -> Op
         vacation_seen: false,
         stopped: false,
     };
-    let mut items = commands(content)?.into_iter().peekable();
+    let commands = commands(content)?;
+    let substitutable = commands.iter().any(|command| command.holds("${"));
+    let mut items = commands.into_iter().peekable();
     while let Some(command) = items.next() {
         match command.name.as_str() {
             "require" => {
-                if !matches!(command.args.as_slice(), [Arg::Strings(_)])
-                    || command.test.is_some()
+                let [Arg::Strings(extensions)] = command.args.as_slice() else {
+                    return None;
+                };
+                // These change what a quoted string says (`${1}`, RFC 5229;
+                // `${hex: 40}`, RFC 5228 section 2.4.2.4): read and written
+                // back without them it would be taken literally. A script
+                // with no string holding `${` has no such string.
+                if command.test.is_some()
                     || command.block.is_some()
+                    || substitutable
+                        && extensions.iter().any(|extension| {
+                            extension.eq_ignore_ascii_case("variables")
+                                || extension.eq_ignore_ascii_case("encoded-character")
+                        })
                 {
                     return None;
                 }
@@ -573,12 +588,18 @@ fn group(test: Test, negate: bool) -> Option<Group> {
                     return None;
                 }
                 let inner = group(member, negate)?;
-                if inner.conditions.len() > 1 && inner.all != all {
+                // A member that always holds (`not false`, `allof (true)`)
+                // settles a choice, and left out it would narrow it.
+                if inner.conditions.len() > 1 && inner.all != all
+                    || !all && inner.conditions.is_empty()
+                {
                     return None;
                 }
                 conditions.extend(inner.conditions);
             }
-            Some(Group::of(conditions, all))
+            // A choice with nothing left to choose from (`anyof (false)`)
+            // never holds, while no conditions would mean always.
+            (all || !conditions.is_empty()).then(|| Group::of(conditions, all))
         }
         "true" if !negate && test.is_literal("true") => Some(Group::always()),
         "false" if negate && test.is_literal("false") => Some(Group::always()),

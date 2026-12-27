@@ -168,12 +168,15 @@ fn after_colon(after_token: &str) -> Option<&str> {
     rest.strip_prefix(':').or_else(|| rest.strip_prefix('：'))
 }
 
-/// One node of the container tree.
-#[derive(Default)]
-struct Container {
-    parent: Option<usize>,
-    message: Option<usize>,
-}
+/// How many of the ids a message names, counted from its parent back, shape
+/// the tree. A header has room for tens of thousands, and linking a chain of
+/// them takes quadratic time.
+const MAX_NAMED: usize = 256;
+
+/// How many ids named by messages but belonging to none hold a place in the
+/// tree. Past it they join nothing: linking walks up the tree, so places
+/// without end would take quadratic time however few each message named.
+const MAX_GAPS: usize = 1_024;
 
 /// The reply tree of a conversation's messages, depth first: each message
 /// after the one it answers, siblings and branches oldest first.
@@ -187,90 +190,60 @@ struct Container {
 /// within [`SUBJECT_WINDOW`] that names no one either.
 #[must_use]
 pub fn tree(members: Vec<(MessageSummary, ThreadLinks)>) -> Vec<ThreadNode> {
-    let mut containers: Vec<Container> = Vec::with_capacity(members.len());
+    // The parent of each node of the tree: first a node for every member, in
+    // their order, then one for each id named that is none of them.
+    let mut above: Vec<Option<usize>> = vec![None; members.len()];
     let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(members.len());
-    let mut own: Vec<usize> = Vec::with_capacity(members.len());
+    for (index, (_, links)) in members.iter().enumerate() {
+        // A copy of a message (in another folder) keeps a node no id names.
+        if let Some(id) = links.message_id.as_deref() {
+            by_id.entry(id).or_insert(index);
+        }
+    }
 
     for (index, (_, links)) in members.iter().enumerate() {
-        let container = match links.message_id.as_deref() {
-            Some(id) => match by_id.get(id) {
-                // The id is named by a message seen earlier but not seen
-                // itself: this message is the one named.
-                Some(&held)
-                    if containers
-                        .get(held)
-                        .is_some_and(|container| container.message.is_none()) =>
-                {
-                    held
-                }
-                // The same message twice (a copy in another folder): the
-                // copy gets a container of its own.
-                Some(_) => new_container(&mut containers),
-                None => {
-                    let created = new_container(&mut containers);
-                    by_id.insert(id, created);
-                    created
-                }
-            },
-            None => new_container(&mut containers),
-        };
-        if let Some(slot) = containers.get_mut(container) {
-            slot.message = Some(index);
-        }
-        own.push(container);
-
         let named: &[String] = if links.references.is_empty() {
             links.in_reply_to.get(..1).unwrap_or_default()
         } else {
             &links.references
         };
         let mut previous: Option<usize> = None;
-        for id in named {
+        for id in named.iter().skip(named.len().saturating_sub(MAX_NAMED)) {
             let current = match by_id.get(id.as_str()) {
                 Some(&held) => held,
-                None => {
-                    let created = new_container(&mut containers);
+                None if above.len() - members.len() < MAX_GAPS => {
+                    let created = above.len();
+                    above.push(None);
                     by_id.insert(id.as_str(), created);
                     created
                 }
+                None => continue,
             };
             if let Some(before) = previous
-                && containers
-                    .get(current)
-                    .is_some_and(|slot| slot.parent.is_none())
-                && !is_ancestor(&containers, current, before)
+                && above.get(current) == Some(&None)
+                && !is_ancestor(&above, current, before)
+                && let Some(slot) = above.get_mut(current)
             {
-                set_parent(&mut containers, current, Some(before));
+                *slot = Some(before);
             }
             previous = Some(current);
         }
         // The message is definitely the child of the last id: that settles
         // whatever its earlier mentions presumed.
         if let Some(parent) = previous
-            && parent != container
-            && !is_ancestor(&containers, container, parent)
+            && parent != index
+            && !is_ancestor(&above, index, parent)
+            && let Some(slot) = above.get_mut(index)
         {
-            set_parent(&mut containers, container, Some(parent));
+            *slot = Some(parent);
         }
     }
 
     // Each message's nearest ancestor that is a message of the conversation.
-    let mut parents: Vec<Option<usize>> = Vec::with_capacity(members.len());
-    for container in &own {
-        let mut at = containers.get(*container).and_then(|slot| slot.parent);
-        let mut found = None;
-        while let Some(current) = at {
-            let Some(slot) = containers.get(current) else {
-                break;
-            };
-            if let Some(message) = slot.message {
-                found = Some(message);
-                break;
-            }
-            at = slot.parent;
-        }
-        parents.push(found);
-    }
+    let up = |at: usize| above.get(at).copied().flatten();
+    let mut parents: Vec<Option<usize>> = (0..members.len())
+        .map(|index| std::iter::successors(up(index), |&at| up(at)).find(|&at| at < members.len()))
+        .collect();
 
     attach_by_subject(&members, &mut parents);
 
@@ -326,15 +299,10 @@ pub fn tree(members: Vec<(MessageSummary, ThreadLinks)>) -> Vec<ThreadNode> {
         .collect()
 }
 
-fn new_container(containers: &mut Vec<Container>) -> usize {
-    containers.push(Container::default());
-    containers.len() - 1
-}
-
 /// Whether `ancestor` is `of` or above it in the tree.
-fn is_ancestor(containers: &[Container], ancestor: usize, of: usize) -> bool {
+fn is_ancestor(above: &[Option<usize>], ancestor: usize, of: usize) -> bool {
     let mut at = Some(of);
-    let mut steps = containers.len();
+    let mut steps = above.len();
     while let Some(current) = at {
         if current == ancestor {
             return true;
@@ -343,15 +311,9 @@ fn is_ancestor(containers: &[Container], ancestor: usize, of: usize) -> bool {
             return true;
         }
         steps -= 1;
-        at = containers.get(current).and_then(|slot| slot.parent);
+        at = above.get(current).copied().flatten();
     }
     false
-}
-
-fn set_parent(containers: &mut [Container], child: usize, parent: Option<usize>) {
-    if let Some(slot) = containers.get_mut(child) {
-        slot.parent = parent;
-    }
 }
 
 /// Hangs each branch that starts with a reply naming no one from the latest
@@ -628,6 +590,51 @@ mod tests {
         ]);
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes.iter().filter(|node| node.depth == 0).count(), 1);
+    }
+
+    /// Quadratic walking would take minutes: the test runner's time limit
+    /// fails it.
+    #[test]
+    fn a_huge_references_header_takes_linear_time() {
+        let ids: Vec<String> = (0..300_000).map(|n| format!("{n}@x")).collect();
+        let named: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let nodes = tree(vec![
+            member(1, 10, "Lunch", "299999@x", &[]),
+            member(2, 20, "Re: Lunch", "reply@x", &named),
+        ]);
+        assert_eq!(shape(&nodes), vec![(1, None, 0), (2, Some(1), 1)]);
+    }
+
+    #[test]
+    fn only_so_many_missing_messages_hold_a_place() {
+        let ids: Vec<String> = (0..MAX_GAPS).map(|n| format!("{n}@x")).collect();
+        let mut members: Vec<_> = ids
+            .chunks(MAX_NAMED)
+            .zip(100..)
+            .map(|(named, id)| {
+                let named: Vec<&str> = named.iter().map(String::as_str).collect();
+                member(id, id, "Fill", &format!("{id}@fill"), &named)
+            })
+            .collect();
+        members.extend([
+            member(1, 1, "Re: Late", "reply@x", &["late@x"]),
+            member(2, 2, "Late", "late@x", &[]),
+            member(3, 3, "A", "a@x", &[]),
+            member(4, 4, "B", "b@x", &["a@x", "gap@x"]),
+            member(5, 5, "C", "c@x", &["gap@x"]),
+        ]);
+        let nodes = tree(members);
+        let parent = |id| {
+            let node = nodes
+                .iter()
+                .find(|node| node.message.id == MessageId::new(id));
+            node.unwrap().parent
+        };
+        // Messages of the conversation are no gaps, however late they come.
+        assert_eq!(parent(1), Some(MessageId::new(2)));
+        assert_eq!(parent(4), Some(MessageId::new(3)));
+        // `gap@x` holds no place, so nothing joins the two that name it.
+        assert_eq!(parent(5), None);
     }
 
     #[test]

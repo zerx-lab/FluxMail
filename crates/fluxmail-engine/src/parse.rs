@@ -12,7 +12,7 @@
 //!   it the same way (`3.1`, or `3.1`, `3.2` when the nested message is
 //!   multipart).
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, cell::LazyCell, collections::HashSet, sync::LazyLock};
 
 use fluxmail_proto::{
     Attachment, AttachmentLocation, Correspondent, DraftHeader, Invitation, ListInfo, MessageBody,
@@ -53,6 +53,11 @@ pub(crate) const PREVIEW_CHARS: usize = 200;
 /// How much of a base64 body's encoded size is payload: 76 characters of
 /// every 78-octet line (the line break included) carry 57 bytes.
 const BASE64_PAYLOAD: (u64, u64) = (57, 78);
+
+/// The most files taken out of one TNEF stream, or out of the encoded blocks
+/// of a message's text: as many as `mail-parser` takes MIME parts. A few
+/// bytes each would otherwise make millions.
+const MAX_UNPACKED_FILES: usize = 10_000;
 
 static PARSER: LazyLock<MessageParser> = LazyLock::new(MessageParser::new);
 
@@ -103,44 +108,112 @@ pub struct Listing {
 /// Reads a header block (or a whole message: what follows the blank line
 /// is ignored).
 pub fn listing(block: &[u8]) -> Listing {
-    let Some(message) = PARSER.parse_headers(block) else {
-        return Listing::default();
-    };
-    let readable = readable_head(&message, &|| declared_charsets(Some(&message), &message));
+    with_head(block, |message| {
+        let headers = message.headers();
+        Listing {
+            subject: subject_of(message, &headers),
+            from: message.from().and_then(|list| correspondents(list).next()),
+            to: message.all_to().flat_map(correspondents).collect(),
+            cc: message.all_cc().flat_map(correspondents).collect(),
+            date: message
+                .date()
+                .filter(DateTime::is_valid)
+                .map(|date| date.to_timestamp()),
+            message_id: message.message_id().map(str::to_owned),
+            in_reply_to: ids(message.in_reply_to()),
+            references: ids(message.references()),
+            has_attachments: message.content_type().is_some_and(|content_type| {
+                carries_files(content_type.ctype(), content_type.subtype())
+            }),
+            unsubscribe: unsubscribe(&headers),
+            receipt_to: receipt_to(&headers),
+            original_recipient: headers
+                .get(HeaderName::OriginalRecipient)
+                .map(|header| unfolded(header.raw_value()))
+                .filter(|value| !value.is_empty()),
+            autocrypt: headers
+                .get(HeaderName::Autocrypt)
+                .map(|header| unfolded(header.raw_value()))
+                .filter(|value| !value.is_empty()),
+            priority: fields::priority(&headers),
+            sensitivity: fields::sensitivity(&headers),
+            list_id: fields::list_id(&headers),
+        }
+    })
+    .unwrap_or_default()
+}
+
+/// The addresses of `From`, read as the reader is shown them: raw bytes in
+/// another charset can move where an address starts and ends, and what is
+/// authenticated has to be what the person sees.
+pub fn from_addresses(raw: &[u8]) -> Vec<String> {
+    with_head(raw, |head| {
+        head.from()
+            .into_iter()
+            .flat_map(correspondents)
+            .map(|person| person.address)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The header fields a message list reads: addressing, threading, the content
+/// type, unsubscribing, receipts and Autocrypt. A driver that asks its server
+/// for single fields asks for these.
+pub const LISTED_FIELDS: &str = "DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES \
+CONTENT-TYPE LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT";
+
+/// The [`LISTED_FIELDS`] of a header block, folded lines included.
+fn listed_fields(block: &[u8]) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut listed = false;
+    for line in block.split_inclusive(|byte| *byte == b'\n') {
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            let name = line.split(|byte| *byte == b':').next().unwrap_or_default();
+            listed = LISTED_FIELDS
+                .split_ascii_whitespace()
+                .any(|field| field.as_bytes().eq_ignore_ascii_case(name.trim_ascii()));
+        }
+        if listed {
+            kept.extend_from_slice(line);
+        }
+    }
+    kept
+}
+
+/// Calls `read` on the header block of `raw` as every part of the app takes
+/// it, in UTF-8 when it has raw bytes in another charset; `None` when there
+/// is none.
+fn with_head<T>(raw: &[u8], read: impl FnOnce(&Message<'_>) -> T) -> Option<T> {
+    let message = PARSER.parse_headers(raw)?;
+    let readable = readable_head(&message);
     let reread = readable
         .as_deref()
-        .and_then(|block| PARSER.parse_headers(block));
-    let message = reread.as_ref().unwrap_or(&message);
-    let headers = message.headers();
-    Listing {
-        subject: subject_of(message, &headers),
-        from: message.from().and_then(|list| correspondents(list).next()),
-        to: message.all_to().flat_map(correspondents).collect(),
-        cc: message.all_cc().flat_map(correspondents).collect(),
-        date: message
-            .date()
-            .filter(DateTime::is_valid)
-            .map(|date| date.to_timestamp()),
-        message_id: message.message_id().map(str::to_owned),
-        in_reply_to: ids(message.in_reply_to()),
-        references: ids(message.references()),
-        has_attachments: message.content_type().is_some_and(|content_type| {
-            carries_files(content_type.ctype(), content_type.subtype())
-        }),
-        unsubscribe: unsubscribe(&headers),
-        receipt_to: receipt_to(&headers),
-        original_recipient: headers
-            .get(HeaderName::OriginalRecipient)
-            .map(|header| unfolded(header.raw_value()))
-            .filter(|value| !value.is_empty()),
-        autocrypt: headers
-            .get(HeaderName::Autocrypt)
-            .map(|header| unfolded(header.raw_value()))
-            .filter(|value| !value.is_empty()),
-        priority: fields::priority(&headers),
-        sensitivity: fields::sensitivity(&headers),
-        list_id: fields::list_id(&headers),
+        .and_then(|block| PARSER.parse_headers(block.as_bytes()));
+    Some(read(reread.as_ref().unwrap_or(&message)))
+}
+
+/// The header block of `headers`, parsed from nothing but headers, in UTF-8
+/// when it has raw bytes in another charset (RFC 5322 allows none, old clients
+/// send them): `mail-parser` would read those as replacement characters.
+///
+/// The charset is told from the [`LISTED_FIELDS`] alone, whatever else the
+/// block holds: a list that has no more than them must read the same author
+/// as the checks that have the whole message.
+fn readable_head(headers: &Message<'_>) -> Option<String> {
+    let block = headers.root_part().raw_headers();
+    if std::str::from_utf8(block).is_ok() {
+        return None;
     }
+    let listed = listed_fields(block);
+    // When these are all UTF-8, the charset of the others is told from the
+    // others: it changes nothing a list shows.
+    let sample = if std::str::from_utf8(&listed).is_ok() {
+        block
+    } else {
+        &listed
+    };
+    charsets::utf8_headers(block, sample, &|| declared_charsets(Some(sample), headers))
 }
 
 /// Header-derived metadata fields of a [`MessageBody`] parsed from an RFC 5322
@@ -159,29 +232,24 @@ pub struct HeaderFields {
 
 /// Reads the body metadata fields from an RFC 5322 header block.
 pub fn header_fields(block: &[u8]) -> HeaderFields {
-    let Some(head) = PARSER.parse_headers(block) else {
-        return HeaderFields::default();
-    };
-    let readable = readable_head(&head, &|| declared_charsets(Some(&head), &head));
-    let reread = readable
-        .as_deref()
-        .and_then(|block| PARSER.parse_headers(block));
-    let head = reread.as_ref().unwrap_or(&head);
-    let headers = head.headers();
-    HeaderFields {
-        cc: head.all_cc().flat_map(correspondents).collect(),
-        bcc: head.all_bcc().flat_map(correspondents).collect(),
-        reply_to: head
-            .reply_to()
-            .into_iter()
-            .flat_map(correspondents)
-            .collect(),
-        receipt_to: receipt_to(&headers),
-        unsubscribe: unsubscribe(&headers),
-        priority: fields::priority(&headers),
-        sensitivity: fields::sensitivity(&headers),
-        list: fields::list(&headers),
-    }
+    with_head(block, |head| {
+        let headers = head.headers();
+        HeaderFields {
+            cc: head.all_cc().flat_map(correspondents).collect(),
+            bcc: head.all_bcc().flat_map(correspondents).collect(),
+            reply_to: head
+                .reply_to()
+                .into_iter()
+                .flat_map(correspondents)
+                .collect(),
+            receipt_to: receipt_to(&headers),
+            unsubscribe: unsubscribe(&headers),
+            priority: fields::priority(&headers),
+            sensitivity: fields::sensitivity(&headers),
+            list: fields::list(&headers),
+        }
+    })
+    .unwrap_or_default()
 }
 
 /// Encodes `(name, value)` pairs as an RFC 5322 header block, unfolding line
@@ -227,20 +295,20 @@ fn subject_of(message: &Message<'_>, headers: &Headers<'_>) -> String {
 
 /// The addresses of `Reply-To`, and that of `Sender`, of a raw message.
 pub(crate) fn reply_to_and_sender(raw: &[u8]) -> (Vec<String>, Option<String>) {
-    let Some(head) = PARSER.parse_headers(raw) else {
-        return (Vec::new(), None);
-    };
-    let reply_to = head
-        .reply_to()
-        .into_iter()
-        .flat_map(correspondents)
-        .map(|person| person.address)
-        .collect();
-    let sender = head
-        .sender()
-        .and_then(|list| correspondents(list).next())
-        .map(|person| person.address);
-    (reply_to, sender)
+    with_head(raw, |head| {
+        let reply_to = head
+            .reply_to()
+            .into_iter()
+            .flat_map(correspondents)
+            .map(|person| person.address)
+            .collect();
+        let sender = head
+            .sender()
+            .and_then(|list| correspondents(list).next())
+            .map(|person| person.address);
+        (reply_to, sender)
+    })
+    .unwrap_or_default()
 }
 
 /// Outer message metadata used for cryptographic verification and Autocrypt.
@@ -253,39 +321,39 @@ pub(crate) struct SecurityHeaders {
 }
 
 pub(crate) fn security_headers(raw: &[u8]) -> SecurityHeaders {
-    let Some(message) = PARSER.parse_headers(raw) else {
-        return SecurityHeaders::default();
-    };
-    let headers = message.headers();
-    let mut from = headers.all_from().flat_map(correspondents);
-    let sender = from
-        .next()
-        .filter(|_| from.next().is_none())
-        .map(|from| from.address);
-    let mut autocrypt = headers
-        .iter()
-        .filter(|header| header.name() == HeaderName::Autocrypt);
-    let autocrypt = autocrypt
-        .next()
-        .filter(|_| autocrypt.next().is_none())
-        .map(|header| unfolded(header.raw_value()));
-    let date = message
-        .date()
-        .filter(DateTime::is_valid)
-        .map(|date| date.to_timestamp());
-    let protected = message.content_type().is_some_and(|kind| {
-        protected_type(
-            kind.ctype(),
-            kind.subtype().unwrap_or_default(),
-            kind.attribute("protocol"),
-        )
-    });
-    SecurityHeaders {
-        sender,
-        date,
-        autocrypt,
-        protected,
-    }
+    with_head(raw, |message| {
+        let headers = message.headers();
+        let mut from = headers.all_from().flat_map(correspondents);
+        let sender = from
+            .next()
+            .filter(|_| from.next().is_none())
+            .map(|from| from.address);
+        let mut autocrypt = headers
+            .iter()
+            .filter(|header| header.name() == HeaderName::Autocrypt);
+        let autocrypt = autocrypt
+            .next()
+            .filter(|_| autocrypt.next().is_none())
+            .map(|header| unfolded(header.raw_value()));
+        let date = message
+            .date()
+            .filter(DateTime::is_valid)
+            .map(|date| date.to_timestamp());
+        let protected = message.content_type().is_some_and(|kind| {
+            protected_type(
+                kind.ctype(),
+                kind.subtype().unwrap_or_default(),
+                kind.attribute("protocol"),
+            )
+        });
+        SecurityHeaders {
+            sender,
+            date,
+            autocrypt,
+            protected,
+        }
+    })
+    .unwrap_or_default()
 }
 
 /// Whether a part of this type is the signature of a `multipart/signed`.
@@ -665,7 +733,9 @@ pub fn spam_signals(raw: &[u8], reported: &[ReportedAuthentication]) -> Vec<Stri
 /// engine's to add.
 pub fn invitation(raw: &[u8]) -> Option<Invitation> {
     let message = PARSER.parse(raw)?;
-    invitation_of(&message, &|| declared_charsets(Some(&message), &message))
+    invitation_of(&message, &|| {
+        declared_charsets(Some(message.root_part().raw_headers()), &message)
+    })
 }
 
 /// Whether a part of this `type/subtype` may hold a calendar: iMIP's
@@ -767,11 +837,7 @@ pub fn part(raw: &[u8], part: &PartId) -> Option<Vec<u8>> {
             // Below a text part: the files pasted into it as encoded
             // blocks, numbered from 1.
             if matches!(container.kind(), PartKind::Text) {
-                return encoded::extract(&container.decoded())?
-                    .files
-                    .into_iter()
-                    .nth(index)
-                    .map(|file| file.data);
+                return pasted_file(&message, &container, index);
             }
             return None;
         };
@@ -779,6 +845,31 @@ pub fn part(raw: &[u8], part: &PartId) -> Option<Vec<u8>> {
         found = Some(selected);
     }
     found.map(|selected| selected.decoded().into_owned())
+}
+
+/// The file at `index` of those pasted into the text part `container`. The
+/// parts are read in the order [`shown_texts`] numbered their files in, on
+/// one budget as there: what an earlier part used up is missing here too.
+fn pasted_file(
+    message: &Message<'_>,
+    container: &MessagePart<'_>,
+    index: usize,
+) -> Option<Vec<u8>> {
+    let mut budget = encoded::Budget::default();
+    for part in message.text_body() {
+        if !matches!(part.kind(), PartKind::Text) {
+            continue;
+        }
+        let extracted = encoded::extract(&part.decoded(), &mut budget);
+        if part.id() == container.id() {
+            return extracted?
+                .files
+                .into_iter()
+                .nth(index)
+                .map(|file| file.data);
+        }
+    }
+    None
 }
 
 /// One part of a message as IMAP's BODYSTRUCTURE (RFC 3501 section 7.4.2)
@@ -1046,7 +1137,12 @@ fn assemble(
     content: &Message<'_>,
     whole: bool,
 ) -> MessageBody {
-    let declared = || declared_charsets(head, content);
+    // Asked for by every part that declares no charset: read once.
+    let charsets = LazyCell::new(|| {
+        let words = head.map(|head| head.root_part().raw_headers());
+        declared_charsets(words, content)
+    });
+    let declared = || Vec::clone(&charsets);
     let (shown, pasted) = shown_texts(content, whole, &declared);
     let mut text = join(shown.iter().map(|(_, text)| text));
     let mut html = shown_html(content, &shown, &declared);
@@ -1137,10 +1233,17 @@ fn assemble(
             ..empty_body(id)
         };
     };
-    let readable = readable_head(head, &declared);
+    // The same reading as [`with_head`], which knows the headers only.
+    let block = head.root_part().raw_headers();
+    let readable = std::str::from_utf8(block)
+        .is_err()
+        .then(|| PARSER.parse_headers(block))
+        .flatten()
+        .as_ref()
+        .and_then(readable_head);
     let reread = readable
         .as_deref()
-        .and_then(|block| PARSER.parse_headers(block));
+        .and_then(|block| PARSER.parse_headers(block.as_bytes()));
     let head = reread.as_ref().unwrap_or(head);
     let headers = head.headers();
     MessageBody {
@@ -1203,8 +1306,8 @@ pub fn empty_body(id: MessageId) -> MessageBody {
 }
 
 /// The charsets the parts of `content` declare, then those of the encoded
-/// words in the header block of `head`: what text that declares none may be in.
-fn declared_charsets(head: Option<&Message<'_>>, content: &Message<'_>) -> Vec<Charset> {
+/// words in the header block `head`: what text that declares none may be in.
+fn declared_charsets(head: Option<&[u8]>, content: &Message<'_>) -> Vec<Charset> {
     let mut parts = Vec::new();
     number(entities(content.root()), "", false, &mut parts);
     let mut charsets: Vec<Charset> = parts
@@ -1213,16 +1316,16 @@ fn declared_charsets(head: Option<&Message<'_>>, content: &Message<'_>) -> Vec<C
         .filter_map(charsets::legacy)
         .collect();
     if let Some(head) = head {
-        charsets.extend(charsets::in_words(head.root_part().raw_headers()));
+        charsets.extend(charsets::in_words(head));
     }
-    charsets
-}
-
-/// The header block of `message` in UTF-8, when it has raw bytes in another
-/// charset (RFC 5322 allows none, old clients send them): `mail-parser` would
-/// read those as replacement characters.
-fn readable_head(message: &Message<'_>, declared: Declared<'_>) -> Option<Vec<u8>> {
-    charsets::utf8_headers(message.root_part().raw_headers(), declared).map(String::into_bytes)
+    // Each is tried once: a header block can name one thousands of times.
+    let mut unique = Vec::new();
+    for charset in charsets {
+        if !unique.contains(&charset) {
+            unique.push(charset);
+        }
+    }
+    unique
 }
 
 /// The files pasted into a message's text as encoded blocks, by the section
@@ -1287,10 +1390,12 @@ fn shown_texts<'m>(
     }
     let mut texts = Vec::new();
     let mut pasted = Vec::new();
+    // One for the message: many parts must not have as much each.
+    let mut budget = encoded::Budget::default();
     for part in content.text_body() {
         if whole
             && matches!(part.kind(), PartKind::Text)
-            && let Some(extracted) = encoded::extract(&part.decoded())
+            && let Some(extracted) = encoded::extract(&part.decoded(), &mut budget)
             && let Some((section, _)) = sections.iter().find(|(_, held)| held.id() == part.id())
         {
             let text = decode_in(charset_of(&part), &extracted.rest, declared);
@@ -1441,16 +1546,20 @@ fn attachments(
             .iter()
             .flatten()
             .any(|container| container.files.iter().any(|file| file.content_id.is_some()));
-    let referenced = if has_ids {
-        html.map(cid_references).unwrap_or_default()
+    // A set: the HTML can hold as many references as it likes.
+    let referenced: HashSet<String> = if has_ids {
+        html.map(cid_references)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut reference| {
+                reference.make_ascii_lowercase();
+                reference
+            })
+            .collect()
     } else {
-        Vec::new()
+        HashSet::new()
     };
-    let is_referenced = |id: &str| {
-        referenced
-            .iter()
-            .any(|reference| reference.eq_ignore_ascii_case(id))
-    };
+    let is_referenced = |id: &str| referenced.contains(&id.to_ascii_lowercase());
     let mut attachments = Vec::with_capacity(numbered.len());
     for ((section, part), container) in numbered.into_iter().zip(containers) {
         let contained = container
@@ -1497,7 +1606,7 @@ fn file_name(part: &MessagePart<'_>, declared: Declared<'_>) -> Option<String> {
             .map(str::to_owned)
     };
     let headers = part.raw_headers();
-    let utf8 = charsets::utf8_headers(headers, declared);
+    let utf8 = charsets::utf8_headers(headers, headers, declared);
     let joined = utf8
         .as_deref()
         .or_else(|| std::str::from_utf8(headers).ok())
@@ -1996,6 +2105,114 @@ mod tests {
             name: name.map(str::to_owned),
             address: address.to_owned(),
         }
+    }
+
+    #[test]
+    fn blocks_past_the_limit_stay_in_the_text() {
+        let blocks = "begin 644 a\n!80``\nend\n".repeat(MAX_UNPACKED_FILES / 2 + 1);
+        let part = format!("--b\r\nContent-Type: text/plain\r\n\r\n{blocks}\r\n");
+        let raw = format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{part}{part}--b--\r\n");
+        let body = body(MessageId::new(1), raw.as_bytes());
+        assert_eq!(body.attachments.len(), MAX_UNPACKED_FILES);
+        assert!(body.text.unwrap().contains("begin 644 a"));
+    }
+
+    #[test]
+    fn a_signer_is_matched_against_the_sender_the_reader_shows() {
+        // As bytes the author is x@example.net. In GBK 0x81 0x5C is one
+        // character, not a backslash that escapes the quote after it: the
+        // author shown is the bank.
+        let raw = b"From: \"\x81\\\" <ceo@bank.example> (\" <x@example.net>)\r\n\
+            Content-Type: text/plain; charset=gbk\r\n\r\nhi\r\n";
+        let shown = listing(raw).from.unwrap().address;
+        assert_eq!(shown, "ceo@bank.example");
+        assert_eq!(security_headers(raw).sender, Some(shown.clone()));
+        assert_eq!(from_addresses(raw), [shown]);
+    }
+
+    #[test]
+    fn a_header_no_list_reads_does_not_change_the_author() {
+        // The list, which has only its own fields, reads GBK and shows the
+        // bank. Shift_JIS, which X-A names, would make it x@example.net.
+        let fields = b"From: \"\xB1\\\" <ceo@bank.example> (\" <x@example.net>\r\n\
+            Subject: =?gbk?q?a?=\r\n\r\n";
+        let shown = listing(fields).from.unwrap().address;
+        assert_eq!(shown, "ceo@bank.example");
+        let whole = [b"X-A: =?shift_jis?q?a?=\r\n".as_slice(), fields, b"hi\r\n"].concat();
+        assert_eq!(from_addresses(&whole), std::slice::from_ref(&shown));
+        assert_eq!(security_headers(&whole).sender, Some(shown));
+    }
+
+    #[test]
+    fn a_foreign_header_beside_plain_listed_ones_is_still_read() {
+        let raw = b"From: ada@example.com\r\nSubject: =?gbk?q?a?=\r\n\
+            Reply-To: \"\xD5\xC5\xC8\xFD\" <zhang@example.com>\r\n\r\n";
+        let reply_to = header_fields(raw).reply_to;
+        assert_eq!(reply_to, [mailbox(Some("张三"), "zhang@example.com")]);
+    }
+
+    /// Trying a charset once for every time a header names it, or reading
+    /// them all again for every part, would take minutes: the test runner's
+    /// time limit fails it.
+    #[test]
+    fn the_body_reads_raw_header_bytes_as_the_checks_do() {
+        // The sender's bytes are Latin-1; a field no list reads names a
+        // charset they would also pass for, in which `\x95\` is one character
+        // and the quoted name ends before the first address.
+        let raw = b"X-A: =?shift_jis?q?a?=\r\n\
+            From: \xe9t\xe9t <a@example.org>\r\n\
+            Reply-To: \"\x95\\\" <ceo@bank.example>\" <x@example.net>\r\n\
+            Subject: hello\r\n\r\nbody\r\n";
+        let body = body(MessageId::new(1), raw);
+        let shown: Vec<&str> = body
+            .reply_to
+            .iter()
+            .map(|person| person.address.as_str())
+            .collect();
+        assert_eq!(shown, ["x@example.net"]);
+        assert_eq!(reply_to_and_sender(raw).0, shown);
+    }
+
+    #[test]
+    fn declared_charsets_are_read_and_tried_once() {
+        let words =
+            "Subject: =?shift_jis?q?a?=\r\n".to_owned() + &" =?shift_jis?q?a?=\r\n".repeat(100_000);
+        let mut raw = format!("{words}Content-Type: text/plain\r\n\r\n").into_bytes();
+        raw.extend(std::iter::repeat_n(b'a', 1 << 20));
+        raw.push(0xFF);
+        assert!(body(MessageId::new(1), &raw).text.is_some());
+
+        let mut raw =
+            format!("{words}Content-Type: multipart/mixed; boundary=b\r\n\r\n").into_bytes();
+        for _ in 0..9_000 {
+            raw.extend_from_slice(
+                b"--b\r\nContent-Disposition: attachment; filename=\"\xE9.txt\"\r\n\r\nx\r\n",
+            );
+        }
+        raw.extend_from_slice(b"--b--\r\n");
+        assert_eq!(body(MessageId::new(1), &raw).attachments.len(), 9_000);
+    }
+
+    /// Comparing each part's id with each reference would take minutes: the
+    /// test runner's time limit fails it.
+    #[test]
+    fn many_parts_and_many_references_take_linear_time() {
+        let mut raw = String::from(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:Logo@X\">",
+        );
+        // As long as the ids, so that no comparison ends at the length.
+        raw.push_str(&"cid:other@y ".repeat(1_500_000));
+        raw.push_str("\r\n");
+        for part in 0..9_000 {
+            let id = if part == 0 { "logo@x" } else { "other@x" };
+            raw.push_str(&format!(
+                "--b\r\nContent-Type: image/png\r\nContent-ID: <{id}>\r\n\r\nx\r\n"
+            ));
+        }
+        raw.push_str("--b--\r\n");
+        let attachments = body(MessageId::new(1), raw.as_bytes()).attachments;
+        assert_eq!(attachments.iter().filter(|file| file.inline).count(), 1);
     }
 
     /// A part or message: header lines, a blank line, a body.

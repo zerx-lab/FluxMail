@@ -2,6 +2,7 @@
 
 use std::ops::{Range, RangeInclusive};
 
+use fluxmail_engine::parse::LISTED_FIELDS;
 use fluxmail_engine::{FlagState, RemoteMessage, SessionFeatures, Uid};
 use fluxmail_proto::MessageFlags;
 
@@ -9,18 +10,13 @@ use crate::client::Answer;
 use crate::response::{self, Fetch, Response};
 use crate::utf7;
 
-/// The header fields the engine reads: addressing, threading, the content
-/// type, unsubscribing, receipts and Autocrypt.
-const HEADER_FIELDS: &str = "DATE FROM TO CC SUBJECT MESSAGE-ID IN-REPLY-TO REFERENCES \
-CONTENT-TYPE LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST DISPOSITION-NOTIFICATION-TO AUTOCRYPT";
-
 /// What a list needs of a message and nothing of the body: the header
 /// fields, the structure (for the paperclip), and what the server offers
 /// beyond that (mod-sequences, Gmail's thread and labels, object ids).
 /// `PEEK` keeps the fetch from marking anything seen.
 pub(crate) fn envelope_items(features: SessionFeatures) -> String {
     let mut items = format!(
-        "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})]"
+        "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER.FIELDS ({LISTED_FIELDS})]"
     );
     if features.condstore {
         items.push_str(" MODSEQ");

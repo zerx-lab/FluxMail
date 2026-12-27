@@ -16,9 +16,14 @@
 //! marker file. The folder names are the engine's (UTF-8), and a character
 //! that cannot stand in a directory name on some system or is the separator
 //! (`%`, `.`, `/`, `\`, `:`, `?`, `*`, `"`, `<`, `>`, `|`) is written `%` and
-//! its two hex digits.
+//! its two hex digits. Folders whose names differ by case only would be one on
+//! a file system that ignores it: all but one end in `%~2`, `%~3` and so on,
+//! which a reader drops.
+
+use std::collections::HashMap;
 
 use fluxmail_proto::MessageFlags;
+use unicode_normalization::UnicodeNormalization;
 
 /// The directories of a Maildir.
 pub(super) const CUR: &str = "cur";
@@ -27,6 +32,11 @@ pub(super) const TMP: &str = "tmp";
 
 /// The empty file that marks a directory as a Maildir++ folder.
 pub(super) const FOLDER_MARKER: &str = "maildirfolder";
+
+/// What sets a name apart from one that differs by case only, before the
+/// number. [`escape`] writes `%` before hex digits alone, so it never writes
+/// this.
+const TWIN_MARK: &str = "%~";
 
 /// What stands between the unique part of a name and its flags.
 const INFO_MARK: char = if cfg!(windows) { ';' } else { ':' };
@@ -142,20 +152,70 @@ pub(super) fn folder_dir(path: &[String]) -> String {
 /// The folder a directory of a Maildir++ root is: `None` for a name that is
 /// no folder's (the root's own `cur`, a stray file).
 pub(super) fn folder_of_dir(name: &str) -> Option<Vec<String>> {
-    let rest = name.strip_prefix('.')?;
+    let mut rest = name.strip_prefix('.')?;
+    if let Some((stem, number)) = rest.rsplit_once(TWIN_MARK)
+        && !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        rest = stem;
+    }
     let parts: Option<Vec<String>> = rest.split('.').map(unescape).collect();
     parts.filter(|parts| parts.iter().all(|part| !part.is_empty()))
 }
 
-/// The name of the mbox file of a folder: its path joined by dots.
-pub(super) fn mbox_file(path: &[String]) -> String {
+/// The name of the mbox file of a folder, without `.mbox`: its path joined by
+/// dots.
+pub(super) fn mbox_stem(path: &[String]) -> String {
     let joined: Vec<String> = path.iter().map(|part| escape(part)).collect();
-    format!("{}.mbox", joined.join("."))
+    joined.join(".")
+}
+
+/// Sets `names` apart for a file system that ignores case and how accents are
+/// composed, as APFS does: of those that differ only by these, the first in
+/// byte order stays and the others are numbered from 2 in that order, so the
+/// same folders get the same names.
+pub(super) fn keep_apart(names: &mut [String]) {
+    let mut sorted: Vec<&mut String> = names.iter_mut().collect();
+    sorted.sort();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for name in sorted {
+        let count = seen.entry(folded(name)).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            name.push_str(&format!("{TWIN_MARK}{count}"));
+        }
+    }
+}
+
+/// What a file system that ignores case and composition compares of `name`.
+fn folded(name: &str) -> String {
+    let decomposed: String = name.nfd().collect();
+    // Lower, upper, lower: `ẞ`, `ß` and `SS` are one name too.
+    let cased = decomposed.to_lowercase().to_uppercase().to_lowercase();
+    cased.nfd().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_a_file_system_takes_for_one_are_kept_apart() {
+        for (first, second) in [
+            ("cafe\u{301}", "caf\u{e9}"),
+            ("CAFE\u{301}", "caf\u{e9}"),
+            ("\u{1112}\u{1161}\u{11ab}", "\u{d55c}"),
+            ("\u{df}", "\u{1e9e}"),
+            ("SS", "\u{df}"),
+        ] {
+            let mut names = [second.to_owned(), first.to_owned()];
+            keep_apart(&mut names);
+            assert_eq!(names, [format!("{second}{TWIN_MARK}2"), first.to_owned()]);
+        }
+        let mut names = ["cafe".to_owned(), "caf\u{e9}".to_owned()];
+        keep_apart(&mut names);
+        assert_eq!(names, ["cafe", "caf\u{e9}"], "an accent sets names apart");
+    }
 
     fn flags(letters: &str) -> MessageFlags {
         flags_of(&format!("1.M1:2,{letters}"), CUR)
@@ -217,7 +277,7 @@ mod tests {
         let dir = folder_dir(&path);
         assert!(!dir.contains(RESERVED), "{dir}");
         assert_eq!(folder_of_dir(&dir), Some(path.to_vec()));
-        assert_eq!(mbox_file(&["What?".to_owned()]), "What%3F.mbox");
+        assert_eq!(mbox_stem(&["What?".to_owned()]), "What%3F");
     }
 
     #[test]
@@ -229,6 +289,6 @@ mod tests {
         assert_eq!(folder_of_dir("cur"), None);
         assert_eq!(folder_of_dir(".A..B"), None);
         assert_eq!(folder_of_dir(".A%zz"), None);
-        assert_eq!(mbox_file(&path), "Work.v1%2E2 %2F 100%25.mbox");
+        assert_eq!(mbox_stem(&path), "Work.v1%2E2 %2F 100%25");
     }
 }

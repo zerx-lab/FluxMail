@@ -695,6 +695,52 @@ fn folders_of_one_name_in_and_beside_the_inbox_export_apart() {
 }
 
 #[test]
+fn folders_that_differ_by_case_export_apart_and_import_as_they_were() {
+    let fx = server();
+    fx.server.add_mailbox("Work", None);
+    fx.server.add_mailbox("work", None);
+    fx.server.deliver_raw("Work", PLAIN, unseen());
+    fx.server.deliver_raw("work", QUOTING, unseen());
+    let rig = Rig::new(fx);
+    let source = ExportSource::Account(rig.account);
+
+    export_mail(
+        &rig.engine,
+        whole(source.clone(), ArchiveFormat::Mbox, "mbox"),
+    )
+    .unwrap();
+    export_mail(&rig.engine, whole(source, ArchiveFormat::Maildir, "tree")).unwrap();
+
+    let paths = rig.fx.files.paths();
+    for file in ["mbox/Work.mbox", "mbox/work%~2.mbox"] {
+        assert!(paths.iter().any(|path| path == file), "{paths:?}");
+    }
+    let other = Rig::new(server());
+    for path in paths.iter().filter(|path| path.starts_with("tree/")) {
+        other.fx.files.put(path, &rig.fx.files.file(path).unwrap());
+    }
+    assert!(other.fx.files.has_dir("tree/.Work"));
+    assert!(other.fx.files.has_dir("tree/.work%~2"), "{paths:?}");
+    other
+        .engine
+        .execute(Command::ImportMaildirTree {
+            account: other.account,
+            path: "tree".to_owned(),
+        })
+        .unwrap();
+    let subjects = |name: &str| -> Vec<String> {
+        let folder = other.mailbox(name).id;
+        other
+            .messages(folder)
+            .into_iter()
+            .map(|row| row.subject)
+            .collect()
+    };
+    assert_eq!(subjects("Work"), ["Plain"]);
+    assert_eq!(subjects("work"), ["Quoting"]);
+}
+
+#[test]
 fn a_directory_that_is_no_maildir_is_refused() {
     let rig = Rig::new(server());
     let inbox = rig.mailbox("INBOX").id;

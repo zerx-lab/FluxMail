@@ -871,11 +871,22 @@ fn a_script_with_something_rules_cannot_say_has_no_reading() {
         "# FluxMail rules v10\r\nkeep;\r\n",
         "# FluxMail rules v1\r\nkeep;\r\n",
         "require [\"variables\"];\r\nset \"folder\" \"X\";\r\nfileinto \"${folder}\";\r\n",
+        // Written back without the `require`, `${tag}` would be literal text.
+        "require [\"variables\"];\r\nif header :contains \"subject\" \"[${tag}]\" { discard; }\r\n",
+        "require [\"Encoded-Character\"];\r\nif header :contains \"subject\" \"${hex: 40}\" { discard; }\r\n",
         "if exists \"x-spam\" { discard; }\r\n",
         "if header :contains \"subject\" \"x\" { fileinto \"X\"; keep; }\r\n",
         "if header :contains \"subject\" \"x\" { stop; discard; }\r\n",
         "if header :count \"ge\" :comparator \"i;ascii-numeric\" \"received\" \"5\" { discard; }\r\n",
         "if header :contains :comparator \"i;octet\" \"subject\" \"x\" { discard; }\r\n",
+        // A member that always holds settles the choice: left out, the test
+        // would be narrower and its `else` wider.
+        "if anyof (header :contains \"subject\" \"x\", not false) { stop; } else { discard; }\r\n",
+        "if anyof (header :contains \"subject\" \"x\", allof (true)) { stop; } else { discard; }\r\n",
+        "if not allof (header :contains \"subject\" \"x\", not true) { stop; } else { discard; }\r\n",
+        // Never true, so not the rule without conditions, which always is.
+        "if anyof (false, false) { discard; }\r\n",
+        "if not allof (true) { discard; }\r\n",
         "if header :contains \"subject\" \"x\" { discard; } elsif true { fileinto \"X\"; }\r\n",
         "else { discard; }\r\n",
         "if allof (anyof (header :contains \"subject\" \"a\", size :over 1), anyof (size :under 9, header :contains \"subject\" \"b\")) { discard; }\r\n",
@@ -899,6 +910,18 @@ fn a_script_with_something_rules_cannot_say_has_no_reading() {
     ] {
         assert_eq!(parse(source, &account()), None, "{source}");
     }
+}
+
+/// An extension that only changes strings holding `${` changes nothing in a
+/// script whose strings hold none, whatever other `$` it has.
+#[test]
+fn a_string_extension_with_no_string_it_could_change_is_read() {
+    let script = parse(
+        "require [\"imap4flags\", \"variables\", \"encoded-character\"];\r\n# $5 or ${more}\r\nif header :contains \"subject\" \"$5\" { addflag \"$label1\"; }\r\n",
+        &account(),
+    )
+    .unwrap();
+    assert_eq!(script.rules.len(), 1);
 }
 
 /// A rule as a hand-written script says it: no name and no id.

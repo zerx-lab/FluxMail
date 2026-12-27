@@ -158,6 +158,16 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
 }
 
 #[test]
+fn a_rate_limit_silences_an_account_for_a_day_at_most() {
+    let limited = RemoteError::new(RemoteErrorKind::RateLimited, "test: come back never")
+        .with_retry_after(Duration::MAX);
+    assert_eq!(
+        super::quota_delay(&crate::Error::Remote(limited)),
+        Some(Duration::from_secs(24 * 60 * 60))
+    );
+}
+
+#[test]
 fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surface() {
     for kind in [RemoteErrorKind::Paced, RemoteErrorKind::RateLimited] {
         let fx = Fixture::new();

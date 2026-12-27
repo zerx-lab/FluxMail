@@ -35,7 +35,12 @@ pub(crate) fn delay(
     // `seed`'s top 32 bits as a fraction of one, in integer arithmetic.
     let cut = half.as_nanos().saturating_mul(u128::from(mix(seed) >> 32)) >> 32;
     let wait = ceiling.saturating_sub(Duration::from_nanos(u64::try_from(cut).unwrap_or(0)));
-    wait.max(requested.map_or(Duration::ZERO, |asked| asked.min(LONGEST_REQUESTED_WAIT)))
+    wait.max(requested.map_or(Duration::ZERO, honored))
+}
+
+/// The part of the wait `asked` of a server that is kept to.
+pub(crate) fn honored(asked: Duration) -> Duration {
+    asked.min(LONGEST_REQUESTED_WAIT)
 }
 
 /// What a failed call asks the client to wait, when it is a server's answer.

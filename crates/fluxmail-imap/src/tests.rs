@@ -1372,6 +1372,20 @@ mod mailboxes {
     }
 
     #[test]
+    fn a_size_at_the_end_of_status_prose_announces_no_literal() {
+        let mut steps = vec![expect(
+            "SELECT \"Locked\"",
+            "* OK still indexing {200}\r\n<TAG> NO No such mailbox {9}\r\n",
+        )];
+        steps.extend(select_inbox(4));
+        after_login(steps, |session| {
+            let error = session.select("Locked").unwrap_err();
+            assert_eq!(error.kind, RemoteErrorKind::Protocol, "{error}");
+            assert_eq!(session.select("INBOX").unwrap().exists, 4);
+        });
+    }
+
+    #[test]
     fn answers_the_client_does_not_know_are_skipped() {
         let reply = format!("* ?? what is this\r\n* 7 FROBNICATE\r\n{}", select_reply(4));
         after_login(vec![expect(SELECT_INBOX, &reply)], |session| {

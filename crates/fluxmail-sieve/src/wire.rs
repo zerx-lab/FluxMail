@@ -18,6 +18,11 @@ const MAX_TOKEN: usize = 64 * 1024;
 const MAX_LITERAL: usize = 16 * 1024 * 1024;
 /// The most tokens on one line and the most lines in one response.
 const MAX_ITEMS: usize = 16 * 1024;
+/// What one response may cost: the bytes read for it, plus what holding each
+/// of its tokens takes. The largest script fits, with room for the status
+/// line or the listing around it; the limits above, multiplied, would not fit
+/// in memory.
+const MAX_RESPONSE: usize = MAX_LITERAL + 1024 * 1024;
 
 /// One lexical unit of a response line.
 #[derive(Debug, PartialEq, Eq)]
@@ -176,6 +181,8 @@ pub(crate) fn malformed(what: &str) -> RemoteError {
 pub(crate) struct Channel {
     reader: BufReader<Transport>,
     link: Arc<Link>,
+    /// What is left of [`MAX_RESPONSE`] for the response being read.
+    left: usize,
 }
 
 impl Channel {
@@ -183,7 +190,29 @@ impl Channel {
         Self {
             reader: BufReader::new(stream),
             link,
+            left: MAX_RESPONSE,
         }
+    }
+
+    /// Starts the count of a response that is read item by item;
+    /// [`response`](Self::response) does so itself.
+    pub(crate) fn begin_response(&mut self) {
+        self.left = MAX_RESPONSE;
+    }
+
+    fn charge(&mut self, cost: usize) -> Result<(), RemoteError> {
+        self.left = self
+            .left
+            .checked_sub(cost)
+            .ok_or_else(|| protocol("the server sent a response larger than any script"))?;
+        Ok(())
+    }
+
+    /// Takes the byte [`peek`](Self::peek) showed.
+    fn bump(&mut self) -> Result<(), RemoteError> {
+        self.charge(1)?;
+        self.reader.consume(1);
+        Ok(())
     }
 
     pub(crate) fn link(&self) -> &Arc<Link> {
@@ -257,17 +286,14 @@ impl Channel {
     /// The next byte, which must exist.
     fn next_byte(&mut self) -> Result<u8, RemoteError> {
         let byte = self.peek()?.ok_or_else(|| self.closed())?;
-        self.reader.consume(1);
+        self.bump()?;
         Ok(byte)
     }
 
     /// Consumes a line break: CRLF, or a bare LF from a lax server.
     fn line_break(&mut self) -> Result<(), RemoteError> {
         match self.next_byte()? {
-            b'\r' if self.peek()? == Some(b'\n') => {
-                self.reader.consume(1);
-                Ok(())
-            }
+            b'\r' if self.peek()? == Some(b'\n') => self.bump(),
             b'\n' => Ok(()),
             _ => Err(malformed("a line break was expected")),
         }
@@ -277,26 +303,21 @@ impl Channel {
     /// whole, so a token may be as long as the server's string.
     pub(crate) fn token(&mut self) -> Result<Token, RemoteError> {
         while matches!(self.peek()?, Some(b' ' | b'\t')) {
-            self.reader.consume(1);
+            self.bump()?;
         }
+        self.charge(size_of::<Token>())?;
         match self.peek()?.ok_or_else(|| self.closed())? {
             b'\r' | b'\n' => self.line_break().map(|()| Token::Eol),
             b'"' => self.quoted().map(Token::Text),
             b'{' => self.literal().map(Token::Text),
-            b'(' => {
-                self.reader.consume(1);
-                Ok(Token::Open)
-            }
-            b')' => {
-                self.reader.consume(1);
-                Ok(Token::Close)
-            }
+            b'(' => self.bump().map(|()| Token::Open),
+            b')' => self.bump().map(|()| Token::Close),
             _ => self.atom().map(Token::Atom),
         }
     }
 
     fn quoted(&mut self) -> Result<Vec<u8>, RemoteError> {
-        self.reader.consume(1);
+        self.bump()?;
         let mut text = Vec::new();
         loop {
             match self.next_byte()? {
@@ -320,7 +341,7 @@ impl Channel {
             ) {
                 break;
             }
-            self.reader.consume(1);
+            self.bump()?;
             word.push(byte);
             if word.len() > MAX_TOKEN {
                 return Err(malformed("a word is too long"));
@@ -331,11 +352,11 @@ impl Channel {
 
     /// `{n}` or `{n+}`, a line break and `n` octets.
     fn literal(&mut self) -> Result<Vec<u8>, RemoteError> {
-        self.reader.consume(1);
+        self.bump()?;
         let mut length: u32 = 0;
         let mut digits = 0_usize;
         while let Some(digit @ b'0'..=b'9') = self.peek()? {
-            self.reader.consume(1);
+            self.bump()?;
             length = length
                 .checked_mul(10)
                 .and_then(|length| length.checked_add(u32::from(digit - b'0')))
@@ -346,7 +367,7 @@ impl Channel {
             return Err(malformed("a literal has no length"));
         }
         if self.peek()? == Some(b'+') {
-            self.reader.consume(1);
+            self.bump()?;
         }
         if self.next_byte()? != b'}' {
             return Err(malformed("a literal is not closed"));
@@ -358,6 +379,7 @@ impl Channel {
                 "the server sent a string of {length} bytes; at most {MAX_LITERAL} are accepted"
             )));
         }
+        self.charge(length)?;
         let mut body = Vec::new();
         let read = (&mut self.reader)
             .take(u64::try_from(length).map_err(|_| malformed("a literal is too long"))?)
@@ -453,6 +475,7 @@ impl Channel {
 
     /// Reads data lines up to and including the status line.
     pub(crate) fn response(&mut self) -> Result<Response, RemoteError> {
+        self.begin_response();
         let mut lines = Vec::new();
         loop {
             match self.item()? {

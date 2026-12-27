@@ -1151,7 +1151,7 @@ fn quota_delay(error: &Error) -> Option<Duration> {
         error.kind,
         RemoteErrorKind::Paced | RemoteErrorKind::RateLimited
     ) {
-        error.retry_after
+        error.retry_after.map(retry::honored)
     } else {
         None
     }

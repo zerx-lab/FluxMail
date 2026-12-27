@@ -33,7 +33,7 @@ use crate::driver::{self, Head, RemoteHead, Reply, Request};
 use crate::engine::Engine;
 use crate::engine::read::Stored;
 use crate::shared::{STOP_CHECK, Shared};
-use crate::{Abandon, Error, RemoteErrorKind, Storage, StoredMailbox, Uid, ops, parse};
+use crate::{Abandon, Error, RemoteErrorKind, Storage, StoredMailbox, Uid, ops, parse, retry};
 
 /// How many stored messages are looked up at a time.
 const PAGE: usize = 100;
@@ -59,6 +59,12 @@ const DATE_SLACK: i64 = 2 * 24 * 60 * 60;
 const PAUSES: [u64; 5] = [2, 5, 15, 30, 60];
 #[cfg(test)]
 const PAUSES: [u64; 5] = [0; 5];
+
+/// How long an export waits before a new attempt: the `planned` seconds, and
+/// as long as the server `asked` when that is more.
+fn wait_before_retry(planned: u64, asked: Option<Duration>) -> Duration {
+    Duration::from_secs(planned).max(asked.map_or(Duration::ZERO, retry::honored))
+}
 
 impl Engine {
     /// Writes the messages `request` asks for. Gives up once `abandon` is
@@ -225,13 +231,16 @@ impl Export<'_> {
                 .collect()
         };
         let filtered = self.filter != ExportFilter::default();
+        // Named among all the folders, so that a folder is called the same
+        // whatever the filter leaves out.
+        let names = folder_names(self.request.format, &folders);
         let mut chosen = Vec::with_capacity(folders.len());
         let mut total = 0_usize;
-        for stored in &folders {
+        for (stored, name) in folders.iter().zip(names) {
             let selection = self.select(stored)?;
             total = total.saturating_add(selection.len());
             if !(filtered && selection.len() == 0) {
-                chosen.push((stored, selection));
+                chosen.push((name, selection));
             }
         }
         self.count(total)?;
@@ -240,39 +249,24 @@ impl Export<'_> {
         files.create_dir_all(path)?;
         match self.request.format {
             ArchiveFormat::Mbox => {
-                for (stored, selection) in &chosen {
-                    let file = files.join(path, &maildir::mbox_file(&stored.mailbox.path));
+                for (name, selection) in &chosen {
+                    let file = files.join(path, &format!("{name}.mbox"));
                     self.write(selection, &file, true)?;
                     add(&mut self.report.folders, 1);
                 }
             }
             ArchiveFormat::Maildir => {
-                let inbox = folders
-                    .iter()
-                    .find(|stored| stored.mailbox.role == MailboxRole::Inbox);
                 // The root is a Maildir even when the account has no inbox.
                 for part in [CUR, NEW, TMP] {
                     files.create_dir_all(&files.join(path, part))?;
                 }
-                let paths: HashSet<&[String]> = folders
-                    .iter()
-                    .map(|stored| stored.mailbox.path.as_slice())
-                    .collect();
-                for (stored, selection) in &chosen {
+                for (name, selection) in &chosen {
                     add(&mut self.report.folders, 1);
-                    if inbox.is_some_and(|inbox| inbox.mailbox.id == stored.mailbox.id) {
+                    if name.is_empty() {
                         self.write(selection, path, false)?;
                         continue;
                     }
-                    // A folder below the inbox is named without it, unless
-                    // that is the path of another folder: every folder has a
-                    // directory of its own.
-                    let relative = inbox
-                        .map(|inbox| inbox.mailbox.path.as_slice())
-                        .and_then(|prefix| stored.mailbox.path.strip_prefix(prefix))
-                        .filter(|rest| !rest.is_empty() && !paths.contains(rest))
-                        .unwrap_or(&stored.mailbox.path);
-                    let dir = files.join(path, &maildir::folder_dir(relative));
+                    let dir = files.join(path, name);
                     self.write(selection, &dir, true)?;
                     files.create(&files.join(&dir, FOLDER_MARKER))?.finish()?;
                 }
@@ -698,8 +692,7 @@ impl Export<'_> {
                 return Err(remote.into());
             };
             log::info!("an export waits for its server: {remote}");
-            let pause = Duration::from_secs(pause);
-            self.pause(pause.max(remote.retry_after.unwrap_or_default()))?;
+            self.pause(wait_before_retry(pause, remote.retry_after))?;
         }
     }
 
@@ -751,6 +744,46 @@ impl Export<'_> {
             }));
         Ok(())
     }
+}
+
+/// What each of `folders` is called in an export of their account, in their
+/// order: the stem of its mbox file, or its directory in the Maildir++ tree,
+/// empty for the inbox, which is the root. No two differ by case only.
+fn folder_names(format: ArchiveFormat, folders: &[StoredMailbox]) -> Vec<String> {
+    let mut names: Vec<String> = match format {
+        ArchiveFormat::Mbox => folders
+            .iter()
+            .map(|stored| maildir::mbox_stem(&stored.mailbox.path))
+            .collect(),
+        ArchiveFormat::Maildir => {
+            let inbox = folders
+                .iter()
+                .find(|stored| stored.mailbox.role == MailboxRole::Inbox);
+            let paths: HashSet<&[String]> = folders
+                .iter()
+                .map(|stored| stored.mailbox.path.as_slice())
+                .collect();
+            folders
+                .iter()
+                .map(|stored| {
+                    if inbox.is_some_and(|inbox| inbox.mailbox.id == stored.mailbox.id) {
+                        return String::new();
+                    }
+                    // A folder below the inbox is named without it, unless
+                    // that is the path of another folder: every folder has a
+                    // directory of its own.
+                    let relative = inbox
+                        .map(|inbox| inbox.mailbox.path.as_slice())
+                        .and_then(|prefix| stored.mailbox.path.strip_prefix(prefix))
+                        .filter(|rest| !rest.is_empty() && !paths.contains(rest))
+                        .unwrap_or(&stored.mailbox.path);
+                    maildir::folder_dir(relative)
+                })
+                .collect()
+        }
+    };
+    maildir::keep_apart(&mut names);
+    names
 }
 
 fn sender(from: Option<&Correspondent>) -> Option<String> {

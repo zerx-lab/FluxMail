@@ -1,4 +1,5 @@
 use std::sync::mpsc;
+use std::time::Duration;
 
 use fluxmail_proto::{
     ArchiveFormat, Command, Event, ExportFilter, ExportRequest, ExportSource, MailboxId,
@@ -6,6 +7,7 @@ use fluxmail_proto::{
 };
 
 use super::super::acceptance::{export_mail, whole};
+use super::wait_before_retry;
 use crate::engine::rig::{Rig, server};
 use crate::testing::{Call, Fixture, unseen};
 use crate::{Error, RemoteErrorKind, Storage};
@@ -187,6 +189,20 @@ fn an_export_goes_on_after_the_connection_is_lost() {
 
     assert_eq!((done.messages, done.from_server), (60, 10));
     assert_eq!(written(&rig, "out/inbox.mbox"), (0..60).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_server_cannot_hold_an_export_back_for_more_than_a_day() {
+    let day = Duration::from_secs(86_400);
+    assert_eq!(
+        wait_before_retry(2, Some(Duration::from_secs(999_999_999))),
+        day
+    );
+    assert_eq!(
+        wait_before_retry(2, Some(Duration::from_secs(90))),
+        Duration::from_secs(90)
+    );
+    assert_eq!(wait_before_retry(5, None), Duration::from_secs(5));
 }
 
 #[test]
