@@ -95,9 +95,6 @@ struct StorageData {
     calendars: Vec<Calendar>,
     calendar_events: Vec<CalendarEvent>,
     calendar_reminder_fires: HashSet<(CalendarEventId, i64, u32)>,
-    last_calendar: i64,
-    last_calendar_event: i64,
-    last_account: i64,
     last_mailbox: i64,
     last_message: i64,
     last_identity: i64,
@@ -146,6 +143,9 @@ struct StorageData {
     fail_history_write: bool,
     #[cfg(test)]
     fail_part_prune: bool,
+    /// The saved searches cannot be read, as with a damaged row.
+    #[cfg(test)]
+    fail_saved_searches: bool,
 }
 
 /// The marks of a message. The screening is the one stored, which only counts
@@ -1170,9 +1170,16 @@ impl StorageData {
         if taken {
             return Err(StorageError::Duplicate);
         }
-        self.last_account += 1;
+        // As SQLite numbers them: the id of the newest account that was
+        // deleted is given out again.
+        let last = self
+            .accounts
+            .iter()
+            .map(|account| account.id.get())
+            .max()
+            .unwrap_or(0);
         let stored = Account {
-            id: AccountId::new(self.last_account),
+            id: AccountId::new(last + 1),
             display_name: account.display_name.clone(),
             address: account.address.clone(),
             settings: None,
@@ -1347,6 +1354,12 @@ impl MemoryStorage {
     pub(crate) fn fail_next_part_prune(&self) {
         locked(&self.0).fail_part_prune = true;
     }
+
+    /// Every `saved_searches` from now on fails.
+    #[cfg(test)]
+    pub(crate) fn fail_saved_searches(&self) {
+        locked(&self.0).fail_saved_searches = true;
+    }
 }
 
 impl Storage for MemoryStorage {
@@ -1448,6 +1461,12 @@ impl Storage for MemoryStorage {
         let mut data = locked(&self.0);
         let before = data.accounts.len();
         data.accounts.retain(|account| account.id != id);
+        data.prefer_encrypt.remove(&id);
+        data.contact_scans.remove(&id);
+        data.answered_receipts.retain(|(owner, ..)| *owner != id);
+        data.reminders.retain(|reminder| reminder.account != id);
+        data.saved_searches
+            .retain(|saved| saved.search.scope != SearchScope::Account(id));
         let gone: Vec<MailboxId> = data
             .mailboxes
             .iter()
@@ -1486,6 +1505,10 @@ impl Storage for MemoryStorage {
             .retain(|calendar| calendar.account != Some(id));
         data.calendar_events
             .retain(|event| !gone.contains(&event.calendar));
+        let events: HashSet<CalendarEventId> =
+            data.calendar_events.iter().map(|event| event.id).collect();
+        data.calendar_reminder_fires
+            .retain(|(event, ..)| events.contains(event));
         data.account_proxies.retain(|entry| entry.account != id);
         data.ops.retain(|op| op.account != id);
         data.card_dav.remove(&id);
@@ -4135,6 +4158,10 @@ impl Storage for MemoryStorage {
     }
 
     fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {
+        #[cfg(test)]
+        if locked(&self.0).fail_saved_searches {
+            return Err(failure("a saved search is damaged"));
+        }
         let mut found = locked(&self.0).saved_searches.clone();
         found.sort_by_key(|saved| (saved.name.to_ascii_lowercase(), saved.id));
         Ok(found)
@@ -5873,9 +5900,14 @@ impl Storage for MemoryStorage {
         enabled: bool,
     ) -> Result<Calendar, StorageError> {
         let mut data = locked(&self.0);
-        data.last_calendar += 1;
+        // As SQLite does, the id of a deleted last row is given out again.
+        let last = data
+            .calendars
+            .iter()
+            .map(|calendar| calendar.id.get())
+            .max();
         let calendar = Calendar {
-            id: CalendarId::new(data.last_calendar),
+            id: CalendarId::new(last.unwrap_or(0) + 1),
             name: name.to_owned(),
             color,
             kind,
@@ -5966,9 +5998,13 @@ impl Storage for MemoryStorage {
         event: &CalendarEvent,
     ) -> Result<CalendarEvent, StorageError> {
         let mut data = locked(&self.0);
-        data.last_calendar_event += 1;
+        let last = data
+            .calendar_events
+            .iter()
+            .map(|event| event.id.get())
+            .max();
         let mut stored = event.clone();
-        stored.id = CalendarEventId::new(data.last_calendar_event);
+        stored.id = CalendarEventId::new(last.unwrap_or(0) + 1);
         data.calendar_events.push(stored.clone());
         data.writes += 1;
         Ok(stored)

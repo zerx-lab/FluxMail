@@ -158,6 +158,21 @@ fn stopping_a_worker_stops_its_signals_and_tells_its_thread() {
 }
 
 #[test]
+fn no_worker_starts_once_the_engine_closed() {
+    let shared = shared();
+    let account = AccountId::new(1);
+    shared.stop_all();
+
+    // What a thread that outlives the engine may still ask for.
+    shared.push_flags(account);
+    shared.wake(account);
+    shared.wake_outbox(account);
+    shared.reconnect(account);
+
+    assert!(!shared.request_sync(account), "a worker was started");
+}
+
+#[test]
 fn stopping_interrupts_only_the_current_session_and_refuses_late_connections() {
     #[derive(Default)]
     struct Connection(AtomicBool);

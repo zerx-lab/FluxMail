@@ -50,7 +50,8 @@ impl Engine {
             }
             storage.discard_op(op)?;
             ops::announce(&storage, account.id);
-            drop(storage);
+            // Still under the storage lock: a removal in between would
+            // start a worker for a removed account.
             self.shared.push_flags(account.id);
             return Ok(());
         }

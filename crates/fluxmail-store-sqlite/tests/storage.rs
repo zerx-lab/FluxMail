@@ -39,13 +39,16 @@ mod unused;
 #[path = "storage/attachment_usage.rs"]
 mod attachment_usage;
 
-// What the engine's in-memory storage does with marks, this one does too.
+// What the engine's in-memory storage does with a deleted account and with
+// marks, this one does too.
+#[path = "../../fluxmail-engine/src/testing/account_semantics.rs"]
+mod account_semantics;
 #[path = "../../fluxmail-engine/src/testing/mark_semantics.rs"]
 mod mark_semantics;
 
 use unused::UnusedService;
 
-/// The storage [`mark_semantics`] tests.
+/// The storage [`account_semantics`] and [`mark_semantics`] test.
 fn empty_storage() -> impl Storage {
     SqliteStorage::open_in_memory().unwrap()
 }
@@ -12277,4 +12280,84 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
     // Removing the calendar removes its events.
     assert!(storage.delete_calendar(calendar.id).unwrap());
     assert!(storage.calendar_event(far.id).unwrap().is_none());
+}
+
+#[test]
+fn an_account_deletion_takes_its_calendars_along_or_not_at_all() {
+    use fluxmail_proto::{CalendarEvent, CalendarEventId, CalendarKind, EventStatus, EventTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let at = EventTime {
+        seconds: 1_000,
+        zone: fluxmail_proto::EventZone::Utc,
+        all_day: false,
+    };
+    let invited = |storage: &mut SqliteStorage, account: AccountId| {
+        let calendar = storage
+            .insert_calendar(
+                "Invitations",
+                KeywordHue::Blue,
+                CalendarKind::Invitations,
+                Some(account),
+                true,
+            )
+            .unwrap();
+        storage
+            .insert_calendar_event(&CalendarEvent {
+                id: CalendarEventId::new(0),
+                calendar: calendar.id,
+                uid: "meet@example.org".to_owned(),
+                summary: "Meet".to_owned(),
+                description: None,
+                location: None,
+                start: at.clone(),
+                end: at.clone(),
+                recurrence: None,
+                exdates: Vec::new(),
+                overrides: Vec::new(),
+                status: EventStatus::Confirmed,
+                organizer: None,
+                attendees: Vec::new(),
+                reminders: Vec::new(),
+                message: None,
+                created: 10,
+                updated: 10,
+            })
+            .unwrap()
+            .id
+    };
+    let ada = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap()
+        .id;
+    let event = invited(&mut storage, ada);
+    storage
+        .record_calendar_reminder(event, 1_000, 10, 900)
+        .unwrap();
+
+    // The last step fails, as a full disk or a crash would have it.
+    let other = Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE DELETE ON calendars
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END;",
+        )
+        .unwrap();
+    assert!(storage.delete_account(ada).is_err());
+    assert!(storage.account(ada).unwrap().is_some());
+    assert!(storage.calendar_event(event).unwrap().is_some());
+    other.execute_batch("DROP TRIGGER stop").unwrap();
+
+    assert!(storage.delete_account(ada).unwrap());
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap()
+        .id;
+    assert_eq!(bob, ada, "the id is given out again");
+    let fresh = invited(&mut storage, bob);
+    assert_eq!(fresh, event, "and the event's");
+    assert_eq!(storage.calendars().unwrap().len(), 1);
+    assert!(!storage.calendar_reminder_fired(fresh, 1_000, 10).unwrap());
 }

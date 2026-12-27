@@ -30,6 +30,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---------------------------------------------------------------- storage
 
+mod account_semantics;
 mod addressbook;
 mod directory;
 mod files;
@@ -45,7 +46,7 @@ pub(crate) use memory::MemoryStorage;
 pub(crate) use pgp::ScriptedPgp;
 use unused::UnusedService;
 
-/// The storage [`mark_semantics`] tests.
+/// The storage [`account_semantics`] and [`mark_semantics`] test.
 fn empty_storage() -> impl Storage {
     MemoryStorage::default()
 }

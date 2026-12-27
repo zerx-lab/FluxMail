@@ -94,6 +94,9 @@ pub(crate) struct Shared {
     /// entry.
     states: Mutex<HashMap<AccountId, (SyncState, Option<i64>)>>,
     workers: Mutex<HashMap<AccountId, Worker>>,
+    /// The engine was dropped: no worker starts any more. Read and written
+    /// under the lock of `workers`.
+    closed: AtomicBool,
     /// What each account's servers last said they accept for sending mail.
     pub(crate) submissions: crate::engine::capabilities::Cache,
     /// Held across a whole account configuration (login check, password,
@@ -447,6 +450,7 @@ impl Shared {
             options,
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
             submissions: Default::default(),
             configure: Mutex::new(()),
             snooze_timer: Mutex::new(None),
@@ -802,9 +806,15 @@ impl Shared {
         self.sieve_sessions.forget(account);
     }
 
-    /// Ends every worker and the snooze timer without waiting for them.
+    /// Ends every worker and the snooze timer without waiting for them, and
+    /// lets no worker start again: what still runs, such as a rule or a
+    /// retention pass filing mail, goes on asking for syncs.
     pub(crate) fn stop_all(&self) {
-        let workers = std::mem::take(&mut *self.workers());
+        let workers = {
+            let mut workers = self.workers();
+            self.closed.store(true, Ordering::Relaxed);
+            std::mem::take(&mut *workers)
+        };
         for worker in workers.into_values() {
             worker.stop();
         }
@@ -845,6 +855,9 @@ impl Shared {
     }
 
     fn spawn(self: &Arc<Self>, workers: &mut HashMap<AccountId, Worker>, account: AccountId) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
         let signals = Arc::new(Signals::default());
         let (control, inbox) = mpsc::channel();
         self.set_state(account, SyncState::Syncing, &signals);

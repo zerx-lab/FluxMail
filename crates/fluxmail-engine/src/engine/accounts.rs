@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use fluxmail_proto::{
-    AccountId, Auth, EmailAddress, Event, NewAccount, OAuthProvider, OutboxId, ServerSettings,
+    AccountId, Auth, EmailAddress, Event, NewAccount, OAuthProvider, OutboxId, SearchScope,
+    ServerSettings,
 };
 
 use super::{Engine, authorize, keys, outgoing, reminders};
@@ -347,6 +348,24 @@ impl Engine {
                 .iter()
                 .any(|entry| entry.account == id);
             let had_card_dav = storage.card_dav(id)?.is_some();
+            // A saved search that cannot be read must not keep the account:
+            // there is no list to announce then either.
+            let had_searches = match storage.saved_searches() {
+                Ok(saved) => saved
+                    .iter()
+                    .any(|saved| saved.search.scope == SearchScope::Account(id)),
+                Err(error) => {
+                    log::warn!("cannot read the saved searches of removed account {id}: {error}");
+                    false
+                }
+            };
+            let had_calendars = storage.calendars().map_or_else(
+                |error| {
+                    log::warn!("cannot read the calendars of removed account {id}: {error}");
+                    true
+                },
+                |held| held.iter().any(|calendar| calendar.account == Some(id)),
+            );
             if !storage.delete_account(id)? {
                 return Err(Error::AccountNotFound(id));
             }
@@ -358,6 +377,13 @@ impl Engine {
                 }
                 if had_outbox {
                     outgoing::announce_outbox(&storage)?;
+                }
+                if had_calendars {
+                    storage.publish(Event::CalendarsChanged);
+                    storage.publish(Event::CalendarEventsChanged);
+                }
+                if had_searches {
+                    storage.publish(Event::SavedSearchesChanged(storage.saved_searches()?));
                 }
                 Ok(())
             })();

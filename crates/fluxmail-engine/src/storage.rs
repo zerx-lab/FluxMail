@@ -151,7 +151,8 @@ pub trait Storage: Send {
     /// by id.
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError>;
 
-    /// Deletes the account with everything it holds; `Ok(false)` when no
+    /// Deletes the account with everything it holds, the saved searches of it
+    /// among that, since its id may be given out again; `Ok(false)` when no
     /// account has `id`.
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError>;
 
