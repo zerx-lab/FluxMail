@@ -159,6 +159,7 @@ impl Engine {
             .ok_or(Error::AccountNotFound(account))?
             .settings
             .ok_or(Error::AccountNotConfigured(account))?;
+        let _scope = self.shared.network.enter(account);
         // A JMAP server keeps its scripts behind the account's own
         // connection (RFC 9661); it has no ManageSieve endpoint to keep a
         // session to.

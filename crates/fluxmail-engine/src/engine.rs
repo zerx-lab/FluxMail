@@ -126,8 +126,12 @@ impl Engine {
                 .map(Response::ServerSettings),
             Query::NetworkSettings => self.network_settings().map(Response::NetworkSettings),
             Query::SystemProxy => Ok(Response::SystemProxy(self.shared.network.system_proxy())),
-            Query::ServerCertificate { protocol, endpoint } => self
-                .server_certificate(protocol, &endpoint)
+            Query::ServerCertificate {
+                protocol,
+                endpoint,
+                account,
+            } => self
+                .server_certificate(protocol, &endpoint, account)
                 .map(Response::ServerCertificate),
             Query::Mailboxes => {
                 let storage = self.shared.lock()?;

@@ -664,6 +664,7 @@ pub(crate) fn verify(
     settings: &ServerSettings,
     secret: Option<&str>,
 ) -> Result<(), Error> {
+    let _scope = shared.network.enter(account);
     match settings {
         ServerSettings::Imap(imap) => imap::verify(shared, account, imap, secret),
         ServerSettings::Pop3(pop3) => pop3::verify(shared, account, pop3, secret),

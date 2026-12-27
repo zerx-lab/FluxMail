@@ -330,6 +330,7 @@ pub(super) fn provider_key(
     if let Some(held) = stored_provider_key(shared, account, submission)? {
         return Ok(Some(held));
     }
+    let _scope = shared.network.enter(account);
     let found = match discovery::lookup(shared, submission) {
         Ok(found) => found,
         Err(error) => {

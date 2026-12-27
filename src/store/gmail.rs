@@ -594,7 +594,9 @@ impl Store {
         {
             // The person removed the account from the list meanwhile.
             Err(Message::NotFound) => Ok(SetupEnd::Cancelled),
-            result => result,
+            // The account stays: a refused certificate is looked up by its
+            // route.
+            result => result.map_err(|message| message.of_account(id)),
         }
     }
 
@@ -763,7 +765,8 @@ async fn configure<F: Future<Output = bool>>(
         })
         .await
         .map_err(|failure| {
-            // The account is taken back, so there is none to sync again.
+            // A new account is taken back, so none is named here; `resume`
+            // names one that stays.
             describe(&failure).refused(&auth).at(&servers, None)
         })
 }

@@ -134,7 +134,7 @@ fn idled_on_all(
     let extras = extra_folders(ctx, inbox)?;
     let ends: Vec<Arc<IdleStop>> = extras.iter().map(|_| Arc::new(IdleStop::new())).collect();
     for end in &ends {
-        if !stop.link(Arc::clone(end)) {
+        if !stop.link(end) {
             return Ok(());
         }
     }
@@ -143,6 +143,9 @@ fn idled_on_all(
             let spawned = thread::Builder::new()
                 .name(format!("fluxmail-idle-{}-{}", ctx.account, folder.id))
                 .spawn_scoped(scope, move || {
+                    // Scopes are per thread: without its own this connection
+                    // would not go through the account's proxy.
+                    let _scope = ctx.shared.network.enter(ctx.account);
                     if let Err(error) = idled_extra(ctx, end, folder, connect) {
                         log::debug!(
                             "account {}: no longer waiting on {}: {error}",

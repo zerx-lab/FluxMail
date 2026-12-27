@@ -22,8 +22,15 @@ impl Engine {
         &self,
         protocol: ServerProtocol,
         endpoint: &Endpoint,
+        account: Option<AccountId>,
     ) -> Result<Vec<CertificateInfo>, Error> {
         check_server(&endpoint.host, endpoint.port)?;
+        if let Some(id) = account
+            && self.shared.lock()?.account(id)?.is_none()
+        {
+            return Err(Error::AccountNotFound(id));
+        }
+        let _scope = account.map(|id| self.shared.network.enter(id));
         Ok(self
             .shared
             .network

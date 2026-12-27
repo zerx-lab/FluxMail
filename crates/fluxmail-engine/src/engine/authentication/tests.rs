@@ -253,6 +253,33 @@ fn the_logo_answer_reuses_the_authentication_just_computed() {
 }
 
 #[test]
+fn lookups_go_out_as_the_account_that_holds_the_message() {
+    let fixture = Fixture::new();
+    let mut passed = FakeMailAuth::authentication(AuthVerdict::Pass);
+    passed.dmarc.from_domain = Some("example.org".to_owned());
+    fixture.mail_auth.set_authentication(passed);
+    let (engine, message) = start(&fixture);
+    let account = fixture.storage.accounts().unwrap().first().unwrap().id;
+    let day_later = || {
+        fixture.clock.set(fixture.clock.now() + 86_401);
+        fixture.mail_auth.take_scopes();
+    };
+
+    day_later();
+    authentication(&engine, message);
+    assert_eq!(fixture.mail_auth.take_scopes(), [Some(account)]);
+    // The check and the logo it asks for, then the two again.
+    day_later();
+    engine
+        .execute(Command::CheckSenderLogo { message })
+        .unwrap();
+    assert_eq!(fixture.mail_auth.take_scopes(), [Some(account); 2]);
+    day_later();
+    logo(&engine, message);
+    assert_eq!(fixture.mail_auth.take_scopes(), [Some(account); 2]);
+}
+
+#[test]
 fn a_message_without_a_logo_answers_none() {
     let fixture = Fixture::new();
     let (engine, message) = start(&fixture);
@@ -338,6 +365,33 @@ fn only_mail_that_passed_dmarc_takes_a_domains_logo_away() {
 }
 
 #[test]
+fn a_message_of_another_domain_than_shown_says_nothing_of_the_one_shown() {
+    let fixture = Fixture::new();
+    fixture.mail_auth.set_logo(Some(sample_logo()));
+    let (engine, message) = start(&fixture);
+    logo(&engine, message);
+    let kept = logos(&engine);
+
+    let mut other = FakeMailAuth::authentication(AuthVerdict::Pass);
+    other.dmarc.from_domain = Some("evil.test".to_owned());
+    fixture.mail_auth.set_authentication(other);
+    let forged = SenderLogo {
+        domain: "evil.test".to_owned(),
+        ..sample_logo()
+    };
+    for found in [Some(forged), None] {
+        fixture.mail_auth.set_logo(found);
+        forget_results(&fixture);
+        assert_eq!(logo(&engine, message), None);
+        fixture.clock.set(fixture.clock.now() + 24 * 60 * 60);
+        engine
+            .execute(Command::CheckSenderLogo { message })
+            .unwrap();
+        assert_eq!(logos(&engine), kept);
+    }
+}
+
+#[test]
 fn a_domain_checked_lately_is_not_checked_again() {
     let fixture = Fixture::new();
     fixture.mail_auth.set_logo(Some(sample_logo()));
@@ -382,6 +436,9 @@ fn a_failed_logo_lookup_is_asked_again_and_keeps_nothing() {
 #[test]
 fn mail_that_arrives_teaches_its_domains_logo() {
     let fixture = Fixture::new();
+    let mut brand = FakeMailAuth::authentication(AuthVerdict::Pass);
+    brand.dmarc.from_domain = Some("brand.example".to_owned());
+    fixture.mail_auth.set_authentication(brand);
     fixture.mail_auth.set_logo(Some(sample_logo()));
     let (engine, _) = start(&fixture);
     let events = engine.subscribe();

@@ -2,7 +2,7 @@
 //! trust it. Opened from the settings, and from wherever a connection was
 //! refused, over whatever is open there.
 
-use fluxmail_proto::{CertificateInfo, Endpoint, PinKind, Security, ServerProtocol};
+use fluxmail_proto::{AccountId, CertificateInfo, Endpoint, PinKind, Security, ServerProtocol};
 use nsh_core::prelude::*;
 
 use super::{Task, dialog_actions};
@@ -84,12 +84,26 @@ enum Step {
 
 /// Finds the certificate to judge among those `servers` present. With
 /// several servers and a refused certificate only that one is offered by
-/// itself: another server's must not be trusted in its place.
-async fn look(store: Store, servers: Vec<Server>, refused: Option<String>) -> Step {
+/// itself: another server's must not be trusted in its place. Each is reached
+/// by the route of `account`. Where none is named, a refused one was met on the
+/// app's own route, as by an account being added; any other is reached as the
+/// account that uses it does.
+async fn look(
+    store: Store,
+    servers: Vec<Server>,
+    refused: Option<String>,
+    account: Option<AccountId>,
+) -> Step {
     let mut seen = None;
     let mut failure = None;
     for server in &servers {
-        match store.server_certificates(server.clone()).await {
+        let route = account.or_else(|| {
+            refused
+                .is_none()
+                .then(|| store.account_using(server))
+                .flatten()
+        });
+        match store.server_certificates(server.clone(), route).await {
             Ok(chain) => {
                 let Some(certificate) = chain.into_iter().next() else {
                     continue;
@@ -145,7 +159,7 @@ fn review(store: Store, check: CertificateCheck) -> impl IntoElement {
         step.set(Step::Fetching);
         let refused = refused.clone();
         task.run(
-            async move { Ok(look(store, servers, refused).await) },
+            async move { Ok(look(store, servers, refused, account).await) },
             move |found| step.set(found),
         );
     };
@@ -206,7 +220,8 @@ fn review(store: Store, check: CertificateCheck) -> impl IntoElement {
                         close,
                         move || {
                             store.close_certificate_check();
-                            if let Some(account) = account {
+                            // One not set up yet has nothing to sync.
+                            if let Some(account) = account.filter(|id| store.is_set_up(*id)) {
                                 store.retry_sync(account);
                             }
                         },

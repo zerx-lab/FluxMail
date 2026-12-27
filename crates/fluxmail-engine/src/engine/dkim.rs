@@ -29,9 +29,16 @@ impl Engine {
     /// Whether DNS holds the identity's record. No lock is held while it
     /// is asked.
     pub(super) fn dkim_publication(&self, identity: IdentityId) -> Result<DkimPublication, Error> {
-        let key = self
-            .dkim_key(identity)?
-            .ok_or(Error::DkimKeyMissing(identity))?;
+        let (account, setup) = {
+            let storage = self.shared.lock()?;
+            let account = storage
+                .identity(identity)?
+                .ok_or(Error::IdentityNotFound(identity))?
+                .account;
+            (account, storage.dkim_setup(identity)?)
+        };
+        let key = setup.map(config).ok_or(Error::DkimKeyMissing(identity))?;
+        let _scope = self.shared.network.enter(account);
         Ok(self
             .shared
             .mail_auth

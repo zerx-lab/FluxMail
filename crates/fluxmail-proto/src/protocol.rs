@@ -51,6 +51,10 @@ pub enum Query {
     ServerCertificate {
         protocol: ServerProtocol,
         endpoint: Endpoint,
+        /// The account whose server this is: it is reached by that
+        /// account's route. `None` follows the app's proxy.
+        #[serde(default)]
+        account: Option<AccountId>,
     },
     /// Every account's folders, by account in the order they were added.
     Mailboxes,
@@ -4088,10 +4092,19 @@ mod tests {
     #[test]
     fn network_requests_and_answers_survive_json() {
         round_trip(&Query::NetworkSettings);
-        round_trip(&Query::ServerCertificate {
+        let lookup = |account| Query::ServerCertificate {
             protocol: ServerProtocol::ManageSieve,
             endpoint: endpoint("imap.example.com", 4190, Security::StartTls),
-        });
+            account,
+        };
+        round_trip(&lookup(None));
+        round_trip(&lookup(Some(crate::AccountId::new(2))));
+        let mut unnamed = serde_json::to_value(lookup(None)).unwrap();
+        unnamed["data"].as_object_mut().unwrap().remove("account");
+        assert_eq!(
+            serde_json::from_value::<Query>(unnamed).unwrap(),
+            lookup(None)
+        );
         round_trip(&Response::NetworkSettings(network_settings()));
         round_trip(&Response::NetworkSettings(NetworkSettings::default()));
         round_trip(&Response::ServerCertificate(vec![certificate()]));

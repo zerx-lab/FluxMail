@@ -646,6 +646,8 @@ fn an_authorizer_without_the_device_grant_is_unsupported() {
         })
         .unwrap_err();
     assert_eq!(Failure::from(error).kind, FailureKind::Unsupported);
+    // The provider is asked for the code the way the account's servers are.
+    assert_eq!(fx.network.entered(), [id]);
     assert!(matches!(
         events.try_recv().unwrap(),
         Event::AuthorizationFailed {
@@ -792,6 +794,18 @@ fn a_failed_revocation_does_not_keep_the_account_or_its_grant() {
         remove(&fx, id, true),
         [(OAuthProvider::Fastmail, "refresh-1".to_owned(), true)]
     );
+}
+
+#[test]
+fn a_grant_is_given_back_through_the_accounts_network_scope() {
+    let fx = Fixture::new();
+    // Without settings it has no sync thread, which would enter it as well.
+    let id = fx.account("ada@example.com").id;
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(id), "google\nrefresh-1")
+        .unwrap();
+    assert_eq!(remove(&fx, id, false).len(), 1);
+    assert_eq!(fx.network.entered(), [id]);
 }
 
 #[test]

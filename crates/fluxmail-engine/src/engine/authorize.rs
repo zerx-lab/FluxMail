@@ -413,6 +413,7 @@ impl Engine {
         purpose: TokenPurpose,
         begin: impl FnOnce(&OAuthProvider) -> Result<Flow, AuthError>,
     ) -> Result<(), Error> {
+        let _scope = self.shared.network.enter(account);
         let cancels = self.shared.oauth_state.cancels(account)?;
         let (provider, begin) = match self.with_client(account, provider.clone()) {
             Ok(registered) => {
@@ -846,6 +847,7 @@ pub(super) fn revoke_grant(shared: &Shared, account: AccountId, unsaved: Option<
         log::warn!("the OAuth grant of removed account {account} is not in a known format");
         return;
     };
+    let _scope = shared.network.enter(account);
     if let Err(error) = shared.authorizer.revoke(&saved.provider, saved.refresh) {
         log::warn!(
             "cannot revoke the {} grant of removed account {account}: {error}",

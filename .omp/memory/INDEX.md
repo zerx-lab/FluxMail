@@ -24,6 +24,7 @@
 - [pgp-crate-quirks](entries/pgp-crate-quirks.md) · gotcha · pgp 0.21.1:锁定私钥签名只报 invalid input(先查 is_encrypted 返回 PassphraseRequired);v6 有效期在直接密钥签名里;secret::export 忽略 public 参数，吊销/续期后用 Crypto::update_secret 同步
 - [carddav-ntlm-connection](entries/carddav-ntlm-connection.md) · decision · CardDAV 的 HTTP NTLM 每个请求在同一连接上走完三步握手,依赖 agent 每主机只留一条空闲连接加交换锁;服务器在 NTLM 质询里回 Connection: close 即报 Protocol 错误
 - [wks-protocol-facts](entries/wks-protocol-facts.md) · fact · WKS 确认请求外层 multipart/signed,内层 application/vnd.gnupg.wks 部分是 ASCII 装甲的加密消息;keyserver 找到的提供方密钥签名状态为 Unverified,引擎接受 Valid/Unverified 但要求签名指纹等于该密钥
+- [account-network-scope](entries/account-network-scope.md) · gotcha · 账户自己的代理只对进入了作用域的线程生效：引擎里凡是替某账户连网的代码都要先 shared.network.enter(account)，新开的线程要重新进入；登录走 credentials::sign_in / sign_in_for，令牌被提前吊销时才会换新重试
 - [arrival-hooks-per-round](entries/arrival-hooks-per-round.md) · decision · 新邮件到达类钩子(回复提醒取消、IMAP 正文预取)挂在 worker 每轮同步末按轮运行,不挂某个驱动的 store_items;定时任务(snooze、回复提醒到期、保留策略)共用 snooze::round 计时线程
 - [jscontact-vcard-bridge](entries/jscontact-vcard-bridge.md) · gotcha · JMAP 联系人经 vCard 桥接:VCard::new 只有全名时会猜 N 拆分,回写 JSContact 须区分猜测与真实编辑;ContactCard state 整账户共享,增量要按 addressBookIds 自行过滤
 - [contacts-api-quirks](entries/contacts-api-quirks.md) · fact · Google People:syncToken 约 7 天过期回 400/410 须全量重拉且绑定 personFields;etag 冲突是 400 非 412;成员需 batchGet;缺作用域 403 ACCESS_TOKEN_SCOPE_INSUFFICIENT,项目未启用 API 403 SERVICE_DISABLED。Graph:contactFolders 不列默认文件夹;delta 按文件夹;无 UID 查找(重试会重复)、无分组、无删照片
