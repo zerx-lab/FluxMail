@@ -9,6 +9,7 @@
 //! (tokens, theme, chrome and styled controls), [`pages`] (independent
 //! context-driven feature modules), and [`bridge`] (`#[native_module]` exports).
 
+mod app_menu;
 mod attachment_actions;
 mod attachment_preview;
 mod attachment_search;

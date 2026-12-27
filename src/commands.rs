@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use nsh_core::{
     desktop::CloseReason,
-    prelude::{SharedString, Stored, cleanup, is_desktop, stored},
+    prelude::{SharedString, Signal, Stored, cleanup, is_desktop, signal, stored, untracked},
 };
 
 use crate::{
@@ -289,6 +289,29 @@ pub(crate) struct ListTarget {
     pub(crate) triage: TriageTarget,
 }
 
+/// Tells what tracks the targets that one came or went: the stores holding
+/// them are not reactive, and the menu bar follows them.
+#[derive(Clone, Copy)]
+struct Changes(Signal<u32>);
+
+impl Changes {
+    fn new() -> Self {
+        Self(signal(0))
+    }
+
+    fn track(self) {
+        let _ = self.0.try_get();
+    }
+
+    fn notify(self) {
+        untracked(|| {
+            if let Some(count) = self.0.try_get() {
+                self.0.try_set(count.wrapping_add(1));
+            }
+        });
+    }
+}
+
 /// The mail the commands act on. The list and every reader name themselves
 /// here while they live, and the one in front takes the command.
 #[derive(Clone, Copy)]
@@ -296,6 +319,7 @@ pub(crate) struct MailTargets {
     readers: Stored<Vec<(u64, MessageTarget)>>,
     list: Stored<Option<ListTarget>>,
     next: Stored<u64>,
+    changes: Changes,
 }
 
 impl MailTargets {
@@ -304,6 +328,7 @@ impl MailTargets {
             readers: stored(Vec::new()),
             list: stored(None),
             next: stored(0),
+            changes: Changes::new(),
         }
     }
 
@@ -314,21 +339,26 @@ impl MailTargets {
             *next
         });
         self.readers.with(|readers| readers.push((id, target)));
+        self.changes.notify();
         cleanup(move || {
             self.readers
                 .try_with(|readers| readers.retain(|(known, _)| *known != id));
+            self.changes.notify();
         });
     }
 
     /// Names the list for as long as the current owner lives.
     pub(crate) fn set_list(self, target: ListTarget) {
         self.list.replace(Some(target));
+        self.changes.notify();
         cleanup(move || {
             self.list.try_with(|list| *list = None);
+            self.changes.notify();
         });
     }
 
     fn reader(self) -> Option<MessageTarget> {
+        self.changes.track();
         self.readers
             .get()
             .into_iter()
@@ -338,6 +368,7 @@ impl MailTargets {
     }
 
     fn list(self) -> Option<ListTarget> {
+        self.changes.track();
         self.list.get().filter(|target| (target.in_front)())
     }
 
@@ -367,7 +398,10 @@ impl MailTargets {
 /// The split a page shows, whose pane in focus `⌘W` / `Ctrl+W` closes
 /// before the tab or the window: the page names it while it shows.
 #[derive(Clone, Copy)]
-pub(crate) struct Panes(Stored<Option<PaneTarget>>);
+pub(crate) struct Panes {
+    target: Stored<Option<PaneTarget>>,
+    changes: Changes,
+}
 
 #[derive(Clone)]
 struct PaneTarget {
@@ -377,27 +411,33 @@ struct PaneTarget {
 
 impl Panes {
     pub(crate) fn new() -> Self {
-        Self(stored(None))
+        Self {
+            target: stored(None),
+            changes: Changes::new(),
+        }
     }
 
     /// While the current owner lives, [`Command::ClosePane`] runs `close`
     /// whenever `closable` holds.
     pub(crate) fn target(self, closable: impl Fn() -> bool + 'static, close: impl Fn() + 'static) {
-        self.0.replace(Some(PaneTarget {
+        self.target.replace(Some(PaneTarget {
             closable: Rc::new(closable),
             close: Rc::new(close),
         }));
+        self.changes.notify();
         cleanup(move || {
-            self.0.try_with(|target| *target = None);
+            self.target.try_with(|target| *target = None);
+            self.changes.notify();
         });
     }
 
     fn closable(self) -> bool {
-        self.0.get().is_some_and(|target| (target.closable)())
+        self.changes.track();
+        self.target.get().is_some_and(|target| (target.closable)())
     }
 
     fn close(self) {
-        if let Some(target) = self.0.get() {
+        if let Some(target) = self.target.get() {
             (target.close)();
         }
     }
@@ -599,6 +639,13 @@ impl Command {
                 .and_then(|cmd| cmd.shortcut);
         }
         None
+    }
+
+    /// Whether its keys are left to a text field that has the focus: typing
+    /// is about the text, never about the message behind it.
+    pub(crate) fn skips_typing(self) -> bool {
+        matches!(self, Command::Message(action) if action.changes_message())
+            || matches!(self, Command::Triage(_))
     }
 
     /// Whether it acts on the page under an open dialog, which then keeps

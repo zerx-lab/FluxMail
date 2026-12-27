@@ -21,6 +21,7 @@ use super::{
     welcome::welcome_panel_surface,
 };
 use crate::{
+    app_menu,
     commands::{Context, MailTargets, Panes},
     extensions::{
         ActivityPlacement, ExtensionId, Extensions, SlotId, SurfaceId, ensure_extensions,
@@ -67,13 +68,15 @@ fn workbench_view() -> impl IntoElement {
     provide_context(cx.mail);
     provide_planner();
     let shell = ui::appearance::shell();
-    bind_command_keys(cx, move || nav.active() == Tab::Contacts);
     // The attachments, a draft or an extension fill the whole sheet.
     let has_sidebar = computed(move || match nav.active() {
         Tab::Mail => store.has_accounts(),
         Tab::Calendar | Tab::Contacts | Tab::Settings => true,
         Tab::Attachments | Tab::MailPage(_) | Tab::Compose(_) | Tab::Extension(_) => false,
     });
+    // Before the commands' keys: see `app_menu::install`.
+    app_menu::install(cx, has_sidebar);
+    bind_command_keys(cx, move || nav.active() == Tab::Contacts);
     let rail_tools = view()
         .items_center()
         .gap_1()
