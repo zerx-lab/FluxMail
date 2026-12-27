@@ -11,7 +11,7 @@ use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, P
 use super::{archive, export, structure, sync};
 use crate::driver::{Reply, Request, StructureOf, Structures, keep_body, text_of};
 use crate::engine::keys;
-use crate::shared::Ctx;
+use crate::shared::{Ctx, Locked};
 use crate::{
     BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind,
     RemoteMessage, Storage, StoredMailbox, ThreadLinks, Uid, parse,
@@ -830,7 +830,9 @@ fn store_hits(
     let mut storage = ctx.lock()?;
     found.extend(storage.summaries(&known_ids)?);
     if !fetched.is_empty() {
+        let uids = arrived_since(stored, &fetched);
         let inserted = storage.insert_messages(mailbox, fetched)?;
+        note_ahead(ctx, &storage, stored, &uids)?;
         let announced: Vec<MessageSummary> = inserted
             .added
             .iter()
@@ -842,6 +844,41 @@ fn store_hits(
         }
         found.extend(inserted.added);
     }
+    Ok(())
+}
+
+/// The uids of those of `fetched` that arrived after what the last sync of
+/// `stored` read. A mailbox never synced has no news.
+fn arrived_since(stored: &StoredMailbox, fetched: &[NewMessage]) -> Vec<Uid> {
+    let Some(status) = stored.status else {
+        return Vec::new();
+    };
+    let from = status.uid_next.unwrap_or(1);
+    fetched
+        .iter()
+        .map(|message| message.uid)
+        .filter(|&uid| uid >= from)
+        .collect()
+}
+
+/// Notes the messages just stored at `uids` of `stored`, which the round that
+/// reads them is to treat as news all the same.
+fn note_ahead(
+    ctx: &Ctx<'_>,
+    storage: &Locked<'_>,
+    stored: &StoredMailbox,
+    uids: &[Uid],
+) -> Result<(), Error> {
+    let (Some(&lowest), Some(&highest)) = (uids.iter().min(), uids.iter().max()) else {
+        return Ok(());
+    };
+    let noted: Vec<(MessageId, u64)> = storage
+        .refs_in(stored.mailbox.id, lowest..=highest)?
+        .into_iter()
+        .filter(|message| uids.contains(&message.uid))
+        .map(|message| (message.id, u64::from(message.uid)))
+        .collect();
+    ctx.signals.ahead.note_numbered(stored.mailbox.id, noted);
     Ok(())
 }
 
@@ -950,8 +987,10 @@ fn thread(
             .iter()
             .map(parse::envelope)
             .collect();
+        let uids = arrived_since(&stored, &fetched);
         let mut storage = ctx.lock()?;
         let inserted = storage.insert_messages(mailbox, fetched)?;
+        note_ahead(ctx, &storage, &stored, &uids)?;
         let announced: Vec<MessageSummary> = inserted
             .added
             .into_iter()

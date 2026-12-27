@@ -282,7 +282,7 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    fn is_historical(&self, uid: &str) -> bool {
+    pub(super) fn is_historical(&self, uid: &str) -> bool {
         self.history
             .as_ref()
             .is_some_and(|(_, history)| history.is_historical(uid))
@@ -387,7 +387,7 @@ impl Transaction<'_> {
         let raw = self.session.retrieve(entry.number)?;
         let listing = parse::listing(&raw);
         let text = message_text(&raw);
-        let (news, admission) = self.store(
+        self.take_in(
             ctx,
             inbox,
             Download {
@@ -397,7 +397,20 @@ impl Transaction<'_> {
                 text,
             },
             announce,
-        )?;
+        )
+    }
+
+    /// Stores a downloaded message and, when it is one to `announce` (it
+    /// arrived, rather than being read back from the history), screens it,
+    /// notes it for the rules and announces it.
+    pub(super) fn take_in(
+        &mut self,
+        ctx: &Ctx<'_>,
+        inbox: MailboxId,
+        download: Download,
+        announce: bool,
+    ) -> Result<(), Error> {
+        let (news, admission) = self.store(ctx, inbox, download, announce)?;
         if announce {
             let mut storage = ctx.lock()?;
             let news = senders::settle(ctx.shared, &mut storage, ctx.account, admission, news);
@@ -412,7 +425,7 @@ impl Transaction<'_> {
     /// Stores a downloaded message in the inbox. Returns the ids of the
     /// unread messages that were stored (none when it was stored before),
     /// and, for one that `arrived` just now, what its sender made of it.
-    pub(super) fn store(
+    fn store(
         &mut self,
         ctx: &Ctx<'_>,
         inbox: MailboxId,

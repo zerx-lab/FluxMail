@@ -3,11 +3,13 @@ use fluxmail_proto::{AccountId, Mailbox, MailboxRole, MessageId, MessageSummary}
 
 use super::super::prefetch::{self, BATCH, PASS};
 use super::super::serve;
+use fluxmail_proto::SearchCriteria;
+
 use super::*;
 use crate::driver::{Archived, Request};
 use crate::shared::{Shared, Signals};
 use crate::testing::{Call, Fixture, PASSWORD, imap_settings, manual_sync, person, seen, unseen};
-use crate::{Connector, Credential, EngineOptions, Login, Storage};
+use crate::{Connector, Credential, EngineOptions, Login, Storage, ThreadLinks};
 
 /// An account and its server, synced by hand: no worker thread, no timing.
 struct Rig {
@@ -1736,6 +1738,74 @@ fn a_message_stored_ahead_of_the_sync_hides_neither_earlier_nor_later_mail() {
         assert_eq!(rig.signals.take_arrivals(), [later]);
         assert_eq!(rig.status_of("INBOX").uid_next, Some(6));
     }
+}
+
+#[test]
+fn mail_a_conversation_read_before_the_sync_is_still_news() {
+    for condstore in [false, true] {
+        let mut rig = settled(false, condstore);
+        rig.fx.server.deliver_raw(
+            "INBOX",
+            b"Message-ID: <reply@example.test>\r\n\
+              Date: Mon, 01 Dec 2025 10:03:00 +0000\r\n\
+              From: Sender <sender@example.org>\r\n\
+              Subject: reply\r\n\r\nBody\r\n",
+            unseen(),
+        );
+        let links = vec![ThreadLinks {
+            message_id: Some("reply@example.test".to_owned()),
+            ..ThreadLinks::default()
+        }];
+        let ctx = Ctx {
+            shared: &rig.shared,
+            account: rig.account,
+            signals: &rig.signals,
+        };
+        serve::answer(rig.session.as_mut(), &ctx, &Request::Thread { links }).unwrap();
+        assert_eq!(rig.subjects("INBOX"), ["reply", "m2", "m1"]);
+        assert!(rig.news().is_empty(), "the sync tells of it");
+        // A new connection knows nothing of what the old one did.
+        rig.progress = Progress::default();
+
+        rig.sync().unwrap();
+
+        assert_eq!(rig.news(), ["reply"]);
+        let reply = rig.message("INBOX", "reply").id;
+        assert_eq!(rig.signals.take_arrivals(), [reply]);
+
+        rig.fx.server.deliver("INBOX", "later", unseen());
+        rig.sync().unwrap();
+        assert_eq!(rig.news(), ["later"], "nothing is news twice");
+    }
+}
+
+#[test]
+fn a_sync_forgets_the_mail_read_ahead_of_it_that_is_gone_by_then() {
+    let mut rig = settled(false, false);
+    let gone = rig.fx.server.deliver("INBOX", "gone", unseen());
+    let inbox = rig.mailbox("INBOX").id;
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    let request = Request::Search {
+        mailboxes: vec![inbox],
+        criteria: SearchCriteria {
+            subject: Some("gone".to_owned()),
+            ..SearchCriteria::default()
+        },
+        limit: 10,
+    };
+    serve::answer(rig.session.as_mut(), &ctx, &request).unwrap();
+    assert!(rig.signals.ahead.holds(inbox));
+    rig.fx.server.expunge("INBOX", gone);
+    rig.fx.server.deliver("INBOX", "kept", unseen());
+
+    rig.sync().unwrap();
+
+    assert!(!rig.signals.ahead.holds(inbox));
+    assert_eq!(rig.news(), ["kept"]);
 }
 
 #[test]

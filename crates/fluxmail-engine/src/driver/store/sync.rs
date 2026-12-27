@@ -357,6 +357,8 @@ impl Round<'_, '_, '_> {
                 .or(current.sync_state.as_deref());
             let fresh = state.is_none();
             let catching_up = reset.as_ref().is_some_and(|reset| reset.catching_up);
+            let ahead = &self.ctx.signals.ahead;
+            ahead.sync_began(mailbox, self.ctx.shared.clock.now());
             let response = self.driver.session.changes(&stored.remote, state, limit);
             let Some(delta) = self.accept(response)? else {
                 return Ok(ControlFlow::Continue(()));
@@ -398,6 +400,8 @@ impl Round<'_, '_, '_> {
             {
                 if let Some(error) = page_error {
                     self.accept::<()>(Err(error))?;
+                } else {
+                    ahead.sync_finished(mailbox, false);
                 }
                 return Ok(ControlFlow::Continue(()));
             }
@@ -441,6 +445,7 @@ impl Round<'_, '_, '_> {
                 return Ok(ControlFlow::Continue(()));
             }
             if !more {
+                ahead.sync_finished(mailbox, true);
                 return Ok(ControlFlow::Continue(()));
             }
         }
@@ -645,7 +650,8 @@ fn folder_path(
 /// unread mail that arrived in it is news (the folder was synced before),
 /// which, for an inbox, is screened for junk and noted for the rules the
 /// engine runs itself, and, for a folder that announces its new mail,
-/// announced.
+/// announced. That holds for one a request stored ahead of the delta as well
+/// ([`Signals::ahead`]).
 fn apply_delta(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
@@ -687,15 +693,23 @@ fn apply_delta(
         }
         announce_removals(storage, removed);
     }
-    let news = news.filter(|_| !added.is_empty());
-    if news.is_some() {
+    let news = news.filter(|(_, signals)| !added.is_empty() || signals.ahead.holds(mailbox));
+    if let Some((_, signals)) = news {
         let arrived: HashSet<MessageId> = storage
             .refs_by_remote(mailbox, &delta.arrived)?
             .into_iter()
             .map(|item| item.id)
             .collect();
+        let early = signals.ahead.take(mailbox, |id, _| arrived.contains(&id));
         fresh.retain(|id| arrived.contains(id));
         added.retain(|id| arrived.contains(id));
+        if !early.is_empty() {
+            let rows = storage.summaries(&early)?;
+            fresh.extend(unread(&rows));
+            added.extend(early);
+            updated.retain(|row| !added.contains(&row.id));
+            updated.extend(rows);
+        }
     } else {
         added.clear();
     }

@@ -1175,6 +1175,7 @@ impl Round<'_> {
         }
         self.touched = true;
         self.progress.unanswered.remove(&id);
+        self.ctx.signals.ahead.forget(id);
         if stored.uid_validity.is_none()
             && storage.lowest_uid(id)?.is_none()
             && storage.initialize_mailbox_uid_validity(id, selected.uid_validity)?
@@ -1291,7 +1292,8 @@ impl Round<'_> {
     /// those without a change of their own pending. Messages stored now are
     /// current already. Unread arrivals from `new_from` on are noted for the
     /// rules and, when the mailbox `announces` its new mail, announced: only
-    /// those not stored before, so a message read again is not news again,
+    /// those not stored before, or stored ahead of this round by a search or
+    /// a conversation, so a message read again is not news again,
     /// nor is one this account moved, copied or imported there itself.
     /// `history_from` is where a first window starts.
     fn apply(
@@ -1318,15 +1320,27 @@ impl Round<'_> {
         }
         if !arrived.is_empty() {
             let own = self.placed_here(&storage, mailbox, &arrived)?;
+            // Those a request stored before this round read them. Sessions
+            // return envelopes in UID order.
+            let mut early = self.ctx.signals.ahead.take(mailbox, |_, noted| {
+                arrived
+                    .binary_search_by_key(&noted, |message| u64::from(message.uid))
+                    .is_ok()
+            });
             let mut inserted = storage.insert_arrivals(mailbox, arrived, &own.copied)?;
             let landed: HashSet<MessageId> = match new_from {
-                Some(from) if !inserted.added.is_empty() => {
-                    let landed = storage
+                Some(from) if !inserted.added.is_empty() || !early.is_empty() => {
+                    let landed: HashSet<MessageId> = storage
                         .refs_in(mailbox, from..=Uid::MAX)?
                         .into_iter()
                         .filter(|stored| !own.placed.contains(&stored.uid))
                         .map(|stored| stored.id)
-                        .collect::<HashSet<_>>();
+                        .collect();
+                    early.retain(|id| landed.contains(id));
+                    if !early.is_empty() {
+                        inserted.rethreaded.retain(|row| !early.contains(&row.id));
+                        inserted.added.extend(storage.summaries(&early)?);
+                    }
                     inserted
                         .added
                         .iter()
@@ -1399,6 +1413,13 @@ impl Round<'_> {
             self.touched |= storage.set_mailbox_has_older(mailbox, from > 1)?;
         }
         if let Some(recorded) = recorded {
+            // What was noted below it and not read is gone from the server.
+            if let Some(uid_next) = recorded.uid_next {
+                self.ctx
+                    .signals
+                    .ahead
+                    .drop_below(mailbox, u64::from(uid_next));
+            }
             self.touched |= storage.set_mailbox_status(mailbox, recorded)?;
             ops::recount(&mut *storage, self.ctx.account, mailbox)?;
         }

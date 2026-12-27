@@ -13,6 +13,7 @@ use fluxmail_proto::{
 
 use super::replay::EXPUNGE_BATCH;
 use super::*;
+use crate::Clock as _;
 use crate::ops::Origin;
 use crate::shared::Shared;
 use crate::testing::{Fixture, manual_sync};
@@ -5690,6 +5691,157 @@ fn older_mail_that_changed_is_stored_without_being_news() {
     assert_eq!(rig.signals.take_arrivals(), [new]);
     // Stored all the same.
     rig.message(inbox, "old");
+}
+
+#[test]
+fn new_mail_a_search_stored_before_its_delta_is_still_news() {
+    let rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        subject: Some("match".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let now = rig.fixture.clock.now();
+    let old = item("old", now - 86_400);
+    let new = item("new", now);
+    // A delta that calls both arrived: a server may say so of mail that was
+    // moved away and back.
+    let next = delta(vec![old.clone(), new.clone()], "s2", false, false);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", now - 60)], "s1", false, false),
+        ),
+        Action::Search("in", criteria.clone(), vec![new.clone(), old]),
+        Action::Delta("in", Some("s1"), next),
+        Action::Delta("in", Some("s2"), delta(vec![new], "s3", false, false)),
+    ]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    driver
+        .sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let events = rig.shared.subscribe();
+    let request = Request::Search {
+        mailboxes: vec![inbox],
+        criteria,
+        limit: 10,
+    };
+    driver.serve(&ctx, &request).unwrap();
+    let new = rig.message(inbox, "new");
+    let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(news(&drain()).is_empty(), "the sync tells of it");
+
+    // A new connection has to tell of it all the same.
+    drop(driver);
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+
+    assert_eq!(news(&drain()), [(rig.account, vec![new])]);
+    assert_eq!(rig.signals.take_arrivals(), [new]);
+
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+
+    script.assert_done();
+    assert!(news(&drain()).is_empty(), "nothing is news twice");
+    assert!(rig.signals.take_arrivals().is_empty());
+}
+
+#[test]
+fn older_mail_a_request_loaded_is_not_news_when_a_delta_lists_it() {
+    let rig = Rig::new(Placement::Direct);
+    let now = rig.fixture.clock.now();
+    let mut read = item("old", now - 86_400);
+    read.flags.seen = true;
+    // A JMAP server without `queryChanges` calls a message whose flags alone
+    // changed arrived while the engine is to say whether it holds it.
+    let unread = item("old", now - 86_400);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", now - 60)], "s1", false, false),
+        ),
+        Action::Older("in", "first", vec![read]),
+        Action::Delta("in", Some("s1"), delta(vec![unread], "s2", false, false)),
+    ]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    driver
+        .sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let request = Request::Older {
+        mailbox: inbox,
+        count: 1,
+    };
+    driver.serve(&ctx, &request).unwrap();
+    let events = rig.shared.subscribe();
+
+    driver
+        .sync(&ctx, &Scope::Only(vec![inbox]), &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+
+    script.assert_done();
+    let round: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(news(&round).is_empty());
+    assert!(rig.signals.take_arrivals().is_empty());
+}
+
+#[test]
+fn a_delta_forgets_the_mail_a_request_stored_that_it_did_not_report() {
+    let rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        subject: Some("match".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let now = rig.fixture.clock.now();
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", now - 60)], "s1", false, false),
+        ),
+        Action::Search("in", criteria.clone(), vec![item("found", now)]),
+        Action::Delta("in", Some("s1"), delta(vec![], "s2", false, false)),
+        // Moved out and back between two rounds: news to nobody.
+        Action::Delta(
+            "in",
+            Some("s2"),
+            delta(vec![item("found", now)], "s3", false, false),
+        ),
+    ]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    driver
+        .sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let request = Request::Search {
+        mailboxes: vec![inbox],
+        criteria,
+        limit: 10,
+    };
+    driver.serve(&ctx, &request).unwrap();
+    let events = rig.shared.subscribe();
+
+    for _ in 0..2 {
+        driver
+            .sync(&ctx, &Scope::Only(vec![inbox]), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+    }
+
+    script.assert_done();
+    let rounds: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(news(&rounds).is_empty());
+    assert!(rig.signals.take_arrivals().is_empty());
 }
 
 /// A Gmail account whose message `mail` has the labels Work and Work/Sub.

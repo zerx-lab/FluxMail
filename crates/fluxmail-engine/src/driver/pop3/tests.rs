@@ -523,6 +523,45 @@ fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
 }
 
 #[test]
+fn new_mail_a_search_downloads_is_still_announced_and_old_mail_is_not() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
+    for uid in ["old-match", "seen"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.sync().unwrap();
+    let events = rig.shared.subscribe();
+    rig.fake.deliver("new-match", "new-match");
+    let inbox = rig.inbox();
+    rig.serve(&Request::Search {
+        mailboxes: vec![inbox],
+        criteria: SearchCriteria {
+            subject: Some("match".to_owned()),
+            ..SearchCriteria::default()
+        },
+        limit: 10,
+    })
+    .unwrap();
+    assert_eq!(rig.downloaded().len(), 3);
+    let announced: Vec<MessageId> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::NewMail { messages, .. } => Some(messages),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let subjects: Vec<String> = rig
+        .shared
+        .lock()
+        .unwrap()
+        .summaries(&announced)
+        .unwrap()
+        .into_iter()
+        .map(|summary| summary.subject)
+        .collect();
+    assert_eq!(subjects, ["new-match"]);
+}
+
+#[test]
 fn a_refused_first_page_message_is_retried_without_announcing_old_mail() {
     let mut rig = Rig::new(Pop3Retention::Keep, 2);
     let events = rig.shared.subscribe();

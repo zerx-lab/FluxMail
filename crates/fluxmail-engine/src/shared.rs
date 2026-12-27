@@ -27,6 +27,8 @@ use crate::{
     Services, SieveConnector, Storage, StoreConnector, Submitter, UnsubscribeHttp, worker,
 };
 
+mod ahead;
+
 struct StorageState {
     store: Box<dyn Storage>,
     /// Last observed source revision, initialized on first mutable access.
@@ -230,6 +232,8 @@ pub(crate) struct Signals {
     /// The messages that arrived in an inbox whose rules the engine runs
     /// itself and have not been through them yet.
     arrivals: Mutex<Vec<MessageId>>,
+    /// Mail requests stored that no sync has told of yet.
+    pub(crate) ahead: ahead::Ahead,
     /// The account's IDLE listener, while it has one.
     idler: Mutex<Option<Arc<IdleStop>>>,
     session_interrupt: Mutex<Option<Arc<dyn crate::Interrupt>>>,
