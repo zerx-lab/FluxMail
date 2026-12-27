@@ -12,6 +12,7 @@ mod files;
 mod keychain;
 mod network;
 mod oauth;
+pub mod quarantine;
 mod unsubscribe;
 
 use std::{path::Path, sync::Arc};

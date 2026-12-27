@@ -831,7 +831,8 @@ fn place_row(store: Store, place: String) -> impl IntoElement {
 /// first, a dangerous one never opens.
 fn open_link(store: Store, link: String) {
     store.run_operation(async move {
-        let url = match inspect_link(&link, &link, None) {
+        // The person sees the address itself, which no other text disguises.
+        let url = match inspect_link(&link, "", None) {
             LinkDecision::Open(url) => url,
             LinkDecision::Confirm { url, .. } => {
                 let sure = ui::confirm_text(

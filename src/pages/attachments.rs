@@ -16,7 +16,7 @@ use nsh_core::prelude::*;
 
 use self::{
     band::Band,
-    catalog::PAGE,
+    catalog::{Holder, Opening, PAGE},
     model::{Display, Question, Selection, counterpart},
     older::Older,
 };
@@ -177,10 +177,13 @@ struct Center {
     older: Option<Older>,
     /// An archived message being stored, as its row names it. The list is
     /// not read again before its files are in its place.
-    opening: Signal<Option<MessageId>>,
+    opening: Opening,
     transfer: Transfer,
     retention: retention::Retention,
     account: Memo<Option<AccountId>>,
+    /// The page's: work a row or its menu starts ends with the page, not with
+    /// them.
+    owner: Owner,
 }
 
 impl Center {
@@ -248,7 +251,7 @@ impl Center {
     /// Stores the message of an archived row, then does `wanted` with it.
     fn fetch(self, id: ArchivedId, wanted: Action) {
         let old = id.stand_in();
-        if self.opening.get_untracked().is_some() {
+        if !untracked(|| self.opening.idle()) {
             return;
         }
         let Some((files, targets)) = self.display.with_untracked(|d| {
@@ -261,8 +264,10 @@ impl Center {
         }) else {
             return;
         };
-        self.opening.set(Some(old));
-        spawn(async move {
+        let holder = Holder::fresh();
+        self.opening.hold(holder, old);
+        let question = self.display.with_untracked(|d| d.question.clone());
+        let work = async move {
             let opened = self.store.open_archived(id).await;
             let report = |message| self.store.report("notifications.attachment", message);
             let hit = match opened {
@@ -270,21 +275,27 @@ impl Center {
                 Ok(None) => {
                     report(crate::store::Message::Label("attachments.older.gone"));
                     self.change_rows(|d| d.remove(&[old]));
-                    self.opening.set(None);
+                    self.opening.release(holder);
                     self.dirty.set(true);
                     return;
                 }
                 Err(_) => {
                     report(crate::store::Message::MailOperation);
-                    self.opening.set(None);
+                    self.opening.release(holder);
                     return;
                 }
             };
             let (new, generation) = (hit.group.message.id, hit.generation);
             let stored: Rc<[_]> = hit.group.attachments.clone().into();
             self.change_rows(|d| d.adopt(old, hit));
-            self.opening.set(None);
+            self.opening.release(holder);
             self.dirty.set(true);
+            // Nothing opens over a search the person has since changed.
+            if matches!(wanted, Action::Original(_) | Action::Preview(..))
+                && self.display.with_untracked(|d| d.question != question)
+            {
+                return;
+            }
             let find = |part: &PartId| {
                 let index = files.iter().position(|file| file.part == *part)?;
                 counterpart(&files, index, &stored)
@@ -319,7 +330,8 @@ impl Center {
                 }
                 _ => {}
             }
-        });
+        };
+        self.owner.run(|| spawn(work));
     }
 
     fn save(self, id: MessageId, part: Option<PartId>) {
@@ -389,7 +401,8 @@ impl Center {
                 });
             }
             Action::Save(id, part) => self.save(id, part),
-            Action::SaveSelected => self.actions.save_gathered(self.gather()),
+            // Runs on past the page, and only the engine's end drops it.
+            Action::SaveSelected => self.actions.save_gathered(self.gather(Holder::fresh())),
             Action::CancelSave => self.store.stop_attachment_batch(),
             Action::SendSelected => self.pending.set(Some(Pending::Send)),
             Action::RetainSelected => self.pending.set(Some(Pending::Retain(true))),
@@ -545,7 +558,8 @@ fn center(
         gone: signal_with(None, SignalEquals::Never),
         opened: stored(None),
         older,
-        opening: signal(None),
+        opening: Opening::new(),
+        owner: Owner::current(),
     };
     // Include membership even in the unified view: account removal must
     // cancel both requests and clear all displayed names immediately.
@@ -696,7 +710,7 @@ fn center(
         if center.dirty.get()
             && !results.loading()
             && !center.retention.busy()
-            && center.opening.get().is_none()
+            && center.opening.idle()
         {
             center.load_results(false);
         }
@@ -729,29 +743,34 @@ fn center(
     });
     let _pending = resource(
         move || Some((center.pending.get()?, question.get().ok()?)),
-        move |(operation, question), _| async move {
-            center.select_failed.set(false);
-            let result = match operation {
-                Pending::Select => center.select_matches(question).await,
-                Pending::Send | Pending::Retain(_) => {
-                    // Unlike saving, never send or retain a partial selection
-                    // without letting the user confirm the surviving files.
-                    match center.gather().await {
-                        Some((files, 0)) if !files.is_empty() => {
-                            if let Pending::Retain(keep) = operation {
-                                center.retention.start(files, keep);
-                            } else {
-                                center.transfer.start(files);
+        move |(operation, question), _| {
+            // Another operation, or the page's end, drops a gathering under way.
+            let holder = Holder::fresh();
+            cleanup(move || center.opening.release(holder));
+            async move {
+                center.select_failed.set(false);
+                let result = match operation {
+                    Pending::Select => center.select_matches(question).await,
+                    Pending::Send | Pending::Retain(_) => {
+                        // Unlike saving, never send or retain a partial selection
+                        // without letting the user confirm the surviving files.
+                        match center.gather(holder).await {
+                            Some((files, 0)) if !files.is_empty() => {
+                                if let Pending::Retain(keep) = operation {
+                                    center.retention.start(files, keep);
+                                } else {
+                                    center.transfer.start(files);
+                                }
+                                Ok(())
                             }
-                            Ok(())
+                            _ => Err(()),
                         }
-                        _ => Err(()),
                     }
-                }
-            };
-            center.select_failed.set(result.is_err());
-            center.pending.set(None);
-            result
+                };
+                center.select_failed.set(result.is_err());
+                center.pending.set(None);
+                result
+            }
         },
     );
     effect(move || {
@@ -1009,7 +1028,7 @@ fn center(
                         move |id, part| {
                             actions.busy(id, part)
                                 || center.retention.busy()
-                                || center.opening.get() == Some(id)
+                                || center.opening.holds(id)
                         },
                         act,
                     )

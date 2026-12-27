@@ -15,9 +15,15 @@
 //! - Filenames are sanitized against path traversal and RTLO extension
 //!   spoofing, and executable file types are flagged.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use fluxmail_proto::Attachment;
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+use crate::recipient::recipient_address;
 
 /// The custom WebView URL scheme serving inline `cid:` MIME parts from the
 /// store without exposing local files or encoding `data:` URIs.
@@ -198,6 +204,8 @@ pub(crate) enum BridgeMessage {
     },
     Link {
         href: String,
+        /// What the link shows and, on a line of its own where that differs,
+        /// all the text its source holds. A claim in either counts.
         text: String,
     },
     Hover(Option<String>),
@@ -252,7 +260,8 @@ pub(crate) fn reader_bridge(touch: bool, motion_ms: f32) -> String {
 }
 
 const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MOTION) {
-  if (window.__fluxmailBridge) return;
+  // Not merely truthy: an element with this `id` answers to the name too.
+  if (window.__fluxmailBridge === true) return;
   window.__fluxmailBridge = true;
   function post(payload) {
     try {
@@ -616,7 +625,14 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MOTION) {
       e.preventDefault();
       e.stopPropagation();
       if (href && !href.startsWith('#')) {
-        post({ type: 'link', href: href, text: (target.textContent || '').trim() });
+        // What the link shows, and all it holds: the sender can hide parts
+        // from the one, and lay parts out apart in the other.
+        post({
+          type: 'link',
+          href: href,
+          text: (target.innerText || '').trim(),
+          content: (target.textContent || '').trim()
+        });
       }
     }
   }, true);
@@ -689,11 +705,25 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
         }
         "link" => {
             let href = value.get("href")?.as_str()?.to_owned();
-            let text = value
-                .get("text")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let field = |key: &str| {
+                value
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+            };
+            let (shown, content) = (field("text"), field("content"));
+            // Blocks laid out apart may have no space between them in the
+            // source, which runs the words at their edges together
+            // (`today.Shop`). Only a label that is one word there counts.
+            let several = !shown.is_empty()
+                && content
+                    .trim_matches(|ch: char| ch.is_whitespace() || is_unseen(ch))
+                    .contains(char::is_whitespace);
+            let text = if content.is_empty() || content == shown || several {
+                shown.to_owned()
+            } else {
+                format!("{shown}\n{content}")
+            };
             Some(BridgeMessage::Link { href, text })
         }
         "hover" => {
@@ -738,8 +768,9 @@ fn link_destination(href: &str) -> Option<String> {
     if let Some(number) = phone_number(href) {
         return Some(format!("tel:{number}"));
     }
-    let url = url::Url::parse(href).ok()?;
-    (url.scheme() == "mailto" && !url.path().is_empty()).then(|| format!("mailto:{}", url.path()))
+    let recipients =
+        mailto_recipients(strip_prefix_ignore_ascii_case(trim_href(href), "mailto:")?)?;
+    (!recipients.is_empty()).then(|| format!("mailto:{recipients}"))
 }
 
 /// The web address of `href` as a browser reads it. `//host` takes HTTPS: a
@@ -812,6 +843,32 @@ fn is_stripped_invisible(ch: char) -> bool {
     )
 }
 
+/// Whether `ch` takes no room: Unicode's `Default_Ignorable_Code_Point`, which
+/// includes the joiners, marks and selectors that real text in other scripts
+/// needs and mail text therefore keeps.
+fn is_unseen(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
 /// Whether Windows takes `name` for a device, whatever its extension.
 fn is_windows_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
@@ -849,7 +906,13 @@ pub(crate) fn sanitize_filename(raw: Option<&str>, fallback: &str) -> SafeFileNa
             spoofed = true;
             continue;
         }
-        if ch.is_control() || is_stripped_invisible(ch) {
+        // Direction marks can still reorder how a name reads, but names in
+        // right-to-left scripts carry them honestly: dropped, not held against it.
+        // The zero width non-joiner spells words, so a name keeps it.
+        if ch.is_control()
+            || (ch != '\u{200C}' && is_stripped_invisible(ch))
+            || matches!(ch, '\u{061C}' | '\u{200E}' | '\u{200F}')
+        {
             continue;
         }
         if matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') {
@@ -897,7 +960,7 @@ pub(crate) fn inspect_link(
         if rest.trim().is_empty() {
             return LinkDecision::Blocked;
         }
-        return LinkDecision::Mailto(trimmed.to_owned());
+        return mailto_recipients(rest).map_or(LinkDecision::Blocked, LinkDecision::Mailto);
     }
     let mut warnings: Vec<LinkWarning> = sender.into_iter().collect();
     if let Some(number) = phone_number(trimmed) {
@@ -925,9 +988,7 @@ pub(crate) fn inspect_link(
         }
         _ => {}
     }
-    if let Some(claimed_host) = extract_claimed_host(display_text)
-        && !hosts_align(&claimed_host, host)
-    {
+    if claims_other_host(display_text, host) {
         warnings.push(LinkWarning::DisplayMismatch);
     }
     let url = String::from(url);
@@ -945,25 +1006,122 @@ fn web_host(url: &url::Url) -> Option<&str> {
         .filter(|host| !host.is_empty())
 }
 
-/// If the link's visible text looks like a URL or bare domain (e.g.
-/// `https://github.com/login` or `paypal.com`), returns its lowercased host.
-fn extract_claimed_host(display_text: &str) -> Option<String> {
-    let cleaned = clean_invisible_text(display_text);
-    let text = cleaned.trim();
-    if text.is_empty() || text.contains(char::is_whitespace) {
+/// The recipients of what follows `mailto:`: the addresses before the query and
+/// those of its `to` fields (RFC 6068), joined by commas. Nothing else is filled
+/// in, as the person did not see it: not even a display name, which could pose
+/// as the recipient. `None` when one is not an address.
+fn mailto_recipients(rest: &str) -> Option<String> {
+    let rest = rest.split('#').next().unwrap_or_default();
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let fields = query.split('&').filter_map(|field| {
+        let (name, value) = field.split_once('=')?;
+        decode_url_segment(name)
+            .eq_ignore_ascii_case("to")
+            .then_some(value)
+    });
+    let mut recipients = String::new();
+    // Split before decoding, so an encoded comma cannot make two recipients.
+    for part in std::iter::once(path)
+        .chain(fields)
+        .flat_map(|list| list.split([',', ';']))
+    {
+        let decoded = decode_url_segment(part);
+        if decoded.trim().is_empty() {
+            continue;
+        }
+        let address = match decoded.trim().strip_suffix('>') {
+            Some(named) => named.rsplit_once('<')?.1,
+            None => &decoded,
+        };
+        let address = recipient_address(address)?;
+        if !recipients.is_empty() {
+            recipients.push(',');
+        }
+        recipients.push_str(address.as_str());
+    }
+    Some(recipients)
+}
+
+/// Whether the link's visible text names a web address or a bare domain that is
+/// not `host`. Every one it names counts, as what surrounds one may be hidden
+/// from the reader.
+fn claims_other_host(display_text: &str, host: &str) -> bool {
+    // What draws nothing must not change what the text reads as.
+    let text: Cow<'_, str> = if display_text.contains(is_unseen) {
+        display_text.chars().filter(|&ch| !is_unseen(ch)).collect()
+    } else {
+        display_text.into()
+    };
+    let spelled = text.match_indices("://").filter_map(|(at, separator)| {
+        let scheme = text.get(..at)?.as_bytes();
+        let web = [b"http".as_slice(), b"https"].iter().any(|name| {
+            scheme
+                .len()
+                .checked_sub(name.len())
+                .and_then(|start| scheme.get(start..))
+                .is_some_and(|end| end.eq_ignore_ascii_case(name))
+        });
+        web.then(|| text.get(at + separator.len()..))
+            .flatten()
+            .and_then(spelled_host)
+    });
+    // Words also end at punctuation and symbols that need no space around them.
+    let alone = text.trim();
+    let bare = text
+        .split(|ch: char| ch.is_whitespace() || (!ch.is_ascii() && !is_host_char(ch)))
+        .filter_map(|word| bare_domain(word).filter(|name| word == alone || is_site_name(name)));
+    spelled
+        .chain(bare)
+        .any(|claimed| !hosts_align(&claimed, host))
+}
+
+/// Whether a host name can hold `ch`: a letter, mark or digit of any script,
+/// or `-`, `.` and `_`.
+fn is_host_char(ch: char) -> bool {
+    matches!(ch, '-' | '.' | '_')
+        || matches!(
+            ch.general_category_group(),
+            GeneralCategoryGroup::Letter
+                | GeneralCategoryGroup::Mark
+                | GeneralCategoryGroup::Number
+        )
+}
+
+/// The host that what follows `http(s)://` in a text names, as a browser would
+/// read it. `None` when no host follows, which claims nothing.
+fn spelled_host(after_scheme: &str) -> Option<String> {
+    let mut rest = after_scheme.trim_start_matches(['/', '\\']);
+    // Whatever stands before an `@` is a user name, not the host.
+    while let Some(after) = rest
+        .trim_start_matches(|ch: char| {
+            ch.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:%".contains(ch)
+        })
+        .strip_prefix('@')
+    {
+        rest = after;
+    }
+    let host = if rest.starts_with('[') {
+        rest.get(..=rest.find(']')?)?
+    } else {
+        rest.split(|ch| !is_host_char(ch))
+            .next()?
+            .trim_end_matches(['.', '-', '_'])
+    };
+    if host.is_empty() {
         return None;
     }
-    if ["https://", "http://"]
-        .iter()
-        .any(|scheme| strip_prefix_ignore_ascii_case(text, scheme).is_some())
-    {
-        // Text no browser could read as an address still claims to be one,
-        // which no destination matches.
-        let host = web_url(text).and_then(|url| web_host(&url).map(str::to_owned));
-        return Some(host.unwrap_or_else(|| text.to_owned()));
-    }
-    // Bare domain-like text such as `github.com/org/repo` or `account.google.com`.
-    let candidate = text.split(['/', '?', '#']).next().unwrap_or_default();
+    // A host no browser could read still claims to be one, which no
+    // destination matches.
+    let read =
+        web_url(&format!("https://{host}")).and_then(|url| web_host(&url).map(str::to_owned));
+    Some(read.unwrap_or_else(|| host.to_owned()))
+}
+
+/// The lowercased host of a word that reads as a domain without a scheme, such
+/// as `github.com/org/repo` or `(paypal.com).`.
+fn bare_domain(word: &str) -> Option<String> {
+    let word = word.trim_matches(|ch: char| !ch.is_alphanumeric());
+    let candidate = word.split(['/', '?', '#']).next().unwrap_or_default();
     let candidate = candidate.split(':').next().unwrap_or_default();
     if !candidate.contains('.') || candidate.contains('@') {
         return None;
@@ -988,6 +1146,23 @@ fn extract_claimed_host(display_text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Whether `name`, in the middle of a sentence, reads as a site rather than
+/// as a file, a product or code (`README.md`, `Node.js`, `System.in`): it is
+/// under a public suffix, and not under one better known for those unless it
+/// starts with `www.`.
+fn is_site_name(name: &str) -> bool {
+    const OTHER_ENDINGS: [&str; 18] = [
+        "ai", "am", "cc", "id", "in", "io", "md", "mov", "name", "pl", "ps", "py", "rs", "run",
+        "sh", "so", "tf", "zip",
+    ];
+    name != "asp.net"
+        && psl::suffix(name.as_bytes()).is_some_and(|suffix| suffix.is_known())
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| name.starts_with("www.") || !OTHER_ENDINGS.contains(&last))
 }
 
 /// Two hosts align when they are equal or one is a subdomain of the other
@@ -1845,32 +2020,112 @@ pub(crate) fn is_dangerous_attachment(attachment: &Attachment) -> bool {
     if safe.spoofed {
         return true;
     }
-    let Some(ext) = extension(Some(&safe.name)) else {
-        return false;
-    };
+    extension(Some(&safe.name)).is_some_and(|ext| is_dangerous_extension(&ext))
+}
+
+/// Whether a file with the lowercase extension `ext` runs, installs or mounts
+/// something when opened, or makes the system follow where it points. Opening
+/// one asks first; it is not refused, so script sources belong here too.
+pub(crate) fn is_dangerous_extension(ext: &str) -> bool {
     matches!(
-        ext.as_str(),
+        ext,
         "exe"
+            | "dll"
             | "bat"
             | "cmd"
             | "com"
             | "scr"
             | "msi"
+            | "msp"
+            | "msix"
+            | "appx"
             | "sh"
             | "command"
+            | "tool"
+            | "terminal"
             | "app"
             | "dmg"
             | "pkg"
+            | "mpkg"
+            | "scpt"
+            | "scptd"
+            | "applescript"
+            | "workflow"
+            | "action"
+            | "prefpane"
+            | "saver"
+            | "mobileconfig"
+            | "fileloc"
+            | "inetloc"
+            | "webloc"
+            | "desktop"
+            | "appimage"
+            | "deb"
+            | "rpm"
+            | "iso"
+            | "img"
+            | "vhd"
+            | "vhdx"
             | "js"
             | "jse"
             | "vbs"
             | "vbe"
+            | "wsf"
+            | "wsh"
             | "ps1"
+            | "psm1"
+            | "pyw"
+            | "pyz"
             | "jar"
+            | "jnlp"
             | "apk"
             | "hta"
+            | "chm"
             | "lnk"
+            | "url"
+            | "scf"
+            | "pif"
+            | "cpl"
+            | "msc"
             | "reg"
+            | "settingcontent-ms"
+            | "library-ms"
+            | "search-ms"
+            | "searchconnector-ms"
+            | "afploc"
+            | "ftploc"
+            | "vncloc"
+            | "sparseimage"
+            | "sparsebundle"
+            | "cdr"
+            | "toast"
+            | "shortcut"
+            | "caction"
+            | "rdp"
+            | "xll"
+            | "msu"
+            | "website"
+            | "pyc"
+            | "msixbundle"
+            | "appxbundle"
+            | "appinstaller"
+            | "application"
+            | "appref-ms"
+            | "wsc"
+            | "sct"
+            | "inf"
+            | "diagcab"
+            | "iqy"
+            | "slk"
+            | "run"
+            | "flatpakref"
+            | "py"
+            | "pl"
+            | "rb"
+            | "bash"
+            | "zsh"
+            | "csh"
+            | "ksh"
     )
 }
 
@@ -1929,7 +2184,7 @@ mod tests {
         );
         assert_eq!(
             inspect_link("mailto:support@example.org", "support", None),
-            LinkDecision::Mailto("mailto:support@example.org".to_owned())
+            LinkDecision::Mailto("support@example.org".to_owned())
         );
         assert_eq!(
             inspect_link("javascript:alert(1)", "click", None),
@@ -1959,6 +2214,185 @@ mod tests {
             panic!("expected confirm for IP host");
         };
         assert_eq!(warnings, vec![LinkWarning::IpAddressHost]);
+    }
+
+    #[test]
+    fn a_link_cannot_hide_which_address_its_text_claims() {
+        let warned = |text| {
+            matches!(
+                inspect_link("https://evil.example/", text, None),
+                LinkDecision::Confirm { warnings, .. }
+                    if warnings == [LinkWarning::DisplayMismatch]
+            )
+        };
+        // Words the reader never sees follow the address.
+        assert!(warned("https://paypal.com/login x"));
+        assert!(warned("Sign in at https://paypal.com."));
+        // So does a character that draws nothing inside it.
+        assert!(warned("pay\u{200D}pal.com"));
+        assert!(warned("paypal.com\u{2063}"));
+        assert_eq!(
+            inspect_link(
+                "https://example.org/a",
+                "Read https://example.org/a, then reply",
+                None
+            ),
+            LinkDecision::Open("https://example.org/a".to_owned())
+        );
+    }
+
+    /// Clicks a link to `href` as the bridge reports it, with the rendered and
+    /// the source text of its label.
+    fn click(href: &str, shown: &str, content: &str) -> LinkDecision {
+        let message = serde_json::json!({
+            "type": "link", "href": href, "text": shown, "content": content,
+        });
+        let Some(BridgeMessage::Link { href, text }) = parse_bridge_message(&message.to_string())
+        else {
+            panic!("expected a link message");
+        };
+        inspect_link(&href, &text, None)
+    }
+
+    #[test]
+    fn a_disguised_label_still_warns_that_it_names_another_address() {
+        let mut labels = vec![
+            // Laid out apart, one word in the source.
+            ("pay\npal.com", "paypal.com"),
+            ("paypal\n.com", "paypal.com"),
+            ("paypal\n.com", "paypal.com \u{200B}"),
+            ("Visit www.notion.so today", "Visit www.notion.so today"),
+            // Apart as laid out, run together in the source.
+            ("paypal.com\n1", "paypal.com1"),
+            ("paypal.com x", "paypal.com x"),
+            ("xhttps://paypal.com/login", "xhttps://paypal.com/login"),
+            (
+                "https://evil.example https://paypal.com",
+                "https://evil.example https://paypal.com",
+            ),
+        ];
+        for label in [
+            "(https://paypal.com)",
+            "登录：https://paypal.com",
+            "paypal.com.",
+            "🔒 paypal.com",
+            "请访问：paypal.com。",
+            "https://user@paypal.com/a",
+            "pay\u{E0100}pal.com",
+            "pay\u{206A}pal.com",
+            "pay\u{180B}pal.com",
+            "pay\u{17B4}pal.com",
+        ] {
+            labels.push((label, label));
+        }
+        for (shown, content) in labels {
+            let decision = click("https://evil.example/x", shown, content);
+            assert!(
+                matches!(
+                    &decision,
+                    LinkDecision::Confirm { warnings, .. }
+                        if warnings == &[LinkWarning::DisplayMismatch]
+                ),
+                "{shown:?} / {content:?}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_around_an_honest_address_does_not_warn() {
+        for label in [
+            "访问 https://example.org，谢谢",
+            "官网 https://example.org（中文）",
+            "See https://example.org”",
+            "See https://example.org's page",
+            "See https:// links",
+            "See https://… (https://example.org).",
+            "View in browser",
+            "fix: update README.md and src/main.rs (#12)",
+            "Node.js 24 is out",
+            "Bump socket.io from 4.7.1 to 4.7.2",
+            "Upgrade to ASP.NET Core 9",
+            "Fix System.in handling in foo.cc and main.tf",
+        ] {
+            assert_eq!(
+                click("https://example.org/", label, label),
+                LinkDecision::Open("https://example.org/".to_owned()),
+                "{label:?}"
+            );
+        }
+        // Two blocks with no space between them in the source.
+        assert_eq!(
+            click(
+                "https://example.org/",
+                "Ends today.\nShop now",
+                "Ends today.Shop now"
+            ),
+            LinkDecision::Open("https://example.org/".to_owned())
+        );
+        // An international name is one host, marks included, however far it
+        // runs into the punctuation after it.
+        for name in ["例子.中国", "हिन्दी.भारत"] {
+            let href = format!("https://{name}/");
+            let label = format!("https://{name}，欢迎");
+            let LinkDecision::Confirm { warnings, .. } = click(&href, &label, &label) else {
+                panic!("an international name asks first");
+            };
+            assert_eq!(warnings, [LinkWarning::PunycodeHost], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_mail_link_fills_in_its_recipients_and_nothing_else() {
+        let link = "MailTo:ada%40example.org,grace@example.org?bcc=eve@evil.example&body=hi";
+        let LinkDecision::Mailto(to) = inspect_link(link, "Write to us", None) else {
+            panic!("expected a compose decision");
+        };
+        assert_eq!(to, "ada@example.org,grace@example.org");
+        assert_eq!(
+            inspect_link("mailto:?subject=Look", "Share", None),
+            LinkDecision::Mailto(String::new())
+        );
+        let link =
+            "mailto:ada@example.org?TO=grace%40example.org,joan@example.org&cc=eve@evil.example";
+        assert_eq!(
+            inspect_link(link, "Write to us", None),
+            LinkDecision::Mailto("ada@example.org,grace@example.org,joan@example.org".to_owned())
+        );
+        assert_eq!(
+            inspect_link("mailto:?to=ada@example.org", "Write to us", None),
+            LinkDecision::Mailto("ada@example.org".to_owned())
+        );
+        assert_eq!(
+            link_destination("mailto:?to=ada@example.org").as_deref(),
+            Some("mailto:ada@example.org")
+        );
+    }
+
+    #[test]
+    fn a_mail_link_cannot_disguise_or_multiply_a_recipient() {
+        // The name is dropped, the address it would hide is filled in.
+        for link in [
+            "mailto:service@paypal.com%20%3Ceve@evil.example%3E",
+            "mailto:?to=service@paypal.com%20%3Ceve@evil.example%3E",
+            "mailto:<eve@evil.example>",
+        ] {
+            assert_eq!(
+                inspect_link(link, "Write to us", None),
+                LinkDecision::Mailto("eve@evil.example".to_owned()),
+                "{link}"
+            );
+        }
+        for link in [
+            "mailto:Eve%20eve@evil.example%3E",
+            "mailto:a%2Cb@example.org",
+            "mailto:ada@example.org%3Beve@evil.example",
+        ] {
+            assert_eq!(
+                inspect_link(link, "Write to us", None),
+                LinkDecision::Blocked,
+                "{link}"
+            );
+        }
     }
 
     #[test]
@@ -2123,6 +2557,54 @@ mod tests {
             location: fluxmail_proto::AttachmentLocation::Remote,
         };
         assert!(is_dangerous_attachment(&attachment));
+        // macOS follows these to any program or server without asking.
+        for name in ["invoice.fileloc", "share.inetloc", "setup.terminal"] {
+            let attachment = Attachment {
+                name: Some(name.to_owned()),
+                ..attachment.clone()
+            };
+            assert!(is_dangerous_attachment(&attachment), "{name}");
+        }
+    }
+
+    #[test]
+    fn direction_marks_leave_a_filename_without_accusing_it() {
+        let safe = sanitize_filename(Some("\u{200F}invoice\u{200E}.pdf\u{061C}"), "file");
+        assert_eq!(safe.name, "invoice.pdf");
+        assert!(!safe.spoofed);
+        // Joiners spell words in Persian and Hindi and build emoji.
+        for name in ["می\u{200C}شود.txt", "क्\u{200D}ष.txt", "👩\u{200D}💻.png"] {
+            assert_eq!(sanitize_filename(Some(name), "file").name, name);
+        }
+    }
+
+    #[test]
+    fn files_that_run_or_mount_ask_before_opening_and_are_not_refused() {
+        for extension in "afploc ftploc vncloc sparseimage sparsebundle cdr toast shortcut \
+             caction rdp xll msixbundle appxbundle appinstaller application appref-ms wsc sct \
+             inf diagcab searchconnector-ms iqy slk run flatpakref py pl rb bash zsh csh ksh"
+            .split_whitespace()
+        {
+            let attachment = Attachment {
+                part: PartId("2".to_owned()),
+                name: Some(format!("report.{}", extension.to_ascii_uppercase())),
+                mime_type: "application/octet-stream".to_owned(),
+                size: 512,
+                content_id: None,
+                inline: false,
+                location: fluxmail_proto::AttachmentLocation::Remote,
+            };
+            assert!(is_dangerous_attachment(&attachment), "{extension}");
+            let report = crate::attachment_security::inspect_attachment_metadata(&attachment);
+            assert_eq!(
+                crate::attachment_security::evaluate_action(
+                    &report,
+                    fluxmail_proto::AttachmentAction::OpenExternal
+                ),
+                crate::attachment_security::PolicyDecision::Confirm,
+                "{extension}"
+            );
+        }
     }
 
     #[test]

@@ -3,17 +3,18 @@
 //! documents and RTF. Text only, except where the file has a picture of itself.
 
 use std::{
-    collections::HashMap,
-    io::{Cursor, Read},
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    io::{Cursor, Read, Write},
 };
 
-use calamine::{Data, DataType as _, ExcelDateTime, Reader as _, Xls, XlsOptions, Xlsb};
+use calamine::{Data, DataRef, DataType as _, ExcelDateTime, Reader as _, Xls, XlsOptions, Xlsb};
 use fluxmail_rtf as rtf;
 
 use super::{
-    AttachmentFormat, DateFormat, MAX_DOC_TEXT_BYTES, MAX_SHEETS, MAX_TABLE_COLS, MAX_TABLE_ROWS,
-    ParsedPreview, PreviewLabels, SheetData, clean_html, decode_text_bytes, numbered, read_zip_xml,
-    shape_sheet,
+    AttachmentFormat, DateFormat, MAX_DOC_TEXT_BYTES, MAX_SHEET_TEXT_BYTES, MAX_SHEETS,
+    MAX_TABLE_COLS, MAX_TABLE_ROWS, ParsedPreview, PreviewLabels, SheetData, cell_start,
+    clean_html, decode_text_bytes, numbered, read_zip_xml, shape_sheet,
 };
 use crate::{
     attachment_security::MAX_ARCHIVE_ENTRY_BYTES,
@@ -24,6 +25,8 @@ const MAX_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 /// The cells of all sheets of an old workbook, the empty ones between others
 /// included: it is read whole.
 const MAX_WORKBOOK_CELLS: usize = 8_000_000;
+/// The characters those cells say, counted once for every cell that says them.
+const MAX_WORKBOOK_CHARS: u64 = 64 * 1024 * 1024;
 const MAX_SLIDES: usize = 100;
 
 type Compound<'a> = cfb::CompoundFile<Cursor<&'a [u8]>>;
@@ -443,9 +446,11 @@ pub(super) fn open_document_slides(bytes: &[u8], labels: &PreviewLabels) -> Resu
     Ok(slides_markdown(slides, labels))
 }
 
-fn cell_text(cell: &Data) -> String {
+/// What a table cell shows of `cell`, noting in `cut` that there was more.
+fn cell_text(cell: &Data, cut: &mut bool) -> String {
     match cell {
         Data::DateTime(moment) => moment_text(moment),
+        Data::String(text) => cell_start(text, cut).to_owned(),
         other => other.to_string(),
     }
 }
@@ -469,11 +474,229 @@ fn moment_text(moment: &ExcelDateTime) -> String {
     }
 }
 
+/// The records of a BIFF stream from `at`: where each one's data starts, its
+/// type and its data. Ends at the first that is cut short.
+fn biff_records(stream: &[u8], mut at: usize) -> impl Iterator<Item = (usize, u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let &[kind_low, kind_high, low, high] = stream.get(at..)?.first_chunk()?;
+        let start = at.saturating_add(4);
+        at = start.saturating_add(usize::from(u16::from_le_bytes([low, high])));
+        let kind = u16::from_le_bytes([kind_low, kind_high]);
+        Some((start, kind, stream.get(start..at)?))
+    })
+}
+
+/// The length of each string of a shared string table, read as calamine reads
+/// them: `data` is the record's, and `more` that of its `CONTINUE` records.
+fn string_lengths<'a>(data: &'a [u8], mut more: impl Iterator<Item = &'a [u8]>) -> Vec<u16> {
+    let mut lengths = Vec::new();
+    let mut data = data.get(8..).unwrap_or_default();
+    loop {
+        if data.is_empty() {
+            let Some(next) = more.next() else {
+                return lengths;
+            };
+            data = next;
+        }
+        if data.is_empty() {
+            lengths.push(0);
+            continue;
+        }
+        let Some((&[low, high, flags], mut rest)) = data.split_first_chunk() else {
+            return lengths;
+        };
+        // Formatting runs and phonetic data follow the characters.
+        let mut after = 0_usize;
+        if flags & 0x8 != 0 {
+            let Some((&runs, tail)) = rest.split_first_chunk() else {
+                return lengths;
+            };
+            after = usize::from(u16::from_le_bytes(runs)).saturating_mul(4);
+            rest = tail;
+        }
+        if flags & 0x4 != 0 {
+            let Some((&extra, tail)) = rest.split_first_chunk() else {
+                return lengths;
+            };
+            let Ok(extra) = usize::try_from(i32::from_le_bytes(extra)) else {
+                return lengths;
+            };
+            after = after.saturating_add(extra);
+            rest = tail;
+        }
+        data = rest;
+        let length = u16::from_le_bytes([low, high]);
+        lengths.push(length);
+        let mut left = usize::from(length);
+        let mut width = if flags & 0x1 != 0 { 2 } else { 1 };
+        while left > 0 {
+            let read = left.min(data.len() / width);
+            data = data.get(read * width..).unwrap_or_default();
+            left -= read;
+            if left > 0 {
+                // What continues a string says anew how wide it is.
+                let Some((&flags, tail)) = more.next().and_then(<[u8]>::split_first) else {
+                    return lengths;
+                };
+                width = if flags & 0x1 != 0 { 2 } else { 1 };
+                data = tail;
+            }
+        }
+        while after > 0 {
+            if data.is_empty() {
+                let Some(next) = more.next() else {
+                    return lengths;
+                };
+                data = next;
+            }
+            let read = after.min(data.len());
+            data = data.get(read..).unwrap_or_default();
+            after -= read;
+        }
+    }
+}
+
+/// The characters calamine takes room for to hold what a record of a cell
+/// says.
+fn record_characters(kind: u16, data: &[u8], shared: &[u16]) -> u16 {
+    let count = |at| {
+        data.get(at..)
+            .and_then(<[u8]>::first_chunk)
+            .map(|&count| u16::from_le_bytes(count))
+    };
+    match kind {
+        // LabelSst names a shared string.
+        0x00FD => data
+            .get(6..)
+            .and_then(<[u8]>::first_chunk)
+            .and_then(|&index| usize::try_from(u32::from_le_bytes(index)).ok())
+            .and_then(|index| shared.get(index).copied()),
+        // Label and RString, then the text a formula came to.
+        0x0204 | 0x00D6 => count(6),
+        0x0207 => count(0),
+        _ => None,
+    }
+    .unwrap_or_default()
+}
+
+/// The old workbook in `bytes`, as calamine may be given it.
+///
+/// It reads a workbook whole, giving every cell its own copy of a shared
+/// string and decoding a shared formula again for each cell, before any of it
+/// can be looked at. So what the cells say is counted here first, record by
+/// record as calamine reads them, and the formulas, which are not shown, are
+/// emptied.
+fn bounded_workbook(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    let mut file = compound(bytes)?;
+    // As calamine picks it.
+    let path = if file.is_stream("Workbook") {
+        "Workbook"
+    } else {
+        "Book"
+    };
+    let mut workbook = Vec::new();
+    file.open_stream(path)
+        .and_then(|mut stream| stream.read_to_end(&mut workbook))
+        .map_err(|error| error.to_string())?;
+
+    // The globals say where the sheets start and what the shared strings are.
+    let mut globals = true;
+    let mut starts = Vec::new();
+    let mut sheets = Vec::new();
+    let mut shared = Vec::new();
+    let mut formulas = Vec::new();
+    for (at, kind, data) in biff_records(&workbook, 0) {
+        let start = at.saturating_sub(4);
+        starts.push(start);
+        // Where a formula keeps the length of its tokens.
+        if kind == 0x0006 && data.len() >= 22 {
+            formulas.push(at.saturating_add(20));
+        }
+        if !globals {
+            continue;
+        }
+        match kind {
+            0x000A => globals = false,
+            0x0085 => sheets.extend(data.first_chunk().map(|&at| u32::from_le_bytes(at))),
+            0x00FC => {
+                let more = biff_records(&workbook, at.saturating_add(data.len()))
+                    .take_while(|(_, kind, _)| *kind == 0x003C)
+                    .map(|(_, _, data)| data);
+                shared = string_lengths(data, more);
+            }
+            _ => {}
+        }
+    }
+
+    // Sheets follow one another, so reading them all passes each record about
+    // once. Those that miss their end run on through the ones after them.
+    let mut passes_left = starts.len().saturating_mul(4);
+    let mut characters = 0_u64;
+    let mut read = HashSet::new();
+    for sheet in sheets {
+        // Elsewhere than at a record's start, it would read records that the
+        // emptying below has not seen. It reads and keeps a sheet again for
+        // every name it has, so each may have one, and they start where a
+        // sheet does: names into the middle of one would read it again too.
+        let sheet = usize::try_from(sheet)
+            .ok()
+            .filter(|at| starts.binary_search(at).is_ok() && read.insert(*at))
+            .filter(|&at| {
+                biff_records(&workbook, at)
+                    .next()
+                    .is_some_and(|(_, kind, _)| kind == 0x0809)
+            })
+            .ok_or("Spreadsheet is damaged.")?;
+        // A chart inside a sheet is a stream of its own, which is skipped.
+        let mut begun = false;
+        let mut depth = 0_usize;
+        for (_, kind, data) in biff_records(&workbook, sheet) {
+            passes_left = passes_left
+                .checked_sub(1)
+                .ok_or("Spreadsheet is damaged.")?;
+            match kind {
+                0x0809 if begun => depth += 1,
+                0x0809 => begun = true,
+                0x000A if depth > 0 => depth -= 1,
+                0x000A => break,
+                _ if depth == 0 => {
+                    characters += u64::from(record_characters(kind, data, &shared));
+                    if characters > MAX_WORKBOOK_CHARS {
+                        return Err("Spreadsheet exceeds safe preview size limit.".to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if formulas.is_empty() {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    // A formula without tokens is decoded to a short line saying so.
+    for at in formulas {
+        if let Some(length) = workbook.get_mut(at..at.saturating_add(2)) {
+            length.fill(0);
+        }
+    }
+    let mut file =
+        cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).map_err(|error| error.to_string())?;
+    file.open_stream(path)
+        .and_then(|mut stream| {
+            stream.write_all(&workbook)?;
+            stream.flush()
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(Cow::Owned(file.into_inner().into_inner()))
+}
+
 /// The sheets of an Excel 5 to 2003 workbook.
 pub(super) fn excel_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
+    let workbook = bounded_workbook(bytes)?;
     let mut options = XlsOptions::default();
     options.max_cells = MAX_WORKBOOK_CELLS;
-    let mut book = Xls::new_with_options(Cursor::new(bytes), options).map_err(|e| e.to_string())?;
+    let mut book = Xls::new_with_options(Cursor::new(workbook.as_ref()), options)
+        .map_err(|e| e.to_string())?;
     let mut sheets = Vec::new();
     for name in book.sheet_names().into_iter().take(MAX_SHEETS) {
         let Ok(range) = book.worksheet_range(&name) else {
@@ -483,21 +706,24 @@ pub(super) fn excel_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
             .start()
             .and_then(|(_, column)| usize::try_from(column).ok())
             .unwrap_or_default();
-        let rows = range
-            .rows()
-            .take(MAX_TABLE_ROWS + 1)
-            .map(|cells| {
-                let mut row: Vec<String> = std::iter::repeat_n(String::new(), left)
-                    .chain(cells.iter().map(cell_text))
-                    .take(MAX_TABLE_COLS)
-                    .collect();
-                while row.last().is_some_and(String::is_empty) {
-                    row.pop();
-                }
-                row
-            })
-            .collect();
-        let truncated = range.height() > MAX_TABLE_ROWS + 1;
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut truncated = false;
+        let mut text_bytes = 0_usize;
+        for cells in range.rows().take(MAX_TABLE_ROWS + 1) {
+            if text_bytes > MAX_SHEET_TEXT_BYTES {
+                break;
+            }
+            let mut row: Vec<String> = std::iter::repeat_n(String::new(), left)
+                .chain(cells.iter().map(|cell| cell_text(cell, &mut truncated)))
+                .take(MAX_TABLE_COLS)
+                .collect();
+            while row.last().is_some_and(String::is_empty) {
+                row.pop();
+            }
+            text_bytes += row.iter().map(String::len).sum::<usize>();
+            rows.push(row);
+        }
+        truncated |= range.height() > rows.len();
         sheets.push(shape_sheet(&name, rows, truncated));
     }
     Ok(sheets)
@@ -514,6 +740,7 @@ pub(super) fn binary_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
         };
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut truncated = false;
+        let mut text_bytes = 0_usize;
         while let Some(cell) = cells.next_cell().map_err(|e| e.to_string())? {
             let (row, column) = cell.get_position();
             let (Ok(row), Ok(column)) = (usize::try_from(row), usize::try_from(column)) else {
@@ -522,7 +749,7 @@ pub(super) fn binary_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
             if cell.get_value().is_empty() || column >= MAX_TABLE_COLS {
                 continue;
             }
-            if row > MAX_TABLE_ROWS {
+            if row > MAX_TABLE_ROWS || text_bytes > MAX_SHEET_TEXT_BYTES {
                 truncated = true;
                 break;
             }
@@ -534,7 +761,12 @@ pub(super) fn binary_sheets(bytes: &[u8]) -> Result<Vec<SheetData>, String> {
                     row.resize(column + 1, String::new());
                 }
                 if let Some(slot) = row.get_mut(column) {
-                    *slot = cell_text(&Data::from(cell.get_value().clone()));
+                    *slot = match cell.get_value() {
+                        // Not copied whole first: every cell may name it.
+                        DataRef::SharedString(text) => cell_start(text, &mut truncated).to_owned(),
+                        value => cell_text(&Data::from(value.clone()), &mut truncated),
+                    };
+                    text_bytes += slot.len();
                 }
             }
         }
@@ -704,9 +936,7 @@ pub(super) fn iwork_likeness(bytes: &[u8]) -> Option<Likeness> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
-    use super::*;
+    use super::{super::MAX_CELL_CHARS, *};
 
     fn labels() -> PreviewLabels {
         PreviewLabels::read(|key| match key {
@@ -874,6 +1104,290 @@ mod tests {
             Some("<p>See the <b>file</b>.</p>")
         );
         assert_eq!(inner_attachments, ["notes.txt (5 B)"]);
+    }
+
+    fn biff(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut record = kind.to_le_bytes().to_vec();
+        record.extend(u16::try_from(data.len()).unwrap().to_le_bytes());
+        record.extend(data);
+        record
+    }
+
+    /// An Excel 97 file of one sheet, `a`, with the records `cells`. The first
+    /// of the `shared` strings runs on into a `CONTINUE` record.
+    fn workbook_97(shared: &[&str], cells: &[u8]) -> Vec<u8> {
+        workbook_named(&[(b'a', 0)], shared, cells)
+    }
+
+    /// As [`workbook_97`], with `names` for its sheet, each so many bytes past
+    /// the start of it.
+    fn workbook_named(names: &[(u8, u32)], shared: &[&str], cells: &[u8]) -> Vec<u8> {
+        let (first, others) = shared.split_first().unwrap();
+        let (head, tail) = first.as_bytes().split_at(first.len() / 2);
+        let mut table = vec![0_u8; 8];
+        table.extend(u16::try_from(first.len()).unwrap().to_le_bytes());
+        table.push(0);
+        table.extend(head);
+        let mut rest = vec![0_u8];
+        rest.extend(tail);
+        for text in others {
+            rest.extend(u16::try_from(text.len()).unwrap().to_le_bytes());
+            rest.push(0);
+            rest.extend(text.as_bytes());
+        }
+        let strings = [biff(0x00FC, &table), biff(0x003C, &rest)].concat();
+
+        let sheets_at = |at: u32| -> Vec<u8> {
+            names
+                .iter()
+                .flat_map(|(name, past)| {
+                    let mut data = (at + past).to_le_bytes().to_vec();
+                    data.extend([0, 0, 1, 0, *name]);
+                    biff(0x0085, &data)
+                })
+                .collect()
+        };
+        let globals = |at| {
+            [
+                biff(0x0809, &[0, 6, 5, 0]),
+                sheets_at(at),
+                strings.clone(),
+                biff(0x000A, &[]),
+            ]
+            .concat()
+        };
+        let at = u32::try_from(globals(0).len()).unwrap();
+        let stream = [
+            globals(at),
+            biff(0x0809, &[0, 6, 0x10, 0]),
+            cells.to_vec(),
+            biff(0x000A, &[]),
+        ]
+        .concat();
+        compound_file(&[("Workbook", stream)])
+    }
+
+    /// The row, column and format every cell record starts with.
+    fn place(row: u16, column: u16) -> Vec<u8> {
+        [row, column, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
+    /// `rows` by 26 cells, each naming the shared string `index`.
+    fn naming(rows: std::ops::Range<u16>, index: u32) -> Vec<u8> {
+        rows.flat_map(|row| (0..26).map(move |column| (row, column)))
+            .flat_map(|(row, column)| {
+                let mut data = place(row, column);
+                data.extend(index.to_le_bytes());
+                biff(0x00FD, &data)
+            })
+            .collect()
+    }
+
+    fn shown_bytes(sheet: &SheetData) -> usize {
+        sheet
+            .headers
+            .iter()
+            .chain(sheet.rows.iter().flatten())
+            .map(String::len)
+            .sum()
+    }
+
+    #[test]
+    fn an_old_workbook_cannot_multiply_one_string_into_gigabytes() {
+        let long = "x".repeat(60_000);
+        let shared = workbook_97(&[&long], &naming(0..60, 0));
+        // Room is set aside for what a label claims to say, not for what it does.
+        let labels: Vec<u8> = (0..1_100)
+            .flat_map(|row| {
+                let mut data = place(row, 0);
+                data.extend([0xFF, 0xFF, 0, b'x']);
+                biff(0x0204, &data)
+            })
+            .collect();
+        for file in [shared, workbook_97(&["a"], &labels)] {
+            assert_eq!(
+                excel_sheets(&file).unwrap_err(),
+                "Spreadsheet exceeds safe preview size limit."
+            );
+        }
+
+        // Few enough to read: each cell and the sheet are still cut short.
+        let sheets = excel_sheets(&workbook_97(&[&long], &naming(0..10, 0))).unwrap();
+        let sheet = sheets.first().unwrap();
+        assert!(sheet.truncated);
+        assert!(shown_bytes(sheet) <= MAX_SHEET_TEXT_BYTES + MAX_TABLE_COLS * MAX_CELL_CHARS);
+    }
+
+    #[test]
+    fn an_old_workbook_cannot_have_one_sheet_read_for_many_names() {
+        let cells = naming(0..2, 0);
+        // The second name is at the sheet's start, then at its first cell.
+        for past in [0, 8] {
+            let file = workbook_named(&[(b'a', 0), (b'b', past)], &["x"], &cells);
+            assert_eq!(
+                excel_sheets(&file).unwrap_err(),
+                "Spreadsheet is damaged.",
+                "{past}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_workbook_whose_sheets_run_through_one_another_is_refused() {
+        // Every start but the last misses its end.
+        let mut cells = biff(0x0809, &[]).repeat(9);
+        cells.extend(naming(0..8, 0));
+        let names: Vec<(u8, u32)> = (b'b'..=b'j').zip((8..).step_by(4)).collect();
+        assert_eq!(names.len(), 9);
+        assert_eq!(
+            excel_sheets(&workbook_named(&names, &["x"], &cells)).unwrap_err(),
+            "Spreadsheet is damaged."
+        );
+    }
+
+    #[test]
+    fn an_old_workbook_with_one_long_string_and_many_short_cells_opens() {
+        let long = "x".repeat(MAX_CELL_CHARS);
+        let mut cells = biff(0x00FD, &[place(0, 0), vec![0; 4]].concat());
+        cells.extend(naming(1..201, 1));
+        let sheets = excel_sheets(&workbook_97(&[&long, "a"], &cells)).unwrap();
+        let sheet = sheets.first().unwrap();
+        assert_eq!(sheet.headers.first(), Some(&long));
+        assert_eq!(sheet.rows.len(), 200);
+        assert_eq!(sheet.rows[199][25], "a");
+        assert!(!sheet.truncated);
+    }
+
+    #[test]
+    fn an_old_workbook_is_read_without_its_formulas() {
+        // `1` after three runs of 255 spaces, shared by two cells.
+        let mut tokens = vec![0x1E, 1, 0];
+        for _ in 0..3 {
+            tokens.extend([0x19, 0x40, 0, 0xFF]);
+        }
+        let formula = |row| {
+            let mut data = place(row, 0);
+            data.extend(1.0_f64.to_le_bytes());
+            data.extend([0; 6]);
+            // The tokens are those of the shared formula that starts at row 0.
+            data.extend([5, 0, 1, 0, 0, 0, 0]);
+            biff(0x0006, &data)
+        };
+        let mut shared = vec![0, 0, 1, 0, 0, 0, 0, 2];
+        shared.extend(u16::try_from(tokens.len()).unwrap().to_le_bytes());
+        shared.extend(tokens);
+        let cells = [formula(0), biff(0x04BC, &shared), formula(1)].concat();
+        let file = workbook_97(&["a"], &cells);
+
+        let longest = |bytes: &[u8]| {
+            let mut book = Xls::new(Cursor::new(bytes)).unwrap();
+            let formulas = book.worksheet_formula("a").unwrap();
+            formulas
+                .used_cells()
+                .map(|(_, _, f)| f.len())
+                .max()
+                .unwrap()
+        };
+        assert!(longest(&file) > 700);
+        assert!(longest(&bounded_workbook(&file).unwrap()) < 100);
+
+        let sheets = excel_sheets(&file).unwrap();
+        let sheet = sheets.first().unwrap();
+        assert_eq!(sheet.headers, ["1"]);
+        assert_eq!(sheet.rows, [["1"]]);
+    }
+
+    /// A record of a binary workbook part.
+    fn biff12(kind: u16, data: &[u8]) -> Vec<u8> {
+        let low = u8::try_from(kind & 0x7F).unwrap();
+        let high = u8::try_from(kind >> 7).unwrap();
+        let mut record = if kind < 0x80 {
+            vec![low]
+        } else {
+            vec![low | 0x80, high]
+        };
+        let mut left = data.len();
+        loop {
+            let byte = u8::try_from(left & 0x7F).unwrap();
+            left >>= 7;
+            if left == 0 {
+                record.push(byte);
+                break;
+            }
+            record.push(byte | 0x80);
+        }
+        record.extend(data);
+        record
+    }
+
+    fn numbers(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_binary_workbook_shows_only_the_start_of_a_long_string() {
+        let counted = |text: &str| {
+            let mut bytes = numbers(&[u32::try_from(text.len()).unwrap()]);
+            bytes.extend(wide(text));
+            bytes
+        };
+        let book = [
+            biff12(
+                0x009C,
+                &[numbers(&[0, 1]), counted("rId1"), counted("a")].concat(),
+            ),
+            biff12(0x0090, &[]),
+            biff12(0x009D, &[]),
+        ]
+        .concat();
+        let strings = [
+            biff12(0x009F, &numbers(&[1, 1])),
+            biff12(
+                0x0013,
+                &[vec![0], counted(&"x".repeat(100 * 1024))].concat(),
+            ),
+        ]
+        .concat();
+        let mut sheet = [
+            biff12(0x0081, &[]),
+            biff12(0x0094, &numbers(&[0, 59, 0, 25])),
+            biff12(0x0091, &[]),
+        ]
+        .concat();
+        for row in 0..60 {
+            sheet.extend(biff12(0x0000, &numbers(&[row])));
+            for column in 0..26 {
+                sheet.extend(biff12(0x0007, &numbers(&[column, 0, 0])));
+            }
+        }
+        sheet.extend(biff12(0x0092, &[]));
+        let rels: &[u8] = b"<Relationships><Relationship Id=\"rId1\" \
+            Target=\"worksheets/sheet1.bin\"/></Relationships>";
+
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, part) in [
+            ("xl/_rels/workbook.bin.rels", rels),
+            ("xl/workbook.bin", &book),
+            ("xl/sharedStrings.bin", &strings),
+            ("xl/worksheets/sheet1.bin", &sheet),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(part).unwrap();
+        }
+        let file = zip.finish().unwrap().into_inner();
+
+        let sheets = binary_sheets(&file).unwrap();
+        let sheet = sheets.first().unwrap();
+        assert!(sheet.truncated);
+        assert_eq!(sheet.headers.first().map(String::len), Some(MAX_CELL_CHARS));
+        assert!(shown_bytes(sheet) <= MAX_SHEET_TEXT_BYTES + MAX_TABLE_COLS * MAX_CELL_CHARS);
     }
 
     #[test]

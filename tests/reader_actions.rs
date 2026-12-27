@@ -163,6 +163,58 @@ const PREVIEW: &str = "role:button[Preview notes.txt]";
 const OPEN: &str = "role:button[Open]";
 const CLOSE: &str = "role:button[Close]";
 
+/// Gatekeeper checks what carries this mark before it runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn files_saved_or_opened_out_of_mail_are_quarantined() {
+    let marked = |path: &Path| {
+        path.exists()
+            && xattr::get(path, "com.apple.quarantine")
+                .unwrap()
+                .is_some_and(|mark| mark.starts_with(b"0081;"))
+    };
+    let dir = tempdir().unwrap();
+    seed_files(dir.path());
+    let folder = tempdir().unwrap();
+    let chosen = folder.path().join("chosen.txt");
+    let mut app = desktop(dir.path());
+
+    // Gives the test platform a file manager, which opens the file.
+    app.on_open_dialog(Vec::new()).unwrap();
+    app.wait_for(PREVIEW).unwrap();
+    app.press(PREVIEW).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_until("the opened file", GONE, |screen| {
+        matches!(
+            screen.file_requests().last(),
+            Some(FileRequest::OpenPath(_))
+        )
+    })
+    .unwrap();
+    let Some(FileRequest::OpenPath(path)) = app.screen().file_requests().last().cloned() else {
+        panic!("a file was to open");
+    };
+    let path = Path::new(&path);
+    assert!(marked(path), "{}", path.display());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    app.press(CLOSE).unwrap();
+    app.wait_for_gone(OPEN, GONE).unwrap();
+
+    app.on_save_dialog(Some(chosen.clone())).unwrap();
+    app.press(SAVE_ONE).unwrap();
+    app.wait_until("the marked copy", GONE, |_| marked(&chosen))
+        .unwrap();
+
+    app.on_open_dialog(vec![folder.path().to_owned()]).unwrap();
+    app.press(SAVE_ALL).unwrap();
+    let both = ["notes.txt", "log.txt"].map(|name| folder.path().join(name));
+    app.wait_until("both marked files", GONE, |_| {
+        both.iter().all(|path| marked(path))
+    })
+    .unwrap();
+}
+
 #[test]
 fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     let dir = tempdir().unwrap();

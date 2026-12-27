@@ -73,6 +73,9 @@ csv = "1"
 encoding_rs = "0.8"
 tar = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# fluxmail-host: marks files taken out of mail as quarantined on macOS, through
+# a safe interface to extended attributes.
+xattr = "1"
 # App attachment previews: older Office files, further archives and images.
 # Pure Rust and read-only, so every target builds them without a C toolchain.
 calamine = "0.41"
@@ -185,6 +188,8 @@ jiff.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 whatlang = "0.18"
 url.workspace = true
+psl.workspace = true
+unicode-properties.workspace = true
 sha2.workspace = true
 roxmltree.workspace = true
 ammonia.workspace = true
@@ -232,6 +237,9 @@ nsh-platform-linux = { version = "0.11", default-features = false, features = ["
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace", "NSAccessibility", "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow"] }
 nsh-platform-macos = { version = "0.11", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+xattr.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.11", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net", "webview", "media", "webp"] }

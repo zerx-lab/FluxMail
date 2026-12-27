@@ -45,7 +45,7 @@ use crate::{
     attachment_security::{PolicyDecision, evaluate_action, finding_text},
     extensions::{SlotId, ensure_extensions},
     i18n::tr,
-    mail_security::format_file_size,
+    mail_security::{clean_invisible_text, format_file_size},
 };
 
 /// The preview stage's height where the window has the room; a shorter
@@ -148,7 +148,7 @@ pub(crate) fn attachment_preview_modal(
     let header_name = move || {
         let snap = snapshot();
         match snap.archive_entry {
-            Some(entry) => format!("{} / {}", snap.name, entry),
+            Some(entry) => format!("{} / {}", snap.name, clean_invisible_text(&entry)),
             None => snap.name.to_string(),
         }
     };
@@ -1718,12 +1718,14 @@ fn dir_builder_to_items(dir: &DirBuilder, prefix: &str) -> Vec<TreeItem> {
         } else {
             format!("{prefix}/{name}")
         };
+        // A direction override would show `fdp.exe` as `exe.pdf`.
+        let shown = clean_invisible_text(name);
         if let Some(file) = &node.file {
             let lock = if file.encrypted { " 🔒" } else { "" };
-            let label = format!("{name}  ({}){lock}", format_file_size(file.size));
+            let label = format!("{shown}  ({}){lock}", format_file_size(file.size));
             items.push(TreeItem::new(file.path.clone(), label));
         } else {
-            let mut item = TreeItem::new(full_id.clone(), format!("{name}/"));
+            let mut item = TreeItem::new(full_id.clone(), format!("{shown}/"));
             for child in dir_builder_to_items(node, &full_id) {
                 item = item.child(child);
             }
@@ -2222,6 +2224,26 @@ mod tests {
             };
             render_table_stage(vec![sheet], None, Rc::new(|| {}))
         })
+    }
+
+    #[test]
+    fn an_archive_name_cannot_turn_its_extension_around() {
+        let entry = |path: &str| ArchiveEntry {
+            path: path.to_owned(),
+            size: 1,
+            compressed_size: 1,
+            is_dir: false,
+            encrypted: false,
+        };
+        let items = build_archive_tree(&[entry("dir\u{202e}/invoice\u{202e}fdp.exe")]);
+        let folder = items.first().unwrap();
+        assert_eq!(folder.label.as_ref(), "dir/");
+        let file = folder.children.first().unwrap();
+        assert!(
+            file.label.starts_with("invoicefdp.exe  ("),
+            "{}",
+            file.label
+        );
     }
 
     #[component]

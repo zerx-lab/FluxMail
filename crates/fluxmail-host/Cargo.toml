@@ -42,6 +42,7 @@ zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-cr
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
+xattr.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1"

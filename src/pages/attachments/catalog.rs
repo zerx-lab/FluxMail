@@ -1,6 +1,9 @@
 //! Source scanning and result paging are independent. A new search cancels
 //! old result requests, not the work of resolving pending message metadata.
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::{
     Ask, Center,
@@ -11,7 +14,7 @@ use fluxmail_proto::{
     AccountId, ArchivedId, Attachment, AttachmentFilter, AttachmentResults, Command, FailureKind,
     MessageId, Query, Response,
 };
-use nsh_core::prelude::{Signal, batch};
+use nsh_core::prelude::{Signal, batch, signal, untracked};
 
 pub(super) const PAGE: u32 = 50;
 
@@ -21,6 +24,65 @@ const PASSES: usize = 8;
 
 /// The files of a selection that are still there, and how many are not.
 pub(super) type Gathered = (Vec<(MessageId, u64, Attachment)>, usize);
+
+/// One who stores archived messages, told apart from others doing so.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Holder(u64);
+
+impl Holder {
+    pub(super) fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The archived messages being stored just now, each under who stores it. The
+/// list is not read again while any is held, and each holder lets go of its own
+/// only: at its end, or from a cleanup when it is dropped under way. Not on
+/// drop, which also runs as the engine ends, where no signal can be touched.
+#[derive(Clone, Copy)]
+pub(super) struct Opening(Signal<Vec<(Holder, MessageId)>>);
+
+impl Opening {
+    pub(super) fn new() -> Self {
+        Self(signal(Vec::new()))
+    }
+
+    pub(super) fn idle(self) -> bool {
+        self.0.with(Vec::is_empty)
+    }
+
+    pub(super) fn holds(self, id: MessageId) -> bool {
+        self.0.with(|held| held.iter().any(|(_, one)| *one == id))
+    }
+
+    /// `holder` stores `id` now, in place of what it held.
+    pub(super) fn hold(self, holder: Holder, id: MessageId) {
+        self.change(holder, Some(id));
+    }
+
+    pub(super) fn release(self, holder: Holder) {
+        self.change(holder, None);
+    }
+
+    /// Whether the page that shows what is stored is still there.
+    fn live(self) -> bool {
+        untracked(|| self.0.try_get()).is_some()
+    }
+
+    fn change(self, holder: Holder, id: Option<MessageId>) {
+        let Some(mut held) = untracked(|| self.0.try_get()) else {
+            return;
+        };
+        let before = held.len();
+        held.retain(|(other, _)| *other != holder);
+        if id.is_none() && held.len() == before {
+            return;
+        }
+        held.extend(id.map(|id| (holder, id)));
+        self.0.try_set(held);
+    }
+}
 
 async fn page(
     store: Store,
@@ -48,7 +110,7 @@ async fn page(
 async fn fetch_archived(
     store: Store,
     display: Signal<Display>,
-    opening: Signal<Option<MessageId>>,
+    (opening, holder): (Opening, Holder),
     files: Vec<(MessageId, u64, Attachment)>,
     siblings: &HashMap<MessageId, Vec<Attachment>>,
 ) -> Option<Gathered> {
@@ -61,11 +123,11 @@ async fn fetch_archived(
             continue;
         };
         if let Entry::Vacant(slot) = opened.entry(id) {
-            opening.try_set(Some(id));
+            opening.hold(holder, id);
             let hit = store.open_archived(old).await.ok()?;
             // The page may be gone by now.
             if let Some(hit) = &hit
-                && opening.try_get().is_some()
+                && opening.live()
             {
                 display.update(|d| d.adopt(id, hit.clone()));
             }
@@ -279,8 +341,9 @@ impl Center {
 
     /// Finds the selected files again, on every page. It goes by the
     /// selection as it is now and needs nothing of the page after that, so
-    /// the page may close. `None` if the files could not be looked up.
-    pub(super) fn gather(self) -> impl Future<Output = Option<Gathered>> + 'static {
+    /// the page may close. `None` if the files could not be looked up. Who may
+    /// drop it under way releases `holder` of [`Center::opening`] then.
+    pub(super) fn gather(self, holder: Holder) -> impl Future<Output = Option<Gathered>> + 'static {
         let (question, wanted, expanded) = self.display.with_untracked(|d| {
             (
                 d.question.clone(),
@@ -295,8 +358,8 @@ impl Center {
             if siblings.is_empty() {
                 return Some((files, missing));
             }
-            let fetched = fetch_archived(store, display, opening, files, &siblings).await;
-            opening.try_set(None);
+            let fetched = fetch_archived(store, display, (opening, holder), files, &siblings).await;
+            opening.release(holder);
             fetched.map(|(files, lost)| (files, missing + lost))
         };
         async move {

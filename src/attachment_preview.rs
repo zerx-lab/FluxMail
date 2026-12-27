@@ -16,10 +16,10 @@ use std::{
 
 use fluxmail_proto::{Attachment, AttachmentLocation, AttachmentThreatKind};
 
-use self::archives::Codec;
+pub(crate) use self::archives::Codec;
 use crate::{
     attachment_security::{
-        MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, inspect_attachment_metadata,
+        MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES, MAX_TAR_BYTES, inspect_attachment_metadata,
         is_traversal_path, sanitize_svg, sha256_hex, sniff_magic_mime,
     },
     mail_security::{clean_invisible_text, format_file_size, sanitize_filename},
@@ -39,6 +39,13 @@ const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_TABLE_ROWS: usize = 1_500;
 const MAX_TABLE_COLS: usize = 64;
 const MAX_SHEETS: usize = 16;
+/// What one cell of a table holds, as much as a spreadsheet's does.
+const MAX_CELL_CHARS: usize = 32_767;
+/// The text of one sheet: a workbook may name one long string in every cell.
+const MAX_SHEET_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// The template XML drawn for all pages of an OFD: a page may name one large
+/// template any number of times.
+const MAX_OFD_TEMPLATE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DOC_TEXT_BYTES: usize = 512 * 1024;
 const MAX_TREE_NODES: usize = 1_500;
 
@@ -1214,6 +1221,11 @@ pub(crate) fn parse_attachment_preview(
                 sanitized_html: clean_html(&raw),
             })
         }
+        AttachmentFormat::Video { .. } | AttachmentFormat::Audio { .. } if is_playlist(bytes) => {
+            Ok(ParsedPreview::Unsupported {
+                mime: attachment.mime_type.clone(),
+            })
+        }
         AttachmentFormat::Video { mime } => {
             let Some(root) = cache_root else {
                 return Err(
@@ -1448,14 +1460,17 @@ pub(crate) fn archive_kind(attachment: &Attachment, bytes: &[u8]) -> ArchiveForm
     }
 }
 
-fn tar_archive(
+/// The TAR in `bytes`, unpacked no further than [`MAX_TAR_BYTES`]: the reader
+/// takes a long name or a PAX header whole into memory.
+pub(crate) fn tar_stream(
     bytes: &[u8],
     codec: Option<Codec>,
-) -> Result<tar::Archive<Box<dyn Read + '_>>, String> {
-    Ok(tar::Archive::new(match codec {
+) -> Result<std::io::Take<Box<dyn Read + '_>>, String> {
+    let stream: Box<dyn Read + '_> = match codec {
         Some(codec) => archives::unpack(bytes, codec)?,
         None => Box::new(bytes),
-    }))
+    };
+    Ok(stream.take(MAX_TAR_BYTES))
 }
 
 /// Safely extracts one entry from an archive for recursive in-app preview,
@@ -1496,7 +1511,7 @@ pub(crate) fn extract_archive_entry(
         ArchiveFormat::SevenZip => archives::extract_seven_zip(archive_bytes, entry_path),
         ArchiveFormat::Rar => archives::extract_rar(archive_bytes, entry_path),
         ArchiveFormat::Tar(codec) => {
-            let mut archive = tar_archive(archive_bytes, codec)?;
+            let mut archive = tar::Archive::new(tar_stream(archive_bytes, codec)?);
             let entries = archive.entries().map_err(|e| e.to_string())?;
             for entry in entries {
                 let entry = entry.map_err(|e| e.to_string())?;
@@ -1571,7 +1586,7 @@ fn parse_archive_listing(
         ArchiveFormat::SevenZip => (entries, truncated) = archives::list_seven_zip(bytes)?,
         ArchiveFormat::Rar => (entries, truncated) = archives::list_rar(bytes)?,
         ArchiveFormat::Tar(codec) => {
-            let mut archive = tar_archive(bytes, codec)?;
+            let mut archive = tar::Archive::new(tar_stream(bytes, codec)?);
             let iter = archive.entries().map_err(|e| e.to_string())?;
             for item in iter {
                 if entries.len() >= MAX_ARCHIVE_ENTRIES {
@@ -1950,9 +1965,10 @@ fn parse_xlsx_worksheet(
     let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut truncated = false;
+    let mut text_bytes = 0_usize;
 
     for row_node in doc.descendants().filter(|n| n.has_tag_name("row")) {
-        if rows.len() > MAX_TABLE_ROWS {
+        if rows.len() > MAX_TABLE_ROWS || text_bytes > MAX_SHEET_TEXT_BYTES {
             truncated = true;
             break;
         }
@@ -1969,20 +1985,21 @@ fn parse_xlsx_worksheet(
                 row.resize(col_idx + 1, String::new());
             }
             let cell_type = cell.attribute("t").unwrap_or("");
-            let value = if cell_type == "s" {
+            let value: Cow<'_, str> = if cell_type == "s" {
                 cell.children()
                     .find(|n| n.has_tag_name("v"))
                     .and_then(|n| n.text())
                     .and_then(|idx| idx.trim().parse::<usize>().ok())
                     .and_then(|idx| shared.get(idx))
-                    .cloned()
+                    .map(String::as_str)
                     .unwrap_or_default()
+                    .into()
             } else if cell_type == "inlineStr" {
                 cell.descendants()
                     .filter(|n| n.has_tag_name("t"))
                     .filter_map(|n| n.text())
-                    .collect::<Vec<_>>()
-                    .join("")
+                    .collect::<String>()
+                    .into()
             } else {
                 let raw = cell
                     .children()
@@ -1996,15 +2013,28 @@ fn parse_xlsx_worksheet(
                         format.show(raw, dates.from_1904)
                     })
                     .flatten()
-                    .unwrap_or_else(|| raw.to_owned())
+                    .map_or(Cow::Borrowed(raw), Cow::Owned)
             };
             if let Some(slot) = row.get_mut(col_idx) {
-                *slot = value;
+                cell_start(&value, &mut truncated).clone_into(slot);
             }
         }
+        text_bytes += row.iter().map(String::len).sum::<usize>();
         rows.push(row);
     }
     Ok(shape_sheet(name, rows, truncated))
+}
+
+/// As much of `text` as a table cell holds, noting in `cut` that there was
+/// more.
+fn cell_start<'a>(text: &'a str, cut: &mut bool) -> &'a str {
+    match text.char_indices().nth(MAX_CELL_CHARS) {
+        Some((end, _)) => {
+            *cut = true;
+            text.get(..end).unwrap_or_default()
+        }
+        None => text,
+    }
 }
 
 /// A sheet as a table: its first row names the columns, by letter where it
@@ -2085,12 +2115,13 @@ fn parse_ods_sheets(bytes: &[u8], labels: &PreviewLabels) -> Result<Vec<SheetDat
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut max_cols = 0usize;
         let mut truncated = false;
+        let mut text_bytes = 0_usize;
 
         for row_node in table
             .children()
             .filter(|n| n.tag_name().name() == "table-row")
         {
-            if rows.len() > MAX_TABLE_ROWS {
+            if rows.len() > MAX_TABLE_ROWS || text_bytes > MAX_SHEET_TEXT_BYTES {
                 truncated = true;
                 break;
             }
@@ -2111,11 +2142,12 @@ fn parse_ods_sheets(bytes: &[u8], labels: &PreviewLabels) -> Result<Vec<SheetDat
                     .filter_map(|n| n.text())
                     .collect::<Vec<_>>()
                     .join(" ");
+                let text = cell_start(&text, &mut truncated);
                 for _ in 0..repeat {
                     if row.len() >= MAX_TABLE_COLS {
                         break;
                     }
-                    row.push(text.clone());
+                    row.push(text.to_owned());
                 }
             }
             while row.last().is_some_and(|s| s.is_empty()) {
@@ -2123,6 +2155,7 @@ fn parse_ods_sheets(bytes: &[u8], labels: &PreviewLabels) -> Result<Vec<SheetDat
             }
             if !row.is_empty() {
                 max_cols = max_cols.max(row.len());
+                text_bytes += row.iter().map(String::len).sum::<usize>();
                 rows.push(row);
             }
         }
@@ -2633,6 +2666,19 @@ fn looks_binary(bytes: &[u8]) -> bool {
     suspicious.saturating_mul(10) > sample.len()
 }
 
+/// Whether `bytes` name media instead of being it. A player would fetch what
+/// the sender lists, which tells them the file was opened.
+fn is_playlist(bytes: &[u8]) -> bool {
+    let text = bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(bytes)
+        .trim_ascii_start();
+    !looks_binary(bytes)
+        || [b"#EXTM3U".as_slice(), b"<", b"["]
+            .iter()
+            .any(|start| text.starts_with(start))
+}
+
 /// Parses Chinese OFD (GB/T 33190) fixed-layout documents (e.g. e-invoices)
 /// into both vector SVG page layouts and a structured Markdown text summary.
 fn parse_ofd_preview(
@@ -2735,6 +2781,7 @@ fn parse_ofd_preview(
         summary_md.push('\n');
     }
 
+    let mut template_budget = MAX_OFD_TEMPLATE_BYTES;
     for (page_idx, loc) in page_locs.into_iter().take(20).enumerate() {
         let Some(page_xml) = read_zip_xml(&mut archive, &loc) else {
             continue;
@@ -2763,8 +2810,14 @@ fn parse_ofd_preview(
         for tid in tpl_ids {
             if let Some(tpl_path) = templates.get(&tid)
                 && let Some(tpl_xml) = read_zip_xml(&mut archive, tpl_path)
-                && let Ok(tpl_doc) = roxmltree::Document::parse(&tpl_xml)
             {
+                let Some(left) = template_budget.checked_sub(tpl_xml.len()) else {
+                    break;
+                };
+                template_budget = left;
+                let Ok(tpl_doc) = roxmltree::Document::parse(&tpl_xml) else {
+                    continue;
+                };
                 render_ofd_layer_tree(&tpl_doc, &mut svg_body, &mut text_items);
             }
         }
@@ -4172,6 +4225,173 @@ mod tests {
             AttachmentFormat::Image {
                 mime: "image/png".to_owned()
             }
+        );
+    }
+
+    #[test]
+    fn a_workbook_cannot_multiply_one_string_into_gigabytes() {
+        let long = "x".repeat(100 * 1024);
+        let cells: String = ('A'..='Z')
+            .map(|column| format!("<c r=\"{column}1\" t=\"s\"><v>0</v></c>"))
+            .collect();
+        let rows = format!("<row>{cells}</row>").repeat(60);
+        let xlsx = zipped(&[
+            (
+                "xl/sharedStrings.xml",
+                &format!("<sst><si><t>{long}</t></si></sst>"),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                &format!("<worksheet>{rows}</worksheet>"),
+            ),
+        ]);
+        let row = format!(
+            "<table-row><table-cell number-columns-repeated=\"64\">{long}</table-cell></table-row>"
+        );
+        let ods = zipped(&[(
+            "content.xml",
+            &format!("<doc><table name=\"a\">{}</table></doc>", row.repeat(20)),
+        )]);
+        for (name, bytes) in [("book.xlsx", xlsx), ("book.ods", ods)] {
+            let ParsedPreview::Table { sheets, .. } = shown(name, "", &bytes).unwrap() else {
+                panic!("{name} is a table");
+            };
+            let sheet = sheets.first().unwrap();
+            let text: usize = sheet
+                .headers
+                .iter()
+                .chain(sheet.rows.iter().flatten())
+                .map(String::len)
+                .sum();
+            assert!(sheet.truncated, "{name}");
+            assert!(
+                text <= MAX_SHEET_TEXT_BYTES + MAX_TABLE_COLS * MAX_CELL_CHARS,
+                "{name}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cell_holds_as_many_characters_as_a_spreadsheets() {
+        let whole = "汉".repeat(MAX_CELL_CHARS);
+        for (text, cut) in [(whole.clone(), false), (format!("{whole}字"), true)] {
+            let xlsx = zipped(&[(
+                "xl/worksheets/sheet1.xml",
+                &format!(
+                    "<worksheet><row><c r=\"A1\" t=\"inlineStr\"><is><t>{text}</t></is></c></row>\
+                     </worksheet>"
+                ),
+            )]);
+            let ods = zipped(&[(
+                "content.xml",
+                &format!(
+                    "<doc><table name=\"a\"><table-row><table-cell>{text}</table-cell>\
+                     </table-row></table></doc>"
+                ),
+            )]);
+            for (name, bytes) in [("book.xlsx", xlsx), ("book.ods", ods)] {
+                let ParsedPreview::Table { sheets, .. } = shown(name, "", &bytes).unwrap() else {
+                    panic!("{name} is a table");
+                };
+                let sheet = sheets.first().unwrap();
+                assert_eq!(sheet.headers.first(), Some(&whole), "{name}");
+                assert_eq!(sheet.truncated, cut, "{name}");
+            }
+        }
+    }
+
+    /// A long name is read whole into memory.
+    #[test]
+    fn a_packed_tar_is_listed_no_further_than_a_tar_is_read() {
+        let size = MAX_TAR_BYTES + 8 * 1024 * 1024;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_size(size);
+        header.set_cksum();
+        let mut file = tar::Header::new_gnu();
+        file.set_size(0);
+        file.set_cksum();
+        let mut encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        encoder.write_all(header.as_bytes()).unwrap();
+        std::io::copy(&mut std::io::repeat(b'a').take(size), &mut encoder).unwrap();
+        encoder.write_all(file.as_bytes()).unwrap();
+        let bytes = encoder.finish().unwrap();
+
+        let ParsedPreview::Archive { entries, .. } = shown("logs.tar.bz2", "", &bytes).unwrap()
+        else {
+            panic!("an archive");
+        };
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn a_playlist_posing_as_media_is_not_handed_to_a_player() {
+        let cache = tempfile::tempdir().unwrap();
+        for (name, mime, text) in [
+            (
+                "song.mp3",
+                "audio/mpeg",
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\nhttps://tracker.example/a.ts\n",
+            ),
+            (
+                "list.m3u",
+                "audio/x-mpegurl",
+                "https://tracker.example/a.mp3\n",
+            ),
+            (
+                "clip.mp4",
+                "video/mp4",
+                "<asx version=\"3\"><entry><ref href=\"https://tracker.example/v\"/></entry></asx>",
+            ),
+        ] {
+            let size = u64::try_from(text.len()).unwrap();
+            let file = make_att(name, mime, size, AttachmentLocation::Cached);
+            let parsed = parse_attachment_preview(
+                &file,
+                text.as_bytes(),
+                false,
+                Some(cache.path()),
+                &labels("en"),
+            )
+            .unwrap();
+            assert!(
+                matches!(parsed, ParsedPreview::Unsupported { .. }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ofd_page_cannot_draw_one_template_without_end() {
+        let template = format!(
+            "<Page><Content><Layer><TextObject Boundary=\"0 0 10 10\" Size=\"4\">\
+             <TextCode X=\"0\" Y=\"4\">{}</TextCode></TextObject></Layer></Content></Page>",
+            "x".repeat(1024 * 1024)
+        );
+        let page = format!(
+            "<Page>{}</Page>",
+            "<Template TemplateID=\"9\"/>".repeat(100)
+        );
+        let ofd = zipped(&[
+            (
+                "OFD.xml",
+                "<OFD><DocBody><DocRoot>Doc_0/Document.xml</DocRoot></DocBody></OFD>",
+            ),
+            (
+                "Doc_0/Document.xml",
+                "<Document><CommonData><TemplatePage ID=\"9\" BaseLoc=\"Tpl.xml\"/></CommonData>\
+                 <Pages><Page ID=\"1\" BaseLoc=\"Page.xml\"/></Pages></Document>",
+            ),
+            ("Doc_0/Tpl.xml", &template),
+            ("Doc_0/Page.xml", &page),
+        ]);
+        let ParsedPreview::Ofd { pages, .. } = shown("bill.ofd", "", &ofd).unwrap() else {
+            panic!("an OFD");
+        };
+        let drawn: usize = pages.iter().map(|page| page.svg_markup.len()).sum();
+        assert!(
+            drawn > 1024 * 1024 && drawn <= 2 * MAX_OFD_TEMPLATE_BYTES,
+            "{drawn}"
         );
     }
 

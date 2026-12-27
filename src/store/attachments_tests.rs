@@ -6,6 +6,7 @@ use std::{
     future::ready,
     path::Path,
     rc::Rc,
+    sync::Mutex,
     time::{Duration, SystemTime},
 };
 
@@ -200,6 +201,8 @@ struct OldMail {
     failures: u32,
     /// Those that were opened: stored now, or found to be gone.
     opened: Vec<i64>,
+    /// Storing one takes as long as a download.
+    slow: bool,
 }
 
 impl OldMail {
@@ -356,6 +359,14 @@ impl Backend for Scripted {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let refused = || Failure::new(FailureKind::Unavailable, "not scripted");
         match query {
+            Query::OpenArchived { id } if OLD_MAIL.with_borrow(|old| old.slow) => {
+                return Box::pin(async move {
+                    timer(DOWNLOAD).await;
+                    Ok(Response::OpenArchived(
+                        OLD_MAIL.with_borrow_mut(|old| old.open(id.0)),
+                    ))
+                });
+            }
             Query::AttachmentResults {
                 filter,
                 offset,
@@ -561,6 +572,9 @@ fn Fixture() -> impl IntoElement {
         let batches = u32::try_from(batches.as_u64().unwrap()).unwrap();
         OLD_MAIL.with_borrow_mut(|old| old.batches = batches);
         spawn(store.load_archive_progress(vec![ACCOUNT]));
+    });
+    on_host_event("old-mail-slow", move |_| {
+        OLD_MAIL.with_borrow_mut(|old| old.slow = true);
     });
     on_host_event("old-mail-failures", move |count| {
         let count = u32::try_from(count.as_u64().unwrap()).unwrap();
@@ -1520,6 +1534,114 @@ fn old_files_are_saved_together_with_the_others() {
     .unwrap();
     // The one its server has no more is left out.
     assert_eq!(names(output.path()), ["note.txt", "old-1.txt", "old-3.txt"]);
+}
+
+/// A center with three old letters found, each of which takes a while to
+/// store, below a letter with `files`.
+fn slow_old_mail_under(files: &[&str]) -> Headless {
+    let mut app = center(&[(1, files)]).unwrap();
+    app.send_host_event("old-mail", 3.into()).unwrap();
+    app.press(OLD_SCAN).unwrap();
+    app.wait_for(OLD_DONE).unwrap();
+    app.wait_for(&preview("old-3.txt")).unwrap();
+    send(&mut app, "old-mail-slow").unwrap();
+    app
+}
+
+#[test]
+fn an_old_file_previewed_from_its_menu_opens_once_stored() {
+    let mut app = slow_old_mail_under(&["note.txt"]);
+    app.right_click(&preview("old-1.txt")).unwrap();
+    app.press("Preview").unwrap();
+    app.wait_for("Contents of old-1.txt").unwrap();
+}
+
+#[test]
+fn an_old_file_does_not_open_over_a_search_changed_while_it_was_stored() {
+    let mut app = slow_old_mail_under(&["note.txt"]);
+    app.right_click(&preview("old-1.txt")).unwrap();
+    app.press("Preview").unwrap();
+    app.type_text("id:attachment-search", "note").unwrap();
+    app.run_for(DOWNLOAD * 2).unwrap();
+    assert!(!app.shows("Contents of old-1.txt"));
+    app.wait_for(&preview("note.txt")).unwrap();
+}
+
+#[test]
+fn abandoning_the_gathering_of_old_files_lets_others_open() {
+    let mut app = slow_old_mail_under(&["note.txt"]);
+    app.press("id:attachment-select-all").unwrap();
+    app.wait_for("4 selected").unwrap();
+    app.press("id:attachment-retain-selected").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    // Choosing one row drops what was gathering all of them.
+    app.press(&preview("note.txt")).unwrap();
+    app.run_for(GONE).unwrap();
+    app.press(&preview("old-3.txt")).unwrap();
+    app.press(&preview("old-3.txt")).unwrap();
+    app.wait_for("Contents of old-3.txt").unwrap();
+}
+
+#[test]
+fn a_dropped_gathering_lets_go_of_no_one_elses_hold() {
+    let mut app = slow_old_mail_under(&["note.txt"]);
+    app.right_click(&preview("old-1.txt")).unwrap();
+    app.press("role:menuitem[Preview]").unwrap();
+    app.wait_for_gone("role:menuitem[Preview]", GONE).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.wait_for("4 selected").unwrap();
+    app.press("id:attachment-retain-selected").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    // Choosing one row drops the gathering, not what stores the first file.
+    app.press(&preview("note.txt")).unwrap();
+    app.wait_for("1 selected").unwrap();
+    app.right_click(&preview("old-3.txt")).unwrap();
+    app.press("role:menuitem[Preview]").unwrap();
+    app.wait_for("Contents of old-1.txt").unwrap();
+    app.run_for(DOWNLOAD * 2).unwrap();
+    assert!(!app.shows("Contents of old-3.txt"));
+}
+
+#[test]
+fn saving_an_old_file_lets_the_next_one_open() {
+    let output = tempdir().unwrap();
+    let mut app = slow_old_mail_under(&["note.txt"]);
+    app.press(&preview("old-1.txt")).unwrap();
+    app.wait_for("1 selected").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for("Saved 1 attachment").unwrap();
+    app.right_click(&preview("old-3.txt")).unwrap();
+    app.press("Preview").unwrap();
+    app.wait_for("Contents of old-3.txt").unwrap();
+}
+
+/// The engine catches a panic of what it drops as it ends, so only the hook
+/// tells.
+#[test]
+fn quitting_while_old_files_are_gathered_touches_no_signal() {
+    static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let next = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let panic = info.to_string();
+        if panic.contains("reactive runtime") {
+            PANICS.lock().unwrap().push(panic);
+        }
+        next(info);
+    }));
+    for button in [
+        "id:attachment-retain-selected",
+        "id:attachment-save-selected",
+    ] {
+        let mut app = slow_old_mail_under(&["note.txt"]);
+        app.press("id:attachment-select-all").unwrap();
+        app.wait_for("4 selected").unwrap();
+        app.press(button).unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        drop(app);
+        let panics = std::mem::take(&mut *PANICS.lock().unwrap());
+        assert!(panics.is_empty(), "{button}: {panics:?}");
+    }
 }
 
 #[test]
