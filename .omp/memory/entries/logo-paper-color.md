@@ -1,9 +1,9 @@
 ---
 id: logo-paper-color
 kind: preference
-summary: FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿;桌面控件高度须与内容相称，不留偏高的条带;悬停底的形状跟随控件，方形复选框配方形底;桌面端不要像 Web:筛选用贴着按钮的即时浮层，不用压暗窗口的表单，工具栏不用描边胶囊下拉和大搜索框
-anchors: [assets/FluxMail.icon/Assets/returns.svg, theme.json, DESIGN.md, src/ui/tokens.rs]
-verified: 2026-12-26
+summary: FluxMail 视觉偏好为纸白与石墨灰、细分隔、对齐的列表和局部身份色，标志白色折面避免薄荷绿;桌面控件高度须与内容相称，不留偏高的条带;悬停底的形状跟随控件，方形复选框配方形底;桌面端不要像 Web:筛选用贴着按钮的即时浮层，不用压暗窗口的表单，工具栏不用描边胶囊下拉和大搜索框;邮件分类是顶部带图标胶囊、选中实心深色，点选筛选同一列表而非分组头，图标须语义对应
+anchors: [assets/FluxMail.icon/Assets/returns.svg, theme.json, DESIGN.md, src/ui/tokens.rs, src/pages/mail_list.rs]
+verified: 2026-12-27
 ---
 用户指出蓝底白色 M 两侧的青绿渐变看起来像变质。后续调色避免在纸白和背景蓝之间加入薄荷绿，尤其注意两侧末端。
 
@@ -14,3 +14,5 @@ verified: 2026-12-26
 2026-12-26 用户指出附件中心的大搜索框、描边胶囊下拉和居中筛选表单"感觉是操作 Web UI"。桌面规则:小型筛选用 `ui::popover` 即时生效;日期用选取器，不手输;工具栏菜单用 `toolbar_menu_button`;列表单击选中、双击或回车打开、空格预览、右键菜单、Shift/⌘ 多选;页脚有取消时页头不放关闭按钮;命令进 macOS 菜单栏。
 
 2026-12-26 用户指出附件中心的复选框是正方形，悬停底却是撑满行高的长方形。小控件的悬停底取与控件同比例的形状，不随行高拉伸(`src/ui/attachments.rs`)。
+
+2026-12-27 用户要求邮件列表分类栏参考带图标的胶囊布局：未选中浅底、选中实心深色，并把语义不符的凑合图标（Rows 当收件箱视图、AtSign/Quote/Contacts 当分类）统一换成合适的 Lucide 图标(`nav::gmail_view_glyph`)。同月再次纠正：收件箱“按分类”是顶部胶囊点选筛选同一列表（含“所有邮件”复原），不要 `InboxLayout::Categories` 的分组标题（主要/通知 组头）。随后细化：默认选中“所有邮件”显示全部；像 Apple Mail 一样非选中胶囊只显示图标、选中才显示图标+文字；分类栏放在搜索框下面并隐藏横向滚动条(`scrollbar(false)`)。分类切换要有过渡（`settle` 着色 + `unfold_rows` 展开 + `cross_fade` 文字淡入，减少动效时直接切换），并支持双指横向滑动/横向滚轮按邻格切换（复用 `ui::turnable(..., true, ...)`，一个手势一步、到头停）。
