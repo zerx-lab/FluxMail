@@ -82,9 +82,11 @@ OpenPGP(PGP/MIME、Autocrypt、WKS)与 S/MIME,支持 LDAP 证书查询，全部�
 
 可用筛选面板，也可组合输入 `合同 type:pdf size:>10MB from:张三 to:李四 after:2026-01-01 is:local`。最近使用显示本机最近用过的 50 个附件。清除记录不会删除邮件或文件。
 
+收到的附件、附件中心里的文件和写信时尚未发出的附件都能预览：PDF、OFD，Office(含旧版 `.doc`、`.xls`、`.ppt`)、OpenDocument、RTF，图片(含 TIFF、Photoshop)，音频、视频，邮件(`.eml`、`.msg`)、日历、联系人，文本与代码，以及 ZIP、7z、RAR、TAR 压缩包。旧版 Office、演示文稿和 RTF 只显示文字，不还原版式。
+
 写信时从回形针菜单进入附件中心，可以复用历史附件。也可在附件中心勾选文件，用所选附件新建空白邮件，不带入原信的收件人、主题和正文，不会自动发送。跨账户添加时请核对来源和发件身份。邮件大小以发件服务器的限制为准，包含编码开销；限制未知时，大邮件会先提示再由你决定是否继续。
 
-已缓存的文件可能被自动清理。选择「保留在本地」可避免自动清理，取消保留后文件重新由缓存管理。中途取消会停止后续下载。保留的文件仍属于原信，删除或替换原信、移除账户，或邮件服务器重建文件夹，都可能移除文件。如需独立备份，请另存。
+已缓存的文件可能被自动清理。选择「保留在本地」可避免自动清理，取消保留后文件重新由缓存管理。中途停止不再下载其余文件。保留的文件仍属于原信，删除或替换原信、移除账户，或邮件服务器重建文件夹，都可能移除文件。如需独立备份，请另存。
 
 </td>
 </tr>
@@ -129,11 +131,21 @@ cargo run          # 直接从 Rust 根启动原生桌面窗口
 nsh run            # 经 NSH 运行同一应用;可加 --target ios | android | macos | linux | windows
 ```
 
-打包发布版:
+为当前系统构建安装包，需要 [Task](https://taskfile.dev) 与 [Bun](https://bun.sh):
 
 ```sh
-nsh package --target macos    # 或 ios、android、linux、windows
+task package                  # 发布配置，完整优化，产物在 .nsh/out
+task package -- --fast        # 关闭 fat LTO，编译快得多，供本地试用
 ```
+
+| 系统 | 安装包 | 另需 |
+|---|---|---|
+| macOS | `.dmg`，内含已签名的应用 | 签名证书(可用 `FLUXMAIL_SIGN` 指定)；没有证书时使用 ad hoc 签名，只能在本机打开 |
+| Windows | `FluxMail-setup.exe`，按用户安装，无需管理员权限 | [Inno Setup 6](https://jrsoftware.org/isinfo.php):`winget install JRSoftware.InnoSetup` |
+| Debian、Ubuntu / Fedora、openSUSE | `.deb` / `.rpm` | |
+| Arch | `.pkg.tar.zst` | `base-devel` |
+
+没有 Task 时运行 `bun scripts/package.ts`。移动端用 `nsh package --target ios` 或 `android` 打包。
 
 应用自始至终由 Rust 与原生代码构成:`cargo run`、`nsh run` 与 `nsh package` 挂载根组件时不启动 JavaScript VM。
 

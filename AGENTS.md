@@ -26,6 +26,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 |`crates/fluxmail-proto`|跨传输的 ID、配置、邮件值类型和 `Query`/`Response`/`Command`/`Event`。二进制内容在 JSON 中用 base64|**必须能编译到 wasm32**，不能依赖线程、socket 或文件系统|
 |`crates/fluxmail-engine`|按账户运行驱动。通过存储、钥匙串、连接器等 trait 实现同步、队列、MIME、账户服务，按应用顺序广播事件。过滤规则按账户选宿主(服务器接口、FluxMail 自写的 Sieve 脚本或无，见 `engine/rules.rs`);本地贝叶斯垃圾邮件过滤：分类器在 `junk.rs`,训练与到达筛选在 `engine/junk.rs`;通讯录同步按账户选来源(CardDAV 设置优先，否则账户邮件服务器自带的通讯录，见 `engine/contacts/sync.rs`);mbox/Maildir 导出与导入、备份还原经注入的 `Files` 按块读写(`engine/transfer/`、`engine/backup.rs`)|禁止依赖 NSH 或具体协议 crate。阻塞调用移到工作线程，持存储锁时不得访问网络或钥匙串|
 |`crates/fluxmail-store-sqlite`|`Storage` 的 SQLite 实现,经 SeaORM(`sea-orm-sync`,rusqlite 驱动;连接 `!Send`,跑在专属 `fluxmail-sqlite` 线程)。实体在 `src/entity/` 是代码侧的表结构;`migrate.rs` 的 `MIGRATIONS` 按 `PRAGMA user_version` 只增迁移,拒绝更新版本的库,迁移前 `quick_check` + `VACUUM INTO` 备份;debug 构建迁移后再跑 SeaORM schema sync(只增),release 只跑迁移;原始正文在 `message_bodies` 表|`rusqlite` 版本必须与 `sea-orm-sync` 所用一致(`libsqlite3-sys` 只能有一份),bundled|
+|`crates/fluxmail-rtf`|读出 RTF 的文字或其中封装的 HTML,供引擎读邮件正文、app 预览附件|无依赖;代码页解码由调用方传入|
 |`crates/fluxmail-net`|TCP 连接、TLS、超时和中断，供行协议共用|rustls + ring + webpki-roots。移动端避免 aws-lc|
 |`crates/fluxmail-imap`、`fluxmail-pop3`|自行解析 IMAP 与 POP3 协议。IMAP 按能力协商增量同步和扩展。POP3 用 UIDL 跟踪下载|只在完成 TLS 或 STARTTLS/STLS 后发送凭据|
 |`crates/fluxmail-jmap`、`fluxmail-gmail`、`fluxmail-graph`|用不透明远端 ID 和状态串同步，原生接口提交邮件;各自的联系人接口(JMAP Contacts、Google People、Graph contacts)经 `StoreConnector::address_book` 转成 vCard 交给引擎|实现引擎的 `StoreConnector`、`StoreSession` 与 `AddressBookSession`|
@@ -75,6 +76,7 @@ nsh check                    # cargo check + 类型检查 App.test.tsx
 nsh test                     # cargo test,再跑 *.test.tsx(headless)
 nsh run                      # 本机后端;--target android | macos | linux | windows | ios
 cargo run                    # 直接跑桌面原生后端
+task package                 # 本机安装包(dmg / setup.exe / deb、rpm、pkg.tar.zst),见 scripts/package.ts;默认发布配置,-- --fast 关闭 fat LTO
 cargo fmt
 ```
 

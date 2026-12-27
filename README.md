@@ -82,9 +82,11 @@ Search Attachment Center by filename, contact or subject. Previously indexed att
 
 Use the filters or combine terms such as `report type:pdf size:>10MB from:Ada to:Sam after:2026-01-01 is:local`. Recent shows the last 50 files used on this device. Clearing that history leaves the messages and files alone.
 
+Preview files in received mail, in Attachment Center and, before sending, in Compose: PDF and OFD, Microsoft Office including the older `.doc`, `.xls` and `.ppt`, OpenDocument, RTF, images including TIFF and Photoshop, audio, video, mail (`.eml`, `.msg`), calendars, contacts, text and code, and ZIP, 7z, RAR and TAR archives. Older Office files, presentations and RTF show their text, not their layout.
+
 In Compose, choose Attachment Center from the attachment menu to reuse files. Or select files in Attachment Center and start a blank email containing just those attachments. Check the sending identity when copying across accounts. Nothing is sent automatically. The sending server sets the message size limit, including encoding. If the limit is unknown, a warning for large messages lets you decide whether to continue.
 
-Cached files can be evicted automatically. Choose **Keep offline** to prevent that, or release the file to let the cache manage it again. Cancel stops the remaining downloads. Offline files belong to their messages: removing the account, deleting or replacing the original message, or the mail server rebuilding its folder can remove them. Save a separate copy for an independent backup.
+Cached files can be evicted automatically. Choose **Keep offline** to prevent that, or release the file to let the cache manage it again. Stop ends the remaining downloads. Offline files belong to their messages: removing the account, deleting or replacing the original message, or the mail server rebuilding its folder can remove them. Save a separate copy for an independent backup.
 
 </td>
 </tr>
@@ -129,11 +131,21 @@ cargo run          # native desktop window, straight from the Rust root
 nsh run            # same app through NSH; add --target ios | android | macos | linux | windows
 ```
 
-Package a release:
+Build an installer for the machine you are on, with [Task](https://taskfile.dev) and [Bun](https://bun.sh):
 
 ```sh
-nsh package --target macos    # or ios, android, linux, windows
+task package                  # the shipping build, fully optimized, written to .nsh/out
+task package -- --fast        # without fat LTO: compiles much faster, for local tries
 ```
+
+| System | Installer | Also needs |
+|---|---|---|
+| macOS | `.dmg` with the signed app | A signing identity (`FLUXMAIL_SIGN` picks one); without any, the app is signed ad hoc and opens on that Mac only |
+| Windows | `FluxMail-setup.exe`, per user, no administrator rights | [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup` |
+| Debian, Ubuntu / Fedora, openSUSE | `.deb` / `.rpm` | |
+| Arch | `.pkg.tar.zst` | `base-devel` |
+
+Without Task, run `bun scripts/package.ts`. Mobile apps are packaged with `nsh package --target ios` or `android`.
 
 The app is Rust and native code from start to end: `cargo run`, `nsh run` and `nsh package` mount the root without a JavaScript VM.
 
