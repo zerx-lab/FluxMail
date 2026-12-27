@@ -6,9 +6,9 @@ use std::sync::{
 };
 
 use fluxmail_proto::{
-    Failure, MailView, MailboxColor, MailboxId, MailboxRights, MessageFlags, MessageMove,
-    OperationId, OperationKind, PartId, Search, SearchCriteria, SearchScope, ThreadNode,
-    UndoOutcome,
+    Auth, Failure, KeyId, MailView, MailboxColor, MailboxId, MailboxRights, MessageFlags,
+    MessageMove, OperationId, OperationKind, PartId, Search, SearchCriteria, SearchScope,
+    ServerSettings, ThreadNode, UndoOutcome,
 };
 
 use super::{
@@ -20,6 +20,7 @@ use super::{
 use crate::engine::rig::undo;
 use crate::{
     BodyPart, BodyState, Disposition, ListVerifier, PartEncoding, RemoteError, RemoteErrorKind,
+    SecretSlot, Secrets,
 };
 
 fn mailbox(engine: &Engine, path: &[&str]) -> Mailbox {
@@ -51,6 +52,63 @@ fn synced(
     let (engine, events) = start(fx, options);
     wait_for(&events, is_idle);
     (engine, events, account)
+}
+
+#[test]
+fn a_remote_search_keeps_the_stored_hits_of_an_account_that_cannot_sign_in() {
+    let certificate = Auth::ClientCertificate(KeyId::new(7));
+    for (auth, secret, kind) in [
+        (Auth::Password, None, FailureKind::Unauthenticated),
+        (Auth::Token, Some(""), FailureKind::InvalidInput),
+        (certificate, None, FailureKind::NotFound),
+    ] {
+        let fx = Fixture::new();
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        fx.server.deliver("INBOX", "Old report", seen());
+        let (engine, _events, account) = synced(&fx, manual_sync(50));
+        drop(engine);
+        let Some(ServerSettings::Imap(mut settings)) =
+            fx.storage.accounts().unwrap()[0].settings.clone()
+        else {
+            panic!("not an IMAP account");
+        };
+        settings.auth = auth;
+        fx.storage
+            .clone()
+            .set_account_settings(account, &ServerSettings::Imap(settings))
+            .unwrap();
+        match secret {
+            Some(secret) => fx.secrets.put_password(account, secret),
+            None => fx.secrets.delete(SecretSlot::Password(account)).unwrap(),
+        }
+        let (engine, _events) = start(&fx, manual_sync(50));
+
+        let response = engine
+            .query(Query::Search(Search {
+                scope: SearchScope::All,
+                criteria: SearchCriteria {
+                    subject: Some("report".into()),
+                    ..SearchCriteria::default()
+                },
+                remote: true,
+                limit: 10,
+                cursor: None,
+            }))
+            .unwrap();
+        let Response::Search(found) = response else {
+            panic!("{response:?}");
+        };
+
+        assert_eq!(found.messages.len(), 1, "{kind:?}");
+        assert!(
+            matches!(
+                &found.remote,
+                fluxmail_proto::RemoteSearch::Failed(failure) if failure.kind == kind
+            ),
+            "{kind:?}: {:?}",
+            found.remote
+        );
+    }
 }
 
 #[test]

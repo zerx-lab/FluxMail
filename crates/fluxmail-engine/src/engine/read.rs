@@ -566,8 +566,16 @@ impl Engine {
                         hits.push(summary);
                     }
                 }
+                // Nor can one that cannot be signed in to.
                 Err(
-                    error @ (Error::Remote(_) | Error::SyncUnavailable(_) | Error::FetchTimedOut),
+                    error @ (Error::Remote(_)
+                    | Error::SyncUnavailable(_)
+                    | Error::FetchTimedOut
+                    | Error::Auth(_)
+                    | Error::PasswordMissing(_)
+                    | Error::EmptyToken
+                    | Error::KeyNotFound(_)
+                    | Error::Secrets(_)),
                 ) => {
                     log::warn!("account {account}: the server search failed: {error}");
                     if remote == RemoteSearch::Complete {
