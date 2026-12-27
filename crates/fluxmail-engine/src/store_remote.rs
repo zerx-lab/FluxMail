@@ -512,20 +512,17 @@ pub trait StoreSession: Send {
     /// listing the server has, paged as its limits ask.
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError>;
 
-    /// The ids of the messages of `folder` that the server received before
-    /// `before` (Unix seconds), and the token of the page after these, if
+    /// The ids of the messages of `folder` that match `criteria` as far as
+    /// the server can judge them, with the token of the page after these, if
     /// any; `page` is the token of the page to list, `None` for the first.
+    /// The server's dates are those it received the messages at.
     fn list_ids(
         &mut self,
         folder: &str,
-        before: i64,
+        criteria: &SearchCriteria,
         _page: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>), RemoteError> {
-        let criteria = SearchCriteria {
-            before: Some(before),
-            ..SearchCriteria::default()
-        };
-        let found = self.search(Some(folder), &criteria, u32::MAX)?;
+        let found = self.search(Some(folder), criteria, u32::MAX)?;
         Ok((found.into_iter().map(|item| item.id).collect(), None))
     }
 

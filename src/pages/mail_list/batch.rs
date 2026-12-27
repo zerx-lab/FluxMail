@@ -1329,6 +1329,10 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         })
                         .disabled(move || no_target(false)),
                     )
+                    .child(
+                        ui::reader::can_save_files()
+                            .then(|| crate::pages::settings::export_item(&more_targets)),
+                    )
                     .child(when(
                         move || {
                             actions.with(|a| {

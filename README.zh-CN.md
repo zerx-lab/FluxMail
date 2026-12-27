@@ -100,7 +100,7 @@ CardDAV、JMAP Contacts、Google People 与 Outlook 联系人，双向同步。
 <td valign="top">
 
 ### 数据随身带走
-将文件夹或账户导出为 mbox 或 Maildir，也可导入 mbox、eml 或 Maildir。备份包含设置、规则与联系人；私钥只在你选择时加入，并用口令保护。绝不包含密码或令牌。
+将所选邮件、文件夹或账户导出为 mbox 或 Maildir，可按日期、发件人、状态和附件筛选，并包含仅在服务器上的邮件；也可导入 mbox、eml 或 Maildir。备份包含设置、规则与联系人；私钥只在你选择时加入，并用口令保护。绝不包含密码或令牌。
 
 </td>
 </tr>

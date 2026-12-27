@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::slice;
 
-use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId};
+use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId, SearchCriteria};
 
 use super::{
     Emptying, Placement, Protected, Round, Step, announce_mailboxes, announce_removals,
@@ -436,11 +436,15 @@ impl Round<'_, '_, '_> {
                 ids: BTreeSet::new(),
                 page: None,
             });
+        let criteria = SearchCriteria {
+            before: Some(entry.queued_at),
+            ..SearchCriteria::default()
+        };
         loop {
-            let listed =
-                self.driver
-                    .session
-                    .list_ids(remote, entry.queued_at, listing.page.as_deref());
+            let listed = self
+                .driver
+                .session
+                .list_ids(remote, &criteria, listing.page.as_deref());
             let (ids, next) = match listed {
                 Ok(page) => page,
                 Err(error) => {

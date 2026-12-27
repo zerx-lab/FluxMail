@@ -770,6 +770,34 @@ impl GraphSession {
         }
     }
 
+    /// A page of the ids of the messages of `folder` that match `criteria`,
+    /// with the link to the next one. Text criteria take the whole search in
+    /// one page: Graph filters by none of them.
+    pub(crate) fn list_ids(
+        &self,
+        folder: &str,
+        criteria: &SearchCriteria,
+        page: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), RemoteError> {
+        let reply = match (page, search::plan(criteria)) {
+            (Some(link), _) => self.http.follow(link, None)?,
+            (None, Plan::Filter(filter)) => {
+                let target = self.http.under(&format!(
+                    "/mailFolders/{}/messages?$filter={}&$select=id&$top={PROBE_PAGE}",
+                    segment(folder),
+                    value(&filter),
+                ));
+                self.http.get(&target, None)?
+            }
+            (None, Plan::Keywords(_)) => {
+                let found = self.search(Some(folder), criteria, u32::MAX)?;
+                return Ok((found.into_iter().map(|item| item.id).collect(), None));
+            }
+        };
+        let Page { value, next, .. } = reply.ok()?.json::<Page<Id>>()?;
+        Ok((value.into_iter().map(|message| message.id).collect(), next))
+    }
+
     /// Up to `want` items of the listing at `target` that pass `keep`,
     /// following the pages. `target` carries a query; `$top` is added.
     fn collect(

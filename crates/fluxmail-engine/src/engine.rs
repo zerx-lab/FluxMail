@@ -117,7 +117,7 @@ impl Engine {
 
     /// [`query`](Self::query) for a caller that may stop waiting: after
     /// `abandon` is given up, an attachment whose download has not begun is
-    /// not fetched, and the query fails.
+    /// not fetched, an export of mail ends, and the query fails.
     pub fn query_unless(&self, query: Query, abandon: &Abandon) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
@@ -430,20 +430,9 @@ impl Engine {
             }
             Query::ReplyReminders => self.reply_reminders().map(Response::ReplyReminders),
             Query::RetentionPolicies => self.retention_policies().map(Response::RetentionPolicies),
-            Query::ExportMailbox {
-                mailbox,
-                format,
-                path,
-            } => self
-                .export_mailbox(mailbox, format, &path)
-                .map(Response::ExportMailbox),
-            Query::ExportAccount {
-                account,
-                format,
-                path,
-            } => self
-                .export_account(account, format, &path)
-                .map(Response::ExportAccount),
+            Query::ExportMail(request) => self
+                .export_mail(&request, abandon)
+                .map(Response::ExportMail),
             Query::ExportBackup {
                 secret_key_passphrase,
             } => self
@@ -792,6 +781,10 @@ impl Engine {
             Command::ImportMaildir { mailbox, path } => self.import_maildir(mailbox, &path),
             Command::ImportMaildirTree { account, path } => {
                 self.import_maildir_tree(account, &path)
+            }
+            Command::StopExport { path } => {
+                self.stop_export(&path);
+                Ok(())
             }
             Command::RestoreBackup {
                 data,

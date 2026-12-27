@@ -107,8 +107,8 @@ pub(crate) use preferences::{
 };
 pub(crate) use residency::{Residency, try_use_residency};
 pub(crate) use transfer::{
-    BackupFile, ExportFilter, ExportSource, ImportFailure, ImportSource, TransferJob,
-    TransferOutcome, TransferResult, write_file, write_private,
+    BackupFile, ImportFailure, ImportSource, MailExport, TransferJob, TransferOutcome,
+    TransferResult, write_file, write_private,
 };
 
 /// Final outcome of a completed background send/draft task.
@@ -945,6 +945,7 @@ impl Store {
             Event::RetentionChanged(policies) => self.retention_changed(policies),
             Event::BackupRestored(report) => self.backup_restored(report),
             Event::MailImported(report) => self.mail_imported(report),
+            Event::ExportProgress(progress) => self.export_progressed(&progress),
             Event::ContactsImported(report) => self.contacts_imported(report),
             Event::TemplatesChanged(_) | Event::NewMailSettingsChanged(_) => {}
             Event::SenderPoliciesChanged(policies) => self.triage.set_policies(policies),

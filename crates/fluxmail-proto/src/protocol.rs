@@ -625,28 +625,21 @@ pub enum Query {
     ReplyReminders,
     /// The retention policies, by folder.
     RetentionPolicies,
-    /// Writes every message of a folder to `path` through the host the
-    /// engine runs in, a piece at a time, so that a folder larger than memory
-    /// exports: [`ArchiveFormat::Mbox`](crate::ArchiveFormat) makes one mbox
-    /// file, [`ArchiveFormat::Maildir`](crate::ArchiveFormat) a Maildir
-    /// directory. A message whose text is not stored is fetched from its
-    /// server first, like [`Query::MessageSource`]. A file that is half
-    /// written when the export fails is not left behind. Refused with
+    /// Writes messages to a path through the host the engine runs in, a
+    /// piece at a time, so that a folder larger than memory exports. A folder
+    /// or single messages make one mbox file
+    /// ([`ArchiveFormat::Mbox`](crate::ArchiveFormat)) or a Maildir directory
+    /// ([`ArchiveFormat::Maildir`](crate::ArchiveFormat)); an account makes a
+    /// directory with one file per folder, or a Maildir++ tree. A message
+    /// whose text is not stored is fetched from its server first, like
+    /// [`Query::MessageSource`]. A server that cannot be reached for a moment
+    /// is asked again for about two minutes before the export fails. A file
+    /// that is half written then is not left behind. Announces
+    /// [`Event::ExportProgress`] and ends early with
+    /// [`Command::StopExport`]. Refused with
     /// [`FailureKind::Unsupported`](crate::FailureKind) by a host that cannot
     /// write files.
-    ExportMailbox {
-        mailbox: MailboxId,
-        format: crate::ArchiveFormat,
-        path: String,
-    },
-    /// As [`Query::ExportMailbox`] for every selectable folder of an
-    /// account: with `Mbox` into the directory `path`, one file per folder;
-    /// with `Maildir` as a Maildir++ tree below `path`.
-    ExportAccount {
-        account: AccountId,
-        format: crate::ArchiveFormat,
-        path: String,
-    },
+    ExportMail(crate::ExportRequest),
     /// A backup of the engine's settings as one JSON file with a format
     /// version: the accounts with their server settings (never a password
     /// or token), identities, rules and automatic replies, the proxy and
@@ -655,7 +648,7 @@ pub enum Query {
     /// new mail settings. Secret keys are in it only with a
     /// `secret_key_passphrase`, protected by it (a locked key, or one the
     /// engine cannot export, is left out and named in the warnings). Mail is
-    /// not part of it: see [`Query::ExportAccount`].
+    /// not part of it: see [`Query::ExportMail`].
     ExportBackup {
         #[serde(default)]
         secret_key_passphrase: Option<String>,
@@ -793,8 +786,7 @@ pub enum Response {
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
     RetentionPolicies(Vec<RetentionPolicy>),
-    ExportMailbox(crate::ExportReport),
-    ExportAccount(crate::ExportReport),
+    ExportMail(crate::ExportReport),
     ExportBackup(crate::BackupExport),
     NewMailSettings(crate::NewMailSettings),
     SenderGroups(Vec<crate::SenderGroup>),
@@ -1916,6 +1908,11 @@ pub enum Command {
         account: AccountId,
         path: String,
     },
+    /// Ends the running export to `path` ([`Query::ExportMail`]), which then
+    /// fails. Without effect when none runs.
+    StopExport {
+        path: String,
+    },
     /// Restores the settings of a backup ([`Query::ExportBackup`]). Accounts
     /// are matched by address: one the engine lacks is made, with its server
     /// settings and no credentials; one it has keeps its server settings,
@@ -2232,6 +2229,9 @@ pub enum Event {
     /// messages stay. One that is refused or fails before that changed no
     /// folder's mail: it is answered with the failure and publishes none.
     MailImported(crate::ImportReport),
+    /// How far an export is ([`Query::ExportMail`]): once its messages are
+    /// counted, about every second from then on, and at its last message.
+    ExportProgress(crate::ExportProgress),
     /// What a restored backup did, after the events of its changes.
     BackupRestored(crate::RestoreReport),
     /// The new mail settings after a change made here, replacing what was
@@ -5196,33 +5196,41 @@ mod tests {
     #[test]
     fn transfer_queries_commands_and_events_round_trip_through_json() {
         use crate::{
-            ArchiveFormat, BackupExport, ExportReport, MailboxNotify, NewMailSettings,
-            RestoreReport,
+            ArchiveFormat, BackupExport, ExportFilter, ExportProgress, ExportReport, ExportRequest,
+            ExportSource, MailboxNotify, NewMailSettings, RestoreReport,
         };
 
         let mailbox = MailboxId::new(3);
         let account = AccountId::new(1);
-        round_trip(&Query::ExportMailbox {
-            mailbox,
-            format: ArchiveFormat::Maildir,
+        for source in [
+            ExportSource::Mailbox(mailbox),
+            ExportSource::Account(account),
+        ] {
+            round_trip(&Query::ExportMail(ExportRequest {
+                source,
+                filter: ExportFilter::default(),
+                format: ArchiveFormat::Maildir,
+                server: true,
+                path: "/tmp/inbox".to_owned(),
+            }));
+        }
+        round_trip(&Command::StopExport {
             path: "/tmp/inbox".to_owned(),
         });
-        round_trip(&Query::ExportAccount {
-            account,
-            format: ArchiveFormat::Mbox,
-            path: "/tmp/ada".to_owned(),
-        });
+        round_trip(&Event::ExportProgress(ExportProgress {
+            path: "/tmp/inbox".to_owned(),
+            done: 2,
+            total: 9,
+        }));
         round_trip(&Query::ExportBackup {
             secret_key_passphrase: Some("correct horse".to_owned()),
         });
         round_trip(&Query::NewMailSettings);
-        round_trip(&Response::ExportMailbox(ExportReport::default()));
-        round_trip(&Response::ExportAccount(ExportReport {
+        round_trip(&Response::ExportMail(ExportReport {
             folders: 2,
             messages: 9,
-            skipped: 0,
-            unreadable: 0,
             bytes: 1234,
+            ..ExportReport::default()
         }));
         round_trip(&Response::ExportBackup(BackupExport {
             data: Bytes(b"{}".to_vec()),

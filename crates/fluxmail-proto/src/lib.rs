@@ -163,8 +163,9 @@ pub use submission::{HoldLimit, SubmissionCapabilities};
 pub use tag::{Tag, TagId, is_keyword_atom};
 pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
 pub use transfer::{
-    ArchiveFormat, BackupExport, BackupIssue, BackupItem, BackupReason, ExportReport, ImportReport,
-    MailboxNotify, NewMailSettings, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    ArchiveFormat, BackupExport, BackupIssue, BackupItem, BackupReason, ExportFilter,
+    ExportProgress, ExportReport, ExportRequest, ExportSource, ImportReport, MailboxNotify,
+    NewMailSettings, RestoreReport, RestoredAccount, RestoredAccountOutcome,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

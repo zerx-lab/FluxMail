@@ -12,6 +12,7 @@ use crate::{Error, OpId, RemoteError, RemoteErrorKind, Storage, StoreSession, St
 
 mod archive;
 mod content;
+mod export;
 mod replay;
 mod sync;
 #[cfg(test)]

@@ -413,10 +413,10 @@ impl StoreSession for Session {
     fn list_ids(
         &mut self,
         folder: &str,
-        before: i64,
+        criteria: &SearchCriteria,
         page: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>), RemoteError> {
-        sync::list_ids(&self.http, folder, before, page)
+        sync::list_ids(&self.http, folder, criteria, page)
     }
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         self.sync_cache.invalidate();

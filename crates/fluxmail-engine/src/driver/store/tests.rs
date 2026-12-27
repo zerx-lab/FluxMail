@@ -519,7 +519,7 @@ impl StoreSession for Script {
     fn list_ids(
         &mut self,
         folder: &str,
-        _before: i64,
+        _criteria: &SearchCriteria,
         page: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>), RemoteError> {
         let Some(Action::Ids(expected_folder, expected_page, result)) = self.next() else {

@@ -125,6 +125,15 @@ impl StoreSession for JmapSession {
         self.unread_ids(folder, before)
     }
 
+    fn list_ids(
+        &mut self,
+        folder: &str,
+        criteria: &SearchCriteria,
+        _page: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), RemoteError> {
+        self.matching_ids(folder, criteria).map(|ids| (ids, None))
+    }
+
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         self.mark_read(ids)
     }

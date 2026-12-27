@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use fluxmail_proto::SearchCriteria;
 use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, QuotaRoot};
 
-use super::{archive, structure, sync};
+use super::{archive, export, structure, sync};
 use crate::driver::{Reply, Request, StructureOf, Structures, keep_body, text_of};
 use crate::engine::keys;
 use crate::shared::Ctx;
@@ -55,6 +55,13 @@ pub(super) fn answer(
         Request::OpenArchived { mailbox, remote } => {
             open_archived(session, ctx, *mailbox, remote).map(Reply::Found)
         }
+        Request::List {
+            mailbox, criteria, ..
+        } => export::list(session, ctx, *mailbox, criteria).map(|ids| Reply::Listed(ids, None)),
+        Request::Heads { mailbox, ids } => {
+            export::heads(session, ctx, *mailbox, ids).map(Reply::Heads)
+        }
+        Request::Raw { mailbox, id } => export::raw(session, ctx, *mailbox, id).map(Reply::Raw),
         Request::Search {
             mailboxes,
             criteria,

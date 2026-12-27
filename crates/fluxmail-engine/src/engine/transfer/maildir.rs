@@ -18,7 +18,7 @@
 //! (`%`, `.`, `/`, `\`, `:`, `?`, `*`, `"`, `<`, `>`, `|`) is written `%` and
 //! its two hex digits.
 
-use fluxmail_proto::{MessageFlags, MessageId};
+use fluxmail_proto::MessageFlags;
 
 /// The directories of a Maildir.
 pub(super) const CUR: &str = "cur";
@@ -45,19 +45,19 @@ fn letters(flags: MessageFlags) -> String {
     .collect()
 }
 
-/// Where the message goes in its Maildir and under what name: unique among
-/// the messages of one export, since it holds the id.
-pub(super) fn file_name(date: i64, id: MessageId, flags: MessageFlags) -> (&'static str, String) {
-    file_name_with(INFO_MARK, date, id, flags)
+/// Where the message goes in its Maildir and under what name. `unique` is
+/// unlike that of any other message there.
+pub(super) fn file_name(date: i64, unique: &str, flags: MessageFlags) -> (&'static str, String) {
+    file_name_with(INFO_MARK, date, unique, flags)
 }
 
 fn file_name_with(
     mark: char,
     date: i64,
-    id: MessageId,
+    unique: &str,
     flags: MessageFlags,
 ) -> (&'static str, String) {
-    let unique = format!("{date}.M{}.fluxmail", id.get());
+    let unique = format!("{date}.{unique}.fluxmail");
     let letters = letters(flags);
     if letters.is_empty() {
         (NEW, unique)
@@ -186,9 +186,8 @@ mod tests {
 
     #[test]
     fn a_message_without_flags_goes_to_new_and_others_to_cur() {
-        let id = MessageId::new(7);
         assert_eq!(
-            file_name(100, id, MessageFlags::default()),
+            file_name(100, "M7", MessageFlags::default()),
             (NEW, "100.M7.fluxmail".to_owned())
         );
         let seen = MessageFlags {
@@ -196,7 +195,7 @@ mod tests {
             ..MessageFlags::default()
         };
         assert_eq!(
-            file_name_with(':', 100, id, seen),
+            file_name_with(':', 100, "M7", seen),
             (CUR, "100.M7.fluxmail:2,S".to_owned())
         );
     }
@@ -210,7 +209,7 @@ mod tests {
             seen: true,
             ..MessageFlags::default()
         };
-        let (directory, name) = file_name_with(';', 100, MessageId::new(7), seen);
+        let (directory, name) = file_name_with(';', 100, "M7", seen);
         assert!(!name.contains(RESERVED), "{name}");
         assert_eq!(flags_of(&name, directory), seen);
 

@@ -1819,6 +1819,41 @@ fn unread_messages_are_listed_by_id_and_marked_read_in_batches_of_twenty() {
 }
 
 #[test]
+fn matching_messages_are_listed_by_id_a_page_at_a_time() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let mut wanted: Vec<String> = (0..5_i64)
+        .map(|n| add(&fake, INBOX, &format!("in range {n}"), T0 + n))
+        .collect();
+    add(&fake, INBOX, "early", T0 - 1000);
+    add(&fake, INBOX, "late", T0 + 1000);
+    add(&fake, TRASH, "elsewhere", T0);
+    fake.state().page_cap = 2;
+    let criteria = SearchCriteria {
+        since: Some(T0),
+        before: Some(T0 + 500),
+        ..SearchCriteria::default()
+    };
+
+    let (mut listed, mut pages, mut page) = (Vec::new(), 0, None);
+    loop {
+        let (ids, next) = session.list_ids(INBOX, &criteria, page.as_deref()).unwrap();
+        listed.extend(ids);
+        pages += 1;
+        page = next;
+        if page.is_none() {
+            break;
+        }
+    }
+
+    listed.sort();
+    wanted.sort();
+    assert_eq!(listed, wanted);
+    assert_eq!(pages, 3);
+    assert_clean(&fake);
+}
+
+#[test]
 fn a_submission_names_no_recipient_it_could_smuggle() {
     let fake = FakeGraph::start();
     let mut session = open(&fake);

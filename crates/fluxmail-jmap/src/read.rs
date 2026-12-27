@@ -752,6 +752,18 @@ impl JmapSession {
         self.query_all("Email/query", &account, &filter, &sort())
     }
 
+    /// The ids of the emails of mailbox `folder` that match `criteria`,
+    /// without fetching them.
+    pub(crate) fn matching_ids(
+        &mut self,
+        folder: &str,
+        criteria: &SearchCriteria,
+    ) -> Result<Vec<String>, RemoteError> {
+        let account = self.account();
+        let filter = email_filter(Some(folder), criteria);
+        self.query_all("Email/query", &account, &filter, &sort())
+    }
+
     /// The ids of everything the query `method` finds, paged as far as the
     /// server's query limit asks. A server without that query or filter is
     /// an [`Unsupported`](fluxmail_engine::RemoteErrorKind::Unsupported)

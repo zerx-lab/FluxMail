@@ -62,7 +62,8 @@ pub(crate) use mail_list::mail_list_surface;
 pub(crate) use mail_reader::mail_reader_surface;
 pub(crate) use notifications::notifications_settings_surface;
 pub(crate) use settings::{
-    certificate_review, over_pages, provide_over_pages, settings_tab_surface,
+    certificate_review, export_dialog, over_pages, provide_export_dialog, provide_over_pages,
+    settings_tab_surface,
 };
 pub(crate) use tasks::task_bell;
 pub(crate) use translation::translation_settings_surface;

@@ -180,6 +180,8 @@ pub enum Error {
     FetchTimedOut,
     #[error("the account stopped syncing")]
     SyncStopped,
+    #[error("the export was stopped")]
+    ExportStopped,
     #[error("storage failed: {0}")]
     Storage(#[from] StorageError),
     #[error("the engine's storage lock was poisoned by an earlier panic")]
@@ -424,6 +426,7 @@ impl From<Error> for Failure {
             | Error::SyncUnavailable(_)
             | Error::FetchTimedOut
             | Error::SyncStopped
+            | Error::ExportStopped
             | Error::Storage(_) => FailureKind::Unavailable,
             Error::Poisoned => FailureKind::Internal,
             Error::File(file) => match file.kind {

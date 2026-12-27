@@ -367,6 +367,9 @@ impl Transaction<'_> {
             Request::Structures { .. }
             | Request::Archive { .. }
             | Request::OpenArchived { .. }
+            | Request::List { .. }
+            | Request::Heads { .. }
+            | Request::Raw { .. }
             | Request::Rules
             | Request::SetRules(_)
             | Request::Vacation

@@ -3039,6 +3039,10 @@ fn rows(
                         Rc::clone(&targets),
                     ))
                     .child(batch::row_menu(store, list, prefs, pane, chosen))
+                    .child(
+                        ui::reader::can_save_files()
+                            .then(|| crate::pages::settings::export_item(&targets)),
+                    )
                     .child(crate::pages::message_actions::block_item(store, &targets))
                     .child(batch::delete_menu_item(store, list, pane, chosen)),
             );

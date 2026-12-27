@@ -860,6 +860,40 @@ fn batch_checkbox_and_keyboard_select_only_shown_messages() {
 }
 
 #[test]
+fn picked_messages_are_exported_or_others_chosen_by_folder() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(SELECT).unwrap();
+    app.press("role:checkbox[/First survey/]").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+    choose(&mut app, "Export…");
+    app.wait_for("Messages selected: 1").unwrap();
+    let picked = files.path().join("picked.mbox");
+    app.on_save_dialog(Some(picked.clone())).unwrap();
+    app.press("role:button[Export…]").unwrap();
+    app.wait_for("Export finished. Messages: 1").unwrap();
+    let text = std::fs::read_to_string(&picked).unwrap();
+    assert!(text.contains(FIRST) && !text.contains(SECOND));
+
+    app.press("role:radio[By conditions]").unwrap();
+    app.press("role:button[Folder]").unwrap();
+    app.press("role:menuitemradio[Sent]").unwrap();
+    let folder = files.path().join("folder.mbox");
+    app.on_save_dialog(Some(folder.clone())).unwrap();
+    app.press("role:button[Export…]").unwrap();
+    app.wait_for("Export finished. Messages: 1, folders: 1")
+        .unwrap();
+    let text = std::fs::read_to_string(&folder).unwrap();
+    assert!(text.contains("Unrelated delivery") && !text.contains(FIRST));
+
+    // The messages stay picked under the dialog.
+    app.press("role:button[Close] >> nth=0").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+}
+
+#[test]
 fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());

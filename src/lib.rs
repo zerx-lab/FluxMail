@@ -254,6 +254,7 @@ fn app_shell(
     pages::ensure_compose_cache(nav);
     pages::provide_book();
     pages::provide_label_dialogs();
+    pages::provide_export_dialog();
     let extensions = Extensions::new();
     provide_context(extensions);
     if let Some(setup) = setup_extensions {
@@ -300,6 +301,7 @@ fn app_shell(
             .child((!is_desktop()).then(pages::mobile_compose_dialog))
             .child(pages::contact_editor_overlay())
             .child(pages::label_dialogs())
+            .child(pages::export_dialog())
             .child(pages::block_sender_dialog())
             // Over any dialog: a refused certificate is judged where the
             // error shows, without losing what that dialog holds.

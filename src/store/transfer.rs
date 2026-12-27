@@ -2,8 +2,8 @@
 //! rules.
 //!
 //! One transfer runs at a time and belongs to the store, not to the page that
-//! started it: leaving settings neither stops it nor loses its result. The
-//! engine has no way to stop a transfer once it runs, so none is offered.
+//! started it: leaving settings neither stops it nor loses its result. Only
+//! an export can be stopped once it runs: it changes no mail.
 
 mod files;
 
@@ -15,10 +15,10 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, BackupExport, BackupIssue, Command, ExportReport, ImportReport,
-    MailboxId, MailboxRole, MessageFormat, MessageId, MessageSummary, Query, Response,
-    RestoreReport, RetentionAction, RetentionPolicy, Search, SearchCriteria, SearchScope,
-    ServerSettings,
+    AccountId, ArchiveFormat, BackupExport, BackupIssue, Command, ExportFilter, ExportProgress,
+    ExportReport, ExportRequest, ExportSource, ImportReport, MailboxId, MailboxRole, MessageId,
+    MessageSummary, Query, Response, RestoreReport, RetentionAction, RetentionPolicy, Search,
+    SearchCriteria, SearchScope, ServerSettings,
 };
 use nsh_core::prelude::*;
 
@@ -27,7 +27,8 @@ use crate::{mail_security::sanitize_filename, picked_file::PickedFile};
 
 pub(crate) use files::{BackupFile, write_file, write_private};
 
-/// How often the size of a running export is read.
+/// How often the size of a running export is read, and a stop the engine may
+/// have missed is repeated.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many matches one search page asks for.
@@ -64,6 +65,13 @@ pub(crate) struct TransferProgress {
     pub(crate) subject: SharedString,
     /// Bytes an export wrote so far.
     pub(crate) written: u64,
+    /// How many messages an export has dealt with and has in all, once it
+    /// knows.
+    pub(crate) counted: Option<(u32, u32)>,
+    /// Whether the person stopped the export.
+    pub(crate) stopping: bool,
+    /// What the engine calls the export: the path it writes to.
+    path: Option<String>,
     /// Messages an import brings, once they are counted.
     pub(crate) messages: Option<u32>,
 }
@@ -111,6 +119,9 @@ impl TransferOutcome {
             }
             Self::Restored(report) => {
                 nsh_core::t!("data.restore.done", accounts = report.accounts.len())
+            }
+            Self::Exported { report, .. } if report.folders == 0 => {
+                nsh_core::t!("data.export.done_messages", messages = report.messages)
             }
             Self::Exported { report, .. } => nsh_core::t!(
                 "data.export.done",
@@ -164,27 +175,21 @@ pub(crate) struct TransferResult {
     pub(crate) result: Result<TransferOutcome, Message>,
 }
 
-/// Which messages of a folder an export takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExportFilter {
-    All,
-    Unread,
-    Starred,
+/// What an export takes and writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MailExport {
+    pub(crate) source: ExportSource,
+    pub(crate) filter: ExportFilter,
+    pub(crate) format: ArchiveFormat,
+    /// Whether mail that is only on the server comes along.
+    pub(crate) server: bool,
 }
 
-/// What an export writes. The `to` of [`Store::export_mail`] is the file for
-/// `FolderFile`, and the folder that gets a new one for the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExportSource {
-    FolderFile {
-        mailbox: MailboxId,
-        filter: ExportFilter,
-    },
-    FolderMaildir(MailboxId),
-    Account {
-        account: AccountId,
-        format: ArchiveFormat,
-    },
+impl MailExport {
+    /// Whether it writes one file; any other fills a new folder.
+    pub(crate) fn is_one_file(&self) -> bool {
+        self.format == ArchiveFormat::Mbox && !matches!(self.source, ExportSource::Account(_))
+    }
 }
 
 #[derive(Debug)]
@@ -315,6 +320,9 @@ impl Store {
                 job,
                 subject,
                 written: 0,
+                counted: None,
+                stopping: false,
+                path: None,
                 messages: None,
             }));
         });
@@ -358,24 +366,68 @@ impl Store {
         });
     }
 
-    /// Reads the size of `path` until transfer `id` ends: the engine tells
-    /// no progress of its own.
-    fn follow_size(self, id: u64, path: PathBuf) {
+    /// Reads the size of `path`, which the engine calls `name`, until export
+    /// `id` ends. A stop pressed before the engine began the export found
+    /// nothing to stop, so it is sent again.
+    fn follow_export(self, id: u64, path: PathBuf, name: String) {
         self.run_operation(async move {
             loop {
                 timer(PROGRESS_INTERVAL).await;
-                let current = self
-                    .transfers
-                    .running
-                    .with_untracked(|running| running.as_ref().is_some_and(|now| now.id == id));
-                if !current {
+                let Some(stopping) = self.stopping(id) else {
                     return;
+                };
+                if stopping {
+                    self.send_stop(name.clone()).await;
                 }
                 let path = path.clone();
                 let Ok(written) = blocking(move || files::size(&path)).await else {
                     return;
                 };
                 self.update_transfer(id, |progress| progress.written = written);
+            }
+        });
+    }
+
+    /// Whether export `id` is being stopped; `None` once it has ended.
+    fn stopping(self, id: u64) -> Option<bool> {
+        self.transfers.running.with_untracked(|running| {
+            running
+                .as_ref()
+                .filter(|now| now.id == id)
+                .map(|now| now.stopping)
+        })
+    }
+
+    async fn send_stop(self, path: String) {
+        if let Err(error) = self.send(Command::StopExport { path }).await {
+            log::warn!("an export could not be stopped: {}", error.text());
+        }
+    }
+
+    /// Ends the running export; what it wrote so far goes.
+    pub(crate) fn stop_export(self) {
+        let mut name = None;
+        self.transfers.running.update(|running| {
+            if let Some(now) = running
+                .as_mut()
+                .filter(|now| now.job == TransferJob::Export)
+            {
+                now.stopping = true;
+                name.clone_from(&now.path);
+            }
+        });
+        if let Some(name) = name {
+            self.run_operation(self.send_stop(name));
+        }
+    }
+
+    pub(super) fn export_progressed(self, progress: &ExportProgress) {
+        self.transfers.running.update(|running| {
+            if let Some(now) = running
+                .as_mut()
+                .filter(|now| now.path.as_ref() == Some(&progress.path))
+            {
+                now.counted = Some((progress.done, progress.total));
             }
         });
     }
@@ -447,140 +499,86 @@ impl Store {
         self.settle_transfer(TransferJob::Restore, Ok(TransferOutcome::Restored(report)));
     }
 
-    /// Exports mail; `name` is the folder's or account's, for the screen and
-    /// for a new folder's name.
-    pub(crate) fn export_mail(self, source: ExportSource, name: SharedString, to: PathBuf) {
+    /// Exports mail to the file `to`, or into a new folder below it when the
+    /// export [fills one](MailExport::is_one_file). `name` is the folder's or
+    /// account's, for the screen and for the new folder's name.
+    pub(crate) fn export_mail(self, export: MailExport, name: SharedString, to: PathBuf) {
         self.run_transfer(TransferJob::Export, name.clone(), move |id| async move {
-            let (path, report) = match source {
-                ExportSource::FolderFile { mailbox, filter } => {
-                    let report = self.export_file(id, mailbox, filter, &to).await?;
-                    (to, report)
-                }
-                ExportSource::FolderMaildir(mailbox) => {
-                    self.export_folder(id, &name, to, |path| Query::ExportMailbox {
-                        mailbox,
-                        format: ArchiveFormat::Maildir,
-                        path,
+            let one_file = export.is_one_file();
+            let filtered = export.filter != ExportFilter::default();
+            let path = {
+                let to = to.clone();
+                disk(move || {
+                    if one_file {
+                        files::stage(&to)
+                    } else {
+                        let name = sanitize_filename(Some(name.as_ref()), "mail").name;
+                        files::new_folder(&to, &name)
+                    }
+                })
+                .await?
+            };
+            let exported = self.write_export(id, export, &path).await;
+            let exported = match exported {
+                Ok(ExportReport {
+                    messages: 0,
+                    skipped: 0,
+                    unreadable: 0,
+                    unlisted: 0,
+                    ..
+                }) if filtered => Err(Message::Label("data.export.none")),
+                exported => exported,
+            };
+            let report = match exported {
+                Ok(report) => report,
+                Err(message) => {
+                    disk(move || {
+                        files::discard(&path);
+                        Ok(())
                     })
-                    .await?
+                    .await?;
+                    if self.stopping(id) == Some(true) {
+                        self.notifications.done(nsh_core::t!("data.export.stopped"));
+                        return Ok(None);
+                    }
+                    return Err(message);
                 }
-                ExportSource::Account { account, format } => {
-                    self.export_folder(id, &name, to, |path| Query::ExportAccount {
-                        account,
-                        format,
-                        path,
-                    })
-                    .await?
-                }
+            };
+            let path = if one_file {
+                let target = to.clone();
+                disk(move || files::commit(&path, &target)).await?;
+                to
+            } else {
+                path
             };
             Ok(Some(TransferOutcome::Exported { path, report }))
         });
     }
 
-    async fn export_file(
+    async fn write_export(
         self,
         id: u64,
-        mailbox: MailboxId,
-        filter: ExportFilter,
-        to: &Path,
+        export: MailExport,
+        path: &Path,
     ) -> Result<ExportReport, Message> {
-        let target = to.to_owned();
-        let criteria = match filter {
-            ExportFilter::All => {
-                let staged = disk({
-                    let target = target.clone();
-                    move || files::stage(&target)
-                })
-                .await?;
-                self.follow_size(id, staged.clone());
-                let exported = match path_text(&staged) {
-                    Ok(path) => {
-                        self.export_report(Query::ExportMailbox {
-                            mailbox,
-                            format: ArchiveFormat::Mbox,
-                            path,
-                        })
-                        .await
-                    }
-                    Err(message) => Err(message),
-                };
-                return disk(move || match exported {
-                    Ok(report) => files::commit(&staged, &target).map(|()| report),
-                    Err(message) => {
-                        files::discard(&staged);
-                        Err(message)
-                    }
-                })
-                .await;
-            }
-            ExportFilter::Unread => SearchCriteria {
-                unread: Some(true),
-                ..SearchCriteria::default()
-            },
-            ExportFilter::Starred => SearchCriteria {
-                flagged: Some(true),
-                ..SearchCriteria::default()
-            },
+        let name = path_text(path)?;
+        self.update_transfer(id, |now| now.path = Some(name.clone()));
+        self.follow_export(id, path.to_owned(), name.clone());
+        let MailExport {
+            source,
+            filter,
+            format,
+            server,
+        } = export;
+        let request = ExportRequest {
+            source,
+            filter,
+            format,
+            server,
+            path: name,
         };
-        let (messages, _) = self
-            .matching(mailbox, criteria, usize::MAX, |_| true)
-            .await?;
-        if messages.is_empty() {
-            return Err(Message::Label("data.export.none"));
-        }
-        let count = u32::try_from(messages.len()).unwrap_or(u32::MAX);
-        let Response::ExportMessages(data) = self
-            .request(Query::ExportMessages {
-                messages,
-                format: MessageFormat::Mbox,
-            })
-            .await?
-        else {
-            return Err(unexpected());
-        };
-        let bytes = u64::try_from(data.0.len()).unwrap_or(u64::MAX);
-        disk(move || files::write_private(&target, &data.0)).await?;
-        Ok(ExportReport {
-            folders: 1,
-            messages: count,
-            skipped: 0,
-            unreadable: 0,
-            bytes,
-        })
-    }
-
-    /// Exports into a new folder below `parent`, which goes when the export
-    /// fails.
-    async fn export_folder(
-        self,
-        id: u64,
-        name: &str,
-        parent: PathBuf,
-        query: impl FnOnce(String) -> Query,
-    ) -> Result<(PathBuf, ExportReport), Message> {
-        let name = sanitize_filename(Some(name), "mail").name;
-        let path = disk(move || files::new_folder(&parent, &name)).await?;
-        self.follow_size(id, path.clone());
-        let exported = match path_text(&path) {
-            Ok(text) => self.export_report(query(text)).await,
-            Err(message) => Err(message),
-        };
-        match exported {
-            Ok(report) => Ok((path, report)),
-            Err(message) => {
-                disk(move || {
-                    files::discard(&path);
-                    Ok(())
-                })
-                .await?;
-                Err(message)
-            }
-        }
-    }
-
-    async fn export_report(self, query: Query) -> Result<ExportReport, Message> {
-        match self.request(query).await? {
-            Response::ExportMailbox(report) | Response::ExportAccount(report) => Ok(report),
+        match self.request(Query::ExportMail(request)).await? {
+            Response::ExportMail(report) => Ok(report),
             _ => Err(unexpected()),
         }
     }

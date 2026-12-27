@@ -19,7 +19,7 @@ use crate::threading;
 use crate::{Abandon, BodyState, Error, MessageLocation, cut};
 
 /// What storage says to a request about one message.
-enum Stored {
+pub(super) enum Stored {
     Reply(Reply),
     Missing(AccountId, Request),
 }
@@ -418,7 +418,7 @@ impl Engine {
 
     /// What storage has to answer `request` with, else the request and the
     /// account whose server to ask.
-    fn stored_or_request(
+    pub(super) fn stored_or_request(
         &self,
         id: MessageId,
         request: impl FnOnce(MessageId, MessageLocation) -> Request,

@@ -11,6 +11,7 @@ mod rules;
 mod security;
 mod triage;
 
+pub(crate) use data::{export_dialog, export_item, provide_export_dialog};
 pub(super) use data::{folder_label, folder_transfer};
 pub(crate) use network::certificate_review;
 

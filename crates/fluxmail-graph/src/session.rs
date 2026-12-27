@@ -169,6 +169,15 @@ impl StoreSession for GraphSession {
         GraphSession::unread_ids(self, folder, before)
     }
 
+    fn list_ids(
+        &mut self,
+        folder: &str,
+        criteria: &SearchCriteria,
+        page: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), RemoteError> {
+        GraphSession::list_ids(self, folder, criteria, page)
+    }
+
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         GraphSession::mark_read(self, ids)
     }

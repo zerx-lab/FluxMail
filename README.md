@@ -100,7 +100,7 @@ CardDAV, JMAP Contacts, Google People and Outlook contacts, kept in sync both wa
 <td valign="top">
 
 ### Your data, portable
-Export folders or accounts to mbox or Maildir; import mbox, eml or Maildir. Backups carry settings, rules and contacts, and private keys only if you ask, under a passphrase. Never passwords or tokens.
+Export selected messages, folders or accounts to mbox or Maildir, narrowed by date, sender, status or attachments, including mail that is still only on the server; import mbox, eml or Maildir. Backups carry settings, rules and contacts, and private keys only if you ask, under a passphrase. Never passwords or tokens.
 
 </td>
 </tr>

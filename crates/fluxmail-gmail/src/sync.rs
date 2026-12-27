@@ -694,16 +694,16 @@ pub(crate) fn has_message(http: &Http, message_id: &str) -> Result<bool, RemoteE
     Ok(!page.messages.is_empty())
 }
 
-/// A page of the ids of the messages of label `folder` that arrived before
-/// `before` (Unix seconds), with the token of the next one.
+/// A page of the ids of the messages of label `folder` that Gmail finds for
+/// `criteria`, with the token of the next one.
 pub(crate) fn list_ids(
     http: &Http,
     folder: &str,
-    before: i64,
+    criteria: &SearchCriteria,
     page: Option<&str>,
 ) -> Result<(Vec<String>, Option<String>), RemoteError> {
     let listing = Listing::new(Some(folder))
-        .query(&format!("before:{before}"))
+        .query(&search_query(criteria))
         .page_size(PAGE_MAX);
     let page: MessagePage = match page {
         Some(token) => listing.following(http, token, &mut HashSet::new())?,
@@ -2388,12 +2388,16 @@ mod tests {
             ),
             ("GET", &next, 200, json!({"messages":[{"id":"c"}]})),
         ]);
-        let (first, token) = list_ids(&http, "TRASH", 1_700_000_000, None).unwrap();
+        let criteria = SearchCriteria {
+            before: Some(1_700_000_000),
+            ..SearchCriteria::default()
+        };
+        let (first, token) = list_ids(&http, "TRASH", &criteria, None).unwrap();
         assert_eq!(
             (first.as_slice(), token.as_deref()),
             (["a", "b"].map(str::to_owned).as_slice(), Some("2"))
         );
-        let (last, token) = list_ids(&http, "TRASH", 1_700_000_000, token.as_deref()).unwrap();
+        let (last, token) = list_ids(&http, "TRASH", &criteria, token.as_deref()).unwrap();
         server.join().unwrap();
         assert_eq!(last, ["c"]);
         assert_eq!(token, None);

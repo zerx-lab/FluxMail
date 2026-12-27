@@ -12,9 +12,9 @@ use std::{
 use fluxmail_crypto::Cryptography;
 use fluxmail_engine::{Crypto, Generate, MailboxRecord, NewMessage, Storage, ThreadLinks};
 use fluxmail_proto::{
-    AccountId, Auth, Bytes, CryptoScheme, EmailAddress, Endpoint, MailboxId, MailboxRole,
-    MessageFlags, MessageScope, NewAccount, OpenPgpVersion, Pop3Retention, Pop3Settings,
-    RetentionAction, RetentionPolicy, Security, ServerSettings,
+    AccountId, Auth, Bytes, Correspondent, CryptoScheme, EmailAddress, Endpoint, MailboxId,
+    MailboxRole, MessageFlags, MessageScope, NewAccount, OpenPgpVersion, Pop3Retention,
+    Pop3Settings, RetentionAction, RetentionPolicy, Security, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
@@ -33,11 +33,13 @@ const BACK_UP: &str = "role:button[Back up…]";
 const RESTORE_FROM: &str = "role:button[Choose file…]";
 const RESTORE: &str = "role:button[Restore]";
 const EXPORT: &str = "role:button[Export…]";
+const ON_SERVER: &str = "role:switch[Include mail that’s only on the server]";
 const IMPORT_FILES: &str = "role:button[Import files…]";
 const IMPORT_MAILDIR: &str = "role:button[Import Maildir…]";
 /// The page's folder field, or the one of the dialog over it.
 const FOLDER: &str = "role:button[Folder] >> nth=0";
 const DISMISS: &str = "role:button[Dismiss]";
+const DISMISS_NOTIFICATION: &str = "role:button[Dismiss notification]";
 const ADD_RULE: &str = "role:button[Add rule…]";
 const TURN_ON: &str = "role:button[Turn on…]";
 const DAYS: &str = "label:Older than (days)";
@@ -524,12 +526,55 @@ fn a_folder_is_exported_whole_filtered_or_as_a_maildir() {
     );
     assert!(!starred.exists());
 
+    // The marks narrow a Maildir too.
     let parent = tempdir().unwrap();
     app.on_open_dialog(vec![parent.path().to_owned()]).unwrap();
     app.press("role:radio[Folder (Maildir)]").unwrap();
+    app.press("role:radio[Unread]").unwrap();
     app.press(EXPORT).unwrap();
-    wait_for(&mut app, "Export finished. Messages: 2, folders: 1");
-    assert!(parent.path().join("Receipts").join("cur").is_dir());
+    wait_for(&mut app, "Export finished. Messages: 1, folders: 1");
+    let written = parent.path().join("Receipts");
+    assert_eq!(entries(&written.join("new")).len(), 1);
+    assert_eq!(entries(&written.join("cur")).len(), 0);
+}
+
+#[test]
+fn an_export_takes_the_dates_and_the_sender_chosen() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    storage(dir.path())
+        .insert_messages(
+            folders.receipts,
+            vec![NewMessage {
+                date: i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).unwrap(),
+                from: Some(Correspondent {
+                    name: Some("Observatory".to_owned()),
+                    address: "sky@example.org".to_owned(),
+                }),
+                ..message("Fresh note", true)
+            }],
+        )
+        .unwrap();
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Receipts");
+    app.press("role:button[Date, Any date]").unwrap();
+    app.press("role:menuitemradio[Last 7 days]").unwrap();
+    let recent = files.path().join("recent.mbox");
+    app.on_save_dialog(Some(recent.clone())).unwrap();
+    app.press(EXPORT).unwrap();
+    wait_for(&mut app, "Export finished. Messages: 1, folders: 1");
+    let text = fs::read_to_string(&recent).unwrap();
+    assert!(text.contains("Subject: Fresh note") && !text.contains("Subject: Read note"));
+
+    app.type_text("label:Sender", "nobody").unwrap();
+    let none = files.path().join("none.mbox");
+    app.on_save_dialog(Some(none.clone())).unwrap();
+    app.press(EXPORT).unwrap();
+    wait_for(
+        &mut app,
+        "No messages match. Choose other messages to export.",
+    );
+    assert!(!none.exists());
 }
 
 #[test]
@@ -573,7 +618,13 @@ fn an_account_is_exported_and_its_maildirs_come_back() {
     let folders = seed(dir.path());
     let mut app = open(dir.path());
     app.on_open_dialog(vec![parent.path().to_owned()]).unwrap();
+    // The failed sync's notification lies over the foot of the page.
+    app.wait_for(DISMISS_NOTIFICATION).unwrap();
+    app.press(DISMISS_NOTIFICATION).unwrap();
+    app.wait_for_gone(DISMISS_NOTIFICATION, TIMEOUT).unwrap();
     app.press("role:radio[Folder (Maildir)]").unwrap();
+    // Its server cannot be reached.
+    app.press(ON_SERVER).unwrap();
     app.press(EXPORT).unwrap();
     app.wait_for_within("text:/^Export finished. Messages: 2/", TIMEOUT)
         .unwrap();

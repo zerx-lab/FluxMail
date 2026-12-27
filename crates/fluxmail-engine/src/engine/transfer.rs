@@ -20,6 +20,7 @@ mod acceptance;
 mod archive;
 #[cfg(test)]
 mod cross;
+mod export;
 mod maildir;
 mod mbox;
 #[cfg(test)]

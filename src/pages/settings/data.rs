@@ -2,7 +2,9 @@
 //! mail, and the folders' cleanup rules.
 
 mod backup;
+mod export_dialog;
 mod mail;
+mod period;
 mod restore;
 mod retention;
 mod status;
@@ -18,6 +20,7 @@ use crate::{
     ui::{self, ModalPlacement},
 };
 
+pub(crate) use export_dialog::{export_dialog, export_item, provide_export_dialog};
 pub(in crate::pages) use mail::folder_transfer;
 
 /// Standalone hot-swappable data settings surface.

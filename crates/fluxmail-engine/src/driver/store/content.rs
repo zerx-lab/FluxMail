@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria, SearchSnippet};
 
 use super::{
-    Protected, Reply, Request, announce_mailboxes, announce_upserts, archive, protocol,
+    Protected, Reply, Request, announce_mailboxes, announce_upserts, archive, export, protocol,
     sync::{Reset, store_items},
     throttled, unsupported, usable,
 };
@@ -27,6 +27,16 @@ pub(super) fn answer(
             archive::batch(session, ctx, *mailbox, *count).map(Reply::Archived)
         }
         Request::OpenArchived { mailbox, remote } => archive::open(session, ctx, *mailbox, remote),
+        Request::List {
+            mailbox,
+            criteria,
+            page,
+        } => export::list(session, ctx, *mailbox, criteria, page.as_deref())
+            .map(|(ids, next)| Reply::Listed(ids, next)),
+        Request::Heads { mailbox, ids } => {
+            export::heads(session, ctx, *mailbox, ids).map(Reply::Heads)
+        }
+        Request::Raw { id, .. } => Ok(Reply::Raw(session.fetch_raw(id)?)),
         Request::Body { id, location } => body(session, ctx, *id, location),
         Request::Source { id, location } => {
             let generation = generation_of(ctx, *id)?;
