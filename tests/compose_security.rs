@@ -227,10 +227,8 @@ fn a_recipient_without_a_key_stops_an_encrypted_message_until_removed() {
         .unwrap();
     assert_eq!(queued(dir.path()), 0);
     app.press(SEND_LATER).unwrap();
-    app.wait_for("label:Local date and time").unwrap();
-    app.clear("label:Local date and time").unwrap();
-    app.type_text("label:Local date and time", "2090-01-20 03:17")
-        .unwrap();
+    app.wait_for("id:schedule-next-week").unwrap();
+    app.press("id:schedule-next-week").unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for("text:/Protected message wasn’t queued/")
         .unwrap();

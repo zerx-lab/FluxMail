@@ -639,10 +639,8 @@ fn a_reply_sent_at_once_waits_for_its_keys_and_goes_encrypted() {
 fn a_reply_scheduled_at_once_waits_for_its_keys_and_is_queued_encrypted() {
     let mut app = start(Root::of::<SlowKeys>());
     app.press("role:button[Send later…]").unwrap();
-    app.wait_for("label:Local date and time").unwrap();
-    app.clear("label:Local date and time").unwrap();
-    app.type_text("label:Local date and time", "2090-01-20 03:17")
-        .unwrap();
+    app.wait_for("id:schedule-next-week").unwrap();
+    app.press("id:schedule-next-week").unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for("text:/^Told: schedule/").unwrap();
     assert!(app.shows("Told: schedule openpgp"));

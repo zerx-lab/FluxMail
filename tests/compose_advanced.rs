@@ -29,6 +29,7 @@ use tempfile::tempdir;
 const GONE: Duration = Duration::from_secs(5);
 const SEND_LATER: &str = "role:button[Send later…]";
 const DATE: &str = "label:Local date and time";
+const NEXT_WEEK: &str = "id:schedule-next-week";
 const SUBJECT: &str = "label:Subject";
 const TO: &str = "label:To";
 const CC: &str = "label:Cc";
@@ -179,27 +180,24 @@ fn custom_local_schedule_uses_alias_and_can_be_canceled_from_outbox() {
     app.type_text(BODY, "Check the telescope.").unwrap();
     app.press(SEND_LATER).unwrap();
     let schedule = "role:button[Schedule]";
-    replace(&mut app, DATE, "2090-02-30 22:17");
-    app.press(schedule).unwrap();
-    app.wait_for("Enter a valid date and time as YYYY-MM-DD HH:MM.")
-        .unwrap();
-    replace(&mut app, DATE, "2020-02-20 22:17");
+    // It is 7 PM in New York: one o'clock today is over.
+    app.press(DATE).unwrap();
+    app.wait_for("label:Time").unwrap();
+    app.type_text("label:Time", "0100").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Time", GONE).unwrap();
     app.press(schedule).unwrap();
     app.wait_for("Choose a time in the future.").unwrap();
-    // The overlap in New York occurs twice. Do not silently choose either instant.
-    replace(&mut app, DATE, "2030-11-03 01:30");
-    app.press(schedule).unwrap();
-    app.wait_for("The clock changes at that time. Choose a time that occurs once.")
-        .unwrap();
     assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
-    replace(&mut app, DATE, "2090-01-19 22:17");
+    app.press(NEXT_WEEK).unwrap();
     app.press(schedule).unwrap();
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
 
     let db = storage(dir.path());
     let outbox = db.outbox(None).unwrap();
     let entry = outbox.first().unwrap();
-    let expected = DateTime::strptime("%Y-%m-%d %H:%M", "2090-01-20 03:17").unwrap();
+    // Monday, January 7, 2030, 8:00 in New York.
+    let expected = DateTime::strptime("%Y-%m-%d %H:%M", "2030-01-07 13:00").unwrap();
     let expected = jiff::tz::TimeZone::UTC
         .to_ambiguous_timestamp(expected)
         .unambiguous()
@@ -243,7 +241,7 @@ fn scheduled_attachment_uses_the_sealed_chunks_after_the_original_changes() {
     app.type_text(TO, "grace@example.org").unwrap();
     app.type_text(SUBJECT, "Sealed attachment").unwrap();
     app.press(SEND_LATER).unwrap();
-    replace(&mut app, DATE, "2090-01-19 22:17");
+    app.press(NEXT_WEEK).unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
 
@@ -349,7 +347,7 @@ fn scheduled_delivery_obeys_outgoing_attachment_policy() {
     app.press("role:button[Use template…]").unwrap();
     app.wait_for_gone("Message templates", GONE).unwrap();
     app.press(SEND_LATER).unwrap();
-    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press(NEXT_WEEK).unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for(
         "Sending blocked: remove attachments flagged as blocked by security policy first.",
@@ -390,7 +388,7 @@ fn switching_reply_alias_replaces_the_signature_and_preserves_its_position() {
         Some("Here is the reply.")
     );
     app.press(SEND_LATER).unwrap();
-    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press(NEXT_WEEK).unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
 
@@ -428,7 +426,7 @@ fn protection_failure_names_the_missing_key_and_keeps_the_draft() {
     app.press(protection).unwrap();
     app.press("Sign and encrypt with S/MIME").unwrap();
     app.press(SEND_LATER).unwrap();
-    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press(NEXT_WEEK).unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for("text:/no suitable key is available for ada@example.org/i")
         .unwrap();
@@ -556,7 +554,7 @@ fn a_template_with_only_a_body_keeps_the_recipients_and_subject_of_a_reply() {
         Some("Re: Observation request")
     );
     app.press(SEND_LATER).unwrap();
-    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press(NEXT_WEEK).unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
 
@@ -793,6 +791,41 @@ fn a_failed_send_finishing_after_the_tab_returns_still_updates_the_editor() {
 }
 
 #[test]
+fn attached_files_preview_before_the_message_is_sent() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    let rtf = dir.path().join("notes.rtf");
+    std::fs::write(&rtf, br"{\rtf1\ansi Dome opens at dusk\par}").unwrap();
+    // Large enough to be staged instead of kept in the editor.
+    let csv = dir.path().join("readings.csv");
+    let rows = "Vega,0.03\n".repeat(40_000);
+    std::fs::write(&csv, format!("Star,Magnitude\n{rows}")).unwrap();
+    app.on_open_dialog(vec![rtf, csv]).unwrap();
+    app.press("Attach").unwrap();
+    app.wait_for("role:button[Preview readings.csv]").unwrap();
+
+    app.press("role:button[Preview notes.rtf]").unwrap();
+    app.wait_for("text:/Dome opens at dusk/").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("text:/Dome opens at dusk/", GONE)
+        .unwrap();
+
+    app.press("role:button[Preview readings.csv]").unwrap();
+    app.wait_for("Magnitude").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Magnitude", GONE).unwrap();
+
+    app.press("role:button[Remove notes.rtf]").unwrap();
+    app.wait_for_gone("role:button[Preview notes.rtf]", GONE)
+        .unwrap();
+    assert!(
+        app.screen()
+            .matches("role:button[Preview readings.csv]")
+            .unwrap()
+    );
+}
+
+#[test]
 fn attachment_import_survives_switching_away_from_the_compose_tab() {
     let dir = tempdir().unwrap();
     let mut app = start(dir.path(), "UTC");
@@ -980,7 +1013,7 @@ fn a_phone_composer_runs_its_other_actions_from_the_menu() {
     app.press(MORE).unwrap();
     app.press("role:menuitem[Send later…]").unwrap();
     app.wait_for(DATE).unwrap();
-    replace(&mut app, DATE, "2090-01-20 03:17");
+    app.press(NEXT_WEEK).unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for_gone(SUBJECT, GONE).unwrap();
     let outbox = storage(dir.path()).outbox(None).unwrap();

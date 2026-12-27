@@ -2354,6 +2354,7 @@ fn compose_editor_body(
         )
     };
 
+    let previews = files::previews(store, attachments_sig);
     let attachment_bar = move || {
         when(
             move || attachments_sig.with(|list| !list.is_empty()),
@@ -2389,6 +2390,7 @@ fn compose_editor_body(
                                 size_label.into(),
                                 removable,
                                 move || editing_busy.get(),
+                                move || files::preview(previews, attachments_sig, file_id),
                                 move || {
                                     attachments_sig
                                         .update(|list| list.retain(|it| it.id != file_id));
@@ -2803,6 +2805,7 @@ fn compose_editor_body(
         .child(template_dialog)
         .child(merge.dialog())
         .child(catalog)
+        .child(previews.modal(|_, _| false))
         .child(key_lookup::dialog(security))
 }
 

@@ -10,13 +10,17 @@ use std::{
 };
 
 use fluxmail_proto::{
-    ATTACHMENT_CHUNK_BYTES, AttachmentContent, AttachmentRef, Bytes, MessageId, NewAttachment,
-    PartId, Query, Response,
+    ATTACHMENT_CHUNK_BYTES, Attachment, AttachmentContent, AttachmentLocation, AttachmentRef,
+    Bytes, MessageId, NewAttachment, PartId, Query, Response,
 };
 use nsh_core::{element::blocking, prelude::*};
 
-use super::{AttachedFile, AttachmentOrigin, ComposeFields, ComposeSession, FileProblem, Issue};
+use super::{
+    AttachedFile, AttachmentOrigin, ComposeFields, ComposeSession, FileProblem, Issue,
+    attachment_size,
+};
 use crate::{
+    attachment_actions::AttachmentActions,
     attachment_security::PolicyDecision,
     attachment_transfer::{ImportTarget, Imported, inspect, inspect_staged},
     extensions::Extensions,
@@ -45,6 +49,64 @@ fn existing_part(file: &NewAttachment) -> Option<(MessageId, PartId)> {
     match &file.content {
         AttachmentContent::Part { message, part } => Some((*message, part.clone())),
         _ => source(file).map(|source| (source.message, source.part.clone())),
+    }
+}
+
+/// The name a file goes by in the preview. One that came out of a protected
+/// message keeps its mark: its preview leaves nothing on the disk.
+fn preview_part(file: &AttachedFile) -> PartId {
+    let from = match &file.attachment.content {
+        AttachmentContent::Part { part, .. } => Some(part),
+        AttachmentContent::Staged {
+            source: Some(source),
+            ..
+        } => Some(&source.part),
+        AttachmentContent::Staged {
+            copied_from: Some((_, part)),
+            ..
+        } => part.as_ref(),
+        _ => None,
+    };
+    let mark = match from {
+        Some(part) if part.0.starts_with("secure:") => "secure:",
+        _ => "",
+    };
+    PartId(format!("{mark}draft:{}", file.id))
+}
+
+/// Previews, opens and saves the files of this editor as they are now.
+pub(super) fn previews(store: Store, files: Signal<Vec<AttachedFile>>) -> AttachmentActions {
+    AttachmentActions::for_draft(store, move |part| {
+        files.with_untracked(|files| {
+            files
+                .iter()
+                .find(|file| preview_part(file) == *part)
+                .map(|file| file.attachment.content.clone())
+        })
+    })
+}
+
+/// Opens the preview at one file, with the others to page through.
+pub(super) fn preview(actions: AttachmentActions, files: Signal<Vec<AttachedFile>>, id: u64) {
+    let opened = files.with_untracked(|files| {
+        let index = files.iter().position(|file| file.id == id)?;
+        let shown: Rc<[Attachment]> = files
+            .iter()
+            .map(|file| Attachment {
+                part: preview_part(file),
+                name: Some(file.attachment.name.clone()),
+                mime_type: file.attachment.mime_type.clone(),
+                size: attachment_size(&file.attachment).unwrap_or(0),
+                content_id: file.attachment.content_id.clone(),
+                inline: file.attachment.content_id.is_some(),
+                location: AttachmentLocation::LocalMessage,
+            })
+            .collect();
+        Some((shown, index))
+    });
+    if let Some((shown, index)) = opened {
+        // The files are not those of a stored message.
+        actions.preview(MessageId::new(0), shown, index);
     }
 }
 

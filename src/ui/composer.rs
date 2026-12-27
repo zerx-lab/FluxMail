@@ -945,26 +945,36 @@ pub(crate) fn recipient_suggestion_option(
         }))
 }
 
-/// Compact attachment chip displaying file name, size, and optional remove button.
+/// Compact attachment chip: file name and size open its preview, beside an
+/// optional remove button.
 pub(crate) fn attachment_chip(
     name: SharedString,
     size_label: SharedString,
     removable: bool,
     disabled: impl Fn() -> bool + Copy + 'static,
+    on_preview: impl Fn() + 'static,
     on_remove: impl Fn() + 'static,
 ) -> impl IntoElement {
     let remove_name = name.clone();
-    view()
+    let preview_name = name.clone();
+    let file = button()
         .flex_row()
         .items_center()
         .gap_1p5()
-        .ps_2p5()
-        .pe_1p5()
-        .py_1()
+        .px_1p5()
+        .py_0p5()
         .rounded(small_radius)
-        .bg(move || theme().secondary.opacity(0.75))
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
+        .hit_slop(touch_slop_across(px(20.0)))
+        .hover(|s| s.bg(move || theme().accent.opacity(0.75)))
+        .active(|s| s.bg(move || theme().accent))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || {
+            Some(SharedString::from(nsh_core::t!(
+                "mail.reader.attachment_preview",
+                name = preview_name
+            )))
+        })
+        .on_press(on_preview)
         .child(icon(Icon::Paperclip, IconSize::Sm).text_color(move || theme().muted_foreground))
         .child(
             text(name)
@@ -978,7 +988,18 @@ pub(crate) fn attachment_chip(
             text(size_label)
                 .text_xs()
                 .text_color(move || theme().muted_foreground),
-        )
+        );
+    view()
+        .flex_row()
+        .items_center()
+        .gap_0p5()
+        .px_1()
+        .py_0p5()
+        .rounded(small_radius)
+        .bg(move || theme().secondary.opacity(0.75))
+        .border(HAIRLINE)
+        .border_color(move || theme().border)
+        .child(settle(file, reduce_motion()))
         .child(removable.then(|| {
             sized_icon_button(ButtonSize::Inset, Icon::Close, move || {
                 nsh_core::t!("compose.remove_attachment", name = remove_name)

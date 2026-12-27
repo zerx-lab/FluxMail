@@ -44,7 +44,12 @@ impl Merge {
                 close,
                 view()
                     .when(fill, |body| body.flex_1())
-                    .child(ui::dialog_header(title, close))
+                    // Only the results' footer has a button that closes.
+                    .child(ui::dialog_title_when(
+                        title,
+                        move || self.step.get() == Step::Results,
+                        close,
+                    ))
                     .child(dynamic(move || {
                         let step = self.step.get();
                         // The first one comes with the dialog's own entrance.
