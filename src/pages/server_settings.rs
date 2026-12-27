@@ -46,7 +46,19 @@ struct PasswordServers<'a> {
     incoming: &'a Endpoint,
     outgoing: &'a Endpoint,
     username: &'a str,
+    sieve: Option<&'a Endpoint>,
 }
+
+impl PasswordServers<'_> {
+    fn filters(&self) -> Option<Filters> {
+        self.sieve
+            .map(|sieve| (self.incoming.host.clone(), sieve.clone()))
+    }
+}
+
+/// A ManageSieve server and the incoming host it came with. It signs in with
+/// the account's password, so it does not follow the fields to another server.
+type Filters = (String, Endpoint);
 
 fn editable(settings: &ServerSettings) -> Option<PasswordServers<'_>> {
     let (protocol, incoming, outgoing, username) = match settings {
@@ -70,6 +82,7 @@ fn editable(settings: &ServerSettings) -> Option<PasswordServers<'_>> {
             incoming,
             outgoing,
             username,
+            sieve: settings.sieve(),
         },
     )
 }
@@ -105,8 +118,11 @@ fn mail_settings(
     outgoing: Endpoint,
     username: String,
     original: Option<&ServerSettings>,
+    filters: Option<&Filters>,
 ) -> ServerSettings {
-    let sieve = original.and_then(ServerSettings::sieve).cloned();
+    let sieve = filters
+        .filter(|(host, _)| host.eq_ignore_ascii_case(&incoming.host))
+        .map(|(_, sieve)| sieve.clone());
     match protocol {
         Protocol::Imap => ServerSettings::Imap(ImapSettings {
             incoming,
@@ -217,6 +233,8 @@ pub(super) struct Fields {
     outgoing: EndpointFields,
     username: Signal<String>,
     pub(super) password: Signal<String>,
+    /// The ManageSieve server of the settings last filled in.
+    filters: Stored<Option<Filters>>,
 }
 
 type EndpointDraft = (String, String, Security);
@@ -236,6 +254,7 @@ impl Fields {
 
     /// Back to blank servers that sign in as `address`; the password stays.
     pub(super) fn reset(self, address: &str) {
+        self.filters.replace(None);
         batch(|| {
             self.protocol.set(Protocol::Imap);
             self.incoming.prefill(&Endpoint {
@@ -259,6 +278,7 @@ impl Fields {
             outgoing: EndpointFields::new(saved.map(|s| s.outgoing), Security::StartTls, 587),
             username: signal(saved.map_or(address, |servers| servers.username).to_owned()),
             password: signal(String::new()),
+            filters: stored(saved.and_then(PasswordServers::filters)),
         }
     }
 
@@ -304,6 +324,7 @@ impl Fields {
     }
 
     fn prefill(self, servers: PasswordServers<'_>) {
+        self.filters.replace(servers.filters());
         self.protocol.set(servers.protocol);
         self.incoming.prefill(servers.incoming);
         self.outgoing.prefill(servers.outgoing);
@@ -339,13 +360,16 @@ impl Fields {
             .username
             .with_untracked(|username| valid_username(username).then(|| username.clone()));
         let username = username.ok_or(Feedback::Invalid("accounts.server.username_error"))?;
-        Ok(mail_settings(
-            self.protocol.get_untracked(),
-            incoming,
-            outgoing,
-            username,
-            original,
-        ))
+        Ok(self.filters.with(|filters| {
+            mail_settings(
+                self.protocol.get_untracked(),
+                incoming,
+                outgoing,
+                username,
+                original,
+                filters.as_ref(),
+            )
+        }))
     }
 }
 
@@ -1019,13 +1043,14 @@ mod tests {
     fn editing_pop_keeps_retention_and_sieve_while_new_setup_keeps_mail_on_server() {
         let saved = pop_settings();
         let original = editable(&saved).unwrap();
-        let build = |source| {
+        let build = |source: Option<&ServerSettings>| {
             mail_settings(
                 original.protocol,
                 original.incoming.clone(),
                 endpoint("smtp2.example.net", 465, Security::Tls),
                 original.username.into(),
                 source,
+                source.and_then(|_| original.filters()).as_ref(),
             )
         };
         let ServerSettings::Pop3(edited) = build(Some(&saved)) else {

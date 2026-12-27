@@ -10,7 +10,7 @@ use std::{
 };
 
 use fluxmail_proto::{
-    Auth, Endpoint, ImapSettings, JmapSettings, OAuthProvider, Security, ServerSettings,
+    Auth, Endpoint, ImapSettings, JmapSettings, JunkFilter, OAuthProvider, Security, ServerSettings,
 };
 use nsh_core::{JsonValue, platform::Os};
 use nsh_engine::{Clock, EngineConfig, Root};
@@ -19,7 +19,7 @@ use nsh_testing::{DialogAnswer, Headless};
 use super::*;
 use crate::{
     backend::Backend,
-    nav::{AddStep, Nav},
+    nav::{AddStep, Nav, SettingsSection},
     pages, ui,
 };
 
@@ -59,6 +59,8 @@ struct FakeEngine {
     secrets: RefCell<Vec<Option<String>>>,
     /// Lookups of `@slow.example` addresses, answered once dropped.
     lookups: RefCell<Vec<Sender<()>>>,
+    /// Queries that were refused their first time.
+    refused: RefCell<HashSet<&'static str>>,
 }
 
 thread_local! {
@@ -78,12 +80,24 @@ fn endpoint(host: &str, port: u16) -> Endpoint {
 }
 
 fn imap(address: &EmailAddress, auth: Auth) -> ServerSettings {
-    ServerSettings::Imap(ImapSettings {
+    ServerSettings::Imap(imap_settings(address, auth))
+}
+
+fn imap_settings(address: &EmailAddress, auth: Auth) -> ImapSettings {
+    ImapSettings {
         incoming: endpoint("imap.example.net", 993),
         outgoing: endpoint("smtp.example.net", 465),
         username: address.to_string(),
         auth,
         sieve: None,
+    }
+}
+
+/// Password servers whose domain also names a ManageSieve server.
+fn filtered(address: &EmailAddress) -> ServerSettings {
+    ServerSettings::Imap(ImapSettings {
+        sieve: Some(endpoint("sieve.example.net", 4190)),
+        ..imap_settings(address, Auth::Password)
     })
 }
 
@@ -247,6 +261,33 @@ impl Backend for Connection {
                     )]))
                 });
             }
+            Query::ServerSettings { address } if address.as_str().ends_with("@filters.example") => {
+                Response::ServerSettings(vec![filtered(&address)])
+            }
+            // The provider has renamed its servers.
+            Query::ServerSettings { address } if address.as_str().ends_with("@moved.example") => {
+                Response::ServerSettings(vec![ServerSettings::Imap(ImapSettings {
+                    incoming: endpoint("imap.example.net.org", 993),
+                    sieve: Some(endpoint("sieve.example.org", 4190)),
+                    ..imap_settings(&address, Auth::Password)
+                })])
+            }
+            Query::RetentionPolicies if self.0.refused.borrow_mut().insert("retention") => {
+                let failure = Failure::new(FailureKind::NotFound, "not yet");
+                return Box::pin(ready(Err(failure)));
+            }
+            Query::RetentionPolicies => Response::RetentionPolicies(Vec::new()),
+            Query::JunkFilter { .. } if self.0.refused.borrow_mut().insert("junk") => {
+                let failure = Failure::new(FailureKind::NotFound, "not yet");
+                return Box::pin(ready(Err(failure)));
+            }
+            Query::JunkFilter { account } => Response::JunkFilter(JunkFilter {
+                account,
+                enabled: false,
+                junk_trained: 3,
+                ham_trained: 4,
+                required: 10,
+            }),
             Query::ServerSettings { address } => {
                 let password = imap(&address, Auth::Password);
                 Response::ServerSettings(if address.as_str().ends_with("@password.example") {
@@ -326,6 +367,16 @@ fn app(settings_page: bool) -> impl IntoElement {
     });
     let cancels = signal(0);
     let tally = signal(String::new());
+    let filters = signal(String::new());
+    on_host_event("filters", move |_| {
+        let hosts: Vec<_> = engine()
+            .accounts
+            .borrow()
+            .iter()
+            .filter_map(|account| account.settings.as_ref()?.sieve().map(|at| at.host.clone()))
+            .collect();
+        filters.set(format!("filters {hosts:?}"));
+    });
     on_host_event("tally", move |_| {
         let engine = engine();
         cancels.set(engine.cancels.get());
@@ -340,6 +391,7 @@ fn app(settings_page: bool) -> impl IntoElement {
     view()
         .flex_1()
         .child(text(move || tally.get()))
+        .child(text(move || filters.get()))
         .child(text(move || format!("cancels {}", cancels.get())))
         .child(text(move || {
             nav.settings_account()
@@ -365,6 +417,132 @@ fn app(settings_page: bool) -> impl IntoElement {
 #[component]
 fn Adding() -> impl IntoElement {
     app(false)
+}
+
+#[component]
+fn FilteredAccount() -> impl IntoElement {
+    let address = EmailAddress::parse("ann@filters.example").unwrap();
+    let settings = filtered(&address);
+    engine().insert(address, Some(settings));
+    app(true)
+}
+
+#[component]
+fn MovedAccount() -> impl IntoElement {
+    let address = EmailAddress::parse("ann@moved.example").unwrap();
+    let settings = filtered(&address);
+    engine().insert(address, Some(settings));
+    app(true)
+}
+
+/// The settings tab with one account, its sections picked by host events.
+#[component]
+fn SettingsTab() -> impl IntoElement {
+    let address = EmailAddress::parse("ann@password.example").unwrap();
+    let settings = imap(&address, Auth::Password);
+    engine().insert(address, Some(settings));
+    let store = Store::start(open);
+    let prefs = Preferences::load();
+    let nav = Nav::new();
+    provide_context(store);
+    provide_context(prefs);
+    provide_context(nav);
+    provide_context(crate::extensions::Extensions::new());
+    ui::appearance::apply(prefs);
+    on_host_event("cleanup", move |_| {
+        nav.select_settings_section(SettingsSection::Data);
+    });
+    on_host_event("triage", move |_| {
+        nav.select_settings_section(SettingsSection::Triage);
+    });
+    view().flex_1().child(pages::settings_tab_surface())
+}
+
+#[test]
+fn a_found_filter_server_is_set_up_with_its_servers() -> Result<(), String> {
+    let mut app = start(Root::of::<Adding>());
+    second_step(&mut app, "ann@filters.example")?;
+    app.wait_for("label:Password")?;
+    app.type_text("label:Password", "secret")?;
+    app.press("role:button[Add]")?;
+    app.wait_for_gone(DIALOG, GONE)?;
+    send(&mut app, "filters")?;
+    app.wait_for("filters [\"sieve.example.net\"]")
+}
+
+#[test]
+fn a_new_incoming_server_leaves_the_old_filter_server() -> Result<(), String> {
+    const SAVE: &str = "role:button[Save settings]";
+    let mut app = start(Root::of::<FilteredAccount>());
+    app.wait_for(SERVERS)?;
+    app.press(SERVERS)?;
+    app.type_text("label:Password", "renewed")?;
+    app.press(SAVE)?;
+    app.wait_for_gone(INCOMING, GONE)?;
+    send(&mut app, "filters")?;
+    app.wait_for("filters [\"sieve.example.net\"]")?;
+
+    app.press(SERVERS)?;
+    app.type_text(INCOMING, ".org")?;
+    app.type_text("label:Password", "another")?;
+    app.press(SAVE)?;
+    app.wait_for_gone(INCOMING, GONE)?;
+    send(&mut app, "filters")?;
+    app.wait_for("filters []")
+}
+
+#[component]
+fn SlowlyMovedAccount() -> impl IntoElement {
+    let address = EmailAddress::parse("ann@slow.example").unwrap();
+    let settings = filtered(&address);
+    engine().insert(address, Some(settings));
+    app(true)
+}
+
+#[test]
+fn new_servers_are_saved_although_their_filter_server_is_not_found_in_time() -> Result<(), String> {
+    let mut app = start(Root::of::<SlowlyMovedAccount>());
+    app.wait_for(SERVERS)?;
+    app.press(SERVERS)?;
+    app.type_text(INCOMING, ".org")?;
+    app.type_text("label:Password", "renewed")?;
+    app.press("role:button[Save settings]")?;
+    app.wait_for_gone(INCOMING, 2 * GONE)?;
+    send(&mut app, "filters")?;
+    app.wait_for("filters []")
+}
+
+#[test]
+fn a_renamed_incoming_server_brings_its_own_filter_server() -> Result<(), String> {
+    let mut app = start(Root::of::<MovedAccount>());
+    app.wait_for(SERVERS)?;
+    app.press(SERVERS)?;
+    app.type_text(INCOMING, ".org")?;
+    app.type_text("label:Password", "renewed")?;
+    app.press("role:button[Save settings]")?;
+    app.wait_for_gone(INCOMING, GONE)?;
+    send(&mut app, "filters")?;
+    app.wait_for("filters [\"sieve.example.org\"]")
+}
+
+#[test]
+fn retrying_the_cleanup_rules_reads_them_again() -> Result<(), String> {
+    let mut app = start(Root::of::<SettingsTab>());
+    send(&mut app, "cleanup")?;
+    app.wait_for("role:button[Try again]")?;
+    app.press("role:button[Try again]")?;
+    app.wait_until("the rules are read", GONE, |screen| {
+        screen.enabled("role:button[Add rule…]").unwrap_or(false)
+    })
+}
+
+#[test]
+fn retrying_the_junk_filter_reads_it_again() -> Result<(), String> {
+    let mut app = start(Root::of::<SettingsTab>());
+    send(&mut app, "triage")?;
+    app.wait_for("role:button[Try again]")?;
+    app.press("role:button[Try again]")?;
+    app.wait_for("Learning: 3/10 spam, 4/10 good messages")
 }
 
 #[component]
@@ -399,6 +577,41 @@ fn UnfinishedAccount() -> impl IntoElement {
     let address = EmailAddress::parse("ann@example.net").unwrap();
     engine().insert(address, None);
     app(true)
+}
+
+/// Sets an unfinished account up once and says which account a refused
+/// certificate is then looked up for.
+#[component]
+fn RefusedResume() -> impl IntoElement {
+    let address = EmailAddress::parse("ann@example.net").unwrap();
+    let id = engine().insert(address.clone(), None).id;
+    let store = Store::start(open);
+    let outcome = signal(String::new());
+    on_host_event("distrust", |_| {
+        engine().answer(Err(FailureKind::UntrustedCertificate));
+    });
+    on_host_event("resume", move |_| {
+        let setup = AccountSetup::Servers {
+            settings: imap(&address, Auth::OAuth2(OAuthProvider::Microsoft)),
+            secret: None,
+        };
+        let attempt = Attempt::resuming(id, address.clone());
+        store.run_operation(async move {
+            if let Err(Message::Certificate(check)) = store.resume_setup(id, setup, &attempt).await
+            {
+                outcome.set(format!("Refused for {:?}", check.account));
+            }
+        });
+    });
+    view()
+        .child(text(move || {
+            if store.accounts.with(Vec::is_empty) {
+                "Loading"
+            } else {
+                "Loaded"
+            }
+        }))
+        .child(text(move || outcome.get()))
 }
 
 #[component]
@@ -723,6 +936,15 @@ fn an_unfinished_account_resumes_its_browser_sign_in() -> Result<(), String> {
     app.wait_for_gone(SIGN_IN, GONE)?;
     tally(&mut app, "pages 2 removals 0 accounts 1 secrets [None]")?;
     app.wait_for(REAUTHORIZE)
+}
+
+#[test]
+fn a_refused_certificate_while_resuming_names_the_account_that_stays() -> Result<(), String> {
+    let mut app = start(Root::of::<RefusedResume>());
+    app.wait_for("Loaded")?;
+    send(&mut app, "resume")?;
+    send(&mut app, "distrust")?;
+    app.wait_for(&format!("Refused for {:?}", Some(AccountId::new(1))))
 }
 
 #[test]

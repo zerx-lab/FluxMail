@@ -152,12 +152,16 @@ fn confirm_action(action: RetentionAction) -> &'static str {
 pub(super) fn section(store: Store) -> impl IntoElement {
     let editing = signal(None::<Editing>);
     let failed = signal(None::<Message>);
+    // The Retry button goes away as soon as the rules are loading again.
+    let owner = Owner::current();
     let load = move || {
         failed.set(None);
-        spawn(async move {
-            if let Err(message) = store.load_retention().await {
-                failed.set(Some(message));
-            }
+        owner.run(|| {
+            spawn(async move {
+                if let Err(message) = store.load_retention().await {
+                    failed.set(Some(message));
+                }
+            });
         });
     };
     load();

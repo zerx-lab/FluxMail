@@ -52,6 +52,8 @@ struct Server {
     folderless: Cell<bool>,
     /// Fails to list whom to share with.
     nameless: Cell<bool>,
+    /// Fails to list the sending identities once.
+    unidentified: Cell<bool>,
     /// Lists nobody to share with.
     lonely: Cell<bool>,
     subscribers: RefCell<Vec<Sender<Event>>>,
@@ -327,6 +329,9 @@ impl Server {
             Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
             Query::Keys => Response::Keys(Vec::new()),
             Query::ServerSettings { .. } => Response::ServerSettings(vec![imap(Auth::Password)]),
+            Query::Identities if self.unidentified.replace(false) => {
+                return Err(Failure::new(FailureKind::Internal, "cannot list"));
+            }
             Query::Identities => Response::Identities(vec![Identity {
                 id: IdentityId::new(1),
                 account: ACCOUNT,
@@ -863,6 +868,13 @@ fn JmapServerWithStrandedMail() -> impl IntoElement {
 }
 
 #[component]
+fn UnidentifiedServer() -> impl IntoElement {
+    server().unidentified.set(true);
+    server().add(Some(imap(Auth::Password)));
+    app()
+}
+
+#[component]
 fn NamelessServer() -> impl IntoElement {
     server().nameless.set(true);
     server().add(Some(jmap(None)));
@@ -945,6 +957,16 @@ fn absent(app: &mut Headless, selector: &str) -> Outcome {
 fn retype(app: &mut Headless, field: &str, text: &str) -> Outcome {
     app.clear(field)?;
     app.type_text(field, text)
+}
+
+#[test]
+fn identities_that_could_not_be_listed_are_asked_for_again() -> Outcome {
+    let mut app = start(Root::of::<UnidentifiedServer>(), true);
+    open_tool(&mut app, "Mail signing (DKIM)")?;
+    app.wait_for("Couldn’t load identities")?;
+    app.press("role:button[Try again]")?;
+    app.wait_for_gone("Couldn’t load identities", GONE)?;
+    app.wait_for_gone("Loading identities…", GONE)
 }
 
 #[test]

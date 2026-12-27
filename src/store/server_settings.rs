@@ -2,11 +2,22 @@
 //! what goes with a removed account.
 
 use fluxmail_proto::{
-    Account, AccountId, Command, EmailAddress, MailboxRole, OutboxItem, OutboxKind, Query,
-    Response, ServerSettings,
+    Account, AccountId, Command, EmailAddress, Endpoint, MailboxRole, OutboxItem, OutboxKind,
+    Query, Response, ServerSettings,
 };
 
-use super::{Message, Store};
+use std::time::Duration;
+
+use nsh_core::prelude::timer;
+
+use super::{
+    Message, Store,
+    gmail::{Either, race},
+};
+
+/// How long saving new servers waits to learn their ManageSieve server. The
+/// lookup asks many places in turn, and the form cannot be left meanwhile.
+const FILTER_LOOKUP: Duration = Duration::from_secs(5);
 
 /// What only this device has of an account, lost when it is removed.
 pub(crate) struct RemovalLosses {
@@ -18,6 +29,16 @@ pub(crate) struct RemovalLosses {
     pub(crate) private_keys: bool,
     /// Whether one of its identities signs with a DKIM key kept here.
     pub(crate) signing_keys: bool,
+}
+
+/// The incoming server of `settings` and the ManageSieve server beside it, for
+/// protocols that may have one.
+fn filter_server(settings: &mut ServerSettings) -> Option<(&Endpoint, &mut Option<Endpoint>)> {
+    match settings {
+        ServerSettings::Imap(imap) => Some((&imap.incoming, &mut imap.sieve)),
+        ServerSettings::Pop3(pop3) => Some((&pop3.incoming, &mut pop3.sieve)),
+        ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_) => None,
+    }
 }
 
 /// Whether `item` is lost with its account: neither taken by a server for
@@ -119,12 +140,54 @@ impl Store {
         })
     }
 
+    /// Gives `settings` the ManageSieve server that goes with their incoming
+    /// one, where the account had one and its new servers name none: without
+    /// it the rules and the automatic reply on the server are out of reach.
+    /// The password goes there too, so only the account's own domain can name
+    /// it, and only beside the very incoming server chosen.
+    async fn find_filter_server(self, id: AccountId, settings: &mut ServerSettings) {
+        let Some((incoming, sieve)) = filter_server(settings).filter(|(_, sieve)| sieve.is_none())
+        else {
+            return;
+        };
+        let address = self.accounts.with_untracked(|accounts| {
+            accounts
+                .iter()
+                .find(|account| account.id == id)
+                .filter(|account| {
+                    let settings = account.settings.as_ref();
+                    settings.is_some_and(|settings| settings.sieve().is_some())
+                })
+                .map(|account| account.address.clone())
+        });
+        let Some(address) = address else {
+            return;
+        };
+        match race(self.discover_server_settings(address), timer(FILTER_LOOKUP)).await {
+            Either::First(Ok(found)) => {
+                *sieve = found.into_iter().find_map(|mut found| {
+                    let (named, sieve) = filter_server(&mut found)?;
+                    named
+                        .host
+                        .eq_ignore_ascii_case(&incoming.host)
+                        .then(|| sieve.take())
+                        .flatten()
+                });
+            }
+            Either::First(Err(error)) => {
+                log::warn!("no filter server was looked up: {}", error.text());
+            }
+            Either::Second(()) => log::warn!("no filter server was found in time"),
+        }
+    }
+
     pub(crate) async fn configure_mail_servers(
         self,
         id: AccountId,
-        settings: ServerSettings,
+        mut settings: ServerSettings,
         password: String,
     ) -> Result<(), Message> {
+        self.find_filter_server(id, &mut settings).await;
         let servers = settings.clone();
         self.send(Command::ConfigureAccount {
             id,
@@ -136,7 +199,7 @@ impl Store {
             // The account is known already: what conflicts is a message its
             // outgoing server has not answered for yet.
             Message::Conflict => Message::Label("accounts.server.submission_pending"),
-            message => message.at(&servers, None),
+            message => message.at(&servers, Some(id)),
         })
     }
 }

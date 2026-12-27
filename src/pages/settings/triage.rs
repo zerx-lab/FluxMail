@@ -85,13 +85,17 @@ fn junk_account(store: Store, account: AccountId) -> impl IntoElement {
     let filter = signal(None::<JunkFilter>);
     let failed = signal(false);
     let busy = signal(false);
+    // The Retry button goes away as soon as the filter is being read again.
+    let owner = Owner::current();
     let read = move || {
         failed.set(false);
-        spawn(async move {
-            match store.junk_filter(account).await {
-                Ok(read) => filter.set(Some(read)),
-                Err(_) => failed.set(true),
-            }
+        owner.run(|| {
+            spawn(async move {
+                match store.junk_filter(account).await {
+                    Ok(read) => filter.set(Some(read)),
+                    Err(_) => failed.set(true),
+                }
+            });
         });
     };
     read();
