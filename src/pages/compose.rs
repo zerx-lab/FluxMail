@@ -23,7 +23,7 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, AttachmentContent, ComposeId, Correspondent, Draft, NewAttachment, Priority,
-    Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, ScheduledSend,
 };
 use nsh_core::{element::create_root, file_dialog::FileDialog, prelude::*};
 
@@ -35,7 +35,7 @@ use self::{
     recipients::{
         Field, RecipientLists, RecipientSession, Recipients, Row, parse_recipient_tokens,
     },
-    security::Security,
+    security::{Security, Verdict},
 };
 
 use crate::{
@@ -134,6 +134,7 @@ struct ComposeSnapshot {
     protection: Option<Protection>,
     protection_chosen: bool,
     delivery: DeliveryChoice,
+    schedule: Option<ScheduledSend>,
     dirty: Cell<bool>,
 }
 
@@ -717,6 +718,7 @@ impl ComposeSession {
                 protection: fields.protection.try_get()?,
                 protection_chosen: fields.protection_chosen.try_get()?,
                 delivery: fields.delivery.try_get()?,
+                schedule: fields.schedule.try_get()?,
                 dirty: Cell::new(self.dirty.try_get().unwrap_or(false)),
             })
         })
@@ -1121,11 +1123,12 @@ enum Issue {
     },
     SchedulePast,
     Protection(SharedString),
-    /// It answers an encrypted message, and whether it can be encrypted
-    /// could not be told: `action` waits for the writer to decide.
+    /// It was made from an encrypted message and would leave unencrypted:
+    /// `action` waits for the writer to decide.
     Unchecked {
         action: Action,
-        detail: SharedString,
+        /// Why its keys could not be checked, when that is the reason.
+        detail: Option<SharedString>,
     },
 }
 
@@ -1151,9 +1154,15 @@ impl Issue {
             }
             Self::SchedulePast => nsh_core::t!("compose.schedule.future"),
             Self::Protection(detail) => nsh_core::t!("compose.protection.failed", detail = detail),
-            Self::Unchecked { detail, .. } => {
-                nsh_core::t!("compose.security.unchecked", detail = detail)
-            }
+            Self::Unchecked {
+                action: Action::Save,
+                ..
+            } => nsh_core::t!("compose.security.exposes_save"),
+            Self::Unchecked { detail: None, .. } => nsh_core::t!("compose.security.exposes"),
+            Self::Unchecked {
+                detail: Some(detail),
+                ..
+            } => nsh_core::t!("compose.security.unchecked", detail = detail),
         }
         .into()
     }
@@ -1191,6 +1200,9 @@ struct ComposeFields {
     /// The writer chose the protection, or that there is none.
     protection_chosen: Signal<bool>,
     delivery: Signal<DeliveryChoice>,
+    /// The time the message was scheduled for, of one taken from the outbox:
+    /// it goes then again unless the writer chooses otherwise.
+    schedule: Signal<Option<ScheduledSend>>,
 }
 
 impl PartialEq for ComposeFields {
@@ -1270,6 +1282,7 @@ impl ComposeFields {
             protection: signal(original.and_then(|draft| draft.protection)),
             protection_chosen: signal(false),
             delivery: signal(DeliveryChoice::default()),
+            schedule: signal(None),
             quote: signal(quote),
         }
     }
@@ -1296,6 +1309,7 @@ impl ComposeFields {
             protection: signal(snap.protection),
             protection_chosen: signal(snap.protection_chosen),
             delivery: signal(snap.delivery),
+            schedule: signal(snap.schedule),
         }
     }
 
@@ -1440,7 +1454,7 @@ fn compose_surface(
                                         &prepared.initial_to,
                                     );
                                     if let ComposeRequest::Edit(edited) = &*s.request.borrow() {
-                                        editing::resume(&fields, edited);
+                                        editing::resume(store, &fields, edited);
                                     }
                                     files::receive_handoff(&s, &fields);
                                     fields
@@ -1550,11 +1564,15 @@ fn compose_editor_body(
     // The writer sends the attachments although they could not be checked.
     // It holds until the message is edited or gets another file.
     let send_uninspected = signal(false);
+    // What the writer lets leave unencrypted although it was made from an
+    // encrypted message, until the message is edited.
+    let accepted_plain = signal(None);
     let mark_dirty = move || {
         dirty.set(true);
         saved_notice.set(false);
         issue.set(None);
         send_uninspected.set(false);
+        accepted_plain.set(None);
     };
     // Files that could not be attached stay named beside one that was. An
     // offer to send without the check goes: it was not about the new file.
@@ -1567,6 +1585,12 @@ fn compose_editor_body(
         }
     };
 
+    let was_encrypted = match &*session.request.borrow() {
+        ComposeRequest::Edit(edited) => {
+            Some(edited.draft.protection.is_some_and(|option| option.encrypt))
+        }
+        _ => None,
+    };
     let security = Security::start(security::Parts {
         store,
         sender: fields.sender,
@@ -1574,9 +1598,31 @@ fn compose_editor_body(
         quote,
         protection: fields.protection,
         chosen: fields.protection_chosen,
+        // What a forward saved as a draft looks like: no header of it names
+        // the original.
+        sealed: matches!(&*session.request.borrow(), ComposeRequest::Edit(edited)
+            if was_encrypted == Some(true)
+                && edited.draft.reply_of.is_none()
+                && edited.draft.forward_of.is_none()
+                && (edited.draft.text.is_some() || edited.draft.html.is_some())),
+        was_encrypted,
         busy: editing_busy,
         edit: mark_dirty,
     });
+    let schedule = fields.schedule;
+    // The time the message was scheduled for has passed: it goes at once.
+    let lapsed = signal(false);
+    effect(move || {
+        let at = schedule.get().map(|schedule| schedule.at);
+        lapsed.set(at.is_some_and(|at| !delivery::is_future(at)));
+        if let Some(wait) = at.and_then(delivery::until) {
+            spawn(async move {
+                timer(wait).await;
+                lapsed.set(true);
+            });
+        }
+    });
+    let planned = move || schedule.get().filter(|_| !lapsed.get());
     let waiting = session.waiting;
     let end_submission = move || {
         if let Some(cache) = cache {
@@ -1623,10 +1669,10 @@ fn compose_editor_body(
             busy.set(true);
             pending.set(Some(action));
         });
-        let check = if action.sends() {
-            security.check()
-        } else {
+        let check = if accepted_plain.get_untracked() == Some(action) {
             None
+        } else {
+            security.check(action.sends())
         };
         let protection = fields_for_submit.protection;
         let sender = fields_for_submit.sender.get_untracked();
@@ -1717,22 +1763,28 @@ fn compose_editor_body(
                 }
             }
 
+            // Only the copy to save is encrypted, by no choice of the writer.
+            let mut sealed = false;
             if let Some(check) = check {
                 wait_for(Wait::Keys);
-                let checked = check.run().await;
+                let verdict = check.run().await;
                 if called_off.get() {
                     return;
                 }
-                match checked {
-                    Ok(Some(advised)) => {
+                match verdict {
+                    Verdict::AsWritten => {}
+                    Verdict::Advised(advised) => {
                         draft.protection = Some(advised);
                         protection.try_set(Some(advised));
                     }
-                    Ok(None) => {}
-                    Err(error) => {
+                    Verdict::Sealed(sealing) => {
+                        draft.protection = Some(sealing);
+                        sealed = true;
+                    }
+                    Verdict::Exposes(error) => {
                         stop(Issue::Unchecked {
                             action,
-                            detail: error.text().into(),
+                            detail: error.map(|error| error.text().into()),
                         });
                         return;
                     }
@@ -1790,7 +1842,15 @@ fn compose_editor_body(
                         }
                     },
                     Err(error) if protected => {
-                        let problem = Issue::Protection(error.text().into());
+                        let problem = if sealed {
+                            log::warn!("the draft could not be encrypted: {}", error.text());
+                            Issue::Unchecked {
+                                action,
+                                detail: None,
+                            }
+                        } else {
+                            Issue::Protection(error.text().into())
+                        };
                         if let Some(cache) = cache {
                             cache.store_issue(compose.0, problem.clone());
                         }
@@ -1810,8 +1870,24 @@ fn compose_editor_body(
     });
 
     let schedule_submit = Rc::clone(&submit);
-    let schedule_confirm =
-        move |at, server_hold| schedule_submit(Action::Schedule { at, server_hold });
+    let schedule_confirm = move |at, server_hold| {
+        // One stopped by a question goes on to the time chosen last.
+        if schedule.get_untracked().is_some() {
+            schedule.set(Some(ScheduledSend { at, server_hold }));
+        }
+        schedule_submit(Action::Schedule { at, server_hold });
+    };
+    let unschedule = move || {
+        schedule.set(None);
+        mark_dirty();
+    };
+    let schedule_label = move || match planned() {
+        Some(ScheduledSend { at, .. }) => nsh_core::t!(
+            "compose.schedule.at",
+            time = ui::short_message_date(at).unwrap_or_default()
+        ),
+        None => nsh_core::t!("compose.schedule.open"),
+    };
     let unavailable = move || editing_busy.get() || picker.get().is_some() || importing.get();
 
     let attachments_sig = fields.attachments;
@@ -1969,15 +2045,27 @@ fn compose_editor_body(
     let send_submit = Rc::clone(&submit);
     let send_button = move || {
         let submit = Rc::clone(&send_submit);
-        ui::sized_icon_label_button(
-            Variant::Primary,
-            ButtonSize::Sm,
-            Icon::Send,
-            tr("compose.send"),
-        )
-        .busy(move || pending.get() == Some(Action::Send))
+        ui::sized_icon_label_button(Variant::Primary, ButtonSize::Sm, Icon::Send, move || {
+            SharedString::from(if planned().is_some() {
+                nsh_core::t!("compose.schedule.confirm")
+            } else {
+                nsh_core::t!("compose.send")
+            })
+        })
+        .busy(move || match pending.get() {
+            Some(Action::Send) => true,
+            Some(Action::Schedule { .. }) => planned().is_some(),
+            _ => false,
+        })
         .disabled(unavailable)
-        .on_press(move || submit(Action::Send))
+        .on_press(move || match untracked(planned) {
+            Some(ScheduledSend { at, server_hold }) if delivery::is_future(at) => {
+                submit(Action::Schedule { at, server_hold });
+            }
+            // It passed this moment: say so before anything goes out.
+            Some(_) => lapsed.set(true),
+            None => submit(Action::Send),
+        })
     };
     let attach_button = move || {
         let desktop = is_desktop();
@@ -2068,7 +2156,7 @@ fn compose_editor_body(
                             Variant::Outline,
                             ButtonSize::Sm,
                             Icon::Clock,
-                            tr("compose.schedule.open"),
+                            move || SharedString::from(schedule_label()),
                         )
                         .busy(move || matches!(pending.get(), Some(Action::Schedule { .. })))
                         .disabled(unavailable)
@@ -2184,7 +2272,7 @@ fn compose_editor_body(
                     tr("compose.more_actions"),
                 ))
                 .child(
-                    ui::menu_item(Some(Icon::Clock), tr("compose.schedule.open"), move || {
+                    ui::menu_item(Some(Icon::Clock), schedule_label, move || {
                         schedule_open.set(true);
                     })
                     .disabled(unavailable),
@@ -2545,8 +2633,40 @@ fn compose_editor_body(
     let schedule_dialog = delivery::schedule_dialog(
         schedule_open,
         move || options.hold_limit(),
+        schedule,
         schedule_confirm,
+        unschedule,
     );
+    // Said where the button alone does not: that the time passed, and on a
+    // phone, whose control for it is in a menu, when the message goes.
+    let schedule_note = move || {
+        when(
+            move || schedule.get().is_some() && (lapsed.get() || ui::is_cramped()),
+            move || {
+                view()
+                    .px_5()
+                    .py_2()
+                    .border_b(px(1.0))
+                    .border_color(move || nsh_base::theme().border)
+                    .child(
+                        text(move || {
+                            let time = schedule
+                                .get()
+                                .and_then(|schedule| ui::short_message_date(schedule.at));
+                            let time = time.unwrap_or_default();
+                            if lapsed.get() {
+                                nsh_core::t!("compose.schedule.passed", time = time)
+                            } else {
+                                nsh_core::t!("compose.schedule.at", time = time)
+                            }
+                        })
+                        .text_xs()
+                        .text_color(move || nsh_base::theme().muted_foreground)
+                        .role(AccessibilityRole::Status),
+                    )
+            },
+        )
+    };
     let attached_size = move || {
         attachments_sig.with(|files| {
             files
@@ -2617,15 +2737,21 @@ fn compose_editor_body(
                     .role(AccessibilityRole::Status),
                 )
                 .child(
-                    ui::sized_button(Variant::Outline, ButtonSize::Xs, tr("compose.waiting.stop"))
-                        .on_press(move || {
-                            batch(|| {
-                                if let Some(waiting) = waiting.get_untracked() {
-                                    waiting.called_off.set(true);
-                                    end_submission();
-                                }
-                            });
-                        }),
+                    ui::sized_button(Variant::Outline, ButtonSize::Xs, move || {
+                        SharedString::from(if pending.get() == Some(Action::Save) {
+                            nsh_core::t!("compose.waiting.stop_saving")
+                        } else {
+                            nsh_core::t!("compose.waiting.stop")
+                        })
+                    })
+                    .on_press(move || {
+                        batch(|| {
+                            if let Some(waiting) = waiting.get_untracked() {
+                                waiting.called_off.set(true);
+                                end_submission();
+                            }
+                        });
+                    }),
                 )
         })
     };
@@ -2652,11 +2778,13 @@ fn compose_editor_body(
                         .flex_wrap()
                         .gap_2()
                         .child(
-                            ui::sized_button(
-                                Variant::Outline,
-                                ButtonSize::Sm,
-                                tr("compose.security.check_again"),
-                            )
+                            ui::sized_button(Variant::Outline, ButtonSize::Sm, move || {
+                                SharedString::from(if unchecked() == Some(Action::Save) {
+                                    nsh_core::t!("compose.security.check_again_save")
+                                } else {
+                                    nsh_core::t!("compose.security.check_again")
+                                })
+                            })
                             .on_press(move || {
                                 if let Some(action) = untracked(unchecked) {
                                     again(action);
@@ -2665,18 +2793,25 @@ fn compose_editor_body(
                         )
                         .child(
                             ui::sized_button(Variant::Outline, ButtonSize::Sm, move || {
-                                if uninspected() {
+                                SharedString::from(if uninspected() {
                                     nsh_core::t!("compose.attachment_send_uninspected")
+                                } else if unchecked() == Some(Action::Save) {
+                                    nsh_core::t!("compose.security.save_plain")
                                 } else {
                                     nsh_core::t!("compose.security.send_plain")
-                                }
+                                })
                             })
                             .on_press(move || {
                                 if let Some(action) = untracked(unchecked) {
                                     if untracked(uninspected) {
                                         send_uninspected.set(true);
                                     } else {
-                                        protection_chosen.set(true);
+                                        accepted_plain.set(Some(action));
+                                        // A later look at the keys no longer
+                                        // turns encryption on.
+                                        if action.sends() {
+                                            protection_chosen.set(true);
+                                        }
                                     }
                                     plain(action);
                                 }
@@ -2731,6 +2866,7 @@ fn compose_editor_body(
             if !compact {
                 return vec![
                     wide_toolbar().into_element(),
+                    schedule_note().into_element(),
                     waiting_band().into_element(),
                     importing_band().into_element(),
                     sender_row().into_element(),
@@ -2755,6 +2891,7 @@ fn compose_editor_body(
             // sight wherever it is scrolled.
             vec![
                 compact_toolbar().into_element(),
+                schedule_note().into_element(),
                 waiting_band().into_element(),
                 importing_band().into_element(),
                 issue_row(true).into_element(),
@@ -3158,6 +3295,7 @@ mod tests {
             protection: None,
             protection_chosen: false,
             delivery: DeliveryChoice::default(),
+            schedule: None,
             dirty: Cell::new(true),
         }
     }

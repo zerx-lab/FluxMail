@@ -304,6 +304,11 @@ fn deliver(
     if waiting && !delivers_copies(settings) {
         return Err(cannot_hide_recipients());
     }
+    // Only a release time that has passed makes a held message due: the
+    // server has sent it, whatever becomes of the sent copy.
+    if matches!(entry.phase, OutboxPhase::ServerHeld { .. }) && settings.smtp().is_some() {
+        set_phase(ctx, id, &OutboxPhase::Submitted)?;
+    }
     // The copies go out once the server has the message, whatever becomes of
     // the sent copy; the entry is done when none is left.
     let mut copies = if sending && entry.phase.accepted() {
@@ -2275,14 +2280,16 @@ fn imap_session(
     let ServerSettings::Imap(imap) = settings else {
         return Err(protocol("the account no longer has an IMAP server"));
     };
-    let secret = credentials::resolve(ctx.shared, account.id, &imap.auth, None)?;
-    Ok(ctx.shared.connector.connect(
-        &imap.incoming,
-        &Login {
-            username: &imap.username,
-            credential: secret.credential(),
-        },
-    )?)
+    let (session, _) = credentials::sign_in(ctx.shared, account.id, &imap.auth, |credential| {
+        ctx.shared.connector.connect(
+            &imap.incoming,
+            &Login {
+                username: &imap.username,
+                credential,
+            },
+        )
+    })?;
+    Ok(session)
 }
 
 fn store_session(
@@ -2310,15 +2317,18 @@ fn store_session(
         }
         _ => return Err(protocol("the account no longer uses an object store")),
     };
-    let secret = credentials::resolve_for(ctx.shared, account.id, &settings.auth(), None, purpose)?;
-    let session = connector.connect_account(
-        endpoint,
-        &Login {
-            username,
-            credential: secret.credential(),
-        },
-        account_id,
-    )?;
+    let auth = settings.auth();
+    let (session, _) =
+        credentials::sign_in_for(ctx.shared, account.id, &auth, purpose, |credential| {
+            connector.connect_account(
+                endpoint,
+                &Login {
+                    username,
+                    credential,
+                },
+                account_id,
+            )
+        })?;
     ctx.shared
         .submissions
         .store(account.id, session.features(), ctx.shared.clock.now());
@@ -2401,8 +2411,9 @@ fn retry_wait(error: &Error, limited: u32) -> Option<Duration> {
     };
     match error {
         Error::Remote(remote) if remote.kind == RemoteErrorKind::Deferred => {
+            let asked = remote.retry_after.map(retry::honored);
             let least = doubled(limited.saturating_sub(1));
-            Some(remote.retry_after.map_or(least, |asked| asked.max(least)))
+            Some(asked.map_or(least, |asked| asked.max(least)))
         }
         Error::Remote(remote)
             if matches!(
@@ -2410,7 +2421,7 @@ fn retry_wait(error: &Error, limited: u32) -> Option<Duration> {
                 RemoteErrorKind::RateLimited | RemoteErrorKind::Paced
             ) =>
         {
-            let asked = remote.retry_after;
+            let asked = remote.retry_after.map(retry::honored);
             let Some(doublings) = limited.checked_sub(SILENT_RATE_LIMITS + 1) else {
                 return Some(asked.unwrap_or(RATE_LIMIT_WAIT));
             };

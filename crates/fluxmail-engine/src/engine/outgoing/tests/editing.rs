@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     AttachmentContent, Bytes, DeliverBy, DeliverByMode, DraftSource, EditableDraft, NewAttachment,
-    Priority, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, SignaturePosition,
+    Priority, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, ScheduledSend, SignaturePosition,
 };
 
 use super::*;
@@ -331,6 +331,32 @@ fn a_waiting_message_is_edited_with_the_recipients_it_hides() {
     assert_eq!(edited.replaces, None);
     // Reading it changes nothing: taking it back is the client's to do.
     assert_eq!(outbox(&engine).len(), 1);
+}
+
+#[test]
+fn a_scheduled_message_is_edited_with_the_time_it_was_scheduled_for() {
+    let (fixture, account, smtp) = setup();
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let at = fixture.clock.now() + 86_400;
+    engine
+        .execute(Command::SendLater {
+            draft: draft(account),
+            replaces: None,
+            at,
+            server_hold: false,
+        })
+        .unwrap();
+    let id = outbox(&engine).first().unwrap().id;
+
+    let edited = edit(&engine, DraftSource::Outbox(id)).unwrap();
+
+    assert_eq!(
+        edited.schedule,
+        Some(ScheduledSend {
+            at,
+            server_hold: false
+        })
+    );
 }
 
 #[test]

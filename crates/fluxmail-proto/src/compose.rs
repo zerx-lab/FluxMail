@@ -280,6 +280,20 @@ pub struct EditableDraft {
     /// not here to be quoted again. `None` when the quote holds none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsigned: Option<QuotedBody>,
+    /// The time the person scheduled the message for, of one that waited in
+    /// the outbox. It may have passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduledSend>,
+}
+
+/// A send the person scheduled, as [`Command::SendLater`](crate::Command::SendLater)
+/// takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledSend {
+    /// When the message is to leave, in Unix seconds.
+    pub at: i64,
+    /// A server that cannot give the message back may hold it.
+    pub server_hold: bool,
 }
 
 /// The two bodies of a quote.

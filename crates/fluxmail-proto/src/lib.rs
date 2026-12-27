@@ -100,7 +100,7 @@ pub use compose::{
     DraftHeader, DraftSource, DsnNotify, DsnRequest, DsnReturn, EditableDraft, Identity,
     IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
     Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, QuotedBody, Scheduled,
-    SendUndo, Sensitivity, SignaturePosition,
+    ScheduledSend, SendUndo, Sensitivity, SignaturePosition,
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,

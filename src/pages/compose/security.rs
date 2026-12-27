@@ -4,7 +4,8 @@
 //! Nothing here takes protection off a message: that is always the writer's
 //! own press, and the engine refuses to queue a message it cannot encrypt to
 //! everyone. A message nobody chose the protection of waits for its
-//! assessment before it is sent ([`Check`]).
+//! assessment before it is sent, and one made from an encrypted message is
+//! not sent or saved in the clear without asking ([`Check`]).
 
 use std::{borrow::Cow, rc::Rc, time::Duration};
 
@@ -34,7 +35,8 @@ struct Subject {
     from: String,
     /// Lowercase, without the sender.
     recipients: Vec<String>,
-    reply_of: Option<MessageId>,
+    /// The message this one answers or forwards.
+    original: Option<MessageId>,
 }
 
 /// Who one standard can protect the message for.
@@ -82,30 +84,95 @@ impl Assessment {
             .find(|coverage| coverage.own && coverage.missing.is_empty())
             .map(|coverage| encrypted(coverage.scheme, None))
     }
+
+    /// Encryption that reaches the sender and every recipient, whether or
+    /// not anyone recommends it: the standard of `current` first. It is not
+    /// signed, which would need the sender's private key unlocked.
+    fn sealing(&self, current: Option<Protection>) -> Option<Protection> {
+        current
+            .map(|option| option.scheme)
+            .into_iter()
+            .chain([CryptoScheme::OpenPgp, CryptoScheme::Smime])
+            .map(|scheme| self.coverage(scheme))
+            .find(|coverage| coverage.own && coverage.missing.is_empty())
+            .map(|coverage| Protection {
+                sign: false,
+                ..encrypted(coverage.scheme, current)
+            })
+    }
 }
 
-/// The assessment a message about to be sent needs, while nobody chose its
-/// protection. It outlives the editor it was taken from.
+/// What is to be found out before a message that goes unencrypted leaves the
+/// composer. It outlives the editor it was taken from.
 pub(super) struct Check {
     store: Store,
     subject: Subject,
     known: Option<Assessment>,
+    protection: Option<Protection>,
+    /// It is sent, not saved.
+    sends: bool,
+    /// Nobody chose the protection, so a recommendation may.
+    advise: bool,
+    /// Its quote may be of an encrypted message that cannot be told.
+    sealed: bool,
+    /// Whether an original that cannot be read counts as encrypted.
+    doubts: bool,
+}
+
+/// How a message may leave the composer.
+pub(super) enum Verdict {
+    AsWritten,
+    /// Encrypted because everyone asked for it, and shown so.
+    Advised(Protection),
+    /// The copy to save is encrypted; the writer's choice stands.
+    Sealed(Protection),
+    /// It holds what was encrypted and would leave in the clear: the writer
+    /// decides. With why its keys could not be checked, if they could not.
+    Exposes(Option<Message>),
 }
 
 impl Check {
-    /// The protection the message is to have. Fails only when that cannot be
-    /// told of an answer to an encrypted message: any other is sent as it is.
-    pub(super) async fn run(self) -> Result<Option<Protection>, Message> {
-        let assessed = match self.known {
-            Some(assessment) => Ok(assessment),
-            None => assess(self.store, &self.subject).await,
-        };
-        match (assessed, self.subject.reply_of) {
-            (Ok(assessment), _) => Ok(assessment.advised()),
-            (Err(error), Some(original)) if self.store.message_was_encrypted(original).await => {
-                Err(error)
+    pub(super) async fn run(self) -> Verdict {
+        let mut unknown = None;
+        if self.advise {
+            match self.assessment().await {
+                Ok(assessment) => {
+                    if let Some(advised) = assessment.advised() {
+                        return Verdict::Advised(advised);
+                    }
+                }
+                Err(error) => unknown = Some(error),
             }
-            (Err(_), _) => Ok(None),
+        }
+        let exposes = match self.subject.original {
+            _ if self.sealed => true,
+            Some(original) => self
+                .store
+                .message_was_encrypted(original)
+                .await
+                .unwrap_or(self.doubts),
+            None => false,
+        };
+        if !exposes {
+            return Verdict::AsWritten;
+        }
+        if !self.sends {
+            match self.assessment().await {
+                Ok(assessment) => {
+                    if let Some(sealing) = assessment.sealing(self.protection) {
+                        return Verdict::Sealed(sealing);
+                    }
+                }
+                Err(error) => unknown = Some(error),
+            }
+        }
+        Verdict::Exposes(unknown)
+    }
+
+    async fn assessment(&self) -> Result<Assessment, Message> {
+        match &self.known {
+            Some(assessment) => Ok(assessment.clone()),
+            None => assess(self.store, &self.subject).await,
         }
     }
 }
@@ -224,6 +291,12 @@ pub(super) struct Parts<E> {
     pub(super) protection: Signal<Option<Protection>>,
     /// The writer chose the protection: a recommendation no longer may.
     pub(super) chosen: Signal<bool>,
+    /// The draft was encrypted when it was taken up again, and holds a quote
+    /// whose original is not known here.
+    pub(super) sealed: bool,
+    /// Whether a draft was encrypted when it was taken up again: one that was
+    /// not has been in the clear already. `None` for a new message.
+    pub(super) was_encrypted: Option<bool>,
     pub(super) busy: Signal<bool>,
     pub(super) edit: E,
 }
@@ -239,9 +312,11 @@ impl<E> Parts<E> {
             account,
             from,
             recipients,
-            reply_of: self
-                .quote
-                .with(|quote| quote.as_ref().and_then(|draft| draft.reply_of)),
+            original: self.quote.with(|quote| {
+                quote
+                    .as_ref()
+                    .and_then(|draft| draft.reply_of.or(draft.forward_of))
+            }),
         }
     }
 }
@@ -319,13 +394,24 @@ impl<E: Fn() + Copy + 'static> Security<E> {
     }
 
     /// What is still to be found out before the message as it stands may be
-    /// sent; `None` when its protection is settled.
-    pub(super) fn check(self) -> Option<Check> {
+    /// sent or, without `sends`, saved; `None` when there is nothing.
+    pub(super) fn check(self, sends: bool) -> Option<Check> {
         untracked(|| {
-            if self.parts.chosen.get() || self.parts.protection.get().is_some() {
+            let protection = self.parts.protection.get();
+            if protection.is_some_and(|option| option.encrypt) {
                 return None;
             }
             let subject = self.parts.subject();
+            let sealed = self.parts.sealed;
+            let advise = sends && protection.is_none() && !self.parts.chosen.get();
+            if !advise && subject.original.is_none() && !sealed {
+                return None;
+            }
+            let quotes = self.parts.quote.with(|quote| {
+                quote
+                    .as_ref()
+                    .is_some_and(|draft| draft.text.is_some() || draft.html.is_some())
+            });
             let current = self.assessed_revision.with(|known| *known) == self.keys_revision.get();
             let known = self.assessed.with(|assessed| match assessed {
                 Some((about, Ok(assessment))) if current && *about == subject => {
@@ -337,6 +423,11 @@ impl<E: Fn() + Copy + 'static> Security<E> {
                 store: self.parts.store,
                 subject,
                 known,
+                protection,
+                sends,
+                advise,
+                sealed,
+                doubts: self.parts.was_encrypted.unwrap_or(quotes),
             })
         })
     }
@@ -646,7 +737,7 @@ async fn assess(store: Store, subject: &Subject) -> Result<Assessment, Message> 
     let advice = match everyone {
         Some(everyone) if able && !everyone.is_empty() => {
             store
-                .encryption_recommendation(subject.account, everyone, subject.reply_of)
+                .encryption_recommendation(subject.account, everyone, subject.original)
                 .await?
         }
         _ => EncryptionRecommendation::Disable,

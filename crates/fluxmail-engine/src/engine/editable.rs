@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use fluxmail_proto::{
     AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, DraftSource,
     EditableDraft, Identity, MessageId, NewAttachment, OutboxKind, Protection, QuotedBody,
+    ScheduledSend,
 };
 
 use super::Engine;
@@ -154,6 +155,13 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let schedule = entry
+            .as_ref()
+            .and_then(|entry| entry.schedule)
+            .map(|schedule| ScheduledSend {
+                at: schedule.at,
+                server_hold: schedule.server_hold,
+            });
         let Delivery {
             dsn,
             require_tls,
@@ -195,6 +203,7 @@ impl Engine {
             html,
             replaces,
             unsigned: bare_quote.map(|(text, html)| QuotedBody { text, html }),
+            schedule,
         })
     }
 

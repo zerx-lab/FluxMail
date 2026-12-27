@@ -32,6 +32,7 @@ thread_local! {
     static CATALOG_OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LEASE_STATUS: std::cell::Cell<Option<Signal<&'static str>>> = const { std::cell::Cell::new(None) };
     static REFUSE_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ENCRYPTED_MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn delivery(id: i64) -> MessageSummary {
@@ -173,11 +174,20 @@ impl Backend for ScriptedBackend {
                     }
                     _ => panic!("unexpected body {id}"),
                 };
-                let body = serde_json::from_value(serde_json::json!({
-                    "id": id, "cc": [], "bcc": [], "reply_to": [], "attachments": [],
-                    "verification_code": code.map(|code| serde_json::json!({"code": code}))
-                }))
-                .unwrap();
+                let mut body: fluxmail_proto::MessageBody =
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "cc": [], "bcc": [], "reply_to": [], "attachments": [],
+                        "verification_code": code.map(|code| serde_json::json!({"code": code}))
+                    }))
+                    .unwrap();
+                body.security = ENCRYPTED_MAIL
+                    .get()
+                    .then_some(fluxmail_proto::MessageSecurity {
+                        scheme: fluxmail_proto::CryptoScheme::OpenPgp,
+                        encrypted: true,
+                        decrypted: true,
+                        signature: None,
+                    });
                 Ok(Response::ReaderBody(Some(body)))
             });
         }
@@ -238,6 +248,10 @@ impl Backend for ScriptedBackend {
                 }))
                 .unwrap(),
             ),
+            // What the composer asks before it quotes.
+            Query::MessageSummary { id } if ENCRYPTED_MAIL.get() => {
+                Response::MessageSummary(delivery(id.get()))
+            }
             // Nothing is pinned.
             Query::ScopePage(_) => Response::ScopePage(fluxmail_proto::ScopePage {
                 messages: Vec::new(),
@@ -369,6 +383,7 @@ impl Backend for ScriptedBackend {
 fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedBackend, Failure>> {
     CATALOG_OFFLINE.set(false);
     REFUSE_CANCEL.set(false);
+    ENCRYPTED_MAIL.set(false);
     let (sender, events) = async_channel::unbounded();
     let backend: SharedBackend = Rc::new(ScriptedBackend {
         events,
@@ -564,6 +579,7 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
         store.apply(Event::OutboxChanged(failed.into_iter().collect()));
     });
     on_host_event("refuse-cancel", move |_| REFUSE_CANCEL.set(true));
+    on_host_event("encrypted-mail", move |_| ENCRYPTED_MAIL.set(true));
     on_host_event("reply-canceled", move |_| {
         store.apply(Event::OutboxChanged(Vec::new()));
         store.apply(Event::OutgoingCanceled {
@@ -1081,6 +1097,23 @@ fn a_quick_reply_quotes_the_date_in_local_time() -> Result<(), String> {
     app.send_host_event("reply-failed", nsh_core::JsonValue::Null)?;
     // The scripted quote names the offset it was asked for.
     app.wait_for("Re: UTC+480")
+}
+
+#[test]
+fn a_quick_reply_to_encrypted_mail_goes_on_in_the_composer() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("encrypted-mail", nsh_core::JsonValue::Null)?;
+    // Its alert comes with the reply typed.
+    app.press("Incoming mail")?;
+    app.press("id:dynamic-island-send")?;
+    // Nothing went out: the next alert has the island, without an undo.
+    app.wait_for("Queued message")?;
+    app.wait_for("role:button[Save draft]")?;
+    match app.screen().input_text("label:Message")? {
+        Some(body) if body.trim_end() == "Unsent reply" => Ok(()),
+        body => Err(format!("the composer holds {body:?}")),
+    }
 }
 
 /// A quick reply sent from the island, just after its undo window.

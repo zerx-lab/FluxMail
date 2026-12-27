@@ -1,22 +1,25 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_channel::Receiver;
 use fluxmail_proto::{
-    Account, AccountId, AccountSync, Command, ComposeId, Draft, DsnNotify, DsnRequest, DsnReturn,
-    EmailAddress, Event, Failure, FailureKind, GraphSettings, IdentityFields, JmapSettings,
-    MailboxRole, MessageId, MessageScope, OAuthProvider, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, Query, Response, ServerSettings, SyncState,
+    Account, AccountId, AccountSync, Auth, Command, ComposeId, Draft, DsnNotify, DsnRequest,
+    DsnReturn, EmailAddress, Event, Failure, FailureKind, GraphSettings, IdentityFields,
+    JmapSettings, MailboxRole, MessageId, MessageScope, OAuthProvider, OutboxId, OutboxItem,
+    OutboxKind, OutboxState, Query, Response, ServerSettings, SyncState,
 };
 
 use super::Engine;
 use crate::driver::store::tests::{Action, NativeGrant, Script};
+use crate::engine::authorize::resolve_token;
 use crate::shared::{Ctx, Shared, Signals};
-use crate::testing::{Call, FakeServer, Fixture, manual_sync, person, seen, unseen};
+use crate::testing::{Call, FakeServer, Fixture, imap_settings, manual_sync, person, seen, unseen};
 use crate::{
-    Clock, Envelope, Error, ListVerifier, Login, MailboxRecord, NewOutbox, OutboxPhase,
-    RemoteError, RemoteErrorKind, SecretSlot, Secrets, Storage, StoreFeatures, Submission,
-    SubmissionFeatures, Submitter, TokenPurpose, UnsubscribeHttp, parse,
+    AuthError, AuthErrorKind, Authorizer, Clock, Credential, Envelope, Error, ListVerifier, Login,
+    MailboxRecord, NewOutbox, OutboxPhase, PendingGrant, Refreshed, RemoteError, RemoteErrorKind,
+    SecretSlot, Secrets, Services, Storage, StoreConnector, StoreFeatures, StoreSession,
+    Submission, SubmissionFeatures, Submitter, Token, TokenPurpose, UnsubscribeHttp, parse,
 };
 
 mod burl;
@@ -56,17 +59,25 @@ struct SmtpState {
     unstated_limit: Option<u32>,
     /// Where the server files a copy of what it sends by itself.
     files_into: Option<FakeServer>,
+    /// The access token the server takes no more.
+    revoked: Option<&'static str>,
 }
 
 impl Submitter for Smtp {
     fn connect(
         &self,
         _: &fluxmail_proto::Endpoint,
-        _: &Login<'_>,
+        login: &Login<'_>,
     ) -> Result<Box<dyn Submission>, RemoteError> {
         let mut state = self.0.lock().unwrap();
         if let Some(kind) = state.connect_errors.pop_front() {
             return Err(RemoteError::new(kind, "test: submission login unavailable"));
+        }
+        if matches!(login.credential, Credential::Bearer(token) if state.revoked == Some(token)) {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Rejected,
+                "test: the token was revoked",
+            ));
         }
         state.connects += 1;
         if state.unstated_limit.is_some() {
@@ -199,6 +210,11 @@ fn start_with_verifier(
     services.submitter = Box::new(smtp.clone());
     services.unsubscribe_http = Box::new(http);
     services.list_verifier = Box::new(Verifier(verified));
+    open(fixture, services)
+}
+
+/// Opens an engine over `services` and waits out its first sync round.
+fn open(fixture: &Fixture, services: Services) -> (Engine, Receiver<Event>) {
     let first_connect = fixture.server.hold_next_connect();
     let engine = Engine::new(services, manual_sync(50));
     let events = engine.subscribe();
@@ -1036,6 +1052,180 @@ fn removing_default_alias_promotes_account_identity_and_last_one_stays() {
             .execute(Command::RemoveIdentity { id: original.id })
             .is_err()
     );
+}
+
+/// Issues `token-1`, `token-2` and `token-3`, one for each refresh.
+#[derive(Default)]
+struct Renewing(AtomicUsize);
+
+impl Authorizer for Renewing {
+    fn begin(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        Err(AuthError::new(
+            AuthErrorKind::NotConfigured,
+            "no interactive sign-in",
+        ))
+    }
+
+    fn refresh(&self, _: &OAuthProvider, _: TokenPurpose, _: &str) -> Result<Refreshed, AuthError> {
+        let issued = self.0.fetch_add(1, Ordering::Relaxed);
+        let access_token = ["token-1", "token-2", "token-3"]
+            .get(issued)
+            .ok_or_else(|| AuthError::new(AuthErrorKind::Denied, "no more tokens"))?;
+        Ok(Refreshed {
+            token: Token {
+                access_token: (*access_token).into(),
+                expires_at: i64::MAX,
+            },
+            refresh_token: None,
+        })
+    }
+
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_token_revoked_before_it_expires_is_renewed_to_store_a_draft_and_to_send() {
+    let (fixture, account, smtp) = setup();
+    let mut settings = imap_settings();
+    settings.auth = Auth::OAuth2(OAuthProvider::Google);
+    fixture
+        .storage
+        .clone()
+        .set_account_settings(account, &ServerSettings::Imap(settings))
+        .unwrap();
+    fixture
+        .secrets
+        .set(SecretSlot::OAuthRefresh(account), "google\nrefresh")
+        .unwrap();
+    fixture.server.set_bearer("token-1");
+    let mut services = fixture.services();
+    services.submitter = Box::new(smtp.clone());
+    services.authorizer = Box::new(Renewing::default());
+    let (engine, events) = open(&fixture, services);
+    let outcome = |events: &Receiver<Event>| {
+        until(events, |event| match event {
+            Event::DraftSaved { .. } | Event::MessageSent { .. } => true,
+            Event::OutboxChanged(items) => items
+                .iter()
+                .any(|item| matches!(item.state, OutboxState::Failed(_))),
+            _ => false,
+        })
+    };
+
+    fixture.server.set_bearer("token-2");
+    engine
+        .execute(Command::SaveDraft {
+            draft: draft(account),
+            replaces: None,
+        })
+        .unwrap();
+    let saved = outcome(&events);
+    assert!(matches!(saved, Event::DraftSaved { .. }), "{saved:?}");
+
+    smtp.0.lock().unwrap().revoked = Some("token-2");
+    fixture.server.set_bearer("token-3");
+    queue(&engine, draft(account));
+    let sent = outcome(&events);
+    assert!(matches!(sent, Event::MessageSent { .. }), "{sent:?}");
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
+}
+
+/// A store whose server takes `token-1` no more.
+struct Revoking(Script);
+
+impl StoreConnector for Revoking {
+    fn connect(
+        &self,
+        endpoint: &str,
+        login: &Login<'_>,
+    ) -> Result<Box<dyn StoreSession>, RemoteError> {
+        if matches!(login.credential, Credential::Bearer("token-1")) {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Rejected,
+                "test: the token was revoked",
+            ));
+        }
+        self.0.connect(endpoint, login)
+    }
+}
+
+#[test]
+fn a_token_revoked_before_it_expires_is_renewed_to_send_through_an_object_store() {
+    for (settings, provider, purpose, secret) in [
+        (
+            ServerSettings::Graph(GraphSettings::default()),
+            OAuthProvider::Microsoft,
+            TokenPurpose::Graph,
+            "microsoft\nrefresh",
+        ),
+        (
+            ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+            OAuthProvider::Google,
+            TokenPurpose::Mail,
+            "google\nrefresh",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let account = fixture.configured_account("ada@example.com").id;
+        let mut storage = fixture.storage.clone();
+        storage.set_account_settings(account, &settings).unwrap();
+        fixture
+            .secrets
+            .set(SecretSlot::OAuthRefresh(account), secret)
+            .unwrap();
+        let raw = b"Message-ID: <revoked@example.com>\r\nSubject: native\r\n\r\nBody".to_vec();
+        let envelope = Envelope::new("ada@example.com", vec!["bob@example.org".into()]);
+        storage
+            .enqueue_outbox(NewOutbox {
+                compose: ComposeId(42),
+                account,
+                kind: OutboxKind::Send,
+                phase: OutboxPhase::Ready,
+                raw: raw.clone(),
+                envelope: envelope.clone(),
+                subject: "native".into(),
+                to: Vec::new(),
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: 0,
+                schedule: None,
+            })
+            .unwrap();
+        let script = Script::new([Action::Submit {
+            raw,
+            envelope,
+            sent_folder: None,
+            result: Ok(()),
+        }]);
+        let mut services = fixture.services();
+        services.graph = Box::new(Revoking(script.clone()));
+        services.gmail = Box::new(Revoking(script.clone()));
+        services.authorizer = Box::new(Renewing::default());
+        let shared = Shared::new(services, manual_sync(20));
+        let kept = resolve_token(&shared, account, &provider, purpose).unwrap();
+        assert_eq!(kept, "token-1");
+        let signals = Signals::default();
+        let ctx = Ctx {
+            shared: &shared,
+            account,
+            signals: &signals,
+        };
+
+        super::drain(&ctx, || true).unwrap();
+
+        let remaining = storage.outbox(Some(account)).unwrap();
+        assert!(remaining.is_empty(), "{settings:?}: {remaining:?}");
+        script.assert_done();
+    }
 }
 
 #[test]

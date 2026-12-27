@@ -153,6 +153,10 @@ impl Merge {
             self.source.set(None);
             self.pasted.set(String::new());
             self.issue.set(None);
+            // It may have changed while the results, which keep it, were up.
+            if let Some(templates) = self.templates.get_untracked() {
+                self.accept(templates);
+            }
         });
     }
 
@@ -399,6 +403,16 @@ impl Merge {
     }
 
     fn hand_over(self, mut run: Run, checked: Option<Template>) {
+        // The engine writes a placeholder without a value as it stands, and
+        // the template may have gained one since the table was matched.
+        if checked
+            .as_ref()
+            .is_some_and(|template| !run.fills(&placeholders(&template.draft)))
+        {
+            self.issue
+                .set(Some(nsh_core::t!("compose.merge.template.changed").into()));
+            return;
+        }
         let rows = run.unqueued();
         let first = reserve_compose_ids(rows.len().try_into().unwrap_or(u64::MAX));
         let mut request = run.hand_over(&rows, first);

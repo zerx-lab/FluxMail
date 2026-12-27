@@ -10,7 +10,10 @@ use fluxmail_proto::{
 use nsh_core::{platform::Os, prelude::*};
 
 use super::{IncomingMailAlert, MailAlerts};
-use crate::store::{Message, next_compose_id, quote_offset_minutes};
+use crate::{
+    nav::ComposeRequest,
+    store::{Message, next_compose_id, quote_offset_minutes},
+};
 
 /// How long the quick-reply undo bar sweeps before releasing the send.
 pub(crate) const ISLAND_UNDO_SECONDS: u32 = 4;
@@ -376,6 +379,30 @@ impl MailAlerts {
             });
 
             self.spawn_task(async move {
+                // The reply goes out with no protection chosen for it, and
+                // the quote of an encrypted original would be in the clear:
+                // such an answer goes on in the composer, which protects it.
+                match self.store.body(message_id).await {
+                    Ok(body) if body.security.as_ref().is_some_and(|s| s.encrypted) => {
+                        if self.is_undoing(send_token) {
+                            self.restore_reply(&reply_shared);
+                        } else {
+                            self.focus_main_window();
+                            self.nav.open_compose(ComposeRequest::Reply(
+                                message_id,
+                                Some(reply_shared),
+                            ));
+                            self.dismiss();
+                        }
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.restore_unsent(send_token, &reply_shared, error);
+                        return;
+                    }
+                }
+
                 let prepared = self
                     .store
                     .prepare_quote(QuoteRequest {

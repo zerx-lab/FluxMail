@@ -1,6 +1,8 @@
 //! The local schedule form and the per-message protection choice.
 
-use fluxmail_proto::{CryptoScheme, HoldLimit, Protection};
+use std::time::Duration;
+
+use fluxmail_proto::{CryptoScheme, HoldLimit, Protection, ScheduledSend};
 use jiff::{
     SignedDuration, Timestamp,
     civil::DateTime,
@@ -20,6 +22,15 @@ pub(super) fn now() -> Option<Timestamp> {
 
 pub(super) fn is_future(at: i64) -> bool {
     now().is_some_and(|now| at > now.as_second())
+}
+
+/// How long it is until `at`; `None` once it is here.
+pub(super) fn until(at: i64) -> Option<Duration> {
+    let seconds = at.checked_sub(now()?.as_second())?;
+    u64::try_from(seconds)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
 }
 
 /// Refuses `at` as the time to send unless it is ahead, at a wall-clock time
@@ -75,21 +86,28 @@ fn within_limit(limit: HoldLimit, at: i64) -> bool {
 }
 
 /// `hold_limit` is how long the account's server holds mail it cannot give
-/// back, `None` when there is no such choice to offer. `on_schedule` takes the
-/// time and whether the server may hold the message.
+/// back, `None` when there is no such choice to offer. `current` is the time
+/// the message is already scheduled for, which `on_unschedule` removes.
+/// `on_schedule` takes the time and whether the server may hold the message.
 pub(super) fn schedule_dialog(
     open: Signal<bool>,
     hold_limit: impl Fn() -> Option<HoldLimit> + Copy + 'static,
+    current: Signal<Option<ScheduledSend>>,
     on_schedule: impl Fn(i64, bool) + Clone + 'static,
+    on_unschedule: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     when(open, move || {
-        let server_hold = signal(false);
+        let planned = current.get_untracked().filter(|send| is_future(send.at));
+        let server_hold = signal(planned.is_some_and(|send| send.server_hold));
         let zone = ui::system_zone();
         let zone_unknown = zone.is_none();
-        // An hour from now, to the minute.
+        // The time it has, else an hour from now, to the minute.
         let value = signal(
             zone.as_ref()
-                .and_then(|_| ui::now_seconds()?.checked_add(3600))
+                .and_then(|_| match planned {
+                    Some(send) => Some(send.at),
+                    None => ui::now_seconds()?.checked_add(3600),
+                })
                 .map(|at| at.saturating_sub(at.rem_euclid(60))),
         );
         let error = signal(zone_unknown.then_some("compose.schedule.zone_unavailable"));
@@ -223,6 +241,20 @@ pub(super) fn schedule_dialog(
                         .justify_end()
                         .flex_1()
                         .gap_2()
+                        .child(when(
+                            move || planned.is_some(),
+                            move || {
+                                ui::sized_button(
+                                    Variant::Outline,
+                                    ButtonSize::Md,
+                                    tr("compose.schedule.clear"),
+                                )
+                                .on_press(move || {
+                                    close();
+                                    on_unschedule();
+                                })
+                            },
+                        ))
                         .child(
                             ui::sized_button(Variant::Outline, ButtonSize::Md, tr("common.cancel"))
                                 .on_press(close),

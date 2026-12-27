@@ -4905,6 +4905,10 @@ mod tests {
                 text: "> Hi".to_owned(),
                 html: "<blockquote>Hi</blockquote>".to_owned(),
             }),
+            schedule: Some(crate::ScheduledSend {
+                at: 1_900_000_000,
+                server_hold: true,
+            }),
         })));
         round_trip(&Response::RemoteContentRules(vec![
             rule.clone(),

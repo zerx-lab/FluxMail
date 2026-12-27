@@ -11,7 +11,7 @@ use std::{
 use fluxmail_proto::{
     AccountId, Command, ComposeId, DiscoveredKey, Draft, DraftSource, EditableDraft, EmailAddress,
     EncryptionRecommendation, Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId,
-    OutboxId, OutboxItem, OutboxKind, Query, QuoteRequest, Response, ServerSettings,
+    OutboxId, OutboxItem, OutboxKind, Query, QuoteRequest, Response, ScheduledSend, ServerSettings,
     SubmissionCapabilities, Template, TemplateDraft, TemplateId, TemplateRequest,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
@@ -70,6 +70,8 @@ pub(super) struct SessionDraft {
     saved: Option<MessageId>,
     /// The message itself was queued: no draft of it is to stay.
     sent: bool,
+    /// The time the message being edited was scheduled for.
+    schedule: Option<ScheduledSend>,
 }
 
 pub(super) type SessionDrafts = HashMap<ComposeId, SessionDraft>;
@@ -231,6 +233,20 @@ impl Store {
         }
     }
 
+    /// Keeps the time the message that `compose` was made to edit was
+    /// scheduled for, until its composer asks.
+    pub(crate) fn keep_edited_schedule(self, compose: ComposeId, schedule: Option<ScheduledSend>) {
+        if schedule.is_some() {
+            self.session_drafts
+                .with(|drafts| drafts.entry(compose).or_default().schedule = schedule);
+        }
+    }
+
+    pub(crate) fn edited_schedule(self, compose: ComposeId) -> Option<ScheduledSend> {
+        self.session_drafts
+            .with(|drafts| drafts.get(&compose).and_then(|draft| draft.schedule))
+    }
+
     /// Makes `draft` the one that `compose` replaces when it saves or sends.
     pub(crate) fn adopt_draft(self, compose: ComposeId, draft: Option<MessageId>) {
         self.session_drafts
@@ -389,14 +405,13 @@ impl Store {
         });
     }
 
-    /// Whether the message was encrypted. One that cannot be read counts as
-    /// encrypted.
-    pub(crate) async fn message_was_encrypted(self, id: MessageId) -> bool {
+    /// Whether the message was encrypted; `None` for one that cannot be read.
+    pub(crate) async fn message_was_encrypted(self, id: MessageId) -> Option<bool> {
         match self.request(Query::MessageBody { id }).await {
             Ok(Response::MessageBody(body)) => {
-                body.security.is_some_and(|security| security.encrypted)
+                Some(body.security.is_some_and(|security| security.encrypted))
             }
-            _ => true,
+            _ => None,
         }
     }
 

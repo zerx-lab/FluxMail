@@ -56,7 +56,9 @@ async fn taken_apart(
         html,
         replaces,
         unsigned,
+        schedule,
     } = store.editable_draft(source).await?;
+    store.keep_edited_schedule(draft.compose, schedule);
     if html
         .as_deref()
         .is_some_and(|html| !RichDocSession::holds(html))
@@ -91,8 +93,9 @@ async fn taken_apart(
 
 /// Fills in what the quote of `edited`, which `fields` were made from, does
 /// not carry.
-pub(super) fn resume(fields: &ComposeFields, edited: &EditedDraft) {
+pub(super) fn resume(store: Store, fields: &ComposeFields, edited: &EditedDraft) {
     let draft = &edited.draft;
+    fields.schedule.set(store.edited_schedule(draft.compose));
     fields
         .rich_doc
         .load_template_body(Some(&edited.text), edited.html.as_deref());
