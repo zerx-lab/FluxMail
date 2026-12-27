@@ -13,7 +13,7 @@
 //! and says so in the signature's note.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use const_oid::db::rfc5280::{
     ID_AD_OCSP, ID_CE_AUTHORITY_KEY_IDENTIFIER, ID_CE_CRL_NUMBER, ID_CE_CRL_REASONS,
@@ -23,7 +23,7 @@ use const_oid::db::rfc5280::{
 use const_oid::db::rfc6960::ID_PKIX_OCSP_BASIC;
 use der::asn1::{Null, OctetString};
 use der::{Decode, Encode};
-use fluxmail_engine::{CryptoError, Fetch, KeyLookup, Revocation};
+use fluxmail_engine::{Clock, CryptoError, Fetch, KeyLookup, Revocation};
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::crl::CertificateList;
 use x509_cert::ext::Extension;
@@ -64,8 +64,10 @@ const CAPACITY: usize = 512;
 
 /// What was learned about revocation and about where certificates are, kept
 /// until it expires.
-#[derive(Default)]
 pub(crate) struct Cache {
+    /// The host's clock, which bounds how long one search for issuers goes
+    /// on asking the network.
+    pub(super) clock: Arc<dyn Clock>,
     /// By certificate fingerprint: what the issuer says, and until when.
     verdicts: Mutex<HashMap<String, (Revocation, i64)>>,
     /// By URL: a fetched CRL or issuer certificate, and until when. An
@@ -83,6 +85,14 @@ fn make_room<V>(entries: &mut HashMap<String, (V, i64)>, now: i64) {
 }
 
 impl Cache {
+    pub(crate) fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock,
+            verdicts: Mutex::default(),
+            documents: Mutex::default(),
+        }
+    }
+
     fn verdict(&self, key: &str, now: i64) -> Option<Revocation> {
         let verdicts = self.verdicts.lock().unwrap_or_else(PoisonError::into_inner);
         verdicts
@@ -615,7 +625,7 @@ mod tests {
 
     #[test]
     fn the_cache_forgets_what_expired() {
-        let cache = Cache::default();
+        let cache = Cache::new(Arc::new(fluxmail_engine::SystemClock));
         cache.remember_verdict("A".into(), Revocation::Good, 100, 0);
         assert_eq!(cache.verdict("A", 50), Some(Revocation::Good));
         assert_eq!(cache.verdict("A", 100), None);

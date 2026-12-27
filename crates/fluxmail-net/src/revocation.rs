@@ -6,8 +6,10 @@
 //! The rules:
 //!
 //! * The chain must verify first, without revocation data. Only then are
-//!   the URLs in it fetched, so a server cannot make the client fetch
-//!   addresses of its choosing with a certificate nobody vouches for.
+//!   the URLs in it fetched: those of the leaf, and of the certificates sent
+//!   with it that a trust anchor vouches for. A server sends whatever it
+//!   likes besides, so it cannot make the client fetch addresses of its
+//!   choosing with a certificate nobody vouches for.
 //! * Revoked is final: the connection is refused.
 //! * Not knowing is not: a list that cannot be fetched or read is logged
 //!   and the connection goes on. A failed fetch is not retried for a while,
@@ -29,9 +31,9 @@ use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, ServerName
 use rustls::{CertificateError, Error, RootCertStore};
 use x509_cert::Certificate;
 use x509_cert::crl::CertificateList;
-use x509_cert::der::Decode;
-use x509_cert::ext::pkix::CrlDistributionPoints;
+use x509_cert::der::{Decode, Encode};
 use x509_cert::ext::pkix::name::{DistributionPointName, GeneralName};
+use x509_cert::ext::pkix::{BasicConstraints, CrlDistributionPoints, KeyUsage};
 
 use crate::http;
 use crate::network::WeakNetwork;
@@ -251,6 +253,19 @@ fn fetch_one(url: &str, fetcher: &dyn Fetch, now: i64) -> Result<(Arc<[u8]>, i64
     Ok((der.into(), next_update))
 }
 
+/// Whether `certificate` may sign other certificates: it is a certificate
+/// authority, and its key usage, when it states one, includes doing so.
+fn signs_certificates(certificate: &Certificate) -> bool {
+    let tbs = &certificate.tbs_certificate;
+    let authority = matches!(tbs.get::<BasicConstraints>(), Ok(Some((_, basic))) if basic.ca);
+    authority
+        && match tbs.get::<KeyUsage>() {
+            Ok(Some((_, usage))) => usage.key_cert_sign(),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+}
+
 /// The `http://` URLs of the revocation lists a certificate names.
 pub(crate) fn list_urls(der: &[u8]) -> Vec<String> {
     let Ok(certificate) = Certificate::from_der(der) else {
@@ -350,14 +365,7 @@ impl Revocation {
             }
         }
 
-        let mut urls = list_urls(end_entity.as_ref());
-        for intermediate in intermediates {
-            for url in list_urls(intermediate.as_ref()) {
-                if !urls.contains(&url) {
-                    urls.push(url);
-                }
-            }
-        }
+        let urls = self.named_lists(end_entity, intermediates);
         if urls.is_empty() {
             return Ok(());
         }
@@ -397,6 +405,62 @@ impl Revocation {
                 Ok(())
             }
             Err(other) => Err(Refusal::Other(other)),
+        }
+    }
+
+    /// The lists a chain that verified names: the leaf's, and those of the
+    /// `intermediates` signed by a trust anchor, directly or through other
+    /// certificate authorities among them.
+    fn named_lists(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+    ) -> Vec<String> {
+        let mut urls = list_urls(end_entity.as_ref());
+        let algorithms = &self.provider.signature_verification_algorithms;
+        let mut waiting: Vec<(Certificate, &[u8])> = intermediates
+            .iter()
+            .filter_map(|der| Some((Certificate::from_der(der).ok()?, der.as_ref())))
+            .collect();
+        let mut vouched: Vec<ocsp::Issuer> = Vec::new();
+        loop {
+            let before = waiting.len();
+            waiting.retain(|(certificate, der)| {
+                let issuer_name = &certificate.tbs_certificate.issuer;
+                let signed = |issuer: &ocsp::Issuer| {
+                    &issuer.subject == issuer_name
+                        && ocsp::signed_by(certificate, &issuer.key, algorithms)
+                };
+                let by_anchor = || {
+                    let Ok(name) = issuer_name.to_der() else {
+                        return false;
+                    };
+                    let name = ocsp::contents(&name);
+                    self.roots
+                        .roots
+                        .iter()
+                        .filter(|anchor| name == Some(anchor.subject.as_ref()))
+                        .filter_map(ocsp::Issuer::from_anchor)
+                        .any(|anchor| signed(&anchor))
+                };
+                if !(vouched.iter().any(signed) || by_anchor()) {
+                    return true;
+                }
+                for url in list_urls(der) {
+                    if !urls.contains(&url) {
+                        urls.push(url);
+                    }
+                }
+                // Whoever holds the key of an ordinary certificate could
+                // otherwise sign one that names any list.
+                if signs_certificates(certificate) {
+                    vouched.extend(ocsp::Issuer::from_certificate(der));
+                }
+                false
+            });
+            if waiting.len() == before {
+                return urls;
+            }
         }
     }
 }

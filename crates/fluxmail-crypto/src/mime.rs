@@ -220,6 +220,13 @@ pub(crate) fn multipart_parts<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8
         }
         line_start = next;
     }
+    // A last part without the closing delimiter is one all the same, as mail
+    // parsers read it: what shows must be what was judged.
+    if let Some(last) = open.and_then(|start| body.get(start..))
+        && !last.is_empty()
+    {
+        parts.push(last);
+    }
     parts
 }
 

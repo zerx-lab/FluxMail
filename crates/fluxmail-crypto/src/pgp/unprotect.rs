@@ -1,7 +1,7 @@
 //! Opening a received OpenPGP message: PGP/MIME `multipart/encrypted` and
 //! `multipart/signed` (RFC 3156), and inline PGP in a plain text body.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 
 use fluxmail_engine::compose::mime_type_for;
 use fluxmail_engine::parse::decode_charset;
@@ -204,18 +204,24 @@ pub(crate) fn unprotect(
     };
     match (content_type.essence.as_str(), protocol.as_deref()) {
         ("multipart/encrypted", Some("application/pgp-encrypted")) => {
-            let Some(boundary) = content_type.param("boundary") else {
-                return Ok(None);
+            // Cut short or garbled, it is an encrypted message all the same.
+            let payload = content_type.param("boundary").and_then(|boundary| {
+                let raw = mime::multipart_parts(entity.body, boundary)
+                    .get(1)
+                    .copied()?;
+                Some(Entity::split(raw))
+            });
+            let opened = match payload {
+                Some(payload) => {
+                    let data = mime::decode_transfer(
+                        payload.body,
+                        payload.header("content-transfer-encoding").as_deref(),
+                    );
+                    decrypt(&data, sender, keys, now)?
+                }
+                None => undecryptable(),
             };
-            let parts = mime::multipart_parts(entity.body, boundary);
-            let Some(payload) = parts.get(1).map(|raw| Entity::split(raw)) else {
-                return Ok(None);
-            };
-            let data = mime::decode_transfer(
-                payload.body,
-                payload.header("content-transfer-encoding").as_deref(),
-            );
-            decrypt(&data, sender, keys, now).map(wrapped).map(Some)
+            Ok(Some(wrapped(opened)))
         }
         ("multipart/signed", Some("application/pgp-signature")) => {
             let Some(boundary) = content_type.param("boundary") else {
@@ -257,11 +263,16 @@ pub(crate) fn unprotect(
                 security: None,
                 pieces: Vec::new(),
                 readable: false,
+                left: MAX_PLAINTEXT,
             };
             let mut shown = walk.entity(entity, 0)?;
-            // Nothing was opened: what lies beside the protected parts is
-            // shown all the same, and the encrypted files stay to be saved.
-            if shown.is_none() && walk.readable && walk.security.is_some() {
+            if !walk.readable {
+                // Only encrypted text that no key opened: there is nothing
+                // to show, nor a multipart around it.
+                shown = None;
+            } else if shown.is_none() && walk.security.is_some() {
+                // Nothing was opened: what lies beside the protected parts is
+                // shown all the same, and the encrypted files stay to be saved.
                 shown = Some([entity.head, b"\r\n", entity.body].concat());
             }
             Ok(walk.verdict().map(|security| Layer {
@@ -279,6 +290,59 @@ pub(crate) fn unprotect(
 
 /// How deep inline PGP is looked for in nested multiparts.
 const MAX_DEPTH: u8 = 4;
+
+/// The most an OpenPGP message is read to: compressed data names no size, and
+/// a few hundred kilobytes of it can expand past all memory.
+const MAX_PLAINTEXT: u64 = 256 * 1024 * 1024;
+
+/// What `message` holds, taken out of `left`, the bytes that may still be
+/// read; `None` when it is damaged or longer than that. What was read counts
+/// either way.
+pub(super) fn read_bounded(message: &mut Message<'_>, left: &mut u64) -> Option<Vec<u8>> {
+    let mut plain = Vec::new();
+    let read = message.take(left.saturating_add(1)).read_to_end(&mut plain);
+    let length = u64::try_from(plain.len()).unwrap_or(u64::MAX);
+    let within = length <= *left;
+    *left = left.saturating_sub(length);
+    match read {
+        Ok(_) if within => Some(plain),
+        Ok(_) => {
+            log::warn!("an OpenPGP message expands to more than may be read");
+            None
+        }
+        Err(error) => {
+            log::debug!("the OpenPGP message is damaged: {error}");
+            None
+        }
+    }
+}
+
+/// The entity of a message protected in place without the message's own
+/// header fields: nothing signed or encrypted them, so they must not pass
+/// for what the payload says (protected headers, gossip).
+pub(crate) fn without_message_headers(entity: Vec<u8>) -> Vec<u8> {
+    let split = Entity::split(&entity);
+    let content_type = split.content_type();
+    if !content_type.essence.starts_with("multipart/") {
+        return entity;
+    }
+    let Some(boundary) = content_type.param("boundary") else {
+        return entity;
+    };
+    let mut out = multipart_head(&content_type.essence, boundary);
+    out.extend_from_slice(split.body);
+    out
+}
+
+/// The header block of a multipart written anew: its kind and its boundary,
+/// nothing else.
+fn multipart_head(essence: &str, boundary: &str) -> Vec<u8> {
+    format!(
+        "Content-Type: {essence}; {}\r\n\r\n",
+        parameter("boundary", boundary)
+    )
+    .into_bytes()
+}
 
 /// A walk through the parts of a message that may be protected in place:
 /// the text and HTML parts that hold an armored block, and the attachments
@@ -298,6 +362,8 @@ struct Inline<'a> {
     /// The message holds more than encrypted text that no key opened: text
     /// to read, or a file, encrypted or not.
     readable: bool,
+    /// What the blocks and files of the whole message may still expand to.
+    left: u64,
 }
 
 impl Inline<'_> {
@@ -352,6 +418,18 @@ impl Inline<'_> {
     /// `entity` as it reads once opened: `None` when it is left as it is,
     /// and then it is not signed.
     fn entity(&mut self, entity: &Entity<'_>, depth: u8) -> Result<Option<Vec<u8>>, CryptoError> {
+        // With two `Content-Type` fields a part reads as one thing here and
+        // as another to the mail parser: no signature covers what shows.
+        let kinds = entity
+            .headers()
+            .into_iter()
+            .filter(|header| header.name == "content-type")
+            .count();
+        if kinds > 1 {
+            self.pieces.push(None);
+            self.readable = true;
+            return Ok(None);
+        }
         if let Some(name) = encrypted_file_name(entity) {
             return self.file(entity, &name);
         }
@@ -373,17 +451,33 @@ impl Inline<'_> {
     }
 
     fn text(&mut self, entity: &Entity<'_>, html: bool) -> Result<Option<Vec<u8>>, CryptoError> {
-        let Some(Block { opened, alone }) = inline(entity, html, self.sender, self.keys, self.now)?
-        else {
+        let block = inline(
+            entity,
+            html,
+            self.sender,
+            self.keys,
+            self.now,
+            &mut self.left,
+        )?;
+        let Some(Block { opened, alone }) = block else {
             let body = mime::decode_transfer(
                 entity.body,
                 entity.header("content-transfer-encoding").as_deref(),
             );
-            if !body.trim_ascii().is_empty() {
+            // A body that does not decode may still read in part.
+            if !body.trim_ascii().is_empty()
+                || (body.is_empty() && !entity.body.trim_ascii().is_empty())
+            {
                 self.pieces.push(None);
                 self.readable = true;
+                return Ok(None);
             }
-            return Ok(None);
+            // A blank body shows nothing, and neither may its header (a
+            // file name, say): it is written anew.
+            let kind = if html { "text/html" } else { "text/plain" };
+            return Ok(Some(
+                format!("Content-Type: {kind}; charset=utf-8\r\n\r\n").into_bytes(),
+            ));
         };
         self.readable |= !alone || opened.entity.is_some();
         self.pieces.push(opened.security.signature.clone());
@@ -405,19 +499,24 @@ impl Inline<'_> {
             self.readable = true;
             return Ok(None);
         };
-        let mut changed = false;
-        let mut parts: Vec<(&[u8], Option<Vec<u8>>)> = Vec::new();
-        for raw in mime::multipart_parts(entity.body, boundary) {
-            let replaced = self.entity(&Entity::split(raw), depth.saturating_add(1))?;
-            changed |= replaced.is_some();
-            parts.push((raw, replaced));
-        }
-        if !changed {
+        let parts = mime::multipart_parts(entity.body, boundary);
+        if parts.is_empty() && !entity.body.trim_ascii().is_empty() {
+            self.pieces.push(None);
+            self.readable = true;
             return Ok(None);
         }
-        let mut out = entity.head.to_vec();
-        out.extend_from_slice(b"\r\n");
-        for (raw, replaced) in &parts {
+        // Written anew from the parts that were walked: what lies outside
+        // them (preamble, epilogue) was judged by nobody and is left out, and
+        // so is the rest of a part's header. The entity walked first keeps
+        // its own: a decrypted payload's fields were protected with it, and
+        // those of a received message go in `without_message_headers`.
+        let mut out = if depth == 0 {
+            [entity.head, b"\r\n"].concat()
+        } else {
+            multipart_head(&content_type.essence, boundary)
+        };
+        for raw in parts {
+            let replaced = self.entity(&Entity::split(raw), depth.saturating_add(1))?;
             out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
             out.extend_from_slice(replaced.as_deref().unwrap_or(raw));
             out.extend_from_slice(b"\r\n");
@@ -443,7 +542,7 @@ impl Inline<'_> {
                 return Ok(None);
             }
         };
-        let opened = decrypt_message(message, self.sender, self.keys, self.now)?;
+        let opened = decrypt_message(message, self.sender, self.keys, self.now, &mut self.left)?;
         self.pieces.push(opened.security.signature.clone());
         self.note(opened.security, false);
         Ok(opened.entity.map(|plain| {
@@ -555,18 +654,18 @@ fn decrypt(
     keys: &dyn KeyLookup,
     now: i64,
 ) -> Result<Unprotected, CryptoError> {
-    decrypt_message(parse_message(data)?, sender, keys, now)
+    match parse_message(data) {
+        Ok(message) => decrypt_message(message, sender, keys, now, &mut { MAX_PLAINTEXT }),
+        Err(error) => {
+            log::debug!("the encrypted payload is unreadable: {error}");
+            Ok(undecryptable())
+        }
+    }
 }
 
-/// [`decrypt`] for a message that is parsed already.
-fn decrypt_message(
-    message: Message<'static>,
-    sender: Option<&str>,
-    keys: &dyn KeyLookup,
-    now: i64,
-) -> Result<Unprotected, CryptoError> {
-    let encrypted = message.is_encrypted();
-    let undecryptable = || Unprotected {
+/// An encrypted message that stays closed.
+fn undecryptable() -> Unprotected {
+    Unprotected {
         security: MessageSecurity {
             scheme: CryptoScheme::OpenPgp,
             encrypted: true,
@@ -575,7 +674,19 @@ fn decrypt_message(
         },
         entity: None,
         learned: None,
-    };
+    }
+}
+
+/// [`decrypt`] for a message that is parsed already, expanded to no more than
+/// is `left`.
+fn decrypt_message(
+    message: Message<'static>,
+    sender: Option<&str>,
+    keys: &dyn KeyLookup,
+    now: i64,
+    left: &mut u64,
+) -> Result<Unprotected, CryptoError> {
+    let encrypted = message.is_encrypted();
     let mut message = if encrypted {
         let secrets = own_secrets(keys)?;
         if secrets.is_empty() {
@@ -611,12 +722,8 @@ fn decrypt_message(
             };
         }
     }
-    let plain = match message.as_data_vec() {
-        Ok(plain) => plain,
-        Err(error) => {
-            log::debug!("the decrypted OpenPGP message is damaged: {error}");
-            return Ok(undecryptable());
-        }
+    let Some(plain) = read_bounded(&mut message, left) else {
+        return Ok(undecryptable());
     };
     let signature = verify_message(&message, sender, keys, now)?;
     Ok(Unprotected {
@@ -680,8 +787,19 @@ fn verify_detached(
     keys: &dyn KeyLookup,
     now: i64,
 ) -> Result<Signature, CryptoError> {
-    let (signature, _) =
-        DetachedSignature::from_reader_single(Cursor::new(signature)).map_err(keys::malformed)?;
+    let signature = match DetachedSignature::from_reader_single(Cursor::new(signature)) {
+        Ok((signature, _)) => signature,
+        // The content is there to read whatever became of its signature. One
+        // that cannot be read says nothing of whether the content changed.
+        Err(error) => {
+            return Ok(Signature {
+                status: SignatureStatus::Unsupported,
+                signer: None,
+                fingerprint: None,
+                note: Some(format!("the signature is unreadable: {error}")),
+            });
+        }
+    };
     let issuer = Issuer::of(&signature.signature);
     let candidates = candidates(keys, sender, &issuer)?;
     // What was received, line endings made canonical; then the same with
@@ -731,6 +849,7 @@ fn inline(
     sender: Option<&str>,
     keys: &dyn KeyLookup,
     now: i64,
+    left: &mut u64,
 ) -> Result<Option<Block>, CryptoError> {
     let body = mime::decode_transfer(
         entity.body,
@@ -760,7 +879,7 @@ fn inline(
     if let Some((before, block, after)) = armor_block(text, MESSAGE_BEGIN, MESSAGE_END)
         && let Ok(message) = parse_message(block.as_bytes())
     {
-        let mut opened = decrypt_message(message, sender, keys, now)?;
+        let mut opened = decrypt_message(message, sender, keys, now, left)?;
         if let Some(plain) = opened.entity.take() {
             opened.entity = Some(wrap(before, &plain, after));
         }
@@ -825,4 +944,99 @@ fn armor_block<'a>(text: &'a str, begin: &str, end: &str) -> Option<(&'a str, &'
         tail.get(..stop)?,
         tail.get(stop..)?.trim_start_matches(['\r', '\n']),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxmail_engine::{CertificateTrust, Fetch, StoredKey};
+    use pgp::composed::MessageBuilder;
+    use pgp::types::CompressionAlgorithm;
+
+    use super::*;
+
+    struct NoKeys;
+
+    impl KeyLookup for NoKeys {
+        fn own(&self, _: CryptoScheme) -> Result<Vec<StoredKey>, CryptoError> {
+            Ok(Vec::new())
+        }
+
+        fn find(&self, _: CryptoScheme, _: KeyQuery<'_>) -> Result<Vec<StoredKey>, CryptoError> {
+            Ok(Vec::new())
+        }
+
+        fn verified(&self, _: CryptoScheme, _: &str) -> Result<bool, CryptoError> {
+            Ok(false)
+        }
+
+        fn trust(&self) -> Result<CertificateTrust, CryptoError> {
+            Ok(CertificateTrust::default())
+        }
+
+        fn fetch(&self, _: Fetch<'_>) -> Result<Vec<u8>, CryptoError> {
+            Err(CryptoError::Lookup("offline".into()))
+        }
+    }
+
+    /// An armored, compressed, unencrypted message of `length` bytes.
+    fn compressed(length: usize) -> String {
+        let mut builder = MessageBuilder::from_bytes("", vec![b'a'; length]);
+        builder.compression(CompressionAlgorithm::ZIP);
+        builder
+            .to_armored_string(rand::rngs::OsRng, Default::default())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_decrypted_message_is_read_no_further_than_is_left() {
+        let opened = |left: &mut u64| {
+            let message = parse_message(compressed(1000).as_bytes()).unwrap();
+            decrypt_message(message, None, &NoKeys, 0, left)
+                .unwrap()
+                .entity
+                .map(|plain| plain.len())
+        };
+        let mut left = 1000;
+        assert_eq!(opened(&mut left), Some(1000));
+        assert_eq!(left, 0);
+        assert_eq!(opened(&mut 999), None);
+    }
+
+    #[test]
+    fn the_blocks_of_one_message_share_what_may_be_read() {
+        let block = compressed(1000);
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+             --m\r\nContent-Type: text/plain\r\n\r\n{block}\r\n\
+             --m\r\nContent-Type: text/plain\r\n\r\n{block}\r\n--m--\r\n"
+        );
+        let mut walk = Inline {
+            sender: None,
+            keys: &NoKeys,
+            now: 0,
+            security: None,
+            pieces: Vec::new(),
+            readable: false,
+            left: 1500,
+        };
+        let shown = walk.entity(&Entity::split(raw.as_bytes()), 0).unwrap();
+        let shown = String::from_utf8(shown.unwrap()).unwrap();
+        // The first is opened; the second stays as it came.
+        assert_eq!(shown.matches(&"a".repeat(1000)).count(), 1, "{shown}");
+        assert_eq!(shown.matches(MESSAGE_BEGIN).count(), 1, "{shown}");
+    }
+
+    #[test]
+    fn a_message_that_expands_past_the_limit_is_not_read() {
+        let mut builder = MessageBuilder::from_bytes("", vec![b'a'; 100_000]);
+        builder.compression(CompressionAlgorithm::ZLIB);
+        let packed = builder.to_vec(rand::rngs::OsRng).unwrap();
+        assert!(packed.len() < 10_000, "{}", packed.len());
+        let read = |mut left| {
+            let message = parse_message(&packed).unwrap();
+            read_bounded(&mut message.decompress().unwrap(), &mut left).map(|plain| plain.len())
+        };
+        assert_eq!(read(100_000), Some(100_000));
+        assert_eq!(read(99_999), None);
+    }
 }

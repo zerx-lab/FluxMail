@@ -349,11 +349,13 @@ fn aligned(
     Ok(lookups.organizational(&identifier)? == organization)
 }
 
-/// Evaluates DMARC (RFC 9989) for the message. `dkim` are the DKIM results
-/// made for it, `reported` the trusted `Authentication-Results` fields and
-/// `spf` the SPF check made here, which counts only when it passed.
+/// Evaluates DMARC (RFC 9989) for the message. `shown` are the `From`
+/// addresses as the reader is shown them, `dkim` the DKIM results made for
+/// it, `reported` the trusted `Authentication-Results` fields and `spf` the
+/// SPF check made here, which counts only when it passed.
 pub(crate) fn evaluate(
     message: &Message<'_>,
+    shown: &[String],
     dkim: &[DkimSignatureResult],
     reported: &[ReportedAuthentication],
     spf: Option<&SpfCheck>,
@@ -391,6 +393,15 @@ pub(crate) fn evaluate(
             return result;
         }
     };
+    // Bytes in another charset can be read as another address than the one
+    // the strict parse above names: a pass would vouch for a name the reader
+    // does not see.
+    if !matches!(shown, [address] if fluxmail_proto::author_domain(address)
+        .is_some_and(|domain| domain.trim_end_matches('.') == from))
+    {
+        result.reason = Some("the From address shown is of another domain".to_owned());
+        return result;
+    }
     result.from_domain = Some(from.clone());
     let mut lookups = Lookups::new(dns);
     let records = match lookups.walk(&from) {

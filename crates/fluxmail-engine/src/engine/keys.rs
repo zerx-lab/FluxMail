@@ -589,11 +589,7 @@ fn keep_revised(shared: &Shared, held: &HeldKey, revised: KeyMaterial) -> Result
     new.protected = held.info.protected;
     replace_with_secret(shared, held.info.id, new, &stored, before)?;
     if held.info.protected {
-        shared
-            .unlocked
-            .lock()
-            .map_err(|_| Error::Poisoned)?
-            .insert(held.info.id, unprotected);
+        update_unlocked(shared, held.info.id, unprotected)?;
     }
     announce_keys(&shared.lock()?)
 }
@@ -749,8 +745,80 @@ fn place_key(
             return attach_certificate(shared, &pending, material);
         }
     }
+    // Storing a public copy leaves a key of the person's own as it is: what
+    // the copy adds goes into both of its parts first.
+    if material.scheme == CryptoScheme::OpenPgp && material.secret.is_none() {
+        let own = shared
+            .lock()?
+            .key_by_fingerprint(material.scheme, &material.fingerprint)?
+            .filter(|key| key.info.secret);
+        if let Some(own) = own {
+            renew_own(shared, &own, &material)?;
+        }
+    }
     let (new, secret) = new_key(with_held(shared, material)?, account, origin);
     store_key(shared, new, secret, verified)
+}
+
+/// Adds to a key of the person's own what `received`, a public copy of it,
+/// says that it does not: a revocation made elsewhere, a later expiry. The
+/// secret part takes the same signatures, and keeps its protection.
+fn renew_own(shared: &Shared, held: &HeldKey, received: &KeyMaterial) -> Result<(), Error> {
+    let renewed = shared.crypto.renew(&held.public, &received.public)?;
+    if renewed.public == held.public {
+        return Ok(());
+    }
+    let slot = SecretSlot::PrivateKey(held.info.id);
+    let stored = shared.secrets.get(slot)?;
+    let next = stored
+        .as_deref()
+        .map(|stored| shared.crypto.update_secret(stored, &renewed.public))
+        .transpose()?;
+    // A key that is unlocked stays so, with the signatures added.
+    let open = shared
+        .unlocked
+        .lock()
+        .map_err(|_| Error::Poisoned)?
+        .get(&held.info.id)
+        .map(|open| shared.crypto.update_secret(open, &renewed.public))
+        .transpose()?;
+    let (mut new, _) = new_key(renewed, None, held.info.origin);
+    new.secret = true;
+    new.account = held.info.account;
+    new.protected = held.info.protected;
+    match next {
+        Some(next) => replace_with_secret(shared, held.info.id, new, &next, stored)?,
+        // What the copy says of the key is kept all the same, and the other
+        // keys beside it are not held up.
+        None => {
+            log::warn!(
+                "key {} has no secret part in the secret store: only its public part is updated",
+                held.info.id
+            );
+            shared
+                .lock()?
+                .replace_key(held.info.id, new)?
+                .ok_or(Error::KeyNotFound(held.info.id))?;
+        }
+    }
+    if let Some(open) = open {
+        update_unlocked(shared, held.info.id, open)?;
+    }
+    Ok(())
+}
+
+/// Puts the revised secret part of an unlocked key in place of the one held
+/// in memory. A key that was locked meanwhile stays locked.
+fn update_unlocked(shared: &Shared, id: KeyId, secret: String) -> Result<(), Error> {
+    if let Some(open) = shared
+        .unlocked
+        .lock()
+        .map_err(|_| Error::Poisoned)?
+        .get_mut(&id)
+    {
+        *open = secret;
+    }
+    Ok(())
 }
 
 /// `material` with what the held copy of the same OpenPGP key says that it
@@ -1267,9 +1335,6 @@ fn choose_keys(
             }
         }
     }
-    if scheme == CryptoScheme::Smime {
-        refuse_revoked(shared, account, visible.iter().chain(&hidden))?;
-    }
     let sign = sign.transpose()?;
     // The text is all that inline OpenPGP protects; an invitation has no
     // place in it.
@@ -1390,35 +1455,6 @@ fn inline_files(
         }
     }
     Ok(parts.finish())
-}
-
-/// Mail is not encrypted to a certificate its issuer revoked. A certificate
-/// whose revocation cannot be asked is used: the person is not locked out of
-/// writing by a responder that is down.
-fn refuse_revoked<'a>(
-    shared: &Shared,
-    account: AccountId,
-    recipients: impl Iterator<Item = &'a (String, Vec<u8>)>,
-) -> Result<(), Error> {
-    let lookup = Lookup {
-        shared,
-        account: Some(account),
-    };
-    for (address, public) in recipients {
-        // The log names no recipient: they may be in `Bcc`.
-        match shared.crypto.certificate_revocation(public, &lookup)? {
-            Revocation::Good => {}
-            Revocation::Revoked(why) => {
-                return Err(
-                    CryptoError::Unusable(format!("the certificate for {address} {why}")).into(),
-                );
-            }
-            Revocation::Unknown(why) => {
-                log::info!("cannot tell whether a recipient's certificate is revoked: {why}");
-            }
-        }
-    }
-    Ok(())
 }
 
 fn missing_key(address: &str) -> CryptoError {
@@ -1557,8 +1593,29 @@ fn own_key<'a>(
         .max_by_key(|key| (key.info.account.is_some(), key.info.created, key.info.id))
 }
 
-/// The key to encrypt mail for `address` to. Not to be called with the
-/// storage or [`Shared::key_changes`] locked.
+/// Whether a held key is one for its addresses on its own. One that only an
+/// `Autocrypt` header gave counts through the peer's state, which the next
+/// header replaces, until the person verifies it.
+fn stands_for_address(key: &KeyInfo) -> bool {
+    key.origin != KeyOrigin::Autocrypt || key.verification.is_verified()
+}
+
+/// How a key to encrypt to ranks among those of its address, the highest
+/// first: one the person vouches for comes before any newer one found since.
+fn preference(key: &KeyInfo) -> (bool, bool, i64, KeyId) {
+    (
+        key.verification.is_verified(),
+        key.origin != KeyOrigin::Signature,
+        key.created,
+        key.id,
+    )
+}
+
+/// The key to encrypt mail for `address` to. Mail is not encrypted to a
+/// certificate its issuer revoked: the next one serves. A certificate whose
+/// revocation cannot be asked is used: the person is not locked out of
+/// writing by a responder that is down. Asks the network about certificates:
+/// not to be called with the storage or [`Shared::key_changes`] locked.
 fn recipient_key(
     shared: &Shared,
     account: AccountId,
@@ -1568,7 +1625,7 @@ fn recipient_key(
 ) -> Result<Option<HeldKey>, Error> {
     let held: Vec<HeldKey> = keys_for(&*shared.lock()?, address, Some(scheme))?
         .into_iter()
-        .filter(|key| key.info.origin != KeyOrigin::Autocrypt && !key.info.pending)
+        .filter(|key| stands_for_address(&key.info) && !key.info.pending)
         .collect();
     let expired = held.iter().any(|key| has_expired(&key.info, now));
     let revoked = held.iter().any(|key| key.info.revoked);
@@ -1578,18 +1635,34 @@ fn recipient_key(
             usable.push(key);
         }
     }
-    usable.sort_by_key(|key| {
-        Reverse((
-            key.info.origin != KeyOrigin::Signature,
-            key.info.created,
-            key.info.id,
-        ))
-    });
+    usable.sort_by_key(|key| Reverse(preference(&key.info)));
     let untrusted = !usable.is_empty();
+    let lookup = Lookup {
+        shared,
+        account: Some(account),
+    };
+    let mut withdrawn = None;
     for key in usable {
-        if vouched_for(shared, account, &key, address)? {
-            return Ok(Some(key));
+        if !vouched_for(shared, account, &key, address)? {
+            continue;
         }
+        if scheme == CryptoScheme::Smime {
+            // The log names no recipient: they may be in `Bcc`.
+            match shared.crypto.certificate_revocation(&key.public, &lookup)? {
+                Revocation::Good => {}
+                Revocation::Revoked(why) => {
+                    withdrawn.get_or_insert(why);
+                    continue;
+                }
+                Revocation::Unknown(why) => {
+                    log::info!("cannot tell whether a recipient's certificate is revoked: {why}");
+                }
+            }
+        }
+        return Ok(Some(key));
+    }
+    if let Some(why) = withdrawn {
+        return Err(CryptoError::Unusable(format!("the certificate for {address} {why}")).into());
     }
     if scheme != CryptoScheme::OpenPgp {
         return if untrusted {
@@ -1995,6 +2068,10 @@ impl KeyLookup for Lookup<'_> {
     }
 
     fn fetch(&self, request: Fetch<'_>) -> Result<Vec<u8>, CryptoError> {
+        // Through the account's own proxy, on whichever thread this runs.
+        let _scope = self
+            .account
+            .map(|account| self.shared.network.enter(account));
         let fetcher = &self.shared.certificates;
         match request {
             Fetch::Issuer { url } | Fetch::Crl { url } => fetcher.get(url),

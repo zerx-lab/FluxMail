@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fluxmail_proto::{
@@ -12,10 +13,10 @@ use fluxmail_proto::{
 use super::super::tests::render_outgoing;
 use super::AUTOCRYPT_FRESHNESS;
 use crate::compose::{Calendar, File, Outgoing};
-use crate::testing::{Fixture, ScriptedPgp, manual_sync, person};
+use crate::testing::{Fixture, MemorySecrets, ScriptedPgp, manual_sync, person};
 use crate::{
     AutocryptPeer, Crypto, CryptoError, Engine, Error, Login, NewKey, NewMessage, RemoteError,
-    RemoteErrorKind, SecretSlot, Secrets, Storage, Submission, Submitter,
+    RemoteErrorKind, SecretSlot, Secrets, SecretsError, Storage, Submission, Submitter,
 };
 
 const NOW: i64 = 1_764_547_200;
@@ -299,6 +300,214 @@ fn write_to_bob(engine: &Engine, account: AccountId, draft: bool) {
         matches!(&refused, Err(Error::Crypto(CryptoError::Unusable(_)))),
         "{refused:?}"
     );
+}
+
+#[test]
+fn a_public_copy_of_an_own_key_that_was_revoked_elsewhere_revokes_it() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    let own = generate(&engine, account);
+    engine
+        .execute(Command::ImportKey(KeyImport {
+            account: None,
+            data: Bytes(b"ada@example.com+revoked".to_vec()),
+            passphrase: None,
+        }))
+        .unwrap();
+    let held = fx.storage.key(own.id).unwrap().unwrap().info;
+    assert!(held.revoked && held.secret, "{held:?}");
+    assert_eq!(held.account, Some(account));
+    assert_eq!(
+        fx.secrets
+            .get(SecretSlot::PrivateKey(own.id))
+            .unwrap()
+            .as_deref(),
+        Some("secret-key:ada@example.com+revoked")
+    );
+}
+
+fn generate_protected(engine: &Engine, account: AccountId) -> KeyInfo {
+    engine
+        .execute(Command::GenerateKey {
+            account,
+            options: KeyGeneration {
+                passphrase: Some("pw".to_owned()),
+                ..KeyGeneration::default()
+            },
+        })
+        .unwrap();
+    let Response::Keys(mut keys) = engine.query(Query::Keys).unwrap() else {
+        panic!("wrong response")
+    };
+    keys.pop().unwrap()
+}
+
+/// Imports a public copy of Ada's key that says it was revoked.
+fn import_revoked_copy(engine: &Engine) {
+    engine
+        .execute(Command::ImportKey(KeyImport {
+            account: None,
+            data: Bytes(b"ada@example.com+revoked".to_vec()),
+            passphrase: None,
+        }))
+        .unwrap();
+}
+
+#[test]
+fn a_protected_key_stays_protected_when_a_public_copy_revokes_it() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    let own = generate_protected(&engine, account);
+    import_revoked_copy(&engine);
+    let held = fx.storage.key(own.id).unwrap().unwrap().info;
+    assert!(held.revoked && held.secret && held.protected, "{held:?}");
+}
+
+#[test]
+fn a_revoked_copy_is_kept_although_the_secret_store_lost_the_secret_part() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    let own = generate(&engine, account);
+    fx.secrets.delete(SecretSlot::PrivateKey(own.id)).unwrap();
+    import_revoked_copy(&engine);
+    let held = fx.storage.key(own.id).unwrap().unwrap().info;
+    assert!(held.revoked && held.secret, "{held:?}");
+    assert_eq!(held.account, Some(account));
+}
+
+/// A secret store that, once armed, says that a write began and waits.
+struct HeldSecrets {
+    inner: MemorySecrets,
+    held: Held,
+}
+
+type Held = Arc<Mutex<Option<(Sender<()>, Receiver<()>)>>>;
+
+impl Secrets for HeldSecrets {
+    fn get(&self, slot: SecretSlot) -> Result<Option<String>, SecretsError> {
+        self.inner.get(slot)
+    }
+
+    fn set(&self, slot: SecretSlot, value: &str) -> Result<(), SecretsError> {
+        let held = self.held.lock().unwrap().take();
+        if let Some((begins, released)) = held {
+            begins.send(()).ok();
+            released.recv().ok();
+        }
+        self.inner.set(slot, value)
+    }
+
+    fn delete(&self, slot: SecretSlot) -> Result<(), SecretsError> {
+        self.inner.delete(slot)
+    }
+}
+
+#[test]
+fn a_key_locked_while_its_signatures_are_renewed_stays_locked() {
+    type Work = fn(&Engine, KeyId);
+    let works: [(&str, Work); 2] = [
+        ("a public copy", |engine, _| import_revoked_copy(engine)),
+        ("a revocation", |engine, id| {
+            engine
+                .execute(Command::RevokeKey {
+                    id,
+                    reason: KeyRevocationReason::Superseded,
+                    description: String::new(),
+                })
+                .unwrap();
+        }),
+    ];
+    for (name, work) in works {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.com").id;
+        let held = Held::default();
+        let mut services = fx.services();
+        services.crypto = Box::new(ScriptedPgp::default());
+        services.secrets = Box::new(HeldSecrets {
+            inner: fx.secrets.clone(),
+            held: Arc::clone(&held),
+        });
+        let engine = Engine::new(services, manual_sync(10));
+        let own = generate_protected(&engine, account);
+        engine
+            .execute(Command::UnlockKey {
+                id: own.id,
+                passphrase: "pw".into(),
+            })
+            .unwrap();
+        let (begins, began) = channel();
+        let (release, released) = channel();
+        *held.lock().unwrap() = Some((begins, released));
+        std::thread::scope(|scope| {
+            scope.spawn(|| work(&engine, own.id));
+            began.recv_timeout(Duration::from_secs(10)).unwrap();
+            engine.execute(Command::LockKey { id: own.id }).unwrap();
+            release.send(()).unwrap();
+        });
+        assert!(engine.shared.unlocked.lock().unwrap().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn a_verified_key_learned_from_mail_counts_without_a_header_that_advertises_it() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    generate(&engine, account);
+    let key = key_of(&fx, "bob@example.org", KeyOrigin::Autocrypt, None);
+    let to_bob = || recommend(&engine, account, &["bob@example.org"], None);
+    assert_eq!(to_bob(), Disable);
+    fx.storage.clone().set_key_verified(key, Some(NOW)).unwrap();
+    assert_eq!(to_bob(), Available);
+}
+
+#[test]
+fn a_peer_announcing_another_key_than_the_verified_one_is_not_encrypted_to_by_default() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, _) = start(&fx);
+    generate(&engine, account);
+    engine
+        .execute(Command::SetAutocryptPreference {
+            account,
+            preference: AutocryptPreference::Mutual,
+        })
+        .unwrap();
+    autocrypt_peer(&fx, account, "bob@example.org", 0, true, None);
+    let to_bob = || recommend(&engine, account, &["bob@example.org"], None);
+    assert_eq!(to_bob(), Encrypt);
+    // The person compared an earlier key of Bob's: mail still goes to it.
+    let mut storage = fx.storage.clone();
+    let compared = storage
+        .put_key(NewKey {
+            scheme: CryptoScheme::OpenPgp,
+            fingerprint: "BOB-COMPARED".to_owned(),
+            addresses: vec!["bob@example.org".to_owned()],
+            names: Vec::new(),
+            secret: false,
+            account: None,
+            created: 0,
+            expires: None,
+            origin: KeyOrigin::Autocrypt,
+            protected: false,
+            pending: false,
+            revoked: false,
+            public: b"bob-compared".to_vec(),
+        })
+        .unwrap()
+        .info
+        .id;
+    storage.set_key_verified(compared, Some(NOW)).unwrap();
+    assert_eq!(to_bob(), Available);
+    // Comparing the one he announces settles it.
+    let announced = peer_of(&fx, account, "bob@example.org")
+        .and_then(|peer| peer.key)
+        .unwrap();
+    storage.set_key_verified(announced, Some(NOW)).unwrap();
+    assert_eq!(to_bob(), Encrypt);
 }
 
 #[test]
@@ -598,6 +807,18 @@ fn an_answer_to_an_encrypted_message_is_encrypted_unless_a_key_is_doubtful() {
         recommend(&engine, account, &["stranger@example.org"], Some(sealed)),
         Disable
     );
+    // Anybody can write a header that announces another key than the one the
+    // person verified: it must not send the answer in the clear.
+    let carol = key_of(&fx, "carol@example.org", KeyOrigin::Imported, None);
+    fx.storage
+        .clone()
+        .set_key_verified(carol, Some(NOW))
+        .unwrap();
+    autocrypt_peer(&fx, account, "carol@example.org", 0, true, None);
+    assert_eq!(
+        recommend(&engine, account, &["carol@example.org"], Some(sealed)),
+        Encrypt
+    );
     assert!(matches!(
         engine.query(Query::EncryptionRecommendation {
             account,
@@ -642,6 +863,70 @@ const ENCRYPT: Protection = Protection {
 fn headers_of(entity: &[u8]) -> String {
     let text = String::from_utf8_lossy(entity);
     text.split("\r\n\r\n").next().unwrap_or_default().to_owned()
+}
+
+/// The person's verdict stands against whatever arrives later: a newer
+/// `Autocrypt` header, or a newer key from a directory.
+#[test]
+fn mail_goes_to_the_verified_key_although_newer_ones_were_found() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let (engine, pgp) = start(&fx);
+    generate(&engine, account);
+    let held = |public: &str, address: &str, origin, created, verified: bool| {
+        let mut storage = fx.storage.clone();
+        let id = storage
+            .put_key(NewKey {
+                scheme: CryptoScheme::OpenPgp,
+                fingerprint: public.to_ascii_uppercase(),
+                addresses: vec![address.to_owned()],
+                names: Vec::new(),
+                secret: false,
+                account: None,
+                created,
+                expires: None,
+                origin,
+                protected: false,
+                pending: false,
+                revoked: false,
+                public: public.as_bytes().to_vec(),
+            })
+            .unwrap()
+            .info
+            .id;
+        if verified {
+            storage.set_key_verified(id, Some(NOW)).unwrap();
+        }
+    };
+    // Bob's header now gives another key than the one that was compared.
+    autocrypt_peer(&fx, account, "bob@example.org", 0, false, None);
+    held(
+        "bob-compared",
+        "bob@example.org",
+        KeyOrigin::Autocrypt,
+        1,
+        true,
+    );
+    held(
+        "carol-compared",
+        "carol@example.org",
+        KeyOrigin::Wkd,
+        1,
+        true,
+    );
+    held("carol-newer", "carol@example.org", KeyOrigin::Wkd, 5, false);
+
+    render_outgoing(
+        &engine.shared,
+        account,
+        &outgoing(&["bob@example.org", "carol@example.org"], &[], &[]),
+        Some(ENCRYPT),
+        false,
+    )
+    .unwrap();
+    let head = headers_of(&pgp.protected().pop().unwrap());
+    assert!(head.contains("keydata=bob-compared"), "{head}");
+    assert!(head.contains("keydata=carol-compared"), "{head}");
 }
 
 #[test]

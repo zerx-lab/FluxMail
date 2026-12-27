@@ -1519,6 +1519,24 @@ fn a_message_with_two_authors_has_no_dmarc_result() {
 }
 
 #[test]
+fn a_signature_vouches_only_for_the_author_the_reader_shows() {
+    let w = world();
+    w.zone.put("_dmarc.example.test.", "v=DMARC1; p=reject");
+    // As bytes the author is ada@example.test. In GBK 0x81 0x5C is one
+    // character, not a backslash that escapes the quote after it: the author
+    // shown is the bank.
+    let mut raw = b"From: \"\x81\\\" <ceo@bank.test> (\" <ada@example.test>\r\n\
+        Content-Type: text/plain; charset=gbk\r\n\r\n"
+        .to_vec();
+    raw.extend_from_slice(BODY.as_bytes());
+    let signed = sign(&w, &raw, "example.test", "mail", DkimAlgorithm::Ed25519);
+    let result = check(&w, &signed);
+    assert_eq!(result.dkim[0].result, AuthVerdict::Pass);
+    assert_eq!(result.dmarc.result, AuthVerdict::None);
+    assert_eq!(result.dmarc.from_domain, None);
+}
+
+#[test]
 fn an_unreadable_message_gets_an_empty_result() {
     let w = world();
     let result = w

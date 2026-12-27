@@ -14,6 +14,10 @@ use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::types::{Password, StringToKey};
 
 use super::keys::{armor_options, malformed, parse_secret};
+use super::unprotect::read_bounded;
+
+/// A secret key is kilobytes; a larger payload is not one.
+const MAX_SETUP_PAYLOAD: u64 = 4 * 1024 * 1024;
 
 /// The header that tells the receiving device the sender's preference.
 const PREFER_ENCRYPT: &str = "Autocrypt-Prefer-Encrypt";
@@ -128,9 +132,8 @@ pub(crate) fn open(message: &str, setup_code: &str) -> Result<AutocryptSetupKey,
             message = message.decompress().map_err(malformed)?;
         }
     }
-    let plain = message
-        .as_data_vec()
-        .map_err(|_| CryptoError::WrongPassphrase)?;
+    let plain = read_bounded(&mut message, &mut { MAX_SETUP_PAYLOAD })
+        .ok_or(CryptoError::WrongPassphrase)?;
     let (key, inner) = SignedSecretKey::from_armor_single(Cursor::new(plain)).map_err(malformed)?;
     let prefer_encrypt = header(&inner, PREFER_ENCRYPT)
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("mutual"));
@@ -154,6 +157,7 @@ fn header<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
 mod tests {
     use fluxmail_engine::Generate;
     use fluxmail_proto::{CryptoScheme, OpenPgpVersion};
+    use pgp::types::CompressionAlgorithm;
 
     use super::*;
     use crate::pgp::keys::{generate, import};
@@ -175,6 +179,30 @@ mod tests {
         .unwrap()
         .secret
         .unwrap()
+    }
+
+    #[test]
+    fn a_setup_message_that_expands_past_any_key_is_not_read() {
+        // A good key followed by more than any key is long.
+        let mut payload = key().into_bytes();
+        payload.resize(payload.len() + 5 * 1024 * 1024, b'\n');
+        let mut rng = rand::rngs::OsRng;
+        let mut builder = MessageBuilder::from_bytes("", payload);
+        builder.compression(CompressionAlgorithm::ZLIB);
+        let mut builder = builder.seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES128);
+        builder
+            .encrypt_with_password(
+                StringToKey::new_iterated(&mut rng, HashAlgorithm::Sha256, S2K_COUNT),
+                &Password::from(CODE),
+            )
+            .unwrap();
+        let message = builder
+            .to_armored_string(rng, ArmorOptions::default())
+            .unwrap();
+        assert!(matches!(
+            open(&message, CODE),
+            Err(CryptoError::WrongPassphrase)
+        ));
     }
 
     #[test]

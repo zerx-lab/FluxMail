@@ -40,6 +40,11 @@ use super::keys::{Hash, Method, PublicKey};
 /// How deep a chain may go, the signer's certificate not counted.
 const DEPTH_LIMIT: usize = 6;
 
+/// How many possible issuers a search checks. Certificates that all seem to
+/// have issued one another, which a message can carry at will, give more
+/// paths than could ever be walked.
+const SEARCH_LIMIT: usize = 128;
+
 /// `id-ad-caIssuers`, RFC 5280 section 4.2.2.1.
 const AD_CA_ISSUERS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.2");
 
@@ -385,6 +390,8 @@ struct Search<'a, 'b> {
     more: &'b mut dyn FnMut(&Cert) -> Vec<Cert>,
     /// The most telling reason a candidate chain failed.
     reason: Option<String>,
+    /// How many possible issuers may still be checked.
+    budget: usize,
 }
 
 impl Validation<'_> {
@@ -420,6 +427,7 @@ impl Validation<'_> {
             fetched: HashSet::new(),
             more,
             reason: None,
+            budget: SEARCH_LIMIT,
         };
         let mut certs = vec![signer.clone()];
         search.extend(&mut certs).ok_or_else(|| {
@@ -456,8 +464,9 @@ impl Search<'_, '_> {
         if let Some(found) = self.through_pool(certs, &current, &issuer) {
             return Some(found);
         }
-        // Nothing in hand reaches an authority: ask where the issuer is.
-        if self.fetched.insert(current.der.clone()) {
+        // Nothing in hand reaches an authority: ask where the issuer is,
+        // unless no more candidates could be checked anyway.
+        if self.budget > 0 && self.fetched.insert(current.der.clone()) {
             let fetched = (self.more)(&current);
             let mut added = false;
             for cert in fetched {
@@ -479,20 +488,26 @@ impl Search<'_, '_> {
         current: &Cert,
         issuer: &[u8],
     ) -> Option<Vec<Link>> {
-        let candidates: Vec<Cert> = self
-            .pool
-            .iter()
-            .filter(|candidate| {
+        for index in 0..self.pool.len() {
+            let Some(candidate) = self.pool.get(index).filter(|candidate| {
                 candidate.subject_der() == issuer
                     && !certs.iter().any(|known| known.der == candidate.der)
-                    && issued_by(
-                        current,
-                        &candidate.parsed.tbs_certificate.subject_public_key_info,
-                    )
-            })
-            .cloned()
-            .collect();
-        for candidate in candidates {
+            }) else {
+                continue;
+            };
+            let Some(left) = self.budget.checked_sub(1) else {
+                // Over anything noted before: the search was not finished.
+                self.reason = Some("there are too many certificates to try".into());
+                break;
+            };
+            self.budget = left;
+            if !issued_by(
+                current,
+                &candidate.parsed.tbs_certificate.subject_public_key_info,
+            ) {
+                continue;
+            }
+            let candidate = candidate.clone();
             if let Err(reason) = authority_ok(&candidate, self.request.at) {
                 self.note(reason);
                 continue;

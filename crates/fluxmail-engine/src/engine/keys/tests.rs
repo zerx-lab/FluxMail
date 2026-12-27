@@ -2211,6 +2211,66 @@ fn mail_is_not_encrypted_to_a_revoked_certificate() {
     render("dave@example.com").unwrap();
 }
 
+#[test]
+fn a_revoked_certificate_gives_way_to_another_of_the_address() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com").id;
+    let engine = engine(&fx);
+    certificate(
+        &fx,
+        "ada@example.com",
+        KeyOrigin::Imported,
+        1,
+        Some(account),
+    );
+    // The one the person compared, which its issuer revoked since.
+    let old = certificate(
+        &fx,
+        "bob@example.com+revoked",
+        KeyOrigin::Signature,
+        2,
+        None,
+    );
+    fx.storage
+        .clone()
+        .set_key_verified(old.id, Some(1))
+        .unwrap();
+    let new = certificate(&fx, "bob@example.com+issued", KeyOrigin::Signature, 1, None);
+    let render = || {
+        let outgoing = message_to(&["bob@example.com"], &[]);
+        render_outgoing(&engine.shared, account, &outgoing, Some(SMIME), false)
+    };
+    let sent = String::from_utf8(render().unwrap()).unwrap();
+    assert!(sent.contains("bob@example.com+issued"), "{sent}");
+    assert!(!sent.contains("bob@example.com+revoked"), "{sent}");
+    // With no other left, the mail is refused.
+    fx.storage.clone().delete_key(new.id).unwrap();
+    let error = render().unwrap_err();
+    assert!(
+        matches!(&error, Error::Crypto(CryptoError::Unusable(why)) if why.contains("revoked")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn what_an_account_asks_about_certificates_takes_the_accounts_route() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    // Added afterwards: no worker of it runs, which would take the route too.
+    let account = fx.account("ada@example.com").id;
+    fx.certificates.serve("http://ca.example/ca.crl", b"list");
+    let lookup = Lookup {
+        shared: &engine.shared,
+        account: Some(account),
+    };
+    lookup
+        .fetch(Fetch::Crl {
+            url: "http://ca.example/ca.crl",
+        })
+        .unwrap();
+    assert_eq!(fx.network.entered(), [account]);
+}
+
 /// The one text of a message: a draft `with_bcc`, else what is sent.
 #[expect(
     clippy::panic_in_result_fn,
