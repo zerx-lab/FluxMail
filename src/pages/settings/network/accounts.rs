@@ -228,7 +228,7 @@ fn editor(store: Store, row: Row, editing: Signal<Option<Row>>) -> impl IntoElem
         close,
         view()
             .style_when(ui::is_compact, |style| style.flex_1())
-            .child(ui::dialog_header(title, close))
+            .child(ui::dialog_title(title, close))
             .child(
                 scroll().flex_shrink(1.0).child(
                     ui::dialog_body()

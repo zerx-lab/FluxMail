@@ -527,7 +527,8 @@ pub(super) fn server_settings_dialog(
             .when(supported, |content| {
                 content.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0)))
             })
-            .child(ui::dialog_header(title, dismiss))
+            // An account that cannot be edited here has no footer.
+            .child(ui::dialog_title_when(title, move || supported, dismiss))
             .child(body),
     )
 }
@@ -609,7 +610,7 @@ fn save_footer(
                     .justify_end()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(move || work.get() == Work::Saving)
                             .on_press(move || form.dismiss(close)),
                     )

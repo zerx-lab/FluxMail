@@ -489,7 +489,7 @@ fn key_form(
                     .on_press(save),
                 )
                 .child(replaces.then(|| {
-                    ui::button(Variant::Ghost, tr("common.cancel"))
+                    ui::button(Variant::Outline, tr("common.cancel"))
                         .disabled(disabled)
                         .on_press(back)
                 })),

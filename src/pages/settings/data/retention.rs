@@ -526,7 +526,7 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
                     .justify_end()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(busy)
                             .on_press(dismiss),
                     )

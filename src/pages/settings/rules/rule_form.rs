@@ -202,7 +202,7 @@ pub(super) fn editor(
             stop: stop.get_untracked(),
         })
     };
-    let commit = Rc::new(move || match render() {
+    let commit: Rc<dyn Fn()> = Rc::new(move || match render() {
         Ok(rule) => apply(rule),
         Err(key) => error.set(Some(key)),
     });
@@ -221,15 +221,17 @@ pub(super) fn editor(
                     || !ui::is_compact(),
                     |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
                 )
-                .child(ui::dialog_header(tr("rules.editor"), dismiss))
+                .child(ui::dialog_title(tr("rules.editor"), dismiss))
                 .child(
                     scroll().flex_1().min_h(px(0.0)).child(
                         ui::dialog_body()
                             .gap_5()
-                            .child(
-                                (support != RuleSupport::Gmail)
-                                    .then(|| ui::text_field("rules.name", name).auto_focus()),
-                            )
+                            .child((support != RuleSupport::Gmail).then(|| {
+                                let commit = Rc::clone(&commit);
+                                ui::text_field("rules.name", name)
+                                    .auto_focus()
+                                    .on_submit(move || commit())
+                            }))
                             .child(ui::section(
                                 tr("rules.conditions"),
                                 view()
@@ -245,18 +247,18 @@ pub(super) fn editor(
                                         move || conditions.with(Vec::is_empty),
                                         || ui::note(tr("rules.every_message")),
                                     ))
-                                    .child(each(
-                                        conditions,
-                                        conditions::Line::key,
+                                    .child(each(conditions, conditions::Line::key, {
+                                        let commit = Rc::clone(&commit);
                                         move |entry, _| {
                                             let line = entry.get_untracked();
-                                            conditions::row(line, support, move || {
+                                            let submit = Rc::clone(&commit);
+                                            conditions::row(line, support, submit, move || {
                                                 conditions.update(|lines| {
                                                     lines.retain(|item| item.key() != line.key())
                                                 })
                                             })
-                                        },
-                                    ))
+                                        }
+                                    }))
                                     .child(
                                         ui::button(Variant::Outline, tr("rules.add_condition"))
                                             .self_start()
@@ -275,13 +277,17 @@ pub(super) fn editor(
                                 tr("rules.actions"),
                                 view()
                                     .gap_3()
-                                    .child(each(actions, actions::Line::key, move |entry, _| {
-                                        let line = entry.get_untracked();
-                                        actions::row(line, scope, support, move || {
-                                            actions.update(|lines| {
-                                                lines.retain(|item| item.key() != line.key())
+                                    .child(each(actions, actions::Line::key, {
+                                        let commit = Rc::clone(&commit);
+                                        move |entry, _| {
+                                            let line = entry.get_untracked();
+                                            let submit = Rc::clone(&commit);
+                                            actions::row(line, scope, support, submit, move || {
+                                                actions.update(|lines| {
+                                                    lines.retain(|item| item.key() != line.key())
+                                                })
                                             })
-                                        })
+                                        }
                                     }))
                                     .child(
                                         ui::button(Variant::Outline, tr("rules.add_action"))
@@ -324,7 +330,8 @@ pub(super) fn editor(
                                 .justify_end()
                                 .gap_2()
                                 .child(
-                                    ui::button(Variant::Ghost, tr("common.cancel")).on_press(close),
+                                    ui::button(Variant::Outline, tr("common.cancel"))
+                                        .on_press(close),
                                 )
                                 .child(ui::button(Variant::Primary, tr("rules.apply")).on_press({
                                     let commit = Rc::clone(&commit);

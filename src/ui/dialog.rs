@@ -84,10 +84,12 @@ pub(super) fn ios_escape(id: u64, dismiss: impl Fn() + 'static) {
 
 /// A panel `width` wide at most over the window, holding `content`, named
 /// `name` (tracked) for screen readers. The window dims behind it; Escape
-/// and a press on the dimmed window run `on_close`, which can go back a
-/// step or confirm a discard before removing the dialog. The scrim fades
-/// in while the panel rises and grows into place (at once with reduced
-/// motion). Both leave at once when the task is done.
+/// runs `on_close`, which can go back a step or confirm a discard before
+/// removing the dialog. So does a press on the dimmed window, except on a
+/// desktop for a `Center` or `Adaptive` panel, where a stray click would
+/// throw a draft away. The scrim fades in while the panel rises and grows
+/// into place (at once with reduced motion). Both leave at once when the
+/// task is done.
 pub(crate) fn modal(
     name: impl Fn() -> String + 'static,
     width: Points,
@@ -103,13 +105,15 @@ pub(crate) fn modal(
     let notice_dialog = notifications.enter_dialog();
     let escape = Rc::clone(&cancel);
     ios_escape(notice_dialog, move || escape());
+    let keeps =
+        is_desktop() && matches!(placement, ModalPlacement::Center | ModalPlacement::Adaptive);
     let scrim = view()
         .absolute()
         .inset_0()
         .bind_motion(&scrim_in)
         .accessibility_elements_hidden(true)
         .bg(scrim)
-        .on_press(move || on_close());
+        .when(!keeps, |scrim| scrim.on_press(move || on_close()));
     let panel = view()
         .bind_motion(&panel_in)
         .w_full()
@@ -157,7 +161,9 @@ pub(crate) fn modal(
 }
 
 /// A dialog's header: its title (tracked; the dialog's heading for screen
-/// readers) and the button that closes it.
+/// readers) and the button that closes it. For a dialog with no other such
+/// button (a viewer, a list); one whose footer has Cancel, Close or Done
+/// takes [`dialog_title`].
 pub(crate) fn dialog_header(
     title: impl Fn() -> String + 'static,
     on_close: impl Fn() + 'static,
@@ -171,11 +177,53 @@ pub(crate) fn dialog_header_with_disabled_close(
     disabled: impl Fn() -> bool + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
+    header(heading(title), Some(close_button(disabled, on_close)))
+}
+
+/// The header of a dialog whose footer dismisses it: on a desktop the title
+/// alone, which leaves one way out on screen. Touch keeps the button in the
+/// corner.
+pub(crate) fn dialog_title(
+    title: impl Fn() -> String + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    dialog_title_with_disabled_close(title, || false, on_close)
+}
+
+/// [`dialog_title`] for tasks that cannot be dismissed during an operation.
+pub(crate) fn dialog_title_with_disabled_close(
+    title: impl Fn() -> String + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
     header(
-        header_title(title).flex_1().role(AccessibilityRole::Header),
-        disabled,
-        on_close,
+        heading(title),
+        (!is_desktop()).then(|| close_button(disabled, on_close)),
     )
+}
+
+/// [`dialog_title`] for a dialog of several steps: while `in_footer`
+/// (tracked) is false, its footer does not dismiss it and the corner has the
+/// button on a desktop too.
+pub(crate) fn dialog_title_when(
+    title: impl Fn() -> String + 'static,
+    in_footer: impl Fn() -> bool + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    let close = if is_desktop() {
+        let on_close = Rc::new(on_close);
+        when(
+            move || !in_footer(),
+            move || {
+                let on_close = Rc::clone(&on_close);
+                close_button(|| false, move || on_close())
+            },
+        )
+        .into_element()
+    } else {
+        close_button(|| false, on_close).into_element()
+    };
+    header(heading(title), Some(close))
 }
 
 /// A header for a file: its `name`, and quieter after it a `detail` (tracked;
@@ -216,7 +264,7 @@ pub(crate) fn dialog_header_with_detail(
                 .tabular_nums()
                 .text_color(move || theme().muted_foreground),
         );
-    header(title, || false, on_close)
+    header(title, Some(close_button(|| false, on_close)))
 }
 
 fn header_title(title: impl Fn() -> String + 'static) -> Text {
@@ -226,26 +274,38 @@ fn header_title(title: impl Fn() -> String + 'static) -> Text {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-fn header(
-    title: impl IntoElement,
+fn heading(title: impl Fn() -> String + 'static) -> Text {
+    header_title(title).flex_1().role(AccessibilityRole::Header)
+}
+
+fn close_button(
     disabled: impl Fn() -> bool + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
+    sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close"))
+        .disabled(disabled)
+        .on_press(on_close)
+}
+
+/// Touch rules the header off from the body; a desktop leaves the room to
+/// say it.
+fn header(title: impl IntoElement, close: Option<impl IntoElement>) -> impl IntoElement {
+    let bare = close.is_none();
     view()
         .flex_row()
         .items_center()
         .gap_2()
         .ps_5()
         .pe_3()
+        .when(bare, |header| header.pe_5())
         .py_3()
-        .border_b(HAIRLINE)
-        .border_color(move || theme().border)
+        .when(!is_desktop(), |header| {
+            header
+                .border_b(HAIRLINE)
+                .border_color(move || theme().border)
+        })
         .child(title)
-        .child(
-            sized_icon_button(ButtonSize::Sm, Icon::Close, tr("common.close"))
-                .disabled(disabled)
-                .on_press(on_close),
-        )
+        .child(close)
 }
 
 /// A band under a dialog's header saying what else waits (tracked) and
@@ -288,8 +348,8 @@ pub(crate) fn dialog_body() -> View {
 }
 
 /// The band at the bottom of a dialog that holds what stays in reach while
-/// its body scrolls (a form's error, its actions): a hairline over it, a
-/// faint tint, the header's horizontal padding.
+/// its body scrolls (a form's error, its actions), on the header's edges.
+/// Touch sets it apart with a hairline and a faint tint.
 pub(crate) fn dialog_footer(content: impl IntoElement) -> View {
     view()
         .flex_row()
@@ -298,9 +358,12 @@ pub(crate) fn dialog_footer(content: impl IntoElement) -> View {
         .gap_2()
         .px_5()
         .py_3()
-        .bg(move || theme().muted.opacity(0.32))
-        .border_t(HAIRLINE)
-        .border_color(move || theme().border)
+        .when(!is_desktop(), |footer| {
+            footer
+                .bg(move || theme().muted.opacity(0.32))
+                .border_t(HAIRLINE)
+                .border_color(move || theme().border)
+        })
         .child(content)
 }
 

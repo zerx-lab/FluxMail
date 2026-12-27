@@ -715,6 +715,8 @@ fn sheet(
             let body = Rc::clone(&body);
             let buttons = Rc::clone(&actions);
             let filled = Rc::clone(&actions);
+            // Every step with actions starts them with the way out.
+            let acting = computed(move || !filled().is_empty());
             ui::modal(
                 title,
                 ui::DIALOG_WIDTH,
@@ -727,7 +729,7 @@ fn sheet(
                         || !ui::is_compact(),
                         |s| s.max_h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
                     )
-                    .child(ui::dialog_header(title, dismiss))
+                    .child(ui::dialog_title_when(title, move || acting.get(), dismiss))
                     .child(
                         scroll()
                             .flex_shrink(1.0)
@@ -737,7 +739,7 @@ fn sheet(
                             .child(ui::dialog_body().child(dynamic(move || body()))),
                     )
                     .child(when(
-                        move || work.settled() || !filled().is_empty(),
+                        move || work.settled() || acting.get(),
                         move || {
                             let buttons = Rc::clone(&buttons);
                             ui::dialog_footer(view().w_full().gap_2().child(work.outcome()).child(
@@ -770,7 +772,7 @@ fn commit(work: Work, label: &'static str, on_press: impl Fn() + 'static) -> Any
 }
 
 fn quiet(label: &'static str, on_press: impl Fn() + 'static) -> AnyElement {
-    ui::button(Variant::Ghost, tr(label))
+    ui::button(Variant::Outline, tr(label))
         .on_press(on_press)
         .into_element()
 }

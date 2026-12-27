@@ -93,15 +93,6 @@ fn settings_tab_view() -> impl IntoElement {
                 .px_3()
                 .pt_3()
                 .pb_2()
-                .gap_4()
-                .child(
-                    view().px_2().child(
-                        text(tr("settings.title"))
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || nsh_base::theme().foreground),
-                    ),
-                )
                 .child(ui::tab_list(
                     TabsVariant::Sidebar,
                     "settings.title",

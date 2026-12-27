@@ -138,7 +138,7 @@ impl Draft {
         self.edited();
     }
 
-    fn busy(self) -> bool {
+    pub(super) fn busy(self) -> bool {
         self.work.get() != Work::Idle
     }
 
@@ -533,7 +533,7 @@ fn sign_in_step(draft: Draft) -> impl IntoElement {
 fn leave_button(draft: Draft, on_back: impl Fn() + Copy + 'static) -> impl IntoElement {
     when(
         move || draft.busy(),
-        move || ui::button(Variant::Ghost, tr("common.cancel")).on_press(move || draft.cancel()),
+        move || ui::button(Variant::Outline, tr("common.cancel")).on_press(move || draft.cancel()),
     )
     .otherwise(move || {
         ui::icon_label_button(Variant::Ghost, Icon::Back, tr("nav.back")).on_press(on_back)

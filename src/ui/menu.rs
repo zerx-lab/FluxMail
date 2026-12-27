@@ -309,6 +309,46 @@ pub(crate) fn menu_button(
         .child(icon(Icon::ChevronDown, IconSize::Sm))
 }
 
+/// A toolbar's trigger for a menu that narrows what is shown: a tracked
+/// `label` and a trailing chevron at the control height, named `name`
+/// for screen readers. Nothing frames it at rest; it is washed under the
+/// pointer and while its menu is open. Forms take [`menu_button`].
+pub(crate) fn toolbar_menu_button(
+    label: impl Fn() -> String + 'static,
+    name: impl Fn() -> String + 'static,
+) -> View {
+    view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(name()))
+        .focusable(true)
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
+        .min_h(control_height())
+        .px_2()
+        .rounded(small_radius)
+        .text_color(move || theme().secondary_foreground)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().accent),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .child(
+            text(label)
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
+}
+
 /// The frame every row shares: the row height, the popup's inner corners,
 /// the wash under the pointer and the keyboard's highlight.
 fn row(item: MenuItemElement) -> MenuItemElement {

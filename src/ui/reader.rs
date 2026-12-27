@@ -20,7 +20,7 @@ use super::{
         ButtonSize, CopyDone, CopyFeedback, Variant, copy_button, sized_button,
         sized_icon_label_button,
     },
-    dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
+    dialog::{ModalPlacement, dialog_footer, dialog_header, dialog_title, modal},
     glass::floating_mark,
     icon::{Icon, IconSize, icon},
     layout::while_laid_out,
@@ -437,7 +437,6 @@ pub(crate) fn person_trigger(label: SharedString, content: impl IntoElement) -> 
         .role(AccessibilityRole::Button)
         .label(label)
         .focusable(true)
-        .cursor_pointer()
         .min_h(person_trigger_height())
         .min_w(px(0.0))
         .justify_center()
@@ -1751,7 +1750,7 @@ pub(crate) fn link_confirm_dialog(
     };
     let shown = number.unwrap_or(url);
     let content = view()
-        .child(dialog_header(tr(title), move || header_close()))
+        .child(dialog_title(tr(title), move || header_close()))
         .child(
             view()
                 .px_5()
@@ -2178,10 +2177,9 @@ pub(crate) fn blocked_content_dialog(
     });
 
     let panel = view()
-        .child(dialog_header(
-            tr("mail.reader.inspector_title"),
-            move || header_close(),
-        ))
+        .child(dialog_title(tr("mail.reader.inspector_title"), move || {
+            header_close()
+        }))
         .child(
             view()
                 .px_5()

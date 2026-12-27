@@ -119,7 +119,7 @@ pub(super) fn profile_dialog(
                 .justify_end()
                 .gap_2()
                 .child(
-                    ui::button(Variant::Ghost, tr("common.cancel"))
+                    ui::button(Variant::Outline, tr("common.cancel"))
                         .disabled(move || saving.get())
                         .on_press({
                             let dismiss = dismiss.clone();
@@ -142,7 +142,7 @@ pub(super) fn profile_dialog(
         view()
             .min_h(px(0.0))
             .style_when(ui::is_compact, |s| s.flex_1())
-            .child(ui::dialog_header(title, dismiss))
+            .child(ui::dialog_title(title, dismiss))
             .child(
                 scroll()
                     .flex_shrink(1.0)

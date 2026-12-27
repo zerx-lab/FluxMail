@@ -223,7 +223,7 @@ pub(super) fn mailboxes_dialog(
                 .justify_end()
                 .gap_2()
                 .child(
-                    ui::button(Variant::Ghost, tr("common.cancel"))
+                    ui::button(Variant::Outline, tr("common.cancel"))
                         .disabled(move || saving.get())
                         .on_press(dismiss.clone()),
                 )

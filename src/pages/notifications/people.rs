@@ -261,7 +261,7 @@ fn picker(editor: Editor, close: impl Fn() + Copy + 'static) -> impl IntoElement
     .flex_1();
     let body = view()
         .min_h(px(0.0))
-        .child(ui::dialog_header(tr("notifications.people.pick"), close))
+        .child(ui::dialog_title(tr("notifications.people.pick"), close))
         .child(
             view()
                 .px_5()

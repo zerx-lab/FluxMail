@@ -118,7 +118,7 @@ pub(super) fn dialog(
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(ui::button(Variant::Ghost, tr("common.cancel")).on_press(close))
+                    .child(ui::button(Variant::Outline, tr("common.cancel")).on_press(close))
                     .child(
                         ui::button(Variant::Primary, tr("data.restore.submit"))
                             .disabled(move || store.transferring())

@@ -85,7 +85,10 @@ fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
         ui::DIALOG_WIDTH,
         ModalPlacement::Center,
         close,
-        view().child(ui::dialog_header(title, close)).child(body),
+        view()
+            // While a step runs, the footer's Cancel is the way out.
+            .child(ui::dialog_title_when(title, move || draft.busy(), close))
+            .child(body),
     )
 }
 

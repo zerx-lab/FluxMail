@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use super::{
     icon::{Icon, IconSize, icon},
     kbd::kbd,
-    motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
+    motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE, spinner_animation},
     provider::{EmailProvider, provider_mark},
     theme::{primary_hover, primary_pressed},
     tokens::{
@@ -177,6 +177,30 @@ pub(crate) fn sized_icon_label_button(
     button
         .child(glyph(variant, size, glyph_icon))
         .child(label(variant, size, text))
+}
+
+/// The quiet command that brings more of a list, named by the translation
+/// of `label`. While `loading` holds it says so beside a turning arc (still
+/// with reduced motion) and stays enabled, as a disabled control would lose
+/// the focus: `on_press` ignores another press.
+pub(crate) fn more_button(
+    text: &'static str,
+    loading: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let (variant, size) = (Variant::Ghost, ButtonSize::Sm);
+    let reduced = reduce_motion();
+    styled(variant, size)
+        .gap_1p5()
+        .px_2()
+        .busy(loading)
+        .child(when(loading, move || {
+            icon(Icon::Loader, size.icon())
+                .text_color(move || theme().primary)
+                .when(!reduced, |glyph| glyph.animation(spinner_animation()))
+        }))
+        .child(label(variant, size, move || {
+            nsh_core::t!(if loading() { "mail.loading_more" } else { text })
+        }))
 }
 
 /// How long a copy button keeps its success/failure state before resetting.
@@ -704,6 +728,41 @@ mod tests {
         config.environment.os = Os::MacOs;
         config.environment.idiom = Idiom::Desktop;
         Headless::start(config).unwrap()
+    }
+
+    #[component]
+    fn MoreFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let (loading, presses) = (signal(false), signal(0));
+            view()
+                .child(
+                    more_button("mail.load_more", move || loading.get()).on_press(move || {
+                        loading.set(true);
+                        presses.update(|count| *count += 1);
+                    }),
+                )
+                .child(text(move || format!("Presses: {}", presses.get())))
+                .child(button(Variant::Outline, "Finish").on_press(move || loading.set(false)))
+        })
+    }
+
+    #[test]
+    fn a_more_button_says_it_loads_and_keeps_the_focus() {
+        let mut config =
+            EngineConfig::new(Root::of::<MoreFixture>().translations(crate::i18n::translations()));
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:button[Load more]").unwrap();
+        app.press_key("tab").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Presses: 1").unwrap();
+        app.wait_for("role:button[Loading…]").unwrap();
+        assert!(app.screen().enabled("role:button[Loading…]").unwrap());
+        app.press_key("enter").unwrap();
+        app.wait_for("Presses: 2").unwrap();
+        app.press("Finish").unwrap();
+        app.wait_for("role:button[Load more]").unwrap();
     }
 
     #[test]

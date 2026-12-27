@@ -119,7 +119,7 @@ pub(super) fn signature_panel(store: Store, account: ReadSignal<Account>) -> imp
                     dismiss,
                     view()
                         .h(move || px((window().height.0 - 48.0).clamp(0.0, 574.0)))
-                        .child(ui::dialog_header(title, dismiss))
+                        .child(ui::dialog_title(title, dismiss))
                         .child(identity_form(store, id, target, draft)),
                 )
             },
@@ -161,7 +161,12 @@ pub(super) fn identities_dialog(
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
             )
-            .child(ui::dialog_header(title, dismiss))
+            // Only the list has no footer button that dismisses.
+            .child(ui::dialog_title_when(
+                title,
+                move || editing.with(Option::is_some),
+                dismiss,
+            ))
             .child(when(
                 move || editing.with(Option::is_none),
                 move || identity_list(store, account, identities, editing, busy),
@@ -777,7 +782,7 @@ fn identity_form(
                     .justify_end()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(disabled)
                             .on_press(move || draft.leave()),
                     )

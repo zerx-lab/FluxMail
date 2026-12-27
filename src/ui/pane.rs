@@ -433,17 +433,60 @@ pub(crate) fn sidebar_heading(
         .pe_1()
         .pt_4()
         .pb_1p5()
-        .child(
-            text(title)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .role(AccessibilityRole::Header)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(heading_text(title).flex_1().role(AccessibilityRole::Header))
         .child(action)
+}
+
+fn heading_text(title: impl Fn() -> String + 'static) -> Text {
+    text(title)
+        .min_w(px(0.0))
+        .truncate()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().muted_foreground)
+}
+
+/// A group of a sidebar's places the person can fold away: a
+/// [`sidebar_heading`] that is a button, a chevron after its title, over
+/// `rows`, which exist while `open` holds. Screen readers hear `name`.
+pub(crate) fn sidebar_group<E: IntoElement + 'static>(
+    title: impl Fn() -> String + 'static,
+    name: impl Fn() -> String + 'static,
+    action: Option<AnyElement>,
+    open: impl Fn() -> bool + Copy + 'static,
+    on_toggle: impl Fn() + 'static,
+    rows: impl Fn() -> E + 'static,
+) -> View {
+    let heading = settle(button(), reduce_motion())
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .gap_1()
+        .min_h(ButtonSize::Sm.height())
+        .px_2()
+        .rounded(move || theme().radius)
+        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .expanded(move || Some(open()))
+        .on_press(on_toggle)
+        .child(heading_text(title).flex_shrink(1.0))
+        .child(disclosure_chevron(open));
+    view()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                // A finger's target is taller, and brings its own space.
+                .when(is_desktop(), |line| line.pt_2p5())
+                .child(heading)
+                .child(action),
+        )
+        .child(when(open, rows))
 }
 
 /// The room beside a sidebar's rows, and how far a nested group is indented.

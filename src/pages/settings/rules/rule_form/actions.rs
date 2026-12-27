@@ -1,5 +1,7 @@
 //! Action fields and provider-specific destinations.
 
+use std::rc::Rc;
+
 use fluxmail_proto::{
     EmailAddress, Mailbox, MailboxId, MailboxRole, MatchKind, RuleAction, TextMatch,
 };
@@ -241,6 +243,7 @@ pub(super) fn row(
     line: Line,
     scope: EditorScope,
     host: RuleSupport,
+    submit: Rc<dyn Fn()>,
     remove: impl Fn() + 'static,
 ) -> impl IntoElement {
     let initial = line.kind.get_untracked();
@@ -260,26 +263,26 @@ pub(super) fn row(
         .child(dynamic(move || {
             let body = view().gap_2();
             let kind = line.kind.get();
+            let field = |label: &'static str, value: Signal<String>| {
+                let submit = Rc::clone(&submit);
+                ui::text_field(label, value).on_submit(move || submit())
+            };
             match kind {
                 Kind::Move | Kind::Copy => {
                     body.child(folder_picker(line.folder, scope, host, kind))
                 }
                 Kind::Forward | Kind::ForwardAttachment | Kind::Redirect => {
-                    body.child(ui::text_field("rules.address", line.primary).email())
+                    body.child(field("rules.address", line.primary).email())
                 }
-                Kind::Reject | Kind::Ereject => {
-                    body.child(ui::text_field("rules.reason", line.primary))
-                }
-                Kind::Keyword => {
-                    body.child(ui::text_field("rules.keyword_name", line.primary).code())
-                }
+                Kind::Reject | Kind::Ereject => body.child(field("rules.reason", line.primary)),
+                Kind::Keyword => body.child(field("rules.keyword_name", line.primary).code()),
                 Kind::Read | Kind::Flag | Kind::Delete | Kind::Discard => body,
                 Kind::Notify => body
-                    .child(ui::text_field("rules.address", line.primary).email())
-                    .child(ui::text_field("rules.notify_message", line.secondary).optional()),
+                    .child(field("rules.address", line.primary).email())
+                    .child(field("rules.notify_message", line.secondary).optional()),
                 Kind::AddHeader => body
-                    .child(ui::text_field("rules.header_name", line.primary).code())
-                    .child(ui::text_field("rules.value", line.secondary).code())
+                    .child(field("rules.header_name", line.primary).code())
+                    .child(field("rules.value", line.secondary).code())
                     .child(ui::switch_row(
                         "rules.header_last",
                         None,
@@ -287,26 +290,34 @@ pub(super) fn row(
                         move |next| line.flag.set(next),
                     )),
                 Kind::DeleteHeader => body
-                    .child(ui::text_field("rules.header_name", line.primary).code())
+                    .child(field("rules.header_name", line.primary).code())
                     .child(ui::switch_row(
                         "rules.only_matching",
                         None,
                         move || line.flag.get(),
                         move |next| line.flag.set(next),
                     ))
-                    .child(when(line.flag, move || {
-                        view()
-                            .gap_2()
-                            .child(match_picker(
-                                line.how,
-                                [
-                                    MatchKind::Contains,
-                                    MatchKind::Is,
-                                    MatchKind::Matches,
-                                    MatchKind::Regex,
-                                ],
-                            ))
-                            .child(ui::text_field("rules.value", line.secondary).code())
+                    .child(when(line.flag, {
+                        let submit = Rc::clone(&submit);
+                        move || {
+                            let submit = Rc::clone(&submit);
+                            view()
+                                .gap_2()
+                                .child(match_picker(
+                                    line.how,
+                                    [
+                                        MatchKind::Contains,
+                                        MatchKind::Is,
+                                        MatchKind::Matches,
+                                        MatchKind::Regex,
+                                    ],
+                                ))
+                                .child(
+                                    ui::text_field("rules.value", line.secondary)
+                                        .code()
+                                        .on_submit(move || submit()),
+                                )
+                        }
                     })),
             }
         }))

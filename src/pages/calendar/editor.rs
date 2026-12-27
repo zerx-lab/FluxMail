@@ -1339,7 +1339,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                     .child(removal)
                     .child(view().flex_1())
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(locked)
                             .on_press(request_close.clone()),
                     )
@@ -1373,7 +1373,7 @@ fn framed(
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
             )
-            .child(ui::dialog_header(title, on_close))
+            .child(ui::dialog_title(title, on_close))
             .child(
                 scroll()
                     .flex_1()

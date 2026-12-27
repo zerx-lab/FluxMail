@@ -30,7 +30,7 @@ pub(super) fn tool_dialog(
                 || !ui::is_compact(),
                 |s| s.max_h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
             )
-            .child(ui::dialog_header(title, dismiss))
+            .child(ui::dialog_title(title, dismiss))
             .child(
                 scroll()
                     .flex_shrink(1.0)

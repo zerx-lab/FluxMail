@@ -113,7 +113,7 @@ fn form_dialog(
         view()
             .min_h(px(0.0))
             .style_when(ui::is_compact, |s| s.flex_1())
-            .child(ui::dialog_header(tr(title), close))
+            .child(ui::dialog_title(tr(title), close))
             .child(
                 scroll()
                     .min_h(px(0.0))

@@ -512,7 +512,7 @@ pub(super) fn card_dav_dialog(
                 .on_press(move || remove()),
         )
         .child(
-            ui::button(Variant::Ghost, tr("common.cancel"))
+            ui::button(Variant::Outline, tr("common.cancel"))
                 .disabled(move || work.get() == Work::Saving)
                 .on_press(dismiss),
         )
@@ -553,7 +553,7 @@ pub(super) fn card_dav_dialog(
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 640.0))),
             )
-            .child(ui::dialog_header(title, dismiss))
+            .child(ui::dialog_title(title, dismiss))
             .child(body),
     )
 }

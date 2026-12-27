@@ -175,7 +175,11 @@ fn review(store: Store, check: CertificateCheck) -> impl IntoElement {
         close,
         view()
             .style_when(ui::is_compact, |style| style.flex_1())
-            .child(ui::dialog_header(tr("network.check.title"), close))
+            .child(ui::dialog_title_when(
+                tr("network.check.title"),
+                move || step.with(|step| matches!(step, Step::Choose(_) | Step::Judge { .. })),
+                close,
+            ))
             .child(dynamic(move || {
                 let shown = step.get();
                 let fetch = fetch.clone();

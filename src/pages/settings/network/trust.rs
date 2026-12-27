@@ -375,7 +375,7 @@ fn authority_dialog(
         close,
         view()
             .style_when(ui::is_compact, |style| style.flex_1())
-            .child(ui::dialog_header(tr("network.authority.title"), close))
+            .child(ui::dialog_title(tr("network.authority.title"), close))
             .child(
                 scroll().flex_shrink(1.0).max_h(px(520.0)).child(
                     ui::dialog_body()
