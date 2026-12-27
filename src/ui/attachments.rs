@@ -11,16 +11,17 @@ use std::rc::Rc;
 
 use fluxmail_proto::{Attachment, MessageId, PartId};
 pub(crate) use fluxmail_proto::{AttachmentCategory as Kind, AttachmentOrder as Sort};
-use nsh_base::{CheckboxElement, checkbox, theme};
+use nsh_base::{CheckboxElement, MenuElement, checkbox, theme};
 use nsh_core::prelude::*;
 
 use crate::i18n::tr;
 use crate::store::AttachmentBatch;
 use crate::ui::appearance::content_surface;
+use crate::ui::menu::toolbar_menu_button;
 use crate::ui::tokens::{DISABLED_OPACITY, RING_WIDTH, control_height};
 use crate::ui::{
     ButtonSize, GUTTER, HAIRLINE, Icon, IconSize, Variant, check_menu_item, icon, menu_button,
-    settle, sized_button, trailing_menu,
+    more_button, settle, sized_button, trailing_menu,
 };
 pub(crate) use columns::columns;
 pub(crate) use cursor::Cursor;
@@ -106,10 +107,14 @@ pub(crate) struct Status {
     pub controls: Controls,
     pub selected: Memo<usize>,
     pub all: Memo<bool>,
+    /// The one message every selected file comes from.
+    pub letter: Memo<Option<MessageId>>,
     /// What a batch would save is not settled yet.
     pub unready: Memo<bool>,
     /// No batch can start now.
     pub busy: Memo<bool>,
+    /// Files are being kept offline or released, which holds saves.
+    pub holding: Memo<bool>,
     /// The rows answer the previous search; the next ones are on their way.
     pub stale: Memo<bool>,
     /// There are rows.
@@ -131,7 +136,17 @@ pub(crate) enum Note {
 pub(crate) enum Action {
     ToggleGroup(MessageId),
     ToggleMore(MessageId),
+    /// Adds a row's files to the selection, or takes them out.
     Select(MessageId, Option<PartId>),
+    /// Selects a row's files alone.
+    SelectOnly(Place),
+    /// Selects the rows from the anchor to `to`; `from` starts the range
+    /// where there is no anchor, and `additive` keeps the rest selected.
+    Extend {
+        from: Option<Place>,
+        to: Place,
+        additive: bool,
+    },
     Preview(MessageId, PartId),
     Original(MessageId),
     Save(MessageId, Option<PartId>),
@@ -168,7 +183,7 @@ fn choices<T: Copy + Eq + 'static>(
     options: &'static [(T, &'static str)],
     current: impl Fn() -> T + Copy + 'static,
     change: impl Fn(T) + Copy + 'static,
-) -> impl IntoElement {
+) -> MenuElement {
     let value = move || {
         let selected = current();
         options
@@ -177,9 +192,12 @@ fn choices<T: Copy + Eq + 'static>(
             .map(|(_, key)| tr(key)())
             .unwrap_or_default()
     };
-    let trigger = menu_button(ButtonSize::Sm, value, move || {
-        nsh_core::t!(name, value = value())
-    });
+    let spoken = move || nsh_core::t!(name, value = value());
+    let trigger = if is_desktop() {
+        toolbar_menu_button(value, spoken)
+    } else {
+        menu_button(ButtonSize::Sm, value, spoken)
+    };
     options
         .iter()
         .fold(trailing_menu(trigger), |menu, &(v, key)| {
@@ -196,8 +214,8 @@ const DATE: Points = px(90.0);
 const COMMAND: Points = px(32.0);
 /// What a row can do, at its end: open the letter, then save.
 const ACTIONS: Points = px(64.0);
-/// The column of the line that ties the files of a letter together.
-const GUIDE: Points = px(44.0);
+/// The column of the branch from a letter's chevron to each of its files.
+const GUIDE: Points = px(28.0);
 
 /// The page under the list, on the surface the other columns of mail have.
 pub(crate) fn page() -> View {
@@ -290,6 +308,7 @@ pub(crate) fn subdued(stale: Memo<bool>) -> View {
 pub(crate) fn footer(
     note: Memo<Note>,
     more: Memo<bool>,
+    loading_more: Memo<bool>,
     more_disabled: impl Fn() -> bool + 'static,
     cursor: Cursor,
     act: impl Fn(Action) + Copy + 'static,
@@ -336,9 +355,9 @@ pub(crate) fn footer(
             move || more.get(),
             move || {
                 let disabled = Rc::clone(&more_disabled);
-                sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
+                more_button("mail.load_more", move || loading_more.get())
                     .test_id("attachment-load-more")
-                    .disabled(move || disabled())
+                    .disabled(move || !loading_more.get() && disabled())
                     .on_press(move || act(Action::LoadMore))
             },
         ))

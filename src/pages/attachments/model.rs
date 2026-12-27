@@ -331,6 +331,8 @@ pub(super) struct Choices {
     // Number of extra siblings disclosed on top of the filtered total.
     pub expanded: HashMap<MessageId, usize>,
     pub selection: Selection,
+    /// The row a range starts from.
+    pub anchor: Option<Place>,
     // Sorting preserves choices. Only a complete scan validates off-page counts.
     selection_revision: Option<u64>,
 }
@@ -577,7 +579,94 @@ impl Display {
             })
     }
 
+    /// The one message every selected file comes from.
+    pub fn letter(&self) -> Option<MessageId> {
+        let parts = &self.choices.selection.parts;
+        parts.keys().next().copied().filter(|_| parts.len() == 1)
+    }
+
+    /// Selects the files of the row at `place` alone, and starts a range
+    /// there.
+    pub fn select_only(&mut self, place: Place) {
+        let mut selection = Selection::default();
+        if let Some(group) = self.group(place.message()) {
+            let part = match &place {
+                Place::File(_, part) => Some(part),
+                _ => None,
+            };
+            let files = group
+                .targets(self.choices.expanded(group.id))
+                .filter(|f| part.is_none_or(|part| *part == f.part));
+            selection.select_files(group, files);
+        }
+        self.choices.anchor = Some(place);
+        self.set_selection(selection);
+    }
+
+    /// Selects what the rows from the anchor to `to` stand for, in the
+    /// list's order. `from` starts the range where the anchor is not on
+    /// screen; `additive` keeps what else is selected.
+    pub fn extend(&mut self, from: Option<Place>, to: &Place, additive: bool) {
+        let Some(end) = self.position(to) else {
+            return;
+        };
+        let (anchor, start) = self
+            .choices
+            .anchor
+            .take()
+            .into_iter()
+            .chain(from)
+            .find_map(|place| {
+                let index = self.position(&place)?;
+                Some((place, index))
+            })
+            .unwrap_or_else(|| (to.clone(), end));
+        let mut selection = if additive {
+            self.choices.selection.clone()
+        } else {
+            Selection::default()
+        };
+        let (low, high) = (start.min(end), start.max(end));
+        for group in &self.groups {
+            let first = group.end - group.rows.len();
+            if group.end <= low {
+                continue;
+            }
+            if first > high {
+                break;
+            }
+            let expanded = self.choices.expanded(group.id);
+            for (index, row) in (first..).zip(&group.rows) {
+                if index < low || index > high {
+                    continue;
+                }
+                match &row.line {
+                    Line::File {
+                        files, index: file, ..
+                    } => selection.select_files(group, files.get(*file).into_iter()),
+                    // Over an open letter a range passes its row and takes the
+                    // files it reaches. A range that starts or ends on the
+                    // letter, or meets it folded, takes all of them.
+                    Line::Header if row.collapsed || index == start || index == end => {
+                        selection.select_files(group, group.targets(expanded));
+                    }
+                    Line::Header => {}
+                    Line::More { .. } => {
+                        selection.select_files(group, group.targets(expanded).skip(FOLDED_FILES));
+                    }
+                }
+            }
+        }
+        self.choices.anchor = Some(anchor);
+        self.set_selection(selection);
+    }
+
+    /// Adds the row's files to the selection, or takes them out.
     pub fn select(&mut self, id: MessageId, part: Option<&PartId>) {
+        self.choices.anchor = Some(match part {
+            Some(part) => Place::File(id, part.clone()),
+            None => Place::Group(id),
+        });
         let Some(group) = self.groups.iter_mut().find(|group| group.id == id) else {
             return;
         };

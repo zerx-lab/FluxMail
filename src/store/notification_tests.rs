@@ -746,15 +746,29 @@ fn attachment_retention_retries_after_disk_full_and_cancels_in_flight() -> Resul
     app.press("id:attachment-retain-selected")?;
     app.wait_for("Not enough space on this device. Free up space and try again.")?;
     app.press("id:attachment-retention-retry")?;
-    app.wait_for("Updating offline access…")?;
+    app.wait_for("Keeping offline: 0 of 1")?;
     app.run_for(Duration::from_millis(200))?;
     app.press("id:attachment-retention-cancel")?;
-    app.wait_for_gone("id:attachment-retention", WINDOW_GONE)?;
     app.wait_for("Completed 0 of 1 attachments")?;
+    app.wait_for_gone("id:attachment-retention-cancel", WINDOW_GONE)?;
     if !app.screen().matches("id:attachment-retain-selected")? {
         return Err("Canceled retention showed a file as pinned or lost its selection".into());
     }
     Ok(())
+}
+
+#[test]
+fn a_failed_retention_gives_way_to_the_next_without_being_dismissed() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("role:tab[Attachment Center]")?;
+    app.wait_for("budget.csv")?;
+    app.press("id:attachment-select-file")?;
+    app.press("id:attachment-retain-selected")?;
+    app.wait_for("Not enough space on this device. Free up space and try again.")?;
+    app.press("id:attachment-retain-selected")?;
+    app.wait_for("Keeping offline: 0 of 1")?;
+    app.wait_for_gone("id:attachment-retention-retry", WINDOW_GONE)
 }
 
 #[test]

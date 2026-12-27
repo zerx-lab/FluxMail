@@ -7,6 +7,8 @@ mod retention;
 use std::rc::Rc;
 
 use fluxmail_proto::{AccountId, AttachmentFilter, Command, Event, MessageId, PartId};
+use nsh_core::element::{KeyOptions, on_key_with};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use self::{
@@ -97,9 +99,16 @@ pub(super) fn picker(target: ImportTarget) -> impl IntoElement {
                     )
                 })
                 .px_4()
+                // With a pointer, the dialog title's inset.
+                .when(is_desktop(), |v| v.px_5())
                 .truncate(),
             )
-            .child(super::attachment_scope(scope, move |id| source.set(id)))
+            // The scope's own inset is 4pt short of it.
+            .child(
+                view()
+                    .when(is_desktop(), |v| v.flex_row().px_1())
+                    .child(super::attachment_scope(scope, move |id| source.set(id))),
+            )
             .child(center(store, nav, scope, Some(target))),
     )
 }
@@ -226,14 +235,26 @@ impl Center {
                 self.pending.set(None);
                 self.display.update(|d| d.select(id, part.as_ref()));
             }
+            Action::SelectOnly(place) => {
+                self.pending.set(None);
+                self.display.update(|d| d.select_only(place));
+            }
+            Action::Extend { from, to, additive } => {
+                self.pending.set(None);
+                self.display.update(|d| d.extend(from, &to, additive));
+            }
             Action::SelectAll => {
                 self.pending.set(None);
                 self.select_all();
             }
             Action::ClearSelection => {
                 self.pending.set(None);
-                self.display
-                    .update(|d| d.set_selection(Selection::default()));
+                // The next range still starts where the cursor is.
+                let anchor = self.cursor.last();
+                self.display.update(|d| {
+                    d.choices.anchor = anchor;
+                    d.set_selection(Selection::default());
+                });
             }
             Action::Save(id, part) => self.save(id, part),
             Action::SaveSelected => self.actions.save_gathered(self.gather()),
@@ -396,12 +417,17 @@ fn center(
     });
     let visible = move || picker || !nav.has_account_rail() || nav.active() == Tab::Attachments;
     let advanced_open = signal(false);
+    // A source or period menu of the toolbar, while it shows.
+    let choosing = signal(false);
     let active = computed(move || {
         visible()
             && !advanced_open.get()
+            && !choosing.get()
             && !actions.previewing()
+            // A row's menu has the keys while it shows.
+            && !cursor.menu_open()
             && !center.transfer.busy()
-            && !center.retention.busy()
+            && !center.retention.blocks()
             && if picker {
                 // The picker belongs to the composer, itself a modal on phones.
                 !nav.palette_open()
@@ -599,7 +625,12 @@ fn center(
                     || display.with_untracked(|d| d.next.is_none())
             }
             // The answer under way starts a selection of its own.
-            Action::Select(..) | Action::SelectAll => stale.get_untracked(),
+            Action::Select(..)
+            | Action::SelectOnly(..)
+            | Action::Extend { .. }
+            | Action::SelectAll => stale.get_untracked(),
+            // Keeping files offline holds the list's saves until it ends.
+            Action::Save(..) | Action::SaveSelected => untracked(|| center.retention.busy()),
             _ => false,
         };
         if !ignored {
@@ -632,15 +663,17 @@ fn center(
         controls,
         selected: computed(move || display.with(|d| d.choices.selection.count)),
         all: computed(move || display.with(Display::all)),
+        letter: computed(move || display.with(Display::letter)),
         unready,
         busy: computed(move || operating.get() || unready.get()),
+        holding: computed(move || center.retention.busy()),
         stale,
         present,
         batch: computed(move || (!picker).then(|| store.attachment_batch()).flatten()),
     };
     // Under an open dialog the page has no keys, and no row may take the
     // focus from it.
-    cursor.bind(display, move || active.get(), act);
+    cursor.bind(display, !picker, stale, move || active.get(), act);
     effect(move || {
         if !active.get() {
             cursor.release(|_| false);
@@ -648,8 +681,23 @@ fn center(
     });
     let chosen = computed(move || status.selected.get() > 0);
     effect(move || {
-        if !picker && active.get() && chosen.get() {
+        if picker || !active.get() {
+            return;
+        }
+        if chosen.get() {
             on_key("escape", move |_| act(Action::ClearSelection));
+        }
+        if is_desktop() {
+            let options = KeyOptions {
+                when: When::NotEditing,
+                ..Default::default()
+            };
+            on_key_with("mod+a", options, move |_| {
+                // Selecting all a second time would clear it.
+                if !status.all.get_untracked() {
+                    act(Action::SelectAll);
+                }
+            });
         }
     });
     let loading = computed(move || scan.loading() || results.loading() || center.dirty.get());
@@ -692,13 +740,22 @@ fn center(
         }
     });
     let more = computed(move || display.with(|d| d.next.is_some()));
+    let loading_more = computed(move || {
+        results.loading() && !stale.get() && center.request.with(|(_, more)| *more)
+    });
     styled::page()
         .test_id("attachment-center")
         .flex_1()
         .min_h(px(0.0))
         .min_w(px(0.0))
         .child(styled::toolbar(
-            filters, count, act, search, cursor, controls,
+            filters,
+            (count, loading),
+            act,
+            search,
+            cursor,
+            controls,
+            (advanced_open, choosing),
         ))
         .child(styled::advanced(filters, act, advanced_open, move || {
             question.with(|q| q.as_ref().err().copied())
@@ -735,7 +792,7 @@ fn center(
                         display,
                         status,
                         cursor,
-                        move |id, part| actions.busy(id, part),
+                        move |id, part| actions.busy(id, part) || center.retention.busy(),
                         act,
                     )
                 },
@@ -744,19 +801,18 @@ fn center(
                 styled::subdued(stale).child(dynamic(move || blank(nothing.get(), act)))
             }),
         )
-        .child(dynamic(move || {
-            center
-                .retention
-                .completion()
-                .map(|message| ui::caption(message).px_4())
-        }))
-        .child(styled::footer(
-            note,
-            more,
-            move || results.loading() || stale.get() || results.with_error(|e| e.is_some()),
-            cursor,
-            act,
-        ))
+        .child(center.retention.line(cursor, display))
+        .child(
+            styled::footer(
+                note,
+                more,
+                loading_more,
+                move || results.loading() || stale.get() || results.with_error(|e| e.is_some()),
+                cursor,
+                act,
+            )
+            .when(picker && is_desktop(), |v| v.px_5()),
+        )
         .child(center.transfer.modal())
         .child(center.retention.modal())
         // Preview always offers the original siblings, but never offer a

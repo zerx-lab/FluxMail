@@ -1012,7 +1012,7 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() {
     app.wait_for(
         "<html><body><p>HTML body</p><img src=\"https://cdn.example.org/banner.png\"><img src=\"http://leak.example.org/p.gif\"></body></html>",
     ).unwrap();
-    app.press("role:button[Close] >> nth=1").unwrap();
+    app.press("role:button[Close]").unwrap();
     app.wait_for_gone("Blocked content and raw HTML", GONE)
         .unwrap();
     assert!(!app.screen().matches("role:button[Mark as spam]").unwrap());
@@ -1503,13 +1503,15 @@ fn attachment_center_filters_expand_without_changing_the_selected_files() -> Res
     app.type_text("id:attachment-search", "Observatory quote")?;
     app.wait_for_gone("address.txt", GONE)?;
     app.wait_for("quote.txt")?;
+    // A click selects the row and leaves the keyboard on it; Return opens.
     app.press("role:button[Preview quote.txt]")?;
+    app.press_key("enter")?;
     app.wait_for("Quarterly quotation")?;
     if app.screen().matches("role:button[Save all]")? {
         return Err("A filtered preview must not export hidden siblings".into());
     }
     app.press_key("escape")?;
-    app.press("id:attachment-select-all")?;
+    app.wait_for("1 selected")?;
     app.press("id:attachment-more")?;
     app.wait_for("address.txt")?;
     app.on_open_dialog(vec![output.path().to_owned()])?;
@@ -1521,6 +1523,7 @@ fn attachment_center_filters_expand_without_changing_the_selected_files() -> Res
         return Err("Expanding the group changed the files exported".into());
     }
     app.press("role:button[Preview quote.txt]")?;
+    app.press_key("enter")?;
     app.wait_for("Quarterly quotation")?;
     app.press("role:button[Next attachment]")?;
     app.wait_for("Terms of purchase")?;
@@ -1546,6 +1549,7 @@ fn a_long_attachment_name_stays_inside_its_tab_in_the_preview() -> Result<(), St
     app.press("role:tab[Attachment Center]")?;
     app.wait_for(LONG)?;
     app.press(&format!("role:button[Preview {LONG}]"))?;
+    app.press_key("enter")?;
     app.wait_for("Incident details")?;
     let tab = format!("role:button[{LONG}]");
     app.wait_for(&tab)?;
@@ -1733,6 +1737,7 @@ fn attachment_center_shows_unavailable_metadata_alongside_cached_results() -> Re
     app.press("role:button[Refresh attachments]")?;
     app.wait_for("text:/Attachment details unavailable/")?;
     app.press("role:button[Preview local.txt]")?;
+    app.press_key("enter")?;
     app.wait_for("Read offline")?;
     Ok(())
 }

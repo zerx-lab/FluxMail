@@ -778,8 +778,10 @@ fn every_row_keeps_its_actions_in_one_place_and_previews_from_any_column() {
         .unwrap()
         .bounds;
     assert!(size.left() > button.left() && size.right() <= button.right());
-    app.press(&format!("{} >> text:/ B$/", preview("note.txt")))
-        .unwrap();
+    // A double click: the first selects the row, the second opens it.
+    let column = format!("{} >> text:/ B$/", preview("note.txt"));
+    app.press(&column).unwrap();
+    app.press(&column).unwrap();
     app.wait_for("Contents of note.txt").unwrap();
 }
 
@@ -916,14 +918,17 @@ fn the_keyboard_walks_selects_and_previews() {
     app.press_key("ctrl+f").unwrap();
     app.press_key("down").unwrap();
     focused(&mut app, &preview("a.txt")).unwrap();
-    app.press_key("space").unwrap();
     app.wait_for("1 selected").unwrap();
+    // A letter's row stands for all of its files; Left and Right fold it.
     app.press_key("down").unwrap();
-    focused(&mut app, "id:attachment-collapse").unwrap();
-    app.press_key("space").unwrap();
-    app.wait_for("6 selected").unwrap();
+    focused(&mut app, "id:attachment-group").unwrap();
+    app.wait_for("5 selected").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for_gone(&preview("b1.txt"), GONE).unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for(&preview("b1.txt")).unwrap();
     app.press_key("escape").unwrap();
-    app.wait_for_gone("6 selected", GONE).unwrap();
+    app.wait_for_gone("5 selected", GONE).unwrap();
     app.press_key("down").unwrap();
     app.press_key("down").unwrap();
     app.press_key("up").unwrap();
@@ -942,7 +947,11 @@ fn the_keyboard_walks_selects_and_previews() {
     focused(&mut app, &preview("b4.txt")).unwrap();
     // The rebuilt row is the one that Space goes to.
     app.press_key("space").unwrap();
-    app.wait_for("1 selected").unwrap();
+    app.wait_for("Contents of b4.txt").unwrap();
+    app.clear_commands();
+    app.press_key("space").unwrap();
+    app.wait_for_gone("Contents of b4.txt", GONE).unwrap();
+    focused(&mut app, &preview("b4.txt")).unwrap();
     app.press_key("down").unwrap();
     focused(&mut app, &preview("b5.txt")).unwrap();
 
@@ -967,9 +976,9 @@ fn space_forgets_a_file_that_left_with_the_focus() {
         .unwrap();
     app.wait_for(&preview("b.txt")).unwrap();
     app.press_key("ctrl+f").unwrap();
-    // Tab through the toolbar, including the four filter controls, and
-    // the sortable columns without using Down to set the list cursor.
-    for _ in 0..16 {
+    // Tab through the toolbar and the sortable columns without using Down
+    // to set the list cursor.
+    for _ in 0..9 {
         app.press_key("tab").unwrap();
     }
     app.press_key("space").unwrap();
@@ -984,12 +993,10 @@ fn the_header_keeps_the_keyboard_through_a_batch() {
     app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
     app.press_key("ctrl+f").unwrap();
     app.press_key("down").unwrap();
-    app.press_key("space").unwrap();
     app.wait_for("1 selected").unwrap();
     app.press_key("down").unwrap();
-    app.press_key("space").unwrap();
+    app.press_key("shift+up").unwrap();
     app.wait_for("2 selected").unwrap();
-    app.press_key("up").unwrap();
     // Checkbox, two columns to sort by, Clear, Save selected.
     for _ in 0..5 {
         app.press_key("shift+tab").unwrap();
@@ -1033,6 +1040,7 @@ fn a_previewed_file_is_saved_without_a_second_download() {
     let mut app = center(&[(1, &["note.txt"])]).unwrap();
     app.wait_for("9 B").unwrap();
     app.press(&preview("note.txt")).unwrap();
+    app.press_key("enter").unwrap();
     app.wait_for("Contents of note.txt").unwrap();
     // The row learns the real size from the download.
     app.wait_for("id:attachment-center >> text:20 B").unwrap();
