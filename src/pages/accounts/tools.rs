@@ -1,7 +1,9 @@
-//! The rarely needed settings of an account: a list of what its server can
-//! do, and the dialog of each.
+//! The rarely needed settings of an account: what its server can do, offered
+//! in a menu (desktops) or a list (phones and tablets), and the dialog of
+//! each.
 
 use fluxmail_proto::{Account, AccountId, MailboxId, Query, ServerSettings};
+use nsh_base::MenuEvent;
 use nsh_core::prelude::*;
 
 use super::{
@@ -16,7 +18,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tool {
-    /// The list of the ones below it.
+    /// The list of the ones below it (phones and tablets).
     List,
     Profile,
     Sieve,
@@ -25,6 +27,15 @@ pub(super) enum Tool {
     Mailboxes,
     Dkim,
 }
+
+/// A tool as the menu and the list offer it: its glyph and its name's key.
+type Entry = (Tool, Icon, &'static str);
+
+const MAILBOXES: Entry = (Tool::Mailboxes, Icon::Inbox, "accounts.mailboxes.title");
+const SIEVE: Entry = (Tool::Sieve, Icon::Code, "accounts.sieve.title");
+const SHARING: Entry = (Tool::Sharing, Icon::Users, "accounts.sharing.title");
+const LIMITS: Entry = (Tool::Limits, Icon::Database, "accounts.limits.title");
+const DKIM: Entry = (Tool::Dkim, Icon::ShieldCheck, "accounts.dkim.title");
 
 /// Whether the account's server has a feature; `None` until it answered.
 type Offered = Signal<Option<bool>>;
@@ -37,8 +48,8 @@ struct Asked {
     folder: Option<MailboxId>,
 }
 
-/// What only the server can tell, asked when the list opens and again when
-/// the server or the account's folders changed.
+/// What only the server can tell, asked when the menu or the list opens and
+/// again when the server or the account's folders changed.
 #[derive(Clone, Copy)]
 struct Support {
     asked: Signal<Option<Asked>>,
@@ -48,13 +59,29 @@ struct Support {
 }
 
 impl Support {
-    fn new() -> Self {
-        Self {
+    /// Asks `account`'s server while `wanted` (tracked) holds.
+    fn asking(
+        store: Store,
+        account: ReadSignal<Account>,
+        wanted: impl Fn() -> bool + 'static,
+    ) -> Self {
+        let support = Self {
             asked: signal(None),
             sieve: signal(None),
             sharing: signal(None),
             limits: signal(None),
-        }
+        };
+        effect(move || {
+            if !wanted() {
+                return;
+            }
+            let (id, settings) = account.with(|account| (account.id, account.settings.clone()));
+            if let Some(settings) = settings {
+                let folder = sharing::first_folder(store, id);
+                support.ask(store, id, Asked { settings, folder });
+            }
+        });
+        support
     }
 
     /// Asks whatever `now` leaves open: a new server everything, another
@@ -143,26 +170,74 @@ pub(super) fn has_tools(account: &Account) -> bool {
     )
 }
 
-/// The dialog `open` names, while it names one. Closing a tool returns to
-/// the list it was opened from.
+/// The account row's tools on the desktops: a menu of what the account's
+/// server can do, each item opening its dialog through `open`.
+pub(super) fn tools_menu(
+    store: Store,
+    account: ReadSignal<Account>,
+    open: Signal<Option<Tool>>,
+) -> impl IntoElement {
+    let shown = signal(false);
+    let support = Support::asking(store, account, move || shown.get());
+    let jmap =
+        move || account.with(|account| matches!(account.settings, Some(ServerSettings::Jmap(_))));
+    let any_offered = move || {
+        [support.sieve, support.sharing, support.limits]
+            .iter()
+            .any(|offered| offered.get() == Some(true))
+    };
+    let item = move |(tool, glyph, label): Entry| {
+        ui::menu_item(Some(glyph), tr(label), move || open.set(Some(tool)))
+    };
+    let offered = move |offered: Offered, entry: Entry| {
+        when(move || offered.get() == Some(true), move || item(entry))
+    };
+    ui::trailing_menu(ui::menu_button(
+        ui::ButtonSize::Md,
+        tr("accounts.tools.title"),
+        tr("accounts.tools.title"),
+    ))
+    .on_open_change(move |event: &MenuEvent| {
+        if let MenuEvent::OpenChange(next, _) = event {
+            shown.set(*next);
+        }
+    })
+    .child(when(jmap, move || item(MAILBOXES)))
+    .child(when(jmap, ui::menu_separator))
+    .child(offered(support.sieve, SIEVE))
+    .child(offered(support.sharing, SHARING))
+    .child(offered(support.limits, LIMITS))
+    .child(when(any_offered, ui::menu_separator))
+    .child(item(DKIM))
+    .child(when(
+        move || support.pending(),
+        || ui::loading_banner("accounts.tools.loading"),
+    ))
+    .child(when(
+        move || support.lacks_folder(),
+        || {
+            view()
+                .max_w(px(ui::DIALOG_WIDTH.0 * 0.5))
+                .px_2()
+                .py_1()
+                .child(ui::note(tr("accounts.tools.no_folders")))
+        },
+    ))
+}
+
+/// The dialog `open` names, while it names one. On phones and tablets,
+/// closing a tool returns to the list it was opened from.
 pub(super) fn tool_host(
     store: Store,
     account: ReadSignal<Account>,
     open: Signal<Option<Tool>>,
 ) -> impl IntoElement {
-    let support = Support::new();
-    effect(move || {
-        if open.get().is_none() {
-            return;
-        }
-        let (id, settings) = account.with(|account| (account.id, account.settings.clone()));
-        if let Some(settings) = settings {
-            let folder = sharing::first_folder(store, id);
-            support.ask(store, id, Asked { settings, folder });
-        }
+    // The desktops' menu asks for itself.
+    let support = Support::asking(store, account, move || {
+        !is_desktop() && open.get().is_some()
     });
     let close = move || open.set(None);
-    let back = move || open.set(Some(Tool::List));
+    let back = move || open.set((!is_desktop()).then_some(Tool::List));
     dynamic(move || {
         let tool = open.get()?;
         let settings = account.with_untracked(|account| account.settings.clone());
@@ -190,17 +265,13 @@ fn list_dialog(
 ) -> impl IntoElement {
     let jmap = matches!(settings, Some(ServerSettings::Jmap(_)));
     let close = move || open.set(None);
-    let row = move |tool: Tool, glyph: Icon, label: &'static str| {
+    let row = move |(tool, glyph, label): Entry| {
         ui::nav_row(glyph, tr(label)).on_press(move || open.set(Some(tool)))
     };
-    let offered = move |offered: Offered, tool: Tool, glyph: Icon, label: &'static str| {
+    let offered = move |offered: Offered, entry: Entry| {
         when(
             move || offered.get() == Some(true),
-            move || {
-                view()
-                    .child(row(tool, glyph, label))
-                    .child(ui::row_divider())
-            },
+            move || view().child(row(entry)).child(ui::row_divider()),
         )
     };
     let body = ui::dialog_body()
@@ -210,34 +281,11 @@ fn list_dialog(
         }))
         .child(ui::group(
             view()
-                .child(jmap.then(|| {
-                    view()
-                        .child(row(
-                            Tool::Mailboxes,
-                            Icon::Inbox,
-                            "accounts.mailboxes.title",
-                        ))
-                        .child(ui::row_divider())
-                }))
-                .child(offered(
-                    support.sieve,
-                    Tool::Sieve,
-                    Icon::Code,
-                    "accounts.sieve.title",
-                ))
-                .child(offered(
-                    support.sharing,
-                    Tool::Sharing,
-                    Icon::Users,
-                    "accounts.sharing.title",
-                ))
-                .child(offered(
-                    support.limits,
-                    Tool::Limits,
-                    Icon::Database,
-                    "accounts.limits.title",
-                ))
-                .child(row(Tool::Dkim, Icon::ShieldCheck, "accounts.dkim.title")),
+                .child(jmap.then(|| view().child(row(MAILBOXES)).child(ui::row_divider())))
+                .child(offered(support.sieve, SIEVE))
+                .child(offered(support.sharing, SHARING))
+                .child(offered(support.limits, LIMITS))
+                .child(row(DKIM)),
         ))
         .child(when(
             move || support.pending(),

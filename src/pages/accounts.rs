@@ -27,7 +27,7 @@ use nsh_core::prelude::*;
 use self::{
     receipts::{receipt_picker, receipt_row},
     sign_in::sign_in_panel,
-    tools::{Tool, has_tools, tool_host},
+    tools::{Tool, has_tools, tool_host, tools_menu},
 };
 use super::{
     confirm_remove_account,
@@ -163,42 +163,33 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let accounts = computed(move || store.accounts());
     let selected = computed(move || accounts.with(|items| nav.shown_settings_account(items)));
     let signatures = signal(false);
-    let sidebar = list(
-        move || accounts.with(Vec::len),
-        move |at| {
-            let id = move || accounts.with(|items| items.get(at.index()).map(|a| a.id));
-            let address = move || {
-                accounts.with(|items| {
-                    items
-                        .get(at.index())
-                        .map(|a| a.address.to_string())
-                        .unwrap_or_default()
-                })
-            };
-            let failed = move || {
-                id().is_some_and(|id| {
+    let sidebar = ui::sidebar_places(move |places| {
+        places.pt_2().pb_2().gap_1().child(each(
+            move || accounts.get(),
+            |account: &Account| account.id,
+            move |account, _| {
+                let id = account.with_untracked(|a| a.id);
+                let address = move || account.with(|a| a.address.to_string());
+                let failed = move || {
                     matches!(
                         store.account_sync(id).map(|s| s.state),
                         Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited
                     )
+                };
+                ui::sidebar_row_with_leading(
+                    ui::provider_badge(address, px(18.0)),
+                    address,
+                    move || selected.get() == Some(id),
+                )
+                .accessibility_label(move || Some(address().into()))
+                .accessibility_hint(move || {
+                    failed().then(|| nsh_core::t!("accounts.sync.failed").into())
                 })
-            };
-            ui::sidebar_row_with_leading(
-                ui::provider_badge(address, px(18.0)),
-                address,
-                move || id() == selected.get(),
-            )
-            .accessibility_label(move || Some(address().into()))
-            .accessibility_hint(move || {
-                failed().then(|| nsh_core::t!("accounts.sync.failed").into())
-            })
-            .child(when(failed, ui::accounts::error_mark))
-            .on_press(move || nav.select_settings_account(id()))
-        },
-    )
-    .keys(move || accounts.with(|items| items.iter().map(|a| a.id.get()).collect::<Vec<_>>()))
-    .estimated_item_size(ui::sidebar_row_height())
-    .flex_1();
+                .child(when(failed, ui::accounts::error_mark))
+                .on_press(move || nav.select_settings_account(Some(id)))
+            },
+        ))
+    });
     let details = view()
         .flex_1()
         .min_h(px(0.0))
@@ -349,7 +340,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                     .flex_row()
                     .items_center()
                     .flex_wrap()
-                    .justify_between()
+                    .when(!is_desktop(), |row| row.justify_between())
                     .gap_2()
                     .pt_4()
                     .child(when(
@@ -367,16 +358,13 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                     ))
                     .child(when(
                         move || account.with(has_tools),
-                        move || {
-                            ui::icon_label_button(
-                                Variant::Ghost,
-                                Icon::More,
-                                tr("accounts.tools.title"),
-                            )
-                            .on_press(move || tool.set(Some(Tool::List)))
-                        },
+                        move || tools_menu(store, account, tool),
                     ))
-                    .child(remove_button(store, account)),
+                    .child(
+                        view()
+                            .when(is_desktop(), |end| end.flex_grow(1.0).items_end())
+                            .child(remove_button(store, account)),
+                    ),
             )
             .child(tool_host(store, account, tool))
             .child(when(servers, move || {

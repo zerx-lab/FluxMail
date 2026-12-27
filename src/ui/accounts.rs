@@ -41,10 +41,18 @@ pub(crate) fn inspector(
                     view()
                         .flex_1()
                         .min_h(px(0.0))
-                        .p_2()
-                        .gap_2()
-                        .child(super::sidebar_heading(tr("accounts.list.title"), None))
-                        .child(sidebar),
+                        .pt_2()
+                        .child(
+                            view()
+                                .px_2()
+                                .child(super::sidebar_heading(tr("accounts.list.title"), None)),
+                        )
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .test_id("settings-accounts")
+                                .child(sidebar),
+                        ),
                 )
                 .child(
                     view()

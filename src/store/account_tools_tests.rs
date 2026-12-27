@@ -910,12 +910,21 @@ fn answer(app: &mut Headless, button: &'static str) {
     app.on_dialog(move |_| DialogAnswer::Press(button.to_owned()));
 }
 
+/// Picks a tool from the desktops' menu.
 fn open_tool(app: &mut Headless, name: &str) -> Outcome {
+    pick(app, &format!("role:menuitem[{name}]"))
+}
+
+/// Picks a tool from the list of phones and tablets.
+fn tap_tool(app: &mut Headless, name: &str) -> Outcome {
+    pick(app, &format!("role:button[{name}]"))
+}
+
+fn pick(app: &mut Headless, tool: &str) -> Outcome {
     app.wait_for(TOOLS)?;
     app.press(TOOLS)?;
-    let row = format!("role:button[{name}]");
-    app.wait_for(&row)?;
-    app.press(&row)
+    app.wait_for(tool)?;
+    app.press(tool)
 }
 
 fn same<T: PartialEq + std::fmt::Debug>(found: T, wanted: T) -> Outcome {
@@ -940,11 +949,11 @@ fn retype(app: &mut Headless, field: &str, text: &str) -> Outcome {
 
 #[test]
 fn a_server_without_the_features_offers_only_signing() -> Outcome {
-    for desktop in [true, false] {
+    for (desktop, role) in [(true, "menuitem"), (false, "button")] {
         let mut app = start(Root::of::<BareServer>(), desktop);
         app.wait_for(TOOLS)?;
         app.press(TOOLS)?;
-        app.wait_for("role:button[Mail signing (DKIM)]")?;
+        app.wait_for(&format!("role:{role}[Mail signing (DKIM)]"))?;
         app.wait_for_gone("Checking what this server offers…", GONE)?;
         for hidden in [
             "Filter scripts",
@@ -952,7 +961,7 @@ fn a_server_without_the_features_offers_only_signing() -> Outcome {
             "Storage limits",
             "Mailbox to open",
         ] {
-            absent(&mut app, &format!("role:button[{hidden}]"))?;
+            absent(&mut app, &format!("role:{role}[{hidden}]"))?;
         }
     }
     Ok(())
@@ -960,14 +969,14 @@ fn a_server_without_the_features_offers_only_signing() -> Outcome {
 
 #[test]
 fn features_are_asked_again_once_folders_arrive_or_the_server_changes() -> Outcome {
-    const SHARING: &str = "role:button[Folder sharing]";
+    const SHARING: &str = "role:menuitem[Folder sharing]";
     const LATER: &str =
         "Whether folders can be shared shows once this account’s folders have loaded.";
     let mut app = start(Root::of::<FolderlessServer>(), true);
     app.wait_for(TOOLS)?;
     app.press(TOOLS)?;
     app.wait_for(LATER)?;
-    app.wait_for("role:button[Filter scripts]")?;
+    app.wait_for("role:menuitem[Filter scripts]")?;
     absent(&mut app, SHARING)?;
     send(&mut app, "folders")?;
     app.wait_for(SHARING)?;
@@ -976,13 +985,13 @@ fn features_are_asked_again_once_folders_arrive_or_the_server_changes() -> Outco
     let mut app = start(Root::of::<BareServer>(), true);
     app.wait_for(TOOLS)?;
     app.press(TOOLS)?;
-    app.wait_for("role:button[Mail signing (DKIM)]")?;
+    app.wait_for("role:menuitem[Mail signing (DKIM)]")?;
     app.wait_for_gone("Checking what this server offers…", GONE)?;
     absent(&mut app, SHARING)?;
     send(&mut app, "move")?;
     app.wait_for(SHARING)?;
-    app.wait_for("role:button[Filter scripts]")?;
-    app.wait_for("role:button[Storage limits]")
+    app.wait_for("role:menuitem[Filter scripts]")?;
+    app.wait_for("role:menuitem[Storage limits]")
 }
 
 const NAME: &str = "label:Script name";
@@ -1182,7 +1191,7 @@ fn a_script_is_checked_stored_renamed_and_deleted() -> Outcome {
 #[test]
 fn an_unsaved_script_is_only_left_once_agreed() -> Outcome {
     let mut app = start(Root::of::<FullServer>(), false);
-    open_tool(&mut app, "Filter scripts")?;
+    tap_tool(&mut app, "Filter scripts")?;
     app.wait_for("role:button[New script]")?;
     app.press("role:button[New script]")?;
     app.wait_for("label:Script name")?;
@@ -1387,7 +1396,7 @@ fn removing_access_warns_of_ones_own_and_stops_at_a_change_elsewhere() -> Outcom
 #[test]
 fn a_jmap_list_of_people_loads_fails_or_is_empty_but_is_never_typed() -> Outcome {
     let mut app = start(Root::of::<NamelessServer>(), false);
-    open_tool(&mut app, "Folder sharing")?;
+    tap_tool(&mut app, "Folder sharing")?;
     app.wait_for("role:button[Add person]")?;
     app.press("role:button[Add person]")?;
     app.wait_for("Couldn’t load the people on this server")?;
@@ -1399,7 +1408,7 @@ fn a_jmap_list_of_people_loads_fails_or_is_empty_but_is_never_typed() -> Outcome
     let mut app = start(Root::of::<JmapServer>(), false);
     app.wait_for(TOOLS)?;
     send(&mut app, "nobody")?;
-    open_tool(&mut app, "Folder sharing")?;
+    tap_tool(&mut app, "Folder sharing")?;
     app.wait_for("role:button[Add person]")?;
     app.press("role:button[Add person]")?;
     app.wait_for("This server lists nobody to share with.")?;
@@ -1409,7 +1418,7 @@ fn a_jmap_list_of_people_loads_fails_or_is_empty_but_is_never_typed() -> Outcome
 #[test]
 fn a_jmap_folder_is_shared_with_someone_the_server_lists() -> Outcome {
     let mut app = start(Root::of::<JmapServer>(), false);
-    open_tool(&mut app, "Folder sharing")?;
+    tap_tool(&mut app, "Folder sharing")?;
     app.wait_for("role:button[Add person]")?;
     app.press("role:button[Add person]")?;
     app.wait_for("role:button[Grace (grace@example.net)]")?;
@@ -1426,7 +1435,7 @@ fn limits_are_checked_then_saved_together() -> Outcome {
     const STORAGE: &str = "label:Storage (MB)";
     const SAVE: &str = "role:button[Save limits]";
     let mut app = start(Root::of::<FullServer>(), false);
-    open_tool(&mut app, "Storage limits")?;
+    tap_tool(&mut app, "Storage limits")?;
     app.wait_for(STORAGE)?;
     same(app.screen().input_text(STORAGE)?, Some("10"))?;
     retype(&mut app, STORAGE, "ten")?;
@@ -1449,7 +1458,7 @@ fn limits_changed_elsewhere_are_shown_and_saved_only_once_confirmed() -> Outcome
     const MESSAGES: &str = "label:Messages";
     const SAVE: &str = "role:button[Save limits]";
     let mut app = start(Root::of::<FullServer>(), false);
-    open_tool(&mut app, "Storage limits")?;
+    tap_tool(&mut app, "Storage limits")?;
     app.wait_for(STORAGE)?;
     retype(&mut app, STORAGE, "20")?;
     send(&mut app, "others-limit")?;
@@ -1470,7 +1479,7 @@ fn a_limit_is_lifted_or_used_up_only_once_agreed_and_can_be_set_again() -> Outco
     const STORAGE: &str = "label:Storage (MB)";
     const SAVE: &str = "role:button[Save limits]";
     let mut app = start(Root::of::<FullServer>(), false);
-    open_tool(&mut app, "Storage limits")?;
+    tap_tool(&mut app, "Storage limits")?;
     app.wait_for(STORAGE)?;
     app.wait_for("The server also limits: X-FILES 4/70. These limits stay as they are.")?;
     // 5 MB are used.
@@ -1610,15 +1619,11 @@ fn an_account_whose_mailbox_is_gone_keeps_its_tools_and_opens_another() -> Outco
     const SAVE: &str = "role:button[Open this mailbox]";
     let mut app = start(Root::of::<JmapServerWithoutTheMailbox>(), true);
     answer(&mut app, "Switch mailbox");
-    app.wait_for(TOOLS)?;
-    app.press(TOOLS)?;
-    app.wait_for("role:button[Filter scripts]")?;
-    app.press("role:button[Filter scripts]")?;
+    open_tool(&mut app, "Filter scripts")?;
     app.wait_for("text:/^The mailbox this account uses is no longer available to you/")?;
     absent(&mut app, "This server doesn’t offer this.")?;
     app.press_key("Escape")?;
-    app.wait_for("role:button[Mailbox to open]")?;
-    app.press("role:button[Mailbox to open]")?;
+    open_tool(&mut app, "Mailbox to open")?;
     app.wait_for(
         "The mailbox this account used is no longer available to you. Choose another one.",
     )?;
@@ -2035,12 +2040,13 @@ fn an_organizations_sign_in_server_adds_an_account() -> Outcome {
 }
 
 #[test]
-fn escape_returns_from_a_tool_to_the_list_then_closes() -> Outcome {
+fn escape_closes_a_tool_opened_from_the_menu() -> Outcome {
     let mut app = start(Root::of::<FullServer>(), true);
     open_tool(&mut app, "Storage limits")?;
     app.wait_for("role:button[Save limits]")?;
     app.press_key("Escape")?;
-    app.wait_for("role:button[Mail signing (DKIM)]")?;
-    app.press_key("Escape")?;
-    app.wait_for_gone("role:button[Mail signing (DKIM)]", GONE)
+    app.wait_for_gone("role:button[Save limits]", GONE)?;
+    // Nothing is left over the account: no list of tools in between.
+    absent(&mut app, "role:button[Mail signing (DKIM)]")?;
+    app.wait_for(TOOLS)
 }

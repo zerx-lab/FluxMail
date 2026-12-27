@@ -214,7 +214,7 @@ fn a_typed_signature_is_not_lost_to_escape_or_a_window_shortcut() {
 }
 
 #[test]
-fn recycled_account_rows_open_the_right_mailbox_and_keep_the_selected_tab() {
+fn scrolled_account_rows_open_the_right_mailbox_and_keep_the_selected_tab() {
     let dir = tempdir().unwrap();
     {
         let mut storage = open_storage(dir.path());
@@ -235,6 +235,40 @@ fn recycled_account_rows_open_the_right_mailbox_and_keep_the_selected_tab() {
     app.press(first).unwrap();
     app.wait_for(&edit("team00@example.org")).unwrap();
     assert!(!app.screen().matches(&edit("team49@example.org")).unwrap());
+}
+
+#[test]
+fn account_rows_stand_apart_and_share_one_selection() {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = open_storage(dir.path());
+        add_account(&mut storage, "Ada", ACCOUNT);
+        add_account(&mut storage, "Grace", OTHER_ACCOUNT);
+    }
+    let mut app = start(dir.path());
+    settings(&mut app);
+    let row = |account: &str| format!("id:settings-accounts >> role:button[{account}]");
+    app.wait_for(&row(OTHER_ACCOUNT)).unwrap();
+    let frame = |app: &Headless, selector: &str| {
+        app.screen()
+            .layout(selector)
+            .unwrap()
+            .map(|layout| layout.bounds)
+            .unwrap()
+    };
+    let (ada, grace) = (frame(&app, &row(ACCOUNT)), frame(&app, &row(OTHER_ACCOUNT)));
+    assert_eq!(grace.origin.y.0 - ada.origin.y.0 - ada.size.height.0, 4.0);
+
+    for account in [OTHER_ACCOUNT, ACCOUNT] {
+        let row = row(account);
+        app.press(&row).unwrap();
+        app.wait_until("the selection on the row", GONE, |screen| {
+            let frame = |selector: &str| screen.layout(selector).ok().flatten().map(|l| l.bounds);
+            frame("id:settings-accounts >> id:sidebar-selection")
+                .is_some_and(|fill| Some(fill) == frame(&row))
+        })
+        .unwrap();
+    }
 }
 
 #[test]
