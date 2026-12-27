@@ -12,7 +12,9 @@
 //! with `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY` (with ordinals), `BYMONTHDAY`,
 //! `BYMONTH`, `BYSETPOS` and `WKST`. Parts this does not understand are
 //! ignored where they do not change the days, so a rule from another client
-//! still yields its instances.
+//! still yields its instances. A rule with `BYWEEKNO` or `BYYEARDAY` cannot
+//! be read: the event shows at its start only, not on days the rule does not
+//! name.
 //!
 //! Rules and exceptions come from mail: the work for one period is bounded
 //! by the distinct values a rule can have, not by the length of its lists.
@@ -128,7 +130,10 @@ fn parse_until(text: &str) -> Option<Until> {
     let hour: i8 = clock.get(0..2)?.parse().ok()?;
     let minute: i8 = clock.get(2..4)?.parse().ok()?;
     let second: i8 = clock.get(4..6)?.parse().ok()?;
-    let at = date.at(hour, minute, second, 0);
+    // The rule comes from mail: `Date::at` would panic on a time no clock
+    // shows. A leap second, which RFC 5545 allows, is read as the one before.
+    let second = if second == 60 { 59 } else { second };
+    let at = date.to_datetime(Time::new(hour, minute, second, 0).ok()?);
     Some(if utc {
         TimeZone::UTC
             .to_timestamp(at)
@@ -215,6 +220,7 @@ fn parse_rule(text: &str) -> Option<Rule> {
                     rule.wkst = weekday;
                 }
             }
+            "BYWEEKNO" | "BYYEARDAY" => return None,
             _ => {}
         }
     }
@@ -485,7 +491,7 @@ fn period_dates(rule: &Rule, start: Date, step: i64) -> Vec<Date> {
                 }
                 dates.push(date);
             }
-            dates
+            apply_setpos(rule, dates)
         }
         Freq::Monthly => {
             let Some((year, month)) = add_months(start.year(), start.month(), step * rule.interval)
@@ -720,6 +726,12 @@ pub(crate) fn holds_lone_instances(event: &CalendarEvent) -> bool {
         })
 }
 
+/// Whether an instance from `start` to `end` falls in `[from, to)`: it takes
+/// some of that time, or, ending as it starts, is at a moment of it.
+fn falls_in(start: i64, end: i64, from: i64, to: i64) -> bool {
+    start < to && (end > from || start >= from)
+}
+
 /// The overrides of an event without a rule that fall in `[from, to)`: with
 /// no series to change, each is an instance of its own.
 fn lone_instances(
@@ -732,11 +744,12 @@ fn lone_instances(
     for change in event.overrides.iter().filter(|change| !change.cancelled) {
         let start_time = change.start.as_ref().unwrap_or(&change.recurrence_id);
         let start = instant(start_time, reader);
+        // A time without an end ends as it starts, a date after its day.
         let end = change.end.as_ref().map_or_else(
-            || start.saturating_add(if start_time.all_day { 86_400 } else { 3_600 }),
+            || start.saturating_add(if start_time.all_day { 86_400 } else { 0 }),
             |time| instant(time, reader),
         );
-        if start < to && end > from {
+        if falls_in(start, end, from, to) {
             let original = instant(&change.recurrence_id, reader);
             let mut item = occurrence(event, start, end, original, start_time.all_day, true);
             apply_override(&mut item, change);
@@ -763,11 +776,9 @@ pub(crate) fn expand(
     let duration = end_instant.saturating_sub(start_instant).max(0);
     let mut occurrences = Vec::new();
 
-    let Some(rule) = event.recurrence.as_deref().and_then(parse_rule) else {
-        if event.recurrence.is_none() {
-            occurrences = lone_instances(event, from, to, reader);
-        }
-        if !holds_lone_instances(event) && start_instant < to && end_instant > from {
+    let Some(rule) = event.recurrence.as_deref() else {
+        occurrences = lone_instances(event, from, to, reader);
+        if !holds_lone_instances(event) && falls_in(start_instant, end_instant, from, to) {
             occurrences.push(occurrence(
                 event,
                 start_instant,
@@ -779,6 +790,13 @@ pub(crate) fn expand(
         }
         occurrences.sort_by_key(|occurrence| (occurrence.start, occurrence.instance));
         return occurrences;
+    };
+    // A rule that cannot be read leaves the start as the one instance of the
+    // series; what was removed or changed of it still applies.
+    let rule = parse_rule(rule);
+    let instances = |to: i64, visit: &mut dyn FnMut(i64)| match &rule {
+        Some(rule) => each_instance(rule, start_wall, all_day, &event_zone, to, visit),
+        None => visit(start_instant),
     };
 
     let exdates: HashSet<i64> = event
@@ -792,7 +810,7 @@ pub(crate) fn expand(
             .entry(instant(&change.recurrence_id, reader))
             .or_insert(change);
     }
-    each_instance(&rule, start_wall, all_day, &event_zone, to, |original| {
+    instances(to, &mut |original| {
         let change = changes.get(&original).copied();
         if exdates.contains(&original) || change.is_some_and(|change| change.cancelled) {
             return;
@@ -803,7 +821,7 @@ pub(crate) fn expand(
             || start.saturating_add(duration),
             |time| instant(time, reader),
         );
-        if start < to && end > from {
+        if falls_in(start, end, from, to) {
             let all_day = moved.map_or(all_day, |time| time.all_day);
             let mut item = occurrence(event, start, end, original, all_day, true);
             if let Some(change) = change {
@@ -831,7 +849,7 @@ pub(crate) fn expand(
             || moved_start.saturating_add(duration),
             |time| instant(time, reader),
         );
-        if moved_start < to && moved_end > from {
+        if falls_in(moved_start, moved_end, from, to) {
             let all_day = start_time.all_day;
             let mut item = occurrence(event, moved_start, moved_end, original, all_day, true);
             apply_override(&mut item, change);
@@ -839,7 +857,7 @@ pub(crate) fn expand(
         }
     }
     if let Some(last) = moved_in.keys().max().copied() {
-        each_instance(&rule, start_wall, all_day, &event_zone, last, |original| {
+        instances(last, &mut |original| {
             occurrences.extend(moved_in.remove(&original));
         });
     }
@@ -989,6 +1007,106 @@ mod tests {
         // After the change the same 09:00 local is 13:00 UTC.
         assert_eq!(occurrences[1].start, stamp("2026-03-08T13:00:00Z"));
         assert_eq!(occurrences[2].start, stamp("2026-03-15T13:00:00Z"));
+    }
+
+    #[test]
+    fn weekly_bysetpos_picks_within_each_week() {
+        // Friday 2 January 2026: the last of Monday, Wednesday and Friday.
+        let start = stamp("2026-01-02T10:00:00Z");
+        let event = event(
+            utc(start),
+            utc(start + 1800),
+            Some("FREQ=WEEKLY;BYDAY=MO,WE,FR;BYSETPOS=-1;COUNT=3"),
+        );
+        let starts: Vec<i64> = expand(
+            &event,
+            stamp("2026-01-01T00:00:00Z"),
+            stamp("2026-02-01T00:00:00Z"),
+            &TimeZone::UTC,
+        )
+        .iter()
+        .map(|o| o.start)
+        .collect();
+        assert_eq!(
+            starts,
+            vec![
+                start,
+                stamp("2026-01-09T10:00:00Z"),
+                stamp("2026-01-16T10:00:00Z")
+            ]
+        );
+    }
+
+    /// Ignoring either part would put the event on days the rule does not
+    /// name: every Monday for "the Monday of week 20".
+    #[test]
+    fn a_rule_by_week_number_or_year_day_shows_the_first_instance_only() {
+        let start = stamp("2026-05-11T10:00:00Z");
+        for rule in [
+            "FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO",
+            "FREQ=YEARLY;BYYEARDAY=131",
+        ] {
+            assert!(!valid_rule(rule), "{rule}");
+            let event = event(utc(start), utc(start + 1800), Some(rule));
+            let starts: Vec<i64> = expand(
+                &event,
+                stamp("2026-01-01T00:00:00Z"),
+                stamp("2028-01-01T00:00:00Z"),
+                &TimeZone::UTC,
+            )
+            .iter()
+            .map(|o| o.start)
+            .collect();
+            assert_eq!(starts, vec![start], "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_read_still_loses_and_moves_its_first_instance() {
+        let start = stamp("2026-05-11T10:00:00Z");
+        let moved = stamp("2026-05-12T10:00:00Z");
+        let mut base = event(
+            utc(start),
+            utc(start + 1800),
+            Some("FREQ=YEARLY;BYWEEKNO=20;BYDAY=MO"),
+        );
+        let starts = |event: &CalendarEvent| -> Vec<i64> {
+            expand(
+                event,
+                stamp("2026-01-01T00:00:00Z"),
+                stamp("2028-01-01T00:00:00Z"),
+                &TimeZone::UTC,
+            )
+            .iter()
+            .map(|occurrence| occurrence.start)
+            .collect()
+        };
+
+        let mut removed = base.clone();
+        removed.exdates.push(utc(start));
+        assert!(starts(&removed).is_empty());
+
+        base.overrides.push(EventOverride {
+            recurrence_id: utc(start),
+            start: Some(utc(moved)),
+            end: None,
+            cancelled: false,
+            summary: None,
+            location: None,
+            description: None,
+            reminders: None,
+            attendees: Vec::new(),
+            message: None,
+        });
+        assert_eq!(starts(&base), [moved]);
+        // Also in a range only the new time is in.
+        let day = expand(&base, moved, moved + 3600, &TimeZone::UTC);
+        assert_eq!(day.iter().map(|o| o.start).collect::<Vec<_>>(), [moved]);
+
+        for change in &mut base.overrides {
+            change.cancelled = true;
+        }
+        assert!(starts(&base).is_empty());
     }
 
     #[test]
@@ -1189,6 +1307,13 @@ mod tests {
         assert!(valid_rule("FREQ=MONTHLY;INTERVAL=2;BYMONTHDAY=-1"));
         assert!(!valid_rule("FREQ=SOMETIMES"));
         assert!(!valid_rule("BYDAY=MO"));
+        for time in ["250000", "126000", "-10000", "000061"] {
+            assert!(
+                !valid_rule(&format!("FREQ=DAILY;UNTIL=20260101T{time}Z")),
+                "{time}"
+            );
+        }
+        assert!(valid_rule("FREQ=DAILY;UNTIL=20261231T235960Z"));
         assert!(!valid_rule("FREQ=DAILY;INTERVAL=0"));
         assert!(!valid_rule("FREQ=DAILY;UNTIL=not-a-date"));
     }

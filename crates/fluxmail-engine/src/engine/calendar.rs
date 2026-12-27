@@ -391,6 +391,16 @@ fn default_end(start: &EventTime) -> EventTime {
     }
 }
 
+/// Where an invitation's time without an end ends (RFC 5545 section 3.6.1):
+/// a time of day as it starts, a date after its day.
+fn implied_end(start: &EventTime) -> EventTime {
+    if start.all_day {
+        default_end(start)
+    } else {
+        start.clone()
+    }
+}
+
 /// The override of one instance that changes nothing yet.
 fn unchanged(recurrence_id: EventTime) -> EventOverride {
     EventOverride {
@@ -590,7 +600,7 @@ pub(in crate::engine) fn mirror_invitation(
                     end: invitation
                         .end
                         .clone()
-                        .unwrap_or_else(|| default_end(&start)),
+                        .unwrap_or_else(|| implied_end(&start)),
                     start,
                     recurrence: None,
                     exdates: Vec::new(),
@@ -636,11 +646,12 @@ pub(in crate::engine) fn mirror_invitation(
     let Some(start) = invitation.start.clone() else {
         return Ok(());
     };
-    let end = invitation
-        .end
-        .clone()
-        .unwrap_or_else(|| default_end(&start));
-    if end.seconds <= start.seconds {
+    let end = match &invitation.end {
+        // Some producers write a one-day event as ending the day it starts.
+        Some(end) if !(start.all_day && end.seconds == start.seconds) => end.clone(),
+        _ => implied_end(&start),
+    };
+    if end.seconds < start.seconds {
         return Ok(());
     }
     let status = if cancelled {
@@ -818,7 +829,7 @@ fn span_lone_instances(event: &mut CalendarEvent) {
     let mut span: Option<(EventTime, EventTime)> = None;
     for change in event.overrides.iter().filter(|change| !change.cancelled) {
         let start = change.start.as_ref().unwrap_or(&change.recurrence_id);
-        let end = change.end.clone().unwrap_or_else(|| default_end(start));
+        let end = change.end.clone().unwrap_or_else(|| implied_end(start));
         span = Some(match span {
             None => (start.clone(), end),
             Some((first, last)) => (
@@ -1333,6 +1344,94 @@ mod tests {
             check_reminders(&engine.shared, &mut storage).unwrap(),
             Some(now + 600)
         );
+    }
+
+    /// An event may take no time: RFC 5545 ends one that has only a start as
+    /// it starts. One that ends before it starts is none.
+    #[test]
+    fn an_invitation_without_a_length_is_in_the_calendar() {
+        let (fx, engine) = engine();
+        let start = 1_767_600_000;
+        // Midnight UTC ten days on.
+        let day = 1_768_435_200;
+        let date = EventTime {
+            seconds: day,
+            zone: EventZone::Floating,
+            all_day: true,
+        };
+        {
+            let mut storage = engine.shared.lock().unwrap();
+            for (uid, start, end) in [
+                ("start-only", at(start), None),
+                ("same", at(start), Some(at(start))),
+                ("backwards", at(start), Some(at(start - 60))),
+                // Some producers end a one-day event the day it starts.
+                ("one-day", date.clone(), Some(date)),
+            ] {
+                let invitation = Invitation {
+                    method: InvitationMethod::Request,
+                    uid: uid.to_owned(),
+                    sent_by: None,
+                    exceptions: Vec::new(),
+                    sequence: 0,
+                    recurrence_id: None,
+                    stamp: Some(1),
+                    summary: Some(uid.to_owned()),
+                    location: None,
+                    description: None,
+                    start: Some(start),
+                    end,
+                    recurrence: None,
+                    status: None,
+                    comment: None,
+                    organizer: None,
+                    attendees: Vec::new(),
+                    exdates: Vec::new(),
+                    state: Default::default(),
+                };
+                let record = InvitationRecord {
+                    account: AccountId::new(1),
+                    uid: uid.to_owned(),
+                    instance: String::new(),
+                    sequence: 0,
+                    cancelled: false,
+                    sent_by: None,
+                    sender: None,
+                    stamp: Some(1),
+                    organizer: None,
+                    response: None,
+                    attendees: Vec::new(),
+                };
+                mirror_invitation(
+                    &mut storage,
+                    AccountId::new(1),
+                    None,
+                    &invitation,
+                    &[],
+                    &record,
+                    fx.clock.now(),
+                )
+                .unwrap();
+            }
+        }
+        // A range holds its first moment and not its last.
+        let found: Vec<(String, i64, i64)> = occurrences(&engine, start, start + 3_600)
+            .into_iter()
+            .map(|event| (event.summary, event.start, event.end))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("start-only".to_owned(), start, start),
+                ("same".to_owned(), start, start),
+            ]
+        );
+        assert!(occurrences(&engine, start - 3_600, start).is_empty());
+        let days: Vec<(i64, i64)> = occurrences(&engine, day, day + 86_400)
+            .into_iter()
+            .map(|event| (event.start, event.end))
+            .collect();
+        assert_eq!(days, [(day, day + 86_400)]);
     }
 
     #[test]

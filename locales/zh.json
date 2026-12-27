@@ -1939,6 +1939,7 @@
   "calendar.load_failed": "无法加载日历",
   "calendar.open_failed": "无法打开活动",
   "calendar.event_gone": "该活动已不存在。",
+  "calendar.occurrence_moved": "这一次已不在原来的时间，请重新打开。",
   "calendar.save_failed": "无法保存活动",
   "calendar.delete_failed": "无法删除活动",
   "calendar.mine": "我的日历",

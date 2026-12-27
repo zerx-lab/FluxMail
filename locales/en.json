@@ -1794,6 +1794,7 @@
   "calendar.load_failed": "Could not load the calendar",
   "calendar.open_failed": "Could not open the event",
   "calendar.event_gone": "The event no longer exists.",
+  "calendar.occurrence_moved": "This occurrence is no longer at that time. Open it again.",
   "calendar.save_failed": "Could not save the event",
   "calendar.delete_failed": "Could not delete the event",
   "calendar.mine": "My calendars",

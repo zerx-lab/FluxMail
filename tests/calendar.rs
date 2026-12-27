@@ -166,6 +166,7 @@ fn save(app: &mut Headless) {
 
 /// Opens the card of the event `selector`, then its form.
 fn edit(app: &mut Headless, selector: &str) {
+    app.wait_for(selector).unwrap();
     app.press(selector).unwrap();
     app.wait_for(EDIT).unwrap();
     app.press(EDIT).unwrap();
@@ -1587,6 +1588,257 @@ fn a_typed_title_outlasts_page_keys_and_the_calendar() {
         .unwrap();
     app.wait_for(REVIEW).unwrap();
     wait_on(&mut app, REVIEW, 9);
+}
+
+#[test]
+fn saving_the_form_keeps_what_changed_under_it() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    edit(&mut app, REVIEW);
+    // A sync moves the event and adds its room while the form is open.
+    let mut synced = stored(dir.path()).remove(0);
+    synced.start.seconds += 3_600;
+    synced.end.seconds += 3_600;
+    synced.location = Some("Room 4".to_owned());
+    assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+
+    app.type_text("label:Title", " notes").unwrap();
+    save(&mut app);
+
+    let saved = stored(dir.path()).remove(0);
+    assert!(saved.summary.contains("notes"), "{}", saved.summary);
+    assert_eq!(saved.location.as_deref(), Some("Room 4"));
+    assert_eq!(saved.start.seconds, synced.start.seconds);
+    assert_eq!(saved.end.seconds, synced.end.seconds);
+}
+
+/// A weekly Tuesday standup, stored before the app opens.
+fn weekly_standup(dir: &Path) {
+    let mut db = database(dir);
+    let own = personal(&mut db);
+    db.insert_calendar_event(&series(own, "Standup", 9, "FREQ=WEEKLY;BYDAY=TU"))
+        .unwrap();
+}
+
+/// What a sync changes about the instance of `week`: its room, an hour later.
+fn moved_to_a_room(week: i64) -> EventOverride {
+    let usual = week * 7 * 24 + 9;
+    EventOverride {
+        recurrence_id: at(usual),
+        start: Some(at(usual + 1)),
+        end: Some(at(usual + 2)),
+        summary: None,
+        location: Some("Room 4".to_owned()),
+        description: None,
+        reminders: None,
+        cancelled: false,
+        attendees: Vec::new(),
+        message: None,
+    }
+}
+
+#[test]
+fn saving_one_of_a_series_keeps_what_changed_under_it() {
+    let dir = tempdir().unwrap();
+    weekly_standup(dir.path());
+    let mut app = open(dir.path());
+    let standup = "role:button[/^9:00 AM – 10:00 AM, Standup, /]";
+    app.wait_for(&format!("{standup} >> nth=1")).unwrap();
+    edit(&mut app, &format!("{standup} >> nth=1"));
+    app.wait_for("role:button[Edit: This event]").unwrap();
+    let mut synced = stored(dir.path()).remove(0);
+    synced.overrides.push(moved_to_a_room(1));
+    assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+
+    app.type_text("label:Title", " notes").unwrap();
+    save(&mut app);
+
+    let saved = stored(dir.path()).remove(0);
+    let [change] = saved.overrides.as_slice() else {
+        panic!("{:?}", saved.overrides);
+    };
+    assert_eq!(change.summary.as_deref(), Some("Standup notes"));
+    assert_eq!(change.location.as_deref(), Some("Room 4"));
+    assert_eq!(change.start, synced.overrides[0].start);
+    assert_eq!(change.end, synced.overrides[0].end);
+}
+
+#[test]
+fn saving_one_of_a_series_that_was_removed_does_not_bring_it_back() {
+    let dir = tempdir().unwrap();
+    weekly_standup(dir.path());
+    let mut app = open(dir.path());
+    let standup = "role:button[/^9:00 AM – 10:00 AM, Standup, /]";
+    app.wait_for(&format!("{standup} >> nth=1")).unwrap();
+    edit(&mut app, &format!("{standup} >> nth=1"));
+    let mut synced = stored(dir.path()).remove(0);
+    synced.exdates.push(at(7 * 24 + 9));
+    assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+
+    app.type_text("label:Title", " notes").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("The event no longer exists.").unwrap();
+    let saved = stored(dir.path()).remove(0);
+    assert!(saved.overrides.is_empty(), "{:?}", saved.overrides);
+}
+
+#[test]
+fn an_end_set_alone_is_saved_as_set() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    app.wait_for(REVIEW).unwrap();
+    edit(&mut app, REVIEW);
+    // A sync moves the event an hour later while the form is open.
+    let mut synced = stored(dir.path()).remove(0);
+    synced.start.seconds += HOUR;
+    synced.end.seconds += HOUR;
+    assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+    let end_at = |app: &mut Headless, time: &str| {
+        app.press("label:Ends").unwrap();
+        app.wait_for("label:Time").unwrap();
+        app.type_text("label:Time", time).unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("label:Time", TIMEOUT).unwrap();
+    };
+
+    // Before the start it has now: no other end is made up for it.
+    end_at(&mut app, "0930");
+    app.press(SAVE).unwrap();
+    app.wait_for("The event must end after it starts.").unwrap();
+    assert_eq!(stored(dir.path())[0].end, synced.end);
+
+    end_at(&mut app, "1100");
+    save(&mut app);
+
+    let saved = stored(dir.path()).remove(0);
+    assert_eq!(saved.start.seconds, synced.start.seconds);
+    assert_eq!(saved.end.seconds, at(11).seconds);
+}
+
+#[test]
+fn saving_one_of_a_series_whose_times_moved_asks_to_open_it_again() {
+    let dir = tempdir().unwrap();
+    weekly_standup(dir.path());
+    let mut app = open(dir.path());
+    let standup = "role:button[/^9:00 AM – 10:00 AM, Standup, /]";
+    app.wait_for(&format!("{standup} >> nth=1")).unwrap();
+    edit(&mut app, &format!("{standup} >> nth=1"));
+    let mut synced = stored(dir.path()).remove(0);
+    synced.start.seconds += HOUR;
+    synced.end.seconds += HOUR;
+    assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+
+    app.type_text("label:Title", " notes").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("This occurrence is no longer at that time. Open it again.")
+        .unwrap();
+
+    assert_eq!(
+        app.screen().input_text("label:Title").unwrap(),
+        Some("Standup notes")
+    );
+    let saved = stored(dir.path()).remove(0);
+    assert!(saved.overrides.is_empty(), "{:?}", saved.overrides);
+}
+
+#[test]
+fn undoing_a_deletion_from_the_form_brings_back_the_event_as_it_was() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    create(&mut app, "Review");
+    edit(&mut app, REVIEW);
+    let mut synced = stored(dir.path()).remove(0);
+    synced.location = Some("Room 4".to_owned());
+    assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+
+    app.press("role:button[Delete]").unwrap();
+    app.wait_for(UNDO).unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for("role:button[/^9:00 AM – 10:00 AM, Review, /]")
+        .unwrap();
+
+    assert_eq!(stored(dir.path())[0].location.as_deref(), Some("Room 4"));
+}
+
+#[test]
+fn a_move_keeps_what_changed_while_its_question_stood() {
+    for scope in ["This event", "All events"] {
+        let dir = tempdir().unwrap();
+        weekly_standup(dir.path());
+        let mut app = open(dir.path());
+        let second = "role:button[/^9:00 AM – 10:00 AM, Standup, /] >> nth=1";
+        app.wait_for(second).unwrap();
+        let day = bounds(&app, &cell(8)).size.width;
+        app.answer_dialogs_myself();
+        drag(&mut app, second, point(day, px(0.0)));
+        app.wait_until("a question", TIMEOUT, |screen| !screen.dialogs().is_empty())
+            .unwrap();
+
+        // A sync changes the instance, and the series, under the question.
+        let mut synced = stored(dir.path()).remove(0);
+        synced.description = Some("Bring notes.".to_owned());
+        synced.overrides.push(moved_to_a_room(1));
+        assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+        app.answer_dialog(DialogAnswer::Press(scope.to_owned()))
+            .unwrap();
+        app.wait_until("the move saved", TIMEOUT, |_| {
+            let saved = stored(dir.path()).remove(0);
+            saved.recurrence.as_deref() == Some("FREQ=WEEKLY;BYDAY=WE")
+                || saved.overrides[0]
+                    .start
+                    .as_ref()
+                    .is_some_and(|start| start.seconds == at(8 * 24 + 9).seconds)
+        })
+        .unwrap();
+
+        let saved = stored(dir.path()).remove(0);
+        assert_eq!(
+            saved.description.as_deref(),
+            Some("Bring notes."),
+            "{scope}"
+        );
+        let [change] = saved.overrides.as_slice() else {
+            panic!("{scope}: {:?}", saved.overrides);
+        };
+        assert_eq!(change.location.as_deref(), Some("Room 4"), "{scope}");
+    }
+}
+
+#[test]
+fn a_changed_one_dragged_keeps_what_changed_since_it_was_shown() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    db.insert_calendar_event(&CalendarEvent {
+        overrides: vec![moved_to_a_room(1)],
+        ..series(own, "Standup", 9, "FREQ=WEEKLY;BYDAY=TU")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    let changed = "role:button[/^10:00 AM – 11:00 AM, Standup, /]";
+    app.wait_for(changed).unwrap();
+    let day = bounds(&app, &cell(8)).size.width;
+    // A sync changes its room; the calendar still shows the old copy.
+    let mut synced = stored(dir.path()).remove(0);
+    synced.overrides[0].location = Some("Room 5".to_owned());
+    assert!(database(dir.path()).update_calendar_event(&synced).unwrap());
+
+    drag(&mut app, changed, point(day, px(0.0)));
+    app.wait_for("This “Standup” is now on Wednesday, Jan 9, 2030, 10:00 AM – 11:00 AM")
+        .unwrap();
+
+    let saved = stored(dir.path()).remove(0);
+    let [change] = saved.overrides.as_slice() else {
+        panic!("{:?}", saved.overrides);
+    };
+    assert_eq!(
+        change.start.as_ref().map(|start| start.seconds),
+        Some(at(8 * 24 + 10).seconds)
+    );
+    assert_eq!(change.location.as_deref(), Some("Room 5"));
 }
 
 #[test]

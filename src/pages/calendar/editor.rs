@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 use super::{Planner, model, model::When, moves};
 use crate::{
     i18n::tr,
-    store::Message,
+    store::{Message, Store},
     ui::{self, ButtonSize, ModalPlacement, Variant},
 };
 
@@ -499,9 +499,6 @@ impl Fields {
     /// of `next`. Its calendar and rule are always `next`'s: only a series
     /// has them.
     fn carried(self, old: &Self, next: &Self, carry: impl FnOnce(i64) -> Option<i64>) -> Self {
-        fn kept<T: PartialEq + Clone>(now: T, old: &T, next: &T) -> T {
-            if now == *old { next.clone() } else { now }
-        }
         let same = (self.start, self.end, self.all_day) == (old.start, old.end, old.all_day);
         let (start, end, all_day) = if same {
             (next.start, next.end, next.all_day)
@@ -523,6 +520,22 @@ impl Fields {
             calendar: next.calendar,
             reminder: kept(self.reminder, &old.reminder, &next.reminder),
             repeat: next.repeat,
+        }
+    }
+
+    /// What the person changed since `base`, over the event as it is in
+    /// `latest`.
+    fn rebased(&self, base: &Self, latest: &Self) -> Self {
+        let carried = self.clone().carried(base, latest, Some);
+        // An end changed on its own is what the person chose: it does not move
+        // along with a start that changed elsewhere.
+        let end_alone =
+            self.end != base.end && (self.start, self.all_day) == (base.start, base.all_day);
+        Self {
+            end: if end_alone { self.end } else { carried.end },
+            calendar: kept(self.calendar, &base.calendar, &latest.calendar),
+            repeat: kept(self.repeat, &base.repeat, &latest.repeat),
+            ..carried
         }
     }
 
@@ -748,6 +761,93 @@ impl Fields {
             message: event.and_then(|e| e.message),
         })
     }
+}
+
+/// `now`, unless it was left as `old`: then `next`.
+fn kept<T: PartialEq + Clone>(now: T, old: &T, next: &T) -> T {
+    if now == *old { next.clone() } else { now }
+}
+
+/// The instance `pressed` was of, as `event` has it now. A series that no
+/// longer has it takes no change of it: saved anyway, the change would bring
+/// back a deleted instance or reach none.
+pub(super) async fn instance_now(
+    store: Store,
+    event: &CalendarEvent,
+    pressed: &CalendarOccurrence,
+) -> Result<CalendarOccurrence, Message> {
+    // It may have been moved far from where the rule puts it.
+    let named = occurrence_instance(event, pressed).seconds;
+    let at = event
+        .overrides
+        .iter()
+        .find(|change| change.recurrence_id.seconds == named)
+        .and_then(|change| change.start.as_ref())
+        .map_or(named, |start| start.seconds);
+    // Floating times and whole days are written as if UTC: two days around
+    // cover every zone.
+    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let found = store
+        .calendar_events(at.saturating_sub(2 * DAY), at.saturating_add(2 * DAY), zone)
+        .await?
+        .into_iter()
+        .find(|other| {
+            other.event == event.id && other.recurring && other.instance == pressed.instance
+        });
+    found.ok_or_else(|| {
+        // Deleted, or the series is still there and goes by other times now.
+        let deleted = event.exdates.iter().any(|time| time.seconds == named)
+            || event
+                .overrides
+                .iter()
+                .any(|change| change.cancelled && change.recurrence_id.seconds == named);
+        Message::Label(if deleted {
+            "calendar.event_gone"
+        } else {
+            "calendar.occurrence_moved"
+        })
+    })
+}
+
+/// `draft`, made of the event as the form opened, or, where a sync or an
+/// answer changed that event since, of what the person changed over what it,
+/// or the one instance being saved, holds now.
+async fn over_latest(
+    store: Store,
+    edit: &Edit,
+    base: &Fields,
+    mine: &Fields,
+    scope: Scope,
+    draft: CalendarEventDraft,
+) -> Result<CalendarEventDraft, Message> {
+    let Edit::Event { event, occurrence } = edit else {
+        return Ok(draft);
+    };
+    let current = store
+        .calendar_event(event.id)
+        .await?
+        .ok_or(Message::Label("calendar.event_gone"))?;
+    if current == **event {
+        return Ok(draft);
+    }
+    let one = draft.recurrence_id.is_some();
+    let occurrence = if one {
+        Rc::new(instance_now(store, &current, occurrence).await?)
+    } else {
+        Rc::clone(occurrence)
+    };
+    let edit = Edit::Event {
+        event: Box::new(current),
+        occurrence,
+    };
+    let latest = if one {
+        Fields::occurrence(&edit, None)
+    } else {
+        Fields::new(&edit, None)
+    };
+    mine.rebased(base, &latest)
+        .draft(&edit, &latest, scope)
+        .map_err(Message::Label)
 }
 
 /// The event time of an occurrence's instant in the zone its series uses.
@@ -1106,12 +1206,14 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             if work.get_untracked() != Work::Idle {
                 return;
             }
-            let base = if scope.get_untracked() == Scope::Occurrence {
+            let about = scope.get_untracked();
+            let base = Rc::clone(if about == Scope::Occurrence {
                 &occurrence_base
             } else {
                 &series_base
-            };
-            let draft = match untracked(|| fields().draft(&edit, base, scope.get_untracked())) {
+            });
+            let mine = untracked(fields);
+            let draft = match untracked(|| mine.draft(&edit, &base, about)) {
                 Ok(draft) => draft,
                 Err(key) => {
                     feedback.set(Some(Feedback::Invalid(key)));
@@ -1124,8 +1226,12 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             });
             let settle = settle.clone();
             let event = draft.id;
+            let edit = Rc::clone(&edit);
             store.run_operation(async move {
-                let saved = store.save_calendar_event(draft).await;
+                let saved = match over_latest(store, &edit, &base, &mine, about, draft).await {
+                    Ok(draft) => store.save_calendar_event(draft).await,
+                    Err(error) => Err(error),
+                };
                 if let Some(event) = event.filter(|_| saved.is_ok()) {
                     planner.withdraw_undo(event);
                 }
@@ -1137,12 +1243,14 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
         let edit = Rc::clone(&edit);
         let dismiss = dismiss.clone();
         move |scope: Scope| {
-            let Edit::Event { event, occurrence } = edit.as_ref() else {
+            let Edit::Event { occurrence, .. } = edit.as_ref() else {
                 return;
             };
             if work.get_untracked() == Work::Idle {
                 dismiss();
-                moves::remove(planner, event.as_ref().clone(), occurrence, scope);
+                // It reads the event again: an Undo brings back what it is
+                // now, not what the form opened with.
+                moves::delete(planner, Rc::clone(occurrence), scope);
             }
         }
     };
