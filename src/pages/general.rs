@@ -24,29 +24,27 @@ fn general_settings_view() -> impl IntoElement {
     let extensions = ensure_extensions();
     view()
         .gap_6()
-        .child(ui::section(tr("general.close.title"), close_action(prefs)))
-        .child(ui::section(tr("general.startup.title"), open_at_login()))
+        .child(open_at_login(ui::form().row(close_action(prefs))))
         .child(extensions.render_slot(SlotId::SettingsGeneralAfter))
 }
 
 fn close_action(prefs: Preferences) -> impl IntoElement {
-    view()
-        .gap_3()
-        .child(ui::choice(
-            "general.close.title",
-            vec![
-                option(CloseAction::Background, "general.close.background"),
-                option(CloseAction::Quit, "general.close.quit"),
-            ],
-            move || prefs.close_action(),
-            move |action| prefs.set_close_action(action),
-        ))
-        .child(ui::note(move || {
-            nsh_core::t!(match prefs.close_action() {
-                CloseAction::Background => "general.close.hint",
-                CloseAction::Quit => "general.close.quit_hint",
-            })
-        }))
+    ui::choice(
+        "general.close.title",
+        vec![
+            option(CloseAction::Background, "general.close.background"),
+            option(CloseAction::Quit, "general.close.quit"),
+        ],
+        move || prefs.close_action(),
+        move |action| prefs.set_close_action(action),
+    )
+    .row()
+    .hint(move || {
+        nsh_core::t!(match prefs.close_action() {
+            CloseAction::Background => "general.close.hint",
+            CloseAction::Quit => "general.close.quit_hint",
+        })
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,7 +56,7 @@ enum Login {
 
 /// Only a confirmed state accepts a change. Keep the switch locked through
 /// the read-back so that an older read can never replace a newer choice.
-fn open_at_login() -> impl IntoElement {
+fn open_at_login(form: ui::Form) -> ui::Form {
     let store = use_store();
     let login = signal(Login::Loading);
     let approval = signal(false);
@@ -92,16 +90,17 @@ fn open_at_login() -> impl IntoElement {
             }
         });
     };
-    view()
-        .gap_3()
-        .child(
-            ui::switch_row(
-                "general.login",
-                Some("general.login.hint"),
-                move || matches!(login.get(), Login::Ready(true) | Login::Changing(true)),
-                change,
-            )
-            .disabled(move || !matches!(login.get(), Login::Ready(_))),
+    form.row(
+        ui::switch_row(
+            "general.login",
+            None,
+            move || matches!(login.get(), Login::Ready(true) | Login::Changing(true)),
+            change,
         )
-        .child(when(approval, || ui::note(tr("general.login.approval"))))
+        .disabled(move || !matches!(login.get(), Login::Ready(_))),
+    )
+    .row_when(
+        move || approval.get(),
+        || ui::note(tr("general.login.approval")),
+    )
 }

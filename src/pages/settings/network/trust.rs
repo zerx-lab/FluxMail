@@ -15,7 +15,6 @@ use crate::{
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
 
-const DIALOG_WIDTH: Points = px(520.0);
 /// Far more than any bundle of authorities needs.
 #[cfg(not(target_arch = "wasm32"))]
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -76,61 +75,59 @@ pub(super) fn section(store: Store) -> impl IntoElement {
             .unwrap_or_default()
     });
     let offered = signal(None::<Offered>);
+    let trusted = view()
+        .child(when(
+            move || pinned.with(Vec::is_empty) && authorities.with(Vec::is_empty),
+            || ui::note(tr("network.certificates.empty")),
+        ))
+        .child(each(
+            move || pinned.get(),
+            PinnedServer::name,
+            move |server, index| server_row(server, move || index.get() == 0, task),
+        ))
+        .child(each(
+            move || authorities.get(),
+            |authority: &CertificateInfo| authority.sha256.clone(),
+            move |authority, index| {
+                authority_row(
+                    authority,
+                    move || index.get() == 0 && pinned.with(Vec::is_empty),
+                    task,
+                )
+            },
+        ));
+    let commands = view().gap_2().child(task.error_line()).child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                ui::icon_label_button(
+                    Variant::Outline,
+                    Icon::ShieldCheck,
+                    tr("network.certificates.check_server"),
+                )
+                .on_press(move || {
+                    store.check_certificate(CertificateCheck::default());
+                }),
+            )
+            .child(
+                ui::icon_label_button(Variant::Ghost, Icon::Plus, tr("network.authority.add"))
+                    .disabled(move || task.busy())
+                    .on_press(move || {
+                        task.run(pick_authorities(store), move |picked| {
+                            offered.set(picked);
+                        });
+                    }),
+            ),
+    );
     view()
-        .child(ui::section(
+        .child(ui::form_section(
             tr("network.certificates.title"),
-            view()
-                .gap_4()
-                .child(ui::note(tr("network.certificates.hint")))
-                .child(when(
-                    move || pinned.with(Vec::is_empty) && authorities.with(Vec::is_empty),
-                    || {
-                        ui::empty_state(
-                            "network.certificates.empty",
-                            "network.certificates.empty_hint",
-                        )
-                    },
-                ))
-                .child(each(
-                    move || pinned.get(),
-                    PinnedServer::name,
-                    move |server, _| server_row(server, task),
-                ))
-                .child(each(
-                    move || authorities.get(),
-                    |authority: &CertificateInfo| authority.sha256.clone(),
-                    move |authority, _| authority_row(authority, task),
-                ))
-                .child(task.error_line())
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            ui::icon_label_button(
-                                Variant::Outline,
-                                Icon::ShieldCheck,
-                                tr("network.certificates.check_server"),
-                            )
-                            .on_press(move || {
-                                store.check_certificate(CertificateCheck::default());
-                            }),
-                        )
-                        .child(
-                            ui::icon_label_button(
-                                Variant::Ghost,
-                                Icon::Plus,
-                                tr("network.authority.add"),
-                            )
-                            .disabled(move || task.busy())
-                            .on_press(move || {
-                                task.run(pick_authorities(store), move |picked| {
-                                    offered.set(picked);
-                                });
-                            }),
-                        ),
-                ),
+            ui::form()
+                .row(trusted)
+                .row(commands)
+                .footer(tr("network.certificates.hint")),
         ))
         .child(dynamic(move || {
             offered
@@ -139,7 +136,11 @@ pub(super) fn section(store: Store) -> impl IntoElement {
         }))
 }
 
+/// One trusted server or authority in the card: what it is, its commands at
+/// the end, and what is trusted under them. A hairline sets off all but the
+/// `first`.
 fn entry(
+    first: impl Fn() -> bool + 'static,
     glyph: Icon,
     title: impl Fn() -> String + 'static,
     kind: &'static str,
@@ -148,12 +149,19 @@ fn entry(
 ) -> impl IntoElement {
     view()
         .gap_2()
-        .p_3()
-        .rounded(move || nsh_base::theme().radius)
-        .bg(move || nsh_base::theme().muted.opacity(0.5))
+        .py_2()
+        .style_when(
+            move || !first(),
+            |style| {
+                style
+                    .border_t(ui::HAIRLINE)
+                    .border_color(move || nsh_base::theme().border)
+            },
+        )
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(
@@ -162,8 +170,10 @@ fn entry(
                 )
                 .child(
                     view()
-                        .flex_1()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
                         .min_w(px(0.0))
+                        .basis(move || px(144.0 * font_scale()))
                         .child(
                             text(title)
                                 .text_sm()
@@ -175,10 +185,10 @@ fn entry(
                                 .text_xs()
                                 .text_color(move || nsh_base::theme().muted_foreground),
                         ),
-                ),
+                )
+                .child(view().flex_row().flex_wrap().gap_2().child(actions)),
         )
         .child(details)
-        .child(view().flex_row().flex_wrap().gap_2().child(actions))
 }
 
 fn remove_button(name: impl Fn() -> String + 'static, task: Task) -> ButtonElement {
@@ -191,10 +201,15 @@ fn remove_button(name: impl Fn() -> String + 'static, task: Task) -> ButtonEleme
     .disabled(move || task.busy())
 }
 
-fn server_row(server: ReadSignal<PinnedServer>, task: Task) -> impl IntoElement {
+fn server_row(
+    server: ReadSignal<PinnedServer>,
+    first: impl Fn() -> bool + 'static,
+    task: Task,
+) -> impl IntoElement {
     let store = task.store;
     let name = move || server.with(PinnedServer::name);
     entry(
+        first,
         Icon::Globe,
         name,
         "network.certificates.server",
@@ -316,10 +331,15 @@ fn pin_details(pin: &CertificatePin, several: bool, task: Task) -> impl IntoElem
         }))
 }
 
-fn authority_row(authority: ReadSignal<CertificateInfo>, task: Task) -> impl IntoElement {
+fn authority_row(
+    authority: ReadSignal<CertificateInfo>,
+    first: impl Fn() -> bool + 'static,
+    task: Task,
+) -> impl IntoElement {
     let store = task.store;
     let name = move || authority.with(|authority| ui::common_name(&authority.subject).to_owned());
     entry(
+        first,
         Icon::ShieldCheck,
         name,
         "network.certificates.authority",
@@ -370,7 +390,7 @@ fn authority_dialog(
     };
     ui::modal(
         tr("network.authority.title"),
-        DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ModalPlacement::Adaptive,
         close,
         view()
@@ -380,21 +400,20 @@ fn authority_dialog(
                 scroll().flex_shrink(1.0).max_h(px(520.0)).child(
                     ui::dialog_body()
                         .gap_4()
-                        .children(
-                            certificates
-                                .iter()
-                                .map(ui::certificate_facts)
-                                .collect::<Vec<_>>(),
-                        )
+                        .child(certificates.iter().fold(ui::form(), |form, certificate| {
+                            form.row(ui::certificate_facts(certificate))
+                        }))
                         .child(ui::caution(tr("network.authority.risk")))
                         .child(
-                            ui::switch_row(
-                                "network.check.compared",
-                                Some("network.authority.compared_hint"),
-                                move || compared.get(),
-                                move |on| compared.set(on),
-                            )
-                            .disabled(move || task.busy()),
+                            ui::form().row(
+                                ui::switch_row(
+                                    "network.check.compared",
+                                    Some("network.authority.compared_hint"),
+                                    move || compared.get(),
+                                    move |on| compared.set(on),
+                                )
+                                .disabled(move || task.busy()),
+                            ),
                         )
                         .child(task.error_line()),
                 ),

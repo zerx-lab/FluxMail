@@ -19,12 +19,11 @@ const SHOWN: u32 = 50;
 const WIDTH: Points = px(480.0);
 
 pub(super) fn section(store: Store, engine: EngineSettings) -> impl IntoElement {
-    ui::section(
+    ui::form_section(
         tr("notifications.people.title"),
-        view()
-            .gap_4()
-            .child(ui::note(tr("notifications.people.hint")))
-            .child(engine.show(move || people(store, engine.alerts))),
+        ui::form()
+            .row(engine.show(move || people(store, engine.alerts)))
+            .footer(tr("notifications.people.hint")),
     )
 }
 
@@ -80,29 +79,37 @@ fn people(store: Store, alerts: MailAlerts) -> impl IntoElement {
     let picking = signal(false);
     let none = computed(move || editor.addresses().is_empty());
     view()
-        .gap_4()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_3()
         .child(
             when(none, || ui::note(tr("notifications.people.empty"))).otherwise(move || {
-                view().flex_row().flex_wrap().gap_2().child(each(
-                    move || editor.addresses(),
-                    |address: &EmailAddress| address.as_str().to_owned(),
-                    move |address, _| {
-                        let address = address.get_untracked();
-                        let shown = SharedString::from(address.to_string());
-                        ui::recipient_chip(
-                            shown.clone(),
-                            shown.clone(),
-                            text(shown).truncate().text_sm(),
-                            move || editor.saving.get(),
-                            move || editor.toggle(&address),
-                        )
-                    },
-                ))
+                view()
+                    .flex_shrink(1.0)
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(each(
+                        move || editor.addresses(),
+                        |address: &EmailAddress| address.as_str().to_owned(),
+                        move |address, _| {
+                            let address = address.get_untracked();
+                            let shown = SharedString::from(address.to_string());
+                            ui::recipient_chip(
+                                shown.clone(),
+                                shown.clone(),
+                                text(shown).truncate().text_sm(),
+                                move || editor.saving.get(),
+                                move || editor.toggle(&address),
+                            )
+                        },
+                    ))
             }),
         )
         .child(
             ui::button(Variant::Outline, tr("notifications.people.add"))
-                .self_start()
                 .on_press(move || picking.set(true)),
         )
         .child(when(picking, move || {

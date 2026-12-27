@@ -19,6 +19,7 @@ use super::{
     date::{local_zone, now, short_date, short_message_date},
     dialog::scrim,
     field::field_heading,
+    form::setting,
     glass::{Host, material},
     icon::{Icon, IconSize, icon},
     menu::{docked, surface},
@@ -64,8 +65,8 @@ pub(crate) struct DateTimeField {
     label: &'static str,
     value: Signal<Option<i64>>,
     placeholder: &'static str,
-    optional: bool,
     clearable: bool,
+    inline: bool,
     after: Option<Rc<dyn Fn() -> Option<i64>>>,
     past: bool,
     date_only: Option<Rc<dyn Fn() -> bool>>,
@@ -85,8 +86,8 @@ pub(crate) fn date_time_field(
         label,
         value,
         placeholder,
-        optional: false,
         clearable: false,
+        inline: false,
         after: None,
         past: false,
         date_only: None,
@@ -97,16 +98,15 @@ pub(crate) fn date_time_field(
 }
 
 impl DateTimeField {
-    /// Marks the field as one that may stay empty; it gets a clear button.
-    pub(crate) fn optional(mut self) -> Self {
-        self.optional = true;
-        self.clearable()
-    }
-
-    /// Gives a set field a clear button without saying beside its label that
-    /// it may stay empty: for a form whose every field may.
+    /// Gives a set field a clear button: it may stay empty.
     pub(crate) fn clearable(mut self) -> Self {
         self.clearable = true;
+        self
+    }
+
+    /// A form's row: the label at its start, the field at its end.
+    pub(crate) fn inline(mut self) -> Self {
+        self.inline = true;
         self
     }
 
@@ -158,8 +158,8 @@ impl IntoElement for DateTimeField {
             label,
             value,
             placeholder,
-            optional,
             clearable,
+            inline,
             after,
             past,
             date_only,
@@ -296,9 +296,12 @@ impl IntoElement for DateTimeField {
             .render_segment(|entry: &TimeFieldSegmentEntry| time_segment(entry))
             .separator_class("text-sm text-muted-foreground")
             .trigger(trigger(value, placeholder, clearable, date_only));
+        if inline {
+            return setting(tr(label)).field(picker).into_element();
+        }
         view()
             .gap_1()
-            .child(field_heading(label, optional))
+            .child(field_heading(label, false))
             .child(picker)
             .into_element()
     }

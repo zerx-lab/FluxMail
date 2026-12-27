@@ -156,10 +156,10 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
                     move || {
                         view()
                             .gap_4()
-                            .child(
+                            .child(ui::section(
+                                tr("security.transfer.code"),
                                 view()
                                     .gap_2()
-                                    .child(ui::caption(tr("security.transfer.code")))
                                     .child(dynamic(move || {
                                         if let Some(error) = code.error() {
                                             return ui::error_state(
@@ -179,21 +179,17 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
                                         }
                                     }))
                                     .child(ui::note(tr("security.transfer.code_hint"))),
-                            )
+                            ))
                             .child(when(
                                 move || key.get().is_some_and(|(_, protected)| protected),
                                 move || {
-                                    view()
-                                        .gap_1()
-                                        .child(
-                                            ui::text_field(
-                                                "security.passphrase.current",
-                                                passphrase,
-                                            )
+                                    ui::form().row(
+                                        ui::text_field("security.passphrase.current", passphrase)
                                             .masked()
-                                            .disabled(work.locks()),
-                                        )
-                                        .child(ui::note(tr("security.passphrase.unlock_hint")))
+                                            .placeholder("security.passphrase.unlock_hint")
+                                            .disabled(work.locks())
+                                            .inline(),
+                                    )
                                 },
                             ))
                     },
@@ -228,9 +224,8 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
                                 .on_press(move || messages.refetch()),
                         )
                         .into_element(),
-                    Some(_) => view()
-                        .gap_4()
-                        .child(select(
+                    Some(_) => ui::form()
+                        .row(select(
                             "security.transfer.message",
                             move || {
                                 messages
@@ -251,7 +246,8 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
                             message,
                             move |id| chosen.set(Some(id)),
                         ))
-                        .child(
+                        // Label above: the whole code must be readable.
+                        .row(
                             ui::text_field("security.transfer.enter_code", entered_code)
                                 .code()
                                 .placeholder("security.transfer.code_example")
@@ -265,6 +261,7 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
     super::sheet(
         scope,
         work,
+        ui::FORM_DIALOG_WIDTH,
         tr("security.transfer.title"),
         dismiss,
         move || {
@@ -283,15 +280,20 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
                         receive.set(next);
                     },
                 ))
-                .child(account_picker(store, account, move |id| {
-                    batch(|| {
-                        picked.set(Some(id));
-                        chosen.set(None);
-                        sent.set(false);
-                    });
-                    work.turn();
-                    work.secrets.wipe();
-                }))
+                .child(when(
+                    move || store.accounts().len() > 1,
+                    move || {
+                        ui::form().row(account_picker(store, account, move |id| {
+                            batch(|| {
+                                picked.set(Some(id));
+                                chosen.set(None);
+                                sent.set(false);
+                            });
+                            work.turn();
+                            work.secrets.wipe();
+                        }))
+                    },
+                ))
                 .child(dynamic(move || {
                     let receiving = receive.get();
                     untracked(|| {
@@ -316,28 +318,24 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
     )
 }
 
-/// The account a setting or a transfer is for, when there is a choice.
+/// The row that picks the account a setting or a transfer is for, shown when
+/// there is a choice.
 pub(super) fn account_picker(
     store: Store,
     selected: impl Fn() -> Option<AccountId> + Copy + 'static,
     on_select: impl Fn(AccountId) + Copy + 'static,
 ) -> impl IntoElement {
-    when(
-        move || store.accounts().len() > 1,
+    select(
+        "security.account",
         move || {
-            select(
-                "security.account",
-                move || {
-                    store
-                        .accounts()
-                        .into_iter()
-                        .map(|account| (account.id, account.address.as_str().to_owned()))
-                        .collect()
-                },
-                selected,
-                on_select,
-            )
+            store
+                .accounts()
+                .into_iter()
+                .map(|account| (account.id, account.address.as_str().to_owned()))
+                .collect()
         },
+        selected,
+        on_select,
     )
 }
 

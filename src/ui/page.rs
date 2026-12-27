@@ -123,55 +123,36 @@ pub(crate) fn page_title(title: impl IntoReactive<SharedString>) -> impl IntoEle
         .text_color(move || theme().foreground)
 }
 
-/// A titled group of a page. The title is a header, so screen readers can
-/// jump between sections. On the desktops it heads its card; where fingers
-/// press it sits quietly over the card, as the platforms' grouped settings
-/// do.
+/// A titled group of free content (a list, an editor) on a card; options
+/// take a [`form_section`](super::form_section), which looks the same. The
+/// title is a header over the card, so screen readers can jump between
+/// sections.
 pub(crate) fn section(
     title: impl IntoReactive<SharedString>,
     content: impl IntoElement,
 ) -> AnyElement {
-    if !is_desktop() {
-        return view()
-            .gap_2()
-            .child(group_heading(title))
-            .child(card().child(content))
-            .into_element();
-    }
     view()
-        .gap_3()
-        .p_4()
-        .rounded(px(14.0))
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
-        .child(
-            text(title)
-                .role(AccessibilityRole::Header)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || theme().foreground),
-        )
-        .child(content)
+        .gap_2()
+        .child(group_heading(title))
+        .child(card_surface().gap_3().p_4().child(content))
         .into_element()
 }
 
-/// Content of a page that needs no title of its own (a lone switch): on a
-/// card like a [`section`]'s where fingers press, as it is on the desktops.
-pub(crate) fn panel(content: impl IntoElement) -> AnyElement {
-    if is_desktop() {
-        content.into_element()
-    } else {
-        card().child(content).into_element()
-    }
-}
-
-/// The card of a section or a panel where fingers press.
-fn card() -> View {
+/// The card of a section or a form. On a desktop's white sheet a faint tint
+/// sets it apart and lets its controls stand out; where fingers press the
+/// page is tinted and the card is not.
+pub(super) fn card_surface() -> View {
+    let tinted = is_desktop();
     view()
-        .gap_3()
-        .p_4()
         .rounded(surface_radius)
+        .border_curve(BorderCurve::Continuous)
         .border(HAIRLINE)
         .border_color(move || theme().border)
-        .bg(move || theme().card)
+        .bg(move || {
+            if tinted {
+                theme().muted.opacity(0.6)
+            } else {
+                theme().card
+            }
+        })
 }

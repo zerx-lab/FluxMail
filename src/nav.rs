@@ -1956,7 +1956,7 @@ mod tests {
         let dialogs: [(&str, &[&str], &str, &str); 3] = [
             (
                 "role:tab[Data]",
-                &["role:button[Add cleanup rule…]"],
+                &["role:button[Add rule…]"],
                 "label:Older than (days)",
                 "45",
             ),

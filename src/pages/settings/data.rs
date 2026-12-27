@@ -84,6 +84,11 @@ impl Picker {
         });
     }
 
+    /// Whether there is something for [`feedback`](Self::feedback) (tracked).
+    fn failed(self) -> bool {
+        self.issue.with(Option::is_some)
+    }
+
     fn feedback(self) -> impl IntoElement {
         when(
             move || self.issue.with(Option::is_some),
@@ -107,7 +112,7 @@ fn form_dialog(
 ) -> impl IntoElement {
     ui::modal(
         tr(title),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ModalPlacement::Adaptive,
         close,
         view()
@@ -120,7 +125,7 @@ fn form_dialog(
                     .style_when(ui::is_compact, |s| s.flex_1())
                     .style_when(
                         || !ui::is_compact(),
-                        |s| s.max_h(move || px((window().height.0 - 180.0).clamp(0.0, 520.0))),
+                        |s| s.max_h(move || px((window().height.0 - 180.0).clamp(0.0, 600.0))),
                     )
                     .keyboard_taps(KeyboardTaps::Handled)
                     .child(body),

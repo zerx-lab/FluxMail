@@ -70,6 +70,7 @@ pub(super) fn authority(scope: Scope) -> impl IntoElement {
     super::sheet(
         scope,
         work,
+        ui::DIALOG_WIDTH,
         tr("security.authorities.add_title"),
         dismiss,
         move || {
@@ -82,7 +83,6 @@ pub(super) fn authority(scope: Scope) -> impl IntoElement {
             }
             view()
                 .gap_4()
-                .child(ui::note(tr("security.authorities.add_hint")))
                 .child(
                     ui::icon_label_button(
                         Variant::Outline,
@@ -152,18 +152,20 @@ fn judged(
         .children(
             certificates
                 .iter()
-                .map(ui::certificate_facts)
+                .map(|certificate| ui::form().row(ui::certificate_facts(certificate)))
                 .collect::<Vec<_>>(),
         )
         .child(ui::caution(tr("security.authorities.risk")))
         .child(
-            ui::switch_row(
-                "network.check.compared",
-                Some("network.authority.compared_hint"),
-                move || compared.get(),
-                move |on| compared.set(on),
-            )
-            .disabled(work.busy),
+            ui::form().row(
+                ui::switch_row(
+                    "network.check.compared",
+                    Some("network.authority.compared_hint"),
+                    move || compared.get(),
+                    move |on| compared.set(on),
+                )
+                .disabled(work.busy),
+            ),
         )
 }
 
@@ -195,20 +197,21 @@ pub(super) fn keyserver(scope: Scope) -> impl IntoElement {
     super::sheet(
         scope,
         work,
+        ui::FORM_DIALOG_WIDTH,
         tr("security.keyservers.add_title"),
         dismiss,
         move || {
-            view()
-                .gap_4()
-                .child(
+            ui::form()
+                .row(
                     ui::text_field("security.keyservers.url", url)
                         .code()
                         .placeholder("security.keyservers.url_example")
                         .auto_focus()
                         .disabled(work.locks())
-                        .on_submit(add),
+                        .on_submit(add)
+                        .inline(),
                 )
-                .child(select(
+                .row(select(
                     "security.keyservers.protocol",
                     || {
                         [KeyserverProtocol::Vks, KeyserverProtocol::Hkp]
@@ -295,6 +298,7 @@ pub(super) fn directory(scope: Scope) -> impl IntoElement {
     super::sheet(
         scope,
         form.work,
+        ui::FORM_DIALOG_WIDTH,
         tr("security.directories.add_title"),
         move || form.dismiss(),
         move || form.fields().into_element(),
@@ -422,25 +426,55 @@ impl DirectoryForm {
     }
 
     fn fields(self) -> impl IntoElement {
-        let busy = self.work.locks();
         view()
-            .gap_4()
+            .gap_6()
+            .child(ui::form_section(
+                tr("security.directories.group_directory"),
+                self.directory_rows(),
+            ))
+            .child(ui::form_section(
+                tr("security.directories.group_sign_in"),
+                self.sign_in_rows(),
+            ))
             .child(
-                ui::text_field("security.directories.name", self.name)
-                    .optional()
-                    .auto_focus()
-                    .disabled(busy),
+                view()
+                    .gap_2()
+                    .child(
+                        ui::disclosure_button(
+                            tr("security.directories.search"),
+                            tr("security.directories.search_hint"),
+                            move || self.more.get(),
+                        )
+                        .on_press(move || self.more.update(|open| *open = !*open)),
+                    )
+                    .child(when(self.more, move || ui::cross_fade(self.search_rows()))),
             )
-            .child(ui::field_row(
+    }
+
+    fn directory_rows(self) -> ui::Form {
+        let busy = self.work.locks();
+        ui::form()
+            .row(
+                ui::text_field("security.directories.name", self.name)
+                    .placeholder("common.optional")
+                    .auto_focus()
+                    .disabled(busy)
+                    .inline(),
+            )
+            .row(
                 ui::text_field("security.directories.host", self.host)
                     .code()
                     .placeholder("security.directories.host_example")
-                    .disabled(busy),
+                    .disabled(busy)
+                    .inline(),
+            )
+            .row(
                 ui::text_field("security.directories.port", self.port)
                     .placeholder_value(move || usual_port(self.security.get()).to_string())
-                    .disabled(busy),
-            ))
-            .child(select(
+                    .disabled(busy)
+                    .inline(),
+            )
+            .row(select(
                 "security.directories.security",
                 || {
                     [
@@ -455,13 +489,20 @@ impl DirectoryForm {
                 move || Some(self.security.get()),
                 move |security| self.security.set(security),
             ))
-            .child(
+            .row(
                 ui::text_field("security.directories.base", self.base)
                     .code()
                     .placeholder("security.directories.base_example")
-                    .disabled(busy),
+                    .disabled(busy)
+                    .inline(),
             )
-            .child(select(
+    }
+
+    fn sign_in_rows(self) -> ui::Form {
+        let busy = self.work.locks();
+        let password = move || self.sign_in.get() == SignIn::Password;
+        ui::form()
+            .row(select(
                 "security.directories.sign_in",
                 || {
                     [
@@ -479,73 +520,59 @@ impl DirectoryForm {
                     self.sign_in.set(sign_in);
                 },
             ))
-            .child(dynamic(move || {
-                let sign_in = self.sign_in.get();
-                untracked(|| match sign_in {
-                    SignIn::Anonymous => None,
-                    SignIn::Password => Some(
-                        view()
-                            .gap_4()
-                            .child(
-                                ui::text_field("security.directories.dn", self.dn)
-                                    .code()
-                                    .disabled(busy),
+            .row_when(password, move || {
+                ui::text_field("security.directories.dn", self.dn)
+                    .code()
+                    .disabled(busy)
+                    .inline()
+            })
+            .row_when(password, move || {
+                ui::text_field("security.directories.password", self.password)
+                    .masked()
+                    .disabled(busy)
+                    .inline()
+            })
+            .row_when(
+                move || self.sign_in.get() == SignIn::Certificate,
+                move || {
+                    when(
+                        move || !self.certificates().is_empty(),
+                        move || {
+                            select(
+                                "security.directories.certificate",
+                                move || self.certificates(),
+                                move || self.certificate(),
+                                move |id| self.certificate.set(Some(id)),
                             )
-                            .child(
-                                ui::text_field("security.directories.password", self.password)
-                                    .masked()
-                                    .disabled(busy),
-                            )
-                            .into_element(),
-                    ),
-                    SignIn::Certificate => Some(
-                        when(
-                            move || !self.certificates().is_empty(),
-                            move || {
-                                select(
-                                    "security.directories.certificate",
-                                    move || self.certificates(),
-                                    move || self.certificate(),
-                                    move |id| self.certificate.set(Some(id)),
-                                )
-                            },
-                        )
-                        .otherwise(|| ui::note(tr("security.directories.no_certificate")))
-                        .into_element(),
-                    ),
-                })
-            }))
-            .child(
-                ui::disclosure_button(
-                    tr("security.directories.search"),
-                    tr("security.directories.search_hint"),
-                    move || self.more.get(),
-                )
-                .on_press(move || self.more.update(|open| *open = !*open)),
+                        },
+                    )
+                    .otherwise(|| ui::note(tr("security.directories.no_certificate")))
+                },
             )
-            .child(when(self.more, move || {
-                ui::cross_fade(
-                    view()
-                        .gap_4()
-                        .child(
-                            ui::text_field("security.directories.limit", self.limit)
-                                .optional()
-                                .disabled(busy),
-                        )
-                        .child(
-                            ui::text_field("security.directories.filter", self.filter)
-                                .code()
-                                .placeholder("security.directories.filter_example")
-                                .optional()
-                                .disabled(busy),
-                        )
-                        .child(
-                            ui::text_field("security.directories.attributes", self.attributes)
-                                .code()
-                                .optional()
-                                .disabled(busy),
-                        ),
-                )
-            }))
+    }
+
+    fn search_rows(self) -> ui::Form {
+        let busy = self.work.locks();
+        ui::form()
+            .row(
+                ui::text_field("security.directories.limit", self.limit)
+                    .placeholder("common.optional")
+                    .disabled(busy)
+                    .inline(),
+            )
+            .row(
+                ui::text_field("security.directories.filter", self.filter)
+                    .code()
+                    .placeholder("security.directories.filter_example")
+                    .disabled(busy)
+                    .inline(),
+            )
+            .row(
+                ui::text_field("security.directories.attributes", self.attributes)
+                    .code()
+                    .placeholder("common.optional")
+                    .disabled(busy)
+                    .inline(),
+            )
     }
 }

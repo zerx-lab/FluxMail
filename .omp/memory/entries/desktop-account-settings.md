@@ -1,9 +1,9 @@
 ---
 id: desktop-account-settings
 kind: preference
-summary: 桌面活动栏上下分组，导航靠上，外观与设置贴底；账户放活动栏(首项全部邮箱，多则折叠)，标题栏无账户选择器；添加账户自动发现并一次配齐；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权
-anchors: [src/pages/workbench.rs, src/ui/workbench.rs, src/pages/mail.rs, src/pages/accounts.rs, src/pages/accounts/identities.rs, src/ui/notifications.rs]
-verified: 2026-12-19
+summary: 桌面活动栏上下分组，导航靠上，外观与设置贴底；账户放活动栏(首项全部邮箱，多则折叠)，标题栏无账户选择器；添加账户自动发现并一次配齐；账户与签名设置参照网易邮箱大师，OAuth 失效就地重新授权；设置与选项弹窗用分组表单行，选择框常驻边框，不写防御性长说明
+anchors: [src/ui/form.rs, src/pages/workbench.rs, src/ui/workbench.rs, src/pages/mail.rs, src/pages/accounts.rs, src/pages/accounts/identities.rs, src/ui/notifications.rs]
+verified: 2026-12-27
 ---
 桌面活动栏按使用频率上下分组：写信和导航在上方，主题切换、外观与设置在下方。窗口变高时不要让两组挤在顶部。
 账户在活动栏导航下方逐个列出，首项“全部邮箱”为默认范围；账户多时折叠。标题栏不放账户选择器，也不放 AI 按钮。
@@ -12,3 +12,4 @@ verified: 2026-12-19
 用户希望桌面端沿用网易邮箱大师的邮箱选择、详情标签和签名预览交互。
 同步失败时直接提供针对当前邮箱的修复动作，避免要求用户删除账户重加。
 参考网易《邮箱大师桌面端使用手册》邮箱管理一节的配图。
+设置页与带选项的弹窗：用户嫌无边框的下拉看不出可点、标签在上控件在下的堆叠布局不友好、罗列“包含/不包含”的说明过度防御。统一用 `ui::form`(标签在前、控件在行尾、控件等宽)，选择框常驻边框，说明最多一句，只留用户会选错、丢数据、隐私与安全后果。

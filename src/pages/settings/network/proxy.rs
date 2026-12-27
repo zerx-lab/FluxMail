@@ -27,14 +27,6 @@ impl Way {
             (ProxyMode::Manual, Some(_)) => Self::Custom,
         }
     }
-
-    fn explanation(self) -> &'static str {
-        match self {
-            Self::System => "network.proxy.system_hint",
-            Self::Direct => "network.proxy.direct_hint",
-            Self::Custom => "network.proxy.custom_hint",
-        }
-    }
 }
 
 /// The destinations in a typed list, one per line or separated by commas.
@@ -136,11 +128,10 @@ pub(super) fn section(store: Store, nav: Nav) -> impl IntoElement {
     };
     let can_save = move || !task.busy() && (dirty.get() || active.get() != Way::Custom);
 
-    ui::section(
-        tr("network.proxy.title"),
-        view()
-            .gap_4()
-            .child(
+    view()
+        .gap_3()
+        .child(
+            ui::form().row(
                 ui::choice(
                     "network.proxy.title",
                     vec![
@@ -152,56 +143,49 @@ pub(super) fn section(store: Store, nav: Nav) -> impl IntoElement {
                     choose,
                 )
                 .disabled(move || task.busy())
-                .stacked(),
-            )
-            .child(ui::note(move || {
-                SharedString::from(nsh_core::t!(way.get().explanation()))
-            }))
-            .child(when(
-                move || way.get() == Way::System,
-                move || system::status(store, move || choose(Way::Custom)),
-            ))
-            .child(when(
-                move || way.get() == Way::Custom,
-                move || {
-                    ui::cross_fade(
-                        view()
-                            .gap_4()
-                            .child(draft.fields(move || task.busy(), save))
-                            .child(
-                                view()
-                                    .gap_1()
-                                    .child(
-                                        ui::text_field("network.proxy.bypass", bypass)
-                                            .code()
-                                            .optional()
-                                            .multiline()
-                                            .disabled(move || task.busy()),
-                                    )
-                                    .child(ui::note(tr("network.proxy.bypass_hint"))),
-                            ),
-                    )
-                },
-            ))
-            .child(task.error_line())
-            .child(when(
-                move || way.get() == Way::Custom,
-                move || {
-                    view().flex_row().justify_end().child(
-                        ui::button(Variant::Primary, move || {
-                            if active.get() == Way::Custom {
-                                nsh_core::t!("network.proxy.save")
-                            } else {
-                                nsh_core::t!("network.proxy.use")
-                            }
-                        })
-                        .busy(move || task.busy())
-                        .disabled(move || !can_save())
-                        .on_press(save),
-                    )
-                },
-            )),
-    )
+                .stacked()
+                .row(),
+            ),
+        )
+        .child(when(
+            move || way.get() == Way::System,
+            move || system::status(store, move || choose(Way::Custom)),
+        ))
+        .child(when(
+            move || way.get() == Way::Custom,
+            move || {
+                ui::cross_fade(
+                    draft
+                        .form(move || task.busy(), save)
+                        .row(
+                            ui::text_field("network.proxy.bypass", bypass)
+                                .code()
+                                .optional()
+                                .multiline()
+                                .disabled(move || task.busy()),
+                        )
+                        .footer(tr("network.proxy.bypass_hint")),
+                )
+            },
+        ))
+        .child(task.error_line())
+        .child(when(
+            move || way.get() == Way::Custom,
+            move || {
+                view().flex_row().justify_end().child(
+                    ui::button(Variant::Primary, move || {
+                        if active.get() == Way::Custom {
+                            nsh_core::t!("network.proxy.save")
+                        } else {
+                            nsh_core::t!("network.proxy.use")
+                        }
+                    })
+                    .busy(move || task.busy())
+                    .disabled(move || !can_save())
+                    .on_press(save),
+                )
+            },
+        ))
 }
 
 /// Leaving the page with edits asks first.

@@ -41,7 +41,7 @@ const PASTED: &str = "label:Page address";
 const USE_CODE: &str = "role:button[Sign in on another device]";
 const USE_BROWSER: &str = "role:button[Use the browser on this device]";
 const NEW_CODE: &str = "role:button[Get a new code]";
-const EXPIRED: &str = "The code expired before the sign-in was finished. Get a new code, or sign in with the browser on this device.";
+const EXPIRED: &str = "The code expired before you signed in.";
 const GONE: Duration = Duration::from_secs(5);
 
 /// Behaves as the engine does: every change is announced to every
@@ -622,7 +622,7 @@ fn setting_up_by_hand_opens_the_server_fields() {
     app.wait_for("role:button[Set up servers manually]")
         .unwrap();
     app.press("role:button[Set up servers manually]").unwrap();
-    app.wait_for("Enter or check the settings from your mail provider, then enter your password.")
+    app.wait_for("Check your provider’s settings, then enter your password.")
         .unwrap();
     app.wait_for("label:Incoming host").unwrap();
     assert_eq!(

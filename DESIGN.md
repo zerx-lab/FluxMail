@@ -89,6 +89,8 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 | 主窗口最小尺寸 | 900 × 560pt | 活动栏 + 侧边栏 + 邮件列表 + 阅读栏都放得下;之后按上次的大小、位置与模式打开 |
 | 分栏初始宽度 `SIDEBAR_WIDTH` / `LIST_WIDTH` | 248pt / 380pt | 桌面侧边栏、列表、阅读栏分别至少留 168pt、248pt、292pt。侧边栏宽度由邮件、日历、联系人和设置共用。拖动后记住，缩小窗口只临时收窄，放大后恢复 |
 | 对话框 `DIALOG_WIDTH` / `PALETTE_WIDTH` | 440pt / 560pt | 添加账户对话框；命令面板列表达到 `PALETTE_LIST_HEIGHT` 388pt 后滚动 |
+| 选项对话框 `FORM_DIALOG_WIDTH` | 560pt | 装有设置行的对话框(导出邮件、清理规则等)，标签与控件排得下一行 |
+| 表单控件 `SELECT_WIDTH` / 行高 `form_row_height` | 240pt / 44pt | 同一卡片里的选择框与输入框等宽，左右边缘对齐；手机上行高随触控尺寸增大 |
 | 通知最大宽度 | 400pt | 桌面右下角，窄屏收至安全区内两侧各 16pt |
 | 分栏页头 `PANE_HEADER_HEIGHT` | 最小 56pt | 邮件列表与阅读工具栏对齐，工具组可换行 |
 | 邮件行 `MESSAGE_ROW_HEIGHT` | 桌面最小 88pt | 三栏布局，虚拟列表初始估高与行高共用一个值 |
@@ -146,15 +148,17 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 | `avatar(name)` | 账户头像:有图用图,否则名字首字母放在 `primary` 淡底圆上;对屏幕阅读器隐藏 |
 | `text_field(label_key, value)` / `field_row(main, aside)` | 可见标签在上,受控输入;`.optional()`、`.placeholder(key)`、`.email()`(邮箱键盘、不自动大写 / 纠正)、`.on_edit()`、`.on_submit()`。输入框的无障碍名称就是标签。`field_row` 把两个输入框排成一行:主输入框占满,短值(端口)守 `SHORT_FIELD_WIDTH` 112pt 的行尾列 |
 | `caption(text)` | 一组控件的可见标签(与 `text_field` 的标签同款) |
+| `form()` / `form_section(title, form)` / `setting(label)` | 设置页与选项对话框的统一布局(`src/ui/form.rs`)：一张卡片，每行标签在前、控件在行尾，行间一条细线。`.row`、`.row_when`(随状态出现，连同细线)、`.press_row`(整行可按)、`.overlay`(行打开的对话框)、`.footer`(卡片下一行说明)；`setting` 有 `.hint`、`.control`(原宽)、`.field`(统一宽度的选择框或输入框)、`.stacked`(控件放到标签下占满整行，用于多行文字)。放不下时控件换到标签下方。卡片不套卡片 |
+| `select(label_key, options, get, set)` / `dropdown_field_trigger(..)` | 选择框：常驻边框、`card` 底、行尾双向箭头，悬停与展开有底色和 `ring` 边框，不靠悬停才看得出可点。固定选项用 `select`，动态列表用 `menu(dropdown_field_trigger(..))`。写信页头的发件人用无框的 `header_field_trigger`，与同列字段一致 |
 | `inline_error(message)` | 控件下方的错误句,`role=Alert`,上浮 4pt 淡入 |
 | `list` / `list_row` / `list_status` | 账户共用一个圆角卡片表面；每行分为顶部身份区（服务商图标、名称/地址靠左，同步状态靠右）与底部整宽操作栏（同步间隔与服务器设置靠左，移除按钮靠右）；相邻两行之间绘制内缩分隔线。 |
 | `empty_state` / `loading_state` / `loading_banner` / `error_state` / `note` | 空、居中加载(`busy`,柔底圆盘 + 旋转弧 + 柔和扩散光圈)、行内紧凑加载条、失败(`destructive` 警示字形、标题 `Alert`、说明、恢复按钮);`note` 说明某功能为何不提供 |
 | 错误通知 | 应用窗口和当前对话框共用通知队列。桌面右下角，手机在键盘与安全区上方。一次显示一条，按到达顺序查看，但用户操作的结果排在后台同步错误之前，被越过的通知随后仍会显示；关闭按钮可用键盘操作，通知由屏幕阅读器播报，不主动移动焦点。通知不占用 Escape:它不持有焦点，Escape 留给正在使用的命令面板、对话框与搜索框。结果在别处看不到的任务(如保存附件)完成后在同一位置提示 4 秒，新提示取代旧提示。 |
 | `confirm_destructive(title, consequence, action)` | 平台 AlertDialog:取消 + 破坏性动作;只有该动作返回 `true` |
-| `choice(label_key, options, selected, on_select)` / `option(value, key).swatch(color)` | 分段单选：`radio_group`，一个 Tab 停靠点，方向键移动并选中。选中项用 `card` 底和细边，切换时不改变宽度，可带色块。`.disabled()` 整组禁用 |
+| `choice(label_key, options, selected, on_select)` / `option(value, key).swatch(color)` | 分段单选：`radio_group`，一个 Tab 停靠点，方向键移动并选中。选中项用 `card` 底和细边，切换时不改变宽度，可带色块。`.disabled()` 整组禁用，`.row()` 变成表单行。2–4 个短选项用它，更多或较长的用 `select` |
 | `switch_row(label, hint, checked, on_change)` | 整行可按的开关:标签 + 可选说明在前,开关在行尾;无障碍名称只用标签,说明作为 hint |
-| `slider_row(label, (min, max, step), value, shown, on_change)` | 标签与当前值在上、滑杆在下;方向键步进,Page Up / Down 大步,Home / End 到两端。`.disabled()` |
-| `page(title).back(..).fill(..)` / `.overlay(..)` / `reading_column(content)` / `section(title, content)` | 叠在导航栈上的页面(`.fill`:`nav_page` 外壳,iOS / Android 用系统页头,桌面与 Web 用应用页头,含返回)与平板整窗浮层(`.overlay`:无导航栈,应用自己的标题与返回按钮);页面与系统页头同用 `background`(不沿用系统的页面底色,iOS 深色下那是纯黑);`reading_column` 居中滚动栏,分区标题为 `role=header` |
+| `slider_row(label, (min, max, step), value, shown, on_change)` | 桌面上标签、当前值与滑杆同一行,触屏上滑杆在下;方向键步进,Page Up / Down 大步,Home / End 到两端。`.disabled()` |
+| `page(title).back(..).fill(..)` / `.overlay(..)` / `reading_column(content)` / `section(title, content)` | 叠在导航栈上的页面(`.fill`:`nav_page` 外壳,iOS / Android 用系统页头,桌面与 Web 用应用页头,含返回)与平板整窗浮层(`.overlay`:无导航栈,应用自己的标题与返回按钮);页面与系统页头同用 `background`(不沿用系统的页面底色,iOS 深色下那是纯黑);`reading_column` 居中滚动栏,分区标题为 `role=header`,放在卡片外;`section` 装列表、编辑器等自由内容,选项用 `form_section` |
 | `columns` | 桌面可收起侧栏，拖动边缘或聚焦边缘后按左右键调宽，重新展开时恢复。侧栏画右边线，阅读栏画左边线，拖动手柄悬停才显现。其他平台使用 `split_view`，紧凑宽度一次显示一栏 |
 | `pane(surface, title)` | 侧栏用分组标题。内容栏标题与范围上下排列，工具靠末端，搜索与筛选下方一条分隔线。阅读栏使用实色。平板由系统导航栈显示标题和返回，栏内不重复；手机见 `phone` |
 | `phone`(`src/ui/phone.rs`) | 手机外壳的部件：顶栏、大标题、底部标签栏、操作栏、写信圆钮、邮箱抽屉和账户条。iOS 用系统导航栏、系统标签栏和系统菜单(`NativeBar`、`native_tab_bar`)，内容从栏下滚过(`under_bars`)；Android 由应用绘制，触控区至少 48dp。横屏时背景铺到屏幕两侧，内容与控件留在左右安全区内(`clear_sides`，每屏只加一次) |
@@ -262,7 +266,7 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
   通讯录列表旁直接显示联系人卡片;它盖住整窗时 `over.covering()` 才为真并隐藏其下邮件。
   设置页先列出分区(`ui::group` 卡片里的 `ui::nav_row`,带图标与右箭头),点分区再推入该分区自己的页面(标题为分区名),返回回到分区列表;
   侧边栏的 `Settings` 打开分区列表(`nav.open_settings_home`),指定分区的入口(欢迎页外观、账户重新授权、命令与 `Ctrl+,`)直接推到该分区页,下面垫着分区列表。
-  分区内容按平台分组设置样式:`ui::section` 的标题以弱化小字放在卡片外,单独的开关用 `ui::panel` 装进同样的卡片;设置里的单选(主题、强调色、语言、翻译服务与目标语言)
+  分区内容按平台分组设置样式:`ui::section` 与 `ui::form_section` 的标题以弱化小字放在卡片外,单独的开关也是 `ui::form` 的一行;设置里的单选(主题、强调色、语言)
   用 `Choice::stacked` 每项一整行、选中项右侧打勾。账户分区每个账户一张卡片:头部是标志、名称、地址与同步状态(需要时附重新授权 / 重试),
   下面是同步间隔(菜单)、服务器设置、身份与签名的整行入口,最后是红色的移除;添加账户是卡片外单独一行。
   放置随窗口尺寸类别(`OverPages.wide`)变化;跨放置移动会重建页面内容,跨放置保留的是上下文与导航状态(通讯录的 `Book` 目录/选择、设置分区、扩展工作区),
@@ -546,6 +550,7 @@ macOS 打开“降低透明度”时临时使用不透明窗口，关闭后恢�
   状态按邮件 id 保存，不放在行里；动作失败时行回到原位。桌面没有滑动，设置里也不列出，同样的动作在右键菜单与快捷键里。
 - **阅读栏提示**(`mail_reader/stack.rs`):一次只展开最要紧的一条，其余收在「另有 N 条提示」后。这一行是单行紧凑按钮(`compact_disclosure_button`)，展开的提示排在它下方，收起前不换位置。被拦截的远程内容不进这一栈，由右上角的浮动标记处理；允许显示后焦点移到正文。回答一条后焦点移到下一条，没有时移到正文。
   可疑发件人说明原因，不在卡片里提供屏蔽：地址可能是伪造的，屏蔽会误伤真正的主人。可疑或钓鱼邮件里的网页链接都先确认再打开。发件人检查未完成时点击的链接短暂等待结果，仍未完成则说明原因并询问；检查无法进行时照常打开。`tel:` 链接一律先显示号码再拨打。举报前显示收件地址；邮件自带的投诉地址只在发件人检查通过后预填；检查未完成、无法进行，或邮件可疑、钓鱼时，须由用户选用。
+- **设置文案**:标签说清楚就不加说明。只在用户可能选错时写一句，外加数据丢失、隐私、安全后果与出错后的解决办法；不罗列例外，不重复标签。
 - **设置分区**:收件处理、安全、网络、数据。危险或不可撤回的步骤先确认并写明后果；中途停止时说明已完成的部分与停止原因。
   设置码只显示一次，离开前确认已抄下。无法确认的结果如实写「无法确认」，不写成功。
 

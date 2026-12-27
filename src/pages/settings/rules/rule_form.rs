@@ -6,6 +6,7 @@ mod conditions;
 use std::rc::Rc;
 
 use fluxmail_proto::{Rule, RuleAction, RuleCondition};
+use nsh_base::theme;
 use nsh_core::{element::linked_signal, prelude::*};
 
 use super::{EditorScope, filters::RuleSupport};
@@ -211,7 +212,7 @@ pub(super) fn editor(
     let modal = move || {
         ui::modal(
             tr("rules.editor"),
-            ui::DIALOG_WIDTH,
+            ui::FORM_DIALOG_WIDTH,
             ModalPlacement::Adaptive,
             dismiss,
             view()
@@ -225,88 +226,123 @@ pub(super) fn editor(
                 .child(
                     scroll().flex_1().min_h(px(0.0)).child(
                         ui::dialog_body()
-                            .gap_5()
+                            .gap_6()
                             .child((support != RuleSupport::Gmail).then(|| {
                                 let commit = Rc::clone(&commit);
-                                ui::text_field("rules.name", name)
-                                    .auto_focus()
-                                    .on_submit(move || commit())
+                                ui::form().row(
+                                    ui::text_field("rules.name", name)
+                                        .inline()
+                                        .auto_focus()
+                                        .on_submit(move || commit()),
+                                )
                             }))
-                            .child(ui::section(
-                                tr("rules.conditions"),
-                                view()
-                                    .gap_3()
-                                    .child((support != RuleSupport::Gmail).then(|| {
-                                        super::pick_option(
-                                            "rules.match",
-                                            all,
-                                            [(true, "rules.all"), (false, "rules.any")],
-                                        )
-                                    }))
-                                    .child(when(
-                                        move || conditions.with(Vec::is_empty),
-                                        || ui::note(tr("rules.every_message")),
-                                    ))
-                                    .child(each(conditions, conditions::Line::key, {
-                                        let commit = Rc::clone(&commit);
-                                        move |entry, _| {
-                                            let line = entry.get_untracked();
-                                            let submit = Rc::clone(&commit);
-                                            conditions::row(line, support, submit, move || {
-                                                conditions.update(|lines| {
-                                                    lines.retain(|item| item.key() != line.key())
-                                                })
-                                            })
-                                        }
-                                    }))
-                                    .child(
-                                        ui::button(Variant::Outline, tr("rules.add_condition"))
-                                            .self_start()
-                                            .on_press(move || {
-                                                let line = owner.run(|| {
-                                                    conditions::Line::new(
-                                                        key(),
-                                                        conditions::blank(),
+                            .child(ui::form_section(tr("rules.conditions"), {
+                                let mut form = ui::form();
+                                if support != RuleSupport::Gmail {
+                                    form = form.row(super::pick_option(
+                                        "rules.match",
+                                        all,
+                                        [(true, "rules.all"), (false, "rules.any")],
+                                    ));
+                                }
+                                form.row(
+                                    view()
+                                        .gap_2()
+                                        .child(when(
+                                            move || conditions.with(Vec::is_empty),
+                                            || ui::note(tr("rules.every_message")),
+                                        ))
+                                        .child(view().child(each(
+                                            conditions,
+                                            conditions::Line::key,
+                                            {
+                                                let commit = Rc::clone(&commit);
+                                                move |entry, index| {
+                                                    let line = entry.get_untracked();
+                                                    let submit = Rc::clone(&commit);
+                                                    line_block(
+                                                        index,
+                                                        conditions::row(
+                                                            line,
+                                                            support,
+                                                            submit,
+                                                            move || {
+                                                                conditions.update(|lines| {
+                                                                    lines.retain(|item| {
+                                                                        item.key() != line.key()
+                                                                    })
+                                                                })
+                                                            },
+                                                        ),
                                                     )
-                                                });
-                                                conditions.update(|lines| lines.push(line));
-                                            }),
-                                    ),
-                            ))
-                            .child(ui::section(
+                                                }
+                                            },
+                                        )))
+                                        .child(
+                                            ui::button(Variant::Outline, tr("rules.add_condition"))
+                                                .self_start()
+                                                .on_press(move || {
+                                                    let line = owner.run(|| {
+                                                        conditions::Line::new(
+                                                            key(),
+                                                            conditions::blank(),
+                                                        )
+                                                    });
+                                                    conditions.update(|lines| lines.push(line));
+                                                }),
+                                        ),
+                                )
+                            }))
+                            .child(ui::form_section(
                                 tr("rules.actions"),
-                                view()
-                                    .gap_3()
-                                    .child(each(actions, actions::Line::key, {
-                                        let commit = Rc::clone(&commit);
-                                        move |entry, _| {
-                                            let line = entry.get_untracked();
-                                            let submit = Rc::clone(&commit);
-                                            actions::row(line, scope, support, submit, move || {
-                                                actions.update(|lines| {
-                                                    lines.retain(|item| item.key() != line.key())
-                                                })
-                                            })
-                                        }
-                                    }))
-                                    .child(
-                                        ui::button(Variant::Outline, tr("rules.add_action"))
-                                            .self_start()
-                                            .on_press(move || {
-                                                let line = owner.run(|| {
-                                                    actions::Line::new(key(), RuleAction::MarkRead)
-                                                });
-                                                actions.update(|lines| lines.push(line));
-                                            }),
-                                    ),
+                                ui::form().row(
+                                    view()
+                                        .gap_2()
+                                        .child(view().child(each(actions, actions::Line::key, {
+                                            let commit = Rc::clone(&commit);
+                                            move |entry, index| {
+                                                let line = entry.get_untracked();
+                                                let submit = Rc::clone(&commit);
+                                                line_block(
+                                                    index,
+                                                    actions::row(
+                                                        line,
+                                                        scope,
+                                                        support,
+                                                        submit,
+                                                        move || {
+                                                            actions.update(|lines| {
+                                                                lines.retain(|item| {
+                                                                    item.key() != line.key()
+                                                                })
+                                                            })
+                                                        },
+                                                    ),
+                                                )
+                                            }
+                                        })))
+                                        .child(
+                                            ui::button(Variant::Outline, tr("rules.add_action"))
+                                                .self_start()
+                                                .on_press(move || {
+                                                    let line = owner.run(|| {
+                                                        actions::Line::new(
+                                                            key(),
+                                                            RuleAction::MarkRead,
+                                                        )
+                                                    });
+                                                    actions.update(|lines| lines.push(line));
+                                                }),
+                                        ),
+                                ),
                             ))
                             .child((support != RuleSupport::Gmail).then(|| {
-                                ui::switch_row(
+                                ui::form().row(ui::switch_row(
                                     "rules.stop",
                                     None,
                                     move || stop.get(),
                                     move |next| stop.set(next),
-                                )
+                                ))
                             })),
                     ),
                 )
@@ -345,6 +381,21 @@ pub(super) fn editor(
         move || !scope.nav.has_account_rail() || scope.nav.active() == Tab::Settings,
         modal,
     )
+}
+
+/// One condition or action among its neighbours, a hairline setting it off.
+fn line_block(index: ReadSignal<usize>, line: impl IntoElement) -> impl IntoElement {
+    view()
+        .py_2()
+        .style_when(
+            move || index.get() > 0,
+            |style| {
+                style
+                    .border_t(ui::HAIRLINE)
+                    .border_color(move || theme().border)
+            },
+        )
+        .child(line)
 }
 
 fn match_label(how: fluxmail_proto::MatchKind) -> &'static str {

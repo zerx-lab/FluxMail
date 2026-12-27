@@ -970,8 +970,7 @@ fn a_server_without_the_features_offers_only_signing() -> Outcome {
 #[test]
 fn features_are_asked_again_once_folders_arrive_or_the_server_changes() -> Outcome {
     const SHARING: &str = "role:menuitem[Folder sharing]";
-    const LATER: &str =
-        "Whether folders can be shared shows once this account’s folders have loaded.";
+    const LATER: &str = "Folder sharing shows once this account’s folders have loaded.";
     let mut app = start(Root::of::<FolderlessServer>(), true);
     app.wait_for(TOOLS)?;
     app.press(TOOLS)?;
@@ -999,7 +998,7 @@ const SOURCE: &str = "id:sieve-editor >> label:Script";
 const SAVE: &str = "role:button[Check and save]";
 const DELETE: &str = "role:button[Delete script]";
 const RUN: &str = "role:switch[Run this script]";
-const BLOCKS_RULES: &str = "FluxMail can’t read the running script as rules, so rules and automatic replies can’t be changed in FluxMail while it runs.";
+const BLOCKS_RULES: &str = "Rules and auto-replies can’t be edited while this script runs.";
 
 /// How often the server was asked for `entry`.
 fn times(app: &mut Headless, entry: &str) -> Result<usize, String> {
@@ -1275,8 +1274,7 @@ fn open_person(app: &mut Headless, row: &str) -> Outcome {
 
 #[test]
 fn rights_without_a_name_here_are_told_and_kept() -> Outcome {
-    const UNKNOWN: &str =
-        "This person also has rights FluxMail doesn’t know: 0. They stay as they are.";
+    const UNKNOWN: &str = "Other rights, kept as they are: 0.";
     let mut app = start(Root::of::<FullServer>(), true);
     open_tool(&mut app, "Folder sharing")?;
     open_person(&mut app, "bob · Can view")?;
@@ -1291,7 +1289,7 @@ fn rights_without_a_name_here_are_told_and_kept() -> Outcome {
 
 #[test]
 fn someone_with_only_rights_without_a_letter_is_listed_and_told() -> Outcome {
-    const UNKNOWN: &str = "This person also has rights FluxMail doesn’t know: mayRename, x:pin. They stay as they are.";
+    const UNKNOWN: &str = "Other rights, kept as they are: mayRename, x:pin.";
     let mut app = start(Root::of::<FullServer>(), true);
     app.wait_for(TOOLS)?;
     send(&mut app, "others-unnamed")?;
@@ -1481,7 +1479,7 @@ fn a_limit_is_lifted_or_used_up_only_once_agreed_and_can_be_set_again() -> Outco
     let mut app = start(Root::of::<FullServer>(), false);
     tap_tool(&mut app, "Storage limits")?;
     app.wait_for(STORAGE)?;
-    app.wait_for("The server also limits: X-FILES 4/70. These limits stay as they are.")?;
+    app.wait_for("Also limited by the server: X-FILES 4/70.")?;
     // 5 MB are used.
     retype(&mut app, STORAGE, "4")?;
     answer(&mut app, "Cancel");
@@ -1528,8 +1526,8 @@ fn a_signing_key_is_set_up_copied_replaced_and_deleted() -> Outcome {
     )?;
 
     app.press(REPLACE)?;
-    app.wait_for("role:radio[Use a key you have]")?;
-    app.press("role:radio[Use a key you have]")?;
+    app.wait_for("role:radio[Existing key]")?;
+    app.press("role:radio[Existing key]")?;
     app.wait_for("label:Private key")?;
     app.press(REPLACE)?;
     app.wait_for("Paste the private key first.")?;
@@ -1583,10 +1581,10 @@ fn another_mailbox_is_only_opened_once_agreed_and_with_nothing_waiting() -> Outc
     app.answer_dialogs_myself();
     app.press(SAVE)?;
     let asked = asked(&mut app)?;
-    if !asked.contains("downloads the mailbox you chose") {
+    if !asked.contains("with the chosen mailbox") {
         return Err(format!("does not say what happens: {asked}"));
     }
-    if asked.contains("may send them on time") {
+    if asked.contains("may send them") {
         return Err(format!("warns of mail nobody holds: {asked}"));
     }
     app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
@@ -1663,7 +1661,7 @@ fn mail_the_server_of_a_gone_mailbox_holds_is_named_before_it_is_dropped() -> Ou
     app.answer_dialogs_myself();
     app.press(SAVE)?;
     let question = asked(&mut app)?;
-    for told in ["may send them on time", "Quarterly report"] {
+    for told in ["may send them", "Quarterly report"] {
         if !question.contains(told) {
             return Err(format!("does not say {told:?}: {question}"));
         }
@@ -1694,7 +1692,7 @@ fn a_dkim_record_is_looked_up_until_it_is_in_place() -> Outcome {
         "text:/^The record can’t be found yet/",
         "text:/^There is a record under this name, but/",
         ALERT,
-        "The record is in place. Receivers can verify your signature.",
+        "The record is in place; receivers can verify your signature.",
     ] {
         app.wait_for(CHECK)?;
         app.press(CHECK)?;
@@ -1706,7 +1704,7 @@ fn a_dkim_record_is_looked_up_until_it_is_in_place() -> Outcome {
 #[test]
 fn a_pasted_private_key_is_only_lost_once_agreed_and_not_kept() -> Outcome {
     const REPLACE: &str = "role:button[Replace key]";
-    const IMPORT: &str = "role:radio[Use a key you have]";
+    const IMPORT: &str = "role:radio[Existing key]";
     const KEY: &str = "label:Private key";
     const CANCEL: &str = "role:button[Cancel]";
     let mut app = start(Root::of::<FullServer>(), true);
@@ -1719,7 +1717,7 @@ fn a_pasted_private_key_is_only_lost_once_agreed_and_not_kept() -> Outcome {
     app.press(IMPORT)?;
     app.type_text(KEY, "PEM")?;
 
-    app.press("role:radio[/^Create an RSA key/]")?;
+    app.press("role:radio[RSA]")?;
     app.wait_for_gone(KEY, GONE)?;
     app.press(IMPORT)?;
     app.wait_for(KEY)?;

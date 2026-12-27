@@ -30,7 +30,7 @@ use tempfile::tempdir;
 const ADA: &str = "ada@example.org";
 const GRACE: &str = "grace@example.org";
 const BACK_UP: &str = "role:button[Back up…]";
-const RESTORE_FROM: &str = "role:button[Restore from backup…]";
+const RESTORE_FROM: &str = "role:button[Choose file…]";
 const RESTORE: &str = "role:button[Restore]";
 const EXPORT: &str = "role:button[Export…]";
 const IMPORT_FILES: &str = "role:button[Import files…]";
@@ -38,7 +38,7 @@ const IMPORT_MAILDIR: &str = "role:button[Import Maildir…]";
 /// The page's folder field, or the one of the dialog over it.
 const FOLDER: &str = "role:button[Folder] >> nth=0";
 const DISMISS: &str = "role:button[Dismiss]";
-const ADD_RULE: &str = "role:button[Add cleanup rule…]";
+const ADD_RULE: &str = "role:button[Add rule…]";
 const TURN_ON: &str = "role:button[Turn on…]";
 const DAYS: &str = "label:Older than (days)";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -335,10 +335,7 @@ fn a_backup_is_saved_shown_and_restored_after_a_preview() {
     let mut app = open(other.path());
     app.on_open_dialog(vec![file]).unwrap();
     app.press(RESTORE_FROM).unwrap();
-    wait_for(
-        &mut app,
-        "Will be added. You sign in again after the restore.",
-    );
+    wait_for(&mut app, "Will be added; sign in afterwards");
     app.press("role:button[Cancel]").unwrap();
     app.wait_for_gone(RESTORE, TIMEOUT).unwrap();
     assert_eq!(storage(other.path()).accounts().unwrap().len(), 1);
@@ -761,8 +758,6 @@ fn cleanup_is_confirmed_applied_changed_and_turned_off() {
     let dir = tempdir().unwrap();
     let folders = seed(dir.path());
     let mut app = open(dir.path());
-    app.wait_for("No folder is cleaned up automatically.")
-        .unwrap();
     app.press(ADD_RULE).unwrap();
     assert!(!app.screen().enabled(TURN_ON).unwrap());
     choose_folder(&mut app, "Receipts");
@@ -825,7 +820,8 @@ fn cleanup_is_confirmed_applied_changed_and_turned_off() {
 
     app.press("role:button[Turn off cleanup of Receipts]")
         .unwrap();
-    wait_for(&mut app, "No folder is cleaned up automatically.");
+    app.wait_for_gone("Delete permanently after 30 days", TIMEOUT)
+        .unwrap();
     assert_eq!(storage(dir.path()).retention_policies().unwrap(), []);
 }
 
@@ -879,13 +875,13 @@ fn cleanup_names_and_uses_the_archive_folder_the_person_chose() {
     app.type_text(DAYS, "1").unwrap();
     app.press("role:radio[Archive]").unwrap();
     app.wait_for(
-        "Matching mail moves to “Receipts”, now and as more of it gets old. You can move it back at any time.",
+        "Moves matching mail to “Receipts” now and as it comes due. You can move it back.",
     )
     .unwrap();
     wait_for(&mut app, "Messages that match right now: 1");
     app.on_dialog(|dialog| {
         let message = dialog.message.as_deref().unwrap();
-        assert!(message.contains("moves to “Receipts”"), "{message}");
+        assert!(message.contains("to “Receipts”"), "{message}");
         DialogAnswer::Press("Turn on cleanup".to_owned())
     });
     app.press(TURN_ON).unwrap();
@@ -971,8 +967,7 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
     assert!(!app.screen().matches(BACK_UP).unwrap());
     assert!(!app.screen().matches(EXPORT).unwrap());
     assert!(!app.screen().matches(IMPORT_MAILDIR).unwrap());
-    app.wait_for("This device can’t save files from FluxMail. Export mail on a computer.")
-        .unwrap();
+    app.wait_for("Export mail on a computer.").unwrap();
 
     choose_folder(&mut app, "Receipts");
     let copy = write(files.path(), "picked.mbox", MBOX);

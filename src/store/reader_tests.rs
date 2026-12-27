@@ -530,8 +530,7 @@ fn a_missing_translation_service_gets_no_replacement() {
     app.send_host_event("translator", json!("ext.gone"))
         .unwrap();
     translate(&mut app);
-    app.wait_for("text:/The chosen translation service isn’t available/")
-        .unwrap();
+    app.wait_for("text:/This service isn’t available/").unwrap();
     linger(&mut app);
     assert!(app.shows(FIRST_TEXT));
     assert!(!app.shows(&translated(FIRST_TEXT)));

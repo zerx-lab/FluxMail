@@ -854,14 +854,12 @@ fn settings_change_who_gets_in_and_a_desktop_lists_no_swipes() -> Result<(), Str
         open_db(dir.path()).sender_policies().unwrap().screening
     })?;
 
-    app.wait_for(
-        "Still learning: 0 spam and 0 normal messages so far. It acts once it knows 20 of each.",
-    )?;
+    app.wait_for("Learning: 0/20 spam, 0/20 good messages")?;
     app.press("role:switch[Filter arriving mail for owner@example.org]")?;
     absent(&app, SHORT_RIGHT)
 }
 
-const SHORT_RIGHT: &str = "role:button[Short swipe right: Mark read or unread]";
+const SHORT_RIGHT: &str = "role:button[Short swipe right, Mark read or unread]";
 
 #[test]
 fn a_phones_settings_change_what_swipes_do() -> Result<(), String> {
@@ -874,7 +872,7 @@ fn a_phones_settings_change_what_swipes_do() -> Result<(), String> {
     app.wait_for(SHORT_RIGHT)?;
     app.press(SHORT_RIGHT)?;
     app.press("role:menuitemradio[Set aside]")?;
-    app.wait_for("role:button[Short swipe right: Set aside]")?;
+    app.wait_for("role:button[Short swipe right, Set aside]")?;
     Ok(())
 }
 

@@ -62,6 +62,7 @@ mod date_time;
 mod dialog;
 mod dynamic_island;
 mod field;
+mod form;
 mod glass;
 mod glide;
 mod icon;
@@ -124,7 +125,7 @@ pub(crate) use certificate::{
     caution, certificate_button, certificate_facts, common_name, discovered_certificate,
     fingerprint,
 };
-pub(crate) use choice::{choice, option, option_label};
+pub(crate) use choice::{choice, option, option_label, select};
 pub(crate) use columns::{
     desktop_columns, desktop_mail_columns, list_beside_detail, tablet_columns,
 };
@@ -149,6 +150,7 @@ pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{
     TYPING_PAUSE, caption, field_row, inline_error, search_field, search_with_ref, text_field,
 };
+pub(crate) use form::{Form, Setting, form, form_section, setting};
 pub(crate) use glass::floating_mark;
 pub(crate) use glide::Glide;
 pub use icon::Icon;
@@ -161,12 +163,13 @@ pub(crate) use mail_row::{
     mail_spread, mail_stack, message_row, search_message_row, star_color,
 };
 pub(crate) use menu::{
-    check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, menu, menu_button,
-    menu_item, menu_separator, menu_trigger, popover, submenu, toggle_menu_item, trailing_menu,
+    check_menu_item, context_menu, danger_menu_item, dropdown_field_trigger, header_field_trigger,
+    menu, menu_button, menu_item, menu_separator, menu_trigger, popover, submenu, toggle_menu_item,
+    trailing_menu,
 };
 pub(crate) use motion::{BASE_MS, SLIDE_LG, cross_fade, settle, slide, unfold_rows};
 pub(crate) use notifications::notification_layer;
-pub(crate) use page::{page, page_title, panel, reading_column, section};
+pub(crate) use page::{page, page_title, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, foot_bar, list_end, list_tools, nav_columns,
@@ -184,12 +187,13 @@ pub(crate) use state::{
     empty_state, error_state, loading_banner, loading_state, note, pane_placeholder, retry_state,
 };
 pub(crate) use swipe::{SwipeLook, SwipePlace, SwipeState, SwipeTone};
-pub(crate) use switch::{color_switch_row, switch_row};
+pub(crate) use switch::{color_switch_row, named_switch_row, switch_row};
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tag_color::{TagChip, hue_color, hue_swatches, tag_glyph};
 pub(crate) use today::{date_group, list_date, provide_today};
 pub(crate) use tokens::{
-    DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, TAB_BLEED, TITLE_BAR_HEIGHT,
+    DIALOG_WIDTH, FORM_DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, TAB_BLEED,
+    TITLE_BAR_HEIGHT,
 };
 pub(crate) use workbench::rail_primary;
 pub(crate) use workbench::{

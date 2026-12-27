@@ -77,6 +77,13 @@ pub(crate) const LIST_WIDTH: Points = px(380.0);
 pub(crate) const DIALOG_WIDTH: Points = px(440.0);
 pub(crate) const PALETTE_WIDTH: Points = px(560.0);
 
+/// How wide a dialog of grouped rows grows: a label and its control fit
+/// beside each other.
+pub(crate) const FORM_DIALOG_WIDTH: Points = px(560.0);
+
+/// The width every select and field at the end of a form's row shares.
+pub(crate) const SELECT_WIDTH: Points = px(240.0);
+
 /// The column a short value's field keeps beside a wider one on its line
 /// (a port beside its host name): its label and five digits fit.
 pub(crate) const SHORT_FIELD_WIDTH: Points = px(112.0);
@@ -167,6 +174,15 @@ pub(crate) fn control_height() -> Points {
         px(28.0)
     } else {
         touch_target()
+    }
+}
+
+/// The least height of a grouped form's row, its padding included.
+pub(crate) fn form_row_height() -> Points {
+    if is_desktop() {
+        px(44.0)
+    } else {
+        px(touch_target().0 + 8.0)
     }
 }
 

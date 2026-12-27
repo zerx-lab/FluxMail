@@ -12,14 +12,13 @@ use crate::{
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
 
-pub(super) fn senders(store: Store) -> impl IntoElement {
+pub(super) fn senders(store: Store) -> ui::Form {
     let busy = signal(false);
     // The list open over the page: the blocked senders, or the accepted.
     let open = signal(None::<bool>);
     let policies = move || store.sender_policies();
-    view()
-        .gap_3()
-        .child(
+    ui::form()
+        .row(
             ui::switch_row(
                 "triage.screen.switch",
                 Some("triage.screen.switch_hint"),
@@ -36,19 +35,19 @@ pub(super) fn senders(store: Store) -> impl IntoElement {
             )
             .disabled(busy),
         )
-        .child(
+        .press_row(
             ui::nav_row(Icon::Contacts, move || {
                 nsh_core::t!("triage.senders.accepted", count = policies().accepted.len())
             })
             .on_press(move || open.set(Some(false))),
         )
-        .child(
+        .press_row(
             ui::nav_row(Icon::Ban, move || {
                 nsh_core::t!("triage.senders.blocked", count = policies().blocked.len())
             })
             .on_press(move || open.set(Some(true))),
         )
-        .child(dynamic(move || {
+        .overlay(dynamic(move || {
             open.get()
                 .map(|blocked| untracked(|| decided(store, open, blocked).into_element()))
         }))

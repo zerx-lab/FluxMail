@@ -125,7 +125,7 @@ fn a_signing_key_is_made_kept_and_removed() -> Outcome {
     };
     open(&mut app)?;
     app.wait_for("role:button[Start signing]")?;
-    app.press("role:radio[/^Create an Ed25519 key/]")?;
+    app.press("role:radio[Ed25519]")?;
     app.press("role:button[Start signing]")?;
     app.wait_for_within("fluxmail._domainkey.example.org", TIMEOUT)?;
     app.press("role:button[Copy value]")?;

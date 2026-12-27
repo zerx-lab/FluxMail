@@ -257,17 +257,59 @@ pub(crate) fn popover(
         .child(content)
 }
 
-/// How far a field trigger's hover wash reaches past its text on each side.
-const FIELD_TRIGGER_INSET: Points = px(8.0);
-
-/// Full-width clickable dropdown trigger for form fields such as the compose
-/// sender. Its text starts where the fields around it start: the wash it
-/// takes under the pointer reaches [`FIELD_TRIGGER_INSET`] past it. While
-/// `interactive` (tracked) does not hold it is dimmed and opens nothing.
+/// A select: the field-shaped button that shows what is chosen and opens the
+/// choices, full width in its column. It has a field's frame at rest, and the
+/// double chevron tells it from one that is typed in. While `interactive`
+/// (tracked) does not hold it is dimmed and opens nothing.
 pub(crate) fn dropdown_field_trigger(
     label: impl Fn() -> SharedString + 'static,
     name: impl Fn() -> String + 'static,
     interactive: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    field_trigger(label, name, interactive, Icon::ChevronsUpDown)
+        .px_3()
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(HAIRLINE)
+        .border_color(move || theme().input)
+        .shadow_xs()
+        .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().border_color(move || theme().ring),
+        ))
+}
+
+/// How far a field trigger's hover wash reaches past its text on each side.
+const FIELD_TRIGGER_INSET: Points = px(8.0);
+
+/// A [`dropdown_field_trigger`] without a frame, for a message's header,
+/// whose fields have none. Its text starts where the fields around it start:
+/// the wash it takes under the pointer reaches [`FIELD_TRIGGER_INSET`] past
+/// it.
+pub(crate) fn header_field_trigger(
+    label: impl Fn() -> SharedString + 'static,
+    name: impl Fn() -> String + 'static,
+    interactive: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    field_trigger(label, name, interactive, Icon::ChevronDown)
+        .px(FIELD_TRIGGER_INSET)
+        .mx(px(-FIELD_TRIGGER_INSET.0))
+        .rounded(small_radius)
+        .bg(move || theme().background.opacity(0.0))
+        .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().secondary),
+        ))
+}
+
+/// What the field triggers share: the value, the glyph and the states.
+fn field_trigger(
+    label: impl Fn() -> SharedString + 'static,
+    name: impl Fn() -> String + 'static,
+    interactive: impl Fn() -> bool + Copy + 'static,
+    glyph: Icon,
 ) -> View {
     view()
         .role(AccessibilityRole::Button)
@@ -278,18 +320,9 @@ pub(crate) fn dropdown_field_trigger(
         .justify_between()
         .gap_2()
         .min_h(control_height())
-        .px(FIELD_TRIGGER_INSET)
-        .mx(px(-FIELD_TRIGGER_INSET.0))
-        .rounded(small_radius)
-        .bg(move || theme().background.opacity(0.0))
         .text_color(move || theme().foreground)
         .disabled(move || !interactive())
         .disabled_style(|s| s.opacity(DISABLED_OPACITY))
-        .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
-        .active(|s| s.bg(move || theme().secondary))
-        .expanded_style(Style::from(
-            StyleRefinement::default().bg(move || theme().secondary),
-        ))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .transition_colors()
         .duration(INSTANT_MS)
@@ -301,7 +334,7 @@ pub(crate) fn dropdown_field_trigger(
                 .text_sm()
                 .text_color(move || theme().foreground),
         )
-        .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
+        .child(icon(glyph, IconSize::Sm).text_color(move || theme().muted_foreground))
 }
 
 /// What opens a menu: a quiet square of `size` showing `glyph`, named

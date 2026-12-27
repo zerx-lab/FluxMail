@@ -441,58 +441,53 @@ pub(super) fn card_dav_dialog(
             move || is_native,
             || ui::note(tr("accounts.card_dav.native_note")),
         ))
-        .child(ui::note(move || {
-            format!(
-                "{}: {}",
-                nsh_core::t!("accounts.card_dav.status_label"),
-                status()
-            )
-        }))
         .child(
-            ui::text_field("accounts.card_dav.url", url)
-                .code()
-                .placeholder("accounts.card_dav.url_placeholder")
-                .disabled(busy)
-                .on_edit(move || {
-                    edits.with(|edits| edits.url = true);
-                    edited();
-                })
-                .on_submit(submit_url),
+            ui::form()
+                .row(ui::setting(tr("accounts.card_dav.status_label")).control(ui::note(status)))
+                .row(
+                    ui::text_field("accounts.card_dav.url", url)
+                        .code()
+                        .placeholder("accounts.card_dav.url_placeholder")
+                        .disabled(busy)
+                        .on_edit(move || {
+                            edits.with(|edits| edits.url = true);
+                            edited();
+                        })
+                        .on_submit(submit_url),
+                )
+                .row(
+                    ui::text_field("accounts.card_dav.username", username)
+                        .code()
+                        .inline()
+                        .placeholder_value(move || login.clone())
+                        .optional()
+                        .disabled(busy)
+                        .on_edit(move || {
+                            edits.with(|edits| edits.username = true);
+                            edited();
+                        }),
+                )
+                .row(
+                    ui::text_field("accounts.card_dav.password", password)
+                        .masked()
+                        .inline()
+                        .placeholder_value(move || {
+                            let key = if configured() {
+                                "accounts.card_dav.password_kept_placeholder"
+                            } else {
+                                "accounts.card_dav.password_placeholder"
+                            };
+                            nsh_core::t!(key)
+                        })
+                        .optional()
+                        .disabled(busy)
+                        .on_edit(edited)
+                        .on_submit(submit_password),
+                ),
         )
-        .child(
-            ui::text_field("accounts.card_dav.username", username)
-                .code()
-                .placeholder_value(move || login.clone())
-                .optional()
-                .disabled(busy)
-                .on_edit(move || {
-                    edits.with(|edits| edits.username = true);
-                    edited();
-                }),
-        )
-        .child(
-            ui::text_field("accounts.card_dav.password", password)
-                .masked()
-                .placeholder_value(move || {
-                    let key = if configured() {
-                        "accounts.card_dav.password_kept_placeholder"
-                    } else {
-                        "accounts.card_dav.password_placeholder"
-                    };
-                    nsh_core::t!(key)
-                })
-                .optional()
-                .disabled(busy)
-                .on_edit(edited)
-                .on_submit(submit_password),
-        )
-        .child(ui::note(move || {
-            let key = if configured() {
-                "accounts.card_dav.password_kept_hint"
-            } else {
-                "accounts.card_dav.password_hint"
-            };
-            nsh_core::t!(key)
+        // The saved password stays with its own server.
+        .child(when(configured, || {
+            ui::note(tr("accounts.card_dav.password_kept_hint"))
         }))
         .child(when(is_note, move || ui::note(feedback_text)))
         .child(
@@ -543,7 +538,7 @@ pub(super) fn card_dav_dialog(
         .child(footer);
     ui::modal(
         title,
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ModalPlacement::Adaptive,
         dismiss,
         view()

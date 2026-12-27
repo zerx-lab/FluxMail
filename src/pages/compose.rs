@@ -2818,7 +2818,7 @@ fn sender_header_row(
 ) -> impl IntoElement {
     let address = move || selected.with(|sender| sender.address.clone());
     let trigger =
-        ui::dropdown_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
+        ui::header_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
     let control = ui::menu(trigger, false).children(senders.into_iter().map(|sender| {
         let identity = sender.identity;
         let addr = sender.address.clone();

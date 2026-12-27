@@ -7,7 +7,8 @@ use nsh_base::{text_view, theme};
 use nsh_core::prelude::*;
 
 use super::{
-    ButtonSize, Icon, IconSize, Variant, icon, provider_badge, sized_icon_label_button,
+    ButtonSize, Icon, IconSize, Setting, Variant, icon, provider_badge, setting,
+    sized_icon_label_button,
     tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE, surface_radius},
 };
 use crate::{
@@ -167,28 +168,9 @@ pub(crate) fn summary(
         )
 }
 
-pub(crate) fn property(label: &'static str, value: impl IntoElement) -> impl IntoElement {
-    view()
-        .flex_row()
-        .flex_wrap()
-        .items_baseline()
-        .gap_x_4()
-        .gap_y_1()
-        .py_2()
-        .child(
-            text(tr(label))
-                .w(px(96.0))
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            // Wrap the whole value under its label before squeezing the picker.
-            view()
-                .flex_auto()
-                .basis(move || px(216.0 * font_scale()))
-                .items_start()
-                .child(value),
-        )
+/// A form's row about an account: what it is, and its value at the end.
+pub(crate) fn property(label: &'static str, value: impl IntoElement) -> Setting {
+    setting(tr(label)).control(value)
 }
 
 pub(crate) fn status(

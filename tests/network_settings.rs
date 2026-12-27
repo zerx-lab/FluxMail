@@ -222,8 +222,6 @@ fn a_refused_bypass_rule_changes_nothing_and_edits_are_not_lost_silently() {
     let dir = tempdir().unwrap();
     let mut app = desktop(dir.path());
     app.press("role:radio[Follow system]").unwrap();
-    app.wait_for("text:/^Uses the proxy named by the environment/")
-        .unwrap();
     // Whatever this machine has set, the page says what it found.
     app.wait_for("role:button[Check again]").unwrap();
 

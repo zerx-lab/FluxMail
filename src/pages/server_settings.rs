@@ -507,6 +507,12 @@ pub(super) fn server_settings_dialog(
         .settings
         .as_ref()
         .and_then(|settings| Some((settings.clone(), jmap_secret(settings)?.clone())));
+    // One field needs no more than the narrow dialog.
+    let width = if secret.is_some() || !supported {
+        ui::DIALOG_WIDTH
+    } else {
+        ui::FORM_DIALOG_WIDTH
+    };
     let body = if let Some((settings, auth)) = secret {
         credential_form(form, account, original, settings, auth, close).into_element()
     } else if !supported {
@@ -520,7 +526,7 @@ pub(super) fn server_settings_dialog(
     };
     ui::modal(
         title,
-        ui::DIALOG_WIDTH,
+        width,
         ModalPlacement::Center,
         dismiss,
         view()
@@ -752,11 +758,6 @@ fn server_form(
         fields.read(settings)
     });
     let is_note = move || feedback.with(|value| matches!(value, Some(Feedback::Note(_))));
-    let password_hint = if configured {
-        "accounts.server.reenter_password"
-    } else {
-        "accounts.server.shared_password"
-    };
     let content = ui::dialog_body()
         .gap_4()
         .child(ui::note(address.to_string()))
@@ -799,16 +800,25 @@ fn server_form(
             busy,
             edited,
             Rc::clone(&save),
-            view()
-                .gap_3()
-                .child(
-                    ui::text_field("accounts.server.password", fields.password)
-                        .masked()
-                        .disabled(busy)
-                        .on_edit(edited)
-                        .on_submit(on_press(&save)),
-                )
-                .child(ui::note(tr(password_hint))),
+            {
+                let save = Rc::clone(&save);
+                move |sign_in: ui::Form| {
+                    let sign_in = sign_in.row(
+                        ui::text_field("accounts.server.password", fields.password)
+                            .masked()
+                            .inline()
+                            .disabled(busy)
+                            .on_edit(edited)
+                            .on_submit(on_press(&save)),
+                    );
+                    if configured {
+                        // The saved password is not shown: it is asked again.
+                        sign_in.footer(tr("accounts.server.reenter_password"))
+                    } else {
+                        sign_in
+                    }
+                }
+            },
         ));
     // The fields scroll; the error and the actions stay in reach under them.
     view()
@@ -825,15 +835,15 @@ fn server_form(
 }
 
 /// The incoming server and its protocol (fixed while `protocol_fixed`),
-/// the outgoing server, and the sign-in with the username first and
-/// `sign_in` under it. Return in a field runs `submit`.
+/// the outgoing server, and the sign-in with the username first and the
+/// rows `sign_in` adds after it. Return in a field runs `submit`.
 pub(super) fn server_sections(
     fields: Fields,
     protocol_fixed: bool,
     busy: impl Fn() -> bool + Copy + 'static,
     edited: impl Fn() + Copy + 'static,
     submit: Rc<dyn Fn()>,
-    sign_in: impl IntoElement,
+    sign_in: impl FnOnce(ui::Form) -> ui::Form,
 ) -> impl IntoElement {
     let protocol = ui::choice(
         "accounts.server.protocol",
@@ -853,22 +863,30 @@ pub(super) fn server_sections(
         },
     )
     .disabled(move || protocol_fixed || busy());
+    let username = ui::text_field("accounts.server.username", fields.username)
+        .code()
+        .inline()
+        .disabled(busy)
+        .on_edit(edited)
+        .on_submit(on_press(&submit));
     view()
-        .gap_4()
-        .child(ui::section(
+        .gap_6()
+        .child(ui::form_section(
             tr("accounts.server.incoming"),
-            view().gap_3().child(protocol).child(endpoint_fields(
+            endpoint_rows(
+                ui::form().row(protocol.row()),
                 fields.incoming,
                 EndpointRole::Incoming,
                 move |security| fields.protocol.get_untracked().port(security),
                 busy,
                 edited,
                 &submit,
-            )),
+            ),
         ))
-        .child(ui::section(
+        .child(ui::form_section(
             tr("accounts.server.outgoing"),
-            endpoint_fields(
+            endpoint_rows(
+                ui::form(),
                 fields.outgoing,
                 EndpointRole::Outgoing,
                 smtp_port,
@@ -877,18 +895,9 @@ pub(super) fn server_sections(
                 &submit,
             ),
         ))
-        .child(ui::section(
+        .child(ui::form_section(
             tr("accounts.server.sign_in"),
-            view()
-                .gap_3()
-                .child(
-                    ui::text_field("accounts.server.username", fields.username)
-                        .code()
-                        .disabled(busy)
-                        .on_edit(edited)
-                        .on_submit(on_press(&submit)),
-                )
-                .child(sign_in),
+            sign_in(ui::form().row(username)),
         ))
 }
 
@@ -898,14 +907,17 @@ enum EndpointRole {
     Outgoing,
 }
 
-fn endpoint_fields(
+/// Adds a server's rows to `form`: host and port on one line, then the
+/// encryption.
+fn endpoint_rows(
+    form: ui::Form,
     fields: EndpointFields,
     role: EndpointRole,
     default_port: impl Fn(Security) -> u16 + 'static,
     busy: impl Fn() -> bool + Copy + 'static,
     edited: impl Fn() + Copy + 'static,
     submit: &Rc<dyn Fn()>,
-) -> impl IntoElement + 'static {
+) -> ui::Form {
     let (host, port, encryption) = match role {
         EndpointRole::Incoming => (
             "accounts.server.incoming_host",
@@ -918,42 +930,37 @@ fn endpoint_fields(
             "accounts.server.outgoing_encryption",
         ),
     };
-    view()
-        .gap_3()
-        .child(ui::field_row(
-            ui::text_field(host, fields.host)
-                .code()
-                .disabled(busy)
-                .on_edit(edited)
-                .on_submit(on_press(submit)),
-            ui::text_field(port, fields.port)
-                .code()
-                .disabled(busy)
-                .on_edit(edited)
-                .on_submit(on_press(submit)),
-        ))
-        .child(
-            view()
-                .gap_1()
-                .child(ui::caption(tr("accounts.server.encryption")))
-                .child(
-                    ui::choice(
-                        encryption,
-                        vec![
-                            ui::option(Security::Tls, "accounts.server.tls"),
-                            ui::option(Security::StartTls, "accounts.server.starttls"),
-                        ],
-                        move || fields.security.get(),
-                        move |security| {
-                            let previous = default_port(fields.security.get_untracked());
-                            fields.update_default_port(previous, default_port(security));
-                            fields.security.set(security);
-                            edited();
-                        },
-                    )
-                    .disabled(busy),
-                ),
-        )
+    form.row(ui::field_row(
+        ui::text_field(host, fields.host)
+            .code()
+            .disabled(busy)
+            .on_edit(edited)
+            .on_submit(on_press(submit)),
+        ui::text_field(port, fields.port)
+            .code()
+            .disabled(busy)
+            .on_edit(edited)
+            .on_submit(on_press(submit)),
+    ))
+    .row(
+        ui::setting(tr("accounts.server.encryption")).control(
+            ui::choice(
+                encryption,
+                vec![
+                    ui::option(Security::Tls, "accounts.server.tls"),
+                    ui::option(Security::StartTls, "accounts.server.starttls"),
+                ],
+                move || fields.security.get(),
+                move |security| {
+                    let previous = default_port(fields.security.get_untracked());
+                    fields.update_default_port(previous, default_port(security));
+                    fields.security.set(security);
+                    edited();
+                },
+            )
+            .disabled(busy),
+        ),
+    )
 }
 
 #[cfg(test)]

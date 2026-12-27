@@ -1,6 +1,7 @@
-//! A setting picked along a range (an opacity): its label and the value as
-//! text above, the slider under them. Arrows step it, Page Up / Down step
-//! further, Home / End go to the ends (`nsh_base`'s slider).
+//! A setting picked along a range (an opacity): its label, the slider and
+//! the value as text on one line; where fingers press, the slider runs under
+//! the other two. Arrows step it, Page Up / Down step further, Home / End go
+//! to the ends (`nsh_base`'s slider).
 
 use std::rc::Rc;
 
@@ -8,7 +9,8 @@ use nsh_base::{SliderValue, slider, theme};
 use nsh_core::prelude::*;
 
 use super::tokens::{
-    DISABLED_OPACITY, SLIDER_RAIL, SLIDER_TRACK, THUMB_SIZE, TRACK_OPACITY, control_height,
+    DISABLED_OPACITY, SELECT_WIDTH, SLIDER_RAIL, SLIDER_TRACK, THUMB_SIZE, TRACK_OPACITY,
+    control_height,
 };
 use crate::i18n::tr;
 
@@ -60,23 +62,15 @@ impl IntoElement for SliderRow {
             on_change,
             disabled,
         } = self;
-        let caption = view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                text(tr(label))
-                    .flex_1()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
-            )
-            .child(
-                text(move || shown())
-                    .text_sm()
-                    .tabular_nums()
-                    .text_color(move || theme().muted_foreground),
-            );
+        let caption = text(tr(label))
+            .flex_1()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().foreground);
+        let shown = text(move || shown())
+            .text_sm()
+            .tabular_nums()
+            .text_color(move || theme().muted_foreground);
         let disabled_for_row = Rc::clone(&disabled);
         // Where fingers press, the track is as tall as a control; the rail
         // and the thumb keep their size in it.
@@ -112,16 +106,32 @@ impl IntoElement for SliderRow {
             // The thumb's focus is a state only its class reaches; the
             // ring is `RING_WIDTH` wide in the `ring` token, as elsewhere.
             .thumb_class("focus-visible:ring-2 focus-visible:ring-ring");
-        view()
-            .gap_2()
-            .opacity(move || {
-                if disabled_for_row() {
-                    DISABLED_OPACITY
-                } else {
-                    1.0
-                }
-            })
-            .child(caption)
+        let row = view().opacity(move || {
+            if disabled_for_row() {
+                DISABLED_OPACITY
+            } else {
+                1.0
+            }
+        });
+        if is_desktop() {
+            return row
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(caption)
+                .child(shown)
+                .child(view().w(SELECT_WIDTH).child(control))
+                .into_element();
+        }
+        row.gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(caption)
+                    .child(shown),
+            )
             .child(control)
             .into_element()
     }

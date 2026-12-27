@@ -82,6 +82,7 @@ pub(super) fn sheet(scope: Scope) -> impl IntoElement {
     super::sheet(
         scope,
         work,
+        ui::DIALOG_WIDTH,
         tr("security.find.title"),
         move || scope.close(),
         move || {

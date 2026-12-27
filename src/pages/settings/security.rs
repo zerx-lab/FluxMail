@@ -312,11 +312,19 @@ impl NewPassphrase {
         }
     }
 
-    fn fields(self, label: &'static str) -> impl IntoElement {
-        view()
-            .gap_3()
-            .child(ui::text_field(label, self.first).masked())
-            .child(ui::text_field("security.passphrase.again", self.again).masked())
+    fn first_field(self, label: &'static str) -> impl IntoElement {
+        ui::text_field(label, self.first).masked().inline()
+    }
+
+    fn again_field(self) -> impl IntoElement {
+        ui::text_field("security.passphrase.again", self.again)
+            .masked()
+            .inline()
+    }
+
+    /// `form` with both entries as its next rows.
+    fn rows(self, form: ui::Form, label: &'static str) -> ui::Form {
+        form.row(self.first_field(label)).row(self.again_field())
     }
 }
 
@@ -387,7 +395,6 @@ fn my_keys(scope: Scope) -> impl IntoElement {
     });
     view()
         .gap_3()
-        .child(ui::note(tr("security.mine.hint")))
         .child(fed(scope.keys, move || {
             view()
                 .child(when(
@@ -464,7 +471,6 @@ fn contact_keys(scope: Scope) -> impl IntoElement {
     };
     view()
         .gap_3()
-        .child(ui::note(tr("security.contacts.hint")))
         .child(fed(scope.keys, move || {
             when(any, move || {
                 view()
@@ -661,7 +667,7 @@ fn row_button(
         .on_press(on_press)
 }
 
-/// A labelled menu that picks one of `options`.
+/// A form's row whose menu picks one of `options`.
 fn select<T: Copy + PartialEq + 'static>(
     label: &'static str,
     options: impl Fn() -> Vec<(T, String)> + Copy + 'static,
@@ -676,24 +682,21 @@ fn select<T: Copy + PartialEq + 'static>(
             .map(|(_, text)| SharedString::from(text))
             .unwrap_or_default()
     };
-    view()
-        .gap_1()
-        .child(ui::caption(tr(label)))
-        .child(dynamic(move || {
-            let trigger = ui::dropdown_field_trigger(current, tr(label), || true);
-            ui::menu(trigger, false).children(
-                options()
-                    .into_iter()
-                    .map(|(value, text)| {
-                        ui::check_menu_item(
-                            move || text.clone(),
-                            move || selected() == Some(value),
-                            move || on_select(value),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }))
+    ui::setting(tr(label)).field(dynamic(move || {
+        let trigger = ui::dropdown_field_trigger(current, tr(label), || true);
+        ui::menu(trigger, false).children(
+            options()
+                .into_iter()
+                .map(|(value, text)| {
+                    ui::check_menu_item(
+                        move || text.clone(),
+                        move || selected() == Some(value),
+                        move || on_select(value),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    }))
 }
 
 /// A dialog of the section: `body` scrolls between the title and a footer
@@ -702,6 +705,7 @@ fn select<T: Copy + PartialEq + 'static>(
 fn sheet(
     scope: Scope,
     work: Work,
+    width: Points,
     title: impl Fn() -> String + Copy + 'static,
     dismiss: impl Fn() + Copy + 'static,
     body: impl Fn() -> AnyElement + 'static,
@@ -719,7 +723,7 @@ fn sheet(
             let acting = computed(move || !filled().is_empty());
             ui::modal(
                 title,
-                ui::DIALOG_WIDTH,
+                width,
                 ModalPlacement::Adaptive,
                 dismiss,
                 view()

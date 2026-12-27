@@ -34,6 +34,7 @@ const MATCH_VALUE: &str = "label:Match value";
 const END: &str = "label:End time";
 const MESSAGE: &str = "label:Reply message";
 const TIMEOUT: Duration = Duration::from_secs(5);
+const DISMISS: &str = "role:button[Dismiss notification]";
 
 fn storage(dir: &Path) -> SqliteStorage {
     SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
@@ -82,6 +83,14 @@ fn open(dir: &Path) -> Headless {
     app.wait_for(ADD).unwrap();
     app.wait_for(MESSAGE).unwrap();
     app
+}
+
+/// Closes the one account's failed sync's notification, which lies over the
+/// foot of the page.
+fn dismiss_sync_notice(app: &mut Headless) {
+    app.wait_for(DISMISS).unwrap();
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone(DISMISS, TIMEOUT).unwrap();
 }
 
 fn choose(app: &mut Headless, address: &str) {
@@ -379,6 +388,7 @@ fn reload_shows_rules_and_reply_saved_elsewhere() {
     let ada = account(&mut storage(dir.path()), ADA);
     let mut app = open(dir.path());
     app.wait_for("No filter rules yet").unwrap();
+    dismiss_sync_notice(&mut app);
     assert!(!app.screen().selected("role:radio[On]").unwrap());
     storage(dir.path())
         .set_local_rules(
@@ -431,6 +441,7 @@ fn a_reply_whose_end_has_passed_cannot_be_turned_on() {
         )
         .unwrap();
     let mut app = open(dir.path());
+    dismiss_sync_notice(&mut app);
     app.press("role:radio[On]").unwrap();
     app.press(SAVE_REPLY).unwrap();
     app.wait_for("The end time has already passed. Choose a later one.")
@@ -535,6 +546,7 @@ fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
         id
     };
     let mut app = open(dir.path());
+    dismiss_sync_notice(&mut app);
     app.press("role:radio[On]").unwrap();
     app.type_text(MESSAGE, "I am away this week.").unwrap();
     // The end's calendar opens on the start's month, with the days before
@@ -563,6 +575,7 @@ fn automatic_reply_checks_its_period_and_keeps_unedited_fields() {
     assert_eq!(stored.days, Some(3));
 
     let mut app = open(dir.path());
+    dismiss_sync_notice(&mut app);
     app.press("role:radio[Off]").unwrap();
     app.press(SAVE_REPLY).unwrap();
     saved(&mut app, SAVE_REPLY);

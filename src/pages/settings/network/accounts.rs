@@ -1,6 +1,7 @@
 //! Accounts that connect their own way instead of the app's.
 
 use fluxmail_proto::{AccountId, NewProxyRoute, ProxyMode, ProxyRoute};
+use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use super::{Task, dialog_actions, discard_edits, form::ProxyDraft, system};
@@ -10,8 +11,6 @@ use crate::{
     store::Store,
     ui::{self, ModalPlacement, Variant},
 };
-
-const DIALOG_WIDTH: Points = px(460.0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -90,15 +89,18 @@ pub(super) fn section(store: Store) -> impl IntoElement {
         move || rows.with(|rows| !rows.is_empty()),
         move || {
             view()
-                .child(ui::section(
-                    tr("network.accounts.title"),
+                .child(
                     view()
                         .gap_3()
-                        .child(ui::note(tr("network.accounts.hint")))
-                        .child(each(
-                            move || rows.get(),
-                            |row: &Row| row.id,
-                            move |row, _| account_row(row, task, editing),
+                        .child(ui::form_section(
+                            tr("network.accounts.title"),
+                            // The accounts are one keyed list in the card:
+                            // each brings its own row padding and hairline.
+                            ui::form().row(view().my(px(-8.0)).child(each(
+                                move || rows.get(),
+                                |row: &Row| row.id,
+                                move |row, index| account_row(row, index, task, editing),
+                            ))),
                         ))
                         .child(when(
                             move || follower.with(Option::is_some),
@@ -109,7 +111,7 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                             },
                         ))
                         .child(task.error_line()),
-                ))
+                )
                 .child(dynamic(move || {
                     editing
                         .get()
@@ -119,7 +121,12 @@ pub(super) fn section(store: Store) -> impl IntoElement {
     )
 }
 
-fn account_row(row: ReadSignal<Row>, task: Task, editing: Signal<Option<Row>>) -> impl IntoElement {
+fn account_row(
+    row: ReadSignal<Row>,
+    index: ReadSignal<usize>,
+    task: Task,
+    editing: Signal<Option<Row>>,
+) -> impl IntoElement {
     let way = move || row.with(|row| Way::of(row.route.as_ref()));
     let shown = move || {
         SharedString::from(row.with(|row| match &row.route {
@@ -165,20 +172,29 @@ fn account_row(row: ReadSignal<Row>, task: Task, editing: Signal<Option<Row>>) -
         move || !task.busy(),
     );
     view()
-        .gap_1()
-        .child(ui::caption(move || row.with(|row| row.address.clone())))
+        .py_2()
+        .style_when(
+            move || index.get() > 0,
+            |style| {
+                style
+                    .border_t(ui::HAIRLINE)
+                    .border_color(move || theme().border)
+            },
+        )
         .child(
-            ui::menu(trigger, false).children(
-                Way::ALL
-                    .into_iter()
-                    .map(|option| {
-                        ui::check_menu_item(
-                            tr(option.key()),
-                            move || way() == option,
-                            move || choose(option),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
+            ui::setting(move || row.with(|row| row.address.to_string())).field(
+                ui::menu(trigger, false).children(
+                    Way::ALL
+                        .into_iter()
+                        .map(|option| {
+                            ui::check_menu_item(
+                                tr(option.key()),
+                                move || way() == option,
+                                move || choose(option),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
             ),
         )
 }
@@ -223,7 +239,7 @@ fn editor(store: Store, row: Row, editing: Signal<Option<Row>>) -> impl IntoElem
     };
     ui::modal(
         title.clone(),
-        DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ModalPlacement::Adaptive,
         close,
         view()
@@ -233,7 +249,7 @@ fn editor(store: Store, row: Row, editing: Signal<Option<Row>>) -> impl IntoElem
                 scroll().flex_shrink(1.0).child(
                     ui::dialog_body()
                         .gap_4()
-                        .child(draft.fields(move || task.busy(), save))
+                        .child(draft.form(move || task.busy(), save))
                         .child(task.error_line()),
                 ),
             )

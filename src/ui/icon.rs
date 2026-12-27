@@ -48,6 +48,7 @@ pub enum Icon {
     Outbox,
     ChevronDown,
     ChevronRight,
+    ChevronsUpDown,
     ArrowRight,
     ArrowUp,
     Download,
@@ -281,6 +282,7 @@ fn paths(icon: Icon) -> &'static str {
         }
         Icon::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
         Icon::ChevronRight => r#"<path d="m9 18 6-6-6-6"/>"#,
+        Icon::ChevronsUpDown => r#"<path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/>"#,
         Icon::ArrowRight => r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#,
         Icon::ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#,
         Icon::Download => {

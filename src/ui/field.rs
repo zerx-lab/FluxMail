@@ -11,6 +11,7 @@ use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
+    form::setting,
     glass::{Host, Weight, material, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, RISE_SM, fade_in, rise_in},
@@ -46,6 +47,7 @@ pub(crate) struct TextField {
     auto_focus: bool,
     masked: bool,
     code: bool,
+    inline: bool,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
     on_submit: Option<Rc<dyn Fn()>>,
@@ -64,6 +66,7 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         auto_focus: false,
         masked: false,
         code: false,
+        inline: false,
         disabled: None,
         on_edit: None,
         on_submit: None,
@@ -129,6 +132,12 @@ impl TextField {
         self
     }
 
+    /// A form's row: the label at its start, the field at its end.
+    pub(crate) fn inline(mut self) -> Self {
+        self.inline = true;
+        self
+    }
+
     /// Locks editing and exposes the disabled state while busy.
     pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
         self.disabled = Some(Rc::new(disabled));
@@ -161,11 +170,11 @@ impl IntoElement for TextField {
             auto_focus,
             masked,
             code,
+            inline,
             disabled,
             on_edit,
             on_submit,
         } = self;
-        let caption = field_heading(label, optional);
         let readonly = disabled.clone();
         let can_edit = disabled.clone();
         let control = input()
@@ -221,7 +230,14 @@ impl IntoElement for TextField {
             .transition_colors()
             .duration(INSTANT_MS)
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
-        view().gap_1().child(caption).child(control).into_element()
+        if inline {
+            return setting(tr(label)).field(control).into_element();
+        }
+        view()
+            .gap_1()
+            .child(field_heading(label, optional))
+            .child(control)
+            .into_element()
     }
 }
 

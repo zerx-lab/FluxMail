@@ -14,7 +14,7 @@ use super::{
     theme::{primary_hover, primary_pressed},
     tokens::{
         DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
-        TITLE_CONTROL_HEIGHT, control_height, small_radius, touch_slop,
+        TITLE_CONTROL_HEIGHT, control_height, small_radius, surface_radius, touch_slop,
     },
     tooltip::tip,
 };
@@ -470,8 +470,9 @@ pub(crate) fn disclosure_button(
         .self_stretch()
         .justify_start()
         .gap_3()
-        .px_3()
+        .px_4()
         .py_2()
+        .rounded(surface_radius)
         .child(
             view()
                 .flex_1()

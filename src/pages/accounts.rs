@@ -151,10 +151,14 @@ fn sync_interval_name(account: ReadSignal<Account>) -> String {
 }
 
 fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
-    let trigger = ui::menu_button(
-        ui::ButtonSize::Md,
-        move || sync_interval_label(account.with(|account| account.sync_interval_secs)),
+    let trigger = ui::dropdown_field_trigger(
+        move || {
+            SharedString::from(sync_interval_label(
+                account.with(|account| account.sync_interval_secs),
+            ))
+        },
         move || sync_interval_name(account),
+        || true,
     );
     sync_interval_menu(store, account, trigger)
 }
@@ -299,42 +303,46 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                 .accessibility_label(move || profile_label(account))
                 .on_press(move || tool.set(Some(Tool::Profile))),
             ))
-            .child(ui::accounts::property(
-                "accounts.service",
-                ui::caption(service),
-            ))
-            .child(ui::accounts::property(
-                "accounts.status",
-                view()
-                    .w_full()
-                    .gap_1()
-                    .child(ui::accounts::status(
-                        move || account.with(|a| sync_status(store, a)),
-                        move || account.with(|a| sync_failed(store, a)),
+            .child(
+                ui::form()
+                    .row(ui::accounts::property(
+                        "accounts.service",
+                        ui::note(service),
                     ))
-                    .child(dynamic(move || {
-                        let failure = match store.account_sync(id).map(|s| s.state) {
-                            Some(SyncState::Failed(failure)) => failure,
-                            _ => return None,
-                        };
-                        let message = store.sync_message(id, &failure);
-                        Some(ui::note(move || message.text()))
-                    }))
-                    .child(recovery(store, id, move || servers.set(true)))
-                    .child(sign_in_again(store, id)),
-            ))
-            .child(ui::accounts::property(
-                "accounts.interval",
-                sync_interval_picker(store, account),
-            ))
-            .child(ui::accounts::property(
-                "accounts.receipts.title",
-                receipt_picker(store, account),
-            ))
-            .child(ui::accounts::property(
-                "accounts.card_dav.title",
-                card_dav::property_value(store, account, move || card_dav.set(true)),
-            ))
+                    .row(
+                        view()
+                            .gap_1()
+                            .child(ui::accounts::property(
+                                "accounts.status",
+                                ui::accounts::status(
+                                    move || account.with(|a| sync_status(store, a)),
+                                    move || account.with(|a| sync_failed(store, a)),
+                                ),
+                            ))
+                            .child(dynamic(move || {
+                                let failure = match store.account_sync(id).map(|s| s.state) {
+                                    Some(SyncState::Failed(failure)) => failure,
+                                    _ => return None,
+                                };
+                                let message = store.sync_message(id, &failure);
+                                Some(ui::note(move || message.text()))
+                            }))
+                            .child(recovery(store, id, move || servers.set(true)))
+                            .child(sign_in_again(store, id)),
+                    )
+                    .row(
+                        ui::setting(tr("accounts.interval"))
+                            .field(sync_interval_picker(store, account)),
+                    )
+                    .row(
+                        ui::setting(tr("accounts.receipts.title"))
+                            .field(receipt_picker(store, account)),
+                    )
+                    .row(ui::accounts::property(
+                        "accounts.card_dav.title",
+                        card_dav::property_value(store, account, move || card_dav.set(true)),
+                    )),
+            )
             .child(
                 view()
                     .flex_row()

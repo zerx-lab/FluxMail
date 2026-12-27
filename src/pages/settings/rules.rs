@@ -149,33 +149,30 @@ pub(super) fn rules_settings_view(nav: Nav) -> impl IntoElement {
                 let label = move || {
                     selected.with(|a| a.as_ref().map(|a| a.address.clone()).unwrap_or_default())
                 };
-                view()
-                    .gap_1()
-                    .child(ui::caption(tr("rules.account")))
-                    .child(dynamic(move || {
-                        let options = accounts.get();
-                        let trigger =
-                            ui::dropdown_field_trigger(label, tr("rules.account"), move || {
-                                !saving.get()
-                            });
-                        ui::menu(trigger, false).children(
-                            options
-                                .into_iter()
-                                .map(move |option| {
-                                    let AccountOption { id, address, .. } = option;
-                                    ui::check_menu_item(
-                                        move || address.to_string(),
-                                        move || {
-                                            selected.with(|a| {
-                                                a.as_ref().is_some_and(|account| account.id == id)
-                                            })
-                                        },
-                                        move || choose(id),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    }))
+                ui::form().row(ui::setting(tr("rules.account")).field(dynamic(move || {
+                    let options = accounts.get();
+                    let trigger =
+                        ui::dropdown_field_trigger(label, tr("rules.account"), move || {
+                            !saving.get()
+                        });
+                    ui::menu(trigger, false).children(
+                        options
+                            .into_iter()
+                            .map(move |option| {
+                                let AccountOption { id, address, .. } = option;
+                                ui::check_menu_item(
+                                    move || address.to_string(),
+                                    move || {
+                                        selected.with(|a| {
+                                            a.as_ref().is_some_and(|account| account.id == id)
+                                        })
+                                    },
+                                    move || choose(id),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })))
             },
         ))
         .child(when(saving, || ui::loading_banner("rules.saving")))
@@ -209,25 +206,25 @@ pub(super) fn rules_settings_view(nav: Nav) -> impl IntoElement {
         }))
 }
 
+/// A form's row with a segmented choice at its end.
 fn pick_option<T: Copy + Eq + 'static>(
     label: &'static str,
     value: Signal<T>,
     options: impl IntoIterator<Item = (T, &'static str)>,
 ) -> impl IntoElement {
-    view()
-        .gap_1()
-        .child(ui::caption(tr(label)))
-        .child(ui::choice(
-            label,
-            options
-                .into_iter()
-                .map(|(value, key)| ui::option(value, key))
-                .collect(),
-            move || value.get(),
-            move |next| value.set(next),
-        ))
+    ui::choice(
+        label,
+        options
+            .into_iter()
+            .map(|(value, key)| ui::option(value, key))
+            .collect(),
+        move || value.get(),
+        move |next| value.set(next),
+    )
+    .row()
 }
 
+/// A form's row with a select at its end.
 fn menu_option<T: Copy + Eq + 'static>(
     label: &'static str,
     value: Signal<T>,
@@ -236,7 +233,7 @@ fn menu_option<T: Copy + Eq + 'static>(
 ) -> impl IntoElement {
     let selected = move || SharedString::from(nsh_core::t!(label_of(value.get())));
     let trigger = ui::dropdown_field_trigger(selected, tr(label), || true);
-    view().gap_1().child(ui::caption(tr(label))).child(
+    ui::setting(tr(label)).field(
         ui::menu(trigger, false).children(
             options
                 .into_iter()

@@ -71,47 +71,39 @@ pub(super) fn profile_dialog(
     };
 
     let title = tr("accounts.profile.title");
-    let form = ui::dialog_body()
-        .gap_4()
-        .child(ui::note(address))
-        .child(
-            view()
-                .gap_2()
-                .child(
-                    ui::text_field("accounts.form.name", name)
-                        .optional()
-                        .auto_focus()
-                        .placeholder("accounts.form.name_placeholder")
-                        .disabled(move || saving.get())
-                        .on_edit(move || error.set(None))
-                        .on_submit(save),
-                )
-                .child(ui::note(tr("accounts.profile.name_hint"))),
-        )
-        .child(
-            view()
-                .gap_3()
-                .child(
-                    ui::switch_row(
-                        "accounts.profile.color",
-                        Some("accounts.profile.color_hint"),
-                        move || marked.get(),
-                        move |on| marked.set(on),
-                    )
-                    .disabled(move || saving.get()),
-                )
-                .child(when(
+    let form = ui::dialog_body().gap_4().child(ui::note(address)).child(
+        ui::form()
+            .row(
+                ui::text_field("accounts.form.name", name)
+                    .inline()
+                    .optional()
+                    .auto_focus()
+                    .placeholder("accounts.form.name_placeholder")
+                    .disabled(move || saving.get())
+                    .on_edit(move || error.set(None))
+                    .on_submit(save),
+            )
+            .row(
+                ui::switch_row(
+                    "accounts.profile.color",
+                    Some("accounts.profile.color_hint"),
                     move || marked.get(),
-                    move || {
-                        ui::cross_fade(ui::hue_swatches(
-                            "accounts.profile.color_pick",
-                            move || hue.get(),
-                            move || saving.get(),
-                            move |picked| hue.set(picked),
-                        ))
-                    },
-                )),
-        );
+                    move |on| marked.set(on),
+                )
+                .disabled(move || saving.get()),
+            )
+            .row_when(
+                move || marked.get(),
+                move || {
+                    ui::cross_fade(ui::hue_swatches(
+                        "accounts.profile.color_pick",
+                        move || hue.get(),
+                        move || saving.get(),
+                        move |picked| hue.set(picked),
+                    ))
+                },
+            ),
+    );
     let footer = ui::dialog_footer(
         view().flex_1().gap_2().child(error_line(error)).child(
             view()
@@ -136,7 +128,7 @@ pub(super) fn profile_dialog(
     );
     ui::modal(
         title,
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ModalPlacement::Adaptive,
         dismiss.clone(),
         view()

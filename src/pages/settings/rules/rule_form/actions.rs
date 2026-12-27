@@ -272,17 +272,20 @@ pub(super) fn row(
                     body.child(folder_picker(line.folder, scope, host, kind))
                 }
                 Kind::Forward | Kind::ForwardAttachment | Kind::Redirect => {
-                    body.child(field("rules.address", line.primary).email())
+                    body.child(field("rules.address", line.primary).inline().email())
                 }
+                // Sentences the recipient reads take the whole width.
                 Kind::Reject | Kind::Ereject => body.child(field("rules.reason", line.primary)),
-                Kind::Keyword => body.child(field("rules.keyword_name", line.primary).code()),
+                Kind::Keyword => {
+                    body.child(field("rules.keyword_name", line.primary).inline().code())
+                }
                 Kind::Read | Kind::Flag | Kind::Delete | Kind::Discard => body,
                 Kind::Notify => body
-                    .child(field("rules.address", line.primary).email())
+                    .child(field("rules.address", line.primary).inline().email())
                     .child(field("rules.notify_message", line.secondary).optional()),
                 Kind::AddHeader => body
-                    .child(field("rules.header_name", line.primary).code())
-                    .child(field("rules.value", line.secondary).code())
+                    .child(field("rules.header_name", line.primary).inline().code())
+                    .child(field("rules.value", line.secondary).inline().code())
                     .child(ui::switch_row(
                         "rules.header_last",
                         None,
@@ -290,7 +293,7 @@ pub(super) fn row(
                         move |next| line.flag.set(next),
                     )),
                 Kind::DeleteHeader => body
-                    .child(field("rules.header_name", line.primary).code())
+                    .child(field("rules.header_name", line.primary).inline().code())
                     .child(ui::switch_row(
                         "rules.only_matching",
                         None,
@@ -314,6 +317,7 @@ pub(super) fn row(
                                 ))
                                 .child(
                                     ui::text_field("rules.value", line.secondary)
+                                        .inline()
                                         .code()
                                         .on_submit(move || submit()),
                                 )
@@ -323,7 +327,7 @@ pub(super) fn row(
         }))
         .child(
             ui::button(Variant::Ghost, tr("rules.remove_action"))
-                .self_start()
+                .self_end()
                 .on_press(remove),
         )
 }
@@ -343,49 +347,46 @@ fn folder_picker(
     host: RuleSupport,
     kind: Kind,
 ) -> impl IntoElement {
-    view()
-        .gap_1()
-        .child(ui::caption(tr("rules.folder")))
-        .child(dynamic(move || {
-            let mut folders = scope.store.mailboxes();
-            folders.retain(|folder| filing_folder(folder, scope, host, kind));
-            folders.sort_unstable_by(|a, b| {
-                folder_sort_rank(a)
-                    .cmp(&folder_sort_rank(b))
-                    .then_with(|| a.path.cmp(&b.path))
-            });
-            let folders = folders
-                .iter()
-                .map(|folder| (folder.id, SharedString::from(folder_label(folder))))
-                .collect::<Vec<_>>();
-            if folders.is_empty() {
-                return ui::note(tr("rules.no_folders")).into_element();
+    ui::setting(tr("rules.folder")).field(dynamic(move || {
+        let mut folders = scope.store.mailboxes();
+        folders.retain(|folder| filing_folder(folder, scope, host, kind));
+        folders.sort_unstable_by(|a, b| {
+            folder_sort_rank(a)
+                .cmp(&folder_sort_rank(b))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let folders = folders
+            .iter()
+            .map(|folder| (folder.id, SharedString::from(folder_label(folder))))
+            .collect::<Vec<_>>();
+        if folders.is_empty() {
+            return ui::note(tr("rules.no_folders")).into_element();
+        }
+        let items = folders
+            .iter()
+            .map(|(id, name)| {
+                let id = *id;
+                let name = name.clone();
+                ui::check_menu_item(
+                    move || name.to_string(),
+                    move || folder.get() == Some(id),
+                    move || folder.set(Some(id)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let label = move || {
+            let current = folder.get();
+            match folders.iter().find(|(id, _)| Some(*id) == current) {
+                Some((_, name)) => name.clone(),
+                None if current.is_some() => nsh_core::t!("rules.missing_folder").into(),
+                None => nsh_core::t!("rules.choose_folder").into(),
             }
-            let items = folders
-                .iter()
-                .map(|(id, name)| {
-                    let id = *id;
-                    let name = name.clone();
-                    ui::check_menu_item(
-                        move || name.to_string(),
-                        move || folder.get() == Some(id),
-                        move || folder.set(Some(id)),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let label = move || {
-                let current = folder.get();
-                match folders.iter().find(|(id, _)| Some(*id) == current) {
-                    Some((_, name)) => name.clone(),
-                    None if current.is_some() => nsh_core::t!("rules.missing_folder").into(),
-                    None => nsh_core::t!("rules.choose_folder").into(),
-                }
-            };
-            ui::menu(
-                ui::dropdown_field_trigger(label, tr("rules.folder"), || true),
-                false,
-            )
-            .children(items)
-            .into_element()
-        }))
+        };
+        ui::menu(
+            ui::dropdown_field_trigger(label, tr("rules.folder"), || true),
+            false,
+        )
+        .children(items)
+        .into_element()
+    }))
 }

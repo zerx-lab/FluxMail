@@ -317,7 +317,9 @@ pub(super) fn row(
             let body = view().gap_2();
             let field = |label: &'static str, value: Signal<String>| {
                 let submit = Rc::clone(&submit);
-                ui::text_field(label, value).on_submit(move || submit())
+                ui::text_field(label, value)
+                    .inline()
+                    .on_submit(move || submit())
             };
             match kind {
                 Kind::Larger | Kind::Smaller => body.child(field("rules.bytes", line.amount)),
@@ -327,8 +329,12 @@ pub(super) fn row(
                     .child(negation(line)),
                 Kind::Virus => body.child(negation(line)),
                 Kind::Duplicate => body
-                    .child(field("rules.header_name", line.header).code().optional())
-                    .child(field("rules.seconds", line.amount).optional())
+                    .child(
+                        field("rules.header_name", line.header)
+                            .code()
+                            .placeholder("common.optional"),
+                    )
+                    .child(field("rules.seconds", line.amount).placeholder("common.optional"))
                     .child(negation(line)),
                 _ => {
                     let available = kind.modes(host);
@@ -353,7 +359,7 @@ pub(super) fn row(
         }))
         .child(
             ui::button(Variant::Ghost, tr("rules.remove_condition"))
-                .self_start()
+                .self_end()
                 .on_press(remove),
         )
 }

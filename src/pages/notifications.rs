@@ -39,53 +39,42 @@ fn notifications_settings_view() -> impl IntoElement {
     // Loaded once for the parts below, which come and go with the scope.
     let engine = alerts.map(EngineSettings::load);
 
+    let form = ui::form().row(scope_choice(prefs));
+    let form = if dynamic_island_supported() {
+        delivery_mode(prefs, alerts, on, form)
+    } else {
+        form
+    };
+    let form = match alerts {
+        Some(alerts) => form.row_when(move || system.get(), move || system_permission(alerts)),
+        None => form,
+    };
+    let form = form
+        .row_when(move || system.get(), move || content_choice(prefs))
+        .footer(move || {
+            if on() {
+                nsh_core::t!(background_note())
+            } else {
+                String::new()
+            }
+        });
+
     view()
         .gap_6()
-        .child(ui::section(
-            tr("notifications.scope.title"),
-            scope_choice(prefs),
-        ))
+        .child(form)
         .child(when(
             move || scope.get() == AlertScope::Important,
             move || engine.map(|engine| ui::cross_fade(people::section(store, engine))),
         ))
-        .child(dynamic_island_supported().then(|| {
-            when(on, move || {
-                ui::cross_fade(ui::section(
-                    tr("notifications.mail.title"),
-                    delivery_mode(prefs, alerts),
-                ))
-            })
-        }))
-        .child(when(system, move || {
-            ui::cross_fade(
-                view()
-                    .gap_6()
-                    .child(alerts.map(|alerts| {
-                        ui::section(
-                            tr("notifications.mail.permission.title"),
-                            system_permission(alerts),
-                        )
-                    }))
-                    .child(ui::section(
-                        tr("notifications.content.title"),
-                        content_choice(prefs),
-                    )),
-            )
-        }))
         .child(when(on, move || {
             ui::cross_fade(
                 view()
                     .gap_6()
-                    .child(ui::section(
+                    .child(ui::form_section(
                         tr("notifications.quiet.title"),
                         quiet::hours(prefs),
                     ))
-                    .child(engine.map(|engine| folders::section(store, engine)))
-                    .child(ui::section(
-                        tr("notifications.background.title"),
-                        ui::note(tr(background_note())),
-                    )),
+                    .child(engine.map(|engine| folders::section(store, engine))),
             )
         }))
         .child(ensure_extensions().render_slot(SlotId::SettingsNotificationsAfter))
@@ -147,39 +136,40 @@ impl EngineSettings {
 }
 
 fn scope_choice(prefs: Preferences) -> impl IntoElement {
-    view()
-        .gap_3()
-        .child(
-            ui::choice(
-                "notifications.scope.title",
-                vec![
-                    option(AlertScope::All, "notifications.scope.all"),
-                    option(AlertScope::Important, "notifications.scope.important"),
-                    option(AlertScope::Off, "notifications.scope.off"),
-                ],
-                move || prefs.alert_rules().scope,
-                move |scope| {
-                    prefs.set_alert_rules(AlertRules {
-                        scope,
-                        ..untracked(|| prefs.alert_rules())
-                    });
-                },
-            )
-            .stacked(),
-        )
-        .child(ui::note(move || {
-            nsh_core::t!(match prefs.alert_rules().scope {
-                AlertScope::All => "notifications.scope.all_hint",
-                AlertScope::Important => "notifications.scope.important_hint",
-                AlertScope::Off => "notifications.scope.off_hint",
-            })
-        }))
+    ui::choice(
+        "notifications.scope.title",
+        vec![
+            option(AlertScope::All, "notifications.scope.all"),
+            option(AlertScope::Important, "notifications.scope.important"),
+            option(AlertScope::Off, "notifications.scope.off"),
+        ],
+        move || prefs.alert_rules().scope,
+        move |scope| {
+            prefs.set_alert_rules(AlertRules {
+                scope,
+                ..untracked(|| prefs.alert_rules())
+            });
+        },
+    )
+    .stacked()
+    .row()
+    .hint(move || {
+        nsh_core::t!(match prefs.alert_rules().scope {
+            AlertScope::All => "notifications.scope.all_hint",
+            AlertScope::Important => "notifications.scope.important_hint",
+            AlertScope::Off => "notifications.scope.off_hint",
+        })
+    })
 }
 
-fn delivery_mode(prefs: Preferences, alerts: Option<MailAlerts>) -> impl IntoElement {
-    view()
-        .gap_3()
-        .child(ui::choice(
+fn delivery_mode(
+    prefs: Preferences,
+    alerts: Option<MailAlerts>,
+    on: impl Fn() -> bool + Copy + 'static,
+    form: ui::Form,
+) -> ui::Form {
+    let form = form.row_when(on, move || {
+        ui::choice(
             "notifications.mail.title",
             vec![
                 option(
@@ -201,39 +191,34 @@ fn delivery_mode(prefs: Preferences, alerts: Option<MailAlerts>) -> impl IntoEle
                     alerts.refresh_permission();
                 }
             },
-        ))
-        .child(ui::note(tr("notifications.mail.hint")))
-        .child(dynamic(move || {
-            let alerts = alerts?;
-            prefs.mail_notification().uses_dynamic_island().then(|| {
-                view()
-                    .pt_2()
-                    .gap_2()
-                    .items_start()
-                    .child(
-                        ui::button(Variant::Outline, tr("notifications.mail.preview"))
-                            .on_press(move || alerts.present_preview()),
-                    )
-                    .child(ui::note(tr("notifications.mail.preview_hint")))
-                    .into_element()
-            })
-        }))
+        )
+        .row()
+    });
+    let Some(alerts) = alerts else {
+        return form;
+    };
+    form.row_when(
+        move || on() && prefs.mail_notification().uses_dynamic_island(),
+        move || {
+            ui::setting(tr("notifications.mail.preview_row")).control(
+                ui::button(Variant::Outline, tr("notifications.mail.preview"))
+                    .on_press(move || alerts.present_preview()),
+            )
+        },
+    )
 }
 
 fn system_permission(alerts: MailAlerts) -> impl IntoElement {
-    view()
-        .gap_3()
-        .items_start()
-        .child(ui::note(move || {
-            let key = match alerts.permission() {
+    ui::setting(tr("notifications.mail.permission.title"))
+        .hint(move || {
+            nsh_core::t!(match alerts.permission() {
                 NotificationPermission::Granted => "notifications.mail.permission.granted",
                 NotificationPermission::Default => "notifications.mail.permission.default",
                 NotificationPermission::Denied => "notifications.mail.permission.denied",
                 NotificationPermission::Unavailable => "notifications.mail.permission.unavailable",
-            };
-            SharedString::from(nsh_core::t!(key))
-        }))
-        .child(when(
+            })
+        })
+        .control(when(
             move || alerts.permission() == NotificationPermission::Default,
             move || {
                 ui::button(
@@ -246,26 +231,23 @@ fn system_permission(alerts: MailAlerts) -> impl IntoElement {
 }
 
 fn content_choice(prefs: Preferences) -> impl IntoElement {
-    view()
-        .gap_3()
-        .child(
-            ui::choice(
-                "notifications.content.title",
-                vec![
-                    option(AlertContent::Full, "notifications.content.full"),
-                    option(AlertContent::Sender, "notifications.content.sender"),
-                ],
-                move || prefs.alert_rules().content,
-                move |content| {
-                    prefs.set_alert_rules(AlertRules {
-                        content,
-                        ..untracked(|| prefs.alert_rules())
-                    });
-                },
-            )
-            .stacked(),
-        )
-        .child(ui::note(tr("notifications.content.hint")))
+    ui::choice(
+        "notifications.content.title",
+        vec![
+            option(AlertContent::Full, "notifications.content.full"),
+            option(AlertContent::Sender, "notifications.content.sender"),
+        ],
+        move || prefs.alert_rules().content,
+        move |content| {
+            prefs.set_alert_rules(AlertRules {
+                content,
+                ..untracked(|| prefs.alert_rules())
+            });
+        },
+    )
+    .stacked()
+    .row()
+    .hint(tr("notifications.content.hint"))
 }
 
 /// What becomes of the alerts while the app is not in front. NSH has no

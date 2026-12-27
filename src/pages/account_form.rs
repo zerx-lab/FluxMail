@@ -549,13 +549,12 @@ fn address_step(
     let busy = move || draft.busy();
     let edited = move || draft.edited();
     let proceed: Rc<dyn Fn()> = Rc::new(move || draft.proceed(Rc::clone(&on_added)));
-    let (hint, commit) = match draft.method.get() {
-        AddMethod::Automatic => ("accounts.add.other_hint", "accounts.add.continue"),
-        AddMethod::Gmail => ("accounts.add.google_hint", "accounts.form.google"),
+    let commit = match draft.method.get() {
+        AddMethod::Automatic => "accounts.add.continue",
+        AddMethod::Gmail => "accounts.form.google",
     };
     ui::dialog_body()
         .gap_4()
-        .child(ui::note(tr(hint)))
         .child(
             ui::text_field("accounts.form.address", draft.address)
                 .email()
@@ -656,7 +655,7 @@ fn servers_step(draft: Draft, setup: Setup, on_added: Rc<dyn Fn()>) -> impl Into
                     busy,
                     edited,
                     Rc::clone(&submit),
-                    view(),
+                    std::convert::identity,
                 )
             };
             let servers = if found {
