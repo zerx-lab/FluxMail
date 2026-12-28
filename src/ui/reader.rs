@@ -300,16 +300,20 @@ pub(crate) fn body_slot(
 }
 
 /// The envelope: the subject large on top, then the sender's avatar
-/// (`picture`, else the initials of `initials`) and identity with the date
-/// at the line's end, and the other envelope fields below them.
+/// (`picture`, else the initials of `initials`, or nothing while
+/// `picture_only`) and identity with the date at the line's end, and the
+/// other envelope fields below them.
 pub(crate) fn envelope(
     subject: impl IntoReactive<SharedString>,
     initials: SharedString,
     picture: impl Fn() -> Option<nsh_core::element::ImageSrc> + 'static,
+    picture_only: impl Fn() -> bool + 'static,
     sender: impl IntoElement,
     date: Option<SharedString>,
     fields: impl IntoElement,
 ) -> impl IntoElement {
+    let picture = Rc::new(picture);
+    let shown = Rc::clone(&picture);
     view()
         .gap_3()
         .child(
@@ -326,7 +330,14 @@ pub(crate) fn envelope(
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(sender_avatar(move || initials.to_string(), picture))
+                .child(when(
+                    move || !picture_only() || shown().is_some(),
+                    move || {
+                        let (initials, picture) = (initials.clone(), Rc::clone(&picture));
+                        sender_avatar(move || initials.to_string(), move || picture())
+                            .test_id("envelope-avatar")
+                    },
+                ))
                 .child(
                     // Give the sender spare space; wrap the date below the
                     // identity before truncating either line.
@@ -2280,6 +2291,7 @@ mod tests {
                 SharedString::from("Subject line"),
                 SharedString::from("Alice"),
                 || None,
+                || false,
                 super::envelope_sender("Alice".into(), Some("alice@example.org".into()), false),
                 Some(SharedString::from("16:48")),
                 view(),

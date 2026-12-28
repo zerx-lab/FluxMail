@@ -25,6 +25,9 @@ pub(crate) struct MessageRowData {
     pub(crate) correspondent: SharedString,
     /// Their contact's photo or their domain's logo, over the initials.
     pub(crate) picture: Option<nsh_core::element::ImageSrc>,
+    /// Junk without a contact's photo: the row has no avatar, not even
+    /// initials.
+    pub(crate) avatar_hidden: bool,
     /// Its date as the list reads it (`ui::list_date`).
     pub(crate) date: SharedString,
     pub(crate) subject: SharedString,
@@ -109,10 +112,25 @@ pub(crate) fn message_row(
     let name = move || data.with(|data| data.correspondent.clone());
     let unread = move || data.with(|data| data.unread);
     let picture = move || data.with(|data| data.picture.clone());
-    let avatar = list_avatar(name, picture, unread);
+    let hidden = move || data.with(|data| data.avatar_hidden);
+    let avatar = list_avatar(name, picture, unread, hidden);
     let avatar = match drag {
         Some(RowDrag { value, grab }) => view()
             .test_id("mail-row-handle")
+            // Without an avatar the handle is only as wide as the unread
+            // dot: take in the space on both sides of it.
+            .hit_slop(move || {
+                if hidden() {
+                    EdgeInsets {
+                        left: ROW_INSET,
+                        right: AVATAR_GAP,
+                        top: px(0.0),
+                        bottom: px(0.0),
+                    }
+                } else {
+                    EdgeInsets::default()
+                }
+            })
             .cursor(Cursor::Grab)
             .on_touch(move |event: &TouchEvent| {
                 if event.phase == TouchPhase::Start {
@@ -190,8 +208,14 @@ pub(crate) fn message_row(
             .child(preview)
             .child(account),
     );
-    row.child(lines)
-        .child(mail_row_divider(separated, list_avatar_size() + AVATAR_GAP))
+    row.child(lines).child(mail_row_divider(separated, move || {
+        let leading = if hidden() {
+            UNREAD_DOT
+        } else {
+            list_avatar_size()
+        };
+        leading + AVATAR_GAP
+    }))
 }
 
 fn correspondent(data: Memo<MessageRowData>) -> Text {
@@ -594,7 +618,7 @@ fn column_message_row(
                 }),
         )
         .child(lines)
-        .child(mail_row_divider(separated, UNREAD_DOT + COLUMN_GAP))
+        .child(mail_row_divider(separated, || UNREAD_DOT + COLUMN_GAP))
 }
 
 fn column_row_label(data: &MessageRowData) -> Option<SharedString> {
@@ -645,12 +669,15 @@ fn mail_row_button(
         })
 }
 
-fn mail_row_divider(separated: impl Fn() -> bool + 'static, leading: Points) -> View {
+fn mail_row_divider(
+    separated: impl Fn() -> bool + 'static,
+    leading: impl Fn() -> Points + 'static,
+) -> View {
     view()
         .absolute()
         .pointer_events(PointerEvents::None)
         .bottom(px(0.0))
-        .left(ROW_INSET + leading)
+        .left(move || ROW_INSET + leading())
         .right(ROW_INSET)
         .h(HAIRLINE)
         .bg(move || theme().border)

@@ -2090,10 +2090,13 @@ impl BodyHandle {
 struct Envelope {
     subject: Option<SharedString>,
     sender: Option<Correspondent>,
-    /// The folder of the message, whose being junk hides the logo.
+    /// The folder of the message; one of junk makes it junk too.
     mailbox: MailboxId,
+    /// The message is marked junk. Junk shows no logo, and no avatar at all
+    /// unless the sender's contact has a photo.
+    junk: bool,
     /// The sender may show their domain's logo: they are the message's own
-    /// `From` (not a claim inside it) and the message is not marked junk.
+    /// `From`, not a claim inside it.
     logo: bool,
     to: Vec<Correspondent>,
     cc: Vec<Correspondent>,
@@ -2138,12 +2141,13 @@ impl Envelope {
             subject: (!subject.trim().is_empty()).then(|| SharedString::from(subject.to_owned())),
             sender: from.cloned(),
             mailbox: message.mailbox,
+            junk: message.junk_state() == JunkState::Junk,
             logo: from.is_some_and(|from| {
                 message
                     .from
                     .as_ref()
                     .is_some_and(|own| own.address.eq_ignore_ascii_case(&from.address))
-            }) && message.junk_state() != JunkState::Junk,
+            }),
             to: to.to_vec(),
             cc: cc.to_vec(),
             bcc: body.and_then(|body| addresses(body.bcc.iter())),
@@ -2202,17 +2206,15 @@ impl Envelope {
             .gap_1p5()
             .child(content)
             .child(trust.mark());
+        let (mailbox, marked) = (self.mailbox, self.junk);
+        let junk = move || marked || store.is_junk_folder(mailbox);
         let picture = {
             let address = self.sender.as_ref().map(|from| from.address.clone());
-            let (mailbox, logo) = (self.mailbox, self.logo);
+            let logo = self.logo;
             let prefs = use_preferences();
             move || {
                 let address = address.as_deref()?;
-                store.avatar(
-                    address,
-                    logo && !store.is_junk_folder(mailbox),
-                    prefs.site_icons(),
-                )
+                store.avatar(address, logo && !junk(), prefs.site_icons())
             }
         };
         styled::envelope(
@@ -2223,6 +2225,7 @@ impl Envelope {
             },
             name,
             picture,
+            junk,
             content,
             self.date.clone(),
             fields,

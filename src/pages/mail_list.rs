@@ -2820,12 +2820,11 @@ fn build_message_row_data(
                 .map(|account| SharedString::from(account.label().to_owned()))
         })
         .flatten();
+    let junk = message.junk_state() == JunkState::Junk || store.is_junk_folder(message.mailbox);
     // A logo or site icon stands for the sender's domain: never for a
     // recipient, nor on junk.
     let picture = address.and_then(|address| {
-        let domain_pictures = message.from.as_ref() == Some(address)
-            && message.junk_state() != JunkState::Junk
-            && !store.is_junk_folder(message.mailbox);
+        let domain_pictures = message.from.as_ref() == Some(address) && !junk;
         store.avatar(
             &address.address,
             domain_pictures,
@@ -2863,6 +2862,7 @@ fn build_message_row_data(
     }
     ui::MessageRowData {
         correspondent,
+        avatar_hidden: junk && picture.is_none(),
         picture,
         date: ui::list_date(message.date),
         subject: message_subject(message),

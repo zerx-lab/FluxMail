@@ -310,6 +310,70 @@ fn a_pinned_message_leads_the_list_folds_away_and_undo_puts_it_back() -> Result<
     Ok(())
 }
 
+/// Junk has no avatar in its row or envelope, other mail has; the row can
+/// still be dragged onto the reading pane.
+#[test]
+fn junk_shows_no_avatar_and_its_row_still_drags() -> Result<(), String> {
+    const HANDLE: &str = "id:mail-row-handle >> nth=0";
+    const AVATAR: &str = "id:envelope-avatar";
+    let dir = tempdir().unwrap();
+    {
+        let mut db = open_db(dir.path());
+        let folders = add_account(&mut db, OWNER, &pop3(OWNER), &FOLDERS);
+        fill(
+            &mut db,
+            folders[0],
+            vec![message(1, "ada@friends.example", "Wanted letter")],
+        );
+        fill(
+            &mut db,
+            folders[2],
+            vec![
+                message(2, "shop@offers.example", "Older offer"),
+                message(3, "shop@offers.example", "Newest offer"),
+            ],
+        );
+    }
+    let mut app = start(dir.path(), false);
+    let bounds = |app: &mut Headless, selector: &str| {
+        app.screen()
+            .layout(selector)?
+            .map(|layout| layout.bounds)
+            .ok_or_else(|| format!("no {selector}"))
+    };
+
+    app.wait_for(&row("Wanted letter"))?;
+    let avatar = bounds(&mut app, HANDLE)?.size.width;
+    let text = bounds(&mut app, &row("Wanted letter"))?.origin.x;
+    app.press(&row("Wanted letter"))?;
+    app.wait_for("Body of Wanted letter.")?;
+    app.wait_for(AVATAR)?;
+
+    app.press("role:tab[Spam]")?;
+    app.wait_for(&row("Newest offer"))?;
+    let column = bounds(&mut app, HANDLE)?.size.width;
+    check(column.0 < avatar.0 / 2.0, "no room is kept for an avatar")?;
+    let moved = bounds(&mut app, &row("Newest offer"))?.origin.x;
+    check(moved < text, "the text starts further left")?;
+    app.press(&row("Newest offer"))?;
+    app.wait_for("Body of Newest offer.")?;
+    absent(&app, AVATAR)?;
+
+    let from = bounds(&mut app, "id:mail-row-handle >> nth=1")?.center();
+    let pane = bounds(&mut app, "id:reader-split")?;
+    let to = point(
+        pane.origin.x + pane.size.width * 0.9,
+        pane.origin.y + pane.size.height * 0.5,
+    );
+    app.drag(
+        "id:mail-row-handle >> nth=1",
+        point(to.x - from.x, to.y - from.y),
+        DragOptions::default(),
+    )?;
+    app.wait_for("id:reader-beside")?;
+    app.wait_for("Body of Older offer.")
+}
+
 #[test]
 fn a_pin_beyond_the_loaded_page_still_leads_the_list() -> Result<(), String> {
     let dir = tempdir().unwrap();

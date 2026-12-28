@@ -168,7 +168,7 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 | `sidebar_group(title, name, action, open, on_toggle, rows)` | 邮件侧栏可收起的分组：标题是整行按钮，标题后跟箭头，收起时不保留组内的行。无障碍名称用 `name`，账户分组读作“某账户的文件夹”，与活动栏的账户按钮区分。各组的收起状态存在偏好里(`foldedGroups`)，重开应用后不变 |
 | `tab_list(variant, label, items, selected, on_select)` | 原生 Tabs，每组一个 Tab 停靠点，方向键移动并选中。`Sidebar` 使用中性选中底，`Underline` 为账户详情的下划线标签，`Segmented` 用在紧凑切换区 |
 | `sidebar_row(icon, label, selected)` | 账户文件夹和普通导航行与 `Sidebar` 标签共用 `sidebar_row_height()`(桌面为控件高度 28pt)和图标槽。计数使用等宽数字，零时隐藏，无障碍值播报未读数 |
-| `message_row(MessageRowData, selected, separated)` | 三栏按发件人与时间、主题与标记、摘要与账户扫读。未读加重，选中用强调色浅底，内缩分隔线到选区边缘即止。触屏可显示两行摘要 |
+| `message_row(MessageRowData, selected, separated)` | 三栏按发件人与时间、主题与标记、摘要与账户扫读。未读加重，选中用强调色浅底，内缩分隔线到选区边缘即止。触屏可显示两行摘要。垃圾邮件没有联系人照片时不留头像位(信头同此)，未读点独占行首窄列，该列仍是拖柄 |
 | `search_field` / `filter_bar` | 搜索框为控件高度，前置放大镜、整框焦点环与清除按钮，聚焦且有文字时 Escape 清空。列表搜索框用 `input` 细边、Return 提交；附件中心的工具栏搜索最宽 240pt，只铺淡底、用紧凑圆角。工具栏里的范围菜单用无边框的 `toolbar_menu_button`，表单里用 `menu_button`。筛选项随文字与计数定宽，当前项单独铺浅底，窄栏按完整项换行；`filter_bar` 与 `menu_button` 带 `ButtonSize`,同一工具栏(如写邮件顶栏的 `Sm`)只用一种尺寸 |
 | `more_button(label, loading)` | 列表末尾取更多内容的 Ghost 小按钮(加载更多、下载更早的邮件)。加载时文字前显示旋转圆环，文字改为“正在加载…”，保持可聚焦并忽略重复按下；只刷新已显示的行时不算加载。用 `list_end` 接在最后一行之后随列表滚动，到底才出现，不固定在栏底 |
 | `header_button(icon, name, spinning)` | 列页头的 Ghost 图标按钮。选择邮件、布局、同步、发件箱、写邮件按平台共用扁平工具组；桌面带提示；`spinning` 时图标旋转(减少动效时不转) |
