@@ -13,7 +13,7 @@ verified: 2026-12-14
 NSH 的签名 `.nshpkg` 交付 TSX 和资源,不改编译进二进制的 Rust。0.9.0 的 `nsh/updater` 除整应用更新外还有 `checkForPackage`/`downloadPackage`,需打包 TSX 入口并信任 `updater.packages.roots`。`nsh-engine/src/updates.rs` 在下次启动验证、试运行,失败回退。不同于当前会话插槽变更和开发期 HMR。
 
 ## 如何应用
-1. 新增 UI 功能必须封装为独立 `#[component]` 模块,状态只经 `use_store()` / `use_nav()` / `use_preferences()` / `use_extensions()` 上下文读取,禁止跨 `src/pages/*` 兄弟模块直接依赖私有内部函数。
+1. 新增 UI 功能必须封装为独立 `#[component]` 模块,状态只经 `use_store()` / `ensure_nav()` / `use_preferences()` / `use_extensions()` 上下文读取,禁止跨 `src/pages/*` 兄弟模块直接依赖私有内部函数。
 2. 每个核心面板必须走 `Extensions::render_surface(SurfaceId, fallback)` 支持按面整块热替换,并在工具栏/边栏/页眉留好命名 `SlotId`(`Extensions::render_slot`),包裹 `catch_error` 故障隔离。
 3. 导航(`Tab::Extension`)、设置分区(`SettingsSection::Extension`)、命令面板保持开放注册;新增模块同步注册到 `#[native_module("fluxmail/native")]`,协议调用走通用 `FluxMailStore` JSON `Query`/`Command`/`Event` 桥接。
 4. RAII 令牌 `Drop` 可能在 `Core::drop`(无 reactive graph)下运行,注册表用 `thread_local!` 表 + `async_channel` 通知 `Signal` 版本号;组件内持有令牌用 `Rc<RefCell<Option<ExtensionToken>>>` 配合 `cleanup`,避免 `Stored` 在 `cleanup` 前已释放。

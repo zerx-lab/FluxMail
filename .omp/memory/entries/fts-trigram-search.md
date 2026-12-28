@@ -17,4 +17,4 @@ ttl_days: 90
 改搜索 schema 时只写迁移步骤,不加实体;改搜索查询时保留短查询分支。
 
 ## 证据
-`crates/fluxmail-store-sqlite/tests/storage.rs` 的 `short_needles_are_literal_text_not_patterns` 覆盖 ASCII 大小写和字面符号。`src/migrate/tests.rs` 有重建索引与删除触发器的测试。
+`crates/fluxmail-store-sqlite/tests/storage.rs` 的 `short_needles_are_literal_text_not_patterns` 覆盖 ASCII 大小写和字面符号。`crates/fluxmail-store-sqlite/src/migrate/tests.rs` 有重建索引与删除触发器的测试。

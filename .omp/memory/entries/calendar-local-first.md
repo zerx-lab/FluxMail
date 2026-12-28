@@ -2,10 +2,7 @@
 id: calendar-local-first
 kind: decision
 summary: 日历本地优先:事件存 SQLite,iTIP 邀请按 uid 镜像到账户只读邀请日历;RRULE 按事件时区墙钟展开(DST 不变),floating 按查询 zone;提醒挂 snooze 计时线程,已发键持久化;单实例编辑/删除写 override(含时间/文本/提醒),邀请支持 EXDATE 与先实例后主事件
-anchors:
-  - crates/fluxmail-engine/src/recurrence.rs
-  - crates/fluxmail-engine/src/engine/calendar.rs
-  - src/pages/calendar.rs
+anchors: [crates/fluxmail-engine/src/recurrence.rs, crates/fluxmail-engine/src/engine/calendar.rs, src/pages/calendar.rs]
 verified: 2026-12-25
 ---
 - 事件存 `calendars`/`calendar_events`；`uid` 在日历内唯一，邀请在读取正文时镜像到账户的只读邀请日历，取消/回复写回状态。
