@@ -293,6 +293,16 @@ jobs:
         with:
           version: ${{ needs.meta.outputs.nsh }}
 
+      # The fat LTO link needs more than the runner's 8 GB of RAM; its OOM kill
+      # takes the actions runner down before it can upload any log.
+      - name: Add swap for the LTO link
+        run: |
+          sudo fallocate -l 4G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Cache Cargo
         uses: actions/cache@v4
         with:
