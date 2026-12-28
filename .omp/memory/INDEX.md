@@ -51,4 +51,5 @@
 - [esa-website-hosting](entries/esa-website-hosting.md) · gotcha · 官网在阿里云 ESA:运行时无 node:module 与全局 process，变量只从 fetch 的 env 传入;esa-cli 不发送 htmlHandling，页面须输出成 help.html;预览域名只读 production;静态文件的安全头与缓存头在 ESA 站点规则里，不在仓库
 - [webview-swallows-system-keys](entries/webview-swallows-system-keys.md) · gotcha · macOS 上 WKWebView 聚焦时先吃掉 Command 组合键，页面不处理才由 WebKit 重发给菜单；Cmd+Q/H/M 等系统键 NSH 键表绑不了，阅读栏由 reader_bridge 在页面 keydown 里 preventDefault 后发 menu 消息，走 perform_menu_role
 - [gmail-app-password](entries/gmail-app-password.md) · decision · Gmail 的非 OAuth 登录选应用专用密码走 IMAP/SMTP，不做刷新令牌导入；Google 不在 OAuth 之外签发 Gmail 令牌
+- [app-update-like-tern](entries/app-update-like-tern.md) · preference · 应用更新的视觉与交互照 Tern:后台静默检查下载，就绪时提示一次并在标题栏常驻“重启以更新”胶囊；替换应用前必须先调 nsh_core::restart::remember_program，否则 restart() 会启动被移走的旧程序；NSH fetch 无下载进度，用 Range 分段取
 - [nsh-windows-caption-buttons](entries/nsh-windows-caption-buttons.md) · gotcha · NSH 0.11.0 Windows 上 transparent 窗口按 frameless 处理，不画系统标题按钮；要让 app 自绘需设 TitleBarOptions.controls = App 并用 window_control 视图（不能加 on_press，否则命中测试不再当窗口框架）
