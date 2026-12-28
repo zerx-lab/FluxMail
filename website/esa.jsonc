@@ -1,0 +1,11 @@
+{
+  // 阿里云 ESA 函数和 Pages。先运行 `bun run build:esa`，再运行 `bun run deploy`。
+  "name": "fluxmail-website",
+  "description": "FluxMail 官网",
+  // 未命中静态文件的请求（无语言前缀的地址、/download、服务函数、404）由它处理。
+  // 不要设置 assets.notFoundStrategy：设置后浏览器导航不再进入函数。
+  "entry": "./esa/entry.js",
+  "assets": {
+    "directory": "./.output/public"
+  }
+}
