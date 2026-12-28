@@ -33,6 +33,9 @@ pub(crate) enum Variant {
     /// A quiet action in a header, a toolbar or a sidebar: no boundary
     /// until hovered.
     Ghost,
+    /// Something good that waits for the person: accent text over a tint of
+    /// the accent.
+    Tint,
 }
 
 /// How large a button draws: its height, padding, text, icon and corners
@@ -83,6 +86,7 @@ fn content_color(variant: Variant) -> AdaptiveColor {
         Variant::Primary => theme().primary_foreground,
         Variant::Outline | Variant::Ghost => theme().secondary_foreground,
         Variant::Danger => theme().destructive,
+        Variant::Tint => primary_hover(),
     }
 }
 
@@ -664,6 +668,10 @@ fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonEl
         Variant::Ghost => button
             .hover(|s| s.bg(move || theme().accent))
             .active(|s| s.bg(move || theme().secondary)),
+        Variant::Tint => button
+            .bg(move || theme().primary.opacity(0.10))
+            .hover(|s| s.bg(move || theme().primary.opacity(0.16)))
+            .active(|s| s.bg(move || theme().primary.opacity(0.20))),
     };
     let reduced = reduce_motion();
     button.when(!reduced, |button| {

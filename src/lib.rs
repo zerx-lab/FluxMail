@@ -263,6 +263,12 @@ fn app_shell(
         setup(extensions);
     }
     let over = pages::provide_over_pages();
+    #[cfg(not(target_arch = "wasm32"))]
+    provide_context(store::Updates::start(
+        std::rc::Rc::new(updates::Packaged),
+        prefs,
+        store.notifications(),
+    ));
     let residency = Residency::start(store, prefs, nav);
     provide_context(residency);
     let alerts = MailAlerts::start(store, prefs, nav);

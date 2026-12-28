@@ -337,6 +337,16 @@ pub(crate) enum SiteIcons {
     Off,
 }
 
+/// Whether the app looks for newer versions by itself and installs a
+/// downloaded one as it quits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AutoUpdate {
+    #[default]
+    On,
+    Off,
+}
+
 /// What a swipe across a message row does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -473,6 +483,7 @@ struct Saved {
     pinned_folded: bool,
     folded_groups: BTreeSet<SidebarGroup>,
     calendar: CalendarLook,
+    auto_update: AutoUpdate,
 }
 
 impl Saved {
@@ -509,6 +520,7 @@ pub(crate) struct Preferences {
     pinned_folded: Signal<bool>,
     folded_groups: Signal<BTreeSet<SidebarGroup>>,
     calendar: Signal<CalendarLook>,
+    auto_update: Signal<AutoUpdate>,
     notifications: Option<super::Notifications>,
     save_failed: Stored<bool>,
 }
@@ -557,6 +569,7 @@ impl Preferences {
             pinned_folded: signal(saved.pinned_folded),
             folded_groups: signal(saved.folded_groups),
             calendar: signal(saved.calendar),
+            auto_update: signal(saved.auto_update),
             notifications: super::try_use_store().map(super::Store::notifications),
             save_failed: stored(false),
         }
@@ -668,6 +681,16 @@ impl Preferences {
             SiteIcons::Off
         };
         self.change(self.site_icons, value);
+    }
+
+    /// Whether newer versions are fetched and installed without asking.
+    pub(crate) fn auto_update(self) -> bool {
+        self.auto_update.get() == AutoUpdate::On
+    }
+
+    pub(super) fn set_auto_update(self, on: bool) {
+        let value = if on { AutoUpdate::On } else { AutoUpdate::Off };
+        self.change(self.auto_update, value);
     }
 
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
@@ -848,6 +871,7 @@ impl Preferences {
             pinned_folded: self.pinned_folded.get_untracked(),
             folded_groups: self.folded_groups.get_untracked(),
             calendar: self.calendar.get_untracked(),
+            auto_update: self.auto_update.get_untracked(),
         };
         let result = serde_json::to_string(&saved)
             .map_err(|error| error.to_string())

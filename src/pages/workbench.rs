@@ -29,7 +29,8 @@ use crate::{
     i18n::tr,
     nav::{AddStep, ComposeRequest, MailPage, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
     store::{
-        ColumnLayout, Store, provide_surface_shown, try_use_residency, use_preferences, use_store,
+        ColumnLayout, Residency, Store, provide_surface_shown, try_use_residency, use_preferences,
+        use_store,
     },
     ui::{self, Activity, Icon, StripTab, UiLabel, activity},
 };
@@ -77,6 +78,7 @@ fn workbench_view() -> impl IntoElement {
     // Before the commands' keys: see `app_menu::install`.
     app_menu::install(cx, has_sidebar);
     bind_command_keys(cx, move || nav.active() == Tab::Contacts);
+    let updates = cx.residency.and_then(Residency::updates);
     let rail_tools = view()
         .items_center()
         .gap_1()
@@ -168,6 +170,25 @@ fn workbench_view() -> impl IntoElement {
                     ui::search_button(tr("command.search"), "mod+k")
                         .on_press(move || nav.open_palette()),
                 )
+                .child(updates.map(|updates| {
+                    when(
+                        move || updates.ready().is_some(),
+                        move || {
+                            ui::update_pill(
+                                move || {
+                                    updates.ready().map_or_else(String::new, |release| {
+                                        nsh_core::t!("update.ready_tip", version = release.version)
+                                    })
+                                },
+                                move || {
+                                    if let Some(residency) = cx.residency {
+                                        residency.restart_to_update();
+                                    }
+                                },
+                            )
+                        },
+                    )
+                }))
                 .child(task_bell()),
         ))
         .child(

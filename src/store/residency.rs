@@ -22,7 +22,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{CloseAction, Preferences, Store};
+use super::{CloseAction, Preferences, Store, Updates};
 use crate::{
     nav::{ComposeRequest, Nav},
     ui,
@@ -41,9 +41,19 @@ pub(crate) struct Residency {
     store: Store,
     prefs: Preferences,
     nav: Nav,
+    /// `None` in a tree that does not update the app.
+    updates: Option<Updates>,
     window: Stored<Option<WindowRef>>,
     /// Whether the question before quitting is open.
     asking: Stored<bool>,
+}
+
+/// Why the app ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Quit,
+    /// To start again as the version that is ready.
+    Update,
 }
 
 /// The ambient [`Residency`]: `None` in a tree that does not own the main
@@ -76,6 +86,7 @@ impl Residency {
             store,
             prefs,
             nav,
+            updates: use_context::<Updates>(),
             window: stored(None),
             asking: stored(false),
         };
@@ -112,11 +123,52 @@ impl Residency {
         dock::set_visible(true);
     }
 
+    /// The app's self-update, where it has one.
+    pub(crate) fn updates(self) -> Option<Updates> {
+        self.updates
+    }
+
+    /// Restarts as the version that is ready, else looks for a newer one:
+    /// what the update command does now.
+    pub(crate) fn update(self) {
+        let Some(updates) = self.updates else {
+            return;
+        };
+        if untracked(|| updates.ready()).is_some() {
+            self.restart_to_update();
+        } else {
+            updates.check();
+        }
+    }
+
+    /// Installs the version that is ready and starts it, asking first as
+    /// [`Self::request_quit`] does.
+    pub(crate) fn restart_to_update(self) {
+        self.request_leave(Leave::Update);
+    }
+
     /// Quits, asking first when that loses a message being written or keeps
     /// one from leaving. Every way the person ends the app comes through
     /// here; requests made while the question is open bring it to the front
     /// and share its answer.
     pub(crate) fn request_quit(self) {
+        self.request_leave(Leave::Quit);
+    }
+
+    fn leave(self, why: Leave) {
+        match (why, self.updates) {
+            (Leave::Update, Some(updates)) => updates.install_and_restart(),
+            (Leave::Update, None) => {}
+            (Leave::Quit, updates) => {
+                if let Some(updates) = updates {
+                    updates.install_on_quit();
+                }
+                quit();
+            }
+        }
+    }
+
+    fn request_leave(self, why: Leave) {
         if self.asking.get() {
             self.show();
             return;
@@ -127,21 +179,25 @@ impl Residency {
             .outbox
             .with_untracked(|items| quit_consequence(writing, items));
         let Some(consequence) = consequence else {
-            quit();
+            self.leave(why);
             return;
         };
         self.asking.replace(true);
         self.show();
         self.store.run_operation(async move {
-            let title = nsh_core::t!("quit.title");
+            let (title, confirm) = match why {
+                Leave::Quit => ("quit.title", "quit.confirm"),
+                Leave::Update => ("quit.update_title", "quit.update_confirm"),
+            };
+            let title = nsh_core::t!(title);
             let answer = if writing {
-                ui::confirm_destructive(title, consequence, "quit.confirm").await
+                ui::confirm_destructive(title, consequence, confirm).await
             } else {
-                ui::confirm_text(title, nsh_core::t!(consequence), "quit.confirm").await
+                ui::confirm_text(title, nsh_core::t!(consequence), confirm).await
             };
             self.asking.replace(false);
             match answer {
-                Ok(true) => quit(),
+                Ok(true) => self.leave(why),
                 Ok(false) => cancel_quit_request(),
                 Err(error) => {
                     cancel_quit_request();
@@ -157,7 +213,7 @@ impl Residency {
     /// in the menu bar, and a sign-in waiting for its page or code is over.
     pub(crate) fn close_main_window(self, reason: CloseReason) {
         if reason == CloseReason::System {
-            quit();
+            self.leave(Leave::Quit);
             return;
         }
         if self.prefs.close_action() == CloseAction::Quit {

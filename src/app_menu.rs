@@ -47,6 +47,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         "app.name",
         &[
             Entry::Role(MenuRole::About, "menu.about"),
+            Entry::Run(Command::Update),
             Entry::Separator,
             Entry::Titled(
                 Command::Settings(SettingsSection::Accounts),

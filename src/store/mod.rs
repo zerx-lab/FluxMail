@@ -62,6 +62,9 @@ mod threads;
 mod transfer;
 mod translate;
 pub(crate) mod triage;
+#[cfg(test)]
+mod update_tests;
+mod updates;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
@@ -98,8 +101,8 @@ pub(crate) use mail_alerts::{
 pub(crate) use message::{Message, failure as describe, outbox_failure, outbox_reason};
 pub(crate) use network::{CertificateCheck, Server};
 pub(crate) use notifications::{
-    MoveKind, MoveReceipt, Moved, Notifications, UndoOffer, provide_surface_shown, shown_revision,
-    surface_shown,
+    MoveKind, MoveReceipt, Moved, News, NewsAction, NewsTone, Notifications, UndoOffer,
+    provide_surface_shown, shown_revision, surface_shown,
 };
 pub(crate) use preferences::{
     Blur, CalendarLook, CalendarPeriod, CloseAction, Glass, InboxLayout, Language,
@@ -110,6 +113,10 @@ pub(crate) use residency::{Residency, try_use_residency};
 pub(crate) use transfer::{
     BackupFile, ImportFailure, ImportSource, MailExport, TransferJob, TransferOutcome,
     TransferResult, write_file, write_private,
+};
+pub(crate) use updates::{
+    RELEASES_URL, Release, Support, Swap, UpdateFailure, UpdateSource, UpdateStatus, Updates,
+    this_build,
 };
 
 /// Final outcome of a completed background send/draft task.

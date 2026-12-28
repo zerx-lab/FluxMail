@@ -12,13 +12,17 @@ use super::{
     glass::{Edge, Host, Weight, material, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, RISE_SM, rise_in},
+    theme::primary_hover,
     tokens::GUTTER,
     tooltip::tip,
 };
 use crate::{
     i18n::tr,
     nav::ensure_nav,
-    store::{MoveReceipt, Notifications, Store, UndoOffer, use_store},
+    store::{
+        MoveReceipt, News, NewsAction, NewsTone, Notifications, RELEASES_URL, Store, UndoOffer,
+        try_use_residency, use_store,
+    },
 };
 
 const MAX_WIDTH: Points = px(400.0);
@@ -43,6 +47,8 @@ pub(crate) fn notification_layer(
             && let Some((id, offer)) = notifications.undo_offer()
         {
             offer_feedback(notifications, id, offer).into_element()
+        } else if let Some((id, news)) = notifications.news(dialog) {
+            news_feedback(notifications, id, &news).into_element()
         } else {
             let notice = visible.get()?;
             let id = notice.id;
@@ -226,6 +232,81 @@ fn done_feedback(notifications: Notifications, id: u64, done: SharedString) -> i
         .child(
             sized_icon_button(ButtonSize::Sm, Icon::Close, tr("notifications.dismiss"))
                 .on_press(dismiss),
+        )
+}
+
+/// News of the app itself, with what it offers to do about it, for as long as
+/// a move's notice shows.
+fn news_feedback(notifications: Notifications, id: u64, news: &News) -> impl IntoElement {
+    let store = use_store();
+    let residency = try_use_residency();
+    let dismiss = move || notifications.dismiss_news(id);
+    let hovered = signal(false);
+    dismiss_after(hovered, dismiss);
+    let (glyph, failed) = match (news.tone, news.action) {
+        (NewsTone::Failed, _) => (Icon::CircleAlert, true),
+        (NewsTone::Info, Some(_)) => (Icon::Download, false),
+        (NewsTone::Info, None) => (Icon::CheckCircle, false),
+    };
+    let action = news.action.map(|action| {
+        let label = match action {
+            NewsAction::RestartToUpdate => "update.toast.restart_action",
+            NewsAction::OpenReleases => "update.open_release",
+        };
+        sized_button(Variant::Tint, ButtonSize::Sm, tr(label)).on_press(move || {
+            dismiss();
+            match action {
+                NewsAction::RestartToUpdate => {
+                    if let Some(residency) = residency {
+                        residency.restart_to_update();
+                    }
+                }
+                NewsAction::OpenReleases => store.run_operation(async {
+                    let _opened = open_url(RELEASES_URL).await;
+                }),
+            }
+        })
+    });
+    let spoken = SharedString::from(format!("{}\n{}", news.title, news.detail));
+    view()
+        .p_3()
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
+        .child(
+            toast()
+                .accessibility_label(move || Some(spoken.clone()))
+                .on_dismiss_request(dismiss)
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(icon(glyph, IconSize::Nav).text_color(move || {
+                    if failed {
+                        theme().destructive
+                    } else {
+                        primary_hover()
+                    }
+                }))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_0p5()
+                        .child(
+                            text(news.title.clone())
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            text(news.detail.clone())
+                                .text_xs()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(action)
+                .child(
+                    sized_icon_button(ButtonSize::Sm, Icon::Close, tr("notifications.dismiss"))
+                        .on_press(dismiss),
+                ),
         )
 }
 

@@ -97,6 +97,7 @@ mod titlebar;
 mod today;
 mod tokens;
 mod tooltip;
+mod updates;
 mod verification;
 mod window_controls;
 mod workbench;
@@ -198,6 +199,7 @@ pub(crate) use tokens::{
     DIALOG_WIDTH, FORM_DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, TAB_BLEED,
     TITLE_BAR_HEIGHT,
 };
+pub(crate) use updates::{Standing, UpdateTone, update_pill, update_standing};
 pub(crate) use workbench::rail_primary;
 pub(crate) use workbench::{
     Activity, StripTab, activity, activity_bar, notification_bell_trigger, rail_account,

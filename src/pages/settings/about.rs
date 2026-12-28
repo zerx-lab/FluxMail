@@ -1,270 +1,198 @@
-//! About: the app version and self-update from the signed CNB release
-//! manifest.
+//! About: the version that runs, where its update stands, and whether
+//! updates install by themselves.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
-
+use nsh_base::theme;
 use nsh_core::prelude::*;
-#[cfg(not(target_arch = "wasm32"))]
-use nsh_updater::Available;
 
 use crate::{
     extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
-    ui,
+    store::{
+        RELEASES_URL, Residency, Support, UpdateStatus, Updates, this_build, try_use_residency,
+        use_preferences,
+    },
+    ui::{self, Icon, Standing, UpdateTone, Variant},
 };
-#[cfg(not(target_arch = "wasm32"))]
-use crate::{ui::Variant, updates::{self, Failure}};
 
-#[cfg(not(target_arch = "wasm32"))]
-const RELEASES_URL: &str = "https://cnb.cool/zerx-lab/FluxMail/-/releases/latest";
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, PartialEq)]
-enum State {
-    Idle,
-    Checking,
-    UpToDate,
-    Available(Available),
-    Downloading(Available),
-    Ready(Available, PathBuf),
-    Installing,
-    Failed(Failure),
-}
+/// Release notes past this length are cut.
+const NOTES_LIMIT: usize = 6000;
 
 /// Standalone hot-swappable about settings surface.
 pub(super) fn about_settings_surface() -> impl IntoElement {
     ensure_extensions().render_surface(SurfaceId::SETTINGS_ABOUT, about_settings_view)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn about_settings_view() -> impl IntoElement {
-    let state = signal(State::Idle);
-    let owner = Owner::current();
-    let supported = updates::supported();
-    let installable = updates::installable();
+    let build = || nsh_core::t!("update.build", version = this_build());
+    let updating =
+        try_use_residency().and_then(|residency| Some((residency, residency.updates()?)));
+    let form = match updating {
+        Some((residency, updates)) => update_rows(residency, updates, build),
+        None => ui::form().row(ui::setting(build)),
+    };
+    view()
+        .gap_6()
+        .child(ui::form_section(tr("about.title"), form))
+}
 
-    let busy = move || {
-        matches!(
-            state.get(),
-            State::Checking | State::Downloading(_) | State::Installing
+fn update_rows(
+    residency: Residency,
+    updates: Updates,
+    build: impl Fn() -> String + 'static,
+) -> ui::Form {
+    let prefs = use_preferences();
+    let standing = computed(move || standing(updates));
+    let supported = move || updates.support() != Support::None;
+    let notes = move || {
+        let release = updates.ready().or_else(|| match updates.status() {
+            UpdateStatus::Available(release) => Some(release),
+            _ => None,
+        });
+        release
+            .and_then(|release| release.notes)
+            .map(|notes| notes.trim().chars().take(NOTES_LIMIT).collect::<String>())
+            .unwrap_or_default()
+    };
+    ui::form()
+        .row(ui::update_standing(standing))
+        .row(
+            ui::setting(build)
+                .hint(tr("update.source_hint"))
+                .control(when(supported, move || actions(residency, updates))),
         )
-    };
-
-    let check = move || {
-        if busy() || !supported {
-            return;
-        }
-        state.set(State::Checking);
-        owner.run(|| {
-            spawn(async move {
-                let next = match updates::check().await {
-                    Ok(Some(available)) => State::Available(available),
-                    Ok(None) => State::UpToDate,
-                    Err(failure) => State::Failed(failure),
-                };
-                state.try_set(next);
-            });
-        });
-    };
-
-    let download = move |available: Available| {
-        state.set(State::Downloading(available.clone()));
-        owner.run(|| {
-            spawn(async move {
-                let next = match updates::download(&available).await {
-                    Ok(path) => State::Ready(available, path),
-                    Err(failure) => State::Failed(failure),
-                };
-                state.try_set(next);
-            });
-        });
-    };
-
-    let install = move |path: PathBuf| {
-        state.set(State::Installing);
-        owner.run(|| {
-            spawn(async move {
-                match updates::install(&path) {
-                    Ok(()) => nsh_core::element::desktop::restart(),
-                    Err(failure) => {
-                        state.try_set(State::Failed(failure));
-                    }
-                }
-            });
-        });
-    };
-
-    let status_text = move || match state.get() {
-        State::Idle => nsh_core::t!("about.update.idle"),
-        State::Checking => nsh_core::t!("about.update.checking"),
-        State::UpToDate => nsh_core::t!("about.update.up_to_date"),
-        State::Available(available) => {
-            nsh_core::t!("about.update.available", version = available.version)
-        }
-        State::Downloading(_) => nsh_core::t!("about.update.downloading"),
-        State::Ready(_, _) => nsh_core::t!("about.update.ready"),
-        State::Installing => nsh_core::t!("about.update.installing"),
-        State::Failed(failure) => failure_text(&failure),
-    };
-
-    let detail_text = move || match state.get() {
-        State::Failed(failure) => failure.detail().unwrap_or_default().to_owned(),
-        _ => String::new(),
-    };
-
-    let notes_text = move || match state.get() {
-        State::Available(available)
-        | State::Downloading(available)
-        | State::Ready(available, _) => available
-            .notes
-            .as_deref()
-            .map(|notes| notes.chars().take(6000).collect())
-            .unwrap_or_default(),
-        _ => String::new(),
-    };
-
-    let busy_label = move || match state.get() {
-        State::Checking => nsh_core::t!("about.update.checking"),
-        State::Installing => nsh_core::t!("about.update.installing"),
-        _ => nsh_core::t!("about.update.downloading"),
-    };
-
-    let update_row = view()
-        .gap_2()
-        .child(ui::caption(status_text))
-        .child(when(
-            move || !detail_text().is_empty(),
-            move || ui::note(detail_text),
-        ))
-        .child(ui::busy_edge(
+        .row_when(
+            move || updates.support() == Support::Full,
             move || {
-                matches!(
-                    state.get(),
-                    State::Checking | State::Downloading(_) | State::Installing
-                )
-            },
-            busy_label,
-        ))
-        .child(
-            when(move || !notes_text().is_empty(), move || {
-                view()
-                    .gap_1()
-                    .child(ui::note(tr("about.update.notes")))
-                    .child(
-                        text(notes_text)
-                            .text_sm()
-                            .text_pretty()
-                            .selectable(true),
-                    )
-            }),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    ui::button(Variant::Outline, tr("about.update.check"))
-                        .disabled(move || {
-                            busy()
-                                || !supported
-                                || matches!(state.get(), State::Available(_) | State::Ready(_, _))
-                        })
-                        .on_press(check),
-                )
-                .child(when(
-                    move || matches!(state.get(), State::Available(_) | State::Ready(_, _)),
+                ui::named_switch_row(
+                    tr("update.auto"),
                     move || {
-                        ui::button(Variant::Primary, move || match state.get() {
-                            State::Available(_) => nsh_core::t!("about.update.download"),
-                            State::Ready(_, _) => nsh_core::t!("about.update.install"),
-                            _ => String::new(),
-                        })
-                        .disabled(move || {
-                            matches!(state.get(), State::Available(_)) && !installable
-                        })
-                        .on_press(move || match state.get_untracked() {
-                            State::Available(available) => download(available),
-                            State::Ready(_, path) => install(path),
-                            _ => {}
+                        nsh_core::t!(if prefs.auto_update() {
+                            "update.auto_on"
+                        } else {
+                            "update.auto_off"
                         })
                     },
-                ))
-                .child(when(move || !installable, move || {
-                    ui::button(Variant::Ghost, tr("about.update.open_release")).on_press(
-                        move || {
-                            spawn(async move {
-                                let _opened = open_url(RELEASES_URL).await;
-                            });
-                        },
-                    )
-                })),
-        );
-
-    let version = app_version();
-    view().gap_6().child(ui::form_section(
-        tr("about.title"),
-        ui::form()
-            .row(
-                ui::setting(tr("about.version"))
-                    .field(text(version).text_sm().tabular_nums()),
-            )
-            .row(update_row)
-            .footer(move || {
-                if !supported {
-                    nsh_core::t!("about.update.unavailable")
-                } else if !installable {
-                    nsh_core::t!("about.update.read_only")
-                } else {
-                    nsh_core::t!("about.update.hint")
-                }
-            }),
-    ))
+                    move || prefs.auto_update(),
+                    move |on| updates.set_automatic(on),
+                )
+            },
+        )
+        .row_when(
+            move || !notes().is_empty(),
+            move || {
+                ui::setting(tr("update.notes")).stacked().control(
+                    text(notes)
+                        .text_sm()
+                        .text_color(move || theme().foreground)
+                        .text_pretty()
+                        .selectable(true),
+                )
+            },
+        )
 }
 
-#[cfg(target_arch = "wasm32")]
-fn about_settings_view() -> impl IntoElement {
-    view().gap_6().child(ui::form_section(
-        tr("about.title"),
-        ui::form().row(
-            ui::setting(tr("about.version")).field(text(app_version()).text_sm().tabular_nums()),
-        ),
-    ))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn failure_text(failure: &Failure) -> String {
-    match failure {
-        Failure::Unavailable => nsh_core::t!("about.error.unavailable"),
-        Failure::Config(_) => nsh_core::t!("about.error.config"),
-        Failure::Network(_) => nsh_core::t!("about.error.network"),
-        Failure::Manifest(_) => nsh_core::t!("about.error.manifest"),
-        Failure::Download(_) => nsh_core::t!("about.error.download"),
-        Failure::Install(_) => nsh_core::t!("about.error.install"),
-        Failure::Storage(_) => nsh_core::t!("about.error.storage"),
-    }
-}
-
-fn app_version() -> String {
-    let info = app_info();
-    let version = info
-        .as_ref()
-        .and_then(|info| info.version.clone())
-        .unwrap_or_else(|| {
-            serde_json::from_str::<serde_json::Value>(include_str!("../../../nsh.json"))
-                .ok()
-                .and_then(|json| {
-                    json.get("version")
-                        .and_then(|version| version.as_str())
-                        .map(str::to_owned)
+/// The one button that takes the update further: looks for a version, or
+/// restarts as the one that is ready.
+fn actions(residency: Residency, updates: Updates) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(when(
+            move || updates.support() == Support::ReadOnly,
+            || {
+                ui::button(Variant::Ghost, tr("update.open_release")).on_press(|| {
+                    spawn(async {
+                        let _opened = open_url(RELEASES_URL).await;
+                    });
                 })
-                .unwrap_or_default()
-        });
-    let build = info.as_ref().and_then(|info| info.build);
-    match (version.is_empty(), build) {
-        (false, Some(build)) => format!("v{version} ({build})"),
-        (false, None) => format!("v{version}"),
-        (true, _) => String::new(),
+            },
+        ))
+        .child(
+            when(
+                move || updates.ready().is_some(),
+                move || {
+                    ui::button(Variant::Tint, tr("update.restart"))
+                        .on_press(move || residency.restart_to_update())
+                },
+            )
+            .otherwise(move || {
+                ui::button(Variant::Outline, move || {
+                    nsh_core::t!(match updates.status() {
+                        UpdateStatus::Checking => "update.checking_short",
+                        UpdateStatus::Downloading { .. } => "update.downloading_short",
+                        UpdateStatus::Preparing { .. } => "update.preparing_short",
+                        _ => "update.check",
+                    })
+                })
+                .busy(move || updates.status().busy())
+                .on_press(move || updates.check())
+            }),
+        )
+}
+
+/// Where the update stands (tracked).
+fn standing(updates: Updates) -> Standing {
+    let quiet = |glyph, words| Standing {
+        tone: UpdateTone::Quiet,
+        glyph,
+        words,
+        percent: None,
+    };
+    match updates.support() {
+        Support::None => return quiet(Icon::CircleAlert, nsh_core::t!("update.unsupported")),
+        Support::ReadOnly | Support::Full => {}
+    }
+    match updates.status() {
+        UpdateStatus::Idle => match updates.checked() {
+            None => quiet(Icon::Clock, nsh_core::t!("update.not_checked")),
+            Some(at) => Standing {
+                tone: UpdateTone::Good,
+                ..quiet(
+                    Icon::Check,
+                    nsh_core::t!("update.up_to_date", when = ui::list_date(at)),
+                )
+            },
+        },
+        UpdateStatus::Checking => quiet(Icon::Refresh, nsh_core::t!("update.checking")),
+        UpdateStatus::Downloading { version, percent } => Standing {
+            percent,
+            ..quiet(
+                Icon::Download,
+                match percent {
+                    Some(percent) => nsh_core::t!(
+                        "update.downloading_percent",
+                        version = version,
+                        percent = percent
+                    ),
+                    None => nsh_core::t!("update.downloading", version = version),
+                },
+            )
+        },
+        UpdateStatus::Preparing { version } => quiet(
+            Icon::Download,
+            nsh_core::t!("update.preparing", version = version),
+        ),
+        UpdateStatus::Available(release) => quiet(
+            Icon::Download,
+            nsh_core::t!("update.available", version = release.version),
+        ),
+        UpdateStatus::Ready => Standing {
+            tone: UpdateTone::Good,
+            ..quiet(
+                Icon::Download,
+                nsh_core::t!(
+                    "update.ready",
+                    version = updates
+                        .ready()
+                        .map(|release| release.version)
+                        .unwrap_or_default()
+                ),
+            )
+        },
+        UpdateStatus::Failed(failure) => Standing {
+            tone: UpdateTone::Bad,
+            ..quiet(Icon::CircleAlert, failure.text())
+        },
     }
 }

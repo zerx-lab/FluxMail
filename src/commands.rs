@@ -13,7 +13,7 @@ use nsh_core::{
 use crate::{
     extensions::{ExtensionId, Extensions},
     nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab},
-    store::{Preferences, Residency, ThemeMode},
+    store::{Preferences, Residency, Support, ThemeMode},
     ui::UiLabel,
 };
 
@@ -191,6 +191,8 @@ pub(crate) enum Command {
     AddAccount,
     /// Opens the settings at a section.
     Settings(SettingsSection),
+    /// Looks for a newer version, or restarts as the one that is ready.
+    Update,
     /// Shows the app light, dark, or as the system is.
     Theme(ThemeMode),
     /// Closes the pane in focus of the split the tab shows.
@@ -450,6 +452,7 @@ impl Command {
         all.extend(Command::places());
         all.push(Command::AddAccount);
         all.extend(SettingsSection::ALL.map(Command::Settings));
+        all.push(Command::Update);
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
         all.push(Command::ClosePane);
         all.push(Command::CloseTab);
@@ -504,6 +507,7 @@ impl Command {
         for sec in extensions.settings_sections() {
             all.push(Command::Settings(SettingsSection::Extension(sec.id)));
         }
+        all.push(Command::Update);
         push_custom(&mut all, Group::Settings);
 
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
@@ -535,6 +539,7 @@ impl Command {
             Command::NewContact => Some("book.new"),
             Command::AddAccount => Some("accounts.add"),
             Command::Settings(section) => section.builtin_label(),
+            Command::Update => Some("update.check"),
             Command::Theme(ThemeMode::System) => Some("appearance.mode.system"),
             Command::Theme(ThemeMode::Light) => Some("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => Some("appearance.mode.dark"),
@@ -573,6 +578,17 @@ impl Command {
                 .map_or_else(|| UiLabel::Text(id.as_str()), |ws| ws.label),
             Command::AddAccount => UiLabel::Key("accounts.add"),
             Command::Settings(section) => section.title(extensions),
+            Command::Update => {
+                let ready = cx
+                    .residency
+                    .and_then(Residency::updates)
+                    .is_some_and(|updates| updates.ready().is_some());
+                UiLabel::Key(if ready {
+                    "update.restart"
+                } else {
+                    "update.check"
+                })
+            }
             Command::Theme(ThemeMode::System) => UiLabel::Key("appearance.mode.system"),
             Command::Theme(ThemeMode::Light) => UiLabel::Key("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => UiLabel::Key("appearance.mode.dark"),
@@ -601,7 +617,7 @@ impl Command {
             | Command::NewContact
             | Command::GoToExtension(_) => Group::GoTo,
             Command::AddAccount => Group::Accounts,
-            Command::Settings(_) => Group::Settings,
+            Command::Settings(_) | Command::Update => Group::Settings,
             Command::Theme(_) => Group::Theme,
             Command::ClosePane | Command::CloseTab | Command::CloseWindow | Command::Palette => {
                 Group::View
@@ -664,6 +680,7 @@ impl Command {
         match self {
             Command::Calendar
             | Command::NewEvent
+            | Command::Update
             | Command::ClosePane
             | Command::CloseTab
             | Command::CloseWindow => is_desktop(),
@@ -691,6 +708,10 @@ impl Command {
             Command::ClosePane => is_desktop() && cx.panes.closable(),
             Command::CloseTab => is_desktop() && cx.nav.active().closable_with(cx.extensions),
             Command::CloseWindow => is_desktop() && cx.residency.is_some(),
+            Command::Update => cx
+                .residency
+                .and_then(Residency::updates)
+                .is_some_and(|updates| updates.support() != Support::None),
             Command::GoTo(_) => {
                 crate::store::try_use_store().is_some_and(|store| store.has_accounts())
             }
@@ -787,6 +808,11 @@ impl Command {
             Command::GoToExtension(id) => nav.activate(Tab::Extension(id)),
             Command::AddAccount => nav.open_add_account(AddStep::Choose),
             Command::Settings(section) => nav.open_settings(section),
+            Command::Update => {
+                if let Some(residency) = residency {
+                    residency.update();
+                }
+            }
             Command::Theme(mode) => prefs.set_theme_mode(mode),
             Command::ClosePane => panes.close(),
             Command::CloseTab => nav.close(nav.active()),
@@ -860,7 +886,7 @@ mod tests {
                 | Command::NewContact
                 | Command::GoToExtension(_) => Group::GoTo,
                 Command::AddAccount => Group::Accounts,
-                Command::Settings(_) => Group::Settings,
+                Command::Settings(_) | Command::Update => Group::Settings,
                 Command::Theme(_) => Group::Theme,
                 Command::ClosePane
                 | Command::CloseTab
