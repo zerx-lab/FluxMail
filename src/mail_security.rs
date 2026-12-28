@@ -21,6 +21,7 @@ use std::{
 };
 
 use fluxmail_proto::Attachment;
+use nsh_core::desktop::MenuRole;
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::recipient::recipient_address;
@@ -211,6 +212,9 @@ pub(crate) enum BridgeMessage {
     Hover(Option<String>),
     /// A zoom chord pressed while the page has the keyboard.
     Zoom(ZoomStep),
+    /// The shortcut of a menu item of the system's, pressed while the page
+    /// has the keyboard on macOS.
+    Menu(MenuRole),
 }
 
 /// A change of the body's zoom.
@@ -249,17 +253,20 @@ pub(crate) struct SafeFileName {
 /// 2. Intercept every link click in the capture phase so the WebView never
 ///    navigates on its own.
 /// 3. Report hovered link destinations for the floating URL preview bar.
+/// 4. With `mac`, hand the system's shortcuts (Quit, Hide, Minimize, full
+///    screen) to the app: WebKit takes a Command key before the menu bar
+///    does, and the app's own bindings cannot name these.
 ///
 /// With `touch` the page takes double taps and pinches and pans sideways
 /// itself: its web view stays as wide as the pane, because Android scales a
 /// page anew when its web view grows wider than the page was laid out.
 /// Otherwise a native scroll view pans a web view as wide as the page.
 /// A zoom that is not under a finger takes `motion_ms` (0: none).
-pub(crate) fn reader_bridge(touch: bool, motion_ms: f32) -> String {
-    format!("{READER_BRIDGE_JS}({touch}, {motion_ms});")
+pub(crate) fn reader_bridge(touch: bool, mac: bool, motion_ms: f32) -> String {
+    format!("{READER_BRIDGE_JS}({touch}, {mac}, {motion_ms});")
 }
 
-const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MOTION) {
+const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
   // Not merely truthy: an element with this `id` answers to the name too.
   if (window.__fluxmailBridge === true) return;
   window.__fluxmailBridge = true;
@@ -609,6 +616,22 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MOTION) {
       post({ type: 'zoom', step: step });
     });
   }
+  if (MAC) {
+    var ROLES = {
+      'q': 'quit', 'h': 'hide', 'alt+h': 'hide_others', 'm': 'minimize', 'ctrl+f': 'full_screen'
+    };
+    window.addEventListener('keydown', function (e) {
+      if (!e.isTrusted || !e.metaKey || e.shiftKey) return;
+      // Option changes the character a key types.
+      var key = e.altKey ? e.code.replace('Key', '') : e.key;
+      var role = ROLES[(e.ctrlKey ? 'ctrl+' : '') + (e.altKey ? 'alt+' : '') + key.toLowerCase()];
+      if (!role) return;
+      // WebKit offers the menu bar only the keys the page leaves, so the
+      // shortcut runs once.
+      e.preventDefault();
+      if (!e.repeat) post({ type: 'menu', role: role });
+    }, true);
+  }
   // A late image can change scrollWidth without changing the root's height.
   function imageChanged(event) {
     if (event.target.tagName === 'IMG') scheduleFit();
@@ -739,6 +762,17 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
                 .into_iter()
                 .find(|step| step.word() == word)
                 .map(BridgeMessage::Zoom)
+        }
+        "menu" => {
+            let role = match value.get("role")?.as_str()? {
+                "quit" => MenuRole::Quit,
+                "hide" => MenuRole::Hide,
+                "hide_others" => MenuRole::HideOthers,
+                "minimize" => MenuRole::Minimize,
+                "full_screen" => MenuRole::ToggleFullScreen,
+                _ => return None,
+            };
+            Some(BridgeMessage::Menu(role))
         }
         _ => None,
     }
@@ -2687,6 +2721,15 @@ mod tests {
         assert_eq!(
             parse_bridge_message(r#"{"type":"zoom","step":"out"}"#),
             Some(BridgeMessage::Zoom(ZoomStep::Out))
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"menu","role":"quit"}"#),
+            Some(BridgeMessage::Menu(MenuRole::Quit))
+        );
+        // Only the system's shortcuts, not every item a menu has.
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"menu","role":"paste"}"#),
+            None
         );
     }
 

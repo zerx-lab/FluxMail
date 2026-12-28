@@ -1598,6 +1598,7 @@ pub(crate) fn html_body(
         .allow_navigation::<&str>([])
         .injected_java_script(reader_bridge(
             !is_desktop(),
+            os() == Os::MacOs,
             if reduced { 0.0 } else { BASE_MS },
         ))
         .url_scheme(CID_SCHEME, cid_handler)

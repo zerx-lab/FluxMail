@@ -23,7 +23,7 @@ use fluxmail_proto::{
 };
 use nsh_core::{
     TouchEvent, TouchPhase,
-    element::{blocking, open_url, set_clipboard_text},
+    element::{blocking, desktop::perform_menu_role, open_url, set_clipboard_text},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -1794,6 +1794,7 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
                         }
                     }
                     BridgeMessage::Zoom(step) => zoom.zoom_from_page(step),
+                    BridgeMessage::Menu(role) => perform_menu_role(role),
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {
                         let risk = link_risk.get_untracked();
