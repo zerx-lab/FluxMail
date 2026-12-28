@@ -4,6 +4,7 @@ description = "Microsoft Graph mail for FluxMail's mail engine: folders, delta s
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No `nsh-*` dependency and no async runtime: sessions block on `ureq`, which
 # keeps to rustls on `ring` (the `rustls` feature) so the crate cross-builds

@@ -4,6 +4,7 @@ description = "Gmail REST mail transport for FluxMail"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 fluxmail-engine.workspace = true

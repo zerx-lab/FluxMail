@@ -4,6 +4,7 @@ description = "FluxMail protocol: ids, domain values, queries, commands and even
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # Compiles for every target, wasm32 included: depend on nothing that needs
 # threads, sockets or a file system.

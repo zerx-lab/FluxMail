@@ -4,6 +4,7 @@ description = "Reads what an RTF document shows: its text, or the HTML Outlook w
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No dependencies: the engine reads mail bodies with it and the app attachment
 # previews, each with its own code page tables.

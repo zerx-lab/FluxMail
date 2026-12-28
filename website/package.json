@@ -1,6 +1,7 @@
 {
   "name": "fluxmail-website",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "bun --bun vite dev",

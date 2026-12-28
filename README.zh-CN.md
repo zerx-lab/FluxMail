@@ -350,3 +350,7 @@ cargo fmt
 > ```
 
 贡献者提交改动前，请先阅读 [`AGENTS.md`](AGENTS.md) 了解约定、lint 规则与测试布局。
+
+## 开源协议
+
+FluxMail 采用 [GNU Affero 通用公共许可证 v3.0](LICENSE)（`AGPL-3.0-only`）。分发修改版，或通过网络向他人提供修改版服务时，必须以相同协议向其提供源代码。

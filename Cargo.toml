@@ -3,6 +3,7 @@ name = "nsh-app-fluxmail"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [workspace]
 members = ["crates/*"]
@@ -12,6 +13,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 fluxmail-proto = { path = "crates/fluxmail-proto" }

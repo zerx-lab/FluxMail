@@ -4,6 +4,7 @@ description = "CardDAV (RFC 6352) address book client for FluxMail's mail engine
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No `nsh-*` dependency, no async runtime and no C TLS stack: `ureq` runs on
 # rustls with the `ring` provider (see `fluxmail-autoconfig`), through the

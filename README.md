@@ -350,3 +350,7 @@ cargo fmt
 > ```
 
 Contributors: read [`AGENTS.md`](AGENTS.md) for conventions, lints and test layout before opening a change.
+
+## License
+
+FluxMail is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). If you distribute a modified version, or let others use one over a network, you must offer them its source code under the same license.
