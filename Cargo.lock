@@ -4373,6 +4373,7 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "nsh-updater",
  "objc2-app-kit",
  "psl",
  "rars",

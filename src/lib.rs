@@ -29,6 +29,8 @@ mod private_files;
 mod recipient;
 mod store;
 mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod updates;
 
 use nsh_base::theme;
 use nsh_core::element::{
@@ -145,7 +147,7 @@ pub fn test_root_with_extensions(setup: impl FnOnce(Extensions) + Send + 'static
 }
 
 /// Capabilities declared by FluxMail (kept in sync with `nsh.json`).
-pub const CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"audio":true,"fs":{"read":["${cacheDir}/preview"]},"notifications":true,"picker":true,"openUrl":{"schemes":["https","http","tel"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#;
+pub const CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"audio":true,"fs":{"read":["${cacheDir}/preview"]},"notifications":true,"picker":true,"openUrl":{"schemes":["https","http","tel"]},"network":{"hosts":["cnb.cool","*.cnb.cool"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#;
 
 /// Configures any custom [`Root`] with FluxMail's theme tokens, translations,
 /// capabilities, and main window defaults.

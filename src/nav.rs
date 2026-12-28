@@ -542,13 +542,15 @@ pub(crate) enum SettingsSection {
     Network,
     /// Backups, import, export and how long mail is kept.
     Data,
+    /// App version and self-update.
+    About,
     /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
     Extension(ExtensionId),
 }
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 10] = [
+    pub(crate) const ALL: [SettingsSection; 11] = [
         SettingsSection::Accounts,
         SettingsSection::General,
         SettingsSection::Triage,
@@ -559,6 +561,7 @@ impl SettingsSection {
         SettingsSection::Network,
         SettingsSection::Data,
         SettingsSection::Translation,
+        SettingsSection::About,
     ];
 
     /// Whether `self` should be presented on the active platform.
@@ -582,6 +585,7 @@ impl SettingsSection {
             SettingsSection::Security => Some("settings.security"),
             SettingsSection::Network => Some("settings.network"),
             SettingsSection::Data => Some("settings.data"),
+            SettingsSection::About => Some("settings.about"),
             SettingsSection::Extension(_) => None,
         }
     }
@@ -599,6 +603,7 @@ impl SettingsSection {
             SettingsSection::Security => UiLabel::Key("settings.security"),
             SettingsSection::Network => UiLabel::Key("settings.network"),
             SettingsSection::Data => UiLabel::Key("settings.data"),
+            SettingsSection::About => UiLabel::Key("settings.about"),
             SettingsSection::Extension(id) => extensions
                 .settings_section(id)
                 .map_or_else(|| UiLabel::Text(id.as_str()), |sec| sec.label),

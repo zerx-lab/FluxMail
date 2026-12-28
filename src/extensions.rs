@@ -221,6 +221,8 @@ pub enum SurfaceId {
     SettingsNetwork,
     /// Backup, import, export and retention settings section.
     SettingsData,
+    /// App version and self-update settings section.
+    SettingsAbout,
     Tasks,
     /// Add-account wizard dialog surface.
     AddAccount,
@@ -247,6 +249,7 @@ impl SurfaceId {
     pub const SETTINGS_SECURITY: Self = Self::SettingsSecurity;
     pub const SETTINGS_NETWORK: Self = Self::SettingsNetwork;
     pub const SETTINGS_DATA: Self = Self::SettingsData;
+    pub const SETTINGS_ABOUT: Self = Self::SettingsAbout;
     pub const TASKS: Self = Self::Tasks;
     pub const ADD_ACCOUNT: Self = Self::AddAccount;
     /// Stable wire/key name for this surface.
@@ -274,6 +277,7 @@ impl SurfaceId {
             Self::SettingsSecurity => "settingsSecurity",
             Self::SettingsNetwork => "settingsNetwork",
             Self::SettingsData => "settingsData",
+            Self::SettingsAbout => "settingsAbout",
             Self::Tasks => "tasks",
             Self::AddAccount => "addAccount",
         }

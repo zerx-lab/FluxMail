@@ -217,6 +217,7 @@ env_logger = "0.11"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fluxmail-engine.workspace = true
 fluxmail-host.workspace = true
+nsh-updater = "0.11"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 fluxmail-crypto.workspace = true

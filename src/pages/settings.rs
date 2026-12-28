@@ -5,6 +5,7 @@
 
 use nsh_core::prelude::*;
 
+mod about;
 mod data;
 mod network;
 mod rules;
@@ -46,6 +47,7 @@ fn section_entries(extensions: Extensions) -> Vec<(SettingsSection, Icon, UiLabe
                 SettingsSection::Security => Icon::ShieldCheck,
                 SettingsSection::Network => Icon::Globe,
                 SettingsSection::Data => Icon::Database,
+                SettingsSection::About => Icon::Refresh,
             };
             let key = section.builtin_label().unwrap_or("settings.accounts");
             (section, glyph, UiLabel::Key(key))
@@ -261,7 +263,8 @@ fn settings_card(section: SettingsSection) -> usize {
         SettingsSection::General
         | SettingsSection::Appearance
         | SettingsSection::Notifications
-        | SettingsSection::Translation => 1,
+        | SettingsSection::Translation
+        | SettingsSection::About => 1,
         SettingsSection::Security | SettingsSection::Network | SettingsSection::Data => 2,
         SettingsSection::Extension(_) => 3,
     }
@@ -581,6 +584,10 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                 SettingsSection::Data => (
                     SharedString::from(nsh_core::t!("settings.data")),
                     data::data_settings_surface().into_element(),
+                ),
+                SettingsSection::About => (
+                    SharedString::from(nsh_core::t!("settings.about")),
+                    about::about_settings_surface().into_element(),
                 ),
                 SettingsSection::Extension(id) => {
                     let title = extensions

@@ -3,6 +3,10 @@
   "id": "cn.fluxmail.app",
   "version": "0.0.1",
   "build": 1,
+  "updater": {
+    "url": "https://cnb.cool/zerx-lab/FluxMail/-/releases/latest/download/latest.json",
+    "publicKey": "ZQbucS2CgLR76if+QrPQ7Zee+AaiAj54kWBhZtwdMwA="
+  },
   "rust": ".",
   "root": "App",
   "icon": {
@@ -27,6 +31,7 @@
     "picker": true,
     "windows": { "max": 3, "overlay": true },
     "openUrl": { "schemes": ["https", "http", "tel"] },
+    "network": { "hosts": ["cnb.cool", "*.cnb.cool"] },
     "webview": { "hosts": [] }
   },
   "theme": "theme.json",
