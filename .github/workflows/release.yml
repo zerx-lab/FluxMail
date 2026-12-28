@@ -168,7 +168,11 @@ jobs:
           ditto "$APP" "$SRC/FluxMail.app"
           ln -s /Applications "$SRC/Applications"
           DMG="$RUNNER_TEMP/FluxMail-$VERSION-macos-${{ matrix.arch }}.dmg"
-          hdiutil create -volname "FluxMail $VERSION" -srcfolder "$SRC" -ov -format UDZO "$DMG"
+          # hdiutil's own estimate of the volume can fall short ("No space left on device"):
+          # size it from the content plus headroom, which UDZO compresses away.
+          SIZE_MB=$(( $(du -sm "$SRC" | cut -f1) + 256 ))
+          df -h "$RUNNER_TEMP"
+          hdiutil create -volname "FluxMail $VERSION" -srcfolder "$SRC" -size "${SIZE_MB}m" -ov -format UDZO "$DMG"
           retry codesign --force --timestamp --keychain "$KEYCHAIN" -s "$IDENTITY" "$DMG"
           echo "DMG=$DMG" >> "$GITHUB_ENV"
 
