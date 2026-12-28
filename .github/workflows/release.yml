@@ -77,9 +77,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both run on Apple silicon: the Intel runner is slow enough to hit the
+          # timeout, and nsh cross-builds the x86_64 app on the arm64 runner.
           - runner: macos-15
             arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-15
             arch: x86_64
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -90,6 +92,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Add the Intel macOS target
+        if: matrix.arch == 'x86_64'
+        run: rustup target add x86_64-apple-darwin
 
       - uses: native-shell/setup-nsh@v1
         with:
@@ -152,7 +158,7 @@ jobs:
           ditto "$APP" "$SRC/FluxMail.app"
           ln -s /Applications "$SRC/Applications"
           DMG="$RUNNER_TEMP/FluxMail-$VERSION-macos-${{ matrix.arch }}.dmg"
-          hdiutil create -quiet -volname "FluxMail $VERSION" -srcfolder "$SRC" -ov -format UDZO "$DMG"
+          hdiutil create -volname "FluxMail $VERSION" -srcfolder "$SRC" -ov -format UDZO "$DMG"
           retry codesign --force --timestamp --keychain "$KEYCHAIN" -s "$IDENTITY" "$DMG"
           echo "DMG=$DMG" >> "$GITHUB_ENV"
 
