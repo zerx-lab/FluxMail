@@ -19,7 +19,10 @@ use nsh_base::theme;
 use nsh_core::{
     MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
     WindowsBackdrop,
-    desktop::{Backdrop, MainWindowOptions, TitleBarOptions, TitleBarStyle, WindowAttributes},
+    desktop::{
+        Backdrop, MainWindowOptions, TitleBarControls, TitleBarOptions, TitleBarStyle,
+        WindowAttributes,
+    },
     element::{os, set_color_scheme, set_tokens},
     platform::Os,
     prelude::*,
@@ -156,7 +159,12 @@ pub(super) fn content_surface() -> impl Fn() -> AdaptiveColor + Copy + 'static {
 pub(crate) fn main_window_options() -> MainWindowOptions {
     let mut attributes = WindowAttributes::default();
     attributes.min_size = Some(Some(main_min_size()));
-    attributes.title_bar = Some(main_title_bar());
+    let controls = if cfg!(target_os = "windows") {
+        TitleBarControls::App
+    } else {
+        TitleBarControls::System
+    };
+    attributes.title_bar = Some(main_title_bar(controls));
     let mut options = MainWindowOptions::default();
     options.restore_bounds = true;
     options.attributes = attributes;
@@ -179,7 +187,11 @@ pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttrib
         let mut attributes = WindowAttributes::default();
         attributes.min_size = Some(Some(main_min_size()));
         attributes.title = Some(nsh_core::t!("app.name"));
-        attributes.title_bar = Some(main_title_bar());
+        attributes.title_bar = Some(main_title_bar(if os() == Os::Windows {
+            TitleBarControls::App
+        } else {
+            TitleBarControls::System
+        }));
         attributes.transparent = Some(mode.get().is_some());
         attributes.close_on_press = Some(false);
         attributes.backdrop = Some(match (os(), mode.get()) {
@@ -191,10 +203,14 @@ pub(crate) fn window_attributes(prefs: Preferences) -> impl Fn() -> WindowAttrib
     }
 }
 
-fn main_title_bar() -> TitleBarOptions {
+/// The hidden title bar. On Windows the app draws the caption buttons
+/// itself ([`super::window_controls`]): a see-through window is frameless
+/// there and NSH draws no system buttons over it.
+fn main_title_bar(controls: TitleBarControls) -> TitleBarOptions {
     let mut title_bar = TitleBarOptions::default();
     title_bar.style = TitleBarStyle::Hidden;
     title_bar.height = Some(TITLE_BAR_HEIGHT);
+    title_bar.controls = controls;
     title_bar
 }
 

@@ -7,6 +7,7 @@
 use std::{hash::Hash, sync::Arc};
 
 use nsh_base::{ButtonElement, button, tab, tabs, theme, title_bar};
+use nsh_core::platform::Os;
 use nsh_core::{
     AccessibilityValue, RevealOptions,
     element::{Style, StyleRefinement},
@@ -29,6 +30,7 @@ use super::{
         small_radius,
     },
     tooltip::tip,
+    window_controls::caption_controls,
 };
 use crate::{i18n::tr, store::ThemeMode};
 
@@ -79,8 +81,9 @@ pub(crate) fn titlebar(
                         .items_center()
                         .justify_end()
                         .gap_2()
-                        .pe_2()
-                        .child(end),
+                        .when(os() != Os::Windows, |row| row.pe_2())
+                        .child(end)
+                        .child(caption_controls()),
                 ),
         )
 }

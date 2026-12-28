@@ -28,6 +28,10 @@ pub enum Icon {
     More,
     Search,
     Close,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
     Sun,
     Moon,
     Check,
@@ -243,6 +247,12 @@ fn paths(icon: Icon) -> &'static str {
         }
         Icon::Search => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
         Icon::Close => r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#,
+        Icon::WindowMinimize => r#"<path d="M4 12h16"/>"#,
+        Icon::WindowMaximize => r#"<rect x="4.5" y="4.5" width="15" height="15" rx="0.5"/>"#,
+        Icon::WindowRestore => {
+            r#"<rect x="4" y="8" width="12" height="12" rx="0.5"/><path d="M8 4h12v12"/>"#
+        }
+        Icon::WindowClose => r#"<path d="M4.5 4.5 19.5 19.5"/><path d="M19.5 4.5 4.5 19.5"/>"#,
         Icon::Sun => {
             r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>"#
         }
@@ -463,6 +473,14 @@ fn markup(icon: Icon) -> String {
 pub(crate) fn icon(icon: Icon, size: IconSize) -> Svg {
     svg(ImageSrc::svg_markup(&markup(icon)))
         .size(size.points())
+        .flex_shrink(0.0)
+        .accessibility_elements_hidden(true)
+}
+
+/// A caption button's glyph, drawn at 12pt for the custom Windows title bar.
+pub(crate) fn caption_icon(icon: Icon) -> Svg {
+    svg(ImageSrc::svg_markup(&markup(icon)))
+        .size(px(12.0))
         .flex_shrink(0.0)
         .accessibility_elements_hidden(true)
 }

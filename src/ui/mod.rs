@@ -97,6 +97,7 @@ mod today;
 mod tokens;
 mod tooltip;
 mod verification;
+mod window_controls;
 mod workbench;
 
 pub(crate) use account_tools::{color_dot, copy_value, device_code, record_field, record_status};

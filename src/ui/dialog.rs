@@ -4,14 +4,15 @@
 use std::rc::Rc;
 
 use nsh_base::{alert_dialog, dialog, theme};
-use nsh_core::{EllipsizeMode, prelude::*};
+use nsh_core::{EllipsizeMode, platform::Os, prelude::*};
 
 use super::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button},
     glass::{Edge, Host, Material, Weight, material},
     icon::Icon,
     motion::{BASE_MS, RISE_MD, fade_in, pop_in},
-    tokens::{GUTTER, HAIRLINE, surface_radius},
+    tokens::{GUTTER, HAIRLINE, TITLE_BAR_HEIGHT, surface_radius},
+    window_controls::caption_layer,
 };
 use crate::{
     i18n::tr,
@@ -141,7 +142,11 @@ pub(crate) fn modal(
         .child(scrim)
         .child(panel);
     let layer = match placement {
-        ModalPlacement::Center | ModalPlacement::Viewer => layer.p(GUTTER).justify_center(),
+        // Clear of the caption buttons Windows keeps over the dialog.
+        ModalPlacement::Center | ModalPlacement::Viewer => layer
+            .p(GUTTER)
+            .when(os() == Os::Windows, |layer| layer.pt(TITLE_BAR_HEIGHT))
+            .justify_center(),
         ModalPlacement::Top => layer.p(GUTTER).justify_start().pt_16(),
         ModalPlacement::Fill => layer,
         ModalPlacement::Adaptive => layer.style_when(framed, |s| s.p(GUTTER).justify_center()),
@@ -154,6 +159,7 @@ pub(crate) fn modal(
         .close_on_escape(false)
         .on_cancel(move || cancel())
         .child(layer)
+        .child(caption_layer())
         .child(super::notification_layer(
             notifications,
             Some(notice_dialog),

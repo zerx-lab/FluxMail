@@ -10,7 +10,7 @@ use std::{path::Path, time::Duration};
 
 use nsh_core::{
     Command,
-    desktop::{Backdrop, DesktopCommand, WindowAttributes},
+    desktop::{Backdrop, DesktopCommand, TitleBarControls, WindowAttributes},
     platform::{Idiom, Os},
 };
 use nsh_engine::EngineConfig;
@@ -399,4 +399,93 @@ fn main_window_restores_bounds_at_launch_without_forcing_default_size() {
         .expect("main window opened");
     assert_eq!(open.options.default_size, Some(restored.bounds.size));
     assert_eq!(open.placement, Some(restored));
+}
+
+/// A Windows desktop whose data directory is `data_dir`, its window in `mode`.
+fn windows_in(mode: nsh_core::desktop::WindowMode, data_dir: &Path) -> Headless {
+    let mut config = config(data_dir);
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    config.viewport =
+        nsh_core::Size::new(nsh_core::prelude::px(1100.0), nsh_core::prelude::px(900.0));
+    let bounds = nsh_core::Bounds::new(nsh_core::Point::default(), config.viewport);
+    let mut state = nsh_core::desktop::WindowState::default();
+    state.mode = mode;
+    state.visible = true;
+    state.bounds = bounds;
+    state.content_bounds = bounds;
+    state.placement = nsh_core::desktop::WindowPlacement::new(mode, bounds);
+    config.environment.window = config.viewport;
+    config.environment.window_state = Some(state);
+    Headless::start(config).unwrap()
+}
+
+#[test]
+fn windows_keeps_its_caption_buttons_when_the_accounts_cannot_open() {
+    let dir = tempdir().unwrap();
+    // The data directory is a file, so the database cannot be created in it.
+    let blocked = dir.path().join("data");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let mut app = windows_in(nsh_core::desktop::WindowMode::Normal, &blocked);
+    app.wait_for("Couldn’t open your accounts").unwrap();
+    for button in ["Minimize", "Maximize", "Close window"] {
+        app.wait_for(&format!("role:button[{button}]")).unwrap();
+    }
+}
+
+#[test]
+fn windows_keeps_its_caption_buttons_over_a_dialog() {
+    let dir = tempdir().unwrap();
+    let mut app = windows_in(nsh_core::desktop::WindowMode::Normal, dir.path());
+    app.wait_for("role:button[Add account]").unwrap();
+    app.press("role:button[Add account]").unwrap();
+    app.wait_for("role:dialog[Add an account]").unwrap();
+    for button in ["Minimize", "Maximize", "Close window"] {
+        app.wait_for(&format!(
+            "role:dialog[Add an account] >> role:button[{button}]"
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_maximized_windows_window_offers_to_restore() {
+    let dir = tempdir().unwrap();
+    let mut app = windows_in(nsh_core::desktop::WindowMode::Maximized, dir.path());
+    app.wait_for("role:button[Restore]").unwrap();
+    assert!(!app.screen().matches("role:button[Maximize]").unwrap());
+}
+
+#[test]
+fn windows_draws_its_own_caption_buttons_for_the_hidden_title_bar() {
+    let dir = tempdir().unwrap();
+    let app = open_on(Os::Windows, dir.path());
+    for button in ["Minimize", "Maximize", "Close window"] {
+        assert!(
+            app.screen()
+                .matches(&format!("role:button[{button}]"))
+                .unwrap(),
+            "Windows should draw the {button} caption button"
+        );
+    }
+    assert_eq!(
+        window_attributes(app.screen())
+            .title_bar
+            .map(|bar| bar.controls),
+        Some(TitleBarControls::App)
+    );
+
+    // macOS keeps the system's traffic lights; the app draws none.
+    let dir = tempdir().unwrap();
+    let app = open_on(Os::MacOs, dir.path());
+    assert!(
+        !app.screen().matches("role:button[Minimize]").unwrap(),
+        "macOS keeps its system traffic lights"
+    );
+    assert_eq!(
+        window_attributes(app.screen())
+            .title_bar
+            .map(|bar| bar.controls),
+        Some(TitleBarControls::System)
+    );
 }

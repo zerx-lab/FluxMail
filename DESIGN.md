@@ -398,8 +398,10 @@ shadcn `cssVars`，定义浅深表面、文字、控件色和圆角)叠在 NSH �
 
 ## 6. 窗口外壳:标题栏、主题、语言、玻璃
 
-**标题栏**(仅桌面):窗口 `TitleBarStyle::Hidden`,高 `TITLE_BAR_HEIGHT`(38pt)。系统仍画窗口按钮(macOS 红绿灯在左,
-Windows 11 标题按钮与 GTK 窗口控件按桌面设置的位置),`nsh_base::title_bar` 让内容避开它们,其余区域拖动窗口。
+**标题栏**(仅桌面):窗口 `TitleBarStyle::Hidden`,高 `TITLE_BAR_HEIGHT`(38pt)。macOS 红绿灯在左、GTK 窗口控件按桌面设置的位置由系统画,
+`nsh_base::title_bar` 让内容避开它们,其余区域拖动窗口。Windows 开玻璃的窗口是透明无边框窗口,NSH 不会在上面画系统标题按钮,
+因此 Windows 设 `TitleBarControls::App` 并由 `ui/window_controls` 自绘三个 46 × 38pt 的无圆角按钮:最小化、最大化 / 还原、关闭,
+图标 12pt 线条,悬停 `foreground` 7% 底色,关闭悬停 `destructive` 底与 `primary_foreground` 图标(`windowControl` 属性让 NSH 把它们当系统标题按钮命中,含 Win11 贴靠布局);最大化时图标与无障碍名称切为“还原”。标题栏内容到按钮左缘为止,不再留右内边距。按下由系统处理,没有单独的按下样式;与系统标题按钮一样不进 Tab 顺序,键盘用 Alt+F4 与 Win+方向键。对话框的遮罩盖住标题栏,因此对话框层右上角再放一份同样的按钮,居中面板从标题栏高度以下排起。
 工作台的标题栏放标签条与搜索,全屏时保留(标签在其中);状态与手机 / 平板的欢迎用 `titlebar()`:标题 `app.name`,macOS 居中,
 其余平台靠起始边,`muted_foreground`、`text_sm` 中粗,全屏时系统不留标题栏区域则不渲染。标题栏底色是外壳 / 所在表面的底色,开玻璃时材质同样透过它。
 邮箱侧栏开关在系统窗口控件之后，与系统控件预留区、标签组各隔 8pt。按钮热区 26 × 26pt。有账户且邮件标签打开时可用，其他标签保留同宽拖动空间，标签位置稳定。
