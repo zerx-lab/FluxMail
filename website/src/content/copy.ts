@@ -1,5 +1,6 @@
 import type { ProviderSlug } from "./providers";
 import type { DemoAccount, DemoMail, Folder, PlaceId } from "./demo";
+import type { InstallerId } from "./site";
 
 export interface TextItem {
   title: string;
@@ -45,8 +46,14 @@ export interface Copy {
     trademarks: string;
   };
   motion: { pause: string; play: string };
+  theme: { toLight: string; toDark: string };
   home: PageCopy & {
+    badge: string;
+    eyebrow: string;
     headline: readonly [string, string];
+    facts: { desktop: string; mobile: string; mobileValue: string };
+    /** Name of the chapter navigation on the home page. */
+    chapters: string;
     lead: string;
     get: string;
     explore: string;
@@ -102,6 +109,11 @@ export interface Copy {
     };
   };
   download: PageCopy & {
+    /** Android and iOS, still being built. */
+    mobile: string;
+    mobileTitle: string;
+    inDevelopment: string;
+    versionLabel: string;
     soon: string;
     soonLead: string;
     title: string;
@@ -110,6 +122,7 @@ export interface Copy {
     platforms: string;
     current: string;
     missing: string;
+    files: Record<InstallerId, string>;
     button: (platform: string) => string;
     version: (version: string) => string;
   };

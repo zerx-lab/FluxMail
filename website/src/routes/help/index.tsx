@@ -29,10 +29,10 @@ export const Route = createFileRoute("/help/")({
 });
 
 function Help() {
-  const { help } = useCopy();
+  const { help, nav } = useCopy();
   return (
     <>
-      <PageTitle title={help.title} lead={help.lead} />
+      <PageTitle kicker={nav.help} title={help.title} lead={help.lead} />
       <section aria-label={help.providers} className="shell">
         <ProviderLinks />
       </section>

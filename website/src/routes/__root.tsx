@@ -8,6 +8,7 @@ import {
 import { type ReactNode, useEffect } from "react";
 import { SiteFooter } from "~/components/site-footer";
 import { SiteHeader } from "~/components/site-header";
+import { themeScript } from "~/components/theme-toggle";
 import { useCopy, useLocale } from "~/lib/copy";
 import { DEFAULT_LOCALE, languageTag, type Locale } from "~/lib/locale";
 import "~/styles.css";
@@ -40,6 +41,7 @@ function Document({ children }: { children: ReactNode }) {
     <html lang={languageTag[useLocale()]}>
       <head>
         <HeadContent />
+        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
         {/* The router keeps one meta per name, and these two differ only by their media. */}
         <meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)" />
         <meta name="theme-color" content="#0e0f12" media="(prefers-color-scheme: dark)" />

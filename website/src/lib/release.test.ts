@@ -1,39 +1,39 @@
 import { describe, expect, test } from "vitest";
-import { detectPlatform, parseRelease } from "./release";
+import { detectPlatform, MIRROR_BASE, parseMirrorManifest } from "./release";
 
-const file = { url: "https://example.com/FluxMail.dmg", size: 42_000_000 };
+const tag = "v0.0.2";
+const mirror = (name: string) => `${MIRROR_BASE}/${tag}/${name}`;
 
-describe("parseRelease", () => {
-  test("keeps known platforms and drops the rest", () => {
-    const release = parseRelease({
-      version: "1.2.0",
-      date: "2027-01-05",
-      files: { macos: file, amiga: file },
+describe("parseMirrorManifest", () => {
+  test("lists every desktop installer of the manifest's version through the mirror", () => {
+    expect(parseMirrorManifest({ id: "cn.fluxmail.app", version: "0.0.2" })).toEqual({
+      version: "0.0.2",
+      files: {
+        macos: [
+          { id: "macos-arm64", url: mirror("FluxMail-0.0.2-macos-arm64.dmg") },
+          { id: "macos-x86_64", url: mirror("FluxMail-0.0.2-macos-x86_64.dmg") },
+        ],
+        windows: [
+          { id: "windows-x64", url: mirror("FluxMail-0.0.2-windows-x64-setup.exe") },
+          { id: "windows-arm64", url: mirror("FluxMail-0.0.2-windows-arm64-setup.exe") },
+        ],
+        linux: [
+          { id: "linux-deb-x64", url: mirror("FluxMail-0.0.2-linux-x64.deb") },
+          { id: "linux-deb-arm64", url: mirror("FluxMail-0.0.2-linux-arm64.deb") },
+          { id: "linux-rpm-x64", url: mirror("FluxMail-0.0.2-linux-x64.rpm") },
+          { id: "linux-rpm-arm64", url: mirror("FluxMail-0.0.2-linux-arm64.rpm") },
+          { id: "linux-tar-x64", url: mirror("FluxMail-0.0.2-linux-x64.tar.gz") },
+          { id: "linux-tar-arm64", url: mirror("FluxMail-0.0.2-linux-arm64.tar.gz") },
+        ],
+      },
     });
-    expect(release).toEqual({ version: "1.2.0", date: "2027-01-05", files: { macos: file } });
   });
 
-  test("never offers a download over an insecure or script address", () => {
-    const files = {
-      macos: { ...file, url: "http://example.com/a.dmg" },
-      windows: { ...file, url: "javascript:alert(1)" },
-      linux: file,
-    };
-    expect(parseRelease({ version: "1.0.0", date: "2027-01-05", files })?.files).toEqual({
-      linux: file,
-    });
-  });
-
-  test.each([
-    null,
-    "1.0.0",
-    {},
-    { version: "next", date: "2027-01-05", files: { macos: file } },
-    { version: "1.0.0", date: "soon", files: { macos: file } },
-    { version: "1.0.0", date: "2027-01-05", files: {} },
-    { version: "1.0.0", date: "2027-01-05", files: { macos: { ...file, size: "42" } } },
-  ])("rejects %j", (value) => {
-    expect(parseRelease(value)).toBeUndefined();
+  test("rejects manifests without a usable version", () => {
+    expect(parseMirrorManifest(null)).toBeUndefined();
+    expect(parseMirrorManifest({})).toBeUndefined();
+    expect(parseMirrorManifest({ version: "latest" })).toBeUndefined();
+    expect(parseMirrorManifest({ version: "0.0.2/../../evil" })).toBeUndefined();
   });
 });
 
