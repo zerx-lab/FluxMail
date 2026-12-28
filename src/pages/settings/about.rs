@@ -8,7 +8,7 @@ use crate::{
     extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
     store::{
-        RELEASES_URL, Residency, Support, UpdateStatus, Updates, this_build, try_use_residency,
+        RELEASES_URL, Residency, Support, UpdateStatus, Updates, this_version, try_use_residency,
         use_preferences,
     },
     ui::{self, Icon, Standing, UpdateTone, Variant},
@@ -23,12 +23,12 @@ pub(super) fn about_settings_surface() -> impl IntoElement {
 }
 
 fn about_settings_view() -> impl IntoElement {
-    let build = || nsh_core::t!("update.build", version = this_build());
+    let version = || nsh_core::t!("update.version", version = this_version());
     let updating =
         try_use_residency().and_then(|residency| Some((residency, residency.updates()?)));
     let form = match updating {
-        Some((residency, updates)) => update_rows(residency, updates, build),
-        None => ui::form().row(ui::setting(build)),
+        Some((residency, updates)) => update_rows(residency, updates, version),
+        None => ui::form().row(ui::setting(version)),
     };
     view()
         .gap_6()
@@ -38,7 +38,7 @@ fn about_settings_view() -> impl IntoElement {
 fn update_rows(
     residency: Residency,
     updates: Updates,
-    build: impl Fn() -> String + 'static,
+    version: impl Fn() -> String + 'static,
 ) -> ui::Form {
     let prefs = use_preferences();
     let standing = computed(move || standing(updates));
@@ -55,23 +55,13 @@ fn update_rows(
     };
     ui::form()
         .row(ui::update_standing(standing))
-        .row(
-            ui::setting(build)
-                .hint(tr("update.source_hint"))
-                .control(when(supported, move || actions(residency, updates))),
-        )
+        .row(ui::setting(version).control(when(supported, move || actions(residency, updates))))
         .row_when(
             move || updates.support() == Support::Full,
             move || {
-                ui::named_switch_row(
-                    tr("update.auto"),
-                    move || {
-                        nsh_core::t!(if prefs.auto_update() {
-                            "update.auto_on"
-                        } else {
-                            "update.auto_off"
-                        })
-                    },
+                ui::switch_row(
+                    "update.auto",
+                    None,
                     move || prefs.auto_update(),
                     move |on| updates.set_automatic(on),
                 )

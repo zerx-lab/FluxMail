@@ -1,8 +1,7 @@
 {
   "app.name": "FluxMail",
   "about.title": "About FluxMail",
-  "update.build": "FluxMail %{version}",
-  "update.source_hint": "New versions come from CNB Releases. Their signature is checked before they install.",
+  "update.version": "FluxMail %{version}",
   "update.check": "Check for updates",
   "update.restart": "Restart to update",
   "update.checking": "Checking for updates…",
@@ -19,8 +18,6 @@
   "update.available": "%{version} is out. Download it from the releases page.",
   "update.unsupported": "Only an installed FluxMail can update",
   "update.auto": "Update automatically",
-  "update.auto_on": "Checks every hour, downloads in the background and installs when you quit.",
-  "update.auto_off": "Choose Check for updates to download a new version, then Restart to update to install it.",
   "update.notes": "What’s new",
   "update.open_release": "Open releases page",
   "update.toast.ready": "Update ready",

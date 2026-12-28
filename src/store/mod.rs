@@ -116,7 +116,7 @@ pub(crate) use transfer::{
 };
 pub(crate) use updates::{
     RELEASES_URL, Release, Support, Swap, UpdateFailure, UpdateSource, UpdateStatus, Updates,
-    this_build,
+    this_version,
 };
 
 /// Final outcome of a completed background send/draft task.

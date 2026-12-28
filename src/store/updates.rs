@@ -352,7 +352,7 @@ impl Updates {
             UpdateStatus::Idle => News {
                 tone: NewsTone::Info,
                 title: nsh_core::t!("update.toast.up_to_date").into(),
-                detail: this_build().into(),
+                detail: this_version().into(),
                 action: None,
             },
             UpdateStatus::Checking
@@ -401,20 +401,14 @@ impl Updates {
     }
 }
 
-/// The version and build that run, as `1.2.0 (34)`.
-pub(crate) fn this_build() -> String {
-    let info = app_info();
-    let version = info
-        .as_ref()
-        .and_then(|info| info.version.clone())
+/// The version that runs, as `1.2.0`.
+pub(crate) fn this_version() -> String {
+    app_info()
+        .and_then(|info| info.version)
         .or_else(|| {
             let manifest: serde_json::Value =
                 serde_json::from_str(include_str!("../../nsh.json")).ok()?;
             Some(manifest.get("version")?.as_str()?.to_owned())
         })
-        .unwrap_or_default();
-    match info.and_then(|info| info.build) {
-        Some(build) => format!("{version} ({build})"),
-        None => version,
-    }
+        .unwrap_or_default()
 }
