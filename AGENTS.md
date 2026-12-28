@@ -62,7 +62,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 - `.config/nextest.toml`、`.cargo/config.toml`、`clippy.toml`:测试与 lint 配置。
 - `.nsh/`(gitignore,生成物):runner 源码、打包产物、TSX 类型声明。勿手改。
 - `assets/`:图标源文件与构建脚本。
-- `website/`:官网,独立的 Bun 工程(Vite + TanStack Start + Tailwind),不属于 Cargo workspace,也不参与 `nsh check`。命令在该目录运行:`bun run dev`、`bun run check`、`bun run build`。文案只写已落地的功能,简短直接;中英文各一份,在 `src/content/zh.ts` 与 `en.ts`,共同满足 `copy.ts` 的 `Copy` 类型;页面地址带 `/zh`、`/en` 前缀,无前缀地址由 `src/start.ts` 按语言跳转;图片由 `bun run assets` 从 `assets/` 生成。
+- `website/`:官网,独立的 Bun 工程(Vite + TanStack Start + Tailwind),不属于 Cargo workspace,也不参与 `nsh check`。命令在该目录运行:`bun run dev`、`bun run check`、`bun run build`。线上由阿里云 ESA 函数和 Pages 托管(`https://fluxmail.cn`,配置在 `esa.jsonc`),`bun run deploy` 构建并直接发布到线上,凭据取自 `ALIBABA_CLOUD_ACCESS_KEY_ID`/`ALIBABA_CLOUD_ACCESS_KEY_SECRET` 或 `esa-cli login`。文案只写已落地的功能,简短直接;中英文各一份,在 `src/content/zh.ts` 与 `en.ts`,共同满足 `copy.ts` 的 `Copy` 类型;页面地址带 `/zh`、`/en` 前缀,无前缀地址由 `src/start.ts` 按语言跳转;图片由 `bun run assets` 从 `assets/` 生成。
 
 ## Development Commands
 
