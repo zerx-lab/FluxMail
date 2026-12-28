@@ -39,7 +39,7 @@ metadata:
    ```sh
    gh release view v<version> --json isDraft,tagName,assets
    ```
-   应包含 12 个资产：macOS 2 个 dmg、Windows 2 个 setup + 2 个 zip、Linux 2×3 个 deb/rpm/tar.gz。
+   应包含 18 个资产：macOS 2 个 dmg、Windows 2 个 setup + 2 个 zip、Linux 2×3 个 deb/rpm/tar.gz，以及 6 个自更新归档 `FluxMail-<version>-{macos,linux}-{aarch64,x86_64}.tar.gz`、`FluxMail-<version>-windows-{x86_64,aarch64}.zip`。
 5. **生成并 AI 优化 Release Notes**（见下节与 `template.md`），写入临时文件。
 6. **发布 Release**
    ```sh
@@ -50,6 +50,15 @@ metadata:
    gh release view v<version> --json isDraft,tagName,url,publishedAt,assets
    ```
    确认 `isDraft == false`、tag 为 `v<version>`、资产数量正确；回报发布链接与产物表。
+8. **确认 CNB 同步与更新清单**（发布后自动触发 `cnb-mirror.yml`）
+   - 清单由 workflow 用 `secrets.UPDATE_SIGNING_KEY` 签名并补传 `latest.json`、`latest.json.sig`，随后把全部资产镜像到 `cnb.cool/zerx-lab/FluxMail`（只同步 Release，不同步代码）。
+   - 手动补发：`gh workflow run cnb-mirror.yml -f tag=v<version>`。
+   - 验证：
+     ```sh
+     gh run list --workflow cnb-mirror.yml --limit 1
+     curl -sI "https://cnb.cool/zerx-lab/FluxMail/-/releases/latest/download/latest.json"
+     ```
+     确认 latest 清单 200、CNB Release 含与 GitHub 相同的资产数量（20 个）。
 
 ## AI 优化 Release Notes（每版必做）
 
@@ -72,6 +81,7 @@ metadata:
 
 ## 约定
 
-- Workflow：`.github/workflows/release.yml`；nsh CLI 版本取 `Cargo.lock` 中 `nsh-core`（当前 `v0.11.0`）。
-- 资产命名：`FluxMail-<version>-{macos-arm64,macos-x86_64}.dmg`、`FluxMail-<version>-windows-{x64,arm64}-setup.exe|.zip`、`FluxMail-<version>-linux-{x64,arm64}.{deb,rpm,tar.gz}`。
+- Workflow：`.github/workflows/release.yml`（构建与 GitHub 草稿）、`.github/workflows/cnb-mirror.yml`（生成签名更新清单并镜像 CNB）；nsh CLI 版本取 `Cargo.lock` 中 `nsh-core`（当前 `v0.11.0`）。
+- 资产命名：`FluxMail-<version>-{macos-arm64,macos-x86_64}.dmg`、`FluxMail-<version>-windows-{x64,arm64}-setup.exe|.zip`、`FluxMail-<version>-linux-{x64,arm64}.{deb,rpm,tar.gz}`；更新归档另用 `FluxMail-<version>-{macos,linux}-{aarch64,x86_64}.tar.gz`、`FluxMail-<version>-windows-{x86_64,aarch64}.zip`。
+- 自更新：`nsh.json` 的 `updater.url` 指向 `https://cnb.cool/zerx-lab/FluxMail/-/releases/latest/download/latest.json`，`publicKey` 对应 GitHub secret `UPDATE_SIGNING_KEY`（本机私钥存 `~/.config/fluxmail/update.secret`，勿入库）。CNB 镜像用 `secrets.CNB_TOKEN`。
 - 草稿由 workflow 的 `publish` job 自动创建；最终编辑与发布在本 skill 第 5–6 步完成。
