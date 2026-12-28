@@ -1,8 +1,8 @@
 ---
 id: stable-rust-release-build
 kind: gotcha
-summary: 本机默认工具链是 nightly,发布 CI(macos-release.yml)用 stable;nightly 借用检查放行的写法(如 if let Some(x) = &mut self.f { return Ok(x) } 后再 insert)在 stable 报 E0499,改动后用 cargo +stable check 复核
-anchors: [.github/workflows/macos-release.yml, crates/fluxmail-engine/src/engine/outgoing/relay.rs]
+summary: 本机默认工具链是 nightly,发布 CI(release.yml)用 stable;nightly 借用检查放行的写法(如 if let Some(x) = &mut self.f { return Ok(x) } 后再 insert)在 stable 报 E0499,改动后用 cargo +stable check 复核
+anchors: [.github/workflows/release.yml, crates/fluxmail-engine/src/engine/outgoing/relay.rs]
 verified: 2026-12-19
 ---
 结论:仓库无 rust-toolchain 文件,本机 `rustup` 默认 nightly,CI 用 `dtolnay/rust-toolchain@stable`。只在 nightly 通过的代码会让发布构建失败。

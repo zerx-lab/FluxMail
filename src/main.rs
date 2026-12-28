@@ -17,7 +17,7 @@ fn main() -> impl std::process::Termination {
             nsh_app_fluxmail::root()
                 .app_id("cn.fluxmail.app")
                 .app_info_json(
-                    r#"{"id":"cn.fluxmail.app","name":"FluxMail","version":"1.0.0","build":1,"development":true}"#,
+                    r#"{"id":"cn.fluxmail.app","name":"FluxMail","version":"0.0.1","build":1,"development":true}"#,
                 )
                 .capabilities_json(nsh_app_fluxmail::CAPABILITIES_JSON),
         ),

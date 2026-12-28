@@ -102,7 +102,7 @@ cargo fmt
 ## Important Files
 
 - `nsh.json`:`"rust": "."` + `"root": "App"`;`id` 为 `cn.fluxmail.app`(与 `src/main.rs` 的 `app_id` 保持一致)。
-- `.github/workflows/macos-release.yml`:手动触发的 macOS arm64 发布构建(`gh workflow run macos-release.yml -f version=X.Y.Z`),Developer ID 签名 + 公证 + staple 出 DMG;证书与 App Store Connect API 密钥在仓库 Secrets。
+- `.github/workflows/release.yml`:手动触发的桌面端发布构建(`gh workflow run release.yml -f version=X.Y.Z -f release=true`),打包 macOS(arm64/x64,Developer ID 签名 + 公证 + staple 出 DMG)、Windows(x64/arm64,setup.exe + zip)和 Linux(x64/arm64,deb/rpm/tar.gz),可创建草稿 GitHub Release;macOS 证书与 App Store Connect API 密钥在仓库 Secrets。
 - `Cargo.toml`:workspace 根 + app crate;`[workspace.dependencies]` 统一版本;**`nsh-*` 版本必须与本机 `nsh` CLI 版本一致**(当前 0.11.0;`nsh update` 抬高依赖后若锁到新补丁版，用 `nsh upgrade` 同步 CLI)。引擎与 SQLite 依赖只在 `cfg(not(target_arch = "wasm32"))`。
 - `src/lib.rs`:`#[native_module("fluxmail/native")]` 注册 `App`。
 - `App.test.tsx`:从 TS 驱动 Rust 根的 headless 冒烟测试。
