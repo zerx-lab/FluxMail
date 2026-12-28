@@ -92,7 +92,8 @@ pub(crate) use contacts::ContactSuggestion;
 pub(crate) use gmail::{AccountSetup, AddMethod, Attempt, SetupEnd, SignInMethod, SignInStep};
 pub(crate) use mail::text_search;
 pub(crate) use mail_alerts::{
-    IncomingMailAlert, IslandPhase, MailAlerts, dynamic_island_supported, try_use_mail_alerts,
+    IncomingMailAlert, IslandPhase, MailAlerts, alert_panel_supported, dynamic_island_supported,
+    try_use_mail_alerts,
 };
 pub(crate) use message::{Message, failure as describe, outbox_failure, outbox_reason};
 pub(crate) use network::{CertificateCheck, Server};

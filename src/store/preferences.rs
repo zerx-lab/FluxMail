@@ -289,16 +289,18 @@ impl Default for TranslationPreferences {
     }
 }
 
-/// How newly arrived mail notifies the user. Only macOS has a choice.
+/// How newly arrived mail notifies the user. Only the macOS and Windows
+/// desktops have a choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum MailNotificationMode {
     /// The system's notifications only.
     System,
-    /// Floating notch Dynamic Island only.
+    /// The in-app alert panel only: the macOS Dynamic Island or the Windows
+    /// notification panel.
     #[default]
     DynamicIsland,
-    /// Both system notifications and the Dynamic Island.
+    /// Both system notifications and the alert panel.
     Both,
 }
 
@@ -458,6 +460,9 @@ struct Saved {
     glass: Glass,
     translation: TranslationPreferences,
     mail_notification: MailNotificationMode,
+    /// Whether the person picked `mail_notification`. Versions without the
+    /// Windows panel saved the default there with any other change.
+    mail_notification_chosen: bool,
     alert_rules: AlertRules,
     close_action: CloseAction,
     archive_folders: BTreeMap<AccountId, MailboxId>,
@@ -468,6 +473,17 @@ struct Saved {
     pinned_folded: bool,
     folded_groups: BTreeSet<SidebarGroup>,
     calendar: CalendarLook,
+}
+
+impl Saved {
+    /// What is saved as `os` takes it: Windows announces new mail through
+    /// system notifications until the person picks the panel.
+    fn for_platform(mut self, os: Os) -> Self {
+        if os == Os::Windows && !self.mail_notification_chosen {
+            self.mail_notification = MailNotificationMode::System;
+        }
+        self
+    }
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -482,6 +498,7 @@ pub(crate) struct Preferences {
     reduced_transparency: Signal<bool>,
     translation: Signal<TranslationPreferences>,
     mail_notification: Signal<MailNotificationMode>,
+    mail_notification_chosen: Signal<bool>,
     alert_rules: Signal<AlertRules>,
     close_action: Signal<CloseAction>,
     archive_folders: Signal<BTreeMap<AccountId, MailboxId>>,
@@ -519,7 +536,8 @@ impl Preferences {
                     .inspect_err(|error| log::warn!("preferences: {error}; using the defaults"))
                     .ok()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .for_platform(os());
         Self {
             theme_mode: signal(saved.theme_mode),
             palette: signal(saved.palette),
@@ -528,6 +546,7 @@ impl Preferences {
             reduced_transparency: system_transparency(),
             translation: signal(saved.translation),
             mail_notification: signal(saved.mail_notification),
+            mail_notification_chosen: signal(saved.mail_notification_chosen),
             alert_rules: signal(saved.alert_rules.checked()),
             close_action: signal(saved.close_action),
             archive_folders: signal(saved.archive_folders),
@@ -567,10 +586,10 @@ impl Preferences {
         self.translation.get()
     }
 
-    /// How new mail is announced here: without a Dynamic Island, by the
+    /// How new mail is announced here: without an alert panel, by the
     /// system.
     pub(crate) fn mail_notification(self) -> MailNotificationMode {
-        if super::dynamic_island_supported() {
+        if super::alert_panel_supported() {
             self.mail_notification.get()
         } else {
             MailNotificationMode::System
@@ -745,6 +764,7 @@ impl Preferences {
     }
 
     pub(crate) fn set_mail_notification(self, mode: MailNotificationMode) {
+        self.mail_notification_chosen.set(true);
         self.change(self.mail_notification, mode);
     }
 
@@ -817,6 +837,7 @@ impl Preferences {
             glass: self.glass.get_untracked(),
             translation: self.translation.get_untracked(),
             mail_notification: self.mail_notification.get_untracked(),
+            mail_notification_chosen: self.mail_notification_chosen.get_untracked(),
             alert_rules: self.alert_rules.get_untracked(),
             close_action: self.close_action.get_untracked(),
             archive_folders: self.archive_folders.get_untracked(),
@@ -882,6 +903,29 @@ mod tests {
         assert_eq!(saved.theme_mode, ThemeMode::System);
         assert_eq!(saved.mail_notification, MailNotificationMode::DynamicIsland);
         assert_eq!(saved.close_action, CloseAction::Background);
+    }
+
+    #[test]
+    fn windows_takes_only_a_picked_notification_mode() {
+        let mode = |json: &str, os| {
+            serde_json::from_str::<Saved>(json)
+                .unwrap()
+                .for_platform(os)
+                .mail_notification
+        };
+        // Saved by a version that offered no choice on Windows.
+        let unpicked = r#"{"mailNotification":"dynamicIsland"}"#;
+        assert_eq!(mode(unpicked, Os::Windows), MailNotificationMode::System);
+        assert_eq!(mode("{}", Os::Windows), MailNotificationMode::System);
+        assert_eq!(
+            mode(unpicked, Os::MacOs),
+            MailNotificationMode::DynamicIsland
+        );
+        let picked = r#"{"mailNotification":"dynamicIsland","mailNotificationChosen":true}"#;
+        assert_eq!(
+            mode(picked, Os::Windows),
+            MailNotificationMode::DynamicIsland
+        );
     }
 
     #[test]

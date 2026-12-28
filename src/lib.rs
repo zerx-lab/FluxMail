@@ -323,6 +323,7 @@ fn app_shell(
             }))
             .child(ui::notification_layer(store.notifications(), None))
             .child(ui::macos_dynamic_island_window(alerts))
+            .child(ui::windows_alert_panel_window(alerts))
     };
     app_window()
         .id("main")

@@ -45,6 +45,7 @@ impl From<String> for UiLabel {
 
 mod account_tools;
 pub(crate) mod accounts;
+mod alert_panel;
 pub(crate) mod appearance;
 pub(crate) mod attachment_viewer;
 pub(crate) mod attachments;
@@ -101,6 +102,7 @@ mod window_controls;
 mod workbench;
 
 pub(crate) use account_tools::{color_dot, copy_value, device_code, record_field, record_status};
+pub(crate) use alert_panel::windows_alert_panel_window;
 pub(crate) use band::{BandRows, ClickRows, PointerSelection, row_selection};
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button,

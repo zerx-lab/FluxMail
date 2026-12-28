@@ -12,7 +12,8 @@ use crate::{
     i18n::tr,
     store::{
         AlertContent, AlertRules, AlertScope, MailAlerts, MailNotificationMode, Message,
-        Preferences, dynamic_island_supported, try_use_mail_alerts, use_preferences, use_store,
+        Preferences, alert_panel_supported, dynamic_island_supported, try_use_mail_alerts,
+        use_preferences, use_store,
     },
     ui::{self, Variant, option},
 };
@@ -40,7 +41,7 @@ fn notifications_settings_view() -> impl IntoElement {
     let engine = alerts.map(EngineSettings::load);
 
     let form = ui::form().row(scope_choice(prefs));
-    let form = if dynamic_island_supported() {
+    let form = if alert_panel_supported() {
         delivery_mode(prefs, alerts, on, form)
     } else {
         form
@@ -168,6 +169,13 @@ fn delivery_mode(
     on: impl Fn() -> bool + Copy + 'static,
     form: ui::Form,
 ) -> ui::Form {
+    // The same preference picks the platform's own alert panel: the Dynamic
+    // Island on macOS, the bottom-right notification panel on Windows.
+    let panel_mode = if dynamic_island_supported() {
+        "notifications.mail.mode.dynamic_island"
+    } else {
+        "notifications.mail.mode.panel"
+    };
     let form = form.row_when(on, move || {
         ui::choice(
             "notifications.mail.title",
@@ -176,10 +184,7 @@ fn delivery_mode(
                     MailNotificationMode::System,
                     "notifications.mail.mode.system",
                 ),
-                option(
-                    MailNotificationMode::DynamicIsland,
-                    "notifications.mail.mode.dynamic_island",
-                ),
+                option(MailNotificationMode::DynamicIsland, panel_mode),
                 option(MailNotificationMode::Both, "notifications.mail.mode.both"),
             ],
             move || prefs.mail_notification(),
@@ -197,11 +202,16 @@ fn delivery_mode(
     let Some(alerts) = alerts else {
         return form;
     };
+    let preview = if dynamic_island_supported() {
+        "notifications.mail.preview"
+    } else {
+        "notifications.mail.preview_panel"
+    };
     form.row_when(
         move || on() && prefs.mail_notification().uses_dynamic_island(),
         move || {
             ui::setting(tr("notifications.mail.preview_row")).control(
-                ui::button(Variant::Outline, tr("notifications.mail.preview"))
+                ui::button(Variant::Outline, tr(preview))
                     .on_press(move || alerts.present_preview()),
             )
         },
