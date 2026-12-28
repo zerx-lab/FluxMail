@@ -147,6 +147,16 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -dvv "$APP" 2>&1 | grep -q 'flags=.*runtime' || { echo "::error::FluxMail.app lacks the hardened runtime"; exit 1; }
           echo "APP=$APP" >> "$GITHUB_ENV"
+          # Both runners are Apple silicon: nsh names the cross-built x86_64 archive
+          # after the host arch, so rename it by the target arch.
+          case "${{ matrix.arch }}" in
+            arm64) UARCH=aarch64 ;;
+            *) UARCH="${{ matrix.arch }}" ;;
+          esac
+          UPD=$(find "$OUT" -maxdepth 1 -name "FluxMail-$VERSION-*.tar.gz" -print -quit)
+          [ -n "$UPD" ] || { echo "::error::nsh package wrote no update archive"; ls -la "$OUT"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/update"
+          cp "$UPD" "$RUNNER_TEMP/update/FluxMail-$VERSION-macos-$UARCH.tar.gz"
 
       # Apple's timestamp and notary services drop connections on GitHub runners now and then:
       # every networked step below retries (15s, 30s, ... up to 5 attempts).
@@ -198,6 +208,14 @@ jobs:
         with:
           name: FluxMail-${{ needs.meta.outputs.version }}-macos-${{ matrix.arch }}
           path: ${{ env.DMG }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload update archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-FluxMail-${{ needs.meta.outputs.version }}-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/update/*
           if-no-files-found: error
           retention-days: 30
 
@@ -256,12 +274,25 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "out\FluxMail-setup.exe" "dist\FluxMail-$env:VERSION-windows-${{ matrix.arch }}-setup.exe"
           Copy-Item "out\FluxMail.zip" "dist\FluxMail-$env:VERSION-windows-${{ matrix.arch }}.zip"
+          $uarch = if ("${{ matrix.arch }}" -eq "x64") { "x86_64" } else { "aarch64" }
+          $upd = Get-ChildItem out -Filter "FluxMail-$env:VERSION-windows-*.zip" | Select-Object -First 1
+          if (-not $upd) { throw "nsh package wrote no update archive" }
+          New-Item -ItemType Directory -Force update | Out-Null
+          Copy-Item $upd.FullName "update\FluxMail-$env:VERSION-windows-$uarch.zip"
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: FluxMail-${{ needs.meta.outputs.version }}-windows-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload update archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-FluxMail-${{ needs.meta.outputs.version }}-windows-${{ matrix.arch }}
+          path: update/*
           if-no-files-found: error
           retention-days: 30
 
@@ -331,17 +362,30 @@ jobs:
           mkdir -p dist
           deb=$(find out/deb -maxdepth 1 -name '*.deb' -print -quit)
           rpm=$(find out/rpm -maxdepth 1 -name '*.rpm' -print -quit)
-          tar=$(find out/deb -maxdepth 1 -name '*.tar.gz' -print -quit)
+          tar=$(find out/deb -maxdepth 1 -name 'FluxMail.tar.gz' -print -quit)
           [ -n "$deb" ] && [ -n "$rpm" ] && [ -n "$tar" ] || { echo "::error::missing package output"; ls -la out/deb out/rpm; exit 1; }
           cp "$deb" "dist/FluxMail-$VERSION-linux-${{ matrix.arch }}.deb"
           cp "$rpm" "dist/FluxMail-$VERSION-linux-${{ matrix.arch }}.rpm"
           cp "$tar" "dist/FluxMail-$VERSION-linux-${{ matrix.arch }}.tar.gz"
+          uarch=$([ "${{ matrix.arch }}" = "x64" ] && echo x86_64 || echo aarch64)
+          upd=$(find out/deb -maxdepth 1 -name "FluxMail-$VERSION-linux-*.tar.gz" -print -quit)
+          [ -n "$upd" ] || { echo "::error::nsh package wrote no update archive"; ls -la out/deb; exit 1; }
+          mkdir -p update
+          cp "$upd" "update/FluxMail-$VERSION-linux-$uarch.tar.gz"
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
           name: FluxMail-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload update archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-FluxMail-${{ needs.meta.outputs.version }}-linux-${{ matrix.arch }}
+          path: update/*
           if-no-files-found: error
           retention-days: 30
 
@@ -362,14 +406,21 @@ jobs:
           pattern: FluxMail-*
           merge-multiple: true
 
+      - name: Download update archives
+        uses: actions/download-artifact@v4
+        with:
+          path: updates
+          pattern: update-FluxMail-*
+          merge-multiple: true
+
       - name: Create or update draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -lh dist
+          ls -lh dist updates
           if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "v$VERSION" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "v$VERSION" dist/* updates/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "v$VERSION" dist/* --draft --target "$GITHUB_SHA" \
+            gh release create "v$VERSION" dist/* updates/* --draft --target "$GITHUB_SHA" \
               --title "FluxMail $VERSION" --generate-notes --repo "$GITHUB_REPOSITORY"
           fi
