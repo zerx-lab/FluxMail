@@ -398,7 +398,10 @@ export const zh: Copy = {
       metaTitle: "添加 Gmail | FluxMail",
       answer: "输入 Gmail 地址，在 Google 官方页面登录并授权，即可开始使用。",
       steps: browserSteps("选择“Google”，输入 Gmail 地址", "使用 Google 登录", " Google "),
-      notes: ["需要能够访问 Google 服务的网络。"],
+      notes: [
+        "需要能够访问 Google 服务的网络。",
+        "也可以点击“改用应用专用密码”登录。Google 账户需要先开启两步验证，再到 myaccount.google.com/apppasswords 生成。",
+      ],
       source: "Gmail 帮助中心",
     },
     {

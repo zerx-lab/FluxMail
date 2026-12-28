@@ -458,6 +458,26 @@ impl<'de> Deserialize<'de> for GmailSettings {
 impl GmailSettings {
     /// How a Gmail account signs in.
     pub const AUTH: Auth = Auth::OAuth2(OAuthProvider::Google);
+
+    /// Where a person makes an app password for their Google account.
+    pub const APP_PASSWORDS_URL: &str = "https://myaccount.google.com/apppasswords";
+
+    /// The mailbox of `address` reached with an app password. The Gmail API
+    /// takes none; Gmail's IMAP and SMTP servers do.
+    pub fn with_app_password(address: &EmailAddress) -> ServerSettings {
+        let tls = |host: &str, port| Endpoint {
+            host: host.to_owned(),
+            port,
+            security: Security::Tls,
+        };
+        ServerSettings::Imap(ImapSettings {
+            incoming: tls("imap.gmail.com", 993),
+            outgoing: tls("smtp.gmail.com", 465),
+            username: address.as_str().to_owned(),
+            auth: Auth::Password,
+            sieve: None,
+        })
+    }
 }
 
 /// Where an account's mail lives and how the engine reaches it.

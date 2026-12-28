@@ -1,13 +1,13 @@
 //! The form that adds an account once its way is chosen (`add_account`).
-//! Google: the address, the name to send as, and the sign-in. Any other
-//! address: the address and the name first; FluxMail then looks up its
-//! servers and asks at once for all it still needs (a password, a sign-in
-//! in the browser, or the servers themselves), adding the account signed
-//! in or not at all.
+//! Google: the address, the name to send as, and the sign-in in the browser
+//! or an app password in its place. Any other address: the address and the
+//! name first; FluxMail then looks up its servers and asks at once for all it
+//! still needs (a password, a sign-in in the browser, or the servers
+//! themselves), adding the account signed in or not at all.
 
 use std::rc::Rc;
 
-use fluxmail_proto::{Auth, EmailAddress, ServerSettings};
+use fluxmail_proto::{Auth, EmailAddress, GmailSettings, ServerSettings};
 use nsh_core::prelude::*;
 
 use super::{
@@ -82,6 +82,11 @@ pub(super) struct Draft {
     method: Stored<AddMethod>,
     name: Signal<String>,
     address: Signal<String>,
+    /// Whether Google's way takes an app password, not the browser.
+    app_password_chosen: Signal<bool>,
+    /// Apart from the password of any other address, so that neither is ever
+    /// sent to the other's servers.
+    app_password: Signal<String>,
     /// The address the second step adds, as checked by the first.
     checked: Signal<Option<EmailAddress>>,
     /// What the last lookup for `checked` found.
@@ -116,6 +121,8 @@ impl Draft {
             method: stored(method),
             name: signal(String::new()),
             address: signal(String::new()),
+            app_password_chosen: signal(false),
+            app_password: signal(String::new()),
             checked: signal(None),
             discovered: stored(Vec::new()),
             servers: Fields::blank(),
@@ -150,7 +157,35 @@ impl Draft {
     /// address was checked.
     fn dirty(self) -> bool {
         let typed = |field: Signal<String>| field.with_untracked(|text| !text.trim().is_empty());
-        typed(self.name) || typed(self.address) || self.checked.with_untracked(Option::is_some)
+        typed(self.name)
+            || typed(self.address)
+            || typed(self.app_password)
+            || self.checked.with_untracked(Option::is_some)
+    }
+
+    /// Whether the first step asks for an app password (tracked).
+    fn takes_app_password(self) -> bool {
+        self.method.get() == AddMethod::Gmail && self.app_password_chosen.get()
+    }
+
+    /// Changes between Google's sign-in in the browser and an app password,
+    /// which goes when left behind.
+    fn switch_google_way(self) {
+        batch(|| {
+            self.edited();
+            self.app_password.set(String::new());
+            self.app_password_chosen.update(|chosen| *chosen = !*chosen);
+        });
+    }
+
+    /// Opens Google's page that makes app passwords.
+    fn open_app_passwords(self) {
+        self.store.run_operation(async move {
+            if !open_url(GmailSettings::APP_PASSWORDS_URL.to_owned()).await {
+                self.error
+                    .try_set(Some(Message::Label("accounts.form.app_password_browser")));
+            }
+        });
     }
 
     /// Starts to wait for a lookup, and returns its number.
@@ -224,8 +259,9 @@ impl Draft {
         });
     }
 
-    /// The first step's commit: Google signs in at once; any other address
-    /// looks up its servers and goes on to the second step.
+    /// The first step's commit: Google signs in at once, in the browser or
+    /// with the app password; any other address looks up its servers and goes
+    /// on to the second step.
     fn proceed(self, on_added: Rc<dyn Fn()>) {
         if self.work.get_untracked() != Work::Idle {
             return;
@@ -242,7 +278,21 @@ impl Draft {
             return;
         }
         if self.method.get().uses_gmail(&address) {
-            self.sign_in(address, AccountSetup::Gmail, on_added);
+            let setup = if untracked(|| self.takes_app_password()) {
+                let password = self.app_password.get_untracked();
+                if password.trim().is_empty() {
+                    self.error
+                        .set(Some(Message::Label("accounts.form.app_password_error")));
+                    return;
+                }
+                AccountSetup::Servers {
+                    settings: GmailSettings::with_app_password(&address),
+                    secret: Some(password),
+                }
+            } else {
+                AccountSetup::Gmail
+            };
+            self.sign_in(address, setup, on_added);
             return;
         }
         let lookup = self.find();
@@ -540,7 +590,33 @@ fn leave_button(draft: Draft, on_back: impl Fn() + Copy + 'static) -> impl IntoE
     })
 }
 
-/// The address and the name to send as.
+/// The app password for Google, and where to make one.
+fn app_password_fields(draft: Draft, submit: Rc<dyn Fn()>) -> impl IntoElement {
+    let busy = move || draft.busy();
+    view()
+        .gap_2()
+        .child(
+            ui::text_field("accounts.form.app_password", draft.app_password)
+                .masked()
+                .disabled(busy)
+                .on_edit(move || draft.edited())
+                .on_submit(on_press(&submit)),
+        )
+        .child(ui::note(tr("accounts.form.app_password_hint")))
+        .child(
+            ui::sized_icon_label_button(
+                Variant::Outline,
+                ui::ButtonSize::Sm,
+                Icon::ExternalLink,
+                tr("accounts.form.app_password_create"),
+            )
+            .self_start()
+            .disabled(busy)
+            .on_press(move || draft.open_app_passwords()),
+        )
+}
+
+/// The address and the name to send as; for Google also the way to sign in.
 fn address_step(
     draft: Draft,
     on_back: impl Fn() + Copy + 'static,
@@ -549,10 +625,17 @@ fn address_step(
     let busy = move || draft.busy();
     let edited = move || draft.edited();
     let proceed: Rc<dyn Fn()> = Rc::new(move || draft.proceed(Rc::clone(&on_added)));
-    let commit = match draft.method.get() {
-        AddMethod::Automatic => "accounts.add.continue",
-        AddMethod::Gmail => "accounts.form.google",
+    let google = draft.method.get() == AddMethod::Gmail;
+    let commit = move || {
+        nsh_core::t!(if !google {
+            "accounts.add.continue"
+        } else if draft.takes_app_password() {
+            "accounts.form.add"
+        } else {
+            "accounts.form.google"
+        })
     };
+    let submit = Rc::clone(&proceed);
     ui::dialog_body()
         .gap_4()
         .child(
@@ -564,6 +647,10 @@ fn address_step(
                 .on_edit(edited)
                 .on_submit(on_press(&proceed)),
         )
+        .child(when(
+            move || draft.takes_app_password(),
+            move || app_password_fields(draft, Rc::clone(&submit)),
+        ))
         .child(
             ui::text_field("accounts.form.name", draft.name)
                 .optional()
@@ -572,6 +659,23 @@ fn address_step(
                 .on_edit(edited)
                 .on_submit(on_press(&proceed)),
         )
+        .child(google.then(|| {
+            ui::sized_icon_label_button(
+                Variant::Ghost,
+                ui::ButtonSize::Sm,
+                Icon::SignIn,
+                move || {
+                    nsh_core::t!(if draft.takes_app_password() {
+                        "accounts.form.use_browser"
+                    } else {
+                        "accounts.form.use_app_password"
+                    })
+                },
+            )
+            .self_start()
+            .disabled(busy)
+            .on_press(move || draft.switch_google_way())
+        }))
         .child(sign_in_step(draft))
         .child(when(
             move || draft.error.with(Option::is_some),
@@ -585,7 +689,7 @@ fn address_step(
                 .gap_2()
                 .child(leave_button(draft, on_back))
                 .child(
-                    ui::button(Variant::Primary, tr(commit))
+                    ui::button(Variant::Primary, commit)
                         .busy(busy)
                         .disabled(busy)
                         .on_press(on_press(&proceed)),

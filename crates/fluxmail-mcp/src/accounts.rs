@@ -9,8 +9,8 @@ use std::{
 use clap::{Args, Subcommand};
 use fluxmail_proto::{
     Account, AccountId, Auth, Command as Change, EmailAddress, Endpoint, Event, Failure,
-    FailureKind, ImapSettings, NewAccount, OAuthProvider, Pop3Retention, Pop3Settings, Query,
-    Response, Security, ServerSettings, SyncState,
+    FailureKind, GmailSettings, ImapSettings, NewAccount, OAuthProvider, Pop3Retention,
+    Pop3Settings, Query, Response, Security, ServerSettings, SyncState,
 };
 
 use crate::ipc::{Client, Events, unavailable};
@@ -317,11 +317,6 @@ pub(crate) fn candidates(
 
 /// The same mailbox reached with a password instead of a web sign-in.
 fn with_password(settings: ServerSettings, address: &EmailAddress) -> Option<ServerSettings> {
-    let tls = |host: &str, port| Endpoint {
-        host: host.to_owned(),
-        port,
-        security: Security::Tls,
-    };
     match settings {
         ServerSettings::Imap(imap) => Some(ServerSettings::Imap(ImapSettings {
             auth: Auth::Password,
@@ -331,14 +326,7 @@ fn with_password(settings: ServerSettings, address: &EmailAddress) -> Option<Ser
             auth: Auth::Password,
             ..pop3
         })),
-        // Gmail's own interface takes no password; its IMAP servers do.
-        ServerSettings::Gmail(_) => Some(ServerSettings::Imap(ImapSettings {
-            incoming: tls("imap.gmail.com", 993),
-            outgoing: tls("smtp.gmail.com", 465),
-            username: address.as_str().to_owned(),
-            auth: Auth::Password,
-            sieve: None,
-        })),
+        ServerSettings::Gmail(_) => Some(GmailSettings::with_app_password(address)),
         ServerSettings::Jmap(_) | ServerSettings::Graph(_) => None,
     }
 }
@@ -392,7 +380,7 @@ pub(crate) fn guidance(settings: &ServerSettings) -> Option<Guidance> {
             en: "Gmail takes an app password, not the Google password. It needs 2-Step \
                  Verification. Make one at:",
             zh: "Gmail 要填应用专用密码，不是 Google 密码，需要先开启两步验证。在这里生成:",
-            url: "https://myaccount.google.com/apppasswords",
+            url: GmailSettings::APP_PASSWORDS_URL,
         }),
         "imap.mail.me.com" => Some(Guidance {
             en: "iCloud takes an app-specific password, not the Apple password. Make one at:",

@@ -341,7 +341,10 @@ export const en: Copy = {
         "Sign in with Google",
         "Google",
       ),
-      notes: ["Your network must be able to reach Google."],
+      notes: [
+        "Your network must be able to reach Google.",
+        "You can also press “Use an app password instead”. Turn on 2-Step Verification, then create one at myaccount.google.com/apppasswords.",
+      ],
       source: "Gmail Help",
     },
     {

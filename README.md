@@ -239,7 +239,7 @@ Sign-in listens on a free loopback port by default. An entry may instead set **o
 <summary><b>Provider setup</b></summary>
 <br>
 
-- **Google**: in the OAuth client's Cloud project, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) and, for contacts, the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com). Sign in with the mailbox's primary address.
+- **Google**: in the OAuth client's Cloud project, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) and, for contacts, the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com). Sign in with the mailbox's primary address. Without a registration, switch the Google form to an [app password](https://myaccount.google.com/apppasswords); mail then goes over IMAP and SMTP.
 - **Microsoft**: grant the delegated `Contacts.ReadWrite` permission, plus `Contacts.ReadWrite.Shared` for shared mailboxes.
 - Accounts signed in before contacts were requested keep their mail; sign in again to enable contacts.
 

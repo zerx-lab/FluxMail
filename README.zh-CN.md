@@ -239,7 +239,7 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 <summary><b>服务商设置</b></summary>
 <br>
 
-- **Google**:在 OAuth 客户端所属的 Cloud 项目中启用 [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com),如需通讯录再启用 [People API](https://console.cloud.google.com/apis/library/people.googleapis.com)。使用邮箱的主地址登录。
+- **Google**:在 OAuth 客户端所属的 Cloud 项目中启用 [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com),如需通讯录再启用 [People API](https://console.cloud.google.com/apis/library/people.googleapis.com)。使用邮箱的主地址登录。没有注册信息时，可在 Google 表单中改用[应用专用密码](https://myaccount.google.com/apppasswords),邮件经 IMAP 和 SMTP 收发。
 - **Microsoft**:授予委托权限 `Contacts.ReadWrite`,共享邮箱另需 `Contacts.ReadWrite.Shared`。
 - 在申请通讯录权限之前登录的账户，邮件不受影响;重新登录即可启用通讯录。
 

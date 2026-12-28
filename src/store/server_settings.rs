@@ -188,6 +188,7 @@ impl Store {
         password: String,
     ) -> Result<(), Message> {
         self.find_filter_server(id, &mut settings).await;
+        let password = super::gmail::entered_secret(&settings, password);
         let servers = settings.clone();
         self.send(Command::ConfigureAccount {
             id,
