@@ -303,11 +303,13 @@ jobs:
       # takes the actions runner down before it can upload any log.
       - name: Add swap for the LTO link
         run: |
-          sudo fallocate -l 4G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo fallocate -l 4G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=4096 status=none
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci
+          sudo swapon /swapfile-ci
           free -h
+          swapon --show
+          df -h /
 
       - name: Cache Cargo
         uses: actions/cache@v4
