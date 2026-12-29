@@ -4,6 +4,7 @@
 mod actions;
 mod cleanup;
 mod export;
+mod handoff;
 mod model;
 mod receipts;
 mod schedule;
@@ -65,6 +66,7 @@ struct Center {
     scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
     team: Signal<team::Values>,
     editing_team: Signal<Option<team::Mode>>,
+    handoff: Signal<Option<Rc<Vec<OrganizerItem>>>>,
     customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
     cache: Signal<Option<(Option<AccountId>, AttachmentCache)>>,
@@ -106,6 +108,7 @@ impl Center {
             scheduling: signal(None),
             team: signal(team::Values::default()),
             editing_team: signal(None),
+            handoff: signal(None),
             customizing: signal(false),
             task_undo: signal(Rc::new(Vec::new())),
             cache: signal(None),
@@ -286,6 +289,7 @@ fn panel(state: Center) -> impl IntoElement {
             || busy.get()
             || state.scheduling.with(Option::is_some)
             || state.editing_team.with(Option::is_some)
+            || state.handoff.with(Option::is_some)
         {
             return;
         }
@@ -406,6 +410,8 @@ fn panel(state: Center) -> impl IntoElement {
                 .pt_3()
                 .pb_2()
                 .gap_2()
+                // Keep room for two rows when the selection actions wrap.
+                .style_when(ui::is_cramped, |s| s.pt_2().pb_1().gap_1())
                 .child(ui::filter_bar(
                     filters,
                     ButtonSize::Sm,
@@ -571,6 +577,7 @@ fn panel(state: Center) -> impl IntoElement {
         ))
         .child(schedule::dialog(state))
         .child(team::dialog(state))
+        .child(handoff::dialog(state))
         .child(cleanup::dialog(state))
         // A changed filter, account or page clears the rows synchronously.
         // A background refresh of the same page keeps its checkboxes and
@@ -1006,6 +1013,10 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
         .child(when(
             move || state.section.get() == Section::Tasks && count() > 0,
             move || team::batch_button(state, disabled),
+        ))
+        .child(when(
+            move || state.section.get() == Section::Tasks && count() > 0,
+            move || handoff::button(state, disabled),
         ))
         .child(when(
             move || state.section.get() == Section::Tasks && count() > 0,
