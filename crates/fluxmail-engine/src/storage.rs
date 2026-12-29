@@ -917,6 +917,14 @@ pub trait Storage: Send {
     /// no such message.
     fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError>;
 
+    /// Original availability and MIME generation without reading the blobs.
+    /// List a selection once per existing id, newest first, or at most
+    /// `ORIGINALS_PER_FOLDER` missing, settled messages of one folder.
+    fn mail_originals(
+        &self,
+        scope: &fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError>;
+
     /// Up to `limit` messages whose raw bytes are stored but whose text or
     /// attachment names are not, lowest id first: bodies stored before they
     /// were kept, or whose text the engine could not read. The engine reads their text and keeps

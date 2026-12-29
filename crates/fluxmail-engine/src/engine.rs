@@ -229,6 +229,14 @@ impl Engine {
             }
             Query::RemoteHtml { id } => self.remote_html(id).map(Response::RemoteHtml),
             Query::MessageSource { id } => self.message_source(id).map(Response::MessageSource),
+            Query::MailOriginals(scope) => self.mail_originals(scope).map(Response::MailOriginals),
+            Query::DownloadOriginal {
+                message,
+                mailbox,
+                generation,
+            } => self
+                .download_original(message, mailbox, generation)
+                .map(Response::DownloadOriginal),
             Query::ForwardedMessage { id } => {
                 self.forwarded_message(id).map(Response::ForwardedMessage)
             }

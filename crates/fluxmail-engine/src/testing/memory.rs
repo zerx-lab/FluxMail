@@ -3703,6 +3703,43 @@ impl Storage for MemoryStorage {
         Ok(found)
     }
 
+    fn mail_originals(
+        &self,
+        scope: &fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError> {
+        use fluxmail_proto::{MailOriginal, ORIGINALS_PER_FOLDER, OriginalScope};
+        let data = locked(&self.0);
+        let selected: HashSet<_> = match scope {
+            OriginalScope::Selection(ids) => ids.iter().copied().collect(),
+            OriginalScope::Folder(_) => HashSet::new(),
+        };
+        let mut rows: Vec<_> = data
+            .messages
+            .iter()
+            .filter(|m| match scope {
+                OriginalScope::Selection(_) => selected.contains(&m.summary.id),
+                OriginalScope::Folder(mailbox) => {
+                    m.summary.mailbox == *mailbox && !m.pending && m.raw.is_none()
+                }
+            })
+            .collect();
+        rows.sort_by_key(|m| std::cmp::Reverse((m.summary.date, m.summary.id)));
+        if matches!(scope, OriginalScope::Folder(_)) {
+            rows.truncate(usize::try_from(ORIGINALS_PER_FOLDER).unwrap());
+        }
+        Ok(rows
+            .into_iter()
+            .map(|m| MailOriginal {
+                message: m.summary.id,
+                account: m.summary.account,
+                mailbox: m.summary.mailbox,
+                generation: m.generation,
+                size: m.summary.size,
+                local: m.raw.is_some(),
+            })
+            .collect())
+    }
+
     fn unpreviewed(
         &self,
         mailbox: MailboxId,

@@ -12414,3 +12414,56 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
             .unwrap()
     );
 }
+
+#[test]
+fn offline_originals_separate_downloaded_mail_from_previews_and_page_only_missing_messages() {
+    use fluxmail_proto::{ORIGINALS_PER_FOLDER, OriginalScope};
+    let (mut storage, _, inbox) = with_inbox();
+    let mut rows: Vec<_> = (1..=ORIGINALS_PER_FOLDER + 2)
+        .map(|n| NewMessage {
+            preview: Some("server snippet".to_owned()),
+            ..message(n, i64::from(n))
+        })
+        .collect();
+    rows.push(NewMessage {
+        raw: Some(b"Subject: ready\r\n\r\nhello".to_vec()),
+        ..message(99, 99)
+    });
+    let added = storage.insert_messages(inbox, rows).unwrap().added;
+    let latest = added.last().unwrap().id;
+    let earliest = added.first().unwrap().id;
+    let ids = vec![earliest, latest, earliest, MessageId::new(-1)];
+    let check = storage
+        .mail_originals(&OriginalScope::Selection(ids))
+        .unwrap();
+    assert_eq!(check.len(), 2);
+    let held = check.first().unwrap();
+    assert_eq!(held.message, latest);
+    assert!(held.local);
+    assert_eq!(held.size, 1099);
+    assert_eq!(
+        storage.attachment_generation(latest).unwrap(),
+        Some(held.generation)
+    );
+    assert!(!check.last().unwrap().local);
+    let folder = OriginalScope::Folder(inbox);
+    let batch = storage.mail_originals(&folder).unwrap();
+    assert_eq!(batch.len(), usize::try_from(ORIGINALS_PER_FOLDER).unwrap());
+    assert!(
+        batch
+            .iter()
+            .all(|i| !i.local && i.message != latest && i.message != earliest)
+    );
+    for item in batch {
+        storage
+            .set_message_body(
+                item.message,
+                b"Subject: x\r\n\r\ncached".to_vec(),
+                String::new(),
+            )
+            .unwrap();
+    }
+    let remaining = storage.mail_originals(&folder).unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining.last().unwrap().message, earliest);
+}

@@ -7478,3 +7478,109 @@ fn a_heavy_message_with_a_tnef_container_shows_the_files_in_it() {
         Response::Attachment(fluxmail_proto::Bytes(b"%PDF-1.7".to_vec()))
     );
 }
+
+#[test]
+fn offline_originals_preview_never_fetches_and_download_once_keeps_unread_and_indexes_body() {
+    use fluxmail_proto::OriginalScope;
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let raw = b"Subject: Trip\r\n\r\nItinerary for overnight train";
+    fx.server.deliver_raw("INBOX", raw, unseen());
+    let (engine, _, _) = synced(&fx, manual_sync(50));
+    let row = inbox_messages(&engine, 1).pop().unwrap();
+    fx.server.clear_calls();
+    let selected = OriginalScope::Selection(vec![row.id, row.id, MessageId::new(-1)]);
+    let plan = engine.mail_originals(selected.clone()).unwrap();
+    let folder = OriginalScope::Folder(row.mailbox);
+    assert_eq!(engine.mail_originals(folder.clone()).unwrap(), plan);
+    assert_eq!(plan.len(), 1);
+    let original = plan.first().unwrap();
+    assert!(!original.local);
+    assert_eq!(original.account, row.account);
+    assert!(
+        engine
+            .mail_originals(OriginalScope::Selection(vec![
+                row.id;
+                fluxmail_proto::MAX_ORIGINALS
+                    + 1
+            ]))
+            .is_err()
+    );
+    assert!(matches!(
+        engine.download_original(row.id, row.mailbox, original.generation + 1),
+        Err(Error::MessageGone(_))
+    ));
+    assert!(matches!(
+        engine.download_original(row.id, MailboxId::new(-1), original.generation),
+        Err(Error::MessageGone(_))
+    ));
+    assert_eq!(fx.server.raw_fetches(), 0);
+    for _ in 0..2 {
+        assert_eq!(
+            engine
+                .query(Query::DownloadOriginal {
+                    message: row.id,
+                    mailbox: row.mailbox,
+                    generation: original.generation,
+                })
+                .unwrap(),
+            Response::DownloadOriginal(u64::try_from(raw.len()).unwrap())
+        );
+    }
+    assert_eq!(fx.server.raw_fetches(), 1);
+    assert!(engine.mail_originals(folder).unwrap().is_empty());
+    assert!(
+        engine
+            .mail_originals(selected)
+            .unwrap()
+            .first()
+            .unwrap()
+            .local
+    );
+    assert!(!engine.message_summary(row.id).unwrap().flags.seen);
+    assert_eq!(
+        engine.shared.lock().unwrap().body_state(row.id).unwrap(),
+        Some(BodyState::Complete)
+    );
+    let coverage = engine
+        .shared
+        .lock()
+        .unwrap()
+        .local_mail_coverage(SearchScope::Account(row.account))
+        .unwrap();
+    assert_eq!((coverage.indexed, coverage.originals), (1, 1));
+}
+
+#[test]
+fn offline_originals_do_not_report_a_replaced_download_as_stored() {
+    use fluxmail_proto::OriginalScope;
+    let (fx, engine, _, id, _) = synced_with_a_listed_pdf(manual_sync(50));
+    let source = engine
+        .mail_originals(OriginalScope::Selection(vec![id]))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (release, reached) = fx.server.hold_next_fetch();
+    let answer = std::thread::scope(|scope| {
+        let download =
+            scope.spawn(|| engine.download_original(id, source.mailbox, source.generation));
+        let arrived = reached.recv_timeout(std::time::Duration::from_secs(5));
+        if arrived.is_ok() {
+            replace_source(&engine, id);
+        }
+        release.send(()).unwrap();
+        arrived.unwrap();
+        download.join().unwrap()
+    });
+    assert!(matches!(answer, Err(Error::MessageGone(gone)) if gone == id));
+    assert_eq!(
+        engine
+            .shared
+            .lock()
+            .unwrap()
+            .message_body(id)
+            .unwrap()
+            .unwrap(),
+        b"Subject: File\r\n\r\ntwo\r\n"
+    );
+}

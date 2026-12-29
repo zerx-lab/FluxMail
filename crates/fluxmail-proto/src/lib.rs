@@ -125,12 +125,12 @@ pub use mail::{
     AbuseKind, AccountSync, Attachment, AttachmentGroup, BLOCKED_IMAGE_SRC, CodeExposure,
     Correspondent, CryptoScheme, DeliveryAction, FlagChange, FollowUp, GmailView, JunkState,
     KEYWORD_JUNK, KEYWORD_MDN_SENT, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, KeywordColor, KeywordHue,
-    ListInfo, MailCategory, MailView, Mailbox, MailboxColor, MailboxId, MailboxRights, MailboxRole,
-    MessageBody, MessageFlags, MessageFormat, MessageId, MessageScope, MessageSecurity,
-    MessageSource, MessageSummary, PartId, ProtectedHeaders, ReceiptDisposition, ReceiptKind,
-    RemoteContentRule, Report, ReportKind, ReportRecipient, Signature, SignatureStatus, SyncState,
-    ThreadId, Unsubscribe, UnsubscribeHint, UnsubscribeMethod, VerificationCode,
-    reader_image_sources,
+    ListInfo, MAX_ORIGINALS, MailCategory, MailOriginal, MailView, Mailbox, MailboxColor,
+    MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId,
+    MessageScope, MessageSecurity, MessageSource, MessageSummary, ORIGINALS_PER_FOLDER,
+    OriginalScope, PartId, ProtectedHeaders, ReceiptDisposition, ReceiptKind, RemoteContentRule,
+    Report, ReportKind, ReportRecipient, Signature, SignatureStatus, SyncState, ThreadId,
+    Unsubscribe, UnsubscribeHint, UnsubscribeMethod, VerificationCode, reader_image_sources,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,

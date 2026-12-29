@@ -181,6 +181,16 @@ pub enum Query {
     MessageSource {
         id: MessageId,
     },
+    /// Offline reading preview. Only consults local metadata, newest first.
+    /// Removed copies are absent. Never marks anything read.
+    MailOriginals(crate::OriginalScope),
+    /// Fetch one confirmed source through its account's worker and return its
+    /// stored length without transporting the content to the UI.
+    DownloadOriginal {
+        message: MessageId,
+        mailbox: MailboxId,
+        generation: u64,
+    },
     /// RFC 5322 bytes for forwarding as an attachment, without the original
     /// message's Bcc and Resent-Bcc fields.
     ForwardedMessage {
@@ -709,6 +719,8 @@ pub enum Response {
     ReaderBody(Option<MessageBody>),
     RemoteHtml(Option<String>),
     MessageSource(MessageSource),
+    MailOriginals(Vec<crate::MailOriginal>),
+    DownloadOriginal(u64),
     ForwardedMessage(Bytes),
     MessageAuthentication(MessageAuthentication),
     SenderLogo(Option<SenderLogo>),
@@ -2924,6 +2936,25 @@ mod tests {
             translations: vec!["你好".to_owned(), "世界".to_owned()],
         }));
         round_trip(&Query::MessageSource { id });
+        let folder = MailboxId::new(11);
+        round_trip(&Query::MailOriginals(crate::OriginalScope::Selection(
+            vec![id],
+        )));
+        round_trip(&Query::MailOriginals(crate::OriginalScope::Folder(folder)));
+        round_trip(&Response::MailOriginals(vec![crate::MailOriginal {
+            message: id,
+            account: AccountId::new(3),
+            mailbox: folder,
+            generation: 4,
+            size: 85,
+            local: false,
+        }]));
+        round_trip(&Query::DownloadOriginal {
+            message: id,
+            mailbox: folder,
+            generation: 4,
+        });
+        round_trip(&Response::DownloadOriginal(85));
         round_trip(&Query::ForwardedMessage { id });
         round_trip(&Query::MessageAuthentication { id });
         round_trip(&Query::SenderLogo { message: id });

@@ -1067,6 +1067,14 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| bodies::state(db, id))
     }
 
+    fn mail_originals(
+        &self,
+        scope: &fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError> {
+        let scope = scope.clone();
+        self.worker.run(move |db| bodies::originals(db, scope))
+    }
+
     fn unindexed_bodies(&self, limit: u32) -> Result<Vec<MessageId>, StorageError> {
         self.worker.run(move |db| bodies::unindexed(db, limit))
     }

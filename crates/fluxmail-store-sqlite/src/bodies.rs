@@ -220,6 +220,55 @@ pub(crate) fn unindexed(
         .collect()
 }
 
+/// A single metadata query for a trip's worth of selected mail. Access only
+/// the primary key of message_bodies, even for very large attachments.
+pub(crate) fn originals(
+    db: &impl ConnectionTrait,
+    scope: fluxmail_proto::OriginalScope,
+) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError> {
+    use fluxmail_proto::{AccountId, MailOriginal, ORIGINALS_PER_FOLDER, OriginalScope};
+    let (filter, limit, argument) = match scope {
+        OriginalScope::Selection(ids) => {
+            let selected: Vec<i64> = ids.into_iter().map(|id| id.get()).collect();
+            (
+                "m.id IN (SELECT value FROM json_each(?))",
+                "",
+                crate::convert::encode(&selected)?.into(),
+            )
+        }
+        OriginalScope::Folder(mailbox) => (
+            "m.mailbox_id = ? AND m.pending = 0 AND body.message_id IS NULL",
+            " LIMIT ?",
+            mailbox.get().into(),
+        ),
+    };
+    let sql = format!(
+        "SELECT m.id, m.mailbox_id, a.account_id, a.generation, m.size,
+                body.message_id IS NOT NULL AS stored
+           FROM messages m JOIN attachment_index a ON a.message_id = m.id
+           LEFT JOIN message_bodies body ON body.message_id = m.id
+          WHERE {filter} ORDER BY m.date DESC, m.id DESC{limit}"
+    );
+    let mut args = vec![argument];
+    if !limit.is_empty() {
+        args.push(i64::from(ORIGINALS_PER_FOLDER).into());
+    }
+    query(db, &sql, args)?
+        .iter()
+        .map(|row| {
+            Ok(MailOriginal {
+                message: MessageId::new(column(row, "id")?),
+                account: AccountId::new(column(row, "account_id")?),
+                mailbox: MailboxId::new(column(row, "mailbox_id")?),
+                generation: u64::try_from(column::<i64>(row, "generation")?)
+                    .map_err(StorageError::backend)?,
+                size: u32::try_from(column::<i64>(row, "size")?).map_err(StorageError::backend)?,
+                local: column::<i64>(row, "stored")? != 0,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn unpreviewed(
     db: &impl ConnectionTrait,
     mailbox: MailboxId,

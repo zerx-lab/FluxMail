@@ -1411,8 +1411,8 @@ impl FakeServer {
         (release, ready)
     }
 
-    /// Signals when the structure or the sections of a message are asked for
-    /// next, then waits for release before the server answers.
+    /// Signal when the next source, structure or section fetch starts and
+    /// wait for release before the server answers.
     pub(crate) fn hold_next_fetch(&self) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
         let (reached, ready) = mpsc::channel();
         let (release, held) = mpsc::channel();
@@ -2359,6 +2359,7 @@ impl MailSession for FakeSession {
     }
 
     fn fetch_raw(&mut self, uid: Uid) -> Result<Option<Vec<u8>>, RemoteError> {
+        self.server.wait_to_fetch();
         self.on_selected(Call::FetchRaw(uid), |mailbox, _| {
             Ok(mailbox
                 .messages

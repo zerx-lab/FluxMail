@@ -329,6 +329,66 @@ impl Engine {
         })
     }
 
+    pub(super) fn mail_originals(
+        &self,
+        scope: fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, Error> {
+        use fluxmail_proto::OriginalScope;
+        let storage = self.shared.lock()?;
+        match &scope {
+            OriginalScope::Selection(ids) if ids.len() > fluxmail_proto::MAX_ORIGINALS => {
+                return Err(Error::InvalidSearch(
+                    "too many selected mail originals".to_owned(),
+                ));
+            }
+            OriginalScope::Folder(mailbox) if storage.mailbox(*mailbox)?.is_none() => {
+                return Err(Error::MailboxNotFound(*mailbox));
+            }
+            _ => {}
+        }
+        Ok(storage.mail_originals(&scope)?)
+    }
+
+    /// Check the preview under the same guard as the source location. A move,
+    /// UID reset or replacement must not fetch a different message. A worker
+    /// can return bytes that lost a race during the download; count success
+    /// only once the requested original is actually on disk.
+    pub(super) fn download_original(
+        &self,
+        id: MessageId,
+        mailbox: MailboxId,
+        generation: u64,
+    ) -> Result<u64, Error> {
+        let original = || {
+            let storage = self.shared.lock()?;
+            let location = storage
+                .message_location(id)?
+                .ok_or(Error::MessageNotFound(id))?;
+            if location.mailbox != mailbox || storage.attachment_generation(id)? != Some(generation)
+            {
+                return Err(Error::MessageGone(id));
+            }
+            let len = storage.body_len(id)?;
+            if len.is_none() && ops::busy(&*storage, location.account)?.contains(&id) {
+                return Err(Error::MessageBusy(id));
+            }
+            Ok((location, len))
+        };
+        let (location, len) = original()?;
+        if let Some(len) = len {
+            return Ok(len);
+        }
+        if location.local {
+            return Err(Error::MessageGone(id));
+        }
+        // Worker fetches the original without marking the message read,
+        // loading external resources, or decrypting it for display.
+        self.shared
+            .ask(location.account, Request::Source { id, location })?
+            .source()?;
+        original()?.1.ok_or(Error::MessageGone(id))
+    }
+
     /// One part of the message, decoded; with `range` (offset, length)
     /// only those bytes of it, which an IMAP server cuts itself. The server
     /// is not asked once the caller has given up with `abandon`.
