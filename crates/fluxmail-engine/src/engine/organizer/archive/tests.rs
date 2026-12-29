@@ -39,6 +39,7 @@ fn record(reminder: i64) -> MessageRecord {
             due: Some(5000),
             remind_at: Some(reminder),
             note: "Follow up".to_owned(),
+            ..Default::default()
         }),
         expense: Some(Expense {
             status: ExpenseStatus::Submitted,
@@ -252,6 +253,7 @@ fn record_parts_include_repeated_headers_in_the_combined_transfer_limit() {
             record: template.record.clone(),
             state: template.state,
             require_folder: false,
+            task_labels: template.task_labels,
         });
     }
     // The original file fits comfortably even though the sum of the parts
@@ -524,6 +526,8 @@ fn archived_versions_stay_inactive_and_keep_their_own_details() {
     let engine = Engine::new(fx.services(), manual_sync(50));
     let mut combined = record(2000);
     let mut version = record(1100);
+    combined.task.as_mut().unwrap().project = "Supply".into();
+    version.task.as_mut().unwrap().person = "Taylor".into();
     version.expense.as_mut().unwrap().number = "Other vendor reference".into();
     combined.merge_copies(&version);
     engine
@@ -531,6 +535,14 @@ fn archived_versions_stay_inactive_and_keep_their_own_details() {
         .unwrap();
     assert_eq!(fx.storage.next_task_reminder().unwrap(), Some((id, 2000)));
     let data = engine.record_archive(who).unwrap().data;
+    assert!(
+        Archive::parse(&data)
+            .unwrap()
+            .entries
+            .first()
+            .unwrap()
+            .task_labels
+    );
     fx.storage
         .clone()
         .set_message_record(id, &MessageRecord::default())

@@ -229,11 +229,11 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
         let contains = |text: &str| text.to_ascii_lowercase().contains(&term);
         let matches_record =
             || match &request.view {
-                OrganizerView::Tasks(_) => stored
-                    .record
-                    .task
-                    .as_ref()
-                    .is_some_and(|t| contains(&t.note)),
+                OrganizerView::Tasks(_) | OrganizerView::TeamTasks { .. } => {
+                    stored.record.task.as_ref().is_some_and(|t| {
+                        contains(&t.note) || contains(&t.project) || contains(&t.person)
+                    })
+                }
                 OrganizerView::Expenses(_) => stored.record.expense.as_ref().is_some_and(|e| {
                     contains(&e.note) || contains(&e.number) || contains(&e.currency)
                 }),
@@ -354,7 +354,24 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 }
                 m.date
             }
-            OrganizerView::Tasks(filter) => {
+            OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => {
+                if let OrganizerView::TeamTasks {
+                    project, person, ..
+                } = &request.view
+                {
+                    let task = row.record.task.as_ref();
+                    let matches = |label: &Option<String>, value: Option<&str>| {
+                        label.as_deref().is_none_or(|label| {
+                            value.unwrap_or_default().eq_ignore_ascii_case(label.trim())
+                        })
+                    };
+                    if request.account.is_none()
+                        || !matches(project, task.map(|t| t.project.as_str()))
+                        || !matches(person, task.map(|t| t.person.as_str()))
+                    {
+                        continue;
+                    }
+                }
                 let Some(key) = rank(&row, *filter) else {
                     continue;
                 };

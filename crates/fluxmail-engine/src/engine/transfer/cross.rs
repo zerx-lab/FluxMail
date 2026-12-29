@@ -277,6 +277,7 @@ fn confidential_task() -> fluxmail_proto::MessageRecord {
             due: None,
             remind_at: None,
             note: "Personal note, not for the other account".to_owned(),
+            ..Default::default()
         }),
         ..Default::default()
     }

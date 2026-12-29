@@ -27,15 +27,16 @@ pub struct LocalMailCoverage {
     pub offline_files: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
+    #[default]
     Open,
     Waiting,
     Done,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailTask {
     pub status: TaskStatus,
     /// Seconds since the epoch. A due date is independent of a reply reminder.
@@ -43,7 +44,25 @@ pub struct MailTask {
     /// Optional one-shot alarm. Cleared when delivered or completed.
     #[serde(default)]
     pub remind_at: Option<i64>,
+    /// Private local labels, never a server assignment or recipient list.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// The person following up, or the person awaited on a waiting task.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person: String,
     pub note: String,
+}
+
+impl MailTask {
+    /// Both labels appear on a single line in a handoff. An empty label
+    /// deliberately removes the value.
+    pub fn valid_label(text: &str) -> bool {
+        text.len() == text.trim().len()
+            && text.chars().count() <= 120
+            && !text.chars().any(|ch| {
+                ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -372,6 +391,13 @@ pub enum OrganizerView {
     },
     Cleanup(CleanupFilter),
     Tasks(TaskFilter),
+    /// One account only. Match current labels exactly, ignoring ASCII
+    /// case and surrounding space. None means any, Some("") means unset.
+    TeamTasks {
+        filter: TaskFilter,
+        project: Option<String>,
+        person: Option<String>,
+    },
     Expenses(ExpenseFilter),
 }
 
@@ -495,6 +521,35 @@ mod tests {
     }
 
     #[test]
+    fn task_labels_read_legacy_rows_and_distinguish_versions_without_changing_alarms() {
+        let old = r#"{"status":"waiting","due":200,"remind_at":100,"note":"Private"}"#;
+        let task: MailTask = serde_json::from_str(old).unwrap();
+        assert!(task.project.is_empty() && task.person.is_empty());
+        assert_eq!(serde_json::to_string(&task).unwrap(), old);
+        let mut record = MessageRecord {
+            task: Some(task.clone()),
+            ..MessageRecord::default()
+        };
+        for name in ["Lea", "Mo", "Lea"] {
+            record.merge_copies(&MessageRecord {
+                task: Some(MailTask {
+                    project: "Release".to_owned(),
+                    person: name.to_owned(),
+                    ..task.clone()
+                }),
+                ..MessageRecord::default()
+            });
+        }
+        assert_eq!(record.task.as_ref(), Some(&task));
+        assert_eq!(record.other_tasks.len(), 2);
+        assert!(MailTask::valid_label(&"项".repeat(120)));
+        for invalid in [" Bob", "Bob ", "Bob\nSue", "Bob\u{2028}Sue", "A\u{202e}B"] {
+            assert!(!MailTask::valid_label(invalid));
+        }
+        assert!(!MailTask::valid_label(&"项".repeat(121)));
+    }
+
+    #[test]
     fn organizer_records_read_old_rows_and_merge_different_versions_only_once() {
         let old = r#"{"task":null,"expense":null}"#;
         let mut row: MessageRecord = serde_json::from_str(old).unwrap();
@@ -505,6 +560,7 @@ mod tests {
                 due: Some(200),
                 remind_at: Some(100),
                 note: label.into(),
+                ..Default::default()
             }),
             expense: Some(Expense {
                 status: ExpenseStatus::Pending,

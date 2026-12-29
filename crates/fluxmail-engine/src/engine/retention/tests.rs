@@ -334,6 +334,7 @@ fn preview_and_automatic_deletion_keep_local_tasks_and_expenses_until_removed() 
                     note: "Keep handover".to_owned(),
                     due: None,
                     remind_at: None,
+                    ..Default::default()
                 }),
                 expense: None,
                 ..Default::default()

@@ -17,6 +17,7 @@ fn follow(note: &str, at: i64) -> MessageRecord {
             note: note.to_owned(),
             remind_at: Some(at),
             due: None,
+            ..Default::default()
         }),
         expense: None,
         ..Default::default()

@@ -1694,6 +1694,7 @@ fn seed_record(dir: &Path, source: bool) -> fluxmail_proto::MessageId {
                 "Edited locally"
             }
             .to_owned(),
+            ..Default::default()
         }),
         expense: source.then(|| Expense {
             status: ExpenseStatus::Submitted,
@@ -2049,6 +2050,7 @@ fn phone_copy_parts_are_separate_complete_documents_and_only_advance_on_request(
                     due: None,
                     remind_at: None,
                     note: "待".repeat(2000),
+                    ..Default::default()
                 }),
                 ..MessageRecord::default()
             },

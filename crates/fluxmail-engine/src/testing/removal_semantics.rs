@@ -85,6 +85,7 @@ fn removal_includes_parked_reminders_and_each_preserved_record_version_once() {
         note: note.into(),
         due: None,
         remind_at: None,
+        ..Default::default()
     };
     let expense = |number: &str| Expense {
         number: number.into(),

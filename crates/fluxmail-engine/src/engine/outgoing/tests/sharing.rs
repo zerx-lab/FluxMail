@@ -332,6 +332,7 @@ fn snoozes_reminders_and_tags_wait_for_their_own_mailbox() {
             note: "Private".to_owned(),
             due: None,
             remind_at: Some(LATER),
+            ..Default::default()
         }),
         expense: None,
         ..Default::default()

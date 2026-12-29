@@ -124,6 +124,7 @@ impl Edit {
                 due,
                 remind_at: None,
                 note: String::new(),
+                ..Default::default()
             }
         })
     }
@@ -337,6 +338,7 @@ mod tests {
             due,
             remind_at,
             note: "Ask for receipt".to_owned(),
+            ..Default::default()
         }
     }
 

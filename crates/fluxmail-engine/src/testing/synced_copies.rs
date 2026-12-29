@@ -21,6 +21,7 @@ fn follow(note: &str, at: i64) -> MailTask {
         note: note.to_owned(),
         due: None,
         remind_at: Some(at),
+        ..Default::default()
     }
 }
 

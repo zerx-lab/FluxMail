@@ -352,6 +352,7 @@ impl Fields {
                     remind_at,
                     due,
                     note,
+                    ..record.task.clone().unwrap_or_default()
                 });
             }
             (Kind::Expense, false) => {

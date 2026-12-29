@@ -48,6 +48,10 @@ struct Entry {
     /// instead of following it to a different surviving message.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_folder: bool,
+    /// Older readers reject unknown entry fields. Don't let a version that
+    /// predates the labels silently discard them when restoring this task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_labels: bool,
     record: MessageRecord,
     /// Old readers reject unknown entry fields rather than silently
     /// dropping actions. A notes-only archive keeps its original format.
@@ -280,6 +284,12 @@ impl Engine {
                 key,
                 folder: folder.path.clone(),
                 require_folder: group.distinct_objects,
+                task_labels: source
+                    .record
+                    .task
+                    .iter()
+                    .chain(&source.record.other_tasks)
+                    .any(|task| !task.project.is_empty() || !task.person.is_empty()),
                 record: source.record,
                 state: source.state,
             });

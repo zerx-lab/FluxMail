@@ -638,6 +638,7 @@ fn missed_task_reminder_opens_the_message_and_does_not_repeat_after_restart() {
                 due: None,
                 remind_at: Some(1000),
                 note: "Private note".to_owned(),
+                ..Default::default()
             }),
             expense: None,
             ..Default::default()
@@ -676,6 +677,7 @@ fn removing_an_account_names_only_its_private_records_and_cancel_preserves_them(
             due: None,
             remind_at: None,
             note: "Private supplier".to_owned(),
+            ..Default::default()
         }),
         expense: Some(Expense {
             status: ExpenseStatus::Submitted,
@@ -751,6 +753,7 @@ fn seed_receipt(dir: &Path) {
                     due: Some(1_900_000_000),
                     remind_at: Some(1_899_990_000),
                     note: "=Check the booking".to_owned(),
+                    ..Default::default()
                 }),
                 expense: Some(Expense {
                     status: ExpenseStatus::Pending,
@@ -1183,6 +1186,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
         due: Some(2_100_000_000),
         remind_at: None,
         note: "Call host".to_owned(),
+        ..Default::default()
     };
     let record = MessageRecord {
         other_tasks: vec![
@@ -1191,6 +1195,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
                 due: Some(1_900_015_200),
                 remind_at: Some(1000),
                 note: "Confirm lunch".to_owned(),
+                ..Default::default()
             },
             MailTask {
                 remind_at: Some(2_000_000_000),
@@ -1507,6 +1512,7 @@ fn clearing_local_dates_skips_server_flags_without_a_local_task() {
             due: Some(1_900_000_000),
             remind_at: None,
             note: "Keep work".to_owned(),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -1637,6 +1643,7 @@ fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() {
                         due,
                         remind_at: None,
                         note: String::new(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },

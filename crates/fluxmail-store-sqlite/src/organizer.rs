@@ -720,8 +720,10 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
         // Match field values only. JSON keys and escaped quotes aren't
         // user text, and a receipt note is separate from a follow-up.
         let record = match &request.view {
-            OrganizerView::Tasks(_) => {
-                " OR instr(lower(json_extract(r.record, '$.task.note')),needle)"
+            OrganizerView::Tasks(_) | OrganizerView::TeamTasks { .. } => {
+                " OR instr(lower(json_extract(r.record, '$.task.note')),needle)
+                  OR instr(lower(json_extract(r.record, '$.task.project')),needle)
+                  OR instr(lower(json_extract(r.record, '$.task.person')),needle)"
             }
             OrganizerView::Expenses(_) => {
                 " OR instr(lower(json_extract(r.record, '$.expense.note')),needle)
@@ -769,6 +771,26 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             }
         }
         OrganizerView::Tasks(filter) => tests.push(task_filter(*filter, &mut values)),
+        OrganizerView::TeamTasks {
+            filter,
+            project,
+            person,
+        } => {
+            if request.account.is_none() {
+                tests.push("0".to_owned());
+            }
+            tests.push(task_filter(*filter, &mut values));
+            for (field, label) in [("project", project), ("person", person)] {
+                if let Some(label) = label {
+                    // Only the active version contributes to this account's
+                    // totals. An unset label includes old and implicit tasks.
+                    tests.push(format!(
+                        "lower(coalesce(json_extract(r.record, '$.task.{field}'),'')) = ?"
+                    ));
+                    values.push(label.trim().to_ascii_lowercase().into());
+                }
+            }
+        }
         OrganizerView::Cleanup(filter) => {
             tests.push(preferred);
             tests.push(cleanup_filter(*filter, &mut values));
@@ -784,18 +806,17 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
     let (conditions, mut values) = criteria(request);
     let sort = match request.view {
         OrganizerView::Cleanup(_) => "m.size".to_owned(),
-        OrganizerView::Tasks(TaskFilter::Deferred) => {
-            "coalesce(-m.snoozed_until,-9223372036854775807)".to_owned()
-        }
-        OrganizerView::Tasks(
+        OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => match filter {
+            TaskFilter::Deferred => "coalesce(-m.snoozed_until,-9223372036854775807)".to_owned(),
             TaskFilter::Active
             | TaskFilter::DueBy(_)
             | TaskFilter::DueWithin { .. }
             | TaskFilter::DueAfter(_)
-            | TaskFilter::Waiting,
-        ) => {
-            format!("coalesce(-({DUE}),-9223372036854775807)")
-        }
+            | TaskFilter::Waiting => {
+                format!("coalesce(-({DUE}),-9223372036854775807)")
+            }
+            TaskFilter::Starred | TaskFilter::Undated | TaskFilter::Done => "m.date".to_owned(),
+        },
         _ => "m.date".to_owned(),
     };
     let (fields, window) = if request.view.groups_subscriptions() {

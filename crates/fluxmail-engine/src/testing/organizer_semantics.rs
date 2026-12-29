@@ -35,6 +35,7 @@ fn task(status: TaskStatus) -> MailTask {
         due: Some(1250),
         remind_at: None,
         note: "Check quote".to_owned(),
+        ..Default::default()
     }
 }
 
@@ -334,6 +335,81 @@ fn organizer_cleanup_keeps_unread_starred_pinned_deferred_and_tracked_messages()
     assert_eq!(db.attachment_cache().unwrap().evictable, 3);
     assert_eq!(db.prune_parts(0).unwrap(), 3);
     assert_eq!(db.attachment_cache().unwrap().evictable, 0);
+}
+
+#[test]
+fn organizer_team_filters_count_and_page_only_current_tasks_in_the_chosen_account() {
+    let mut db = empty_storage();
+    let first = account(&mut db);
+    let second = db
+        .insert_account(&NewAccount {
+            display_name: "Second".to_owned(),
+            address: EmailAddress::parse("other@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, first, MailboxRole::Inbox);
+    let other = folder(&mut db, second, MailboxRole::Inbox);
+    let mut save = |folder, uid, project: &str, person: &str, status, due| {
+        let id = insert(&mut db, folder, mail(uid, "Meeting", &[]));
+        let record = MessageRecord {
+            task: Some(MailTask {
+                project: project.to_owned(),
+                person: person.to_owned(),
+                due: Some(due),
+                ..task(status)
+            }),
+            other_tasks: vec![MailTask {
+                project: "Q1_%".into(),
+                person: "Inactive".into(),
+                ..task(TaskStatus::Waiting)
+            }],
+            ..Default::default()
+        };
+        db.set_message_record(id, &record).unwrap();
+        id
+    };
+    let later = save(inbox, 1, "Q1_%", "Sam", TaskStatus::Waiting, 1500);
+    let first_due = save(inbox, 2, "q1_%", "SAM", TaskStatus::Open, 1300);
+    save(inbox, 3, "Q1_%", "Sam Lee", TaskStatus::Waiting, 1230);
+    save(inbox, 4, "Q1_2026", "Sam", TaskStatus::Waiting, 1210);
+    save(inbox, 5, "Q1_%", "Sam", TaskStatus::Done, 1200);
+    save(other, 1, "Q1_%", "Sam", TaskStatus::Open, 1000);
+    let unsorted = save(inbox, 6, "", "", TaskStatus::Open, 1200);
+    let team = |filter, project: &str, person: &str| OrganizerView::TeamTasks {
+        filter,
+        project: Some(project.to_owned()),
+        person: Some(person.to_owned()),
+    };
+    let mut request = query(team(TaskFilter::Active, " Q1_% ", " sam "));
+    request.limit = 1;
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+    request.account = Some(first);
+    let head = db.organizer(&request).unwrap();
+    assert_eq!((head.rows, head.messages), (2, 2));
+    assert_eq!(head.items.first().unwrap().message.id, first_due);
+    request.after = Some(head.next.unwrap());
+    let tail = db.organizer(&request).unwrap();
+    assert_eq!(tail.items.first().unwrap().message.id, later);
+    assert!(tail.next.is_none());
+    request.after = None;
+    request.view = team(TaskFilter::Waiting, "Q1_%", "Sam");
+    request.text = "quote".to_owned();
+    assert_eq!(db.organizer(&request).unwrap().rows, 1);
+    request.text = "missing".to_owned();
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+    request.text.clear();
+    request.view = team(TaskFilter::Active, "", "");
+    let unassigned = db.organizer(&request).unwrap();
+    assert_eq!(unassigned.rows, 1);
+    assert_eq!(unassigned.items.first().unwrap().message.id, unsorted);
+    request.view = team(TaskFilter::Active, "Q1_%", "Inactive");
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+    request.view = OrganizerView::Tasks(TaskFilter::Active);
+    for (term, count) in [("Inactive", 0), ("SAM", 4), ("q1_%", 3)] {
+        request.text = term.to_owned();
+        assert_eq!(db.organizer(&request).unwrap().rows, count);
+    }
 }
 
 #[test]

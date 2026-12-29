@@ -4,7 +4,8 @@
 mod archive;
 
 use fluxmail_proto::{
-    Event, MailboxRole, MessageId, MessageRecord, OrganizerPage, OrganizerQuery, TaskStatus,
+    Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerPage, OrganizerQuery,
+    OrganizerView, TaskStatus,
 };
 
 use super::Engine;
@@ -14,6 +15,17 @@ impl Engine {
     pub(super) fn organizer(&self, mut query: OrganizerQuery) -> Result<OrganizerPage, Error> {
         query.limit = query.limit.min(Self::MAX_PAGE_SIZE);
         query.text = query.text.trim().to_owned();
+        if let OrganizerView::TeamTasks {
+            project, person, ..
+        } = &mut query.view
+        {
+            for label in [project, person].into_iter().flatten() {
+                *label = label.trim().to_owned();
+                if !MailTask::valid_label(label) {
+                    return Err(Error::InvalidSearch("invalid task label".to_owned()));
+                }
+            }
+        }
         if query.text.chars().count() > 512
             || query.text.contains('\0')
             || query.dated.is_some_and(|(start, end)| start >= end)
@@ -169,6 +181,9 @@ fn validate(record: &MessageRecord) -> Result<(), Error> {
         ));
     }
     for task in record.task.iter().chain(&record.other_tasks) {
+        if !MailTask::valid_label(&task.project) || !MailTask::valid_label(&task.person) {
+            return Err(Error::InvalidRecord("invalid task label".to_owned()));
+        }
         if !valid_text(&task.note, 2048)
             || task.remind_at.is_some_and(|at| {
                 task.status == TaskStatus::Done
@@ -209,7 +224,7 @@ fn validate(record: &MessageRecord) -> Result<(), Error> {
 mod tests {
     use super::*;
     use crate::testing::{Fixture, manual_sync};
-    use fluxmail_proto::{Command, Expense, ExpenseStatus, MailTask, MailboxRole, TaskStatus};
+    use fluxmail_proto::{Command, Expense, ExpenseStatus, MailboxRole, TaskStatus};
 
     #[test]
     fn checked_cache_clearing_never_broadens_scope_or_discards_new_downloads() {
@@ -289,6 +304,7 @@ mod tests {
                 due: Some(2000),
                 remind_at: Some(1200),
                 note: "private".to_owned(),
+                ..Default::default()
             }),
             expense: None,
             ..Default::default()
@@ -342,6 +358,53 @@ mod tests {
     }
 
     #[test]
+    fn project_and_person_edits_require_the_reviewed_version_and_valid_single_lines() {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Milestone", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let mut current = MessageRecord {
+            task: Some(MailTask {
+                project: "Budget".to_owned(),
+                person: "Jo".to_owned(),
+                ..MailTask::default()
+            }),
+            ..MessageRecord::default()
+        };
+        engine
+            .set_message_record(id, &MessageRecord::default(), &current)
+            .unwrap();
+        let before = current.clone();
+        current.task.as_mut().unwrap().person = "Lee".to_owned();
+        engine.set_message_record(id, &before, &current).unwrap();
+        let mut old_edit = before.clone();
+        old_edit.task.as_mut().unwrap().note = "Stale".into();
+        assert!(matches!(
+            engine.set_message_record(id, &before, &old_edit),
+            Err(Error::RecordChanged)
+        ));
+        let mut invalid = current.clone();
+        invalid.task.as_mut().unwrap().project = "Two\nlines".into();
+        assert!(matches!(
+            engine.set_message_record(id, &current, &invalid),
+            Err(Error::InvalidRecord(_))
+        ));
+        let mut invalid = current.clone();
+        invalid.other_tasks.push(MailTask {
+            person: "a".repeat(121),
+            ..MailTask::default()
+        });
+        assert!(matches!(
+            engine.set_message_record(id, &current, &invalid),
+            Err(Error::InvalidRecord(_))
+        ));
+        assert_eq!(engine.message_record(id).unwrap(), current);
+    }
+
+    #[test]
     fn stale_or_invalid_edits_do_not_overwrite_a_newer_record_or_publish_updates() {
         let fx = Fixture::new();
         let account = fx.account("ada@example.org").id;
@@ -358,6 +421,7 @@ mod tests {
                 due: Some(1234),
                 remind_at: None,
                 note: "Call".to_owned(),
+                ..Default::default()
             }),
             expense: None,
             ..Default::default()

@@ -3063,6 +3063,7 @@ fn private_records_and_one_click_requests_return_only_with_their_own_mailbox() {
             note: "Private".to_owned(),
             due: None,
             remind_at: Some(260),
+            ..Default::default()
         }),
         expense: Some(Expense {
             status: ExpenseStatus::Pending,
