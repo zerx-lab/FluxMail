@@ -2049,8 +2049,7 @@ impl Storage for SqliteStorage {
     fn snoozed_calendar_reminders(
         &self,
     ) -> Result<Vec<(CalendarEventId, fluxmail_engine::CalendarReminderFire)>, StorageError> {
-        self.worker
-            .run(|db| calendar::snoozed_calendar_reminders(db))
+        self.worker.run(calendar::snoozed_calendar_reminders)
     }
 
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {

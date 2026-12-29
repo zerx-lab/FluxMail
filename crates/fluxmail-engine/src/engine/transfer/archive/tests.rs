@@ -191,7 +191,9 @@ fn a_retry_checks_the_exact_original_at_each_position_without_collapsing_equal_m
         },
         checks,
     };
-    let check = *first.checks.first().unwrap();
+    let mut checks = first.checks.iter().copied();
+    let check = checks.next().unwrap();
+    let second = checks.next().unwrap();
     assert!(
         engine
             .execute(retry(mailbox, vec![check; MAX_IMPORT_CHECKS + 1]))
@@ -215,7 +217,7 @@ fn a_retry_checks_the_exact_original_at_each_position_without_collapsing_equal_m
     let mut storage = fx.storage.clone();
     storage.delete_messages(&[check.message]).unwrap();
     storage
-        .move_messages(&[first.checks.get(1).unwrap().message], moved, false)
+        .move_messages(&[second.message], moved, false)
         .unwrap();
     fx.files.put("box/cur/02", QUOTING);
     let done = imports(&engine, || {

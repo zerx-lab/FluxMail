@@ -570,8 +570,15 @@ fn removing_several_contacts_skips_the_gone_and_tells_once() {
     assert!(!rig.drain().contains(&Event::ContactsChanged));
 }
 
+fn removal_review(response: Response) -> Option<Vec<Bytes>> {
+    match response {
+        Response::ContactRemovalReview(versions) => Some(versions),
+        _ => None,
+    }
+}
+
 #[test]
-fn checked_bulk_removal_checks_every_card_before_mutating_memberships() -> Result<(), String> {
+fn checked_bulk_removal_checks_every_card_before_mutating_memberships() {
     let rig = rig();
     let ada = add(&rig, "Ada", "ada@example.org");
     let grace = add(&rig, "Grace", "grace@example.org");
@@ -588,9 +595,7 @@ fn checked_bulk_removal_checks_every_card_before_mutating_memberships() -> Resul
             people: people.clone(),
         })
     };
-    let Response::ContactRemovalReview(expected) = review().unwrap() else {
-        return Err("missing removal review".to_owned());
-    };
+    let expected = removal_review(review().unwrap()).unwrap();
     assert_eq!(expected.len(), 2);
     let delete = || {
         rig.engine.execute(Command::RemoveContactsChecked {
@@ -618,24 +623,22 @@ fn checked_bulk_removal_checks_every_card_before_mutating_memberships() -> Resul
         .unwrap();
     assert!(matches!(delete(), Err(Error::ContactChanged(id)) if id == grace.id));
     assert_eq!(named(&rig, "Ada"), ada);
-    Ok(())
 }
 
 #[test]
-fn checked_bulk_removal_is_order_independent_and_ignores_usage_changes() -> Result<(), String> {
+fn checked_bulk_removal_is_order_independent_and_ignores_usage_changes() {
     let rig = rig();
     let ada = add(&rig, "Ada", "ada@example.org");
     add(&rig, "Grace", "grace@example.org");
     let mut people = page(&rig, Default::default()).items;
-    let Response::ContactRemovalReview(expected) = rig
-        .engine
-        .query(Query::ContactRemovalReview {
-            people: people.clone(),
-        })
-        .unwrap()
-    else {
-        return Err("missing removal review".to_owned());
-    };
+    let expected = removal_review(
+        rig.engine
+            .query(Query::ContactRemovalReview {
+                people: people.clone(),
+            })
+            .unwrap(),
+    )
+    .unwrap();
     let mut updated = state_of(&rig, ada.id).unwrap();
     updated.contact.uses += 1;
     updated.contact.last_used = Some(NOW);
@@ -662,7 +665,6 @@ fn checked_bulk_removal_is_order_independent_and_ignores_usage_changes() -> Resu
             .count(),
         1
     );
-    Ok(())
 }
 
 #[test]
