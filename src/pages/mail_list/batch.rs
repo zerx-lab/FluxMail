@@ -1168,9 +1168,12 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
         })
     };
     let batch_action_targets = Rc::clone(&action_targets);
+    // A modal over the selection (for example, the project review) owns
+    // Escape. A registered shortcut would swallow it even if it did nothing.
+    let keyboard_active =
+        move || selection.active.get() && store.notifications().open_dialogs() == 0;
     view()
-        .child(when(selection.active, move || {
-            let batch_action_targets = Rc::clone(&batch_action_targets);
+        .child(when(keyboard_active, move || {
             use nsh_core::{
                 element::{KeyOptions, on_key_with},
                 keymap::When,
@@ -1205,6 +1208,10 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                     selection.clear();
                 }
             });
+            view()
+        }))
+        .child(when(selection.active, move || {
+            let batch_action_targets = Rc::clone(&batch_action_targets);
             let command = move |glyph, label, action| {
                 ui::menu_item(Some(glyph), tr(label), move || start(action)).disabled(move || {
                     selection.busy.get() || actions.with(|actions| actions.plan(action).is_none())

@@ -2,8 +2,8 @@
 
 use super::{Message, Store};
 use fluxmail_proto::{
-    AccountId, AttachmentCache, Command, LocalMailCoverage, MessageId, MessageRecord,
-    OrganizerPage, OrganizerQuery, Query, Response, SearchScope, TaskLabelField,
+    AccountId, AttachmentCache, Command, LocalMailCoverage, MailTask, MessageId, MessageRecord,
+    OrganizerItem, OrganizerPage, OrganizerQuery, Query, Response, SearchScope, TaskLabelField,
 };
 
 impl Store {
@@ -83,6 +83,18 @@ impl Store {
             message,
             expected: Box::new(expected),
             record: Box::new(record),
+        })
+        .await
+    }
+
+    pub(crate) async fn set_selected_task(
+        self,
+        expected: OrganizerItem,
+        task: Option<MailTask>,
+    ) -> Result<(), Message> {
+        self.send(Command::SetSelectedTask {
+            expected: Box::new(expected),
+            task,
         })
         .await
     }

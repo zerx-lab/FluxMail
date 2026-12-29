@@ -2,6 +2,7 @@
 //! Editors hold a snapshot, never a live list row that could be recycled.
 
 mod copies;
+mod intake;
 mod matches;
 pub(super) mod team;
 
@@ -44,8 +45,14 @@ struct Request {
     kind: Kind,
 }
 
+#[derive(Clone, PartialEq)]
+enum Editor {
+    Single(Request),
+    Intake(Rc<Vec<MessageSummary>>),
+}
+
 #[derive(Clone, Copy)]
-pub(super) struct Records(Signal<Option<Request>>);
+pub(super) struct Records(Signal<Option<Editor>>);
 
 impl Records {
     pub(super) fn ensure() -> Self {
@@ -57,12 +64,12 @@ impl Records {
     }
 
     pub(super) fn open(self, kind: Kind, message: &MessageSummary) {
-        self.0.set(Some(Request {
+        self.0.set(Some(Editor::Single(Request {
             message: message.id,
             account: message.account,
             subject: message.subject.clone(),
             kind,
-        }));
+        })));
     }
 }
 
@@ -73,6 +80,7 @@ pub(crate) fn provide_record_dialogs() {
 pub(super) fn actions(targets: Targets) -> impl IntoElement {
     let state = Records::ensure();
     let single = Rc::clone(&targets);
+    let multiple = Rc::clone(&targets);
     when(
         move || single().len() == 1,
         move || {
@@ -92,15 +100,36 @@ pub(super) fn actions(targets: Targets) -> impl IntoElement {
             )
         },
     )
+    .otherwise(move || {
+        let messages = Rc::clone(&multiple);
+        (messages().len() > 1).then(|| {
+            ui::menu_item(
+                Some(Icon::CheckCircle),
+                tr("organizer.team.intake"),
+                move || {
+                    let targets = messages();
+                    if targets.len() > 1 {
+                        state.0.set(Some(Editor::Intake(Rc::new(targets))));
+                    }
+                },
+            )
+        })
+    })
 }
 
 pub(crate) fn record_dialog() -> impl IntoElement {
     let store = use_store();
     let state = Records::ensure();
     dynamic(move || {
-        let request = state.0.get()?;
+        let editor = state.0.get()?;
         Some(untracked(|| {
             ui::defer_form_sync();
+            let request = match editor {
+                Editor::Intake(messages) => {
+                    return intake::dialog(store, state, messages).into_element();
+                }
+                Editor::Single(request) => request,
+            };
             let id = request.message;
             let loaded = signal(None);
             let reload = move || {

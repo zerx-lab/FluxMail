@@ -219,27 +219,7 @@ pub(super) fn title(row: &OrganizerItem, grouped: bool) -> String {
 }
 
 pub(super) fn task(row: &OrganizerItem) -> (TaskStatus, Option<i64>) {
-    let own = row.record.task.as_ref();
-    let follow = row.message.follow_up.as_ref();
-    let reminder = row.reminder.as_ref();
-    let due = own
-        .and_then(|r| r.due)
-        .or_else(|| reminder.map(|r| r.due))
-        .or_else(|| follow.and_then(|f| f.due));
-    let status = if let Some(t) = own {
-        t.status
-    } else if let Some(r) = reminder {
-        if r.fired {
-            TaskStatus::Open
-        } else {
-            TaskStatus::Waiting
-        }
-    } else if follow.is_some_and(|f| f.completed.is_some()) {
-        TaskStatus::Done
-    } else {
-        TaskStatus::Open
-    };
-    (status, due)
+    records::team::effective(row)
 }
 
 pub(super) fn overdue(row: &OrganizerItem, now: i64) -> bool {

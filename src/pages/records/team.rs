@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, MailTask, TaskLabelField, TaskStatus};
+use fluxmail_proto::{AccountId, MailTask, OrganizerItem, TaskLabelField, TaskStatus};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -15,6 +15,32 @@ use crate::{
 pub(in crate::pages) fn project(task: &MailTask) -> Option<String> {
     (!task.project.is_empty())
         .then(|| nsh_core::t!("organizer.team.project_line", project = &task.project))
+}
+
+/// Follow the same precedence when listing an existing follow-up and
+/// creating its local record from a message selection.
+pub(in crate::pages) fn effective(row: &OrganizerItem) -> (TaskStatus, Option<i64>) {
+    let own = row.record.task.as_ref();
+    let follow = row.message.follow_up.as_ref();
+    let reminder = row.reminder.as_ref();
+    let due = own
+        .and_then(|r| r.due)
+        .or_else(|| reminder.map(|r| r.due))
+        .or_else(|| follow.and_then(|f| f.due));
+    let status = if let Some(t) = own {
+        t.status
+    } else if let Some(r) = reminder {
+        if r.fired {
+            TaskStatus::Open
+        } else {
+            TaskStatus::Waiting
+        }
+    } else if follow.is_some_and(|f| f.completed.is_some()) {
+        TaskStatus::Done
+    } else {
+        TaskStatus::Open
+    };
+    (status, due)
 }
 
 pub(in crate::pages) fn person(task: &MailTask) -> Option<String> {

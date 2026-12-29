@@ -920,6 +920,224 @@ const HANDOFF: &str = "role:button[Handoff]";
 const COPY_LIST: &str = "role:button[Copy checklist]";
 const OPEN_DRAFT: &str = "role:button[Open draft]";
 const HOTEL_PICK: &str = "id:organizer-rows >> label:Select Hotel receipt";
+const INTAKE: &str = "role:menuitem[Create project follow-ups…]";
+const INTAKE_REVIEW: &str = "role:button[Review messages]";
+const REPLACE: &str = "role:switch[Replace existing project and person labels]";
+const WAIT: &str = "role:switch[Mark new tasks without a status as waiting]";
+
+fn open_intake(app: &mut Headless) {
+    app.wait_for("role:button[Select messages]").unwrap();
+    app.press("role:button[Select messages]").unwrap();
+    app.press("role:button[Select all]").unwrap();
+    app.wait_for("label:Actions for selected messages").unwrap();
+    app.press("label:Actions for selected messages").unwrap();
+    app.wait_for(INTAKE).unwrap();
+    app.press(INTAKE).unwrap();
+}
+
+#[test]
+fn create_project_follow_ups_from_the_inbox_and_undo_only_unchanged_rows() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut entries = waiting_tasks(&db);
+    let hotel = entries
+        .iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let new_id = db
+        .insert_messages(hotel.message.mailbox, vec![message(3, "Project plan")])
+        .unwrap()
+        .added
+        .first()
+        .unwrap()
+        .id;
+    let mut app = desktop(dir.path());
+    expect_message(&mut app, "Project plan").unwrap();
+    open_intake(&mut app);
+    app.wait_for("text:/New local follow-ups · 1.*Existing · 2/")
+        .unwrap();
+    assert!(!app.screen().enabled(APPLY_DATES).unwrap());
+    app.type_text("label:Project", "Launch").unwrap();
+    app.type_text("label:Owner or contact", "Elle").unwrap();
+    app.press(WAIT).unwrap();
+    app.press(INTAKE_REVIEW).unwrap();
+    app.wait_for("id:intake-preview >> text:Project plan")
+        .unwrap();
+    app.wait_for("id:intake-preview >> text:No change").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for(INTAKE_REVIEW).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some("Launch")
+    );
+    assert_eq!(
+        db.message_record(new_id).unwrap().unwrap(),
+        fluxmail_proto::MessageRecord::default()
+    );
+    app.press(APPLY_DATES).unwrap();
+    let undo = "role:button[Undo changes (2)]";
+    app.wait_for(undo).unwrap();
+    assert_eq!(
+        db.message_record(hotel.message.id).unwrap(),
+        Some(hotel.record.clone())
+    );
+    let added = db.message_record(new_id).unwrap().unwrap().task.unwrap();
+    assert_eq!(added.status, fluxmail_proto::TaskStatus::Waiting);
+    assert_eq!(added.project, "Launch");
+    assert_eq!(added.person, "Elle");
+    let train = entries
+        .iter_mut()
+        .find(|row| row.message.subject == "Train receipt")
+        .unwrap();
+    let before = train.record.clone();
+    let task = train.record.task.as_mut().unwrap();
+    task.project = "Launch".to_owned();
+    task.person = "Elle".to_owned();
+    assert_eq!(
+        db.message_record(train.message.id).unwrap(),
+        Some(train.record.clone())
+    );
+    train.record.expense.as_mut().unwrap().note = "Changed elsewhere".to_owned();
+    db.set_message_record(train.message.id, &train.record)
+        .unwrap();
+    app.press(undo).unwrap();
+    app.wait_for("text:/Follow-ups restored · 1.*Skipped · 1/")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:button[Close]", GONE).unwrap();
+    app.wait_for("text:3 selected").unwrap();
+    assert_eq!(
+        db.message_record(new_id).unwrap().unwrap(),
+        fluxmail_proto::MessageRecord::default()
+    );
+    assert_eq!(
+        db.message_record(train.message.id).unwrap(),
+        Some(train.record.clone())
+    );
+    assert_eq!(
+        train.record.task.as_ref().unwrap().remind_at,
+        before.task.unwrap().remind_at
+    );
+}
+
+#[test]
+fn explicit_intake_replacement_keeps_completed_status_and_skips_a_moved_message() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let entries = waiting_tasks(&db);
+    let hotel = entries
+        .iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let train = entries
+        .iter()
+        .find(|row| row.message.subject == "Train receipt")
+        .unwrap();
+    let archive = mailbox(
+        &mut db,
+        hotel.message.account,
+        "Archive",
+        MailboxRole::Archive,
+    );
+    let mut completed = hotel.record.clone();
+    let task = completed.task.as_mut().unwrap();
+    task.status = fluxmail_proto::TaskStatus::Done;
+    task.remind_at = None;
+    completed
+        .other_tasks
+        .push(hotel.record.task.clone().unwrap());
+    db.set_message_record(hotel.message.id, &completed).unwrap();
+    let mut app = desktop(dir.path());
+    expect_message(&mut app, "Train receipt").unwrap();
+    open_intake(&mut app);
+    app.wait_for(REPLACE).unwrap();
+    app.type_text("label:Project", "Approved").unwrap();
+    app.press(REPLACE).unwrap();
+    db.move_messages(&[train.message.id], archive, false)
+        .unwrap();
+    app.press(APPLY_DATES).unwrap();
+    app.wait_for("text:/Updated 1 follow-up.*Skipped · 1/")
+        .unwrap();
+    assert_eq!(
+        db.message_record(train.message.id).unwrap(),
+        Some(train.record.clone())
+    );
+    let mut expected = completed.clone();
+    expected.task.as_mut().unwrap().project = "Approved".to_owned();
+    assert_eq!(db.message_record(hotel.message.id).unwrap(), Some(expected));
+    app.press("role:button[Undo changes (1)]").unwrap();
+    app.wait_for("text:/Follow-ups restored · 1/").unwrap();
+    assert_eq!(
+        db.message_record(hotel.message.id).unwrap(),
+        Some(completed)
+    );
+}
+
+#[test]
+fn mixed_account_intake_never_opens_the_project_or_person_choices() {
+    let dir = tempdir().unwrap();
+    seed_another_team(dir.path());
+    let mut app = desktop(dir.path());
+    expect_message(&mut app, "Other follow-up").unwrap();
+    expect_message(&mut app, "Hotel receipt").unwrap();
+    open_intake(&mut app);
+    app.wait_for("text:/Choose mail from just one account/")
+        .unwrap();
+    for absent in [
+        "label:Project",
+        "role:button[Choose an existing person]",
+        APPLY_DATES,
+    ] {
+        assert!(!app.screen().matches(absent).unwrap());
+    }
+}
+
+#[test]
+fn phone_intake_can_review_two_plain_messages_and_cancel_without_creating_tasks() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Alpha report").unwrap();
+    open_intake(&mut app);
+    app.wait_for(INTAKE_REVIEW).unwrap();
+    app.type_text("label:Project", "Field work").unwrap();
+    for control in [
+        INTAKE_REVIEW,
+        APPLY_DATES,
+        "role:button[Choose an existing project]",
+    ] {
+        let layout = app.screen().layout(control).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped, "clipped {control}");
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+    }
+    app.press(INTAKE_REVIEW).unwrap();
+    app.wait_for("id:intake-preview >> text:Alpha report")
+        .unwrap();
+    app.wait_for("id:intake-preview >> text:Beta report")
+        .unwrap();
+    app.press("role:button[Back to editing]").unwrap();
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(APPLY_DATES, GONE).unwrap();
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let page = db
+        .organizer(&fluxmail_proto::OrganizerQuery {
+            view: fluxmail_proto::OrganizerView::Tasks(fluxmail_proto::TaskFilter::Active),
+            account: None,
+            text: String::new(),
+            dated: None,
+            after: None,
+            limit: 5,
+        })
+        .unwrap();
+    assert!(page.items.is_empty());
+}
 
 #[test]
 fn phone_handoff_is_copyable_without_a_sender_and_omits_private_notes_by_default() {
