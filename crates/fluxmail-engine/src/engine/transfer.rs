@@ -73,6 +73,7 @@ struct Prepared {
 /// What an import did so far.
 #[derive(Default)]
 struct Tally {
+    request: Option<Bytes>,
     resume: retry::Resume,
     stored: u32,
     skipped: u32,
@@ -172,6 +173,7 @@ impl Engine {
         account: AccountId,
         mailbox: Option<MailboxId>,
         Tally {
+            request,
             resume,
             stored,
             skipped,
@@ -187,6 +189,7 @@ impl Engine {
         self.shared
             .lock()?
             .publish(Event::MailImported(ImportReport {
+                request,
                 account,
                 mailbox,
                 stored,

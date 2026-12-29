@@ -3,11 +3,14 @@
 
 use std::{
     collections::HashMap,
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use fluxmail_proto::{
-    AccountId, Command, ImportCheck, ImportReport, MAX_IMPORT_CHECKS, MailImportSource, MailboxId,
+    AccountId, Bytes, Command, ImportCheck, ImportReport, MAX_IMPORT_CHECKS, MailImportSource,
+    MailboxId,
 };
 
 use super::{Message, Store, unexpected};
@@ -44,14 +47,50 @@ impl BatchChecks {
 }
 
 pub(super) struct WaitingImport {
+    request: Bytes,
     account: AccountId,
     mailbox: Option<MailboxId>,
     sender: async_channel::Sender<ImportReport>,
 }
 
+impl WaitingImport {
+    fn start(
+        account: AccountId,
+        mailbox: Option<MailboxId>,
+    ) -> (Self, async_channel::Receiver<ImportReport>) {
+        // Distinct across all stores in this process, with a random prefix
+        // for other clients. No addresses, paths or file data in the id.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let prefix = RandomState::new().hash_one(sequence);
+        let request = Bytes([prefix.to_le_bytes(), sequence.to_le_bytes()].concat());
+        let (sender, receiver) = async_channel::bounded(1);
+        (
+            Self {
+                request,
+                account,
+                mailbox,
+                sender,
+            },
+            receiver,
+        )
+    }
+
+    fn deliver(waiting: &mut Option<Self>, report: ImportReport) {
+        if waiting.as_ref().is_some_and(|target| {
+            report.request.as_ref() == Some(&target.request)
+                && target.account == report.account
+                && target.mailbox == report.mailbox
+        }) && let Some(target) = waiting.take()
+        {
+            target.sender.try_send(report).ok();
+        }
+    }
+}
+
 impl Store {
-    /// Other protocol clients can import concurrently. Only a report for
-    /// this destination can populate retry state or finish our transfer.
+    /// Each source and each retry gets a fresh id. A delayed or duplicate
+    /// event must not populate another file's retry checks.
     pub(super) async fn import(
         self,
         source: MailImportSource,
@@ -64,33 +103,13 @@ impl Store {
             ),
             MailImportSource::MaildirTree { account, .. } => (*account, None),
         };
-        let command = if checks.is_empty() {
-            match source {
-                MailImportSource::File {
-                    mailbox,
-                    format,
-                    data,
-                } => Command::ImportMessages {
-                    mailbox,
-                    format,
-                    data,
-                },
-                MailImportSource::Maildir { mailbox, path } => {
-                    Command::ImportMaildir { mailbox, path }
-                }
-                MailImportSource::MaildirTree { account, path } => {
-                    Command::ImportMaildirTree { account, path }
-                }
-            }
-        } else {
-            Command::RetryMailImport { source, checks }
+        let (waiting, report) = WaitingImport::start(account, mailbox);
+        let command = Command::ImportMailTracked {
+            request: waiting.request.clone(),
+            source,
+            checks,
         };
-        let (sender, report) = async_channel::bounded(1);
-        self.transfers.imported.replace(Some(WaitingImport {
-            account,
-            mailbox,
-            sender,
-        }));
+        self.transfers.imported.replace(Some(waiting));
         if let Err(error) = self.send(command).await {
             self.transfers.imported.replace(None);
             return Err(error);
@@ -99,14 +118,9 @@ impl Store {
     }
 
     pub(in crate::store) fn mail_imported(self, report: ImportReport) {
-        self.transfers.imported.with(|waiting| {
-            if waiting.as_ref().is_some_and(|target| {
-                target.account == report.account && target.mailbox == report.mailbox
-            }) && let Some(target) = waiting.take()
-            {
-                target.sender.try_send(report).ok();
-            }
-        });
+        self.transfers
+            .imported
+            .with(|waiting| WaitingImport::deliver(waiting, report));
     }
 }
 
@@ -118,6 +132,7 @@ mod tests {
     fn interrupted(count: u32) -> Result<ImportReport, Message> {
         let mailbox = MailboxId::new(13);
         Ok(ImportReport {
+            request: None,
             account: AccountId::new(1),
             mailbox: Some(mailbox),
             stored: count,
@@ -132,6 +147,63 @@ mod tests {
                 .collect(),
             failure: Some(Failure::new(FailureKind::Unavailable, "disk")),
         })
+    }
+
+    #[test]
+    fn simultaneous_imports_of_the_same_folder_ignore_other_clients_and_late_duplicates() {
+        let legacy = interrupted(3).unwrap();
+        for mailbox in [legacy.mailbox, None] {
+            let start = || WaitingImport::start(legacy.account, mailbox);
+            let (one, first) = start();
+            let (two, second) = start();
+            let mut report = legacy.clone();
+            report.mailbox = mailbox;
+            let ours = ImportReport {
+                request: Some(one.request.clone()),
+                ..report.clone()
+            };
+            let theirs = ImportReport {
+                request: Some(two.request.clone()),
+                stored: 99,
+                ..report.clone()
+            };
+            let mut first_wait = Some(one);
+            let mut second_wait = Some(two);
+            for event in [
+                report,
+                ImportReport {
+                    account: AccountId::new(2),
+                    ..ours.clone()
+                },
+                ImportReport {
+                    mailbox: Some(MailboxId::new(23)),
+                    ..ours.clone()
+                },
+                theirs.clone(),
+                theirs.clone(),
+            ] {
+                WaitingImport::deliver(&mut first_wait, event.clone());
+                WaitingImport::deliver(&mut second_wait, event);
+            }
+            assert!(first.try_recv().is_err());
+            assert_eq!(second.try_recv().unwrap(), theirs);
+            assert!(second.try_recv().is_err());
+            WaitingImport::deliver(&mut first_wait, ours.clone());
+            assert_eq!(first.try_recv().unwrap(), ours);
+
+            let (next, retry) = start();
+            let retried = ImportReport {
+                request: Some(next.request.clone()),
+                failure: None,
+                checks: Vec::new(),
+                ..ours.clone()
+            };
+            let mut retry_wait = Some(next);
+            WaitingImport::deliver(&mut retry_wait, ours);
+            assert!(retry.try_recv().is_err());
+            WaitingImport::deliver(&mut retry_wait, retried.clone());
+            assert_eq!(retry.try_recv().unwrap(), retried);
+        }
     }
 
     #[test]

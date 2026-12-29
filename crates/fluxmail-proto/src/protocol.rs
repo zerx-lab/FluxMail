@@ -2032,6 +2032,16 @@ pub enum Command {
         source: crate::MailImportSource,
         checks: Vec<crate::ImportCheck>,
     },
+    /// Import one source and echo the caller's fresh 16-byte request id
+    /// in [`Event::MailImported`]. Never reuse it for another file or a
+    /// retry. Omitting checks performs an ordinary import. Only an explicit
+    /// retry supplies the prior attempt's checks for this source.
+    ImportMailTracked {
+        request: Bytes,
+        source: crate::MailImportSource,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<crate::ImportCheck>,
+    },
     /// Restores the settings of a backup ([`Query::ExportBackup`]). Accounts
     /// are matched by address: one the engine lacks is made, with its server
     /// settings and no credentials; one it has keeps its server settings,
@@ -2369,7 +2379,8 @@ pub enum Event {
     RetentionChanged(Vec<RetentionPolicy>),
     /// What an import did, after the events of its messages: published
     /// exactly once by each [`Command::ImportMessages`],
-    /// [`Command::ImportMaildir`] and [`Command::ImportMaildirTree`] that
+    /// [`Command::ImportMaildir`], [`Command::ImportMaildirTree`],
+    /// [`Command::RetryMailImport`] and [`Command::ImportMailTracked`] that
     /// is answered `Ok`, before the answer. An import that fails after it
     /// stored or skipped a message is answered `Ok` too, with
     /// [`ImportReport::failure`](crate::ImportReport) set, because its
@@ -5520,6 +5531,14 @@ mod tests {
             account,
             path: "/tmp/ada".to_owned(),
         });
+        round_trip(&Command::ImportMailTracked {
+            request: Bytes(vec![7; crate::ImportReport::REQUEST_BYTES]),
+            source: crate::MailImportSource::MaildirTree {
+                account,
+                path: "/tmp/ada".to_owned(),
+            },
+            checks: Vec::new(),
+        });
         round_trip(&Command::RetryMailImport {
             source: crate::MailImportSource::Maildir {
                 mailbox,
@@ -5570,6 +5589,7 @@ mod tests {
         });
         round_trip(&Event::BackupRestored(RestoreReport::default()));
         round_trip(&Event::MailImported(crate::ImportReport {
+            request: None,
             account,
             mailbox: Some(mailbox),
             stored: 2,

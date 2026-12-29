@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use fluxmail_proto::{
-    AccountId, ImportCheck, MAX_IMPORT_CHECKS, MailImportSource, MailboxId, MessageId,
+    AccountId, Bytes, ImportCheck, ImportReport, MAX_IMPORT_CHECKS, MailImportSource, MailboxId,
+    MessageId,
 };
 
 use super::{Engine, Prepared, Tally, own_id};
@@ -20,13 +21,28 @@ pub(super) struct Resume {
 }
 
 impl Engine {
-    pub(in crate::engine) fn retry_mail_import(
+    pub(in crate::engine) fn import_from(
         &self,
+        request: Option<Bytes>,
         source: MailImportSource,
         checks: Vec<ImportCheck>,
     ) -> Result<(), Error> {
+        if request
+            .as_ref()
+            .is_some_and(|id| id.len() != ImportReport::REQUEST_BYTES)
+        {
+            return Err(Error::InvalidTransfer(
+                "invalid import request id".to_owned(),
+            ));
+        }
+        let resume = if request.is_some() && checks.is_empty() {
+            Resume::default()
+        } else {
+            Resume::retry(checks)?
+        };
         let tally = Tally {
-            resume: Resume::retry(checks)?,
+            request,
+            resume,
             ..Default::default()
         };
         match source {

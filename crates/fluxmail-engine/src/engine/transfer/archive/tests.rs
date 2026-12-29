@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Command, Event,
-    ExportReport, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS, MailImportSource,
+    AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Bytes, Command,
+    Event, ExportReport, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS, MailImportSource,
     MailboxId, MailboxRole, MessageFlags, MessageFormat, MessageId, Pop3Retention, Pop3Settings,
     Query, Response, Screening, ServerSettings,
 };
@@ -96,6 +96,106 @@ fn local_archive(fx: &Fixture, address: &str) -> (AccountId, MailboxId) {
 }
 
 #[test]
+fn tracked_imports_publish_their_own_receipt_even_for_the_same_mailbox() {
+    let fx = Fixture::new();
+    let (account, mailbox) = local_archive(&fx, "ada@example.com");
+    fx.files.put("box/cur/01", PLAIN);
+    fx.files.put("box/cur/02", QUOTING);
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let file = MailImportSource::File {
+        mailbox,
+        format: MessageFormat::Eml,
+        data: Bytes(PLAIN.to_vec()),
+    };
+    let directory = MailImportSource::Maildir {
+        mailbox,
+        path: "box".to_owned(),
+    };
+    let run = |request, source| {
+        engine.execute(Command::ImportMailTracked {
+            request,
+            source,
+            checks: Vec::new(),
+        })
+    };
+    let invalid = imports(&engine, || {
+        for len in [
+            0,
+            ImportReport::REQUEST_BYTES - 1,
+            ImportReport::REQUEST_BYTES + 1,
+        ] {
+            assert!(run(Bytes(vec![0; len]), file.clone()).is_err());
+        }
+    });
+    assert!(invalid.is_empty());
+    assert!(fx.storage.listing(mailbox).is_empty());
+
+    let one = Bytes(vec![1; ImportReport::REQUEST_BYTES]);
+    let two = Bytes(vec![2; ImportReport::REQUEST_BYTES]);
+    let start = std::sync::Barrier::new(2);
+    let reports = imports(&engine, || {
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                run(one.clone(), file).unwrap();
+            });
+            start.wait();
+            run(two.clone(), directory).unwrap();
+            first.join().unwrap();
+        });
+    });
+    assert_eq!(reports.len(), 2);
+    for (request, stored) in [(one, 1), (two, 2)] {
+        let report = reports
+            .iter()
+            .find(|r| r.request.as_ref() == Some(&request))
+            .unwrap();
+        assert_eq!((report.account, report.mailbox), (account, Some(mailbox)));
+        assert_eq!((report.stored, report.skipped), (stored, 0));
+        assert!(report.checks.is_empty() && report.failure.is_none());
+    }
+    assert_eq!(fx.storage.listing(mailbox).len(), 3);
+}
+
+#[test]
+fn a_tracked_retry_reports_its_own_request_and_checks_only_the_prior_copies() {
+    let fx = Fixture::new();
+    let (_, mailbox) = local_archive(&fx, "ada@example.com");
+    for index in 0..20 {
+        fx.files.put(&format!("box/cur/{index:02}"), PLAIN);
+    }
+    fx.files.put("box/cur/20", b"interrupted");
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let run = |id, checks| {
+        let request = Bytes(vec![id; ImportReport::REQUEST_BYTES]);
+        let mut reports = imports(&engine, || {
+            engine
+                .execute(Command::ImportMailTracked {
+                    request: request.clone(),
+                    source: MailImportSource::Maildir {
+                        mailbox,
+                        path: "box".to_owned(),
+                    },
+                    checks,
+                })
+                .unwrap();
+        });
+        assert_eq!(reports.len(), 1);
+        let report = reports.pop().unwrap();
+        assert_eq!(report.request, Some(request));
+        report
+    };
+    let first = run(1, Vec::new());
+    assert!(first.failure.is_some());
+    assert_eq!((first.stored, first.checks.len()), (20, 20));
+    fx.files.put("box/cur/20", PLAIN);
+    let retry = run(2, first.checks);
+    assert_eq!((retry.stored, retry.skipped), (1, 20));
+    assert!(retry.failure.is_none() && retry.checks.is_empty());
+    assert_eq!(fx.storage.listing(mailbox).len(), 21);
+}
+
+#[test]
 fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_rest() {
     let fx = Fixture::new();
     let (account, mailbox) = local_archive(&fx, "ada@example.com");
@@ -136,6 +236,7 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
     assert_eq!(
         reports,
         [ImportReport {
+            request: None,
             account,
             mailbox: Some(mailbox),
             stored: 30,

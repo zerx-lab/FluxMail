@@ -158,7 +158,7 @@ pub struct ImportCheck {
     pub message: MessageId,
 }
 
-/// Exactly one source which the user asked to retry.
+/// Exactly one source which the user asked to import or retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum MailImportSource {
@@ -181,6 +181,10 @@ pub enum MailImportSource {
 /// ([`Event::MailImported`](crate::Event::MailImported)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
+    /// Echoed unchanged for [`Command::ImportMailTracked`](crate::Command::ImportMailTracked).
+    /// Other imports have no request identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Bytes>,
     pub account: AccountId,
     /// The folder the mail went into; `None` for a Maildir tree, which
     /// fills several.
@@ -204,6 +208,11 @@ pub struct ImportReport {
     /// Why the rest did not come in, when the import failed midway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+}
+
+impl ImportReport {
+    /// Length of a client-generated import request identifier.
+    pub const REQUEST_BYTES: usize = 16;
 }
 
 /// A folder's own say on whether its new mail is announced.
@@ -449,6 +458,7 @@ mod tests {
             ],
         });
         round_trip(&ImportReport {
+            request: Some(Bytes(vec![5; ImportReport::REQUEST_BYTES])),
             account: AccountId::new(1),
             mailbox: Some(MailboxId::new(4)),
             stored: 20,
