@@ -239,7 +239,8 @@ impl Backend for ScriptedBackend {
             Query::QuotedDraft { request } => Response::QuotedDraft(
                 serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
-                    "to": [], "cc": [], "bcc": [],
+                    "to": [{"name": "Partner", "address": "reply@outside.example"}],
+                    "cc": [], "bcc": [],
                     "subject": format!("Re: UTC{:+}", request.style.utc_offset_minutes),
                     "text": null, "html": null, "attachments": [], "reply_of": request.message,
                     "forward_of": null, "request_receipt": false, "protection": null
@@ -530,6 +531,13 @@ fn workbench(store: Store) -> impl IntoElement {
     on_host_event("open-island-message", move |_| {
         alerts.open_current_message()
     });
+    on_host_event("review-external-replies", move |_| {
+        let before = store.recipient_policy(ACCOUNT).unwrap();
+        store
+            .set_organization_domains(ACCOUNT, &before, Domains::parse("example.org").unwrap())
+            .unwrap();
+    });
+    on_host_event("submit-island-reply", move |_| alerts.submit_reply());
     app_window()
         .id("main")
         .attributes(ui::appearance::window_attributes(prefs))
@@ -922,6 +930,31 @@ fn undone_reply(refused: bool) -> Result<Headless, String> {
     app.wait_for("id:dynamic-island-undo")?;
     app.press("id:dynamic-island-undo")?;
     Ok(app)
+}
+
+#[test]
+fn an_external_quick_reply_moves_the_actual_recipient_and_unsent_text_to_the_composer()
+-> Result<(), String> {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(Root::of::<Fixture>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.data_dir = Some(directory.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("review-external-replies", nsh_core::JsonValue::Null)?;
+    app.press("Incoming mail")?;
+    app.wait_for(REPLY)?;
+    app.press_window_close("main")?;
+    app.send_host_event("submit-island-reply", nsh_core::JsonValue::Null)?;
+    app.wait_for("label:Subject")?;
+    app.wait_for("External · Partner")?;
+    app.wait_for("text:/^1 outside your organization/")?;
+    app.wait_for("Unsent reply")?;
+    assert!(app.window_state("main")?.unwrap().visible);
+    assert!(!app.screen().matches("id:dynamic-island-undo")?);
+    assert!(!app.screen().matches("Sent!")?);
+    Ok(())
 }
 
 #[test]

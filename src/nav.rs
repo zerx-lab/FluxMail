@@ -1379,10 +1379,18 @@ impl Nav {
             expected_sender: Some(sender.address.to_string()),
             to,
             subject,
+            attachments: files,
             ..new_draft(compose, sender.account)
         };
+        self.review_draft(draft, text);
+    }
+
+    /// Preserve the reviewed recipients, selected identity, quote and the
+    /// writer's unsaved text when moving into the full editor.
+    pub(crate) fn review_draft(self, mut draft: Draft, text: String) {
+        let files = std::mem::take(&mut draft.attachments);
         self.open_compose_as(
-            compose,
+            draft.compose,
             ComposeRequest::Edit(Rc::new(EditedDraft {
                 draft: Rc::new(draft),
                 unsigned: None,

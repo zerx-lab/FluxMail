@@ -545,6 +545,7 @@
   "office.review.blind_typo": "A Bcc address may be misspelled. Check the Bcc field.",
   "office.review.label": "External",
   "office.review.live": "%{count} outside your organization. You’ll be asked to confirm before sending.",
+  "office.review.quick": "This reply goes outside your organization. Review the recipients and your reply in the composer.",
   "mail.reader.attachment_original": "Open original message",
   "attachments.title": "Attachment Center",
   "attachments.pick.title": "Choose attachments",
