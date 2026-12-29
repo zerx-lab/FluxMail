@@ -16,7 +16,10 @@ use crate::{
     ui::{self, Variant},
 };
 
-use super::{Operation, Purpose, cancel, dialog, reach};
+use super::{Operation, Purpose, cancel, copy_addresses, dialog};
+use sender::Sender;
+
+mod sender;
 
 /// A local group can reference saved cards from several address books.
 /// Keep the chosen rows stable even if the list refreshes during review.
@@ -26,6 +29,7 @@ pub(in crate::pages::contacts) fn group_from_selection(
     groups: ReadSignal<Vec<ContactGroup>>,
     close: impl Fn(bool) + Copy + 'static,
 ) -> impl IntoElement {
+    store.notifications().defer_sync();
     people.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     let count = people.len();
     let collected = people.iter().filter(|row| row.collected).count();
@@ -405,40 +409,44 @@ pub(super) fn preview(
     purpose: Purpose,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    // Keep the roster and confirmation reachable while offline. Sync
+    // notices return when this review closes, other errors stay visible.
+    store.notifications().defer_sync();
     let group = matches!(audience, Audience::Group(_));
     let changed = signal(matches!(audience, Audience::People { changed: true, .. }));
     let check = Operation::new(store);
+    let group_id = match &audience {
+        Audience::Group(id) => Some(*id),
+        Audience::People { .. } => None,
+    };
     let audience = Rc::new(audience);
     let preview = resource(
         move || Some(store.contacts_revision()),
         move |_, _| {
             let audience = Rc::clone(&audience);
             async move {
-                let (name, people) = match &*audience {
-                    Audience::Group(id) => store.group_recipients(*id).await?,
-                    Audience::People { ids, .. } => {
-                        return Preview::load_selection(store, ids).await;
-                    }
-                };
-                Ok::<_, Message>(Preview::new(name, people, |id, address| {
-                    store.primary_address(id, address)
-                }))
+                match &*audience {
+                    Audience::Group(id) => Preview::load_group(store, *id).await,
+                    Audience::People { ids, .. } => Preview::load_selection(store, ids).await,
+                }
             }
         },
     );
     let writing = purpose == Purpose::Write;
+    let sender = writing.then(|| Sender::new(store, preview, check.busy));
     let choices = signal(Choices::new());
-    if !group {
+    {
         let previous = stored(None::<Preview>);
         effect(move || {
             if let Some(current) = preview.get()
-                && previous.with(|previous| {
-                    let differs = previous.as_ref().is_some_and(|held| held != &current);
-                    *previous = Some(current);
-                    differs
-                })
+                && previous
+                    .replace(Some(current.clone()))
+                    .is_some_and(|held| held != current)
             {
                 changed.set(true);
+                if let Some(sender) = sender {
+                    sender.reset(false);
+                }
             }
         });
     }
@@ -459,7 +467,7 @@ pub(super) fn preview(
         })
     };
     let ready = move || {
-        (!writing || store.has_sending_account())
+        (!writing || store.has_sending_account() && sender.and_then(Sender::approval).is_some())
             && !preview.loading()
             && preview.error().is_none()
             && !check.busy.get()
@@ -474,27 +482,47 @@ pub(super) fn preview(
         };
         let selected = choices.get_untracked();
         let recipients = approved.recipients(&selected, &approved.review(&selected));
-        if group {
-            close();
-            reach(store, nav, purpose, recipients);
-            return;
-        }
+        let approval = sender.and_then(Sender::approval);
+        let expected = approval.as_ref().map(|(sender, _)| sender.clone());
         // The selection may change in another window or during sync while
         // addresses are being chosen. Never use a replacement implicitly.
         let ids: Vec<_> = approved.rows.iter().map(|row| row.id).collect();
         check.run(
             "book.addresses.failure",
-            async move { Preview::load_selection(store, &ids).await },
-            move |current| {
+            async move {
+                let current = match group_id {
+                    Some(id) => Preview::load_group(store, id).await?,
+                    None => Preview::load_selection(store, &ids).await?,
+                };
+                let valid = match expected {
+                    Some(expected) => store.compose_senders().await?.contains(&expected),
+                    None => true,
+                };
+                Ok((current, valid))
+            },
+            move |(current, valid)| {
+                if !valid {
+                    if let Some(sender) = sender {
+                        sender.reset(true);
+                    }
+                    return;
+                }
                 if current != approved
                     || !preview.with(|preview| preview == Some(&approved))
                     || choices.with_untracked(|choices| *choices != selected)
                 {
                     changed.set(true);
+                    if let Some(sender) = sender {
+                        sender.reset(false);
+                    }
                     preview.refetch();
-                } else if ready() {
+                } else if ready() && sender.and_then(Sender::approval) == approval {
                     close();
-                    reach(store, nav, purpose, recipients);
+                    if let Some((sender, blind)) = approval {
+                        nav.open_addressed_draft(sender, recipients, blind);
+                    } else if purpose == Purpose::Copy {
+                        copy_addresses(store, recipients);
+                    }
                 }
             },
         );
@@ -526,17 +554,23 @@ pub(super) fn preview(
             })
         })
         .when(compact, |list| list.flex_1().min_h(px(0.0)))
-        .when(!compact, |list| list.h(px(224.0)))
+        .when(!compact && !writing, |list| list.h(px(224.0)))
+        .when(!compact && writing, |list| list.flex_1().min_h(px(0.0)))
     };
 
     dialog(
         title,
         view()
             .when(compact, |view| view.flex_1().min_h(px(0.0)))
+            .when(writing && !compact, |view| {
+                view.h(move || px((window().height.0 - 112.0).clamp(0.0, 620.0)))
+                    .min_h(px(0.0))
+            })
             .child(
                 ui::dialog_body()
-                    .gap_3()
-                    .when(compact, |view| view.flex_1().min_h(px(0.0)))
+                    .gap_2()
+                    .when(compact || writing, |view| view.flex_1().min_h(px(0.0)))
+                    .child(sender.map(|sender| sender.fields(store)))
                     .child(when(
                         move || preview.loading(),
                         || ui::loading_banner("contacts.loading"),
@@ -723,6 +757,9 @@ fn recipient_row(
         .gap_1()
         .py_2()
         .child(text(name).truncate())
+        .child(
+            (!row.affiliation.is_empty()).then(|| ui::caption(row.affiliation.clone()).truncate()),
+        )
         .child(emails)
         .child(when(
             move || {
@@ -739,6 +776,10 @@ fn recipient_row(
 #[derive(Clone, PartialEq)]
 struct RecipientRow {
     id: ContactId,
+    uid: String,
+    source: Option<fluxmail_proto::ContactSource>,
+    book: Option<String>,
+    affiliation: String,
     name: SharedString,
     addresses: Vec<SharedString>,
     default: Option<usize>,
@@ -791,6 +832,17 @@ impl Review {
 }
 
 impl Preview {
+    async fn load_group(store: Store, id: ContactId) -> Result<Self, Message> {
+        let revision = untracked(|| store.contacts_revision());
+        let (name, people) = store.group_recipients(id).await?;
+        if untracked(|| store.contacts_revision()) != revision {
+            return Err(Message::Label("book.addresses.retry"));
+        }
+        Ok(Self::new(name, people, |id, address| {
+            store.primary_address(id, address)
+        }))
+    }
+
     fn selection(store: Store, mut people: Vec<ContactSummary>) -> Self {
         people.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         Self::new(String::new(), people, |id, address| {
@@ -831,6 +883,7 @@ impl Preview {
         let mut rows = Vec::with_capacity(people.len());
         let mut missing = 0;
         for person in people {
+            let affiliation = super::super::teams::affiliation(&person);
             let mut addresses = Vec::<SharedString>::new();
             let mut default = None;
             let mut conflicting_defaults = false;
@@ -859,6 +912,10 @@ impl Preview {
             }
             rows.push(RecipientRow {
                 id: person.id,
+                uid: person.uid,
+                source: person.source,
+                book: person.book,
+                affiliation,
                 name: person.name.into(),
                 addresses,
                 default,

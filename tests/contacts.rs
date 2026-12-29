@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-//! Real workbench, temporary local database, no mail account or network.
+//! Real workbench, temporary local database, no real mail accounts or network.
 use fluxmail_engine::{ContactState, Storage, StoredContact};
 use fluxmail_proto::{Contact, ContactAddress, ContactEmail, ContactFields, ContactId};
 use fluxmail_store_sqlite::SqliteStorage;
@@ -472,6 +472,196 @@ fn colleagues(dir: &Path) {
             ..Default::default()
         }),
     );
+}
+
+/// Two accounts and an address book belonging to the second. Neither
+/// synthetic account has credentials.
+fn review_work_addresses(dir: &Path, phone: bool) -> (Headless, fluxmail_proto::AccountId) {
+    use fluxmail_engine::{BookState, ContactLink, StoredAddressBook};
+    use fluxmail_proto::{ContactSource, EmailAddress, GmailSettings, NewAccount, ServerSettings};
+
+    let mut db = database(dir);
+    let mut account = |name: &str| {
+        let (account, _) = db
+            .insert_account_with_identity(&NewAccount {
+                display_name: name.to_owned(),
+                address: EmailAddress::parse(&format!("{name}@example.org")).unwrap(),
+            })
+            .unwrap();
+        db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        account.id
+    };
+    account("personal");
+    let work = account("work");
+    let book = "/team/";
+    db.put_address_book(&StoredAddressBook {
+        account: work,
+        href: book.into(),
+        name: "Team".into(),
+        state: BookState::default(),
+    })
+    .unwrap();
+    for name in ["Ada", "Bea"] {
+        db.insert_contact(&StoredContact {
+            contact: Contact {
+                id: ContactId::new(0),
+                fields: ContactFields {
+                    name: name.into(),
+                    organization: "Acme".into(),
+                    department: Some("Research".into()),
+                    emails: vec![ContactEmail {
+                        address: format!("{}@example.org", name.to_lowercase()),
+                        label: None,
+                    }],
+                    ..Default::default()
+                },
+                uid: format!("uid-{name}"),
+                collected: false,
+                uses: 0,
+                last_used: None,
+                source: Some(ContactSource {
+                    account: work,
+                    addressbook: "Team".into(),
+                }),
+            },
+            members: None,
+            link: Some(ContactLink {
+                book: book.into(),
+                href: format!("{book}{name}.vcf"),
+                etag: Some("\"1\"".into()),
+            }),
+            vcard: None,
+            state: ContactState::Clean,
+        })
+        .unwrap();
+    }
+    drop(db);
+
+    let mut cfg = EngineConfig::new(nsh_app_fluxmail::test_root());
+    cfg.data_dir = Some(dir.to_owned());
+    if phone {
+        cfg.environment.os = Os::Android;
+        cfg.environment.idiom = Idiom::Phone;
+        cfg.viewport = Size::new(px(360.0), px(640.0));
+    } else {
+        cfg.environment.os = Os::MacOs;
+        cfg.environment.idiom = Idiom::Desktop;
+        cfg.viewport = Size::new(px(1200.0), px(800.0));
+    }
+    let mut app = Headless::start(cfg).unwrap();
+    let contacts = "role:tab[Contacts]";
+    app.wait_for(contacts).unwrap();
+    app.press(contacts).unwrap();
+    app.wait_for("role:button[Ada ada@example.org]").unwrap();
+    app.press("role:button[Select contacts]").unwrap();
+    app.press("role:button[Select page]").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    app.press("role:button[Write to selected]").unwrap();
+    app.wait_for("role:button[From work@example.org]").unwrap();
+    app.wait_for("Choose To or Bcc to open a draft. Nothing is sent yet.")
+        .unwrap();
+    (app, work)
+}
+
+#[test]
+fn selected_coworkers_use_their_own_account_and_only_the_reviewed_to_or_bcc_field() {
+    for blind in [false, true] {
+        let dir = tempdir().unwrap();
+        let phone = blind;
+        let (mut app, work) = review_work_addresses(dir.path(), phone);
+        let submit = "role:button[Open draft]";
+        assert!(app.screen().accessibility_state(submit).unwrap().disabled);
+        app.press("role:button[From work@example.org]").unwrap();
+        app.wait_for("role:menuitemradio[work@example.org]")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitemradio[personal@example.org]")
+                .unwrap()
+        );
+        app.press("role:menuitemradio[work@example.org]").unwrap();
+        app.press(if blind {
+            "role:radio[Bcc]"
+        } else {
+            "role:radio[To]"
+        })
+        .unwrap();
+        app.press(submit).unwrap();
+        app.wait_for("label:Subject").unwrap();
+        assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+        if phone {
+            // Both offline accounts should still have their sign-in notices
+            // after the review. Dismiss them before opening the save menu.
+            for _ in 0..2 {
+                let notice = "role:button[Dismiss notification]";
+                app.wait_for(notice).unwrap();
+                app.press(notice).unwrap();
+            }
+        }
+        app.type_text("label:Subject", "Progress").unwrap();
+        if phone {
+            app.press("role:button[More message actions]").unwrap();
+            app.press("role:menuitem[Save draft]").unwrap();
+        } else {
+            app.press("role:button[Save draft]").unwrap();
+        }
+        app.wait_for("Draft saved").unwrap();
+        drop(app);
+        let db = database(dir.path());
+        let drafts = db.outbox(None).unwrap();
+        assert_eq!(drafts.len(), 1);
+        let item = &drafts.first().unwrap().item;
+        assert_eq!(item.account, work);
+        assert_eq!(item.kind, fluxmail_proto::OutboxKind::SaveDraft);
+        assert_eq!(item.to.len(), if blind { 0 } else { 2 });
+        let raw = db.outbox_raw(item.id).unwrap().unwrap();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.bcc().is_some(), blind);
+        assert!(parsed.cc().is_none());
+        let mail = String::from_utf8_lossy(&raw);
+        assert!(mail.contains("ada@example.org") && mail.contains("bea@example.org"));
+        assert!(mail.contains("work@example.org") && !mail.contains("personal@example.org"));
+    }
+}
+
+#[test]
+fn selected_coworkers_need_fresh_approval_after_an_address_or_sender_changes() {
+    for sender in [false, true] {
+        let dir = tempdir().unwrap();
+        let (mut app, work) = review_work_addresses(dir.path(), false);
+        app.press("role:radio[To]").unwrap();
+        let mut db = database(dir.path());
+        if sender {
+            let identity = db.identities(Some(work)).unwrap().pop().unwrap();
+            assert!(db.delete_identity(identity.id).unwrap());
+        } else {
+            let mut person = db.contacts(&[]).unwrap().pop().unwrap();
+            person.contact.fields.emails.first_mut().unwrap().address =
+                "changed@example.org".into();
+            assert!(db.update_contact(&person).unwrap());
+        }
+        drop(db);
+        let submit = "role:button[Open draft]";
+        app.press(submit).unwrap();
+        if sender {
+            app.wait_for("The sender changed. Choose a sending address again.")
+                .unwrap();
+            // The engine provisions a new default when the last identity
+            // disappears. Even its identical address needs fresh approval.
+            app.wait_for("role:button[From Choose a sender]").unwrap();
+            assert_eq!(
+                database(dir.path()).identities(Some(work)).unwrap().len(),
+                1
+            );
+        } else {
+            app.wait_for("text:/The contact details changed/").unwrap();
+            app.wait_for("text:changed@example.org").unwrap();
+        }
+        assert!(app.screen().accessibility_state(submit).unwrap().disabled);
+        assert!(!app.screen().matches("label:Subject").unwrap());
+        assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    }
 }
 
 #[test]

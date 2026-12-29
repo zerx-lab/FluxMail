@@ -48,6 +48,14 @@ pub(crate) fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
     }
 }
 
+fn authored_draft(sender: ComposeSender) -> Draft {
+    Draft {
+        identity: Some(sender.identity),
+        expected_sender: Some(sender.address.to_string()),
+        ..new_draft(next_compose_id(), sender.account)
+    }
+}
+
 /// A message to resume in the full editor, including a local handoff.
 #[derive(PartialEq, Eq)]
 pub(crate) struct EditedDraft {
@@ -1373,16 +1381,30 @@ impl Nav {
         text: String,
         files: Vec<NewAttachment>,
     ) {
-        let compose = next_compose_id();
         let draft = Draft {
-            identity: Some(sender.identity),
-            expected_sender: Some(sender.address.to_string()),
             to,
             subject,
             attachments: files,
-            ..new_draft(compose, sender.account)
+            ..authored_draft(sender)
         };
         self.review_draft(draft, text);
+    }
+
+    /// A reviewed directory selection goes to exactly one address field.
+    /// The blind case must never pass through a visible recipient list.
+    pub(crate) fn open_addressed_draft(
+        self,
+        sender: ComposeSender,
+        recipients: Vec<Correspondent>,
+        blind: bool,
+    ) {
+        let mut draft = authored_draft(sender);
+        if blind {
+            draft.bcc = recipients;
+        } else {
+            draft.to = recipients;
+        }
+        self.review_draft(draft, String::new());
     }
 
     /// Preserve the reviewed recipients, selected identity, quote and the

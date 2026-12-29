@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    nav::{ComposeRequest, Nav, ensure_nav},
+    nav::{Nav, ensure_nav},
     store::{Message, Store, use_store},
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
@@ -37,12 +37,8 @@ pub(super) enum Purpose {
     Copy,
 }
 
-/// Opens a draft to `people`, or copies their addresses.
-pub(super) fn reach(store: Store, nav: Nav, purpose: Purpose, people: Vec<Correspondent>) {
-    if purpose == Purpose::Write {
-        nav.open_compose(ComposeRequest::NewToMany(people));
-        return;
-    }
+/// Copy the reviewed email addresses without creating a draft.
+pub(super) fn copy_addresses(store: Store, people: Vec<Correspondent>) {
     let text = people
         .iter()
         .map(|person| person.address.as_str())

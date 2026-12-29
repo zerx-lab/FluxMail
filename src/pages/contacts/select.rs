@@ -443,8 +443,11 @@ pub(super) fn controls(
                     return Ok(false);
                 }
                 match recipients {
-                    tools::SelectedAddresses::Ready(people) => {
-                        tools::reach(store, nav, purpose, people);
+                    tools::SelectedAddresses::Ready(people) if purpose == Purpose::Copy => {
+                        tools::copy_addresses(store, people);
+                    }
+                    tools::SelectedAddresses::Ready(_) => {
+                        addressing.set(Some((purpose, ids.into_iter().collect(), false)));
                     }
                     tools::SelectedAddresses::Review { changed } => {
                         addressing.set(Some((purpose, ids.into_iter().collect(), changed)));
