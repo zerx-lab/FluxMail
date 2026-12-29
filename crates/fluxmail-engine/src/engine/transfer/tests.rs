@@ -126,6 +126,25 @@ fn an_mboxo_file_reads_alike() {
 }
 
 #[test]
+fn unescaped_timed_examples_stay_in_the_body_of_old_archives() {
+    let file = b"From daemon Fri Jul  4 9:30 PDT 97 remote from host\n\
+Subject: Original\n\n\
+From now on at 10:30 check your mail.\n\n\
+From sample 10:30\nSubject: Example only\n\n\
+From a@x Thu, 1 Jul 1999 13:00:00 +0200\nSubject: Next\n\nDone\n";
+    let messages = mbox::read(file).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages.first().unwrap().raw,
+        b"Subject: Original\r\n\r\nFrom now on at 10:30 check your mail.\r\n\r\nFrom sample 10:30\r\nSubject: Example only\r\n"
+    );
+    assert_eq!(
+        messages.last().unwrap().raw,
+        b"Subject: Next\r\n\r\nDone\r\n"
+    );
+}
+
+#[test]
 fn a_file_that_is_not_an_mbox_is_refused() {
     let error = mbox::read(b"Subject: x\n\nbody\n").map(|_| ()).unwrap_err();
     assert!(matches!(error, Error::InvalidTransfer(_)), "{error:?}");

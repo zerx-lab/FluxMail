@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId, MessageFormat, MessageId};
 
+mod mbox;
+
 impl MessageFormat {
     /// Maximum size of a single original, including a member of an archive.
     pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
@@ -67,27 +69,6 @@ impl MessageFormat {
             recognized |= FIELDS.iter().any(|field| name.eq_ignore_ascii_case(field));
         }
         recognized
-    }
-
-    /// A shared mbox boundary check for the picker’s count and the reader.
-    /// A sentence like “From now on: ...” at the start of a paragraph is
-    /// still part of the preceding message.
-    pub fn is_mbox_separator(line: &[u8]) -> bool {
-        let Some(rest) = line.strip_prefix(b"From ") else {
-            return false;
-        };
-        let mut parts = rest
-            .split(u8::is_ascii_whitespace)
-            .filter(|part| !part.is_empty());
-        parts.next().is_some()
-            && parts.any(|word| {
-                let mut clock = word.split(|byte| *byte == b':');
-                clock.next().is_some_and(|hour| {
-                    (1..=2).contains(&hour.len()) && hour.iter().all(u8::is_ascii_digit)
-                }) && clock.next().is_some_and(|minute| {
-                    minute.len() == 2 && minute.iter().all(u8::is_ascii_digit)
-                })
-            })
     }
 }
 

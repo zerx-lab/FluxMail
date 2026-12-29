@@ -753,6 +753,26 @@ fn imports_name_the_files_that_failed() {
 }
 
 #[test]
+fn imported_message_counts_ignore_timestamps_in_unescaped_body_examples() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let file = write(
+        files.path(),
+        "old mail.mbox",
+        "From local Sat Dec 7 08:59 UTC 1996\nSubject: First\n\n\
+         From now on at 10:30 check your mail.\n\n\
+         From example 23:01\nSubject: A sample header\n\n\
+         From - 1996-12-08 17:09:54\nSubject: Second\n\nTwo.\n",
+    );
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Trash");
+    app.on_open_dialog(vec![file]).unwrap();
+    app.press(IMPORT_FILES).unwrap();
+    wait_for(&mut app, "Import finished. Messages: 2");
+    assert_eq!(subjects(dir.path(), folders.trash), ["First", "Second"]);
+}
+
+#[test]
 fn a_mixed_file_import_rejects_documents_but_recognizes_mail_by_its_contents() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());
