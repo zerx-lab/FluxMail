@@ -1805,7 +1805,7 @@
   "accounts.list.remove_keys": "The private keys added for this account will be deleted. Without a backup of them, you can never again read mail encrypted to them.",
   "accounts.list.remove_signing_keys": "This account’s DKIM signing keys will be deleted from this device and can’t be recovered.",
   "accounts.sync_interval.label": "Sync interval for %{address}",
-  "accounts.sync_interval.default": "Default (1 min)",
+  "accounts.sync_interval.default": "Default",
   "accounts.sync_interval.30s": "Every 30 seconds",
   "accounts.sync_interval.1m": "Every 1 minute",
   "accounts.sync_interval.2m": "Every 2 minutes",

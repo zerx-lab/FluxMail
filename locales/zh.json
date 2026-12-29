@@ -1950,7 +1950,7 @@
   "accounts.list.remove_keys": "为该账户添加的私钥将被删除。没有备份，将永远无法读取用这些密钥加密的邮件。",
   "accounts.list.remove_signing_keys": "该账户的 DKIM 签名密钥将从此设备中删除，无法恢复。",
   "accounts.sync_interval.label": "%{address} 的同步间隔",
-  "accounts.sync_interval.default": "默认（1 分钟）",
+  "accounts.sync_interval.default": "默认",
   "accounts.sync_interval.30s": "每 30 秒",
   "accounts.sync_interval.1m": "每 1 分钟",
   "accounts.sync_interval.2m": "每 2 分钟",
