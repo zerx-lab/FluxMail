@@ -1,4 +1,5 @@
 use super::super::editing::{edit, file, save, unchanged};
+use super::super::latest;
 use super::*;
 use crate::{Error, OutboxPhase, testing::person};
 use fluxmail_proto::{DraftSource, EmailAddress, IdentityFields, OutboxState};
@@ -8,6 +9,99 @@ fn hidden(engine: &Engine, id: MessageId) {
         panic!("not a body");
     };
     assert!(body.invitation.is_none());
+}
+
+#[test]
+fn an_already_delivered_request_moved_to_drafts_cannot_start_another_meeting() {
+    let inbox = Inbox::open();
+    let request = new_event(None, 0, InvitationMethod::Request);
+    queue(&inbox.engine, invitation_draft(inbox.account, request));
+    until(&inbox.events, |e| matches!(e, Event::MessageSent { .. }));
+    let sent = latest(&inbox.engine, MailboxRole::Sent);
+    let mut db = inbox.fixture.storage.clone();
+    let raw = db.message_body(sent).unwrap().unwrap();
+    let event = parse::invitation(&raw).unwrap();
+    assert!(
+        db.invitation(inbox.account, &event.uid, "")
+            .unwrap()
+            .is_some()
+    );
+    let recorded = inbox.shown();
+    assert_eq!(recorded.len(), 1);
+    let drafts = db
+        .mailbox_list(inbox.account)
+        .into_iter()
+        .find(|m| m.role == MailboxRole::Drafts)
+        .unwrap()
+        .id;
+    db.move_messages(&[sent], drafts, false).unwrap();
+    hidden(&inbox.engine, sent);
+    assert!(matches!(
+        edit(&inbox.engine, DraftSource::Message(sent)),
+        Err(Error::NotEditable(_))
+    ));
+    assert_eq!(inbox.shown(), recorded);
+    assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 1);
+}
+
+#[test]
+fn an_encrypted_meeting_preserves_its_html_inline_image_and_independent_calendar_attachment() {
+    let (fixture, account, smtp) = setup();
+    let pgp = ScriptedPgp::default();
+    let mut services = fixture.services();
+    services.submitter = Box::new(smtp.clone());
+    services.crypto = Box::new(pgp.clone());
+    let engine = Engine::new(services, manual_sync(50));
+    for (owner, data) in [(Some(account), "secret-key:ada@example.com"), (None, BOB)] {
+        engine
+            .execute(Command::ImportKey(KeyImport {
+                account: owner,
+                data: Bytes(data.as_bytes().to_vec()),
+                passphrase: None,
+            }))
+            .unwrap();
+    }
+    let mut written = invitation_draft(account, new_event(None, 0, InvitationMethod::Request));
+    written.protection = Some(Protection {
+        scheme: CryptoScheme::OpenPgp,
+        sign: false,
+        encrypt: true,
+        inline: false,
+    });
+    written.html = Some(r#"<p>Review the diagram</p><img src="cid:design@1">"#.to_owned());
+    written.attachments = vec![
+        file(
+            "design.png",
+            "image/png",
+            Some("design@1"),
+            b"\x89PNG\x00\x01",
+        ),
+        file(
+            "another.ics",
+            "text/calendar",
+            None,
+            GOOGLE_REQUEST.as_bytes(),
+        ),
+    ];
+    engine
+        .execute(Command::SendWithUndo {
+            draft: written.clone(),
+            replaces: None,
+            seconds: 60,
+        })
+        .unwrap();
+    let id = outbox(&engine).first().unwrap().id;
+    assert!(edit(&engine, DraftSource::Outbox(id)).is_err());
+    pgp.opens_as(pgp.protected().last().unwrap());
+    let reopened = edit(&engine, DraftSource::Outbox(id)).unwrap();
+    assert_eq!(reopened.draft.invitation, written.invitation);
+    assert_eq!(reopened.draft.subject, written.subject);
+    assert_eq!(reopened.draft.protection, written.protection);
+    assert_eq!(reopened.html, written.html);
+    assert_eq!(reopened.draft.attachments, written.attachments);
+    assert_eq!(reopened.text, "Review the diagram");
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+    assert_eq!(outbox(&engine).first().unwrap().id, id);
 }
 
 #[test]
