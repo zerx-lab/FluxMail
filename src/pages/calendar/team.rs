@@ -1,0 +1,472 @@
+//! Ordinary email about one occurrence. The composer owns the draft from
+//! the moment it opens. Nothing here submits mail or changes an invitation.
+
+mod people;
+#[cfg(test)]
+mod tests;
+
+use std::{collections::HashSet, rc::Rc};
+
+use fluxmail_proto::CalendarOccurrence;
+use jiff::Timestamp;
+use nsh_core::prelude::*;
+
+use super::{
+    Planner,
+    model::{self, When},
+    moves,
+};
+use crate::{
+    i18n::tr,
+    nav::ensure_nav,
+    store::{ComposeSender, Message, Store},
+    ui::{self, ButtonSize, Icon, Variant, composer::recipient_choice_row},
+};
+
+fn available(event: &CalendarOccurrence) -> bool {
+    event.organizer.is_some() || !event.attendees.is_empty()
+}
+
+fn open(planner: Planner, event: &Rc<CalendarOccurrence>) {
+    batch(|| {
+        planner.put_away();
+        planner.reminder.set(None);
+        planner.meeting_mail.set(Some(Rc::clone(event)));
+    });
+}
+
+pub(super) fn action(planner: Planner, event: &Rc<CalendarOccurrence>) -> Option<impl IntoElement> {
+    available(event).then(|| {
+        let event = Rc::clone(event);
+        ui::sized_icon_label_button(
+            Variant::Outline,
+            ButtonSize::Md,
+            Icon::Mail,
+            tr("calendar.team.action"),
+        )
+        .on_press(move || open(planner, &event))
+    })
+}
+
+pub(super) fn menu_item(
+    planner: Planner,
+    event: &Rc<CalendarOccurrence>,
+) -> Option<impl IntoElement> {
+    available(event).then(|| {
+        let event = Rc::clone(event);
+        ui::menu_item(Some(Icon::Mail), tr("calendar.team.action"), move || {
+            open(planner, &event)
+        })
+    })
+}
+
+pub(super) fn overlay(planner: Planner) -> impl IntoElement {
+    dynamic(move || {
+        let event = planner.meeting_mail.get()?;
+        Some(untracked(|| dialog(planner, event)))
+    })
+}
+
+/// Imported titles and display names may contain line breaks.
+fn clean(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['\0', '\u{202e}', '\u{202d}'], "")
+}
+
+/// Use the displayed occurrence, never its series start or recurrence ID.
+/// A whole day stays on its civil date. A clock change names both offsets.
+fn meeting_time(when: When) -> Option<String> {
+    if when.all_day {
+        let (first, last) = when.days()?;
+        return Some(nsh_core::t!(
+            "calendar.team.whole_day",
+            date = model::days_title(first, last)
+        ));
+    }
+    let zone = ui::local_zone();
+    let first = Timestamp::from_second(when.start)
+        .ok()?
+        .to_zoned_datetime(zone.clone());
+    let last = Timestamp::from_second(when.end)
+        .ok()?
+        .to_zoned_datetime(zone);
+    let mut start = ui::wall_time(first.time());
+    if first.offset() != last.offset() {
+        start = nsh_core::t!(
+            "calendar.zone.offset",
+            time = start,
+            offset = first.strftime("%:z").to_string()
+        );
+    }
+    let start = nsh_core::t!(
+        "calendar.zone.date",
+        date = model::day_title(first.date()),
+        time = start
+    );
+    let mut end = nsh_core::t!(
+        "calendar.zone.offset",
+        time = ui::wall_time(last.time()),
+        offset = last.strftime("%:z").to_string()
+    );
+    if first.date() != last.date() {
+        end = nsh_core::t!(
+            "calendar.zone.date",
+            date = model::day_title(last.date()),
+            time = end
+        );
+    }
+    Some(nsh_core::t!("calendar.range", start = start, end = end))
+}
+
+#[derive(PartialEq)]
+struct Review {
+    time: String,
+    senders: Vec<ComposeSender>,
+    labels: Vec<String>,
+    suggested: Option<usize>,
+    roster: people::Roster,
+}
+
+const CHANGED: Message = Message::Label("calendar.team.changed");
+
+async fn review(store: Store, event: &CalendarOccurrence) -> Result<Review, Message> {
+    let calendar = store
+        .calendars()
+        .await?
+        .into_iter()
+        .find(|calendar| calendar.id == event.calendar && calendar.enabled)
+        .ok_or(CHANGED)?;
+    let senders = store.compose_senders().await?;
+    let accounts = store.accounts();
+    let own = accounts
+        .iter()
+        .map(|account| account.address.as_str().to_lowercase())
+        .chain(senders.iter().map(|sender| sender.address.to_lowercase()))
+        .collect();
+    let roster = people::roster(event, &own);
+    let suggested = people::suggested_sender(&senders, calendar.account, &roster.people);
+    let labels = senders
+        .iter()
+        .map(|sender| {
+            let address = sender.address.to_string();
+            accounts
+                .iter()
+                .find(|account| account.id == sender.account)
+                .filter(|account| !account.address.as_str().eq_ignore_ascii_case(&address))
+                .map_or_else(
+                    || address.clone(),
+                    |account| format!("{address} · {}", account.address),
+                )
+        })
+        .collect();
+    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let current = store
+        .calendar_events(event.start, event.start.saturating_add(1), zone)
+        .await?;
+    if !current.contains(event) {
+        return Err(CHANGED);
+    }
+    Ok(Review {
+        time: meeting_time(When::of(event)).ok_or(CHANGED)?,
+        roster,
+        suggested,
+        labels,
+        senders,
+    })
+}
+
+fn dialog(planner: Planner, event: Rc<CalendarOccurrence>) -> impl IntoElement {
+    // The desktop panel can also overlap the sync notice while offline.
+    // Keep its actions in reach. The notice returns when the panel closes.
+    planner.store.notifications().defer_sync();
+    let close = move || planner.meeting_mail.set(None);
+    let source = resource(|| Some(()), {
+        let event = Rc::clone(&event);
+        move |(), _| {
+            let event = Rc::clone(&event);
+            async move { review(planner.store, &event).await.map(Rc::new) }
+        }
+    });
+    let body = view()
+        .min_h(px(0.0))
+        .style_when(ui::is_compact, |style| style.flex_1())
+        .style_when(
+            || !ui::is_compact(),
+            |style| style.h(move || px((window().height.0 - 48.0).clamp(0.0, 590.0))),
+        )
+        .child(ui::dialog_header(tr("calendar.team.action"), close))
+        .child(dynamic(move || {
+            if source.loading() {
+                return Some(ui::loading_state("mail.loading").into_element());
+            }
+            if let Some(error) = source.error() {
+                return Some(
+                    ui::error_state(
+                        "calendar.load_failed",
+                        error.text(),
+                        "common.retry",
+                        move || source.refetch(),
+                    )
+                    .into_element(),
+                );
+            }
+            let current = source.get()?;
+            if current.senders.is_empty() {
+                return Some(
+                    ui::empty_state("compose.no_sender", "compose.no_sender_hint").into_element(),
+                );
+            }
+            Some(untracked(|| {
+                form(planner, Rc::clone(&event), current).into_element()
+            }))
+        }));
+    ui::modal(
+        tr("calendar.team.action"),
+        px(530.0),
+        ui::ModalPlacement::Adaptive,
+        close,
+        body,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Prepare,
+    Notes,
+}
+
+impl Purpose {
+    fn message(self, title: &str, time: &str) -> (String, String) {
+        let (subject, body) = match self {
+            Self::Prepare => (
+                "calendar.team.prepare_subject",
+                "calendar.team.prepare_text",
+            ),
+            Self::Notes => ("calendar.team.notes_subject", "calendar.team.notes_text"),
+        };
+        (
+            nsh_core::t!(subject, title = title),
+            nsh_core::t!(body, title = title, time = time),
+        )
+    }
+}
+
+fn sender_field(
+    review: &Rc<Review>,
+    sender: Signal<Option<usize>>,
+    busy: Signal<bool>,
+) -> impl IntoElement {
+    let labels = stored(review.labels.clone());
+    let shown = move || {
+        labels.with(|labels| {
+            sender
+                .get()
+                .and_then(|index| labels.get(index).cloned())
+                .unwrap_or_else(|| nsh_core::t!("calendar.team.choose"))
+        })
+    };
+    let items = review
+        .labels
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, label)| {
+            ui::check_menu_item(
+                move || label.clone(),
+                move || sender.get() == Some(index),
+                move || sender.set(Some(index)),
+            )
+            .disabled(move || busy.get())
+        });
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .justify_between()
+        .child(ui::caption(tr("compose.from")))
+        .child(
+            ui::trailing_menu(ui::menu_button(ButtonSize::Md, shown, move || {
+                nsh_core::t!(
+                    "calendar.field_value",
+                    field = nsh_core::t!("compose.from"),
+                    value = shown()
+                )
+            }))
+            .children(items),
+        )
+}
+
+fn form(
+    planner: Planner,
+    event: Rc<CalendarOccurrence>,
+    review_data: Rc<Review>,
+) -> impl IntoElement {
+    let store = planner.store;
+    let nav = ensure_nav();
+    let owner = Owner::current();
+    let title = moves::titled(&clean(&event.summary));
+    let busy = signal(false);
+    let error = signal(None::<Message>);
+    let purpose = signal(if planner.is_over(When::of(&event)) {
+        Purpose::Notes
+    } else {
+        Purpose::Prepare
+    });
+    let sender = signal(review_data.suggested);
+    let defaults = stored(
+        review_data
+            .roster
+            .people
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.suggested().then_some(index))
+            .collect::<HashSet<_>>(),
+    );
+    let selected = signal(defaults.with(|initial| initial.clone()));
+    let count = move || selected.with(HashSet::len);
+    let invalid = review_data.roster.invalid;
+    let header = ui::dialog_body()
+        .gap_2p5()
+        .child(ui::caption(title.clone()))
+        .child(ui::note(review_data.time.clone()))
+        .child(
+            ui::choice(
+                "calendar.team.purpose",
+                vec![
+                    ui::option(Purpose::Prepare, "calendar.team.prepare"),
+                    ui::option(Purpose::Notes, "calendar.team.notes"),
+                ],
+                move || purpose.get(),
+                move |next| purpose.set(next),
+            )
+            .disabled(move || busy.get())
+            .auto_focus(),
+        )
+        .child(sender_field(&review_data, sender, busy))
+        .child(ui::note(tr("calendar.team.scope")))
+        .child(
+            (invalid > 0).then(|| ui::note(nsh_core::t!("calendar.team.invalid", count = invalid))),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(ui::caption(tr("compose.to")))
+                .child(
+                    ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
+                        nsh_core::t!(if count() == 0 {
+                            "calendar.team.reset"
+                        } else {
+                            "calendar.team.clear"
+                        })
+                    })
+                    .disabled(move || {
+                        busy.get() || count() == 0 && defaults.with(|rows| rows.is_empty())
+                    })
+                    .on_press(move || {
+                        if untracked(count) == 0 {
+                            selected.set(defaults.with(|rows| rows.clone()));
+                        } else {
+                            selected.set(HashSet::new());
+                        }
+                    }),
+                ),
+        );
+    let roster = Rc::clone(&review_data);
+    let rows = nsh_core::element::list(roster.roster.people.len(), move |at| {
+        let list = Rc::clone(&roster);
+        let row = computed(move || list.roster.people.get(at.index()).cloned());
+        view().px_3().child(recipient_choice_row(
+            move || row.get().map(|p| p.mail.address).unwrap_or_default(),
+            move || row.get().map(|p| p.detail()).unwrap_or_default(),
+            move || selected.with(|picked| picked.contains(&at.index())),
+            move || busy.get(),
+            move || {
+                let index = untracked(|| at.index());
+                selected.update(|picked| {
+                    if !picked.remove(&index) {
+                        picked.insert(index);
+                    }
+                });
+            },
+        ))
+    })
+    .header(header)
+    .estimated_item_size(px(52.0))
+    .flex_1()
+    .min_h(px(0.0));
+    let disabled = move || busy.get() || sender.get().is_none() || count() == 0;
+    let write = move || {
+        if untracked(disabled) {
+            return;
+        }
+        let Some(from) = sender
+            .get_untracked()
+            .and_then(|at| review_data.senders.get(at))
+            .cloned()
+        else {
+            return;
+        };
+        let to = selected.with_untracked(|picked| {
+            review_data
+                .roster
+                .people
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| picked.contains(index))
+                .map(|(_, person)| person.mail.clone())
+                .collect::<Vec<_>>()
+        });
+        let (subject, text) = purpose.get_untracked().message(&title, &review_data.time);
+        let event = Rc::clone(&event);
+        let snapshot = Rc::clone(&review_data);
+        error.set(None);
+        busy.set(true);
+        store.run_operation(async move {
+            let current = review(store, &event).await;
+            if !owner.is_live() {
+                return;
+            }
+            busy.set(false);
+            match current {
+                Ok(current) if current == *snapshot => batch(|| {
+                    planner.meeting_mail.set(None);
+                    nav.open_work_draft(from, to, subject, text, Vec::new());
+                }),
+                Ok(_) => error.set(Some(CHANGED)),
+                Err(issue) => error.set(Some(issue)),
+            }
+        });
+    };
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(rows)
+        .child(dynamic(move || {
+            error
+                .get()
+                .map(|issue| view().px_5().py_2().child(ui::inline_error(issue.text())))
+        }))
+        .child(ui::dialog_footer(
+            view()
+                .flex_1()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    ui::caption(move || nsh_core::t!("calendar.team.count", count = count()))
+                        .flex_1(),
+                )
+                .child(
+                    ui::button(Variant::Primary, tr("calendar.team.write"))
+                        .disabled(disabled)
+                        .busy(move || busy.get())
+                        .on_press(write),
+                ),
+        ))
+}

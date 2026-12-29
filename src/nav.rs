@@ -7,28 +7,57 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    Account, AccountId, ComposeId, GmailView, MailCategory, MailView, MailboxId, MailboxRole,
-    MessageId, MessageScope, SavedSearchId, TagId,
+    Account, AccountId, ComposeId, Correspondent, Draft, GmailView, MailCategory, MailView,
+    MailboxId, MailboxRole, MessageId, MessageScope, NewAttachment, SavedSearchId, TagId,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
 use crate::{
     extensions::{ExtensionId, Extensions},
-    store::{AddMethod, Store, next_compose_id},
+    store::{AddMethod, ComposeSender, Store, next_compose_id},
     ui::{Icon, UiLabel},
 };
 
-/// A message written here before, to be edited again.
+/// A new composition has no quoted message, invitation, or delivery options.
+pub(crate) fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
+    Draft {
+        compose,
+        account,
+        identity: None,
+        expected_sender: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: String::new(),
+        text: None,
+        html: None,
+        attachments: Vec::new(),
+        reply_of: None,
+        forward_of: None,
+        request_receipt: false,
+        protection: None,
+        dsn: None,
+        require_tls: false,
+        priority: None,
+        sensitivity: None,
+        reply_to: None,
+        headers: Vec::new(),
+        invitation: None,
+        deliver_by: None,
+    }
+}
+
+/// A message to resume in the full editor, including a local handoff.
 #[derive(PartialEq, Eq)]
 pub(crate) struct EditedDraft {
     /// Everything but the files and what was written: its texts hold only
     /// the message it quotes.
-    pub(crate) draft: Rc<fluxmail_proto::Draft>,
+    pub(crate) draft: Rc<Draft>,
     /// `draft` for another sender: its quote without the signature of the
     /// one who wrote it. `None` when the quote holds none.
-    pub(crate) unsigned: Option<Rc<fluxmail_proto::Draft>>,
-    pub(crate) files: Vec<fluxmail_proto::NewAttachment>,
+    pub(crate) unsigned: Option<Rc<Draft>>,
+    pub(crate) files: Vec<NewAttachment>,
     pub(crate) text: String,
     pub(crate) html: Option<String>,
     /// The saved draft it takes the place of.
@@ -42,9 +71,9 @@ pub(crate) struct EditedDraft {
 pub(crate) enum ComposeRequest {
     New,
     NewTo(String),
-    NewToMany(Vec<fluxmail_proto::Correspondent>),
+    NewToMany(Vec<Correspondent>),
     WithAttachments {
-        sender: crate::store::ComposeSender,
+        sender: ComposeSender,
         files: Rc<[crate::attachment_transfer::Imported]>,
     },
     Reply(MessageId, Option<SharedString>),
@@ -1331,6 +1360,39 @@ impl Nav {
     /// kept; one left untouched gives way to it.
     pub(crate) fn open_compose(self, request: ComposeRequest) {
         self.open_compose_as(next_compose_id(), request);
+    }
+
+    /// Start an editable message for an explicitly chosen identity. The
+    /// writer can change anything before sending. No reply metadata or
+    /// calendar instructions are inferred from the workspace it came from.
+    pub(crate) fn open_work_draft(
+        self,
+        sender: ComposeSender,
+        to: Vec<Correspondent>,
+        subject: String,
+        text: String,
+        files: Vec<NewAttachment>,
+    ) {
+        let compose = next_compose_id();
+        let draft = Draft {
+            identity: Some(sender.identity),
+            expected_sender: Some(sender.address.to_string()),
+            to,
+            subject,
+            ..new_draft(compose, sender.account)
+        };
+        self.open_compose_as(
+            compose,
+            ComposeRequest::Edit(Rc::new(EditedDraft {
+                draft: Rc::new(draft),
+                unsigned: None,
+                files,
+                text,
+                html: None,
+                replaces: None,
+                unsaved: true,
+            })),
+        );
     }
 
     /// Returns to a message being written without replacing the writer's

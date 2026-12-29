@@ -3101,6 +3101,162 @@ fn open_weekly_invitation(dir: &Path) -> Headless {
     open_repeating_invitation(dir, "RRULE:FREQ=WEEKLY;COUNT=3")
 }
 
+#[test]
+fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending() {
+    use fluxmail_proto::{GmailSettings, OutboxKind, ServerSettings};
+
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".into(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    db.insert_identity(
+        account.id,
+        &IdentityFields {
+            name: "Support".into(),
+            address: EmailAddress::parse("support@example.org").unwrap(),
+            reply_to: None,
+            signature: String::new(),
+            signature_html: None,
+            is_default: false,
+            signature_position: Default::default(),
+        },
+    )
+    .unwrap();
+    let calendar = invitations(&mut db, "Invites", Some(account.id));
+    let roster = vec![
+        person("support@example.org", ParticipationStatus::Accepted),
+        person("guest@example.org", ParticipationStatus::Tentative),
+        person("away@example.org", ParticipationStatus::Declined),
+    ];
+    let original = db
+        .insert_calendar_event(&CalendarEvent {
+            description: Some("Private notes".into()),
+            location: Some("https://meeting.example.org/private".into()),
+            organizer: Some(person("chair@example.org", ParticipationStatus::Accepted)),
+            attendees: vec![
+                person("ada@example.org", ParticipationStatus::Accepted),
+                person("series-only@example.org", ParticipationStatus::Accepted),
+            ],
+            overrides: vec![EventOverride {
+                recurrence_id: at(9),
+                start: Some(at(15)),
+                end: Some(at(17)),
+                summary: Some("Late support".to_owned()),
+                location: None,
+                description: None,
+                reminders: None,
+                invited_addresses: roster.iter().map(|p| p.address.clone()).collect(),
+                attendees: roster,
+                message: None,
+                cancelled: false,
+            }],
+            ..series(calendar, "Weekly", 9, "FREQ=WEEKLY;COUNT=3")
+        })
+        .unwrap();
+    drop(db);
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "Asia/Shanghai");
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let meeting = "role:button[/, Late support, /]";
+    app.wait_for(meeting).unwrap();
+    app.right_click(meeting).unwrap();
+    app.press("role:menuitem[Email participants]").unwrap();
+    app.wait_for("role:button[From: support@example.org · ada@example.org]")
+        .unwrap();
+    app.wait_for("Selected · 2").unwrap();
+    assert!(!has(&app, "text:series-only@example.org"));
+    app.press("role:radio[Meeting notes]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Notes and next steps for Late support")
+    );
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    app.type_text("label:Message", "Ada will follow up.")
+        .unwrap();
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    drop(app);
+    assert_eq!(stored(dir.path()), [original]);
+    let db = database(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    let draft = outbox.first().unwrap();
+    assert_eq!(draft.item.kind, OutboxKind::SaveDraft);
+    assert_eq!(draft.envelope.from, "support@example.org");
+    let addresses = draft
+        .item
+        .to
+        .iter()
+        .map(|person| person.address.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(addresses, ["chair@example.org", "guest@example.org"]);
+    let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
+    let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let text = message.body_text(0).unwrap();
+    for expected in [
+        "Ada will follow up.",
+        "Jan 1, 2030",
+        "Jan 2, 2030",
+        "11:00 PM",
+        "1:00 AM",
+        "UTC+08:00",
+        "Action items, owners and due dates",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("Private notes") && !text.contains("https://meeting"));
+    assert!(draft.item.invitation_reply.is_none());
+}
+
+#[test]
+fn meeting_mail_on_a_phone_reviews_the_actual_invitation_and_can_be_cancelled() {
+    let dir = tempdir().unwrap();
+    drop(open_weekly_invitation(dir.path()));
+    let mut cfg = config(dir.path(), 360.0, 640.0, "Asia/Shanghai");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
+    let write = "role:button[Open draft]";
+    for cancel in [true, false] {
+        app.wait_for(first).unwrap();
+        app.press(first).unwrap();
+        app.wait_for("role:button[Email participants]").unwrap();
+        app.press("role:button[Email participants]").unwrap();
+        app.wait_for(write).unwrap();
+        app.wait_for("Selected · 1").unwrap();
+        app.press("role:button[Clear selection]").unwrap();
+        assert!(!app.screen().enabled(write).unwrap());
+        app.press("role:button[grace@example.org, Organizer]")
+            .unwrap();
+        assert!(app.screen().enabled(write).unwrap());
+        if cancel {
+            app.press("role:button[Close]").unwrap();
+            app.wait_for_gone(write, TIMEOUT).unwrap();
+            assert!(!has(&app, "label:Subject"));
+        } else {
+            app.press(write).unwrap();
+            app.wait_for("label:Subject").unwrap();
+            assert_eq!(
+                app.screen().input_text("label:Subject").unwrap(),
+                Some("Agenda for Planning session")
+            );
+        }
+    }
+    drop(app);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
 fn choose_reply(app: &mut Headless, control: &str, title: &str, detail: &str, choice: &str) {
     let before = app.screen().dialogs().len();
     app.press(control).unwrap();

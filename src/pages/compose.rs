@@ -23,8 +23,8 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, AttachmentContent, ComposeId, Correspondent, Draft, Event, NewAttachment, Priority,
-    Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    AttachmentContent, ComposeId, Correspondent, Draft, Event, NewAttachment, Priority, Protection,
+    QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{element::create_root, file_dialog::FileDialog, prelude::*};
 
@@ -43,7 +43,7 @@ use crate::{
     extensions::{ComposeContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     mail_security::format_file_size,
-    nav::{ComposeRequest, MailTarget, Nav, ensure_nav},
+    nav::{ComposeRequest, MailTarget, Nav, ensure_nav, new_draft},
     picked_file::PickedFile,
     recipient::recipient_address,
     store::{
@@ -3036,34 +3036,6 @@ fn quote_collapsible(quote: Signal<Option<Rc<Draft>>>, height: BodyHeight) -> im
         }))
 }
 
-fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
-    Draft {
-        compose,
-        account,
-        identity: None,
-        expected_sender: None,
-        to: Vec::new(),
-        cc: Vec::new(),
-        bcc: Vec::new(),
-        subject: String::new(),
-        text: None,
-        html: None,
-        attachments: Vec::new(),
-        reply_of: None,
-        forward_of: None,
-        request_receipt: false,
-        protection: None,
-        dsn: None,
-        require_tls: false,
-        priority: None,
-        sensitivity: None,
-        reply_to: None,
-        headers: Vec::new(),
-        invitation: None,
-        deliver_by: None,
-    }
-}
-
 fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str) {
     if entered_text.is_empty() && entered_html.is_empty() {
         return;
@@ -3094,8 +3066,8 @@ fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str
 #[cfg(test)]
 mod tests {
     use fluxmail_proto::{
-        Bytes, Event, Failure, FailureKind, IdentityId, MessageId, PartId, Query, Response,
-        Template, TemplateDraft, TemplateId,
+        AccountId, Bytes, Event, Failure, FailureKind, IdentityId, MessageId, PartId, Query,
+        Response, Template, TemplateDraft, TemplateId,
     };
 
     use super::*;

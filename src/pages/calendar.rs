@@ -19,6 +19,7 @@ mod navigator;
 mod peek;
 mod reminder;
 mod search;
+mod team;
 mod year;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -107,6 +108,7 @@ pub(crate) struct Planner {
     awaiting: Stored<Option<Creation>>,
     editor: Signal<Option<Rc<Edit>>>,
     reminder: Signal<Option<Rc<reminder::Reminder>>>,
+    meeting_mail: Signal<Option<Rc<CalendarOccurrence>>>,
     calendar_editor: Signal<Option<Rc<EditCalendar>>>,
     searching: Signal<bool>,
     /// New events a save refused while a dialog was open: their forms open
@@ -162,6 +164,7 @@ pub(crate) fn provide_planner() -> Planner {
             awaiting: stored(None),
             editor: signal(None),
             reminder: signal(None),
+            meeting_mail: signal(None),
             calendar_editor: signal(None),
             searching: signal(false),
             refused: stored(Vec::new()),
@@ -230,6 +233,7 @@ impl Planner {
             || self.searching.get()
             || self.editor.with(Option::is_some)
             || self.reminder.with(Option::is_some)
+            || self.meeting_mail.with(Option::is_some)
             || self.calendar_editor.with(Option::is_some)
     }
 
@@ -681,11 +685,12 @@ pub(crate) fn open_calendar(nav: Nav, then: impl FnOnce(Planner) + 'static) {
 
 /// The dialogs of the calendar, held by the workbench so another tab coming
 /// to the front never drops a draft.
-pub(crate) fn calendar_dialogs() -> [AnyElement; 5] {
+pub(crate) fn calendar_dialogs() -> [AnyElement; 6] {
     let planner = provide_planner();
     effect(move || planner.reopen_refused());
     [
         reminder::overlay(planner).into_element(),
+        team::overlay(planner).into_element(),
         editor::overlay(planner).into_element(),
         manage::overlay(planner).into_element(),
         when(
