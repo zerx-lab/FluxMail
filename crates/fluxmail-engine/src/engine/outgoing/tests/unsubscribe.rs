@@ -5,8 +5,8 @@ use fluxmail_proto::{
 
 use super::{Http, setup, start, start_with_verifier, until};
 use crate::engine::Engine;
-use crate::parse;
 use crate::testing::{person, unseen};
+use crate::{Clock, parse};
 
 const ONE_CLICK: &[u8] = b"Subject: one-click\r\nList-Unsubscribe: <https://lists.example.org/u/abc>, <mailto:list@example.org?subject=remove>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody";
 const ONE_CLICK_PAGE_ONLY: &[u8] = b"Subject: one-click page\r\nList-Unsubscribe: <https://lists.example.org/u/def>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody";
@@ -108,7 +108,7 @@ fn a_verified_post_requires_the_confirmed_method() {
     let (fixture, _, smtp) = setup();
     fixture.server.deliver_raw("INBOX", ONE_CLICK, unseen());
     let http = Http::default();
-    let (engine, _events) = start(&fixture, &smtp, http.clone());
+    let (engine, events) = start(&fixture, &smtp, http.clone());
     let id = by_subject(&engine, "one-click");
     let mail = UnsubscribeMethod::Mailto {
         address: "list@example.org".into(),
@@ -124,6 +124,11 @@ fn a_verified_post_requires_the_confirmed_method() {
         FailureKind::Unsubscribe(fluxmail_proto::UnsubscribeError::Changed)
     );
     assert!(http.0.lock().unwrap().is_empty());
+    let requested = Event::UnsubscribeRequested {
+        message: id,
+        at: fixture.clock.now(),
+    };
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == requested));
     engine
         .execute(Command::UnsubscribeConfirmed {
             id,
@@ -131,6 +136,7 @@ fn a_verified_post_requires_the_confirmed_method() {
         })
         .unwrap();
     assert_eq!(*http.0.lock().unwrap(), ["https://lists.example.org/u/abc"]);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == requested));
     assert!(smtp.0.lock().unwrap().sends.is_empty());
 }
 
@@ -154,6 +160,10 @@ fn blocked_post_needs_separate_consent_for_the_original_mail_alternative() {
     assert_eq!(
         Failure::from(failed).kind,
         FailureKind::Unsubscribe(fluxmail_proto::UnsubscribeError::Blocked)
+    );
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, Event::UnsubscribeRequested { .. }))
     );
     let Response::UnsubscribeMail(method) = engine
         .query(Query::UnsubscribeMail { message: id })

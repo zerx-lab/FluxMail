@@ -1225,6 +1225,11 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| organizer::save(db, id, &record))
     }
 
+    fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| organizer::record_unsubscribe(db, message, at))
+    }
+
     fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
         self.worker.run(organizer::cache)
     }

@@ -673,6 +673,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         WHERE id IN (SELECT rowid FROM message_search WHERE body IS NOT NULL);
     CREATE INDEX messages_by_body_index ON messages(mailbox_id, body_indexed);",
     "ALTER TABLE accounts ADD COLUMN last_mail_sync INTEGER;",
+    "CREATE TABLE unsubscribe_requests (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        requested_at INTEGER NOT NULL
+    ) STRICT;",
 ];
 
 /// [`copy_logos`] is all of this step.

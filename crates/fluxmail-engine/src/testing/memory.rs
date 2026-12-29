@@ -226,6 +226,7 @@ impl StorageData {
 
 struct StoredMessage {
     record: fluxmail_proto::MessageRecord,
+    unsubscribe_requested_at: Option<i64>,
     summary: MessageSummary,
     /// The screening as stored; the summary only has it in an inbox.
     screening: Screening,
@@ -744,11 +745,15 @@ impl StorageData {
             marked.insert(holder);
             self.mute_joined(&[holder], marked);
         }
-        if let Some(record) = self.location(id).map(|(m, _)| m.record.clone())
+        if let Some((record, requested)) = self
+            .location(id)
+            .map(|(m, _)| (m.record.clone(), m.unsubscribe_requested_at))
             && let Some(destination) = self.message_mut(holder)
         {
             destination.record.task = destination.record.task.take().or(record.task);
             destination.record.expense = destination.record.expense.take().or(record.expense);
+            destination.unsubscribe_requested_at =
+                destination.unsubscribe_requested_at.max(requested);
         }
         self.hand_over_files(id, holder);
         self.relink_local_events(id, Some(holder));
@@ -2334,6 +2339,7 @@ impl Storage for MemoryStorage {
             let generation = data.catalog.changed();
             data.messages.push(StoredMessage {
                 record: Default::default(),
+                unsubscribe_requested_at: None,
                 generation,
                 token: generation,
                 indexed: None,
@@ -3342,6 +3348,7 @@ impl Storage for MemoryStorage {
             };
             let mut copy = StoredMessage {
                 record: Default::default(),
+                unsubscribe_requested_at: None,
                 summary: source.summary.clone(),
                 screening: Screening::Clear,
                 uid,
@@ -4148,6 +4155,15 @@ impl Storage for MemoryStorage {
             return Ok(false);
         };
         row.record = record.clone();
+        Ok(true)
+    }
+
+    fn record_unsubscribe(&mut self, id: MessageId, at: i64) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(row) = data.message_mut(id) else {
+            return Ok(false);
+        };
+        row.unsubscribe_requested_at = row.unsubscribe_requested_at.max(Some(at));
         Ok(true)
     }
 

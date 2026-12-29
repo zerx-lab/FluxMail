@@ -1083,6 +1083,10 @@ pub trait Storage: Send {
         record: &fluxmail_proto::MessageRecord,
     ) -> Result<bool, StorageError>;
 
+    /// Record an accepted one-click request, without storing the URL or
+    /// duplicating sender details. Returns false if the source is gone.
+    fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError>;
+
     fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError>;
 
     /// Every saved search, by name regardless of case (ASCII letters), then

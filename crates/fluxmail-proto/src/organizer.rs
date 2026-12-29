@@ -141,6 +141,10 @@ pub struct OrganizerItem {
     pub message: MessageSummary,
     pub record: MessageRecord,
     pub reminder: Option<ReplyReminder>,
+    /// Last successful one-click POST for this list (or this individual
+    /// message in the detail view). The list may still send more mail.
+    #[serde(default)]
+    pub unsubscribe_requested_at: Option<i64>,
     pub count: u32,
     pub unread: u32,
     pub bytes: u64,

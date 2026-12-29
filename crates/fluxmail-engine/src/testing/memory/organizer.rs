@@ -177,6 +177,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             message: m.clone(),
             record: stored.record.clone(),
             reminder: data.reminders.iter().find(|r| r.message == m.id).cloned(),
+            unsubscribe_requested_at: None,
             count: 1,
             unread: u32::from(!m.flags.seen),
             bytes: u64::from(m.size),
@@ -201,6 +202,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                     if (*account, wanted, name) != (m.account, &sender, &list) {
                         continue;
                     }
+                    row.unsubscribe_requested_at = stored.unsubscribe_requested_at;
                 } else {
                     let group = grouped
                         .entry((m.account, sender, list))
@@ -263,6 +265,23 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             }
         };
         rows.push(((key, m.id), row));
+    }
+    if !grouped.is_empty() {
+        for stored in &data.messages {
+            let (Some(at), Some(from)) = (stored.unsubscribe_requested_at, &stored.summary.from)
+            else {
+                continue;
+            };
+            let m = &stored.summary;
+            let key = (
+                m.account,
+                sender_key(&from.address),
+                sender_key(m.list_id.as_deref().unwrap_or_default()),
+            );
+            if let Some(group) = grouped.get_mut(&key) {
+                group.unsubscribe_requested_at = group.unsubscribe_requested_at.max(Some(at));
+            }
+        }
     }
     rows.extend(
         grouped

@@ -1061,7 +1061,15 @@ impl Engine {
             }
         }
         match way {
-            WayOut::OneClick(url) => Ok(self.shared.unsubscribe_http.post_one_click(&url)?),
+            WayOut::OneClick(url) => {
+                self.shared.unsubscribe_http.post_one_click(&url)?;
+                // A local write failure cannot undo the POST. Reporting a
+                // failed request here would invite an accidental resend.
+                if let Err(error) = self.record_unsubscribe(message) {
+                    log::warn!("could not save one-click request time: {error}");
+                }
+                Ok(())
+            }
             WayOut::Mail(mail) => self.unsubscribe_by_mail(message, mail),
             WayOut::Page { unsigned: true, .. } => Err(invalid(
                 "the one-click unsubscribe request has no verified signature",
@@ -1071,6 +1079,15 @@ impl Engine {
             )),
             WayOut::Nothing => Err(invalid("the message does not offer an unsubscribe method")),
         }
+    }
+
+    fn record_unsubscribe(&self, message: MessageId) -> Result<(), Error> {
+        let at = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        if storage.record_unsubscribe(message, at)? {
+            storage.publish(Event::UnsubscribeRequested { message, at });
+        }
+        Ok(())
     }
 
     /// How [`unsubscribe`](Self::unsubscribe) would leave the message's list.

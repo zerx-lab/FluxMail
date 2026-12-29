@@ -2216,6 +2216,11 @@ pub enum Event {
     MessageRecordChanged {
         message: MessageId,
     },
+    /// A one-click request was accepted and its local timestamp saved.
+    UnsubscribeRequested {
+        message: MessageId,
+        at: i64,
+    },
     /// The local follow-up's one-shot reminder was consumed.
     TaskReminder {
         message: MessageId,

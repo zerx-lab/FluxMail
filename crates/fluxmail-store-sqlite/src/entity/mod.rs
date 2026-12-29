@@ -74,5 +74,6 @@ pub mod smime_trust;
 pub mod tag;
 pub mod template;
 pub mod trusted_authority;
+pub mod unsubscribe_request;
 pub mod vacation_reply;
 pub mod vip_sender;

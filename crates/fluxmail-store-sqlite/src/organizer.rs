@@ -89,6 +89,20 @@ pub(crate) fn save(
     })
 }
 
+pub(crate) fn record_unsubscribe(
+    db: &impl ConnectionTrait,
+    message: MessageId,
+    at: i64,
+) -> Result<bool, StorageError> {
+    Ok(exec(
+        db,
+        "INSERT INTO unsubscribe_requests (message_id, requested_at)
+         SELECT id, ? FROM messages WHERE id = ?
+         ON CONFLICT(message_id) DO UPDATE SET requested_at = max(requested_at, excluded.requested_at)",
+        vec![at.into(), message.get().into()],
+    )? != 0)
+}
+
 fn size(row: &QueryResult, name: &str) -> Result<u64, StorageError> {
     u64::try_from(column::<i64>(row, name)?).map_err(StorageError::backend)
 }
@@ -444,6 +458,35 @@ pub(crate) fn page(
     } else {
         "NULL".to_owned()
     };
+    // A newer issue, a different preferred label or a date filter must not
+    // make a submitted request disappear. Start at the sparse log and join
+    // the result only after paging. Never group across accounts or lists.
+    let (history, requested_at) = match request.view {
+        OrganizerView::Subscriptions => (
+            format!(
+                "JOIN mailboxes b ON b.id = m.mailbox_id
+                 LEFT JOIN (
+                     SELECT owner.account_id, {} AS sender_key, {} AS list_key,
+                            max(log.requested_at) AS requested_at
+                     FROM unsubscribe_requests log
+                     CROSS JOIN messages s ON s.id = log.message_id
+                     JOIN mailboxes owner ON owner.id = s.mailbox_id
+                     GROUP BY 1, 2, 3
+                 ) prev ON prev.account_id = b.account_id AND prev.sender_key = {}
+                        AND prev.list_key = {}",
+                key_sql("s.sender_address"),
+                key_sql("s.list_id"),
+                key_sql("m.sender_address"),
+                key_sql("m.list_id")
+            ),
+            "prev.requested_at",
+        ),
+        OrganizerView::Subscription { .. } => (
+            "LEFT JOIN unsubscribe_requests prev ON prev.message_id = m.id".to_owned(),
+            "prev.requested_at",
+        ),
+        _ => (String::new(), "NULL"),
+    };
     values.push((i64::from(request.limit) + 1).into());
     let sql = format!(
         "WITH ranked AS ({ranked}), chosen AS (
@@ -453,10 +496,11 @@ pub(crate) fn page(
          ), slice AS (
            SELECT * FROM chosen {rest} ORDER BY ranking DESC, id DESC LIMIT ?
          )
-         SELECT slice.*, r.record, rem.due, rem.fired, {file} AS file
+         SELECT slice.*, r.record, rem.due, rem.fired, {file} AS file, {requested_at} AS requested_at
          FROM slice JOIN messages m ON m.id = slice.id
          LEFT JOIN message_records r ON r.message_id = slice.id
          LEFT JOIN reply_reminders rem ON rem.message_id = slice.id
+         {history}
          ORDER BY slice.ranking DESC, slice.id DESC"
     );
     let rows = query(db, &sql, values)?;
@@ -495,6 +539,7 @@ pub(crate) fn page(
         page.items.push(OrganizerItem {
             message,
             reminder,
+            unsubscribe_requested_at: column(row, "requested_at")?,
             record: read_record(row)?,
             count: column(row, "volume")?,
             unread: column(row, "unread")?,
@@ -513,6 +558,13 @@ pub(crate) fn hand_over(
     from: MessageId,
     to: MessageId,
 ) -> Result<(), StorageError> {
+    exec(
+        db,
+        "INSERT INTO unsubscribe_requests (message_id, requested_at)
+         SELECT ?, requested_at FROM unsubscribe_requests WHERE message_id = ?
+         ON CONFLICT(message_id) DO UPDATE SET requested_at = max(requested_at, excluded.requested_at)",
+        vec![to.get().into(), from.get().into()],
+    )?;
     let Some(mut source) = record(db, from)?.filter(|r| *r != MessageRecord::default()) else {
         return Ok(());
     };

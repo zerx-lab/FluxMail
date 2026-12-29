@@ -55,7 +55,10 @@ fn organizer_subscriptions_keep_accounts_and_lists_separate_and_page_with_ties()
             letter.list_id = Some(list.to_owned());
             letter.size = if uid == 3 { 0 } else { 10 };
             letter.flags.seen = uid == 1;
-            insert(&mut db, inbox, letter);
+            let id = insert(&mut db, inbox, letter);
+            if who == first && uid == 1 {
+                assert!(db.record_unsubscribe(id, 1550).unwrap());
+            }
         }
     }
     let mut request = query(OrganizerView::Subscriptions);
@@ -67,6 +70,11 @@ fn organizer_subscriptions_keep_accounts_and_lists_separate_and_page_with_ties()
     );
     assert_eq!(page.items.len(), 2);
     assert!(page.items.iter().all(|item| item.message.account == second));
+    assert!(
+        page.items
+            .iter()
+            .all(|item| item.unsubscribe_requested_at.is_none())
+    );
     request.after = Some(page.next.unwrap());
     let tail = db.organizer(&request).unwrap();
     assert_eq!(tail.items.len(), 2);
@@ -74,6 +82,14 @@ fn organizer_subscriptions_keep_accounts_and_lists_separate_and_page_with_ties()
     assert!(tail.items.iter().all(|item| item.message.account == first));
     let news = tail.items.iter().find(|item| item.count == 2).unwrap();
     assert_eq!((news.unread, news.bytes), (1, 20));
+    assert_eq!(news.unsubscribe_requested_at, Some(1550));
+    assert_eq!(
+        tail.items
+            .iter()
+            .filter(|item| item.unsubscribe_requested_at.is_some())
+            .count(),
+        1
+    );
     request.after = None;
     request.text = "NEWS".to_owned();
     request.account = Some(second);
@@ -85,9 +101,62 @@ fn organizer_subscriptions_keep_accounts_and_lists_separate_and_page_with_ties()
     };
     assert!(db.organizer(&request).unwrap().items.is_empty());
     request.account = None;
-    assert_eq!(db.organizer(&request).unwrap().rows, 2);
+    let detail = db.organizer(&request).unwrap();
+    assert_eq!(detail.rows, 2);
+    assert_eq!(detail.items[0].unsubscribe_requested_at, None);
+    assert_eq!(detail.items[1].unsubscribe_requested_at, Some(1550));
     request.text = "%".to_owned();
     assert_eq!(db.organizer(&request).unwrap().rows, 0);
+}
+
+#[test]
+fn organizer_keeps_one_click_history_until_the_source_is_permanently_removed() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    let trash = folder(&mut db, who, MailboxRole::Trash);
+    let issue = |uid, date| {
+        let mut letter = mail(uid, &format!("News {date}"), &[]);
+        letter.date = date;
+        letter.list_id = Some("news".to_owned());
+        letter
+    };
+    let source = insert(&mut db, inbox, issue(1, 10));
+    assert!(db.record_unsubscribe(source, 11).unwrap());
+    let new = insert(&mut db, inbox, issue(2, 15));
+    let mut other = issue(3, 16);
+    other.from.as_mut().unwrap().address = "someone@example.org".to_owned();
+    insert(&mut db, inbox, other);
+    let mut request = query(OrganizerView::Subscriptions);
+    request.dated = Some((15, 17));
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 2);
+    assert_eq!(page.items[0].unsubscribe_requested_at, None);
+    assert_eq!(page.items[1].message.id, new);
+    assert_eq!(page.items[1].unsubscribe_requested_at, Some(11));
+    let held = insert(&mut db, archive, issue(7, 10));
+    assert!(db.record_unsubscribe(held, 9).unwrap());
+    db.move_messages(&[source], archive, true).unwrap();
+    db.relocate_messages(&[Relocation {
+        id: source,
+        mailbox: archive,
+        uid: Some(7),
+        remote_id: None,
+    }])
+    .unwrap();
+    assert!(!db.record_unsubscribe(source, 20).unwrap());
+    db.move_messages(&[held], trash, true).unwrap();
+    assert_eq!(
+        db.organizer(&request).unwrap().items[1].unsubscribe_requested_at,
+        Some(11)
+    );
+    db.delete_messages(&[held]).unwrap();
+    assert_eq!(
+        db.organizer(&request).unwrap().items[1].unsubscribe_requested_at,
+        None
+    );
+    assert!(!db.record_unsubscribe(held, 22).unwrap());
 }
 
 #[test]

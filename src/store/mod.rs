@@ -930,9 +930,9 @@ impl Store {
                 self.reply_reminders.set(reminders);
                 self.mail_changed();
             }),
-            Event::FollowUpNeeded { .. } | Event::MessageRecordChanged { .. } => {
-                self.mail_changed()
-            }
+            Event::FollowUpNeeded { .. }
+            | Event::MessageRecordChanged { .. }
+            | Event::UnsubscribeRequested { .. } => self.mail_changed(),
             Event::TaskReminder {
                 message,
                 subject,
