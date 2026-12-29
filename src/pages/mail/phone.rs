@@ -31,6 +31,7 @@ enum Place {
     Mail,
     Contacts,
     Attachments,
+    Calendar,
     Settings,
 }
 
@@ -46,6 +47,8 @@ fn place(nav: Nav, book: Book) -> Place {
         Place::Settings
     } else if nav.attachment_page_open() {
         Place::Attachments
+    } else if nav.calendar_page_open() {
+        Place::Calendar
     } else if book.open.get() {
         Place::Contacts
     } else {
@@ -66,7 +69,10 @@ fn pushed(nav: Nav, book: Book, place: Place) -> Vec<Pushed> {
             .filter(|page| match page {
                 MobileOver::ContactDetail => place == Place::Contacts,
                 MobileOver::SettingsSection | MobileOver::Extension(_) => true,
-                MobileOver::Contacts | MobileOver::Attachments | MobileOver::Settings => false,
+                MobileOver::Contacts
+                | MobileOver::Attachments
+                | MobileOver::Calendar
+                | MobileOver::Settings => false,
             })
             .map(Pushed::Page),
     );
@@ -80,12 +86,14 @@ fn go(nav: Nav, book: Book, to: Place) {
             batch(|| {
                 nav.close_settings_page();
                 nav.close_attachment_page();
+                nav.close_calendar_page();
                 nav.close_extension_page();
                 book.close();
             });
         }),
         Place::Contacts => open_contacts(nav, |_| {}),
         Place::Attachments => nav.activate(Tab::Attachments),
+        Place::Calendar => nav.activate(Tab::Calendar),
         Place::Settings => nav.open_settings_home(),
     }
 }
@@ -174,6 +182,10 @@ fn place_screen(nav: Nav, extensions: Extensions, place: Place) -> Option<AnyEle
         Place::Mail => return None,
         Place::Contacts => ("contacts.title", contacts_surface().into_element()),
         Place::Attachments => ("attachments.title", mobile_attachments(nav).into_element()),
+        Place::Calendar => (
+            "calendar.title",
+            crate::pages::calendar::calendar_surface().into_element(),
+        ),
         Place::Settings => (
             "settings.title",
             ui::reading_column(settings_home(nav, extensions)).into_element(),
@@ -310,6 +322,13 @@ fn places_bar(
             glyph: Icon::Paperclip,
             symbols: ("paperclip", "paperclip"),
             label: "compose.attachments",
+            count: None,
+        },
+        phone::Place {
+            value: Place::Calendar,
+            glyph: Icon::Calendar,
+            symbols: ("calendar", "calendar"),
+            label: "calendar.title",
             count: None,
         },
         phone::Place {

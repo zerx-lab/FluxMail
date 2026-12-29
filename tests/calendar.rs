@@ -2547,6 +2547,44 @@ fn calendar_file_preview_can_be_cancelled_and_a_second_import_keeps_the_original
 }
 
 #[test]
+fn search_combines_attendees_and_place_and_reveals_the_right_month() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = database(dir.path());
+        let calendar = personal(&mut db);
+        for (index, title) in ["Design", "Planning"].into_iter().enumerate() {
+            let mut event = hour_long(calendar, title, 24 * 36 + 9 + i64::try_from(index).unwrap());
+            event.location = Some("Room 4".to_owned());
+            if index == 0 {
+                event
+                    .attendees
+                    .push(person("dev@example.org", ParticipationStatus::Accepted));
+            }
+            db.insert_calendar_event(&event).unwrap();
+        }
+    }
+    let mut app = open(dir.path());
+    app.press_key("mod+f").unwrap();
+    app.wait_for("label:Search visible calendars").unwrap();
+    app.type_text("label:Search visible calendars", "room dev@")
+        .unwrap();
+    app.wait_for("1 event").unwrap();
+    app.press("role:button[Search next year]").unwrap();
+    app.wait_for("No matches this year. Try another year or a different search.")
+        .unwrap();
+    app.press("role:button[Search previous year]").unwrap();
+    app.wait_for("1 event").unwrap();
+    app.press("role:button[/^Show “Design” in calendar/]")
+        .unwrap();
+    app.wait_for("February 2030").unwrap();
+    app.press("role:button[Find events]").unwrap();
+    app.wait_for("role:button[/^Planning · /]").unwrap();
+    app.press("role:button[/^Planning · /]").unwrap();
+    app.wait_for("text:Edit event").unwrap();
+    app.wait_for("label:Title").unwrap();
+}
+
+#[test]
 fn biweekly_meetings_validate_the_count_and_keep_it_through_a_series_edit() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());

@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use fluxmail_proto::{
     CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
-    CalendarOccurrence, EventReminder, EventTime, EventZone, ParticipationStatus,
+    CalendarOccurrence, EventReminder, EventTime, EventZone, MessageId, ParticipationStatus,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -36,6 +36,7 @@ pub(super) enum Edit {
     New {
         when: When,
         title: String,
+        message: Option<MessageId>,
         calendar: Option<CalendarId>,
         failed: Option<Message>,
     },
@@ -378,6 +379,7 @@ pub(super) fn new_event(
     let edit = Edit::New {
         when,
         title: title.clone(),
+        message: None,
         calendar,
         failed: None,
     };
@@ -808,7 +810,10 @@ impl Fields {
                 Reminder::Kept => event.map(|e| e.reminders.clone()).unwrap_or_default(),
             },
             attendees: event.map(|e| e.attendees.clone()).unwrap_or_default(),
-            message: event.and_then(|e| e.message),
+            message: match edit {
+                Edit::New { message, .. } => *message,
+                Edit::Event { event, .. } => event.message,
+            },
         })
     }
 }
@@ -963,6 +968,7 @@ pub(super) fn conflicts(
 }
 
 fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
+    ui::defer_form_sync();
     let store = planner.store;
     let owner = Owner::current();
     let first_calendar = planner.usual_calendar();
@@ -1274,6 +1280,16 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let kept_repeat = series_base.repeat == Repeat::Kept;
     let content = ui::dialog_body()
         .gap_4()
+        .child(
+            matches!(
+                edit.as_ref(),
+                Edit::New {
+                    message: Some(_),
+                    ..
+                }
+            )
+            .then(|| ui::note(tr("calendar.from_mail.hint"))),
+        )
         .child(
             ui::text_field("calendar.field.title", title)
                 .placeholder("calendar.field.title_placeholder")

@@ -27,6 +27,7 @@ fn welcome_content(nav: Nav, animate: bool) -> impl IntoElement {
         .child(extensions.render_slot(SlotId::WelcomeActions))
         .child((!is_desktop()).then(super::contacts::mobile_button))
         .child((!is_desktop()).then(|| super::mobile_attachment_button(nav)))
+        .child((!is_desktop()).then(|| super::mobile_calendar_button(nav)))
         .child(
             ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
                 .self_center()

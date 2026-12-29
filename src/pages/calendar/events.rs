@@ -157,6 +157,7 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         })
     };
     let edited = Rc::clone(event);
+    let linked = Rc::clone(event);
     let (calendar, id) = (event.calendar, event.event);
     let items = view()
         .child(ui::menu_item(
@@ -167,6 +168,11 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
                 planner.open(Rc::clone(&edited));
             },
         ))
+        .child(event.message.map(|message| {
+            ui::menu_item(Some(Icon::MailOpen), tr("calendar.open_mail"), move || {
+                moves::open_mail(planner, message, &linked)
+            })
+        }))
         .child(super::files::can_save().then(|| {
             ui::menu_item(
                 Some(Icon::Download),

@@ -188,6 +188,7 @@ pub(crate) fn open_contacts(nav: Nav, then: impl FnOnce(Book) + 'static) {
                 nav.close_settings_page();
                 nav.close_extension_page();
                 nav.close_attachment_page();
+                nav.close_calendar_page();
                 book.open.set(true);
             }
             then(book);

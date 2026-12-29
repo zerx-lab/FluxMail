@@ -677,6 +677,7 @@ pub(crate) struct Nav {
     mail_target: Signal<MailTarget>,
     attachment_account: Signal<Option<AccountId>>,
     attachment_page: Signal<bool>,
+    calendar_page: Signal<bool>,
     pub(crate) attachment_selecting: Signal<bool>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
@@ -722,6 +723,7 @@ impl Nav {
             mail_target: signal(MailTarget::Unified(Mailbox::Inbox)),
             attachment_account: signal(None),
             attachment_page: signal(false),
+            calendar_page: signal(false),
             attachment_selecting: signal(false),
             mail_sidebar_open: signal(true),
             // One column at a time: the app opens on the unified inbox's
@@ -800,6 +802,33 @@ impl Nav {
 
     pub(crate) fn attachment_page_open(self) -> bool {
         self.attachment_page.get()
+    }
+
+    pub(crate) fn calendar_page_open(self) -> bool {
+        self.calendar_page.get()
+    }
+
+    pub(crate) fn close_calendar_page(self) {
+        self.calendar_page.set(false);
+    }
+
+    /// A new event must wait for the person to agree to leave unsaved settings.
+    pub(crate) fn show_calendar(self, then: impl FnOnce() + 'static) {
+        if is_desktop() {
+            self.activate(Tab::Calendar);
+            then();
+        } else {
+            self.leave_settings_page(move || {
+                batch(|| {
+                    self.open_over_page();
+                    self.settings_page.set(SettingsPage::Closed);
+                    self.close_extension_page();
+                    self.close_attachment_page();
+                    self.calendar_page.set(true);
+                    then();
+                })
+            });
+        }
     }
 
     pub(crate) fn close_attachment_page(self) {
@@ -1150,11 +1179,13 @@ impl Nav {
     pub(crate) fn activate(self, tab: Tab) {
         if !is_desktop() {
             match tab {
+                Tab::Calendar => self.show_calendar(|| {}),
                 Tab::Attachments => self.leave_settings_page(move || {
                     batch(|| {
                         self.open_over_page();
                         self.settings_page.set(SettingsPage::Closed);
                         self.extension_page.set(None);
+                        self.close_calendar_page();
                         if !self.attachment_page.get_untracked() {
                             self.inherit_attachment_account();
                             self.attachment_page.set(true);

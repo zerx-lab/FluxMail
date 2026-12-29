@@ -34,6 +34,7 @@ pub(super) fn navigator(planner: Planner) -> impl IntoElement {
     let go = move |date: Date| {
         batch(|| {
             planner.go_to(date);
+            planner.browsing.set(false);
             month.set(date.first_of_month());
         });
     };
@@ -73,7 +74,10 @@ pub(super) fn navigator(planner: Planner) -> impl IntoElement {
                 month = model::month_title(month.get())
             )
         },
-        move || planner.show(Period::Month, month.get_untracked()),
+        move || {
+            planner.show(Period::Month, month.get_untracked());
+            planner.browsing.set(false);
+        },
         move |steps| month.update(|month| *month = model::add_months(*month, steps)),
         year::weekdays(),
         stepping(

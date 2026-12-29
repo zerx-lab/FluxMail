@@ -51,7 +51,7 @@ pub(crate) use accounts::accounts_settings_surface;
 pub(crate) use add_account::add_account_dialog;
 pub(crate) use appearance::appearance_settings_surface;
 use attachments::attachment_center;
-pub(crate) use calendar::open_calendar;
+pub(crate) use calendar::{calendar_dialogs, open_calendar, provide_planner};
 pub(crate) use command_keys::mobile_commands;
 pub(crate) use compose::{
     compose_standalone, edit_draft, edit_outgoing, ensure_compose_cache, mobile_compose_dialog,
@@ -87,6 +87,12 @@ fn mobile_attachment_button(nav: Nav) -> impl IntoElement {
     ui::icon_label_button(Variant::Ghost, Icon::Paperclip, tr("attachments.title"))
         .justify_start()
         .on_press(move || nav.activate(Tab::Attachments))
+}
+
+fn mobile_calendar_button(nav: Nav) -> impl IntoElement {
+    ui::icon_label_button(Variant::Ghost, Icon::Calendar, tr("calendar.title"))
+        .justify_start()
+        .on_press(move || nav.activate(Tab::Calendar))
 }
 
 /// Mobile and standalone layouts have no account rail. Keep the picker

@@ -246,6 +246,38 @@ fn a_custom_workflow_survives_restart_and_can_be_edited_and_run() -> Result<(), 
 }
 
 #[test]
+fn a_message_becomes_a_private_local_event_with_a_link_back() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    open_reader(&mut app, "Alpha report").unwrap();
+    app.press("role:menuitem[Create event from message…]")
+        .unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.press("role:button[Save event]").unwrap();
+    app.wait_for_gone("role:button[Save event]", GONE).unwrap();
+    app.press("role:tab[Agenda]").unwrap();
+    app.wait_for("role:button[/, Alpha report, Personal, /]")
+        .unwrap();
+    app.press("role:button[/, Alpha report, Personal, /]")
+        .unwrap();
+    app.press("role:button[Open message]").unwrap();
+    app.wait_for("text:Body of Alpha report.").unwrap();
+    app.wait_for("role:tab[Alpha report]").unwrap();
+    drop(app);
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let events = db.calendar_events(i64::MIN, i64::MAX).unwrap();
+    let event = events.first().unwrap();
+    assert_eq!(event.summary, "Alpha report");
+    assert!(event.description.is_none() && event.attendees.is_empty());
+    db.delete_messages(&[event.message.unwrap()]).unwrap();
+    let detached = db.calendar_event(event.id).unwrap().unwrap();
+    assert_eq!(detached.message, None);
+    assert_eq!(detached.summary, "Alpha report");
+}
+
+#[test]
 fn missed_task_reminder_opens_the_message_and_does_not_repeat_after_restart() {
     use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();

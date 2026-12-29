@@ -11,18 +11,20 @@ mod files;
 mod hours;
 mod layout;
 mod manage;
+mod mobile;
 mod model;
 mod month;
 mod moves;
 mod navigator;
 mod peek;
+mod search;
 mod year;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use fluxmail_proto::{
     AccountId, Calendar, CalendarEventId, CalendarId, CalendarKind, CalendarOccurrence, KeywordHue,
-    ParticipationStatus,
+    MessageId, ParticipationStatus,
 };
 use jiff::civil::Date;
 use nsh_base::{ContextMenuElement, ContextMenuEvents, MenuElement, MenuEvent};
@@ -83,6 +85,9 @@ pub(crate) struct Planner {
     store: Store,
     preferences: Preferences,
     period: Memo<Period>,
+    /// The phone opens on the agenda, independently of the wide layout.
+    phone_period: Signal<Period>,
+    browsing: Signal<bool>,
     anchor: Signal<Date>,
     today: Signal<Date>,
     /// The present minute of the day.
@@ -96,9 +101,10 @@ pub(crate) struct Planner {
     /// The event the last Undo is about, and which offer that is.
     undoes: Stored<Option<(CalendarEventId, u64)>>,
     /// A new event was asked for before the calendars came.
-    awaiting: Stored<bool>,
+    awaiting: Stored<Option<Creation>>,
     editor: Signal<Option<Rc<Edit>>>,
     calendar_editor: Signal<Option<Rc<EditCalendar>>>,
+    searching: Signal<bool>,
     /// New events a save refused while a dialog was open: their forms open
     /// as it closes.
     refused: Stored<Vec<Edit>>,
@@ -129,10 +135,19 @@ pub(crate) fn provide_planner() -> Planner {
         let preferences = use_preferences();
         let today = signal(model::today());
         let minute = signal(0);
+        let phone_period = signal(Period::Agenda);
         let planner = Planner {
             store: use_store(),
             preferences,
-            period: computed(move || preferences.calendar().period),
+            period: computed(move || {
+                if ui::is_cramped() {
+                    phone_period.get()
+                } else {
+                    preferences.calendar().period
+                }
+            }),
+            phone_period,
+            browsing: signal(false),
             anchor: signal(today.get_untracked()),
             today,
             minute,
@@ -140,9 +155,10 @@ pub(crate) fn provide_planner() -> Planner {
             calendars: signal(Rc::new(Vec::new())),
             addresses: signal(Rc::new(Vec::new())),
             undoes: stored(None),
-            awaiting: stored(false),
+            awaiting: stored(None),
             editor: signal(None),
             calendar_editor: signal(None),
+            searching: signal(false),
             refused: stored(Vec::new()),
             opening: signal(0),
             peeks: Peeks::new(),
@@ -205,7 +221,15 @@ impl Planner {
 
     /// A dialog of the calendar is open (tracked).
     fn editing(self) -> bool {
-        self.editor.with(Option::is_some) || self.calendar_editor.with(Option::is_some)
+        self.browsing.get()
+            || self.searching.get()
+            || self.editor.with(Option::is_some)
+            || self.calendar_editor.with(Option::is_some)
+    }
+
+    fn find(self) {
+        self.put_away();
+        self.searching.set(true);
     }
 
     /// How the calendar shows (tracked).
@@ -220,11 +244,16 @@ impl Planner {
     }
 
     fn set_period(self, period: Period) {
+        let period = mobile::period(period);
         if self.period.get_untracked() == period {
             self.put_away();
         } else {
             self.put_away_with_days();
-            self.change_look(|look| look.period = period);
+            if ui::is_cramped() {
+                self.phone_period.set(period);
+            } else {
+                self.change_look(|look| look.period = period);
+            }
         }
     }
 
@@ -423,16 +452,35 @@ impl Planner {
     /// day meant by the period shown. It opens once there are calendars to
     /// choose from.
     pub(crate) fn create(self) {
+        self.begin(Creation::Blank);
+    }
+
+    fn begin(self, creation: Creation) {
         if self
             .calendars
             .with_untracked(|calendars| calendars.is_empty())
         {
-            self.awaiting.replace(true);
+            self.awaiting.replace(Some(creation));
             return;
         }
         // Another tab may have been in front since the clock was last read.
         self.tick();
         let today = self.today.get_untracked();
+        let (message, title) = match creation {
+            Creation::Blank => (None, String::new()),
+            Creation::FromMail(id, subject) => {
+                self.go_to(today);
+                (
+                    Some(id),
+                    subject
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect(),
+                )
+            }
+        };
         let anchor = self.anchor.get_untracked();
         let date = if self.period.get_untracked().holds(anchor, today) {
             today
@@ -442,7 +490,8 @@ impl Planner {
         if let Some(when) = self.usual_hour(date) {
             self.edit(Edit::New {
                 when,
-                title: String::new(),
+                title,
+                message,
                 calendar: None,
                 failed: None,
             });
@@ -516,7 +565,11 @@ impl Planner {
 
     /// The calendar is in front with nothing over it (tracked).
     fn in_front(self, nav: Nav) -> bool {
-        nav.active() == Tab::Calendar
+        (nav.active() == Tab::Calendar
+            || (nav.calendar_page_open()
+                && !nav.settings_page_open()
+                && nav.extension_page().is_none()
+                && nav.standalone_page().is_none()))
             && !self.editing()
             && self.menus.get() == 0
             && !nav.palette_open()
@@ -570,21 +623,45 @@ impl Planner {
     }
 }
 
-/// Shows the calendar's tab (desktops), then runs `then`.
-pub(crate) fn open_calendar(nav: Nav, then: impl FnOnce(Planner)) {
+enum Creation {
+    Blank,
+    FromMail(MessageId, String),
+}
+
+/// Offered only in a shell that hosts the calendar. No mail body, addresses
+/// or recipients are copied into the new local event.
+pub(super) fn from_mail() -> Option<impl Fn(MessageId, String) + Copy + 'static> {
+    let planner = use_context::<Planner>()?;
+    let nav = ensure_nav();
+    Some(move |id, subject| {
+        nav.show_calendar(move || planner.begin(Creation::FromMail(id, subject)))
+    })
+}
+
+/// Shows the calendar, then runs `then` if navigation was accepted.
+pub(crate) fn open_calendar(nav: Nav, then: impl FnOnce(Planner) + 'static) {
     let planner = provide_planner();
-    nav.activate(Tab::Calendar);
-    then(planner);
+    nav.show_calendar(move || then(planner));
 }
 
 /// The dialogs of the calendar, held by the workbench so another tab coming
 /// to the front never drops a draft.
-pub(crate) fn calendar_dialogs() -> [AnyElement; 2] {
+pub(crate) fn calendar_dialogs() -> [AnyElement; 4] {
     let planner = provide_planner();
     effect(move || planner.reopen_refused());
     [
         editor::overlay(planner).into_element(),
         manage::overlay(planner).into_element(),
+        when(
+            move || planner.searching.get(),
+            move || search::dialog(planner),
+        )
+        .into_element(),
+        when(
+            move || planner.browsing.get() && planner.calendar_editor.with(Option::is_none),
+            move || mobile::browse(planner),
+        )
+        .into_element(),
     ]
 }
 
@@ -597,7 +674,7 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     // A card belongs to what is on screen, which goes with the tab.
     cleanup(move || {
         peek::leave(planner);
-        let _ = planner.awaiting.try_with(|awaiting| *awaiting = false);
+        let _ = planner.awaiting.try_with(|awaiting| *awaiting = None);
     });
 
     let calendars = resource(
@@ -607,8 +684,8 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     effect(move || {
         if let Some(calendars) = calendars.get() {
             planner.calendars.set(Rc::new(calendars));
-            if planner.awaiting.replace(false) {
-                untracked(|| planner.create());
+            if let Some(creation) = planner.awaiting.replace(None) {
+                untracked(|| planner.begin(creation));
             }
         }
     });
@@ -701,25 +778,32 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
                 .min_h(px(0.0))
             })
         }));
-    ui::nav_columns(
-        manage::sidebar(planner),
-        view()
-            .flex_1()
-            .min_h(px(0.0))
-            .on_touch(move |touch: &TouchEvent| {
-                if touch.phase == TouchPhase::Start {
-                    planner.pressing();
-                }
-            })
-            .child(toolbar(planner))
-            .child(
-                stepping(planner.stepped, body)
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_hidden(),
-            )
-            .child(peek::overlay(planner, schedule)),
-    )
+    let compact = untracked(ui::is_cramped);
+    let main = view()
+        .flex_1()
+        .min_h(px(0.0))
+        .on_touch(move |touch: &TouchEvent| {
+            if touch.phase == TouchPhase::Start {
+                planner.pressing();
+            }
+        })
+        .child(if compact {
+            mobile::toolbar(planner).into_element()
+        } else {
+            toolbar(planner).into_element()
+        })
+        .child(
+            stepping(planner.stepped, body)
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden(),
+        )
+        .child(peek::overlay(planner, schedule));
+    if compact {
+        main.into_element()
+    } else {
+        ui::nav_columns(manage::sidebar(planner), main).into_element()
+    }
 }
 
 /// `body` sliding in a little from where a step came from: a side, or for
@@ -836,6 +920,10 @@ fn toolbar(planner: Planner) -> impl IntoElement {
                     )
                 }),
             )
+            .child(
+                ui::keyed_icon_button(Icon::Search, "calendar.find", "mod+f")
+                    .on_press(move || planner.find()),
+            )
             .child(look_menu(planner))
             .child(
                 when(compact, move || {
@@ -886,13 +974,18 @@ fn period_menu(planner: Planner) -> impl IntoElement {
                 )
             },
         )))
-        .children(PERIODS.into_iter().map(move |(period, name, _)| {
-            ui::check_menu_item(
-                tr(name),
-                move || planner.period.get() == period,
-                move || planner.set_period(period),
-            )
-        }))
+        .children(
+            PERIODS
+                .into_iter()
+                .filter(|(period, _, _)| mobile::period(*period) == *period)
+                .map(move |(period, name, _)| {
+                    ui::check_menu_item(
+                        tr(name),
+                        move || planner.period.get() == period,
+                        move || planner.set_period(period),
+                    )
+                }),
+        )
 }
 
 /// What the days show beside their events.
@@ -944,7 +1037,11 @@ fn bind_keys(planner: Planner) {
         }
         on_key_with("t", once, move |_| planner.show_today());
         on_key_with("n", once, move |_| planner.create());
+        on_key_with("mod+f", once, move |_| planner.find());
         for (period, _, key) in PERIODS {
+            if mobile::period(period) != period {
+                continue;
+            }
             on_key_with(key, once, move |_| planner.set_period(period));
         }
     });

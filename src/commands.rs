@@ -523,6 +523,7 @@ impl Command {
             Command::SearchMail => UiLabel::Key("mail.search_label"),
             Command::SyncMail => UiLabel::Key("mail.refresh"),
             Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
+            Command::Calendar if !is_desktop() => UiLabel::Key("calendar.open_local"),
             Command::Calendar => UiLabel::Key("calendar.title"),
             Command::NewEvent => UiLabel::Key("calendar.new_event"),
             Command::Contacts => UiLabel::Key("contacts.title"),
@@ -611,15 +612,10 @@ impl Command {
     }
 
     /// Whether the command exists on this target at all, whatever is shown:
-    /// the calendar, and closing a pane, a tab or the window, belong to the
-    /// desktops.
+    /// closing a pane, a tab or the window belongs to the desktops.
     pub(crate) fn available_on_target(self) -> bool {
         match self {
-            Command::Calendar
-            | Command::NewEvent
-            | Command::ClosePane
-            | Command::CloseTab
-            | Command::CloseWindow => is_desktop(),
+            Command::ClosePane | Command::CloseTab | Command::CloseWindow => is_desktop(),
             _ => true,
         }
     }
@@ -639,7 +635,6 @@ impl Command {
             }
         }
         match self {
-            Command::Calendar | Command::NewEvent => is_desktop(),
             // Phones and tablets have neither tabs nor a window of the app's.
             Command::ClosePane => is_desktop() && cx.panes.closable(),
             Command::CloseTab => is_desktop() && cx.nav.active().closable_with(cx.extensions),

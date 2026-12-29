@@ -255,6 +255,9 @@ fn app_shell(
     pages::provide_label_dialogs();
     pages::provide_record_dialogs();
     pages::provide_workflows();
+    if !is_desktop() {
+        pages::provide_planner();
+    }
     let extensions = Extensions::new();
     provide_context(extensions);
     if let Some(setup) = setup_extensions {
@@ -299,6 +302,12 @@ fn app_shell(
             .child((!is_desktop()).then(pages::over_pages))
             .child(pages::standalone_mail_pages())
             .child((!is_desktop()).then(pages::mobile_compose_dialog))
+            .children(
+                (!is_desktop())
+                    .then(pages::calendar_dialogs)
+                    .into_iter()
+                    .flatten(),
+            )
             .child(pages::contact_editor_overlay())
             .child(pages::label_dialogs())
             .child(pages::record_dialog())

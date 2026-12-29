@@ -95,8 +95,8 @@ pub(crate) fn card_popover(
         .popup_windows(move || material.popup_windows())
         .popup_style(move |s: StyleRefinement| {
             let s = s
-                .w(CARD_WIDTH)
-                .max_h(CARD_HEIGHT)
+                .w(move || px((window().width.0 - 24.0).clamp(0.0, CARD_WIDTH.0)))
+                .max_h(move || px((window().height.0 - 24.0).clamp(0.0, CARD_HEIGHT.0)))
                 .overflow_hidden()
                 .rounded(surface_radius)
                 .border_curve(BorderCurve::Continuous)

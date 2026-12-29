@@ -381,6 +381,7 @@ fn save_draft(planner: Planner) {
             planner.reopen(Edit::New {
                 when,
                 title,
+                message: None,
                 calendar,
                 failed: Some(error),
             });
@@ -497,6 +498,7 @@ fn quick_form(planner: Planner) -> impl IntoElement {
                     };
                     let edit = Edit::New {
                         when,
+                        message: None,
                         title: peeks.title.get_untracked(),
                         calendar: peeks.calendar.get_untracked(),
                         failed: None,
@@ -627,11 +629,11 @@ fn card_contents(
     let actions = view()
         .flex_row()
         .gap_0p5()
-        .child(occurrence.message.filter(|_| !own).map(|message| {
+        .child(occurrence.message.map(|message| {
             let occurrence = Rc::clone(&occurrence);
-            ui::card_action(Icon::MailOpen, "calendar.open_mail", None)
-                .element_ref(&first)
-                .on_press(move || moves::open_mail(planner, message, &occurrence))
+            let open = ui::card_action(Icon::MailOpen, "calendar.open_mail", None);
+            let open = if own { open } else { open.element_ref(&first) };
+            open.on_press(move || moves::open_mail(planner, message, &occurrence))
         }))
         .child(own.then(|| {
             ui::card_action(Icon::Pencil, "calendar.edit_event", Some("e"))

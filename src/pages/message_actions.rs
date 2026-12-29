@@ -249,6 +249,21 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
         ))
         .child(focused_item(store, &targets))
         .child(super::workflows::menu(store, Rc::clone(&targets)))
+        .child(super::calendar::from_mail().map(|create| {
+            let single = Rc::clone(&targets);
+            let selected = Rc::clone(&targets);
+            when(
+                move || single().len() == 1,
+                move || {
+                    let selected = Rc::clone(&selected);
+                    ui::menu_item(Some(Icon::Calendar), tr("calendar.from_mail"), move || {
+                        if let [message] = selected().as_slice() {
+                            create(message.id, message.subject.clone());
+                        }
+                    })
+                },
+            )
+        }))
         .child(super::records::actions(record_targets))
         .child(ui::menu_separator())
         .child(ui::submenu(

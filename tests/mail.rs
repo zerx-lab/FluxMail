@@ -1485,6 +1485,42 @@ mod over_page_regressions {
     }
 
     #[test]
+    fn phone_calendar_search_and_back_keep_the_mail_list_available() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        app.set_viewport(Size::new(px(360.0), px(640.0)))?;
+        app.press("role:tab[Calendar]")?;
+        app.wait_for("Nothing planned")?;
+        let new = bounds(app.screen(), "role:button[New event]");
+        if new.right() > px(360.0) {
+            return Err(format!("New event extends beyond the phone: {new:?}"));
+        }
+        app.press("role:button[New event]")?;
+        app.type_text("label:Title", "Meet the team")?;
+        app.press("role:button[Save event]")?;
+        app.wait_for("role:button[/Meet the team, Personal/]")?;
+        app.press("role:button[Find events]")?;
+        app.type_text("label:Search visible calendars", "TEAM")?;
+        app.wait_for("role:button[/^Meet the team · /]")?;
+        app.back()?;
+        app.wait_for_gone("label:Search visible calendars", GONE)?;
+        app.press("role:button[Date and calendars]")?;
+        app.wait_for("role:switch[Personal]")?;
+        app.back()?;
+        app.wait_for_gone("role:switch[Personal]", GONE)?;
+        app.back()?;
+        app.wait_for(LIST)?;
+        app.wait_for_gone("role:button[Find events]", GONE)?;
+        app.press("role:tab[Calendar]")?;
+        app.wait_for("role:button[/Meet the team, Personal/]")?;
+        app.press("role:tab[Attachments]")?;
+        app.wait_for("id:attachment-center")?;
+        app.back()?;
+        app.wait_for(LIST)?;
+        Ok(())
+    }
+
+    #[test]
     fn android_back_returns_to_the_mail_from_any_tab_at_once() {
         let dir = tempdir().unwrap();
         let mut app = phone_with_mail(dir.path()).unwrap();
