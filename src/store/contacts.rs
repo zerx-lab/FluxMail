@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use fluxmail_proto::{
     AccountId, Bytes, Command, Contact, ContactFields, ContactGroup, ContactId, ContactPage,
-    ContactPageRequest, ContactScope, ContactSort, ContactSummary, Query, Response,
+    ContactPageRequest, ContactScope, ContactSort, ContactSummary, ContactTeam, Query, Response,
 };
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,13 @@ impl Store {
         match self.request(Query::Contact { id }).await? {
             Response::Contact(card) => Ok(card),
             _ => Err(Message::Internal("expected contact".to_owned())),
+        }
+    }
+
+    pub(crate) async fn contact_teams(self) -> Result<Vec<ContactTeam>, Message> {
+        match self.request(Query::ContactTeams).await? {
+            Response::ContactTeams(teams) => Ok(teams),
+            _ => Err(Message::Internal("expected contact teams".to_owned())),
         }
     }
 

@@ -437,6 +437,7 @@ pub(super) fn controls(
     let can_act = move || {
         (!is_desktop() || nav.active() == Tab::Contacts)
             && !nav.modal_owns_keyboard()
+            && !book.team_open.get_untracked()
             && !book.editing()
             && !selection.picking_group.get_untracked()
             && addressing.with_untracked(Option::is_none)
@@ -650,7 +651,10 @@ pub(super) fn controls(
             // made again whenever what covered the page has closed.
             .child(when(
                 move || {
-                    !nav.modal_owns_keyboard() && !book.editing() && nav.standalone_page().is_none()
+                    !nav.modal_owns_keyboard()
+                        && !book.team_open.get()
+                        && !book.editing()
+                        && nav.standalone_page().is_none()
                 },
                 move || {
                     on_back_press(move || {

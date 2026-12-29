@@ -422,6 +422,85 @@ fn a_department_edit_can_be_canceled_saved_searched_and_cleared() -> Result<(), 
 }
 
 #[test]
+fn colleagues_directory_filters_departments_and_job_titles_before_selection() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    colleagues(dir.path());
+    let mut app = open(dir.path(), false);
+    app.wait_for("Ada private")?;
+    app.press("id:pane-sidebar >> role:button[Find colleagues]")?;
+    app.wait_for("role:button[Acme · Research]")?;
+    app.type_text("label:Organization or department", "Acme research")?;
+    app.type_text("label:Job title contains", "lead")?;
+    app.press_key("enter")?;
+    app.wait_for("On this device · Acme · Research · lead")?;
+    app.wait_for("Lead · Research · Acme")?;
+    app.wait_for_gone("role:button[Bea bea@example.org]", GONE)?;
+    app.wait_for_gone("role:button[Dee dee@example.org]", GONE)?;
+    app.press("role:button[Select contacts]")?;
+    app.press_key("Meta+a")?;
+    app.wait_for("text:1 selected")?;
+    app.press("role:button[Change filters…]")?;
+    app.wait_for("role:button[Acme · All departments]")?;
+    app.press("role:button[Acme · All departments]")?;
+    app.wait_for_gone("text:1 selected", GONE)?;
+    app.wait_for("role:button[Cal cal@example.org]")?;
+    app.press("role:button[Clear filters]")?;
+    app.wait_for("role:button[Dee dee@example.org]")
+}
+
+fn colleagues(dir: &Path) {
+    save(
+        dir,
+        [
+            ("Ada", "Acme", "Research", "Lead"),
+            ("Bea", "Acme", "Research", "Analyst"),
+            ("Cal", "Acme", "Accounts", "Lead"),
+            ("Dee", "Other", "Research", "Lead"),
+        ]
+        .into_iter()
+        .map(|(name, org, department, title)| ContactFields {
+            name: name.into(),
+            organization: org.into(),
+            department: Some(department.into()),
+            title: title.into(),
+            notes: format!("{name} private"),
+            emails: vec![ContactEmail {
+                address: format!("{}@example.org", name.to_lowercase()),
+                label: None,
+            }],
+            ..Default::default()
+        }),
+    );
+}
+
+#[test]
+fn phone_colleagues_directory_cancels_and_opens_only_the_selected_department() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    colleagues(dir.path());
+    let mut app = open(dir.path(), true);
+    let ada = "role:button[Ada ada@example.org]";
+    app.wait_for(ada)?;
+    app.press("role:button[Address books]")?;
+    app.press("role:menuitemradio[Find colleagues]")?;
+    app.wait_for("role:button[Acme · Accounts]")?;
+    app.back()?;
+    app.wait_for_gone("label:Organization or department", GONE)?;
+    app.wait_for(ada)?;
+    app.press("role:button[Address books]")?;
+    app.press("role:menuitemradio[Find colleagues]")?;
+    app.wait_for("role:button[Acme · Accounts]")?;
+    app.press("role:button[Acme · Accounts]")?;
+    app.wait_for("role:button[Change filters…]")?;
+    app.wait_for_gone(ada, GONE)?;
+    app.press("role:button[Cal cal@example.org]")?;
+    app.wait_for("Cal private")?;
+    app.back()?;
+    app.wait_for("On this device · Acme · Accounts")
+}
+
+#[test]
 fn saving_reveals_a_collapsed_invalid_birthday_without_losing_the_edit() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path(), false);
