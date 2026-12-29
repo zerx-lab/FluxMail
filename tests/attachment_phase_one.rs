@@ -122,9 +122,13 @@ fn seed(dir: &Path, address: &str, sender: bool, files: &[(&str, &str)]) {
 }
 
 fn start(dir: &Path, phone: bool) -> Headless {
+    start_at(dir, phone, 1_893_456_000)
+}
+
+fn start_at(dir: &Path, phone: bool, now: u64) -> Headless {
     let mut cfg = EngineConfig::new(nsh_app_fluxmail::test_root());
     cfg.data_dir = Some(dir.to_owned());
-    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(1_893_456_000));
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(now));
     cfg.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
     if phone {
         cfg.environment.os = Os::Android;
@@ -795,6 +799,33 @@ fn save_reports(app: &mut Headless) {
     app.type_text(PRESET_NAME, "  Reports  ").unwrap();
     click(app, PRESET_SAVE);
     app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+}
+
+#[test]
+fn applying_the_same_attachment_filter_after_midnight_moves_its_calendar_window() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North")],
+    );
+    // The fixture's message arrived on 14 November 2023 at 22:13:20 UTC.
+    let mut app = start_at(dir.path(), false, 1_700_006_390);
+    click(&mut app, CENTER);
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, "role:button[Date range: All time]");
+    click(&mut app, "role:menuitemradio[Today]");
+    app.wait_for("role:button[Date range: Today]").unwrap();
+    save_reports(&mut app);
+    app.wait_for("chart.txt").unwrap();
+    app.run_for(Duration::from_secs(12)).unwrap();
+    click(&mut app, PRESETS);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for("No matching attachments").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    click(&mut app, "role:button[Clear search and filters]");
+    app.wait_for("chart.txt").unwrap();
 }
 
 #[test]
