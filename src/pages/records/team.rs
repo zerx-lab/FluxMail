@@ -67,6 +67,32 @@ pub(in crate::pages) fn field(
     value: Signal<String>,
     disabled: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
+    input(store, account, field, value, disabled, true)
+}
+
+pub(in crate::pages) fn required_project(
+    store: Store,
+    account: AccountId,
+    value: Signal<String>,
+) -> impl IntoElement {
+    input(
+        store,
+        account,
+        TaskLabelField::Project,
+        value,
+        || false,
+        false,
+    )
+}
+
+fn input(
+    store: Store,
+    account: AccountId,
+    field: TaskLabelField,
+    value: Signal<String>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    optional: bool,
+) -> impl IntoElement {
     let (name, choose) = match field {
         TaskLabelField::Project => ("organizer.team.project", "organizer.team.pick_project"),
         TaskLabelField::Person => ("organizer.team.person", "organizer.team.pick_person"),
@@ -98,8 +124,9 @@ pub(in crate::pages) fn field(
             Ok((text, options))
         },
     );
-    let input = ui::text_field(name, value)
-        .optional()
+    let input = ui::text_field(name, value);
+    let input = if optional { input.optional() } else { input };
+    let input = input
         .disabled(disabled)
         .on_edit(move || edited.set(Some(value.get_untracked())));
     let choices = dynamic(move || {

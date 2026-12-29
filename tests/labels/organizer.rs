@@ -1482,6 +1482,289 @@ fn review_from_support(app: &mut Headless) {
         .unwrap();
 }
 
+const PROGRESS: &str = "role:button[Project week in review]";
+const REVIEW_WEEK: &str = "role:button[Review progress]";
+const PROJECT_ACCOUNT: &str = "role:button[Choose an account]";
+const REVIEW_CSV: &str = "id:weekly-review >> role:button[Export CSV…]";
+const REVIEW_COPY: &str = "id:weekly-review >> role:button[Copy report]";
+const REVIEW_BACK: &str = "role:button[Change filters]";
+
+fn seed_busy_week(data: &Path) -> fluxmail_proto::MessageId {
+    seed_another_team(data);
+    let mut db = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+    let hotel = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let inbox = hotel.message.mailbox;
+    let copies = (3..=52)
+        .map(|id| {
+            let mut row = message(id, &format!("Meeting {id}"));
+            row.date = 1_800_000_000;
+            row.cc.push(Correspondent {
+                address: "reviewer@example.org".to_owned(),
+                name: None,
+            });
+            row
+        })
+        .collect();
+    for row in db.insert_messages(inbox, copies).unwrap().added {
+        db.set_message_record(row.id, &hotel.record).unwrap();
+    }
+    let id = db
+        .insert_messages(inbox, vec![message(53, "=Archived")])
+        .unwrap()
+        .added
+        .first()
+        .unwrap()
+        .id;
+    let mut done = hotel.record;
+    let task = done.task.as_mut().unwrap();
+    task.status = fluxmail_proto::TaskStatus::Done;
+    task.due = Some(1_800_000_000);
+    task.remind_at = None;
+    db.set_message_record(id, &done).unwrap();
+    id
+}
+
+fn choose_week(app: &mut Headless) {
+    app.wait_for(PROGRESS).unwrap();
+    app.press(PROGRESS).unwrap();
+    app.wait_for(REVIEW_WEEK).unwrap();
+    assert!(!app.screen().enabled(REVIEW_WEEK).unwrap());
+    app.press(PROJECT_ACCOUNT).unwrap();
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    app.type_text("label:Project", "Travel %_2026").unwrap();
+    app.press(REVIEW_WEEK).unwrap();
+    app.wait_for(REVIEW_COPY).unwrap();
+}
+
+#[test]
+fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status() {
+    let dir = tempdir().unwrap();
+    seed_busy_week(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(ROWS).unwrap();
+    // Reviewing a whole project is independent of a list's applied search,
+    // status and current page. The report declares its own smaller scope.
+    app.type_text(ORGANIZER_TERM, "Not in the output").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for_gone(ROWS, GONE).unwrap();
+    choose_week(&mut app);
+    app.wait_for("id:weekly-review >> text:/Local follow-ups · 52.*Mail dated in range · 51.*Due in range · 1/").unwrap();
+    app.wait_for("id:weekly-review >> text:/Actual completion dates are not recorded/")
+        .unwrap();
+    let path = dir.path().join("weekly.csv");
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press(REVIEW_CSV).unwrap();
+    app.wait_for("Project follow-ups exported · 52").unwrap();
+    assert_eq!(
+        app.screen().input_text(ORGANIZER_TERM).unwrap(),
+        Some("Not in the output")
+    );
+    let text = std::fs::read_to_string(path).unwrap();
+    for excluded in [
+        "Train receipt",
+        "Other follow-up",
+        "reviewer@example.org",
+        "observatory@example.org",
+        "TX-12",
+        "Not in the output",
+        "=Check the booking",
+        "ada@example.org",
+    ] {
+        assert!(!text.contains(excluded), "unexpected {excluded}");
+    }
+    let mut csv = csv::Reader::from_reader(text.as_bytes());
+    let headers = csv.headers().unwrap();
+    assert_eq!(headers.get(7), Some("Current status"));
+    assert_eq!(headers.len(), 8);
+    let rows = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows.len(), 52);
+    let last = rows.last().unwrap();
+    assert_eq!(last.get(0), Some("2027-01-11 – 2027-01-17"));
+    assert_eq!(last.get(2), Some("'@Tanya"));
+    assert_eq!(last.get(3), Some("'=Archived"));
+    assert_eq!(last.get(4), Some("2023-11-14"));
+    assert_eq!(last.get(5), Some("2027-01-15"));
+    assert_eq!(last.get(6), Some("Due date"));
+    assert_eq!(last.get(7), Some("Completed"));
+}
+
+#[test]
+fn weekly_project_export_rechecks_the_last_page_and_leaves_an_existing_file_intact() {
+    let dir = tempdir().unwrap();
+    let last = seed_busy_week(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    choose_week(&mut app);
+    app.wait_for("id:weekly-review >> text:/Local follow-ups · 52/")
+        .unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut record = db.message_record(last).unwrap().unwrap();
+    record.task.as_mut().unwrap().person = "Updated owner".to_owned();
+    db.set_message_record(last, &record).unwrap();
+    let path = dir.path().join("earlier.csv");
+    std::fs::write(&path, "Earlier report").unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press(REVIEW_CSV).unwrap();
+    app.wait_for("text:/The mailbox, week or matching tasks changed/")
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "Earlier report");
+    app.press(REVIEW_BACK).unwrap();
+    app.wait_for(REVIEW_WEEK).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some("Travel %_2026")
+    );
+    app.type_text("label:Owner or contact", "Updated owner")
+        .unwrap();
+    app.press(REVIEW_WEEK).unwrap();
+    app.wait_for("id:weekly-review >> text:/Local follow-ups · 1 /")
+        .unwrap();
+    app.wait_for("id:weekly-items >> text:/=Archived/").unwrap();
+}
+
+#[test]
+fn weekly_project_drafts_use_the_reviewed_alias_and_leave_to_cc_and_bcc_empty() {
+    let dir = tempdir().unwrap();
+    seed_handoff_alias(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    choose_week(&mut app);
+    let sender = "role:button[From ada@example.org]";
+    app.wait_for(sender).unwrap();
+    app.press(sender).unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:menuitemradio[other@example.org]")
+            .unwrap()
+    );
+    app.press("role:menuitemradio[support@example.org]")
+        .unwrap();
+    app.press(OPEN_DRAFT).unwrap();
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Weekly progress · Travel %_2026 · 2027-01-11 – 2027-01-17")
+    );
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    assert!(db.outbox(None).unwrap().is_empty());
+    app.type_text("label:Message", "Review on Friday.").unwrap();
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    let outbox = db.outbox(None).unwrap();
+    let draft = outbox.first().unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(draft.item.kind, fluxmail_proto::OutboxKind::SaveDraft);
+    assert_eq!(draft.envelope.from, "support@example.org");
+    assert!(draft.envelope.recipients.is_empty());
+    let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
+    let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    assert!(message.cc().is_none() && message.bcc().is_none());
+    // The saved MIME may wrap a long sentence across physical lines.
+    let text = message
+        .body_text(0)
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in [
+        "Review on Friday.",
+        "Waiting on sam@example.org",
+        "Hotel receipt",
+        "Actual completion dates are not recorded.",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+    for private in [
+        "Train receipt",
+        "=Check the booking",
+        "TX-12",
+        "Old team",
+        "observatory@example.org",
+    ] {
+        assert!(!text.contains(private), "unexpected {private} in {text}");
+    }
+}
+
+#[test]
+fn phone_project_week_switches_periods_and_excludes_private_notes_until_requested() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut config = EngineConfig {
+        viewport: Size::new(px(360.0), px(640.0)),
+        clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(MORNING)),
+        ..EngineConfig::new(nsh_app_fluxmail::test_root())
+    };
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.answer_dialogs_myself();
+    for include in [false, true] {
+        let layout = app.screen().layout(PROGRESS).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped);
+        app.press(PROGRESS).unwrap();
+        app.wait_for(REVIEW_WEEK).unwrap();
+        app.type_text("label:Project", "Travel %_2026").unwrap();
+        if !include {
+            app.press("role:radio[Last week]").unwrap();
+            app.wait_for("text:2027-01-04 – 2027-01-10").unwrap();
+            app.press(REVIEW_WEEK).unwrap();
+            app.wait_for("text:/No local follow-ups matched/").unwrap();
+            app.press(REVIEW_BACK).unwrap();
+            app.press("role:radio[This week]").unwrap();
+        }
+        app.press(REVIEW_WEEK).unwrap();
+        app.wait_for(REVIEW_COPY).unwrap();
+        let csv = "id:weekly-review >> role:button[Copy CSV…]";
+        for control in [REVIEW_BACK, REVIEW_COPY, csv, OPEN_DRAFT] {
+            let layout = app.screen().layout(control).unwrap().unwrap();
+            assert!(
+                !layout.hidden && !layout.clipped,
+                "clipped {control} at {:?}",
+                layout.bounds
+            );
+            assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+        }
+        assert!(!app.screen().enabled(OPEN_DRAFT).unwrap());
+        if include {
+            app.press("role:switch[Include private follow-up notes]")
+                .unwrap();
+        }
+        app.press(if include { csv } else { REVIEW_COPY }).unwrap();
+        app.wait_until("project clipboard warning", GONE, |screen| {
+            screen.dialogs().len() == if include { 2 } else { 1 }
+        })
+        .unwrap();
+        let question = app.pending_dialog().unwrap().message.as_deref().unwrap();
+        assert_eq!(question.contains("includes private notes"), include);
+        app.answer_dialog(DialogAnswer::Press(
+            if include { "Copy CSV" } else { "Copy report" }.to_owned(),
+        ))
+        .unwrap();
+        app.wait_for(if include {
+            "Project follow-ups copied as CSV · 1"
+        } else {
+            "Project report copied."
+        })
+        .unwrap();
+        let text = app.screen().clipboard().unwrap();
+        assert!(text.contains("Hotel receipt"));
+        assert_eq!(text.contains("=Check the booking"), include);
+        assert!(!text.contains("TX-12") && !text.contains("ada@example.org"));
+    }
+}
+
 #[test]
 fn handoff_draft_uses_the_chosen_account_alias_and_never_addresses_a_person_label() {
     let dir = tempdir().unwrap();

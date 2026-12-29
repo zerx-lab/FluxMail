@@ -1,0 +1,280 @@
+//! A week reports a union of two dates, never an inferred completion date.
+//! Only a complete, stable traversal may become an output snapshot.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use fluxmail_proto::{
+    AccountId, MessageId, OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery,
+    OrganizerView, TaskFilter,
+};
+use jiff::{Span, civil::Date, tz::TimeZone};
+
+use super::super::{PAGE, export, handoff, model};
+use crate::{
+    pages::records,
+    store::{Message, Store, task_views::MailboxKey},
+    ui,
+};
+
+pub(super) const CHANGED: Message = Message::Label("organizer.team.progress_changed");
+const INCOMPLETE: Message = Message::Label("organizer.team.progress_incomplete");
+const LIMIT: u32 = 500;
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Week {
+    first: Date,
+    last: Date,
+    start: i64,
+    end: i64,
+    zone: TimeZone,
+}
+
+impl Week {
+    pub(super) fn from(day: Date, previous: bool, zone: TimeZone) -> Option<Self> {
+        let offset =
+            i32::from(day.weekday().to_monday_zero_offset()) + if previous { 7 } else { 0 };
+        let first = day.checked_sub(Span::new().days(offset)).ok()?;
+        let next = first.checked_add(Span::new().days(7)).ok()?;
+        let midnight = |date: Date| {
+            let at = date.at(0, 0, 0, 0).to_zoned_datetime(zone.clone()).ok()?;
+            Some(at.timestamp().as_second())
+        };
+        Some(Self {
+            first,
+            last: next.yesterday().ok()?,
+            start: midnight(first)?,
+            end: midnight(next)?,
+            zone,
+        })
+    }
+
+    pub(super) fn label(&self) -> String {
+        format!("{} – {}", self.first, self.last)
+    }
+
+    fn dates(&self, row: &OrganizerItem) -> (bool, bool) {
+        let range = self.start..self.end;
+        (
+            range.contains(&row.message.date),
+            model::task(row).1.is_some_and(|due| range.contains(&due)),
+        )
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Report {
+    pub(super) account: AccountId,
+    pub(super) key: MailboxKey,
+    pub(super) project: String,
+    pub(super) person: Option<String>,
+    pub(super) week: Week,
+}
+
+impl Report {
+    pub(super) fn available(&self, store: Store) -> bool {
+        store.task_scope(self.account).as_ref() == Some(&self.key)
+            && self.week.zone == ui::local_zone()
+    }
+
+    pub(super) async fn load(&self, store: Store) -> Result<Rc<Vec<OrganizerItem>>, Message> {
+        let revision = store.mail_revision();
+        let mut pages = Pages::default();
+        let mut query = OrganizerQuery {
+            account: Some(self.account),
+            view: OrganizerView::TeamTasks {
+                filter: TaskFilter::Week {
+                    start: self.week.start,
+                    end: self.week.end,
+                },
+                project: Some(self.project.clone()),
+                person: self.person.clone(),
+            },
+            text: String::new(),
+            dated: None,
+            after: None,
+            limit: PAGE,
+        };
+        if !self.available(store) {
+            return Err(CHANGED);
+        }
+        loop {
+            let page = store.organizer_page(query.clone()).await;
+            if !self.available(store) || store.mail_revision() != revision {
+                return Err(CHANGED);
+            }
+            query.after = pages.accept(self, page)?;
+            if query.after.is_none() {
+                return Ok(Rc::new(pages.items));
+            }
+        }
+    }
+
+    pub(super) fn subject(&self) -> String {
+        nsh_core::t!(
+            "organizer.team.progress_subject",
+            project = handoff::line(&self.project),
+            period = self.week.label()
+        )
+    }
+
+    pub(super) fn preview(&self, rows: &[OrganizerItem], notes: bool) -> Preview {
+        let mut mail = 0;
+        let mut due = 0;
+        for row in rows {
+            let (dated, deadline) = self.week.dates(row);
+            mail += usize::from(dated);
+            due += usize::from(deadline);
+        }
+        let (status, items) = handoff::checklist(rows, notes);
+        let mut header = vec![self.subject()];
+        if let Some(name) = &self.person {
+            header.push(nsh_core::t!(
+                "organizer.team.person_line",
+                person = handoff::line(name)
+            ));
+        }
+        header.push(nsh_core::t!(
+            "organizer.team.progress_summary",
+            count = rows.len(),
+            mail = mail,
+            due = due
+        ));
+        header.push(status);
+        header.push(nsh_core::t!("organizer.team.progress_status"));
+        Preview {
+            header: header.join("\n"),
+            items,
+        }
+    }
+
+    pub(super) fn csv(&self, rows: &[OrganizerItem], notes: bool) -> Result<Vec<u8>, Message> {
+        let mut writer = csv::WriterBuilder::new()
+            .terminator(csv::Terminator::CRLF)
+            .from_writer(vec![0xef, 0xbb, 0xbf]);
+        let failed = |error: csv::Error| Message::Internal(error.to_string());
+        let mut columns = vec![
+            "organizer.team.progress_period",
+            "organizer.team.project",
+            "organizer.team.person",
+            "mail.smart.subject",
+            "organizer.csv.date",
+            "organizer.team.progress_csv_due",
+            "organizer.team.progress_basis",
+            "organizer.team.progress_csv_status",
+        ];
+        if notes {
+            columns.push("organizer.note");
+        }
+        writer
+            .write_record(columns.into_iter().map(|key| nsh_core::t!(key)))
+            .map_err(failed)?;
+        for row in rows {
+            let task = row.record.task.as_ref().ok_or(CHANGED)?;
+            let (status, due) = model::task(row);
+            let basis = match self.week.dates(row) {
+                (true, true) => "organizer.team.progress_both",
+                (true, false) => "organizer.csv.date",
+                (false, true) => "organizer.team.progress_csv_due",
+                (false, false) => return Err(CHANGED),
+            };
+            let mut fields = vec![
+                self.week.label(),
+                handoff::line(&task.project),
+                handoff::line(&task.person),
+                handoff::line(&row.message.subject),
+                records::date_text(row.message.date),
+                due.map(records::date_text).unwrap_or_default(),
+                nsh_core::t!(basis),
+                nsh_core::t!(records::task_label(status)),
+            ];
+            if notes {
+                fields.push(handoff::line(&task.note));
+            }
+            writer
+                .write_record(fields.into_iter().map(export::cell))
+                .map_err(failed)?;
+        }
+        writer
+            .into_inner()
+            .map_err(|error| Message::Internal(error.to_string()))
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Preview {
+    pub(super) header: String,
+    pub(super) items: Vec<String>,
+}
+
+impl Preview {
+    pub(super) fn text(&self) -> String {
+        format!("{}\n\n{}", self.header, self.items.join("\n\n"))
+    }
+}
+
+#[derive(Default)]
+struct Pages {
+    total: Option<u32>,
+    ids: HashSet<MessageId>,
+    items: Vec<OrganizerItem>,
+}
+
+impl Pages {
+    fn accept(
+        &mut self,
+        report: &Report,
+        result: Result<OrganizerPage, Message>,
+    ) -> Result<Option<OrganizerCursor>, Message> {
+        let page = result.map_err(|_| INCOMPLETE)?;
+        if page.rows > LIMIT {
+            return Err(Message::Invalid(nsh_core::t!(
+                "organizer.team.progress_limit",
+                count = page.rows,
+                limit = LIMIT
+            )));
+        }
+        if *self.total.get_or_insert(page.rows) != page.rows
+            || page.messages != page.rows
+            || (page.items.is_empty() && (page.rows != 0 || page.next.is_some()))
+        {
+            return Err(INCOMPLETE);
+        }
+        for row in page.items {
+            let task = row.record.task.as_ref().ok_or(CHANGED)?;
+            if row.message.account != report.account
+                || !task.project.eq_ignore_ascii_case(&report.project)
+                || report
+                    .person
+                    .as_ref()
+                    .is_some_and(|name| !task.person.eq_ignore_ascii_case(name))
+                || report.week.dates(&row) == (false, false)
+                || !self.ids.insert(row.message.id)
+                || self.items.last().is_some_and(|last| {
+                    (row.message.date, row.message.id) >= (last.message.date, last.message.id)
+                })
+            {
+                return Err(CHANGED);
+            }
+            self.items.push(row);
+        }
+        let count = u32::try_from(self.items.len()).map_err(|_| INCOMPLETE)?;
+        match page.next {
+            Some(cursor) => {
+                let last = self.items.last().ok_or(INCOMPLETE)?;
+                if count >= page.rows
+                    || cursor.id != last.message.id
+                    || cursor.rank != last.message.date
+                {
+                    return Err(INCOMPLETE);
+                }
+            }
+            None if count != page.rows => return Err(INCOMPLETE),
+            None => {}
+        }
+        Ok(page.next)
+    }
+}
+
+#[cfg(test)]
+mod tests;

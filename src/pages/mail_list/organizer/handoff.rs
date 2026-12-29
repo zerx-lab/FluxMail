@@ -78,7 +78,7 @@ pub(super) fn dialog(state: Center) -> impl IntoElement {
 
 // Mail subjects are untrusted. Neither they nor a pasted note may start
 // another numbered item or use bidi overrides to disguise its contents.
-fn line(text: &str) -> String {
+pub(super) fn line(text: &str) -> String {
     clean_invisible_text(text)
         .replace(char::is_control, " ")
         .split_whitespace()
@@ -86,7 +86,7 @@ fn line(text: &str) -> String {
         .join(" ")
 }
 
-fn checklist(rows: &[OrganizerItem], notes: bool) -> String {
+pub(super) fn checklist(rows: &[OrganizerItem], notes: bool) -> (String, Vec<String>) {
     let (mut open, mut waiting, mut done) = (0, 0, 0);
     let mut items = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
@@ -134,10 +134,10 @@ fn checklist(rows: &[OrganizerItem], notes: bool) -> String {
         waiting = waiting,
         done = done
     );
-    format!("{counts}\n\n{}", items.join("\n\n"))
+    (counts, items)
 }
 
-async fn senders(store: Store, id: AccountId) -> Result<Vec<ComposeSender>, Message> {
+pub(super) async fn senders(store: Store, id: AccountId) -> Result<Vec<ComposeSender>, Message> {
     Ok(store
         .compose_senders()
         .await?
@@ -225,14 +225,11 @@ async fn prepare(
     Ok(true)
 }
 
-fn form(
-    state: Center,
+pub(super) fn sender_picker(
+    store: Store,
     id: AccountId,
-    kind: Kind,
-    rows: Rc<Vec<OrganizerItem>>,
-) -> impl IntoElement {
-    let store = state.store;
-    store.notifications().defer_sync();
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> (Memo<Option<ComposeSender>>, impl IntoElement) {
     let options = resource(|| Some(()), move |(), _| senders(store, id));
     let picked = signal(None::<ComposeSender>);
     let from = computed(move || {
@@ -243,6 +240,65 @@ fn form(
             senders.into_iter().next()
         }
     });
+    let choices = dynamic(move || {
+        if options.loading() {
+            return ui::note(tr("mail.loading")).into_element();
+        }
+        if let Some(error) = options.error() {
+            return view()
+                .gap_1()
+                .child(ui::inline_error(error.text()))
+                .child(
+                    ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("common.retry"))
+                        .disabled(disabled)
+                        .on_press(move || options.refetch()),
+                )
+                .into_element();
+        }
+        let senders = options.get().unwrap_or_default();
+        if senders.is_empty() {
+            return ui::note(tr("organizer.team.handoff_no_sender")).into_element();
+        }
+        let value = move || {
+            from.get()
+                .map_or_else(String::new, |sender| sender.address.to_string())
+        };
+        view()
+            .gap_1()
+            .child(ui::caption(tr("compose.from")))
+            .child(
+                ui::menu(
+                    ui::menu_button(ButtonSize::Md, value, move || {
+                        nsh_core::t!("organizer.team.handoff_sender", address = value())
+                    }),
+                    false,
+                )
+                .children(senders.into_iter().map(move |sender| {
+                    let address = sender.address.to_string();
+                    let identity = sender.identity;
+                    ui::check_menu_item(
+                        move || address.clone(),
+                        move || from.get().is_some_and(|entry| entry.identity == identity),
+                        move || picked.set(Some(sender.clone())),
+                    )
+                    .disabled(disabled)
+                })),
+            )
+            .into_element()
+    });
+    (from, choices)
+}
+
+fn form(
+    state: Center,
+    id: AccountId,
+    kind: Kind,
+    rows: Rc<Vec<OrganizerItem>>,
+) -> impl IntoElement {
+    let store = state.store;
+    store.notifications().defer_sync();
+    let disabled = move || state.busy.get() || store.folder_account_address(id).is_empty();
+    let (from, choices) = sender_picker(store, id, disabled);
     let expense = kind == Kind::Expense;
     let warning = if expense {
         expense::warning(&rows)
@@ -266,7 +322,10 @@ fn form(
     let rows = stored(rows);
     let body = computed(move || {
         rows.with(|rows| match kind {
-            Kind::Task => checklist(rows, notes.get()),
+            Kind::Task => {
+                let (counts, items) = checklist(rows, notes.get());
+                format!("{counts}\n\n{}", items.join("\n\n"))
+            }
             Kind::Expense => expense::statement(rows, notes.get()),
         })
     });
@@ -276,7 +335,6 @@ fn form(
         }
         state.handoff.set(None);
     };
-    let disabled = move || state.busy.get() || store.folder_account_address(id).is_empty();
     let perform = move |action: Action| {
         if untracked(disabled) {
             return;
@@ -335,52 +393,6 @@ fn form(
             });
         });
     };
-    let choices = dynamic(move || {
-        if options.loading() {
-            return ui::note(tr("mail.loading")).into_element();
-        }
-        if let Some(error) = options.error() {
-            return view()
-                .gap_1()
-                .child(ui::inline_error(error.text()))
-                .child(
-                    ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("common.retry"))
-                        .disabled(disabled)
-                        .on_press(move || options.refetch()),
-                )
-                .into_element();
-        }
-        let senders = options.get().unwrap_or_default();
-        if senders.is_empty() {
-            return ui::note(tr("organizer.team.handoff_no_sender")).into_element();
-        }
-        let value = move || {
-            from.get()
-                .map_or_else(String::new, |sender| sender.address.to_string())
-        };
-        view()
-            .gap_1()
-            .child(ui::caption(tr("compose.from")))
-            .child(
-                ui::menu(
-                    ui::menu_button(ButtonSize::Md, value, move || {
-                        nsh_core::t!("organizer.team.handoff_sender", address = value())
-                    }),
-                    false,
-                )
-                .children(senders.into_iter().map(move |sender| {
-                    let address = sender.address.to_string();
-                    let identity = sender.identity;
-                    ui::check_menu_item(
-                        move || address.clone(),
-                        move || from.get().is_some_and(|entry| entry.identity == identity),
-                        move || picked.set(Some(sender.clone())),
-                    )
-                    .disabled(disabled)
-                })),
-            )
-            .into_element()
-    });
     let title = tr(subject(kind));
     let content = view()
         .min_h(px(0.0))

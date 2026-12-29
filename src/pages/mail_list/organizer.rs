@@ -6,6 +6,7 @@ mod cleanup;
 mod export;
 mod handoff;
 mod model;
+mod progress;
 mod receipts;
 mod schedule;
 mod team;
@@ -68,6 +69,7 @@ struct Center {
     team: Signal<team::Values>,
     editing_team: Signal<Option<team::Mode>>,
     views_open: Signal<bool>,
+    progress_open: Signal<bool>,
     view_source: Signal<Option<crate::store::task_views::MailboxKey>>,
     handoff: Signal<Option<handoff::Selection>>,
     customizing: Signal<bool>,
@@ -112,6 +114,7 @@ impl Center {
             team: signal(team::Values::default()),
             editing_team: signal(None),
             views_open: signal(false),
+            progress_open: signal(false),
             view_source: signal(None),
             handoff: signal(None),
             customizing: signal(false),
@@ -629,6 +632,7 @@ fn panel(state: Center) -> impl IntoElement {
         .child(schedule::dialog(state))
         .child(team::dialog(state))
         .child(views::dialog(state))
+        .child(progress::dialog(state))
         .child(handoff::dialog(state))
         .child(cleanup::dialog(state))
         // A changed filter, account or page clears the rows synchronously.
@@ -781,6 +785,10 @@ fn controls(state: Center) -> impl IntoElement {
                 .child(when(
                     move || state.section.get() == Section::Tasks,
                     move || views::button(state),
+                ))
+                .child(when(
+                    move || state.section.get() == Section::Tasks,
+                    move || progress::button(state),
                 )),
         )
 }
