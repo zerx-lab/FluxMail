@@ -99,6 +99,7 @@ mod verification;
 mod workbench;
 
 pub(crate) use account_tools::{color_dot, copy_value, device_code, record_field, record_status};
+pub(crate) use attachments::selection as selection_box;
 pub(crate) use band::{BandRows, PointerSelection, row_selection};
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button,
@@ -154,7 +155,7 @@ pub use icon::Icon;
 pub(crate) use icon::{IconSize, icon};
 pub(crate) use keys::{KeyTone, code_block, entry_row, fact_row, key_row};
 pub(crate) use layout::{is_compact, is_cramped, is_regular_mobile};
-pub(crate) use list::{list, list_row, list_status};
+pub(crate) use list::{list, list_row, list_status, organizer_row};
 pub(crate) use mail_row::{
     MessageRowData, RowDrag, compact_message_row, date_band, mail_page, mail_row_selection,
     mail_spread, mail_stack, message_row, search_message_row, star_color,

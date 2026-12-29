@@ -510,3 +510,6 @@ fn empty_local_search_explains_which_history_is_missing() {
     app.wait_for("text:/Folders with older mail still on the server: 1/")
         .unwrap();
 }
+
+#[path = "labels/organizer.rs"]
+mod organizer;

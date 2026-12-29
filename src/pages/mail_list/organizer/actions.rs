@@ -1,0 +1,340 @@
+//! Explicit selection and revalidation for batch operations.
+
+use super::{Center, Filter, Section, export, model};
+use crate::{
+    mail_security::format_file_size,
+    pages::mail_list::batch::{self as operations, Action},
+    store::Message,
+    ui,
+};
+use fluxmail_proto::{MailTask, OrganizerItem, TaskStatus, UnsubscribeMethod};
+use nsh_core::prelude::*;
+use std::{collections::HashSet, rc::Rc};
+
+impl Center {
+    pub(super) fn start(self) {
+        batch(|| {
+            self.busy.set(true);
+            self.stop.set(false);
+            self.issue.set(None);
+            self.summary.set(String::new());
+        });
+    }
+
+    pub(super) fn stopped(self) -> bool {
+        !self.owner.is_live() || self.stop.get_untracked()
+    }
+
+    pub(super) fn finish(self, result: Result<bool, Message>) {
+        if !self.owner.is_live() {
+            if let Err(error) = result {
+                self.store.report("organizer.title", error);
+            }
+            return;
+        }
+        batch(|| {
+            self.busy.set(false);
+            match result {
+                Ok(true) => {
+                    self.chosen.set(HashSet::new());
+                    self.refresh();
+                }
+                Ok(false) => {}
+                Err(problem) => self.issue.set(Some(problem)),
+            }
+        });
+    }
+}
+
+pub(super) fn clear_cache(state: Center) {
+    if state.busy.get_untracked() {
+        return;
+    }
+    let size = format_file_size(state.cache.get_untracked().evictable);
+    state.start();
+    state.store.run_operation(async move {
+        let result = async {
+            if !ui::confirm_destructive_text(
+                nsh_core::t!("organizer.cache.title", size = size),
+                nsh_core::t!("organizer.cache.detail"),
+                "organizer.cache.confirm",
+            )
+            .await?
+                || state.stopped()
+            {
+                return Ok(false);
+            }
+            state.store.clear_attachment_cache().await?;
+            if state.owner.is_live() {
+                state.summary.set(nsh_core::t!("organizer.cache.done"));
+            }
+            Ok(true)
+        }
+        .await;
+        state.finish(result);
+    });
+}
+
+pub(super) fn run(state: Center) {
+    let rows = untracked(|| state.selected());
+    if rows.is_empty() || state.busy.get_untracked() {
+        return;
+    }
+    state.start();
+    match state.section.get_untracked() {
+        Section::Storage => review_trash(state, rows),
+        Section::Subscriptions if !untracked(|| state.grouped()) => {
+            apply(state, rows, Action::Seen(true));
+        }
+        Section::Subscriptions => state.store.run_operation(async move {
+            state.finish(unsubscribe(state, rows).await);
+        }),
+        Section::Tasks => {
+            let filter = state.filter.get_untracked();
+            state.store.run_operation(async move {
+                state.finish(update_tasks(state, rows, filter).await);
+            });
+        }
+        Section::Expenses => state.store.run_operation(async move {
+            let result = export::expenses(state.store, &rows).await;
+            if matches!(result, Ok(true)) && state.owner.is_live() {
+                state.summary.set(export::success(rows.len()));
+            }
+            state.finish(result);
+        }),
+    }
+}
+
+fn apply(state: Center, rows: Vec<OrganizerItem>, action: Action) {
+    let messages = rows
+        .into_iter()
+        .map(|r| Rc::new(r.message))
+        .collect::<Vec<_>>();
+    if matches!(action, Action::Seen(true)) && messages.iter().all(|m| m.flags.seen) {
+        state.finish(Ok(true));
+        return;
+    }
+    let sent = operations::act_then(
+        state.store,
+        state.list,
+        state.prefs,
+        state.owner,
+        messages,
+        action,
+        move |ok| {
+            if ok && state.owner.is_live() && matches!(action, Action::Delete) {
+                // Move receipts and their Undo live in the main window.
+                state.open.set(false);
+                return;
+            }
+            if ok && state.owner.is_live() {
+                state.summary.set(nsh_core::t!("organizer.changed"));
+            }
+            state.finish(if ok {
+                Ok(true)
+            } else {
+                Err(Message::Label("organizer.partial"))
+            });
+        },
+    );
+    if !sent {
+        state.finish(Err(Message::Label("organizer.unavailable")));
+    }
+}
+
+fn review_trash(state: Center, rows: Vec<OrganizerItem>) {
+    let query = untracked(|| state.query());
+    let count = rows.len();
+    let size = model::size(
+        rows.iter().map(|row| row.bytes).sum(),
+        rows.iter().map(|row| row.unknown_sizes).sum(),
+    );
+    let preview = rows
+        .iter()
+        .take(4)
+        .map(|row| {
+            model::title(row, false)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(72)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.store.run_operation(async move {
+        let confirmed = ui::confirm_destructive_text(
+            nsh_core::t!("organizer.trash.title", count = count),
+            nsh_core::t!("organizer.trash.detail", size = size, preview = preview),
+            "organizer.trash.confirm",
+        )
+        .await;
+        match confirmed {
+            Ok(true) if !state.stopped() => {}
+            other => {
+                state.finish(other.map(|_| false));
+                return;
+            }
+        }
+        // Never let a changed folder, a new star, a note or a retained file
+        // turn a reviewed set into a different (or permanent) operation.
+        let latest = match state.store.organizer_page(query).await {
+            Ok(page) => page,
+            Err(error) => {
+                state.finish(Err(error));
+                return;
+            }
+        };
+        if state.stopped() {
+            state.finish(Ok(false));
+            return;
+        }
+        if !rows
+            .iter()
+            .all(|shown| latest.items.iter().any(|current| shown == current))
+        {
+            state.refresh();
+            state.finish(Err(Message::Label("organizer.changed_selection")));
+            return;
+        }
+        apply(state, rows, Action::Delete);
+    });
+}
+
+async fn update_tasks(
+    state: Center,
+    rows: Vec<OrganizerItem>,
+    filter: Filter,
+) -> Result<bool, Message> {
+    let store = state.store;
+    if filter == Filter::Deferred {
+        let snoozed = rows
+            .iter()
+            .filter(|r| r.message.snoozed_until.is_some())
+            .map(|r| r.message.id)
+            .collect::<Vec<_>>();
+        let aside = rows
+            .iter()
+            .filter(|r| r.message.set_aside)
+            .map(|r| r.message.id)
+            .collect::<Vec<_>>();
+        if !snoozed.is_empty() {
+            store.snooze(snoozed, None).await?;
+        }
+        if !aside.is_empty() {
+            store.set_aside(aside, false).await?;
+        }
+        return Ok(true);
+    }
+    let status = if filter == Filter::Done {
+        TaskStatus::Open
+    } else {
+        TaskStatus::Done
+    };
+    let mut failed = None;
+    let mut count = 0;
+    for row in rows {
+        if state.stopped() {
+            break;
+        }
+        let mut record = row.record.clone();
+        let task = record.task.get_or_insert_with(|| MailTask {
+            status,
+            due: model::task(&row).1,
+            remind_at: None,
+            note: String::new(),
+        });
+        task.status = status;
+        if status == TaskStatus::Done {
+            task.remind_at = None;
+        }
+        match store.save_record(row.message.id, row.record, record).await {
+            Ok(()) => count += 1,
+            Err(error) => failed = Some(error),
+        }
+    }
+    if state.owner.is_live() {
+        state
+            .summary
+            .set(nsh_core::t!("organizer.updated", count = count));
+    }
+    failed.map_or(Ok(true), Err)
+}
+
+async fn unsubscribe(state: Center, rows: Vec<OrganizerItem>) -> Result<bool, Message> {
+    let total = rows.len();
+    let accepted = ui::confirm_text(
+        nsh_core::t!("organizer.unsubscribe.title", count = total),
+        nsh_core::t!("organizer.unsubscribe.detail"),
+        "organizer.unsubscribe.confirm",
+    )
+    .await?;
+    if !accepted || state.stopped() {
+        return Ok(false);
+    }
+    let mut submitted = HashSet::new();
+    let mut skipped = 0;
+    let mut failed = 0;
+    let mut attempted = 0;
+    for row in rows {
+        if state.stopped() {
+            break;
+        }
+        let id = row.message.id;
+        state.summary.set(nsh_core::t!(
+            "organizer.checking",
+            current = attempted + 1,
+            total = total
+        ));
+        let verified = state.store.unsubscribe_method(id).await;
+        if state.stopped() {
+            break;
+        }
+        // Only a positive verification can authorize the POST. The engine
+        // verifies the same method again at execution. Never follow a web
+        // link, expose its token, or send mail on behalf of a batch.
+        let outcome = match verified {
+            Ok(UnsubscribeMethod::OneClick) => state
+                .store
+                .confirm_unsubscribe(id, UnsubscribeMethod::OneClick)
+                .await
+                .map(|()| true),
+            Ok(_) => Ok(false),
+            Err(problem) => Err(problem),
+        };
+        attempted += 1;
+        let feedback = match outcome {
+            Ok(true) => {
+                submitted.insert(id);
+                (nsh_core::t!("organizer.requested"), false)
+            }
+            Ok(false) => {
+                skipped += 1;
+                (nsh_core::t!("organizer.skipped"), false)
+            }
+            Err(error) => {
+                failed += 1;
+                (error.text().to_string(), true)
+            }
+        };
+        if state.owner.is_live() {
+            state.feedback.update(|map| {
+                map.insert(id, feedback);
+            });
+        }
+    }
+    if state.owner.is_live() {
+        state.summary.set(nsh_core::t!(
+            "organizer.unsubscribe.result",
+            sent = submitted.len(),
+            skipped = skipped,
+            failed = failed,
+            left = total - attempted
+        ));
+        state
+            .chosen
+            .update(|ids| ids.retain(|id| !submitted.contains(id)));
+    }
+    Ok(false)
+}

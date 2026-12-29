@@ -222,6 +222,7 @@ fn focused_item(store: Store, targets: &Targets) -> impl IntoElement {
 /// open submenu stays open; what a submenu lists follows the messages.
 pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
     let dialogs = LabelDialogs::ensure();
+    let record_targets = Rc::clone(&targets);
     let tag_targets = Rc::clone(&targets);
     let snooze_targets = Rc::clone(&targets);
     let offer_targets = Rc::clone(&targets);
@@ -247,6 +248,7 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
             TriageAction::Mute,
         ))
         .child(focused_item(store, &targets))
+        .child(super::records::actions(record_targets))
         .child(ui::menu_separator())
         .child(ui::submenu(
             Some(Icon::Tag),

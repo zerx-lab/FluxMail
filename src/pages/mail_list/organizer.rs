@@ -1,0 +1,774 @@
+//! Mail organizer. The current page is the selection boundary. Refreshes
+//! reconcile selection by message id, never by a row's current position.
+
+mod actions;
+mod export;
+mod model;
+mod receipts;
+
+use super::MailList;
+use crate::{
+    i18n::tr,
+    mail_security::format_file_size,
+    nav::Nav,
+    pages::records::{Kind, Records},
+    store::{Message, Preferences, Store, use_preferences},
+    ui::{self, ButtonSize, FilterTab, Icon, Variant},
+};
+use fluxmail_proto::{
+    AccountId, AttachmentCache, MessageId, OrganizerCursor, OrganizerItem, OrganizerPage,
+    OrganizerQuery, OrganizerView,
+};
+use model::{Filter, Section};
+use nsh_core::prelude::*;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
+
+const PAGE: u32 = 50;
+
+#[derive(Clone, Copy)]
+struct Center {
+    store: Store,
+    nav: Nav,
+    list: MailList,
+    prefs: Preferences,
+    records: Records,
+    owner: Owner,
+    open: Signal<bool>,
+    section: Signal<Section>,
+    filter: Signal<Filter>,
+    account: Signal<Option<AccountId>>,
+    group: Signal<Option<OrganizerView>>,
+    draft: Signal<String>,
+    term: Signal<String>,
+    month: Signal<Option<receipts::Month>>,
+    cursors: Signal<Vec<OrganizerCursor>>,
+    page: Signal<Rc<OrganizerPage>>,
+    chosen: Signal<HashSet<MessageId>>,
+    cache: Signal<AttachmentCache>,
+    feedback: Signal<HashMap<MessageId, (String, bool)>>,
+    summary: Signal<String>,
+    issue: Signal<Option<Message>>,
+    busy: Signal<bool>,
+    stop: Signal<bool>,
+    reload: Signal<u32>,
+    now: Signal<i64>,
+}
+
+impl Center {
+    fn new(store: Store, nav: Nav, list: MailList, open: Signal<bool>) -> Self {
+        Self {
+            store,
+            nav,
+            list,
+            open,
+            prefs: use_preferences(),
+            records: Records::ensure(),
+            owner: Owner::current(),
+            section: signal(Section::Tasks),
+            filter: signal(Filter::Active),
+            account: signal(list.account.get_untracked()),
+            group: signal(None),
+            draft: signal(String::new()),
+            term: signal(String::new()),
+            month: signal(None),
+            cursors: signal(Vec::new()),
+            page: signal(Rc::new(OrganizerPage::default())),
+            chosen: signal(HashSet::new()),
+            cache: signal(AttachmentCache::default()),
+            feedback: signal(HashMap::new()),
+            summary: signal(String::new()),
+            issue: signal(None),
+            busy: signal(false),
+            stop: signal(false),
+            reload: signal(0),
+            now: signal(ui::now_seconds().unwrap_or_default()),
+        }
+    }
+
+    fn query(self) -> OrganizerQuery {
+        let section = self.section.get();
+        let view = if section == Section::Subscriptions {
+            self.group.get().unwrap_or(OrganizerView::Subscriptions)
+        } else {
+            self.filter.get().view(self.now.get())
+        };
+        OrganizerQuery {
+            view,
+            account: self.account.get(),
+            text: self.term.get(),
+            dated: self.month.get().map(|month| month.range),
+            after: self.cursors.with(|stack| stack.last().copied()),
+            limit: PAGE,
+        }
+    }
+
+    fn grouped(self) -> bool {
+        self.section.get() == Section::Subscriptions && self.group.with(Option::is_none)
+    }
+
+    fn reset_rows(self) {
+        self.chosen.set(HashSet::new());
+        self.page.set(Rc::new(OrganizerPage::default()));
+        self.issue.set(None);
+        self.summary.set(String::new());
+    }
+
+    fn clear_filter(self) {
+        self.month.set(None);
+        self.draft.set(String::new());
+        self.term.set(String::new());
+        self.cursors.set(Vec::new());
+        self.reset_rows();
+    }
+
+    fn show(self, section: Section) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        batch(|| {
+            self.clear_filter();
+            self.section.set(section);
+            self.group.set(None);
+            self.filter.set(section.first());
+            self.refresh();
+        });
+    }
+
+    fn refresh(self) {
+        self.now.set(ui::now_seconds().unwrap_or_default());
+        self.reload.update(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    fn search(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        batch(|| {
+            self.cursors.set(Vec::new());
+            self.term.set(self.draft.get_untracked().trim().to_owned());
+            self.reset_rows();
+            self.refresh();
+        });
+    }
+
+    fn selected(self) -> Vec<OrganizerItem> {
+        self.page.with(|page| {
+            self.chosen.with(|ids| {
+                page.items
+                    .iter()
+                    .filter(|item| ids.contains(&item.message.id))
+                    .cloned()
+                    .collect()
+            })
+        })
+    }
+
+    fn leave(self) {
+        if self.busy.get_untracked() {
+            self.stop.set(true);
+        } else if self.group.get_untracked().is_some() {
+            self.show(Section::Subscriptions);
+        } else {
+            self.open.set(false);
+        }
+    }
+
+    fn original(self, id: MessageId) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        batch(|| {
+            self.open.set(false);
+            self.nav.open_attachment_message(id);
+        });
+    }
+
+    fn activate(self, item: &OrganizerItem) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        match self.section.get_untracked() {
+            Section::Tasks => self.records.open(Kind::Task, &item.message),
+            Section::Expenses => self.records.open(Kind::Expense, &item.message),
+            Section::Subscriptions if self.group.get_untracked().is_none() => batch(|| {
+                self.group.set(Some(model::list_key(item)));
+                self.clear_filter();
+            }),
+            _ => self.original(item.message.id),
+        }
+    }
+}
+
+pub(super) fn dialog(
+    store: Store,
+    nav: Nav,
+    list: MailList,
+    open: Signal<bool>,
+) -> impl IntoElement {
+    dynamic(move || {
+        open.get().then(|| {
+            untracked(|| {
+                let center = Center::new(store, nav, list, open);
+                panel(center).into_element()
+            })
+        })
+    })
+}
+
+fn panel(state: Center) -> impl IntoElement {
+    ui::defer_form_sync();
+    let store = state.store;
+    let busy = state.busy;
+    let reader = resource(
+        move || {
+            let query = state.query();
+            let attachments = matches!(
+                query.view,
+                OrganizerView::Expenses(_) | OrganizerView::Cleanup(_)
+            )
+            .then(|| store.attachment_revision());
+            Some((
+                query,
+                store.mail_revision(),
+                attachments,
+                state.reload.get(),
+            ))
+        },
+        move |(query, _, _, _), _| async move {
+            let storage = matches!(query.view, OrganizerView::Cleanup(_));
+            let page = store.organizer_page(query).await?;
+            let cache = if storage {
+                Some(store.attachment_cache().await?)
+            } else {
+                None
+            };
+            batch(|| {
+                if let Some(cache) = cache {
+                    state.cache.set(cache);
+                }
+                state.chosen.update(|ids| {
+                    ids.retain(|id| page.items.iter().any(|row| row.message.id == *id))
+                });
+                state.page.set(Rc::new(page));
+            });
+            Ok::<(), Message>(())
+        },
+    );
+    let disabled = move || busy.get() || reader.loading() || reader.error().is_some();
+    let previous = move || {
+        if disabled() {
+            return;
+        }
+        batch(|| {
+            state.cursors.update(|stack| {
+                stack.pop();
+            });
+            state.reset_rows();
+        });
+    };
+    let next = move || {
+        if disabled() {
+            return;
+        }
+        if let Some(after) = state.page.with_untracked(|page| page.next) {
+            batch(|| {
+                state.cursors.update(|stack| stack.push(after));
+                state.reset_rows();
+            });
+        }
+    };
+    let filters = Section::ALL
+        .into_iter()
+        .map(|section| FilterTab {
+            value: section,
+            label: section.label(),
+            count: None,
+        })
+        .collect();
+    let close = move || state.leave();
+    let content = view()
+        .min_h(px(0.0))
+        .style_when(ui::is_compact, |s| s.flex_1())
+        .style_when(
+            || !ui::is_compact(),
+            |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 660.0))),
+        )
+        .child(ui::dialog_header_with_disabled_close(
+            tr("organizer.title"),
+            move || busy.get(),
+            close,
+        ))
+        .child(
+            view()
+                .px_4()
+                .pt_3()
+                .pb_2()
+                .gap_2()
+                .child(ui::filter_bar(
+                    filters,
+                    ButtonSize::Sm,
+                    move || state.section.get(),
+                    move |section| state.show(section),
+                ))
+                .child(controls(state))
+                .child(when(
+                    move || state.section.get() == Section::Expenses,
+                    move || receipts::period(state),
+                ))
+                .child(when(
+                    move || state.section.get() == Section::Storage,
+                    move || cache_bar(state),
+                ))
+                .child(when(
+                    move || {
+                        state.group.with(Option::is_none)
+                            && !(state.section.get() == Section::Expenses
+                                && !state.chosen.with(HashSet::is_empty))
+                    },
+                    move || ui::caption(move || nsh_core::t!(state.section.get().hint())),
+                ))
+                .child(when(
+                    move || {
+                        state.section.get() == Section::Expenses
+                            && !state.chosen.with(HashSet::is_empty)
+                    },
+                    move || receipts::summary(state),
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            view().flex_1().min_w(px(0.0)).child(
+                                ui::caption(move || {
+                                    if reader.loading() {
+                                        return nsh_core::t!("mail.loading");
+                                    }
+                                    state.page.with(|page| {
+                                        nsh_core::t!(
+                                            "organizer.totals",
+                                            count = page.messages,
+                                            size = model::size(page.bytes, page.unknown_sizes),
+                                            page = state.cursors.with(Vec::len) + 1
+                                        )
+                                    })
+                                })
+                                .truncate(),
+                            ),
+                        )
+                        .child(
+                            ui::icon_button(Icon::ChevronLeft, "organizer.previous")
+                                .disabled(move || disabled() || state.cursors.with(Vec::is_empty))
+                                .on_press(previous),
+                        )
+                        .child(
+                            ui::icon_button(Icon::ChevronRight, "organizer.next")
+                                .disabled(move || {
+                                    disabled() || state.page.with(|page| page.next.is_none())
+                                })
+                                .on_press(next),
+                        )
+                        .child(
+                            ui::icon_button(Icon::Refresh, "organizer.refresh")
+                                .disabled(move || busy.get() || reader.loading())
+                                .on_press(move || state.refresh()),
+                        ),
+                ),
+        )
+        .child(dynamic(move || {
+            if let Some(error) = reader.error() {
+                return Some(
+                    view()
+                        .flex_1()
+                        .px_4()
+                        .gap_2()
+                        .child(ui::inline_error(move || error.text()))
+                        .child(
+                            ui::button(Variant::Outline, tr("common.retry"))
+                                .on_press(move || state.refresh()),
+                        )
+                        .into_element(),
+                );
+            }
+            if state.page.with(|p| p.items.is_empty()) {
+                return Some(if reader.loading() {
+                    ui::loading_state("mail.loading").into_element()
+                } else {
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .justify_center()
+                        .px_5()
+                        .child(ui::note(tr("organizer.empty")))
+                        .into_element()
+                });
+            }
+            Some(untracked(|| rows(state).into_element()))
+        }))
+        .child(dynamic(move || {
+            state.issue.get().map(|issue| {
+                view()
+                    .px_4()
+                    .py_1()
+                    .child(ui::inline_error(move || issue.text()))
+                    .into_element()
+            })
+        }))
+        .child(when(
+            move || state.summary.with(|s| !s.is_empty()),
+            move || {
+                view()
+                    .px_4()
+                    .py_1()
+                    .child(ui::note(move || state.summary.get()))
+            },
+        ))
+        .child(ui::dialog_footer(footer(state, disabled)));
+    ui::modal(
+        tr("organizer.title"),
+        px(700.0),
+        ui::ModalPlacement::Adaptive,
+        close,
+        content,
+    )
+}
+
+fn controls(state: Center) -> impl IntoElement {
+    let account_label = move || {
+        state.account.get().map_or_else(
+            || nsh_core::t!("mail.all_accounts"),
+            |id| state.store.folder_account_address(id),
+        )
+    };
+    let account = ui::menu(
+        ui::menu_button(ButtonSize::Sm, account_label, tr("mail.smart.account")),
+        false,
+    )
+    .child(
+        ui::check_menu_item(
+            tr("mail.all_accounts"),
+            move || state.account.get().is_none(),
+            move || set_account(state, None),
+        )
+        .disabled(state.busy),
+    )
+    .children(state.store.accounts().into_iter().map(move |account| {
+        let id = account.id;
+        let label = account.label().to_owned();
+        ui::check_menu_item(
+            move || label.clone(),
+            move || state.account.get() == Some(id),
+            move || set_account(state, Some(id)),
+        )
+        .disabled(state.busy)
+    }));
+    let filter = dynamic(move || {
+        let section = state.section.get();
+        if section == Section::Subscriptions {
+            return None;
+        }
+        Some(
+            ui::menu(
+                ui::menu_button(
+                    ButtonSize::Sm,
+                    move || nsh_core::t!(state.filter.get().label()),
+                    tr("organizer.filter"),
+                ),
+                false,
+            )
+            .children(section.filters().into_iter().map(move |filter| {
+                ui::check_menu_item(
+                    tr(filter.label()),
+                    move || state.filter.get() == filter,
+                    move || {
+                        batch(|| {
+                            state.filter.set(filter);
+                            state.search();
+                        })
+                    },
+                )
+                .disabled(state.busy)
+            }))
+            .into_element(),
+        )
+    });
+    let draft = state.draft;
+    let search = ui::search_field(
+        "organizer.search",
+        draft,
+        move || !draft.with(String::is_empty) || !state.term.with(String::is_empty),
+        move || state.search(),
+        move || {
+            draft.set(String::new());
+            state.search();
+        },
+    );
+    view()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(when(
+                    move || state.group.with(Option::is_some),
+                    move || {
+                        ui::sized_icon_label_button(
+                            Variant::Ghost,
+                            ButtonSize::Sm,
+                            Icon::Back,
+                            tr("organizer.subscriptions"),
+                        )
+                        .disabled(state.busy)
+                        .on_press(move || state.leave())
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .style_when(move || state.group.with(Option::is_some), |s| s.hidden())
+                        .child(account),
+                )
+                .child(filter),
+        )
+        .child(search)
+}
+
+fn set_account(state: Center, id: Option<AccountId>) {
+    if state.busy.get_untracked() {
+        return;
+    }
+    batch(|| {
+        state.account.set(id);
+        state.search();
+    });
+}
+
+fn cache_bar(state: Center) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(view().flex_1().min_w(px(0.0)).child(ui::caption(move || {
+            let cache = state.cache.get();
+            nsh_core::t!(
+                "organizer.cache",
+                clear = format_file_size(cache.evictable),
+                kept = format_file_size(cache.pinned)
+            )
+        })))
+        .child(
+            ui::sized_button(
+                Variant::Outline,
+                ButtonSize::Sm,
+                tr("organizer.cache.clear"),
+            )
+            .disabled(move || state.busy.get() || state.cache.get().evictable == 0)
+            .on_press(move || actions::clear_cache(state)),
+        )
+}
+
+fn rows(state: Center) -> impl IntoElement {
+    nsh_core::element::list(
+        move || state.page.with(|page| page.items.len()),
+        move |at| {
+            let row = computed(move || {
+                state
+                    .page
+                    .with(|page| page.items.get(at.index()).cloned().map(Rc::new))
+            });
+            let title = move || {
+                row.get()
+                    .map(|item| model::title(&item, state.grouped()))
+                    .unwrap_or_default()
+            };
+            let context = move || {
+                row.get()
+                    .map(|item| {
+                        let account = state.store.folder_account_address(item.message.account);
+                        let from = model::sender(&item);
+                        let day = crate::pages::records::date_text(item.message.date);
+                        format!("{account} · {from} · {day}")
+                    })
+                    .unwrap_or_default()
+            };
+            let feedback = move || {
+                row.get().and_then(|item| {
+                    state
+                        .feedback
+                        .with(|known| known.get(&item.message.id).cloned())
+                })
+            };
+            let detail = move || {
+                feedback()
+                    .map(|(label, _)| label)
+                    .or_else(|| {
+                        row.get().map(|item| {
+                            let text = model::detail(state.section.get(), &item, state.grouped());
+                            if state.section.get() == Section::Tasks
+                                && model::overdue(&item, state.now.get())
+                            {
+                                nsh_core::t!("organizer.overdue_row", detail = text)
+                            } else {
+                                text
+                            }
+                        })
+                    })
+                    .unwrap_or_default()
+            };
+            let problem = move || {
+                feedback().is_some_and(|(_, problem)| problem)
+                    || (state.section.get() == Section::Tasks
+                        && row
+                            .get()
+                            .is_some_and(|item| model::overdue(&item, state.now.get())))
+            };
+            let selected = move || {
+                row.get()
+                    .is_some_and(|item| state.chosen.with(|ids| ids.contains(&item.message.id)))
+            };
+            let toggle = move || {
+                if state.busy.get_untracked() {
+                    return;
+                }
+                if let Some(item) = row.get_untracked() {
+                    let id = item.message.id;
+                    state.chosen.update(|ids| {
+                        if !ids.remove(&id) {
+                            ids.insert(id);
+                        }
+                    });
+                }
+            };
+            let check = ui::selection_box(
+                "organizer-select",
+                move || nsh_core::t!("organizer.select", title = title()),
+                selected,
+                || false,
+                toggle,
+            );
+            let main = ui::organizer_row(title, context, detail, selected, problem)
+                .disabled(state.busy)
+                .on_press(move || {
+                    if let Some(item) = row.get_untracked() {
+                        state.activate(&item);
+                    }
+                });
+            let action = when(
+                move || {
+                    state.grouped()
+                        || matches!(state.section.get(), Section::Tasks | Section::Expenses)
+                },
+                move || {
+                    ui::icon_button(Icon::Mail, "mail.reader.attachment_original")
+                        .accessibility_label(move || {
+                            Some(SharedString::from(nsh_core::t!(
+                                "organizer.original",
+                                title = title()
+                            )))
+                        })
+                        .disabled(state.busy)
+                        .on_press(move || {
+                            if let Some(item) = row.get_untracked() {
+                                state.original(item.message.id);
+                            }
+                        })
+                },
+            );
+            view()
+                .px_3()
+                .flex_row()
+                .gap_1()
+                .items_center()
+                .child(check)
+                .child(main)
+                .child(action)
+        },
+    )
+    .keys(move || {
+        state.page.with(|page| {
+            page.items
+                .iter()
+                .map(|item| item.message.id.get())
+                .collect::<Vec<_>>()
+        })
+    })
+    .estimated_item_size(px(76.0))
+    .test_id("organizer-rows")
+    .flex_1()
+    .min_h(px(0.0))
+}
+
+fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
+    let count = move || state.chosen.with(HashSet::len);
+    let all = move || count() > 0 && count() == state.page.with(|p| p.items.len());
+    let select = ui::selection_box(
+        "organizer-page",
+        tr("organizer.select_page"),
+        all,
+        move || count() > 0 && !all(),
+        move || {
+            if disabled() {
+                return;
+            }
+            let ids = if all() {
+                HashSet::new()
+            } else {
+                state
+                    .page
+                    .with_untracked(|page| page.items.iter().map(|i| i.message.id).collect())
+            };
+            state.chosen.set(ids);
+        },
+    );
+    let action = move || match state.section.get() {
+        Section::Tasks if state.filter.get() == Filter::Done => "organizer.reopen",
+        Section::Tasks if state.filter.get() == Filter::Deferred => "organizer.restore",
+        Section::Tasks => "organizer.complete",
+        Section::Subscriptions if state.grouped() => "organizer.unsubscribe",
+        Section::Subscriptions => "mail.reader.mark_read",
+        Section::Storage => "organizer.trash",
+        Section::Expenses => export::label(),
+    };
+    let run = move || {
+        if disabled() || count() == 0 {
+            return;
+        }
+        actions::run(state);
+    };
+    view()
+        .flex_row()
+        .flex_1()
+        .items_center()
+        .flex_wrap()
+        .gap_1()
+        .child(select)
+        .child(ui::caption(move || {
+            nsh_core::t!("organizer.selected", count = count())
+        }))
+        .child(view().flex_1())
+        .child(when(
+            move || state.section.get() == Section::Expenses && count() > 0,
+            move || receipts::status_menu(state, disabled),
+        ))
+        .child(when(
+            move || state.busy.get() && state.grouped(),
+            move || {
+                ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("organizer.stop"))
+                    .disabled(state.stop)
+                    .on_press(move || state.stop.set(true))
+            },
+        ))
+        .child(
+            ui::sized_button(Variant::Primary, ButtonSize::Sm, move || {
+                nsh_core::t!(action())
+            })
+            .disabled(move || disabled() || count() == 0)
+            .on_press(run),
+        )
+}

@@ -1,7 +1,10 @@
 //! Local mail review and private records. Pages are invalidated by mail events.
 
 use super::{Message, Store};
-use fluxmail_proto::{LocalMailCoverage, MessageId, Query, Response, SearchScope};
+use fluxmail_proto::{
+    AttachmentCache, Command, LocalMailCoverage, MessageId, MessageRecord, OrganizerPage,
+    OrganizerQuery, Query, Response, SearchScope,
+};
 use nsh_core::{
     notifications::{Notification, NotificationPermission},
     prelude::*,
@@ -29,5 +32,47 @@ impl Store {
             Response::LocalMailCoverage(coverage) => Ok(coverage),
             _ => Err(Message::MailOperation),
         }
+    }
+
+    pub(crate) async fn organizer_page(
+        self,
+        query: OrganizerQuery,
+    ) -> Result<OrganizerPage, Message> {
+        match self.request(Query::Organizer(query)).await? {
+            Response::Organizer(page) => Ok(page),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn message_record(self, message: MessageId) -> Result<MessageRecord, Message> {
+        match self.request(Query::MessageRecord(message)).await? {
+            Response::MessageRecord(record) => Ok(record),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn save_record(
+        self,
+        message: MessageId,
+        expected: MessageRecord,
+        record: MessageRecord,
+    ) -> Result<(), Message> {
+        self.send(Command::SetMessageRecord {
+            message,
+            expected: Box::new(expected),
+            record: Box::new(record),
+        })
+        .await
+    }
+
+    pub(crate) async fn attachment_cache(self) -> Result<AttachmentCache, Message> {
+        match self.request(Query::AttachmentCache).await? {
+            Response::AttachmentCache(state) => Ok(state),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn clear_attachment_cache(self) -> Result<(), Message> {
+        self.send(Command::ClearAttachmentCache).await
     }
 }

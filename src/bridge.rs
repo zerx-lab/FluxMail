@@ -251,6 +251,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     let nav = ensure_nav();
     pages::ensure_compose_cache(nav);
     pages::provide_label_dialogs();
+    pages::provide_record_dialogs();
     let extensions = ensure_extensions();
     let alerts = if let Some(existing) = crate::store::try_use_mail_alerts() {
         existing
@@ -284,6 +285,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         .child(mobile_root.then(pages::mobile_compose_dialog))
         .child(root_provider.then(pages::contact_editor_overlay))
         .child(root_provider.then(pages::label_dialogs))
+        .child(root_provider.then(pages::record_dialog))
         .child(mobile_root.then(|| {
             when(
                 move || matches!(store.load(), Load::Ready),

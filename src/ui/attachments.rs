@@ -213,7 +213,7 @@ fn row_height() -> Points {
     if is_desktop() { px(44.0) } else { px(64.0) }
 }
 
-fn selection(
+pub(crate) fn selection(
     id: &'static str,
     name: impl Fn() -> String + 'static,
     selected: impl Fn() -> bool + Copy + 'static,

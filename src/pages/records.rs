@@ -1,0 +1,583 @@
+//! Local notes on one message, shared by the reader, list and organizer.
+//! Editors hold a snapshot, never a live list row that could be recycled.
+
+use std::rc::Rc;
+
+use fluxmail_proto::{
+    Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary, TaskStatus,
+};
+use jiff::{Timestamp, civil::Date};
+use nsh_core::prelude::*;
+
+use super::message_actions::Targets;
+use crate::{
+    i18n::tr,
+    store::{Message, Store, use_store},
+    ui::{self, Icon, Variant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Task,
+    Expense,
+}
+
+impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Task => "organizer.task.edit",
+            Self::Expense => "organizer.expense.edit",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Request {
+    message: MessageId,
+    subject: String,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Records(Signal<Option<Request>>);
+
+impl Records {
+    pub(super) fn ensure() -> Self {
+        use_context::<Self>().unwrap_or_else(|| {
+            let state = Self(signal(None));
+            provide_context(state);
+            state
+        })
+    }
+
+    pub(super) fn open(self, kind: Kind, message: &MessageSummary) {
+        self.0.set(Some(Request {
+            message: message.id,
+            subject: message.subject.clone(),
+            kind,
+        }));
+    }
+}
+
+pub(crate) fn provide_record_dialogs() {
+    Records::ensure();
+}
+
+pub(super) fn actions(targets: Targets) -> impl IntoElement {
+    let state = Records::ensure();
+    let single = Rc::clone(&targets);
+    when(
+        move || single().len() == 1,
+        move || {
+            view().children(
+                [
+                    (Kind::Task, Icon::CheckCircle),
+                    (Kind::Expense, Icon::FileText),
+                ]
+                .map(|(kind, icon)| {
+                    let targets = Rc::clone(&targets);
+                    ui::menu_item(Some(icon), tr(kind.title()), move || {
+                        if let [message] = targets().as_slice() {
+                            state.open(kind, message);
+                        }
+                    })
+                }),
+            )
+        },
+    )
+}
+
+pub(crate) fn record_dialog() -> impl IntoElement {
+    let store = use_store();
+    let state = Records::ensure();
+    dynamic(move || {
+        let request = state.0.get()?;
+        Some(untracked(|| {
+            ui::defer_form_sync();
+            let id = request.message;
+            let loaded = signal(None);
+            let reload = move || {
+                loaded.set(None);
+                spawn(async move {
+                    loaded.try_set(Some(store.message_record(id).await));
+                });
+            };
+            reload();
+            let busy = signal(false);
+            let close = move || {
+                if !busy.get_untracked() {
+                    state.0.try_set(None);
+                }
+            };
+            let title = request.kind.title();
+            let content = view()
+                .style_when(ui::is_compact, |s| s.flex_1())
+                .min_h(px(0.0))
+                .child(ui::dialog_header_with_disabled_close(
+                    tr(title),
+                    move || busy.get(),
+                    close,
+                ))
+                .child(dynamic(move || {
+                    Some(match loaded.get() {
+                        None => ui::loading_state("mail.loading").into_element(),
+                        Some(Err(error)) => ui::dialog_body()
+                            .gap_2()
+                            .child(ui::inline_error(move || error.text()))
+                            .child(
+                                ui::button(Variant::Outline, tr("common.retry")).on_press(reload),
+                            )
+                            .into_element(),
+                        Some(Ok(record)) => untracked(|| {
+                            form(store, request.clone(), record, busy, close).into_element()
+                        }),
+                    })
+                }));
+            ui::modal(
+                tr(title),
+                ui::DIALOG_WIDTH,
+                ui::ModalPlacement::Adaptive,
+                close,
+                content,
+            )
+            .into_element()
+        }))
+    })
+}
+
+pub(super) fn task_label(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Open => "organizer.task.open",
+        TaskStatus::Waiting => "organizer.task.waiting",
+        TaskStatus::Done => "organizer.task.done",
+    }
+}
+
+pub(super) fn expense_label(status: ExpenseStatus) -> &'static str {
+    match status {
+        ExpenseStatus::Pending => "organizer.expense.pending",
+        ExpenseStatus::Submitted => "organizer.expense.submitted",
+        ExpenseStatus::Reimbursed => "organizer.expense.reimbursed",
+        ExpenseStatus::Ignored => "organizer.expense.ignored",
+    }
+}
+
+fn status<T: Copy + Eq + 'static, const N: usize>(
+    value: Signal<T>,
+    choices: [T; N],
+    label: fn(T) -> &'static str,
+    busy: Signal<bool>,
+) -> impl IntoElement {
+    view()
+        .gap_1()
+        .child(ui::caption(tr("organizer.status")))
+        .child(
+            ui::menu(
+                ui::dropdown_field_trigger(
+                    move || SharedString::from(nsh_core::t!(label(value.get()))),
+                    tr("organizer.status"),
+                    move || !busy.get(),
+                ),
+                false,
+            )
+            .children(choices.map(|option| {
+                ui::check_menu_item(
+                    tr(label(option)),
+                    move || value.get() == option,
+                    move || value.set(option),
+                )
+                .disabled(busy)
+            })),
+        )
+}
+
+pub(super) fn amount_text(hundredths: u64) -> String {
+    format!("{}.{:02}", hundredths / 100, hundredths % 100)
+}
+
+fn amount(text: &str) -> Result<Option<u64>, Message> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || Message::Label("organizer.expense.invalid");
+    let (units, fraction) = text.split_once(['.', '。']).unwrap_or((text, ""));
+    if units.is_empty()
+        || units.len() > 12
+        || fraction.len() > 2
+        || !units
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+        || (units != text && fraction.is_empty())
+    {
+        return Err(invalid());
+    }
+    let whole = units.parse::<u64>().map_err(|_| invalid())?;
+    let pennies = match fraction {
+        "" => 0,
+        _ => {
+            fraction.parse::<u64>().map_err(|_| invalid())?
+                * if fraction.len() == 1 { 10 } else { 1 }
+        }
+    };
+    Ok(Some(whole * 100 + pennies))
+}
+
+pub(super) fn date_text(seconds: i64) -> String {
+    Timestamp::from_second(seconds)
+        .map(|at| at.to_zoned_datetime(ui::local_zone()).date().to_string())
+        .unwrap_or_default()
+}
+
+fn due_date(text: &str, original: Option<i64>) -> Result<Option<i64>, Message> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if original.is_some_and(|at| date_text(at) == text) {
+        return Ok(original);
+    }
+    let invalid = || Message::Label("mail.advanced.invalid_date");
+    let date = text.parse::<Date>().map_err(|_| invalid())?;
+    if date.to_string() != text {
+        return Err(invalid());
+    }
+    let end = date
+        .at(23, 59, 59, 0)
+        .to_zoned_datetime(ui::local_zone())
+        .map_err(|_| invalid())?;
+    if end.date() != date {
+        return Err(invalid());
+    }
+    Ok(Some(end.timestamp().as_second()))
+}
+
+#[derive(Clone, Copy)]
+struct Fields {
+    task: Signal<TaskStatus>,
+    due: Signal<String>,
+    alarm: Signal<Option<i64>>,
+    expense: Signal<ExpenseStatus>,
+    number: Signal<String>,
+    amount: Signal<String>,
+    currency: Signal<String>,
+    note: Signal<String>,
+}
+
+impl Fields {
+    fn new(kind: Kind, base: &MessageRecord) -> Self {
+        let task = base.task.as_ref();
+        let expense = base.expense.as_ref();
+        let note = match kind {
+            Kind::Task => task.map(|t| t.note.clone()),
+            Kind::Expense => expense.map(|e| e.note.clone()),
+        };
+        Self {
+            task: signal(task.map_or(TaskStatus::Open, |t| t.status)),
+            due: signal(task.and_then(|t| t.due).map(date_text).unwrap_or_default()),
+            alarm: signal(task.and_then(|task| task.remind_at)),
+            expense: signal(expense.map_or(ExpenseStatus::Pending, |e| e.status)),
+            number: signal(expense.map(|e| e.number.clone()).unwrap_or_default()),
+            amount: signal(
+                expense
+                    .and_then(|e| e.hundredths)
+                    .map(amount_text)
+                    .unwrap_or_default(),
+            ),
+            currency: signal(expense.map(|e| e.currency.clone()).unwrap_or_default()),
+            note: signal(note.unwrap_or_default()),
+        }
+    }
+
+    fn record(
+        self,
+        mut record: MessageRecord,
+        kind: Kind,
+        remove: bool,
+    ) -> Result<MessageRecord, Message> {
+        let note = self.note.get_untracked().trim().to_owned();
+        if !remove && note.chars().count() > 2048 {
+            return Err(Message::Label("organizer.note_limit"));
+        }
+        match (kind, remove) {
+            (Kind::Task, true) => record.task = None,
+            (Kind::Expense, true) => record.expense = None,
+            (Kind::Task, false) => {
+                let due = due_date(
+                    &self.due.get_untracked(),
+                    record.task.as_ref().and_then(|t| t.due),
+                )?;
+                let status = self.task.get_untracked();
+                let remind_at = self
+                    .alarm
+                    .get_untracked()
+                    .filter(|_| status != TaskStatus::Done);
+                if let Some(at) = remind_at {
+                    if due.is_some_and(|end| at > end) {
+                        return Err(Message::Label("organizer.task.after_due"));
+                    }
+                    if ui::now_seconds().is_some_and(|now| at <= now) {
+                        return Err(Message::Label("organizer.task.past"));
+                    }
+                }
+                record.task = Some(MailTask {
+                    status,
+                    remind_at,
+                    due,
+                    note,
+                });
+            }
+            (Kind::Expense, false) => {
+                let number = self.number.get_untracked().trim().to_owned();
+                let hundredths = amount(&self.amount.get_untracked())?;
+                let currency = self.currency.get_untracked().trim().to_ascii_uppercase();
+                if (hundredths.is_some() || !currency.is_empty())
+                    && (currency.len() != 3 || !currency.bytes().all(|c| c.is_ascii_uppercase()))
+                {
+                    return Err(Message::Label("organizer.expense.invalid_currency"));
+                }
+                if number.chars().count() > 128 {
+                    return Err(Message::Label("organizer.expense.number_limit"));
+                }
+                record.expense = Some(Expense {
+                    status: self.expense.get_untracked(),
+                    number,
+                    hundredths,
+                    currency,
+                    note,
+                });
+            }
+        }
+        Ok(record)
+    }
+}
+
+fn form(
+    store: Store,
+    request: Request,
+    record: MessageRecord,
+    busy: Signal<bool>,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let kind = request.kind;
+    let id = request.message;
+    let old = match kind {
+        Kind::Task => record.task.is_some(),
+        Kind::Expense => record.expense.is_some(),
+    };
+    let subject = request.subject;
+    let fields = Fields::new(kind, &record);
+    let error = signal(None::<Message>);
+    let submit = Rc::new(move |remove| {
+        if busy.get_untracked() {
+            return;
+        }
+        let before = record.clone();
+        let updated = match fields.record(before.clone(), kind, remove) {
+            Ok(value) => value,
+            Err(problem) => {
+                error.set(Some(problem));
+                return;
+            }
+        };
+        busy.set(true);
+        error.set(None);
+        store.run_operation(async move {
+            if remove {
+                match ui::confirm_destructive(
+                    nsh_core::t!("organizer.remove.title"),
+                    "organizer.remove.detail",
+                    "organizer.remove",
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    answer => {
+                        busy.try_set(false);
+                        error.try_set(answer.err());
+                        return;
+                    }
+                }
+            }
+            let result = store.save_record(id, before, updated).await;
+            busy.try_set(false);
+            match result {
+                Ok(()) => close(),
+                Err(Message::Conflict) => {
+                    error.try_set(Some(Message::Label("organizer.conflict")));
+                }
+                Err(problem) => {
+                    error.try_set(Some(problem));
+                }
+            }
+        });
+    });
+    let remove = Rc::clone(&submit);
+    let locked = move || busy.get();
+    let options = match kind {
+        Kind::Task => view()
+            .gap_3()
+            .child(status(
+                fields.task,
+                [TaskStatus::Open, TaskStatus::Waiting, TaskStatus::Done],
+                task_label,
+                busy,
+            ))
+            .child(
+                ui::text_field("organizer.task.due", fields.due)
+                    .optional()
+                    .code()
+                    .disabled(locked),
+            )
+            .child(when(
+                move || fields.task.get() != TaskStatus::Done,
+                move || {
+                    ui::date_time_field(
+                        "organizer.task.alarm",
+                        fields.alarm,
+                        "organizer.task.no_alarm",
+                    )
+                    .optional()
+                    .disabled(locked)
+                },
+            ))
+            .child(ui::caption(tr("organizer.task.hint"))),
+        Kind::Expense => view()
+            .gap_3()
+            .child(status(
+                fields.expense,
+                [
+                    ExpenseStatus::Pending,
+                    ExpenseStatus::Submitted,
+                    ExpenseStatus::Reimbursed,
+                    ExpenseStatus::Ignored,
+                ],
+                expense_label,
+                busy,
+            ))
+            .child(
+                ui::text_field("organizer.expense.number", fields.number)
+                    .code()
+                    .optional()
+                    .disabled(locked),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            ui::text_field("organizer.expense.amount", fields.amount)
+                                .optional()
+                                .code()
+                                .disabled(locked),
+                        ),
+                    )
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(
+                            ui::text_field("organizer.expense.currency", fields.currency)
+                                .optional()
+                                .code()
+                                .disabled(locked),
+                        ),
+                    ),
+            ),
+    };
+    view()
+        .style_when(ui::is_compact, |s| s.flex_1())
+        .min_h(px(0.0))
+        .child(
+            scroll()
+                .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))
+                .style_when(|| !ui::is_compact(), |s| s.max_h(px(480.0)))
+                .child(
+                    ui::dialog_body()
+                        .gap_3()
+                        .child(
+                            ui::group_heading(move || {
+                                if subject.is_empty() {
+                                    nsh_core::t!("mail.no_subject")
+                                } else {
+                                    subject.clone()
+                                }
+                            })
+                            .truncate(),
+                        )
+                        .child(options)
+                        .child(
+                            ui::text_field("organizer.note", fields.note)
+                                .optional()
+                                .multiline()
+                                .disabled(locked),
+                        )
+                        .child(ui::caption(tr("organizer.private"))),
+                ),
+        )
+        .child(dynamic(move || {
+            error.get().map(|problem| {
+                view()
+                    .px_5()
+                    .pb_2()
+                    .child(ui::inline_error(move || problem.text()))
+                    .into_element()
+            })
+        }))
+        .child(ui::dialog_footer(
+            view()
+                .flex_row()
+                .flex_1()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(old.then(|| {
+                    ui::button(Variant::Ghost, tr("organizer.remove"))
+                        .disabled(busy)
+                        .on_press(move || remove(true))
+                }))
+                .child(view().flex_1())
+                .child(
+                    ui::button(Variant::Outline, tr("common.cancel"))
+                        .disabled(busy)
+                        .on_press(close),
+                )
+                .child(
+                    ui::button(Variant::Primary, tr("organizer.save"))
+                        .disabled(busy)
+                        .on_press(move || submit(false)),
+                ),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn money_is_decimal_exact_and_ambiguous_input_is_refused() {
+        for (value, cents) in [
+            ("0", 0),
+            ("1.1", 110),
+            ("3.05", 305),
+            ("99。99", 9999),
+            ("999999999999.99", 99_999_999_999_999),
+        ] {
+            assert_eq!(amount(value).unwrap(), Some(cents));
+            assert_eq!(amount(&amount_text(cents)).unwrap(), Some(cents));
+        }
+        for value in [
+            "-1",
+            "12.345",
+            ".5",
+            "1.",
+            "1e3",
+            "1,200",
+            "1234567890123",
+            "¥1",
+            "3 5",
+        ] {
+            assert!(amount(value).is_err());
+        }
+        assert_eq!(amount(" ").unwrap(), None);
+    }
+}

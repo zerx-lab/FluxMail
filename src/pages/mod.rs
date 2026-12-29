@@ -36,6 +36,7 @@ mod mail_reader;
 mod message_actions;
 mod notifications;
 mod people;
+mod records;
 mod search_editor;
 mod server_settings;
 mod settings;
@@ -62,6 +63,7 @@ pub(crate) use mail::{
 pub(crate) use mail_list::mail_list_surface;
 pub(crate) use mail_reader::mail_reader_surface;
 pub(crate) use notifications::notifications_settings_surface;
+pub(crate) use records::{provide_record_dialogs, record_dialog};
 pub(crate) use settings::{
     certificate_review, over_pages, provide_over_pages, settings_tab_surface,
 };

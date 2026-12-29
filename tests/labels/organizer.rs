@@ -1,0 +1,425 @@
+use super::*;
+
+const OPEN: &str = "role:button[Mail organizer]";
+const SAVE: &str = "role:button[Save record]";
+const ROWS: &str = "id:organizer-rows";
+
+fn save(app: &mut Headless) -> Result<(), String> {
+    app.press(SAVE)?;
+    app.wait_for_gone(SAVE, GONE)
+}
+
+#[test]
+fn add_complete_and_reopen_a_task_from_the_reader() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    open_reader(&mut app, "Alpha report").unwrap();
+    app.press("role:menuitem[Edit follow-up…]").unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Note", "Confirm shipment").unwrap();
+    app.type_text("label:Due date (YYYY-MM-DD)", "2026-10-09")
+        .unwrap();
+    save(&mut app).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(ROWS).unwrap();
+    app.wait_for("id:organizer-rows >> text:/Confirm shipment/")
+        .unwrap();
+    app.press("label:Select Alpha report").unwrap();
+    app.press("role:button[Mark complete]").unwrap();
+    app.wait_for_gone(ROWS, GONE).unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Completed]").unwrap();
+    app.wait_for("id:organizer-rows >> text:Alpha report")
+        .unwrap();
+    app.press("id:organizer-page").unwrap();
+    app.press("role:button[Reopen]").unwrap();
+    app.wait_for_gone(ROWS, GONE).unwrap();
+    app.press_key("escape").unwrap();
+    drop(app);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("id:organizer-rows >> text:/Confirm shipment/")
+        .unwrap();
+    app.press("id:organizer-rows >> text:Alpha report").unwrap();
+    app.wait_for(SAVE).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Note").unwrap(),
+        Some("Confirm shipment")
+    );
+}
+
+#[test]
+fn expense_register_checks_the_amount_and_exports_only_selected_rows() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    open_reader(&mut app, "Beta report").unwrap();
+    app.press("role:menuitem[Record expense…]").unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Receipt number", "AB-10").unwrap();
+    app.type_text("label:Amount", "0.123").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("text:/Enter a nonnegative amount/").unwrap();
+    app.clear("label:Amount").unwrap();
+    app.type_text("label:Amount", "15.1").unwrap();
+    app.type_text("label:Currency (e.g. USD)", "cny").unwrap();
+    app.type_text("label:Note", "=1+1").unwrap();
+    save(&mut app).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:/CNY 15.10/")
+        .unwrap();
+    app.press("label:Select Beta report").unwrap();
+    let report = dir.path().join("expenses.csv");
+    app.on_save_dialog(Some(report.clone())).unwrap();
+    app.press("role:button[Export CSV…]").unwrap();
+    app.wait_for("Exported 1 receipt rows.").unwrap();
+    let content = std::fs::read_to_string(report).unwrap();
+    assert!(content.contains("Beta report") && content.contains("CNY,15.10"));
+    assert!(content.contains("'=1+1"));
+    assert!(!content.contains("Alpha report"));
+}
+
+#[test]
+fn review_a_list_and_skip_unverified_methods_without_sending() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        let mut first = message(1, "Monday issue");
+        let mut second = message(2, "Friday issue");
+        first.list_id = Some("news.example.org".to_owned());
+        second.list_id = first.list_id.clone();
+        db.insert_messages(inbox, vec![first, second]).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Subscriptions]").unwrap();
+    app.wait_for("id:organizer-rows >> text:news.example.org")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:/2 messages/")
+        .unwrap();
+    app.press("label:Select news.example.org").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Verify and unsubscribe".to_owned()));
+    app.press("role:button[Unsubscribe…]").unwrap();
+    app.wait_for("text:/0 requested · 1 skipped/").unwrap();
+    app.press("id:organizer-rows >> text:news.example.org")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:Friday issue")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:Monday issue")
+        .unwrap();
+    assert!(
+        SqliteStorage::open(&path)
+            .unwrap()
+            .outbox(None)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn clearing_cache_preserves_the_mail_and_a_cancelled_move_keeps_selection() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let id = {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let who = account(&mut db, "ada@example.org", true);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        mailbox(&mut db, who, "Trash", MailboxRole::Trash);
+        let mut kept = message(2, "Keep me");
+        kept.flags.flagged = true;
+        let id = db
+            .insert_messages(inbox, vec![message(1, "Old newsletter"), kept])
+            .unwrap()
+            .added[0]
+            .id;
+        db.set_message_part(id, &fluxmail_proto::PartId("1".to_owned()), vec![2; 512])
+            .unwrap();
+        id
+    };
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Storage]").unwrap();
+    app.wait_for("id:organizer-rows >> text:Old newsletter")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:organizer-rows >> text:Keep me")
+            .unwrap()
+    );
+    app.on_dialog(|_| DialogAnswer::Press("Clear temporary cache".to_owned()));
+    app.press("role:button[Clear cache…]").unwrap();
+    app.wait_for("text:/Temporary cache cleared/").unwrap();
+    let db = SqliteStorage::open(&path).unwrap();
+    assert_eq!(db.attachment_cache().unwrap().evictable, 0);
+    assert_eq!(db.summaries(&[id]).unwrap().len(), 1);
+    // The configured test account has no credentials. Dismiss its sign-in
+    // notification before using the dialog footer beneath it.
+    if app
+        .screen()
+        .matches("role:button[Dismiss notification]")
+        .unwrap()
+    {
+        app.press("role:button[Dismiss notification]").unwrap();
+    }
+    app.press("label:Select Old newsletter").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press("role:button[Move to Trash…]").unwrap();
+    app.run_for(Duration::from_millis(100)).unwrap();
+    app.wait_for("1 selected on page").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Move to Trash".to_owned()));
+    app.press("role:button[Move to Trash…]").unwrap();
+    app.wait_for_gone("id:organizer-rows >> text:Old newsletter", GONE)
+        .unwrap();
+    app.wait_for("role:button[Undo]").unwrap();
+    app.press("role:button[Undo]").unwrap();
+    expect_message(&mut app, "Old newsletter").unwrap();
+}
+
+#[test]
+fn missed_task_reminder_opens_the_message_and_does_not_repeat_after_restart() {
+    use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let id = {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        let id = db
+            .insert_messages(inbox, vec![message(1, "Timesheet")])
+            .unwrap()
+            .added[0]
+            .id;
+        let record = MessageRecord {
+            task: Some(MailTask {
+                status: TaskStatus::Waiting,
+                due: None,
+                remind_at: Some(1000),
+                note: "Private note".to_owned(),
+            }),
+            expense: None,
+        };
+        db.set_message_record(id, &record).unwrap();
+        assert_eq!(db.next_task_reminder().unwrap(), Some((id, 1000)));
+        id
+    };
+    let mut app = desktop(dir.path());
+    app.wait_for("You have an email to follow up on.").unwrap();
+    assert!(!app.shows("Private note"));
+    app.press("role:button[Open message]").unwrap();
+    app.wait_for("text:Body of Timesheet.").unwrap();
+    drop(app);
+    {
+        let db = SqliteStorage::open(&path).unwrap();
+        assert_eq!(db.next_task_reminder().unwrap(), None);
+        assert_eq!(
+            db.message_record(id).unwrap().unwrap().task.unwrap().note,
+            "Private note"
+        );
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    assert!(!app.shows("You have an email to follow up on."));
+}
+
+#[test]
+fn removing_an_account_names_only_its_private_records_and_cancel_preserves_them() {
+    use fluxmail_proto::{Expense, ExpenseStatus, MailTask, MessageRecord, TaskStatus};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let record = MessageRecord {
+        task: Some(MailTask {
+            status: TaskStatus::Waiting,
+            due: None,
+            remind_at: None,
+            note: "Private supplier".to_owned(),
+        }),
+        expense: Some(Expense {
+            status: ExpenseStatus::Submitted,
+            hundredths: Some(2500),
+            currency: "USD".to_owned(),
+            number: "X123".to_owned(),
+            note: String::new(),
+        }),
+    };
+    let mut ids = Vec::new();
+    {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        for address in ["ada@example.org", "bob@example.org"] {
+            let who = account(&mut db, address, false);
+            let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+            let id = db
+                .insert_messages(inbox, vec![message(1, "Expense")])
+                .unwrap()
+                .added[0]
+                .id;
+            db.set_message_record(id, &record).unwrap();
+            ids.push(id);
+        }
+    }
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.data_dir = Some(dir.path().to_owned());
+    config.environment.os = Os::Android;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press("role:tab[Settings]").unwrap();
+    app.press("role:button[Accounts]").unwrap();
+    let remove = "role:button[Remove ada@example.org]";
+    app.wait_for(remove).unwrap();
+    app.answer_dialogs_myself();
+    app.press(remove).unwrap();
+    app.wait_until("removal preview", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let notice = app.pending_dialog().unwrap().message.clone().unwrap();
+    assert!(notice.contains("Local follow-up records (1) and receipt records (1)"));
+    assert!(!notice.contains("Private supplier"));
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.wait_for(remove).unwrap();
+    drop(app);
+    let db = SqliteStorage::open(&path).unwrap();
+    for id in ids {
+        assert_eq!(db.message_record(id).unwrap(), Some(record.clone()));
+    }
+}
+
+fn seed_receipt(dir: &Path) {
+    use fluxmail_proto::{Expense, ExpenseStatus, MessageRecord};
+    let mut db = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
+    let who = account(&mut db, "ada@example.org", false);
+    let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+    let mut previous = message(1, "Train receipt");
+    previous.date = 1_700_000_000;
+    let mut current = message(2, "Hotel receipt");
+    current.date = 1_800_000_000;
+    let ids = db
+        .insert_messages(inbox, vec![previous, current])
+        .unwrap()
+        .added;
+    for id in ids {
+        db.set_message_record(
+            id.id,
+            &MessageRecord {
+                task: None,
+                expense: Some(Expense {
+                    status: ExpenseStatus::Pending,
+                    hundredths: Some(2250),
+                    currency: "USD".to_owned(),
+                    number: "TX-12".to_owned(),
+                    note: "Trip".to_owned(),
+                }),
+            },
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn month_and_totals_are_scoped_to_the_selection_and_repeated_numbers_prompt_before_export() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("label:Select Hotel receipt").unwrap();
+    app.press("label:Select Hotel receipt").unwrap();
+    app.press("label:Select Train receipt").unwrap();
+    app.wait_for("text:/Repeated numbers: 1 included in totals/")
+        .unwrap();
+    app.wait_for("text:/USD 45.00/").unwrap();
+    app.answer_dialogs_myself();
+    app.press("role:button[Export CSV…]").unwrap();
+    app.wait_until("review similar references", GONE, |s| {
+        s.dialogs().len() == 1
+    })
+    .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Export rows with repeated receipt numbers?")
+    );
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.press("label:Filter by message month").unwrap();
+    app.press("text:January 2027").unwrap();
+    app.wait_for_gone("label:Select Train receipt", GONE)
+        .unwrap();
+    app.wait_for("label:Select Hotel receipt").unwrap();
+    app.press("label:Select Hotel receipt").unwrap();
+    app.press("label:Update selected receipt status").unwrap();
+    app.press("role:menuitem[Submitted]").unwrap();
+    app.wait_until("review update", GONE, |s| s.dialogs().len() == 2)
+        .unwrap();
+    let dialog = app.pending_dialog().unwrap();
+    assert!(dialog.message.as_deref().unwrap().contains("USD 22.50"));
+    app.answer_dialog(DialogAnswer::Press("Update status".to_owned()))
+        .unwrap();
+    app.wait_for("Receipt records updated: 1.").unwrap();
+    app.wait_for("id:organizer-rows >> text:/Submitted/")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:/TX-12/").unwrap();
+}
+
+#[test]
+fn phone_receipt_copy_asks_before_sharing_and_fits_the_screen() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    let select = "label:Select Hotel receipt";
+    let copy = "role:button[Copy CSV…]";
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    for target in [
+        select,
+        copy,
+        "label:Update selected receipt status",
+        "role:button[Receipts]",
+    ] {
+        let layout = app.screen().layout(target).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped, "clipped {target}");
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+    }
+    app.answer_dialogs_myself();
+    app.press(copy).unwrap();
+    app.wait_until("clipboard warning", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
+    assert!(
+        app.pending_dialog()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Other apps may read")
+    );
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+    app.press(copy).unwrap();
+    app.wait_until("copy these rows", GONE, |s| s.dialogs().len() == 2)
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Copy CSV".to_owned()))
+        .unwrap();
+    app.wait_for("Receipt rows copied: 1.").unwrap();
+    let csv = app.screen().clipboard().unwrap();
+    assert!(csv.contains("Hotel receipt") && csv.contains("TX-12"));
+    assert!(!csv.contains("Train receipt"));
+}

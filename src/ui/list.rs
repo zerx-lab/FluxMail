@@ -118,3 +118,54 @@ pub(crate) fn list_status(
         }
     })
 }
+
+/// Compact three-line summary. Selection and the secondary action are
+/// sibling controls so a keyboard press never also opens the message.
+pub(crate) fn organizer_row(
+    title: impl Fn() -> String + Copy + 'static,
+    context: impl Fn() -> String + Copy + 'static,
+    detail: impl Fn() -> String + Copy + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    problem: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    selectable_row(selected)
+        .flex_1()
+        .min_w(px(0.0))
+        .items_start()
+        .px_2()
+        .py_2()
+        .accessibility_label(move || {
+            Some(SharedString::from(format!(
+                "{} · {} · {}",
+                title(),
+                context(),
+                detail()
+            )))
+        })
+        .child(
+            view()
+                .gap_0p5()
+                .min_w(px(0.0))
+                .self_stretch()
+                .child(
+                    text(title)
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    text(context)
+                        .truncate()
+                        .text_xs()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(text(detail).truncate().text_xs().text_color(move || {
+                    if problem() {
+                        theme().destructive
+                    } else {
+                        theme().primary
+                    }
+                })),
+        )
+}

@@ -9,6 +9,7 @@ use std::{
 mod batch;
 mod conversation;
 mod groups;
+mod organizer;
 mod pins;
 mod split;
 mod swipes;
@@ -1572,6 +1573,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         });
     };
     let editing_search = signal(false);
+    let organizing = signal(false);
     let search_dialog = dynamic(move || {
         editing_search.get().then(|| {
             untracked(|| {
@@ -1900,6 +1902,10 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                         .child(
                             ui::icon_button(Icon::SlidersHorizontal, "mail.advanced.title")
                                 .on_press(move || editing_search.set(true)),
+                        )
+                        .child(
+                            ui::icon_button(Icon::Layers, "organizer.title")
+                                .on_press(move || organizing.set(true)),
                         ),
                 )
                 .child(when(
@@ -1962,6 +1968,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .min_h(px(0.0))
             .child(above)
             .child(search_dialog)
+            .child(organizer::dialog(store, nav, list, organizing))
             .child(super::mail::screening::review_dialog(store, nav, reviewing))
             .child((!phone).then(|| batch::controls(store, nav, list)))
             .child(dynamic(move || {
