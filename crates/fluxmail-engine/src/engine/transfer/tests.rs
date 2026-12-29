@@ -153,6 +153,27 @@ fn status_headers_give_the_flags_and_deleted_is_dropped() {
 }
 
 #[test]
+fn legacy_headers_are_preserved_and_mislabeled_documents_are_not_mail() {
+    let message = mbox::read_eml(b"\xef\xbb\xbfSubject: Older\n folded\n\n\xff\n").unwrap();
+    assert_eq!(message.raw, b"Subject: Older\r\n folded\r\n\r\n\xff\r\n");
+    assert!(mbox::read_eml(b"Not an email.").is_err());
+    let mut archive =
+        b"\xef\xbb\xbfFrom - Wed Jan  1 10:00:00 2025\nSubject: One\n\nFrom now on: follow up.\n"
+            .to_vec();
+    let messages = mbox::read(&archive).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages
+            .first()
+            .unwrap()
+            .raw
+            .ends_with(b"From now on: follow up.\r\n")
+    );
+    archive.extend_from_slice(b"\nFrom - Wed Jan  1 11:00:00 2025\n%PDF-1.7\n");
+    assert!(mbox::read(&archive).is_err());
+}
+
+#[test]
 fn an_eml_file_keeps_one_message_with_crlf_lines() {
     let message = mbox::read_eml(b"Status: R\nSubject: Hi\n\nline\r\nbare\n").unwrap();
     assert_eq!(

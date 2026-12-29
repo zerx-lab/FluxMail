@@ -1612,6 +1612,8 @@
   "data.import.file_partial": "%{name}：已导入 %{messages} 封，其余失败。%{reason}",
   "data.import.failed": "无法导入邮件",
   "data.import.too_large": "文件超过 1 GB，请拆分后分别导入。",
+  "data.import.check.regular": "请选择实际的邮件文件和文件夹。无法导入符号链接或特殊文件。",
+  "data.import.check.too_large": "单封邮件超过 64 MiB，请先将它移出导入范围再试。",
   "data.import.empty": "其中没有邮件。",
   "data.import.not_mbox": "这不是 mbox 或 eml 文件。",
   "data.import.not_maildir": "这个文件夹不是 Maildir，请选择含有“cur”或“new”文件夹的目录。",

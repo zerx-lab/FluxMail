@@ -373,10 +373,11 @@ impl Engine {
         }
         let files = &*self.shared.files;
         let messages = found.into_iter().map(|found| {
-            let raw = files.read(&found.path)?;
+            // Mail programs keep a Maildir's lines in LF.
+            let raw = mbox::with_crlf(files.read(&found.path)?);
+            mbox::check_message(&raw)?;
             Ok(mbox::Imported {
-                // Mail programs keep a Maildir's lines in LF.
-                raw: mbox::with_crlf(raw),
+                raw,
                 flags: maildir::flags_of(&found.name, found.directory),
             })
         });

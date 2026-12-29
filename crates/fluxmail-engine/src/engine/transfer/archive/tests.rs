@@ -626,6 +626,31 @@ fn an_export_goes_on_past_a_message_the_server_refuses_and_counts_it() {
 }
 
 #[test]
+fn mislabeled_files_cannot_queue_an_upload_or_create_an_empty_message() {
+    let rig = Rig::new(server());
+    let mailbox = rig.mailbox("Archive").id;
+    for (format, bytes) in [
+        (MessageFormat::Eml, &b"%PDF-1.7\nBinary"[..]),
+        (MessageFormat::Eml, b"{\"format\":1}"),
+        (MessageFormat::Mbox, b"From - Mon Dec  1 00:00:00 2025\nSubject: Good\n\nBody\n\nFrom - Mon Dec  1 00:01:00 2025\nplain text\n"),
+    ] {
+        assert!(import(&rig.engine, mailbox, format, bytes).is_err());
+    }
+    rig.fx.files.put("box/cur/1.M1:2,S", PLAIN);
+    rig.fx.files.put("box/cur/2.M2:2,S", b"not a message");
+    assert!(
+        rig.engine
+            .execute(Command::ImportMaildir {
+                mailbox,
+                path: "box".to_owned()
+            })
+            .is_err()
+    );
+    assert!(rig.messages(mailbox).is_empty());
+    assert!(pending_kinds(&rig.engine).is_empty());
+}
+
+#[test]
 fn a_maildir_with_unix_lines_comes_in_with_the_lines_of_a_message() {
     let rig = Rig::new(server());
     let inbox = rig.mailbox("INBOX").id;

@@ -42,7 +42,7 @@ use crate::{Error, MessageText, NewMessage, QueueImport, Storage, ThreadLinks, p
 
 /// The largest message an import accepts. A server's own limit is checked
 /// when the message is sent to it.
-const MAX_IMPORT_MESSAGE: u64 = 64 * 1024 * 1024;
+const MAX_IMPORT_MESSAGE: u64 = MessageFormat::MAX_IMPORT_BYTES;
 
 /// How many messages one queued operation carries at most.
 const CHUNK_MESSAGES: usize = 20;

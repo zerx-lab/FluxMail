@@ -739,6 +739,76 @@ fn imports_name_the_files_that_failed() {
 }
 
 #[test]
+fn a_mixed_file_import_rejects_documents_but_recognizes_mail_by_its_contents() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let paths = vec![
+        write(
+            files.path(),
+            "notes.txt",
+            "Just notes.\n\nSubject: Not a message.",
+        ),
+        write(files.path(), "renamed.eml", "%PDF-1.7\nBinary content."),
+        write(files.path(), "settings.json", "{\"format\":1}"),
+        write(
+            files.path(),
+            "old.eml",
+            "\u{feff}Subject: Legacy\n folded\n\nBody.\n",
+        ),
+        write(files.path(), "NoExtension", &format!("\u{feff}{MBOX}")),
+    ];
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Trash");
+    app.on_open_dialog(paths).unwrap();
+    app.press(IMPORT_FILES).unwrap();
+    let title = "Messages imported: 3. The rest failed";
+    wait_for(&mut app, title);
+    let spoken = announced(&app, title);
+    for name in ["notes.txt", "renamed.eml", "settings.json"] {
+        assert!(
+            spoken.contains(&format!("{name}: This isn’t an mbox or eml file.")),
+            "{spoken}"
+        );
+    }
+    assert_eq!(
+        subjects(dir.path(), folders.trash),
+        ["First import", "Legacy folded", "Second import"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn maildir_import_rejects_linked_messages_and_directories_before_reading() {
+    use std::os::unix::fs::symlink;
+
+    let (dir, files, outside) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let original = write(
+        outside.path(),
+        "private",
+        "Subject: Other mail\n\nNot selected.\n",
+    );
+    let linked_file = files.path().join("Mailbox");
+    fs::create_dir_all(linked_file.join("cur")).unwrap();
+    symlink(&original, linked_file.join("cur").join("one")).unwrap();
+    let linked_dir = files.path().join("Alternate");
+    fs::create_dir(&linked_dir).unwrap();
+    symlink(outside.path(), linked_dir.join("new")).unwrap();
+
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Trash");
+    for path in [linked_file, linked_dir] {
+        app.on_open_dialog(vec![path]).unwrap();
+        app.press(IMPORT_MAILDIR).unwrap();
+        wait_for(&mut app, "Couldn’t import mail");
+        assert!(announced(&app, "Couldn’t import mail").contains("Symbolic links"));
+        assert!(subjects(dir.path(), folders.trash).is_empty());
+        app.press(DISMISS).unwrap();
+    }
+    assert!(original.exists());
+}
+
+#[test]
 fn retry_only_reads_failed_files_and_remembers_the_original_folder() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());

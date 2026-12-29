@@ -8,7 +8,88 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId, MessageId};
+use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId, MessageFormat, MessageId};
+
+impl MessageFormat {
+    /// Maximum size of a single original, including a member of an archive.
+    pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Recognize a mail header block before treating an arbitrary picked
+    /// file as a message. Keep folded headers, older whitespace before the
+    /// colon, non-UTF-8 values and header-only messages. Never inspect the
+    /// body as text: MIME attachments may be binary.
+    pub fn has_mail_headers(data: &[u8]) -> bool {
+        const FIELDS: &[&[u8]] = &[
+            b"From",
+            b"To",
+            b"Cc",
+            b"Bcc",
+            b"Sender",
+            b"Reply-To",
+            b"Subject",
+            b"Date",
+            b"Message-ID",
+            b"In-Reply-To",
+            b"References",
+            b"Received",
+            b"Return-Path",
+            b"Delivered-To",
+            b"Resent-From",
+            b"Resent-To",
+            b"MIME-Version",
+            b"Content-Type",
+        ];
+        let mut recognized = false;
+        let mut previous = false;
+        for line in data.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                break;
+            }
+            if line.contains(&0) {
+                return false;
+            }
+            if previous
+                && line
+                    .first()
+                    .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+            {
+                continue;
+            }
+            let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+                return false;
+            };
+            let name = line.get(..colon).unwrap_or_default().trim_ascii_end();
+            if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
+                return false;
+            }
+            previous = true;
+            recognized |= FIELDS.iter().any(|field| name.eq_ignore_ascii_case(field));
+        }
+        recognized
+    }
+
+    /// A shared mbox boundary check for the picker’s count and the reader.
+    /// A sentence like “From now on: ...” at the start of a paragraph is
+    /// still part of the preceding message.
+    pub fn is_mbox_separator(line: &[u8]) -> bool {
+        let Some(rest) = line.strip_prefix(b"From ") else {
+            return false;
+        };
+        let mut parts = rest
+            .split(u8::is_ascii_whitespace)
+            .filter(|part| !part.is_empty());
+        parts.next().is_some()
+            && parts.any(|word| {
+                let mut clock = word.split(|byte| *byte == b':');
+                clock.next().is_some_and(|hour| {
+                    (1..=2).contains(&hour.len()) && hour.iter().all(u8::is_ascii_digit)
+                }) && clock.next().is_some_and(|minute| {
+                    minute.len() == 2 && minute.iter().all(u8::is_ascii_digit)
+                })
+            })
+    }
+}
 
 /// The way a folder or an account is laid out as files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -285,6 +366,33 @@ mod tests {
         let json = serde_json::to_string(value).unwrap();
         let back: T = serde_json::from_str(&json).unwrap();
         assert_eq!(&back, value, "through {json}");
+    }
+
+    #[test]
+    fn mail_headers_distinguish_legacy_messages_from_other_files() {
+        assert!(MessageFormat::has_mail_headers(
+            b"X-Old: value\nsUbJeCt : \xff\n folded\n\n\0binary"
+        ));
+        assert!(MessageFormat::has_mail_headers(b"From: a@example.org"));
+        assert!(MessageFormat::has_mail_headers(
+            b"Message-Id: <1@old>\r\n\r\n"
+        ));
+        for file in [
+            &b"Just some notes\n\nSubject: text"[..],
+            b"{\"subject\":\"notes\"}",
+            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            b"%PDF-1.7\nSubject: PDF\n",
+            b"Subject: \0broken\n\n",
+            b"From someone Mon Jan 1 01:02:03 2024\nSubject: mbox\n",
+        ] {
+            assert!(!MessageFormat::has_mail_headers(file));
+        }
+        assert!(MessageFormat::is_mbox_separator(
+            b"From - Sat Dec  7 08:59:31 2024"
+        ));
+        assert!(!MessageFormat::is_mbox_separator(
+            b"From now on: send replies here"
+        ));
     }
 
     #[test]

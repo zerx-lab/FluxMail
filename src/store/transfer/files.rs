@@ -2,7 +2,6 @@
 //! the engine thread.
 
 use std::{
-    ffi::OsStr,
     fs::{self, OpenOptions, Permissions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -246,40 +245,77 @@ pub(super) fn read_records(path: &Path) -> Result<Bytes, Message> {
 }
 
 pub(super) fn read_mail(path: &Path) -> Result<MailFile, Message> {
-    let data = read(path, MAX_MAIL_FILE, "data.import.too_large")?;
-    let extension = path
-        .extension()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mbox = match extension.as_str() {
-        "eml" => false,
-        "mbox" | "mbx" => true,
-        _ => data.starts_with(b"From "),
+    let meta = fs::symlink_metadata(path).map_err(failed)?;
+    if !meta.is_file() {
+        return Err(Message::Label("data.import.check.regular"));
+    }
+    if meta.len() > MAX_MAIL_FILE {
+        return Err(Message::Label("data.import.too_large"));
+    }
+    // Detect the format from the contents. Mail programs use arbitrary
+    // filenames, including no extension at all for large mbox archives.
+    let mut file = fs::File::open(path).map_err(failed)?;
+    let mut data = Vec::new();
+    (&mut file)
+        .take(8192)
+        .read_to_end(&mut data)
+        .map_err(failed)?;
+    let mbox = mail_bytes(&data).trim_ascii_start().starts_with(b"From ");
+    let (limit, too_large) = if mbox {
+        (MAX_MAIL_FILE, "data.import.too_large")
+    } else {
+        (
+            MessageFormat::MAX_IMPORT_BYTES,
+            "data.import.check.too_large",
+        )
     };
-    if data.trim_ascii().is_empty() {
+    if meta.len() > limit {
+        return Err(Message::Label(too_large));
+    }
+    let remaining = limit
+        .saturating_add(1)
+        .saturating_sub(u64::try_from(data.len()).unwrap_or(u64::MAX));
+    file.take(remaining)
+        .read_to_end(&mut data)
+        .map_err(failed)?;
+    if u64::try_from(data.len()).unwrap_or(u64::MAX) > limit {
+        return Err(Message::Label(too_large));
+    }
+    let mail = mail_bytes(&data);
+    if mail.trim_ascii().is_empty() {
         return Err(Message::Label("data.import.empty"));
     }
-    let messages = if mbox { count_mbox(&data)? } else { 1 };
+    let (format, messages) = if mbox {
+        (MessageFormat::Mbox, count_mbox(mail)?)
+    } else if MessageFormat::has_mail_headers(mail) {
+        (MessageFormat::Eml, 1)
+    } else {
+        return Err(Message::Label("data.import.not_mbox"));
+    };
     Ok(MailFile {
-        format: if mbox {
-            MessageFormat::Mbox
-        } else {
-            MessageFormat::Eml
-        },
+        format,
         data: Bytes(data),
         messages,
     })
 }
 
-/// How many messages the engine finds in an mbox file: each starts, after a
-/// blank line, with `From `, a sender and a date.
+fn mail_bytes(data: &[u8]) -> &[u8] {
+    data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)
+}
+
+/// Check every boundary before handing the file over to the engine.
 fn count_mbox(data: &[u8]) -> Result<u32, Message> {
     let mut messages = 0_u32;
     let mut after_blank = true;
-    for line in data.split(|byte| *byte == b'\n') {
+    let mut rest = data;
+    for line in data.split_inclusive(|byte| *byte == b'\n') {
+        rest = rest.get(line.len()..).unwrap_or_default();
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if after_blank && is_separator(line) {
+        if after_blank && MessageFormat::is_mbox_separator(line) {
+            if !MessageFormat::has_mail_headers(rest) {
+                return Err(Message::Label("data.import.not_mbox"));
+            }
             messages = messages.saturating_add(1);
         } else if messages == 0 && !line.is_empty() {
             return Err(Message::Label("data.import.not_mbox"));
@@ -289,30 +325,33 @@ fn count_mbox(data: &[u8]) -> Result<u32, Message> {
     Ok(messages)
 }
 
-fn is_separator(line: &[u8]) -> bool {
-    let Some(rest) = line.strip_prefix(b"From ") else {
-        return false;
-    };
-    let mut parts = rest.splitn(2, |byte| *byte == b' ');
-    parts.next().is_some_and(|sender| !sender.is_empty())
-        && parts.next().is_some_and(|date| date.contains(&b':'))
-}
-
 /// How many messages the Maildir at `path` holds; `None` when it has
 /// neither `cur` nor `new`.
 fn maildir_messages(path: &Path) -> Result<Option<u32>, Message> {
+    if !fs::symlink_metadata(path).map_err(failed)?.is_dir() {
+        return Err(Message::Label("data.import.check.regular"));
+    }
     let mut messages = None;
     for part in ["cur", "new"] {
-        let entries = match fs::read_dir(path.join(part)) {
-            Ok(entries) => entries,
+        let directory = path.join(part);
+        match fs::symlink_metadata(&directory) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(Message::Label("data.import.check.regular")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(failed(error)),
-        };
+        }
         let mut count = messages.unwrap_or(0_u32);
-        for entry in entries {
+        for entry in fs::read_dir(directory).map_err(failed)? {
             let entry = entry.map_err(failed)?;
+            let meta = entry.metadata().map_err(failed)?;
+            if !meta.is_file() && !meta.is_dir() {
+                return Err(Message::Label("data.import.check.regular"));
+            }
             let hidden = entry.file_name().to_string_lossy().starts_with('.');
-            if !hidden && !entry.file_type().map_err(failed)?.is_dir() {
+            if !hidden && meta.is_file() {
+                if meta.len() > MessageFormat::MAX_IMPORT_BYTES {
+                    return Err(Message::Label("data.import.check.too_large"));
+                }
                 count = count.saturating_add(1);
             }
         }
@@ -337,8 +376,12 @@ pub(super) fn count_maildir_tree(path: &Path) -> Result<u32, Message> {
     let mut total = maildir_messages(path)?;
     for entry in fs::read_dir(path).map_err(failed)? {
         let entry = entry.map_err(failed)?;
+        let kind = entry.file_type().map_err(failed)?;
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(Message::Label("data.import.check.regular"));
+        }
         if entry.file_name().to_string_lossy().starts_with('.')
-            && entry.file_type().map_err(failed)?.is_dir()
+            && kind.is_dir()
             && let Some(messages) = maildir_messages(&entry.path())?
         {
             total = Some(total.unwrap_or(0).saturating_add(messages));

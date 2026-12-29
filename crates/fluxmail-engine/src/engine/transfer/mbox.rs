@@ -13,7 +13,7 @@
 //! flags are now, all three alike so that mail programs which read any one
 //! of them agree; reading takes the flags from whichever of them it finds.
 
-use fluxmail_proto::MessageFlags;
+use fluxmail_proto::{MessageFlags, MessageFormat};
 use mail_builder::headers::date::Date;
 
 use crate::Error;
@@ -139,12 +139,13 @@ fn is_status_header(line: &[u8]) -> bool {
 
 /// The messages of an mbox file, in order.
 pub(super) fn read(data: &[u8]) -> Result<Vec<Imported>, Error> {
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let mut messages: Vec<Vec<u8>> = Vec::new();
     let mut current: Option<Vec<u8>> = None;
     let mut after_blank = true;
     for line in data.split_inclusive(|byte| *byte == b'\n') {
         let line = without_eol(line);
-        if after_blank && is_separator(line) {
+        if after_blank && MessageFormat::is_mbox_separator(line) {
             finish(&mut messages, current.replace(Vec::new()));
         } else if let Some(message) = current.as_mut() {
             push_line(message, unquote(line));
@@ -156,25 +157,45 @@ pub(super) fn read(data: &[u8]) -> Result<Vec<Imported>, Error> {
         after_blank = line.is_empty();
     }
     finish(&mut messages, current);
+    for raw in &messages {
+        check_message(raw)?;
+    }
     Ok(messages.into_iter().map(imported).collect())
+}
+
+/// A mislabeled document must not turn into an append to a mail server.
+pub(super) fn check_message(raw: &[u8]) -> Result<(), Error> {
+    let size = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    if size > super::MAX_IMPORT_MESSAGE {
+        return Err(Error::TooLarge {
+            size,
+            limit: super::MAX_IMPORT_MESSAGE,
+        });
+    }
+    if !MessageFormat::has_mail_headers(raw) {
+        return Err(Error::InvalidTransfer(
+            "no recognizable mail headers".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The one message of an eml file.
 pub(super) fn read_eml(data: &[u8]) -> Result<Imported, Error> {
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    check_message(data)?;
     let mut raw = Vec::with_capacity(data.len().saturating_add(2));
     for line in data.split_inclusive(|byte| *byte == b'\n') {
         push_line(&mut raw, without_eol(line));
-    }
-    if raw.is_empty() {
-        return Err(Error::InvalidTransfer(
-            "the file holds no message".to_owned(),
-        ));
     }
     Ok(imported(raw))
 }
 
 /// `raw` with every line ended in CRLF, as a server takes a message.
-pub(super) fn with_crlf(raw: Vec<u8>) -> Vec<u8> {
+pub(super) fn with_crlf(mut raw: Vec<u8>) -> Vec<u8> {
+    if raw.starts_with(b"\xef\xbb\xbf") {
+        raw.drain(..3);
+    }
     let mut previous = 0;
     let bare = raw.iter().any(|&byte| {
         let bare = byte == b'\n' && previous != b'\r';
@@ -247,17 +268,6 @@ fn finish(messages: &mut Vec<Vec<u8>>, done: Option<Vec<u8>>) {
     if !message.is_empty() {
         messages.push(message);
     }
-}
-
-/// Whether `line` starts a message: `From `, a sender and a date (which has
-/// a time in it), so a text line that begins with the word does not count.
-fn is_separator(line: &[u8]) -> bool {
-    let Some(rest) = line.strip_prefix(b"From ") else {
-        return false;
-    };
-    let mut parts = rest.splitn(2, |byte| *byte == b' ');
-    parts.next().is_some_and(|sender| !sender.is_empty())
-        && parts.next().is_some_and(|date| date.contains(&b':'))
 }
 
 /// `line` without its leading `>`s.
