@@ -1485,6 +1485,41 @@ mod over_page_regressions {
     }
 
     #[test]
+    fn phone_calendar_has_room_for_settings_in_landscape() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        app.set_viewport(Size::new(px(590.0), px(360.0)))?;
+        app.press("role:tab[Calendar]")?;
+        app.wait_for("Nothing planned")?;
+        app.press("role:button[Date and calendars]")?;
+        let actions = "role:button[Actions for Personal]";
+        app.wait_for(actions)?;
+        app.scroll(actions, px(2000.0))?;
+        for selector in ["role:switch[Personal]", actions] {
+            let layout = app.screen().layout(selector)?.unwrap();
+            assert!(!layout.clipped && !layout.hidden, "{selector}: {layout:?}");
+            assert!(
+                layout.bounds.bottom() <= px(360.0),
+                "{selector}: {layout:?}"
+            );
+        }
+        app.scroll(actions, px(-2000.0))?;
+        let day = "id:calendar-navigator >> role:button[/^Go to /] >> nth=0";
+        let cell = bounds(app.screen(), day);
+        assert!(
+            cell.size.width >= px(48.0) && cell.size.height >= px(48.0),
+            "{cell:?}"
+        );
+        app.press(day)?;
+        app.wait_for_gone(actions, GONE)?;
+        app.press("role:button[Date and calendars]")?;
+        app.wait_for(actions)?;
+        app.scroll(actions, px(2000.0))?;
+        app.press(actions)?;
+        app.wait_for("Import .ics file…")
+    }
+
+    #[test]
     fn phone_calendar_search_and_back_keep_the_mail_list_available() -> Result<(), String> {
         let dir = tempdir().unwrap();
         let mut app = phone_with_mail(dir.path())?;

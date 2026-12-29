@@ -42,9 +42,16 @@ pub(super) fn sidebar(planner: Planner) -> impl IntoElement {
                 enabled: true,
             })));
         });
-    // The small month stays in sight: a drag takes events to its days.
+    // Keep the desktop drop targets in sight. In the phone's date picker,
+    // the month must scroll away to reach the calendars in landscape.
     let small_month = view().flex_shrink(0.0).px_2().child(navigator(planner));
-    let calendars = scroll().flex_1().min_h(px(0.0)).child(
+    let (fixed, scrolling) = if untracked(ui::is_cramped) {
+        (None, Some(small_month))
+    } else {
+        (Some(small_month), None)
+    };
+    let panel = scroll().flex_1().min_h(px(0.0)).child(scrolling);
+    let calendars = panel.child(
         view()
             .px_2()
             .pb_3()
@@ -123,11 +130,7 @@ pub(super) fn sidebar(planner: Planner) -> impl IntoElement {
                 move |calendar, _| toggle(store, calendar),
             )),
     );
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(small_month)
-        .child(calendars)
+    view().flex_1().min_h(px(0.0)).child(fixed).child(calendars)
 }
 
 fn toggle(store: Store, calendar: ReadSignal<Calendar>) -> nsh_base::SwitchElement {
