@@ -12,7 +12,10 @@ use fluxmail_proto::{
     AccountId, MAX_ORIGINALS, MailOriginal, MailboxId, ORIGINALS_PER_FOLDER, OriginalScope,
 };
 use nsh_core::prelude::*;
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct Offline(Signal<Option<OriginalScope>>);
@@ -79,7 +82,7 @@ async fn check(store: Store, scope: OriginalScope) -> Result<Rc<Vec<MailOriginal
         OriginalScope::Selection(ids) => Some(ids.len()),
         OriginalScope::Folder(_) => None,
     };
-    let rows = store.mail_originals(scope).await?;
+    let rows = store.mail_originals(scope).await.map_err(original_error)?;
     if expected.is_some_and(|len| len == 0 || len != rows.len()) {
         return Err(Message::Label("mail.offline.changed"));
     }
@@ -200,10 +203,49 @@ struct Progress {
     checked: usize,
     saved: usize,
     bytes: u64,
-    failure: Option<(AccountId, Message)>,
+    failures: BTreeMap<AccountId, Missed>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Missed {
+    count: usize,
+    reason: Message,
+}
+
+fn original_error(error: Message) -> Message {
+    match error {
+        Message::NotFound => Message::Label("mail.offline.unavailable"),
+        Message::Conflict => Message::Label("mail.offline.busy"),
+        other => other,
+    }
 }
 
 impl Progress {
+    fn failed(&mut self, account: AccountId, error: Message) {
+        let error = original_error(error);
+        let missed = self.failures.entry(account).or_insert_with(|| Missed {
+            count: 0,
+            reason: error.clone(),
+        });
+        missed.count += 1;
+        if pause_account(&error) {
+            missed.reason = error;
+        }
+    }
+
+    fn paused(&self, account: AccountId) -> bool {
+        self.failures
+            .get(&account)
+            .is_some_and(|missed| pause_account(&missed.reason))
+    }
+
+    fn skip(&mut self, account: AccountId) {
+        if let Some(missed) = self.failures.get_mut(&account) {
+            self.checked += 1;
+            missed.count += 1;
+        }
+    }
+
     fn label(&self) -> String {
         if self.running {
             nsh_core::t!(
@@ -260,7 +302,6 @@ impl Batch {
             ..Progress::default()
         });
         self.store.run_operation(async move {
-            let mut paused = HashSet::new();
             let mut saved = HashSet::new();
             for row in rows.iter().filter(|row| include(row, small)) {
                 // The current fetch may finish after close. Never start a
@@ -268,7 +309,8 @@ impl Batch {
                 if !self.owner.is_live() || self.progress.with_untracked(|p| p.stop) {
                     break;
                 }
-                if paused.contains(&row.account) {
+                if self.progress.with_untracked(|p| p.paused(row.account)) {
+                    self.progress.update(|p| p.skip(row.account));
                     continue;
                 }
                 let result = self.store.download_original(row).await;
@@ -283,12 +325,7 @@ impl Batch {
                             p.saved += 1;
                             p.bytes = p.bytes.saturating_add(len);
                         }
-                        Err(error) => {
-                            if pause_account(&error) {
-                                paused.insert(row.account);
-                            }
-                            p.failure.get_or_insert((row.account, error));
-                        }
+                        Err(error) => p.failed(row.account, error),
                     }
                 });
             }
@@ -408,7 +445,7 @@ impl Batch {
             .child(when(
                 move || {
                     !busy.get()
-                        && (self.progress.with(|p| p.failure.is_some())
+                        && (self.progress.with(|p| !p.failures.is_empty())
                             || (complete() && may_have_more))
                 },
                 move || {
@@ -448,7 +485,7 @@ impl Batch {
                         let key = self.progress.with(|p| {
                             if p.stop {
                                 "mail.offline.resume"
-                            } else if p.failure.is_some() {
+                            } else if !p.failures.is_empty() {
                                 "mail.offline.retry"
                             } else {
                                 "mail.offline.download"
@@ -489,19 +526,37 @@ impl Batch {
                     })
                 },
             ))
-            .child(dynamic(move || {
-                let (account, reason) = self.progress.with(|p| p.failure.clone())?;
-                Some(
+            .child(when(
+                move || self.progress.with(|p| !p.failures.is_empty()),
+                move || {
                     ui::inline_error(move || {
-                        nsh_core::t!(
-                            "mail.offline.failure",
-                            account = self.store.folder_account_address(account),
-                            detail = reason.text()
-                        )
+                        self.progress.with(|p| {
+                            p.failures
+                                .iter()
+                                .map(|(id, missed)| {
+                                    let address = self.store.folder_account_address(*id);
+                                    let account = if address.is_empty() {
+                                        nsh_core::t!("mail.offline.removed")
+                                    } else {
+                                        address
+                                    };
+                                    let detail = nsh_core::t!(
+                                        "mail.offline.missed",
+                                        count = missed.count,
+                                        reason = missed.reason.text()
+                                    );
+                                    nsh_core::t!(
+                                        "mail.offline.failure",
+                                        account = account,
+                                        detail = detail
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
                     })
-                    .into_element(),
-                )
-            }))
+                },
+            ))
     }
 }
 
@@ -551,5 +606,31 @@ mod tests {
         assert!(pause_account(&Message::Unavailable(String::new())));
         assert!(!pause_account(&Message::NotFound));
         assert!(!pause_account(&Message::Conflict));
+    }
+
+    #[test]
+    fn one_original_changing_does_not_pause_the_account_or_hide_other_accounts() {
+        let mut progress = Progress::default();
+        let a = AccountId::new(3);
+        let b = AccountId::new(4);
+        progress.failed(a, Message::NotFound);
+        assert!(!progress.paused(a));
+        assert_eq!(
+            progress.failures.get(&a).map(|item| &item.reason),
+            Some(&Message::Label("mail.offline.unavailable"))
+        );
+        progress.failed(b, Message::Conflict);
+        assert_eq!(
+            progress.failures.get(&b).map(|item| &item.reason),
+            Some(&Message::Label("mail.offline.busy"))
+        );
+        progress.failed(a, Message::RateLimited);
+        assert!(progress.paused(a));
+        assert!(!progress.paused(b));
+        progress.skip(a);
+        assert_eq!(
+            progress.failures.get(&a).map(|m| (m.count, &m.reason)),
+            Some((3, &Message::RateLimited))
+        );
     }
 }

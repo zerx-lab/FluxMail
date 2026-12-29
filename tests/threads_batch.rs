@@ -1248,6 +1248,41 @@ fn offline_reading_previews_unknown_sizes_and_keeps_unavailable_copies_for_retry
     app.wait_for("text:2 selected").unwrap();
 }
 
+#[test]
+fn offline_reading_reports_each_failed_account_and_keeps_both_in_the_retry() {
+    let dir = tempdir().unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    for (address, subject) in [("travel@example.org", FIRST), ("work@example.org", SECOND)] {
+        let owner = account(&mut db, address);
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "Inbox");
+        db.insert_messages(
+            inbox,
+            vec![NewMessage {
+                raw: None,
+                ..message(1, subject, "", false)
+            }],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Offline reading…");
+    app.press("role:button[Download originals (2)]").unwrap();
+    for _ in 0..2 {
+        app.wait_for("role:button[Retry remaining (2)]").unwrap();
+        app.wait_for("text:/Download incomplete for travel@example.org/")
+            .unwrap();
+        app.wait_for("text:/Download incomplete for work@example.org/")
+            .unwrap();
+        app.press("role:button[Retry remaining (2)]").unwrap();
+    }
+    app.wait_for("role:button[Retry remaining (2)]").unwrap();
+    app.press("role:button[Finish]").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
 fn project_shortcut(data: &Path) {
     let mut app = desktop(data);
     wait_for_inbox(&mut app);
