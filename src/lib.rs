@@ -254,6 +254,7 @@ fn app_shell(
     pages::provide_book();
     pages::provide_label_dialogs();
     pages::provide_record_dialogs();
+    pages::provide_workflows();
     let extensions = Extensions::new();
     provide_context(extensions);
     if let Some(setup) = setup_extensions {
@@ -301,6 +302,7 @@ fn app_shell(
             .child(pages::contact_editor_overlay())
             .child(pages::label_dialogs())
             .child(pages::record_dialog())
+            .child(pages::workflow_dialog())
             .child(pages::block_sender_dialog())
             // Over any dialog: a refused certificate is judged where the
             // error shows, without losing what that dialog holds.

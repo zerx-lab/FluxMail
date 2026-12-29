@@ -12,7 +12,7 @@ use fluxmail_proto::{AccountId, KeywordHue, MailboxId};
 use nsh_core::{element::os, platform::Os, prelude::*, storage::Storage};
 use serde::{Deserialize, Serialize};
 
-use super::AlertRules;
+use super::{AlertRules, Workflow};
 
 /// The storage key of the saved preferences (JSON).
 const KEY: &str = "fluxmail.preferences";
@@ -454,6 +454,7 @@ struct Saved {
     inbox_layout: InboxLayout,
     pinned_folded: bool,
     calendar: CalendarLook,
+    workflows: Vec<Workflow>,
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -477,6 +478,7 @@ pub(crate) struct Preferences {
     inbox_layout: Signal<InboxLayout>,
     pinned_folded: Signal<bool>,
     calendar: Signal<CalendarLook>,
+    workflows: Signal<Vec<Workflow>>,
     notifications: Option<super::Notifications>,
     save_failed: Stored<bool>,
 }
@@ -522,6 +524,7 @@ impl Preferences {
             inbox_layout: signal(saved.inbox_layout),
             pinned_folded: signal(saved.pinned_folded),
             calendar: signal(saved.calendar),
+            workflows: signal(saved.workflows),
             notifications: super::try_use_store().map(super::Store::notifications),
             save_failed: stored(false),
         }
@@ -588,6 +591,14 @@ impl Preferences {
 
     pub(crate) fn set_inbox_layout(self, layout: InboxLayout) {
         self.change(self.inbox_layout, layout);
+    }
+
+    pub(crate) fn workflows(self) -> Vec<Workflow> {
+        self.workflows.get()
+    }
+
+    pub(crate) fn set_workflows(self, workflows: Vec<Workflow>) {
+        self.change(self.workflows, workflows);
     }
 
     pub(crate) fn calendar(self) -> CalendarLook {
@@ -796,6 +807,7 @@ impl Preferences {
             inbox_layout: self.inbox_layout.get_untracked(),
             pinned_folded: self.pinned_folded.get_untracked(),
             calendar: self.calendar.get_untracked(),
+            workflows: self.workflows.get_untracked(),
         };
         let result = serde_json::to_string(&saved)
             .map_err(|error| error.to_string())

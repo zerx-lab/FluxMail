@@ -186,6 +186,66 @@ fn clearing_cache_preserves_the_mail_and_a_cancelled_move_keeps_selection() {
 }
 
 #[test]
+fn workflow_undo_only_changes_steps_that_were_not_already_set() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_configured(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Pin]")?;
+    app.wait_for("role:button[Undo]")?;
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Quick actions]")?;
+    app.press("role:menuitem[Star and pin]")?;
+    app.wait_for("text:/Star and pin · 1 changed/")?;
+    app.press("role:button[Undo]")?;
+    open_reader(&mut app, "Alpha report")?;
+    app.wait_for("role:menuitem[Unpin]")?;
+    app.press_key("escape")?;
+    app.press("role:tab[Starred]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Alpha report", GONE)?;
+    Ok(())
+}
+
+#[test]
+fn a_custom_workflow_survives_restart_and_can_be_edited_and_run() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Beta report")?;
+    app.press("role:menuitem[Quick actions]")?;
+    app.press("role:menuitem[New quick action…]")?;
+    app.wait_for("role:button[Save action]")?;
+    app.type_text("label:Action name", "Next shift")?;
+    app.press("role:button[Save action]")?;
+    app.wait_for("Choose at least one step.")?;
+    app.press("role:button[Final step]")?;
+    app.press("role:menuitemradio[Set aside]")?;
+    app.press("role:button[Save action]")?;
+    app.wait_for_gone("role:button[Save action]", GONE)?;
+    drop(app);
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Beta report")?;
+    app.press("role:menuitem[Quick actions]")?;
+    app.press("role:menuitem[Edit quick action]")?;
+    app.press("role:menuitem[Next shift] >> nth=1")?;
+    app.wait_for("role:button[Save action]")?;
+    app.clear("label:Action name")?;
+    app.type_text("label:Action name", "Read on Monday")?;
+    app.press("role:button[Save action]")?;
+    open_reader(&mut app, "Beta report")?;
+    app.press("role:menuitem[Quick actions]")?;
+    app.press("role:menuitem[Read on Monday]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)?;
+    app.wait_for("role:button[Undo]")?;
+    app.press("role:button[Undo]")?;
+    expect_message(&mut app, "Beta report")?;
+    Ok(())
+}
+
+#[test]
 fn missed_task_reminder_opens_the_message_and_does_not_repeat_after_restart() {
     use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();

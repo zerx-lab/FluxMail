@@ -50,6 +50,8 @@ mod reader_tests;
 mod reminders;
 mod residency;
 mod rules;
+mod workflows;
+pub(crate) use workflows::{Workflow, WorkflowEnd};
 mod saved_searches;
 pub(crate) mod security;
 #[cfg(test)]
@@ -253,6 +255,7 @@ pub(crate) struct Store {
     recent_tasks: Signal<Vec<TaskRecord>>,
     next_task_id: Stored<u64>,
     mail_revision: Signal<u64>,
+    workflow_busy: Signal<bool>,
     /// While a burst of mail changes lasts, how many came since its first.
     mail_burst: Stored<Option<u32>>,
     attachment_revision: Signal<u64>,
@@ -343,6 +346,7 @@ impl Store {
             recent_tasks: signal(Vec::new()),
             next_task_id: stored(1),
             mail_revision: signal(0),
+            workflow_busy: signal(false),
             mail_burst: stored(None),
             attachment_revision: signal(0),
             attachment_saves: attachments::AttachmentSaves::new(),

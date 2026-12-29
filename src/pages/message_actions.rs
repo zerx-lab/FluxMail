@@ -248,6 +248,7 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
             TriageAction::Mute,
         ))
         .child(focused_item(store, &targets))
+        .child(super::workflows::menu(store, Rc::clone(&targets)))
         .child(super::records::actions(record_targets))
         .child(ui::menu_separator())
         .child(ui::submenu(

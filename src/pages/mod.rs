@@ -34,6 +34,8 @@ mod mail;
 mod mail_list;
 mod mail_reader;
 mod message_actions;
+mod workflows;
+pub(crate) use workflows::{provide_workflows, workflow_dialog};
 mod notifications;
 mod people;
 mod records;
