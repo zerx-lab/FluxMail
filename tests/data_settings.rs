@@ -498,6 +498,40 @@ fn files_that_are_no_backup_are_refused_before_the_preview() {
 }
 
 #[test]
+fn export_counts_originals_in_the_chosen_scope_before_filtering() {
+    let dir = tempdir().unwrap();
+    let folders = seed(dir.path());
+    {
+        let mut db = storage(dir.path());
+        db.insert_messages(
+            folders.inbox,
+            vec![NewMessage {
+                uid: 1,
+                raw: None,
+                ..message("Header only", false)
+            }],
+        )
+        .unwrap();
+        db.set_mailbox_has_older(folders.inbox, true).unwrap();
+    }
+    let mut app = open(dir.path());
+    wait_for(&mut app, "Local originals 2 of 3 · Missing originals 1");
+    let older = "Folders with older mail excluded from this export (1). Load older mail in Accounts under Local mail and sync history.";
+    wait_for(&mut app, older);
+    choose_folder(&mut app, "Receipts");
+    wait_for(&mut app, "Local originals 2 of 2 · Missing originals 0");
+    assert!(!app.screen().shows(older));
+    app.press("role:radio[Unread]").unwrap();
+    let filtered = "Before filtering · Local originals 2 of 2 · Missing originals 0";
+    wait_for(&mut app, filtered);
+    app.press("role:radio[Folder (Maildir)]").unwrap();
+    wait_for(&mut app, "Local originals 2 of 2 · Missing originals 0");
+    assert!(!app.screen().shows(filtered));
+    assert!(app.screen().enabled(EXPORT).unwrap());
+    assert!(!app.screen().matches(DISMISS).unwrap());
+}
+
+#[test]
 fn a_folder_is_exported_whole_filtered_or_as_a_maildir() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     seed(dir.path());

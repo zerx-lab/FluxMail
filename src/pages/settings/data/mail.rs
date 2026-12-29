@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use fluxmail_proto::{AccountId, ArchiveFormat, MailboxId};
+use fluxmail_proto::{AccountId, ArchiveFormat, MailboxId, SearchScope};
 use nsh_core::prelude::*;
 
 use super::{Picker, folder_label, status};
@@ -272,12 +272,73 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                     )
             },
         ))
+        .child(export_coverage(store, target, move || {
+            !whole() && format.get() == ArchiveFormat::Mbox && filter.get() != ExportFilter::All
+        }))
         .child(
             ui::button(Variant::Outline, tr("data.export.open"))
                 .self_start()
                 .disabled(move || picker.blocked() || target.with(Option::is_none))
                 .on_press(export),
         )
+}
+
+/// Count original files independently of indexed text and cached attachments.
+/// A transfer can update thousands of messages, so recount once it finishes.
+fn export_coverage(
+    store: Store,
+    target: Memo<Option<Target>>,
+    filtered: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let scope = move || {
+        if store.transferring() {
+            return None;
+        }
+        target.with(|target| match target {
+            Some(Target::Folder { id, .. }) => Some(SearchScope::Mailbox(*id)),
+            Some(Target::Account { id, .. }) => Some(SearchScope::Account(*id)),
+            None => None,
+        })
+    };
+    let coverage = resource(
+        move || Some((scope()?, store.mail_revision())),
+        move |(scope, _), _| async move { store.local_mail_coverage(scope).await },
+    );
+    dynamic(move || {
+        if scope().is_none() {
+            return view().hidden().into_element();
+        }
+        if coverage.loading() {
+            return ui::note(tr("mail.advanced.counting")).into_element();
+        }
+        let Some(held) = coverage.get().filter(|_| coverage.error().is_none()) else {
+            return ui::retry_state("data.export.coverage.failed", move || coverage.refetch())
+                .into_element();
+        };
+        view()
+            .gap_1()
+            .child(ui::note(move || {
+                nsh_core::t!(
+                    if filtered() {
+                        "data.export.coverage.before_filter"
+                    } else {
+                        "data.export.coverage.total"
+                    },
+                    messages = held.messages,
+                    originals = held.originals,
+                    missing = held.messages.saturating_sub(held.originals)
+                )
+            }))
+            .child((held.incomplete_folders > 0).then(|| {
+                ui::note(move || {
+                    nsh_core::t!(
+                        "data.export.coverage.older",
+                        count = held.incomplete_folders
+                    )
+                })
+            }))
+            .into_element()
+    })
 }
 
 fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> impl IntoElement {
