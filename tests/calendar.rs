@@ -3106,12 +3106,10 @@ fn open_weekly_invitation(dir: &Path) -> Headless {
     open_repeating_invitation(dir, "RRULE:FREQ=WEEKLY;COUNT=3")
 }
 
-#[test]
-fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending() {
-    use fluxmail_proto::{GmailSettings, OutboxKind, ServerSettings};
+fn open_moved_support_meeting(dir: &Path) -> (Headless, CalendarEvent) {
+    use fluxmail_proto::{GmailSettings, ServerSettings};
 
-    let dir = tempdir().unwrap();
-    let mut db = database(dir.path());
+    let mut db = database(dir);
     let (account, _) = db
         .insert_account_with_identity(&NewAccount {
             display_name: "Ada".into(),
@@ -3166,7 +3164,7 @@ fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending(
         })
         .unwrap();
     drop(db);
-    let mut app = start_in(dir.path(), 1200.0, 800.0, "Asia/Shanghai");
+    let mut app = start_in(dir, 1200.0, 800.0, "Asia/Shanghai");
     app.wait_for("role:tab[Calendar]").unwrap();
     app.press("role:tab[Calendar]").unwrap();
     let meeting = "role:button[/, Late support, /]";
@@ -3176,6 +3174,15 @@ fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending(
     app.press("role:menuitem[Email participants]").unwrap();
     app.wait_for("role:button[From: support@example.org · ada@example.org]")
         .unwrap();
+    (app, original)
+}
+
+#[test]
+fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending() {
+    use fluxmail_proto::OutboxKind;
+
+    let dir = tempdir().unwrap();
+    let (mut app, original) = open_moved_support_meeting(dir.path());
     app.wait_for("Selected · 2").unwrap();
     assert!(!has(&app, "text:series-only@example.org"));
     app.press("role:radio[Meeting notes]").unwrap();
@@ -3221,6 +3228,102 @@ fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending(
     }
     assert!(!text.contains("Private notes") && !text.contains("https://meeting"));
     assert!(draft.item.invitation_reply.is_none());
+}
+
+#[test]
+fn suggesting_a_time_addresses_only_the_organizer_from_the_moved_occurrences_alias() {
+    let dir = tempdir().unwrap();
+    let (mut app, original) = open_moved_support_meeting(dir.path());
+    app.press("role:button[Suggest another time]").unwrap();
+    let write = "role:button[Draft suggestion]";
+    app.wait_for("To organizer · chair@example.org").unwrap();
+    assert!(!app.screen().enabled(write).unwrap());
+    let option = "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 11:00 AM]";
+    app.wait_for(option).unwrap();
+    app.press(option).unwrap();
+    app.wait_for("role:button[Choose another time]").unwrap();
+    app.press(write).unwrap();
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Another time for Late support")
+    );
+    assert!(!has(&app, "role:button[Edit meeting]"));
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    drop(app);
+    assert_eq!(stored(dir.path()), [original]);
+    let db = database(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    let draft = outbox.first().unwrap();
+    assert_eq!(draft.item.kind, fluxmail_proto::OutboxKind::SaveDraft);
+    assert_eq!(draft.envelope.from, "support@example.org");
+    assert_eq!(draft.envelope.recipients, ["chair@example.org"]);
+    assert!(draft.item.invitation_reply.is_none());
+    let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("text/calendar"));
+    let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let text = message.body_text(0).unwrap();
+    for expected in [
+        "Late support",
+        "Jan 1, 2030",
+        "Jan 2, 2030",
+        "11:00 PM",
+        "1:00 AM",
+        "9:00 AM",
+        "11:00 AM",
+        "UTC+08:00",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("Private notes") && !text.contains("https://meeting"));
+}
+
+#[test]
+fn suggesting_a_time_on_a_phone_keeps_the_original_busy_and_can_go_back() {
+    let dir = tempdir().unwrap();
+    drop(open_weekly_invitation(dir.path()));
+    let original = stored(dir.path());
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
+    app.wait_for(first).unwrap();
+    app.press(first).unwrap();
+    app.wait_for("role:button[Email participants]").unwrap();
+    app.press("role:button[Email participants]").unwrap();
+    app.wait_for("role:button[Clear selection]").unwrap();
+    app.press("role:button[Clear selection]").unwrap();
+    let suggest = "role:button[Suggest another time]";
+    app.press(suggest).unwrap();
+    let option = "role:button[Use Tuesday, Jan 1, 2030, 10:00 AM – 11:00 AM]";
+    app.wait_for(option).unwrap();
+    let layout = app.screen().layout(option).unwrap().unwrap();
+    if layout.clipped || layout.hidden {
+        app.scroll(option, layout.bounds.origin.y - px(230.0))
+            .unwrap();
+    }
+    app.press(option).unwrap();
+    app.wait_for("role:button[Choose another time]").unwrap();
+    let write = "role:button[Draft suggestion]";
+    let layout = app.screen().layout(write).unwrap().unwrap();
+    assert!(
+        !layout.hidden && !layout.clipped && layout.bounds.right() <= px(360.0),
+        "{layout:?}"
+    );
+    assert!(app.screen().enabled(write).unwrap());
+    app.press("role:button[Back]").unwrap();
+    app.wait_for("role:button[Restore suggestions]").unwrap();
+    assert!(!app.screen().enabled("role:button[Open draft]").unwrap());
+    app.press("role:button[Close]").unwrap();
+    assert!(!has(&app, "label:Subject"));
+    drop(app);
+    assert_eq!(stored(dir.path()), original);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }
 
 #[test]

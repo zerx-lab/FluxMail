@@ -2,6 +2,7 @@
 //! the draft once open. Nothing here submits mail or changes an invitation.
 
 mod people;
+mod proposal;
 #[cfg(test)]
 mod tests;
 
@@ -198,6 +199,7 @@ fn meeting_time(when: When) -> Option<String> {
 #[derive(PartialEq)]
 struct Review {
     time: String,
+    invitation_account: Option<fluxmail_proto::AccountId>,
     senders: Vec<ComposeSender>,
     labels: Vec<String>,
     suggested: Option<usize>,
@@ -255,6 +257,9 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
     }
     Ok(Review {
         time: meeting_time(When::of(event)).ok_or(CHANGED)?,
+        invitation_account: calendar
+            .account
+            .filter(|_| calendar.kind == CalendarKind::Invitations),
         roster,
         suggested,
         labels,
@@ -368,6 +373,7 @@ fn sender_field(
     sender: Signal<Option<usize>>,
     busy: Signal<bool>,
     invite: bool,
+    eligible: Option<&[usize]>,
 ) -> impl IntoElement {
     let label = if invite {
         "mail.reader.invitation.organizer"
@@ -386,9 +392,10 @@ fn sender_field(
     let items = review
         .labels
         .iter()
-        .cloned()
         .enumerate()
+        .filter(|(index, _)| eligible.is_none_or(|list| list.contains(index)))
         .map(|(index, label)| {
+            let label = label.clone();
             ui::check_menu_item(
                 move || label.clone(),
                 move || sender.get() == Some(index),
@@ -431,6 +438,22 @@ fn form(
     let invite = initial == Purpose::Invite;
     let share = initial == Purpose::Share;
     let mail = !invite && !share;
+    let proposing = signal(false);
+    let alternative = ui::now_seconds()
+        .filter(|_| mail)
+        .and_then(|now| proposal::Proposal::offer(&review_data, &event, now))
+        .map(|plan| {
+            let snapshot = Rc::clone(&review_data);
+            let event = Rc::clone(&event);
+            dynamic(move || {
+                proposing.get().then(|| {
+                    untracked(|| {
+                        plan.form(planner, Rc::clone(&event), Rc::clone(&snapshot), proposing)
+                            .into_element()
+                    })
+                })
+            })
+        });
     let sender = signal(review_data.suggested);
     let defaults = stored(
         review_data
@@ -463,7 +486,16 @@ fn form(
             .disabled(move || busy.get())
             .auto_focus()
         }))
-        .child(sender_field(&review_data, sender, busy, invite))
+        .child(alternative.is_some().then(|| {
+            ui::sized_button(
+                Variant::Outline,
+                ButtonSize::Sm,
+                tr("calendar.team.proposal.open"),
+            )
+            .disabled(move || busy.get())
+            .on_press(move || proposing.set(true))
+        }))
+        .child(sender_field(&review_data, sender, busy, invite, None))
         .child((share || invite).then(|| {
             ui::note(tr(if invite {
                 "calendar.team.invite.scope"
@@ -570,7 +602,8 @@ fn form(
         .min_h(px(0.0))
         .into_element()
     };
-    let disabled = move || busy.get() || sender.get().is_none() || mail && count() == 0;
+    let disabled =
+        move || busy.get() || proposing.get() || sender.get().is_none() || mail && count() == 0;
     let write = move || {
         if untracked(disabled) {
             return;
@@ -649,9 +682,10 @@ fn form(
             }
         });
     };
-    view()
+    let regular = view()
         .flex_1()
         .min_h(px(0.0))
+        .style_when(move || proposing.get(), |style| style.hidden())
         .child(rows)
         .child(dynamic(move || {
             error
@@ -681,7 +715,12 @@ fn form(
                         .busy(move || busy.get())
                         .on_press(write),
                 ),
-        ))
+        ));
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(regular)
+        .child(alternative)
 }
 
 /// The review already resolved this occurrence's local clock. Timed events

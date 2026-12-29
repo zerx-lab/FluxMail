@@ -24,6 +24,24 @@ pub(super) struct Person {
 }
 
 impl Person {
+    pub(super) fn external_organizer(&self) -> bool {
+        self.organizer && !self.own
+    }
+
+    pub(super) fn can_propose(&self) -> bool {
+        self.own
+            && !self.organizer
+            && !self.observer
+            && matches!(
+                self.status,
+                Some(
+                    ParticipationStatus::Accepted
+                        | ParticipationStatus::Tentative
+                        | ParticipationStatus::NeedsAction
+                )
+            )
+    }
+
     pub(super) fn suggested(&self) -> bool {
         !self.own
             && !self.observer

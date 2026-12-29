@@ -108,6 +108,63 @@ fn idn_spellings_select_the_invited_alias_once_without_inviting_ourselves() {
 }
 
 #[test]
+fn time_suggestions_require_an_active_invited_identity_and_an_external_organizer() {
+    let account = AccountId::new(1);
+    let own = HashSet::from(["my.alias@example.org".into(), "ada@example.org".into()]);
+    let offer = |event: &CalendarOccurrence, target: Option<AccountId>, now: i64| {
+        let review = Review {
+            time: String::new(),
+            invitation_account: target,
+            roster: people::roster(event, &own),
+            senders: vec![ComposeSender {
+                account,
+                identity: IdentityId::new(2),
+                address: "my.alias@example.org".into(),
+            }],
+            labels: Vec::new(),
+            suggested: None,
+        };
+        proposal::Proposal::offer(&review, event, now)
+    };
+    let mut event = meeting();
+    assert!(offer(&event, Some(account), 49).is_some());
+    assert!(offer(&event, Some(account), 50).is_none());
+    assert!(offer(&event, None, 49).is_none());
+    assert!(offer(&event, Some(AccountId::new(2)), 49).is_none());
+    for invalid in [
+        CalendarOccurrence {
+            all_day: true,
+            ..meeting()
+        },
+        CalendarOccurrence {
+            status: EventStatus::Cancelled,
+            ..meeting()
+        },
+        CalendarOccurrence {
+            organizer: Some(person("ada@example.org")),
+            ..meeting()
+        },
+        CalendarOccurrence {
+            organizer: Some(person("malformed")),
+            ..meeting()
+        },
+        CalendarOccurrence {
+            attendees: vec![person("retired@example.org")],
+            ..meeting()
+        },
+    ] {
+        assert!(offer(&invalid, Some(account), 49).is_none());
+    }
+    for status in [
+        ParticipationStatus::Declined,
+        ParticipationStatus::Delegated,
+    ] {
+        event.attendees.first_mut().unwrap().status = status;
+        assert!(offer(&event, Some(account), 49).is_none());
+    }
+}
+
+#[test]
 fn meeting_mail_needs_a_choice_for_a_retired_alias_or_multiple_matching_identities() {
     let own = HashSet::from(["my.alias@example.org".into(), "ada@example.org".into()]);
     let mut event = meeting();

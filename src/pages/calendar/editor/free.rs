@@ -1,7 +1,8 @@
-//! Finder for a single timed event. A suggestion fills just the two date
-//! fields, so the person can keep editing, including a draft made from mail.
+//! Finder for a single timed event or an alternative to suggest by mail.
 
-use super::{Editing, Planner, When, Window, blocks, choice_field, local_date, model};
+use super::{
+    CalendarOccurrence, Editing, Planner, When, Window, blocks, choice_field, local_date, model,
+};
 use crate::{
     i18n::tr,
     store::Message,
@@ -14,6 +15,77 @@ const WEEK: i64 = 7;
 const WORKDAY: (u16, u16) = (9 * 60, 18 * 60);
 const ALL_HOURS: (u16, u16) = (0, model::DAY_MINUTES);
 const GAPS: [i64; 5] = [0, 5 * 60, 10 * 60, 15 * 60, 30 * 60];
+
+#[derive(Clone, Copy)]
+enum Search {
+    Edit(Option<Editing>),
+    Suggest(When),
+}
+
+impl Search {
+    fn busy(self, planner: Planner, events: &[CalendarOccurrence]) -> Option<Vec<(i64, i64)>> {
+        let (own, keep) = match self {
+            Self::Edit(own) => (own, None),
+            // The original meeting still stands. An alias that declined
+            // it must not turn its own time into an alternative.
+            Self::Suggest(original) => (None, Some(original)),
+        };
+        let mut busy = events
+            .iter()
+            .filter(|event| blocks(planner, own, event))
+            .map(When::of)
+            .chain(keep)
+            .map(When::instants)
+            .collect::<Option<Vec<_>>>()?;
+        busy.sort_unstable();
+        Some(busy)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in super::super) struct Slot {
+    pub(in super::super) when: When,
+    gaps: (i64, i64),
+}
+
+impl Slot {
+    /// Mail can stay on the review step past the start of a slot, or
+    /// while another event fills the meeting or either of its gaps.
+    pub(in super::super) async fn available(
+        self,
+        planner: Planner,
+        original: When,
+        owner: Owner,
+    ) -> Result<bool, Message> {
+        let store = planner.store;
+        let span = (
+            self.when.start.saturating_sub(self.gaps.0),
+            self.when.end.saturating_add(self.gaps.1),
+        );
+        let window = Window::new(store, span);
+        let events = window.events(store).await?;
+        if !owner.is_live() || window != Window::new(store, span) {
+            return Ok(false);
+        }
+        let Some(busy) = Search::Suggest(original).busy(planner, &events) else {
+            return Ok(false);
+        };
+        let Some(now) = ui::now_seconds() else {
+            return Ok(false);
+        };
+        Ok(self.fits(now, &busy))
+    }
+
+    fn fits(self, now: i64, busy: &[(i64, i64)]) -> bool {
+        first_free(
+            (self.when.start, self.when.end),
+            self.when.end.saturating_sub(self.when.start),
+            now,
+            busy,
+            self.gaps,
+        ) == Some(self.when)
+    }
+}
 
 /// Busy intervals are sorted by local start instant, including all-day
 /// entries. The selected hours and duration describe the meeting itself.
@@ -45,6 +117,23 @@ fn first_free(
         end,
         all_day: false,
     })
+}
+
+#[test]
+fn proposed_times_are_rechecked_with_both_gaps_and_the_current_clock() {
+    let slot = Slot {
+        when: When {
+            start: 900,
+            end: 1800,
+            all_day: false,
+        },
+        gaps: (300, 600),
+    };
+    assert!(slot.fits(600, &[(0, 600), (2400, 3000)]));
+    assert!(!slot.fits(601, &[]));
+    assert!(!slot.fits(300, &[(600, 601)]));
+    assert!(!slot.fits(300, &[(1500, 1501)]));
+    assert!(!slot.fits(300, &[(2399, 2400)]));
 }
 
 #[test]
@@ -161,14 +250,37 @@ pub(super) fn finder(
                 .unwrap_or_else(model::today);
             let length = interval.get().map_or(3600, |(a, b)| b.saturating_sub(a));
             Some(untracked(|| {
-                panel(planner, own, first, length, locked, move |when| {
-                    batch(|| {
-                        open.set(false);
-                        choose(when);
-                    });
-                })
+                panel(
+                    planner,
+                    Search::Edit(own),
+                    first,
+                    length,
+                    locked,
+                    move |slot| {
+                        batch(|| {
+                            open.set(false);
+                            choose(slot.when);
+                        });
+                    },
+                )
             }))
         }))
+}
+
+pub(in super::super) fn alternatives(
+    planner: Planner,
+    original: When,
+    locked: impl Fn() -> bool + Copy + 'static,
+    choose: impl Fn(Slot) + Copy + 'static,
+) -> impl IntoElement {
+    panel(
+        planner,
+        Search::Suggest(original),
+        local_date(original.start).unwrap_or_else(model::today),
+        original.end.saturating_sub(original.start),
+        locked,
+        choose,
+    )
 }
 
 #[derive(Clone, PartialEq)]
@@ -181,11 +293,11 @@ enum Answer {
 
 fn panel(
     planner: Planner,
-    own: Option<Editing>,
+    search: Search,
     first: Date,
     length: i64,
     locked: impl Fn() -> bool + Copy + 'static,
-    choose: impl Fn(When) + Copy + 'static,
+    choose: impl Fn(Slot) + Copy + 'static,
 ) -> impl IntoElement {
     let store = planner.store;
     let anchor = signal(first.max(model::today()));
@@ -236,15 +348,9 @@ fn panel(
         let Some(events) = events else {
             return Answer::Hidden;
         };
-        let Some(mut busy) = events
-            .iter()
-            .filter(|event| blocks(planner, own, event))
-            .map(|event| When::of(event).instants())
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(busy) = search.busy(planner, &events) else {
             return Answer::Failed;
         };
-        busy.sort_unstable();
         let now = ui::now_seconds()
             .unwrap_or_default()
             .max(planner.now())
@@ -275,7 +381,10 @@ fn panel(
             refreshed.set(now);
             return;
         }
-        choose(when);
+        choose(Slot {
+            when,
+            gaps: (before.get_untracked(), after.get_untracked()),
+        });
     };
     let shift = move |days| {
         let first = untracked(day);

@@ -1,7 +1,7 @@
 //! The dialog with every field of an event, and the drafts that save, move
 //! and bring back events.
 
-mod free;
+pub(super) mod free;
 mod participants;
 mod reminders;
 pub(super) mod reuse;
