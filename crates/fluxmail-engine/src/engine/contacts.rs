@@ -27,6 +27,7 @@ use crate::{
 mod discovery;
 mod import;
 mod queries;
+mod roster;
 mod sync;
 
 pub(crate) use sync::{Claim, Claims, start_sync, sync_account};

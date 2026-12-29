@@ -546,6 +546,11 @@ pub enum Query {
     VcardImportReview {
         data: Bytes,
     },
+    /// Preview a local employee roster without searching any remote directory.
+    ContactRosterReview {
+        #[debug(skip)]
+        rows: Vec<crate::ContactRosterRow>,
+    },
     /// The contacts and contact groups as one vCard file (RFC 6350), in the
     /// order of `ids`; an id that does not exist is refused. An empty `ids`
     /// exports every contact the person saved (not the collected ones) and
@@ -870,6 +875,7 @@ pub enum Response {
     Contact(Contact),
     ContactRemovalReview(Vec<Bytes>),
     VcardImportReview(crate::ContactImportReview),
+    ContactRosterReview(crate::ContactRosterReview),
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
@@ -1745,6 +1751,14 @@ pub enum Command {
         data: Bytes,
         expected: Bytes,
         replace_existing: bool,
+    },
+    /// Commit the exact preview in one local transaction. Existing cards and
+    /// mail history stay untouched unless the person opted into filling gaps.
+    ImportContactRoster {
+        #[debug(skip)]
+        rows: Vec<crate::ContactRosterRow>,
+        expected: Bytes,
+        fill_empty: bool,
     },
     /// Keeps the account's CardDAV server, or forgets it with `None` (the
     /// contacts synced from it go too). `password` is kept in the secret
@@ -5145,6 +5159,25 @@ mod tests {
         });
         let data = Bytes(b"BEGIN:VCARD\r\nFN:Ada\r\nEND:VCARD\r\n".to_vec());
         round_trip(&Query::VcardImportReview { data: data.clone() });
+        let rows = vec![crate::ContactRosterRow {
+            address: "private@example.org".into(),
+            department: "Operations".into(),
+            ..Default::default()
+        }];
+        let review = Query::ContactRosterReview { rows: rows.clone() };
+        round_trip(&review);
+        assert!(!format!("{review:?}").contains("private@example.org"));
+        round_trip(&Response::ContactRosterReview(crate::ContactRosterReview {
+            outcomes: vec![crate::ContactRosterAction::Add],
+            version: Bytes(vec![1]),
+        }));
+        let commit = Command::ImportContactRoster {
+            rows,
+            expected: Bytes(vec![1]),
+            fill_empty: false,
+        };
+        round_trip(&commit);
+        assert!(!format!("{commit:?}").contains("private@example.org"));
         round_trip(&Response::VcardImportReview(crate::ContactImportReview {
             changes: crate::ContactImport {
                 added: 1,

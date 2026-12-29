@@ -1,3 +1,5 @@
+mod roster;
+
 use std::ops::Deref;
 use std::sync::mpsc;
 

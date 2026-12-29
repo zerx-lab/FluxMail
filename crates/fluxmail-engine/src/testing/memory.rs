@@ -6716,6 +6716,33 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn import_contact_roster(
+        &mut self,
+        writes: Vec<crate::ContactRosterWrite>,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut contacts = data.contacts.clone();
+        let mut last_contact = data.last_contact;
+        for write in writes {
+            if let Some(id) = write.target() {
+                let held = contacts
+                    .iter_mut()
+                    .find(|held| held.contact.id == id)
+                    .ok_or(StorageError::Duplicate)?;
+                *held = write.materialize(Some(held.clone()))?;
+            } else {
+                let mut contact = write.materialize(None)?;
+                last_contact += 1;
+                contact.contact.id = ContactId::new(last_contact);
+                contacts.push(contact);
+            }
+        }
+        data.last_contact = last_contact;
+        data.contacts = contacts;
+        data.writes += 1;
+        Ok(())
+    }
+
     fn replace_contact_with_recovery(
         &mut self,
         remote: &StoredContact,

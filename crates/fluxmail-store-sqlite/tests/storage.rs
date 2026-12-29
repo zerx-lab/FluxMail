@@ -1841,11 +1841,10 @@ impl Secrets for MemorySecrets {
     }
 }
 
-#[test]
-fn engine_over_sqlite_applies_commands_and_publishes_events() {
-    let engine = Engine::new(
+fn engine_with_storage(storage: SqliteStorage) -> Engine {
+    Engine::new(
         Services {
-            storage: Box::new(SqliteStorage::open_in_memory().unwrap()),
+            storage: Box::new(storage),
             secrets: Box::new(MemorySecrets(Mutex::new(HashMap::new()))),
             connector: Box::new(UnusedService),
             discovery: Box::new(UnusedService),
@@ -1870,7 +1869,12 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             scratch: None,
         },
         EngineOptions::default(),
-    );
+    )
+}
+
+#[test]
+fn engine_over_sqlite_applies_commands_and_publishes_events() {
+    let engine = engine_with_storage(SqliteStorage::open_in_memory().unwrap());
     let events = engine.subscribe();
 
     engine
@@ -8519,6 +8523,83 @@ fn names(contacts: Vec<StoredContact>) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn contact_roster_rolls_back_an_insert_on_late_failure_then_retries_without_losing_details() {
+    use fluxmail_proto::{Bytes, ContactPhoto, ContactRosterAction, ContactRosterRow};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let mut existing = stored_contact("Bea", "bea@example.org");
+    existing.contact.fields.notes = "Private notes".into();
+    existing.contact.fields.photo = Some(ContactPhoto {
+        media_type: "image/png".into(),
+        data: Bytes(vec![1, 2, 3, 4]),
+    });
+    existing.vcard = Some(
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bea\r\nEMAIL:bea@example.org\r\nX-ORG-CODE:123\r\nEND:VCARD\r\n".into(),
+    );
+    let id = storage.insert_contact(&existing).unwrap();
+    let engine = engine_with_storage(storage);
+    let rows = ["Ada", "Bea"].map(|name| ContactRosterRow {
+        name: name.into(),
+        address: format!("{}@example.org", name.to_lowercase()),
+        organization: "Acme".into(),
+        department: "Research".into(),
+        title: "Analyst".into(),
+    });
+    let review = || {
+        let Response::ContactRosterReview(review) = engine
+            .query(Query::ContactRosterReview {
+                rows: rows.to_vec(),
+            })
+            .unwrap()
+        else {
+            panic!("expected a roster review");
+        };
+        review
+    };
+    let first = review();
+    assert_eq!(
+        first.outcomes,
+        [ContactRosterAction::Add, ContactRosterAction::Fill]
+    );
+    let apply = || {
+        engine.execute(Command::ImportContactRoster {
+            rows: rows.to_vec(),
+            expected: first.version.clone(),
+            fill_empty: true,
+        })
+    };
+    let failure = Connection::open(&path).unwrap();
+    failure
+        .execute_batch(
+            "CREATE TRIGGER reject_roster BEFORE UPDATE ON contacts
+             BEGIN SELECT RAISE(ABORT, 'roster write failed'); END;",
+        )
+        .unwrap();
+    assert!(apply().is_err());
+    assert_eq!(review(), first);
+    failure
+        .execute_batch("DROP TRIGGER reject_roster;")
+        .unwrap();
+    apply().unwrap();
+    assert_eq!(review().outcomes, [ContactRosterAction::Unchanged; 2]);
+    assert!(apply().is_err());
+    drop(failure);
+    drop(engine);
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    assert_eq!(storage.contacts(&[]).unwrap().len(), 2);
+    let saved = storage.contact(id).unwrap().unwrap();
+    assert_eq!(saved.contact.fields.notes, existing.contact.fields.notes);
+    assert_eq!(saved.contact.fields.photo, existing.contact.fields.photo);
+    assert_eq!(saved.contact.fields.department.as_deref(), Some("Research"));
+    assert_eq!(saved.contact.uid, existing.contact.uid);
+    let vcard = saved.vcard.unwrap();
+    assert!(vcard.contains("X-ORG-CODE:123"));
+    assert!(vcard.contains("ORG:Acme;Research"));
 }
 
 #[test]

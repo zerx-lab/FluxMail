@@ -374,6 +374,58 @@ pub struct ContactImportReview {
     pub version: Bytes,
 }
 
+/// A mapped spreadsheet row. Only these five columns leave the importer.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactRosterRow {
+    pub name: String,
+    pub address: String,
+    pub organization: String,
+    pub department: String,
+    pub title: String,
+}
+
+impl std::fmt::Debug for ContactRosterRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContactRosterRow").finish_non_exhaustive()
+    }
+}
+
+impl ContactRosterRow {
+    /// The same bounds as one mail merge.
+    pub const MAX_ROWS: usize = 1_000;
+    pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+}
+
+/// What one row can do in the local address book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactRosterAction {
+    Add,
+    /// A saved local contact can receive missing work details.
+    Fill,
+    /// A single matching entry from mail history can become a saved contact.
+    SaveHistory,
+    Unchanged,
+    Invalid,
+    /// Repeated address or two rows targeting different aliases of one card.
+    Repeated,
+    /// More than one existing card holds the address.
+    Ambiguous,
+    /// The existing card belongs to a service or is waiting for upload.
+    Remote,
+    /// Existing nonempty information conflicts with the roster.
+    Mismatch,
+    Forgotten,
+}
+
+/// A local roster review. Outcomes are in input order. The opaque version
+/// covers the mapped rows and the local matches they could change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactRosterReview {
+    pub outcomes: Vec<ContactRosterAction>,
+    pub version: Bytes,
+}
+
 /// The CardDAV server of an account (RFC 6352). Its address books sync with
 /// the account's own sync rounds and on request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

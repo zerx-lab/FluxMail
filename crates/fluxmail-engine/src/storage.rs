@@ -1958,6 +1958,13 @@ pub trait Storage: Send {
     /// state; `Ok(false)` when there is none.
     fn update_contact(&mut self, contact: &StoredContact) -> Result<bool, StorageError>;
 
+    /// Apply the selected roster rows in one transaction. A failure on any
+    /// row leaves every original card and the mail history unchanged.
+    fn import_contact_roster(
+        &mut self,
+        writes: Vec<crate::ContactRosterWrite>,
+    ) -> Result<(), StorageError>;
+
     /// Replaces an existing synced contact and inserts its local recovery
     /// copy in one transaction. Both records are kept or neither is changed.
     fn replace_contact_with_recovery(

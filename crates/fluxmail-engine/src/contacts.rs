@@ -117,6 +117,17 @@ pub struct StoredContact {
     pub state: ContactState,
 }
 
+/// A reviewed change to a local directory. Storage materializes each card
+/// inside its transaction so photos and saved vCards need not stay in RAM
+/// for the whole batch.
+#[derive(Clone)]
+pub struct ContactRosterWrite {
+    pub(crate) original: Option<ContactSummary>,
+    pub(crate) incoming: ContactFields,
+    pub(crate) uid: String,
+    pub(crate) at: i64,
+}
+
 /// An address book the engine found on an account's server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAddressBook {

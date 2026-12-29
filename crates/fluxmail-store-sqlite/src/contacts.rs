@@ -469,6 +469,25 @@ pub(crate) fn update_contact(
     }
 }
 
+pub(crate) fn import_contact_roster(
+    db: &DatabaseConnection,
+    writes: Vec<fluxmail_engine::ContactRosterWrite>,
+) -> Result<(), StorageError> {
+    write(db, |txn| {
+        for change in writes {
+            if let Some(id) = change.target() {
+                let held = contact(txn, id)?;
+                if !update_contact(txn, &change.materialize(held)?)? {
+                    return Err(StorageError::Duplicate);
+                }
+            } else {
+                insert_contact(txn, &change.materialize(None)?)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn replace_contact_with_recovery(
     db: &DatabaseConnection,
     remote: &StoredContact,

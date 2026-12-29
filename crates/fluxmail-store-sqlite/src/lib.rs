@@ -2169,6 +2169,14 @@ impl Storage for SqliteStorage {
             .run(move |db| contacts::update_contact(db, &contact))
     }
 
+    fn import_contact_roster(
+        &mut self,
+        writes: Vec<fluxmail_engine::ContactRosterWrite>,
+    ) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| contacts::import_contact_roster(db, writes))
+    }
+
     fn replace_contact_with_recovery(
         &mut self,
         remote: &StoredContact,

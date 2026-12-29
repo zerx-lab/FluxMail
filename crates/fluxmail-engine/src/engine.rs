@@ -342,6 +342,9 @@ impl Engine {
             Query::VcardImportReview { data } => self
                 .vcard_import_review(data)
                 .map(Response::VcardImportReview),
+            Query::ContactRosterReview { rows } => self
+                .contact_roster_review(rows)
+                .map(Response::ContactRosterReview),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
             Query::Calendars => self.calendars().map(Response::Calendars),
@@ -663,6 +666,11 @@ impl Engine {
                 expected,
                 replace_existing,
             } => self.import_vcard(data, Some(expected), replace_existing),
+            Command::ImportContactRoster {
+                rows,
+                expected,
+                fill_empty,
+            } => self.import_contact_roster(rows, expected, fill_empty),
             Command::AddContactGroup {
                 name,
                 members,
