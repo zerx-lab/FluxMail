@@ -1121,6 +1121,19 @@ impl MailList {
             if list.mail_list_only() || nav.pending_message().is_some() {
                 return;
             }
+            // Opening a message can fetch the complete original, which
+            // removes it from a "missing" search. Do not walk the whole
+            // result set downloading mail just by showing the reader pane.
+            let missing = match &here {
+                Source::Search(query) => query.criteria.local_original == Some(false),
+                Source::SmartFolder(id) => store
+                    .saved_search(*id)
+                    .is_some_and(|saved| saved.search.criteria.local_original == Some(false)),
+                _ => false,
+            };
+            if missing {
+                return;
+            }
             let next = trail.and_then(|trail| {
                 let shown: HashSet<_> = rows.iter().copied().collect();
                 trail.neighbour(|id| {

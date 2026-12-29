@@ -542,6 +542,62 @@ fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() {
 }
 
 #[test]
+fn a_smart_folder_can_find_missing_originals_without_opening_or_downloading_the_first_hit()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, ada, "INBOX", MailboxRole::Inbox);
+        db.insert_messages(
+            inbox,
+            vec![
+                NewMessage {
+                    raw: None,
+                    ..message(1, "Travel confirmation")
+                },
+                message(2, "Travel itinerary"),
+            ],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    expect_message(&mut app, "Travel itinerary")?;
+    let advanced = "role:button[Advanced search]";
+    let status = "role:button[Original on this device]";
+    let ready = "id:pane-mailbox >> text:Travel itinerary";
+    let missing = "id:pane-mailbox >> text:Travel confirmation";
+    app.press(advanced)?;
+    app.wait_for(status)?;
+    app.press(status)?;
+    app.press("role:menuitemradio[Needs download]")?;
+    app.type_text(
+        "label:Save as smart folder (leave blank to search once)",
+        "Before the trip",
+    )?;
+    app.press("role:button[Save and search]")?;
+    app.wait_for("Advanced filters · on this device")?;
+    app.wait_for(missing)?;
+    app.wait_for_gone(ready, GONE)?;
+    assert!(!app.screen().matches(OPTIONS)?);
+    app.press(advanced)?;
+    app.wait_for("text:Needs download")?;
+    app.press(status)?;
+    app.press("role:menuitemradio[Available offline]")?;
+    app.press("role:button[Run search]")?;
+    app.wait_for(ready)?;
+    app.wait_for_gone(missing, GONE)?;
+    app.press("role:button[Clear search]")?;
+    app.wait_for(missing)?;
+    app.press("id:pane-sidebar >> role:button[Before the trip]")?;
+    app.wait_for_gone(ready, GONE)?;
+    app.wait_for(missing)?;
+    assert!(!app.screen().matches(OPTIONS)?);
+    assert!(!app.shows("Couldn’t load message"));
+    Ok(())
+}
+
+#[test]
 fn empty_local_search_explains_which_history_is_missing() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");

@@ -83,6 +83,7 @@ pub(super) fn dialog(
     let unread = signal(criteria.unread);
     let starred = signal(criteria.flagged);
     let attachments = signal(criteria.has_attachments);
+    let original = signal(criteria.local_original);
     let tag = signal(criteria.tag);
     let account = signal(match initial_scope {
         SearchScope::Account(id) => AccountScope::Account(id),
@@ -154,6 +155,7 @@ pub(super) fn dialog(
             unread: unread.get_untracked(),
             flagged: starred.get_untracked(),
             has_attachments: attachments.get_untracked(),
+            local_original: original.get_untracked(),
             tag: selected_tag,
             ..existing
         };
@@ -378,6 +380,23 @@ pub(super) fn dialog(
                             ["mail.smart.attachments", "mail.advanced.no_files"],
                             busy,
                         ))
+                        .child(
+                            view()
+                                .gap_1p5()
+                                .child(choice(
+                                    "mail.advanced.original.status",
+                                    original,
+                                    [
+                                        "mail.advanced.original.ready",
+                                        "mail.advanced.original.missing",
+                                    ],
+                                    busy,
+                                ))
+                                .child(when(
+                                    move || original.get().is_some(),
+                                    || ui::note(tr("mail.advanced.original.hint")),
+                                )),
+                        )
                         .child(pair(
                             ("mail.advanced.filename", filename),
                             ("mail.advanced.media", media),
