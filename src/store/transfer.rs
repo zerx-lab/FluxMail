@@ -25,7 +25,7 @@ use nsh_core::{platform::Os, prelude::*};
 
 use super::{Message, Store, describe, message};
 use crate::{mail_security::sanitize_filename, picked_file::PickedFile};
-use retry::{BatchChecks, WaitingImport};
+use retry::{BatchChecks, WaitingImport, WaitingRestore};
 
 pub(crate) use files::{BackupFile, write_file, write_private};
 pub(crate) use fluxmail_proto::ArchiveFilter as ExportFilter;
@@ -325,6 +325,7 @@ pub(super) struct Transfers {
     pages: Stored<usize>,
     /// Where the running import waits for what it did.
     imported: Stored<Option<WaitingImport>>,
+    restored: Stored<Option<WaitingRestore>>,
     policies: Signal<Option<Vec<RetentionPolicy>>>,
     /// Counts the engine's policy events: an answer asked for before one is
     /// older than it.
@@ -339,6 +340,7 @@ impl Transfers {
             next_id: stored(0),
             pages: stored(0),
             imported: stored(None),
+            restored: stored(None),
             policies: signal(None),
             policy_events: stored(0),
         }
@@ -640,20 +642,21 @@ impl Store {
             TransferJob::Restore,
             SharedString::default(),
             move |_| async move {
-                let result = self
-                    .send(Command::RestoreBackup {
-                        data: backup.data,
-                        secret_key_passphrase,
-                    })
-                    .await;
-                ended(result)?;
-                Ok(None)
+                match self
+                    .restore_tracked(backup.data, secret_key_passphrase)
+                    .await
+                {
+                    Ok(report) => {
+                        ended(Ok(()))?;
+                        Ok(Some(TransferOutcome::Restored(report)))
+                    }
+                    Err(message) => {
+                        ended(Err(message))?;
+                        Ok(None)
+                    }
+                }
             },
         );
-    }
-
-    pub(super) fn backup_restored(self, report: RestoreReport) {
-        self.settle_transfer(TransferJob::Restore, Ok(TransferOutcome::Restored(report)));
     }
 
     /// Write a selection or filtered folder to one staged mbox, or a whole

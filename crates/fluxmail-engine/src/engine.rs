@@ -889,7 +889,12 @@ impl Engine {
             Command::RestoreBackup {
                 data,
                 secret_key_passphrase,
-            } => self.restore_backup(&data.0, secret_key_passphrase.as_deref()),
+            } => self.restore_backup(None, &data.0, secret_key_passphrase.as_deref()),
+            Command::RestoreBackupTracked {
+                request,
+                data,
+                secret_key_passphrase,
+            } => self.restore_backup(Some(request), &data.0, secret_key_passphrase.as_deref()),
             Command::SetMailboxNotify { mailbox, notify } => {
                 self.set_mailbox_notify(mailbox, notify)
             }

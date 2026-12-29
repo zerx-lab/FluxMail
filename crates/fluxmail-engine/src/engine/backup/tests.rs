@@ -479,6 +479,51 @@ fn a_locked_store_of_secrets_does_not_stop_a_restore() {
 }
 
 #[test]
+fn tracked_restores_echo_the_right_attempt_when_interrupted_and_retried() {
+    let mut backup: super::Backup = serde_json::from_value(two_accounts_file()).unwrap();
+    let fx = Fixture::new();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    let run = |request, backup: &super::Backup| {
+        engine.execute(Command::RestoreBackupTracked {
+            request,
+            data: Bytes(serde_json::to_vec(backup).unwrap()),
+            secret_key_passphrase: None,
+        })
+    };
+    let reports = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Event::BackupRestored(report) => Some(report),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(run(Bytes(vec![1; RestoreReport::REQUEST_BYTES - 1]), &backup).is_err());
+    assert!(fx.storage.accounts().unwrap().is_empty());
+    assert!(reports().is_empty());
+
+    let first = Bytes(vec![1; RestoreReport::REQUEST_BYTES]);
+    let second = Bytes(vec![2; RestoreReport::REQUEST_BYTES]);
+    backup.accounts.last_mut().unwrap().display_name = "two\nlines".to_owned();
+    run(first.clone(), &backup).unwrap();
+    backup.accounts.last_mut().unwrap().display_name = "Grace".to_owned();
+    run(second.clone(), &backup).unwrap();
+    let results = reports();
+    let [partial, finished] = results.as_slice() else {
+        panic!("two attempts expected: {results:?}");
+    };
+    assert_eq!(partial.request.as_ref(), Some(&first));
+    assert!(partial.failure.is_some());
+    assert_eq!(partial.accounts.len(), 1);
+    assert_eq!(finished.request.as_ref(), Some(&second));
+    assert!(finished.failure.is_none());
+    assert_eq!(finished.accounts.len(), 2);
+    let legacy = restore(&engine, &serde_json::to_vec(&backup).unwrap(), None);
+    assert_eq!(legacy.request, None);
+}
+
+#[test]
 fn a_restore_that_stops_midway_reports_what_it_did_and_can_be_done_again() {
     let mut file = two_accounts_file();
     let name = file["accounts"][1]["display_name"].take();

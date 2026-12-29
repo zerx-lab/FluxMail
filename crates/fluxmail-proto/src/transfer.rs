@@ -394,6 +394,9 @@ pub struct RestoredAccount {
 /// What [`Command::RestoreBackup`](crate::Command::RestoreBackup) did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {
+    /// Echoed only for [`Command::RestoreBackupTracked`](crate::Command::RestoreBackupTracked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Bytes>,
     pub accounts: Vec<RestoredAccount>,
     /// Contacts added; those already in the address book are not repeated.
     pub contacts: u32,
@@ -408,6 +411,11 @@ pub struct RestoreReport {
     /// the backup was not applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+}
+
+impl RestoreReport {
+    /// Length of a client-generated restore request identifier.
+    pub const REQUEST_BYTES: usize = ImportReport::REQUEST_BYTES;
 }
 
 #[cfg(test)]
@@ -518,6 +526,7 @@ mod tests {
             failure: Some(Failure::new(crate::FailureKind::Unavailable, "disk")),
         });
         round_trip(&RestoreReport {
+            request: Some(Bytes(vec![7; RestoreReport::REQUEST_BYTES])),
             accounts: vec![RestoredAccount {
                 address: EmailAddress::parse("ada@example.com").unwrap(),
                 outcome: RestoredAccountOutcome::Added,
@@ -540,6 +549,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.accounts[0].outcome, RestoredAccountOutcome::Kept);
+        assert_eq!(report.request, None);
         assert!(report.issues.is_empty() && report.failure.is_none());
     }
 }

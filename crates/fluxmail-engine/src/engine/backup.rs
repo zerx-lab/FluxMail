@@ -553,9 +553,18 @@ impl Engine {
 
     pub(super) fn restore_backup(
         &self,
+        request: Option<Bytes>,
         data: &[u8],
         secret_key_passphrase: Option<&str>,
     ) -> Result<(), Error> {
+        if request
+            .as_ref()
+            .is_some_and(|id| id.len() != RestoreReport::REQUEST_BYTES)
+        {
+            return Err(Error::InvalidBackup(
+                "invalid restore request id".to_owned(),
+            ));
+        }
         let version: Version = serde_json::from_slice(data)
             .map_err(|error| Error::InvalidBackup(error.to_string()))?;
         if !backup_format_supported(version.format) {
@@ -568,7 +577,10 @@ impl Engine {
             .map_err(|error| Error::InvalidBackup(error.to_string()))?;
         // Before anything is written: a wrong passphrase restores nothing.
         let keys = self.open_keys(std::mem::take(&mut backup.keys), secret_key_passphrase)?;
-        let mut report = RestoreReport::default();
+        let mut report = RestoreReport {
+            request,
+            ..RestoreReport::default()
+        };
         // From here on things are written, and the report has to say which.
         if let Err(error) = self.restore_parts(backup, keys, &mut report) {
             log::warn!("a restore stopped midway: {error}");

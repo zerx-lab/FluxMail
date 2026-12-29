@@ -1,3 +1,4 @@
+//! Match each import and restore to a single completion event.
 //! A retry belongs to one failed transfer result and each set of local
 //! candidates belongs to one file in it. No original bytes are retained.
 
@@ -10,7 +11,7 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, Bytes, Command, ImportCheck, ImportReport, MAX_IMPORT_CHECKS, MailImportSource,
-    MailboxId,
+    MailboxId, RestoreReport,
 };
 
 use super::{Message, Store, unexpected};
@@ -46,6 +47,43 @@ impl BatchChecks {
     }
 }
 
+/// Distinct across all stores in this process, with a random prefix for
+/// other clients. No addresses, paths or file data in the id.
+fn request_id() -> Bytes {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let prefix = RandomState::new().hash_one(sequence);
+    Bytes([prefix.to_le_bytes(), sequence.to_le_bytes()].concat())
+}
+
+pub(super) struct WaitingRestore {
+    request: Bytes,
+    sender: async_channel::Sender<RestoreReport>,
+}
+
+impl WaitingRestore {
+    fn start() -> (Self, async_channel::Receiver<RestoreReport>) {
+        let (sender, receiver) = async_channel::bounded(1);
+        (
+            Self {
+                request: request_id(),
+                sender,
+            },
+            receiver,
+        )
+    }
+
+    fn deliver(waiting: &mut Option<Self>, report: RestoreReport) {
+        if waiting
+            .as_ref()
+            .is_some_and(|target| report.request.as_ref() == Some(&target.request))
+            && let Some(target) = waiting.take()
+        {
+            target.sender.try_send(report).ok();
+        }
+    }
+}
+
 pub(super) struct WaitingImport {
     request: Bytes,
     account: AccountId,
@@ -58,16 +96,10 @@ impl WaitingImport {
         account: AccountId,
         mailbox: Option<MailboxId>,
     ) -> (Self, async_channel::Receiver<ImportReport>) {
-        // Distinct across all stores in this process, with a random prefix
-        // for other clients. No addresses, paths or file data in the id.
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-        let prefix = RandomState::new().hash_one(sequence);
-        let request = Bytes([prefix.to_le_bytes(), sequence.to_le_bytes()].concat());
         let (sender, receiver) = async_channel::bounded(1);
         (
             Self {
-                request,
+                request: request_id(),
                 account,
                 mailbox,
                 sender,
@@ -89,6 +121,33 @@ impl WaitingImport {
 }
 
 impl Store {
+    /// Keep the transfer running until the matching report has reached
+    /// this store, even when the command's answer arrives here first.
+    pub(super) async fn restore_tracked(
+        self,
+        data: Bytes,
+        secret_key_passphrase: Option<String>,
+    ) -> Result<RestoreReport, Message> {
+        let (waiting, report) = WaitingRestore::start();
+        let command = Command::RestoreBackupTracked {
+            request: waiting.request.clone(),
+            data,
+            secret_key_passphrase,
+        };
+        self.transfers.restored.replace(Some(waiting));
+        if let Err(error) = self.send(command).await {
+            self.transfers.restored.replace(None);
+            return Err(error);
+        }
+        report.recv().await.map_err(|_| unexpected())
+    }
+
+    pub(in crate::store) fn backup_restored(self, report: RestoreReport) {
+        self.transfers
+            .restored
+            .with(|waiting| WaitingRestore::deliver(waiting, report));
+    }
+
     /// Each source and each retry gets a fresh id. A delayed or duplicate
     /// event must not populate another file's retry checks.
     pub(super) async fn import(
@@ -147,6 +206,45 @@ mod tests {
                 .collect(),
             failure: Some(Failure::new(FailureKind::Unavailable, "disk")),
         })
+    }
+
+    #[test]
+    fn a_restore_consumes_one_matching_report_and_ignores_other_clients_and_replays() {
+        let (one, first) = WaitingRestore::start();
+        let (two, second) = WaitingRestore::start();
+        let ours = RestoreReport {
+            request: Some(one.request.clone()),
+            contacts: 2,
+            ..RestoreReport::default()
+        };
+        let theirs = RestoreReport {
+            request: Some(two.request.clone()),
+            failure: Some(Failure::new(FailureKind::Unavailable, "disk")),
+            ..RestoreReport::default()
+        };
+        let mut first_wait = Some(one);
+        let mut second_wait = Some(two);
+        for event in [RestoreReport::default(), theirs.clone(), theirs.clone()] {
+            WaitingRestore::deliver(&mut first_wait, event.clone());
+            WaitingRestore::deliver(&mut second_wait, event);
+        }
+        assert!(first.try_recv().is_err());
+        assert_eq!(second.try_recv().unwrap(), theirs);
+        assert!(second.try_recv().is_err());
+        WaitingRestore::deliver(&mut first_wait, ours.clone());
+        assert_eq!(first.try_recv().unwrap(), ours);
+        WaitingRestore::deliver(&mut first_wait, ours);
+        assert!(first.try_recv().is_err());
+        let (next, retry) = WaitingRestore::start();
+        let retried = RestoreReport {
+            request: Some(next.request.clone()),
+            ..RestoreReport::default()
+        };
+        let mut retry_wait = Some(next);
+        WaitingRestore::deliver(&mut retry_wait, theirs);
+        assert!(retry.try_recv().is_err());
+        WaitingRestore::deliver(&mut retry_wait, retried.clone());
+        assert_eq!(retry.try_recv().unwrap(), retried);
     }
 
     #[test]

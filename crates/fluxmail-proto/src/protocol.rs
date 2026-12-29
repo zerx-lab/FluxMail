@@ -2068,6 +2068,14 @@ pub enum Command {
         #[serde(default)]
         secret_key_passphrase: Option<String>,
     },
+    /// As [`Command::RestoreBackup`], with a fresh 16-byte request id echoed
+    /// in [`Event::BackupRestored`], including a restore that stops midway.
+    RestoreBackupTracked {
+        request: Bytes,
+        data: Bytes,
+        #[serde(default)]
+        secret_key_passphrase: Option<String>,
+    },
     /// Decides whether new mail in a folder is announced
     /// ([`Event::NewMail`]); `None` goes back to the default, which announces
     /// an inbox's and no other folder's. Answered with
@@ -5564,6 +5572,11 @@ mod tests {
             }],
         });
         round_trip(&Command::RestoreBackup {
+            data: Bytes(b"{}".to_vec()),
+            secret_key_passphrase: None,
+        });
+        round_trip(&Command::RestoreBackupTracked {
+            request: Bytes(vec![9; RestoreReport::REQUEST_BYTES]),
             data: Bytes(b"{}".to_vec()),
             secret_key_passphrase: None,
         });
