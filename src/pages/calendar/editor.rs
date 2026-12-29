@@ -1,6 +1,8 @@
 //! The dialog with every field of an event, and the drafts that save, move
 //! and bring back events.
 
+mod free;
+
 use std::rc::Rc;
 
 use fluxmail_proto::{
@@ -13,7 +15,7 @@ use nsh_core::prelude::*;
 use super::{Planner, model, model::When, moves};
 use crate::{
     i18n::tr,
-    store::Message,
+    store::{Message, Store},
     ui::{self, ButtonSize, ModalPlacement, Variant},
 };
 
@@ -905,12 +907,55 @@ impl Feedback {
     }
 }
 
-/// What the conflict check found for one interval.
+/// An occurrence can move independently of the rest of its series. The
+/// other occurrences must still reserve their time when it does.
+#[derive(Clone, Copy)]
+pub(super) struct Editing {
+    id: CalendarEventId,
+    instance: i64,
+    scope: Signal<Scope>,
+}
+
+fn blocks(planner: Planner, own: Option<Editing>, event: &CalendarOccurrence) -> bool {
+    let same = own.is_some_and(|own| {
+        event.event == own.id
+            && (own.scope.get() == Scope::Series || event.instance == own.instance)
+    });
+    !same && planner.answer(event) != Some(ParticipationStatus::Declined)
+}
+
+/// The clock, visible calendars and events can all change while the form
+/// is open. Only display the answer for the current range and revision.
 #[derive(Clone, PartialEq)]
-struct Conflicts {
-    interval: (i64, i64),
-    first: Option<Rc<CalendarOccurrence>>,
-    others: usize,
+struct Window {
+    from: i64,
+    to: i64,
+    zone: Option<String>,
+    revision: u64,
+}
+
+impl Window {
+    fn new(store: Store, (from, to): (i64, i64)) -> Self {
+        Self {
+            from,
+            to,
+            zone: ui::local_zone().iana_name().map(str::to_owned),
+            revision: store.calendar_revision(),
+        }
+    }
+
+    async fn events(&self, store: Store) -> Result<Rc<Vec<CalendarOccurrence>>, Message> {
+        // All-day dates use UTC midnight, so fetch a day beyond either edge
+        // and compare their actual local midnights when checking overlap.
+        store
+            .calendar_events(
+                self.from.saturating_sub(DAY),
+                self.to.saturating_add(DAY),
+                self.zone.clone(),
+            )
+            .await
+            .map(Rc::new)
+    }
 }
 
 /// What `interval` (tracked) overlaps in the calendars that show, but for
@@ -919,48 +964,39 @@ struct Conflicts {
 pub(super) fn conflicts(
     planner: Planner,
     interval: Memo<Option<(i64, i64)>>,
-    own: Option<CalendarEventId>,
+    own: Option<Editing>,
 ) -> Memo<Option<String>> {
     let store = planner.store;
+    let window = computed(move || interval.get().map(|span| Window::new(store, span)));
     let found = resource(
-        move || interval.get(),
-        move |(from, to), _| async move {
-            let zone = untracked(ui::local_zone).iana_name().map(str::to_owned);
-            // Whole days are kept as UTC dates: a day more on each side
-            // finds them in every zone.
-            let near = store
-                .calendar_events(from.saturating_sub(DAY), to.saturating_add(DAY), zone)
-                .await?;
-            let mut over = near.into_iter().filter(|other| {
-                Some(other.event) != own
-                    && untracked(|| planner.answer(other)) != Some(ParticipationStatus::Declined)
-                    && When::of(other)
-                        .instants()
-                        .is_some_and(|(start, end)| start < to && end > from)
-            });
-            let first = over.next().map(Rc::new);
-            Ok::<_, Message>(Conflicts {
-                interval: (from, to),
-                first,
-                others: over.count(),
-            })
+        move || window.get(),
+        move |window, _| async move {
+            let events = window.events(store).await?;
+            Ok::<_, Message>((window, events))
         },
     );
     computed(move || {
-        let found = found.get()?;
-        if interval.get() != Some(found.interval) {
+        let (range, events) = found.get()?;
+        if found.loading() || found.error().is_some() || range != window.get()? {
             return None;
         }
-        let first = found.first?;
-        let time = When::of(&first).text();
-        Some(if found.others == 0 {
+        let mut over = events.iter().filter(|event| {
+            blocks(planner, own, event)
+                && When::of(event)
+                    .instants()
+                    .is_some_and(|(start, end)| start < range.to && end > range.from)
+        });
+        let first = over.next()?;
+        let time = When::of(first).text();
+        let others = over.count();
+        Some(if others == 0 {
             nsh_core::t!("calendar.conflict", name = &first.summary, time = time)
         } else {
             nsh_core::t!(
                 "calendar.conflict_more",
                 name = &first.summary,
                 time = time,
-                count = found.others
+                count = others
             )
         })
     })
@@ -1173,6 +1209,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             });
         }
     };
+    let picked_time = signal(false);
     let submit = {
         let edit = Rc::clone(&edit);
         let series_base = Rc::clone(&series_base);
@@ -1200,10 +1237,17 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             });
             let settle = settle.clone();
             let event = draft.id;
+            let reveal = picked_time
+                .get_untracked()
+                .then(|| start.get_untracked().and_then(local_date))
+                .flatten();
             store.run_operation(async move {
                 let saved = store.save_calendar_event(draft).await;
                 if let Some(event) = event.filter(|_| saved.is_ok()) {
                     planner.withdraw_undo(event);
+                }
+                if let Some(date) = reveal.filter(|_| saved.is_ok() && owner.is_live()) {
+                    planner.go_to(date);
                 }
                 settle("calendar.save_failed", saved);
             });
@@ -1239,7 +1283,15 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
         }
         .interval()
     });
-    let conflict = conflicts(planner, interval, event_id);
+    let own = match edit.as_ref() {
+        Edit::Event { event, occurrence } => Some(Editing {
+            id: event.id,
+            instance: occurrence.instance,
+            scope,
+        }),
+        Edit::New { .. } => None,
+    };
+    let conflict = conflicts(planner, interval, own);
 
     let heading = tr(if event_id.is_some() {
         "calendar.edit_event"
@@ -1363,6 +1415,23 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
         .child(when(
             move || conflict.with(Option::is_some),
             move || ui::caution(move || conflict.get().unwrap_or_default()),
+        ))
+        .child(when(
+            move || {
+                !all_day.get()
+                    && (scope.get() == Scope::Occurrence || repeat.get() == Repeat::Never)
+            },
+            move || {
+                free::finder(planner, own, start, interval, locked, move |when| {
+                    batch(|| {
+                        start.set(Some(when.start));
+                        held_start.set(Some(when.start));
+                        end.set(Some(when.end));
+                        picked_time.set(true);
+                        edited();
+                    });
+                })
+            },
         ))
         .child(
             ui::text_field("mail.reader.invitation.location", location)

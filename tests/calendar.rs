@@ -315,6 +315,216 @@ fn a_day_opens_a_prefilled_event_that_warns_of_a_conflict() {
 }
 
 #[test]
+fn find_a_time_uses_real_gaps_between_overnight_events_and_invitations() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let local = personal(&mut db);
+    let account = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Bo".to_owned(),
+            address: EmailAddress::parse("bo@example.org").unwrap(),
+        })
+        .unwrap()
+        .0
+        .id;
+    let invited = invitations(&mut db, "Invites", Some(account));
+    db.insert_calendar_event(&CalendarEvent {
+        end: at(10),
+        ..hour_long(local, "Night shift", -1)
+    })
+    .unwrap();
+    for (name, hour, answer) in [
+        ("Review", 10, ParticipationStatus::Tentative),
+        ("Declined", 11, ParticipationStatus::Declined),
+    ] {
+        db.insert_calendar_event(&CalendarEvent {
+            organizer: Some(person("ada@example.org", ParticipationStatus::Accepted)),
+            attendees: vec![person("bo@example.org", answer)],
+            ..hour_long(invited, name, hour)
+        })
+        .unwrap();
+    }
+    db.insert_calendar_event(&CalendarEvent {
+        start: EventTime {
+            seconds: at(11).seconds + 1800,
+            ..at(11)
+        },
+        ..hour_long(local, "Lunch", 11)
+    })
+    .unwrap();
+    db.insert_calendar_event(&CalendarEvent {
+        status: EventStatus::Cancelled,
+        ..hour_long(local, "Cancelled", 11)
+    })
+    .unwrap();
+    drop(db);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:switch[Personal]").unwrap();
+    app.press(NEW).unwrap();
+    app.type_text("label:Title", "Debrief").unwrap();
+    app.type_text("label:Location", "Room B").unwrap();
+    app.press("role:button[Find a time]").unwrap();
+    app.wait_for("role:button[Use Tuesday, Jan 1, 2030, 12:00 PM – 1:00 PM]")
+        .unwrap();
+    app.press("role:button[Duration: 60 min]").unwrap();
+    app.press("role:menuitemradio[30 min]").unwrap();
+    let slot = "role:button[Use Tuesday, Jan 1, 2030, 11:00 AM – 11:30 AM]";
+    app.wait_for(slot).unwrap();
+    app.press(slot).unwrap();
+    app.wait_for_gone(slot, TIMEOUT).unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let new = events.iter().find(|e| e.summary == "Debrief").unwrap();
+    assert_eq!(new.calendar, local);
+    assert_eq!(new.location.as_deref(), Some("Room B"));
+    assert_eq!(new.start.seconds, at(11).seconds);
+    assert_eq!(new.end.seconds, at(11).seconds + 1800);
+}
+
+#[test]
+fn find_a_time_on_a_phone_handles_all_day_blocks_and_rapid_week_changes() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let local = personal(&mut db);
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    db.insert_calendar_event(&CalendarEvent {
+        start: EventTime {
+            all_day: true,
+            ..at(0)
+        },
+        end: EventTime {
+            all_day: true,
+            ..at(7 * 24)
+        },
+        ..hour_long(local, "Leave", 0)
+    })
+    .unwrap();
+    drop(db);
+    // Local midnight is the previous UTC day. The entire first week is busy.
+    let mut cfg = config(dir.path(), 360.0, 640.0, "Pacific/Kiritimati");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(NEW).unwrap();
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Back to work").unwrap();
+    app.press("role:button[Find a time]").unwrap();
+    app.wait_for(
+        "No openings in these hours. Try a shorter duration, other hours or another week.",
+    )
+    .unwrap();
+    for direction in ["next", "previous", "next"] {
+        app.press(&format!("role:button[Check {direction} week]"))
+            .unwrap();
+    }
+    let slot = "role:button[Use Tuesday, Jan 8, 2030, 9:00 AM – 10:00 AM]";
+    app.wait_for(slot).unwrap();
+    let by = bounds(&app, slot).origin.y - px(200.0);
+    if by > px(0.0) {
+        app.scroll(slot, by).unwrap();
+    }
+    let layout = app.screen().layout(slot).unwrap().unwrap();
+    assert!(!layout.clipped && !layout.hidden, "{layout:?}");
+    assert!(layout.bounds.right() <= px(360.0), "{layout:?}");
+    assert!(layout.bounds.size.height >= px(48.0), "{layout:?}");
+    app.press(slot).unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let new = events.iter().find(|e| e.summary == "Back to work").unwrap();
+    assert_eq!(new.start.seconds, at(7 * 24 + 9 - 14).seconds);
+}
+
+#[test]
+fn find_a_time_ignores_only_the_edited_instance_and_honours_moved_and_skipped_dates() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let local = personal(&mut db);
+    db.insert_calendar_event(&CalendarEvent {
+        overrides: vec![EventOverride {
+            recurrence_id: at(24 + 9),
+            start: Some(at(24 + 10)),
+            end: Some(at(24 + 12)),
+            summary: Some("Moved".to_owned()),
+            description: None,
+            location: None,
+            reminders: None,
+            attendees: Vec::new(),
+            message: None,
+            cancelled: false,
+        }],
+        exdates: vec![at(48 + 9)],
+        ..series(local, "Daily", 9, "FREQ=DAILY;COUNT=7")
+    })
+    .unwrap();
+    db.insert_calendar_event(&hour_long(local, "Intake", 24 + 9))
+        .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    let first = "role:button[9:00 AM – 10:00 AM, Daily, Personal, Tuesday, Jan 1, 2030]";
+    app.wait_for(first).unwrap();
+    edit(&mut app, first);
+    app.press("role:button[Find a time]").unwrap();
+    app.wait_for("role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 10:00 AM]")
+        .unwrap();
+    app.wait_for("role:button[Use Wednesday, Jan 2, 2030, 12:00 PM – 1:00 PM]")
+        .unwrap();
+    app.wait_for("role:button[Use Thursday, Jan 3, 2030, 9:00 AM – 10:00 AM]")
+        .unwrap();
+    let saturday = "role:button[Use Saturday, Jan 5, 2030, 10:00 AM – 11:00 AM]";
+    assert!(!has(&app, saturday));
+    app.press("role:switch[Include weekends]").unwrap();
+    app.wait_for(saturday).unwrap();
+    app.press(saturday).unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events.iter().find(|e| e.summary == "Daily").unwrap();
+    assert_eq!(event.overrides.len(), 2);
+    let changed = event
+        .overrides
+        .iter()
+        .find(|o| o.recurrence_id.seconds == at(9).seconds)
+        .unwrap();
+    assert_eq!(
+        changed.start.as_ref().unwrap().seconds,
+        at(4 * 24 + 10).seconds
+    );
+    assert_eq!(event.exdates, vec![at(48 + 9)]);
+}
+
+#[test]
+fn find_a_time_does_not_treat_hidden_calendars_as_an_empty_week() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    db.insert_calendar(
+        "Personal",
+        KeywordHue::Blue,
+        CalendarKind::Local,
+        None,
+        false,
+    )
+    .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.press("role:button[Find a time]").unwrap();
+    app.wait_for("All calendars are hidden. Show a calendar to check for openings.")
+        .unwrap();
+    assert!(!has(&app, "role:button[/^Use Tuesday/]"));
+}
+
+#[test]
 fn deleting_one_occurrence_keeps_the_series_through_an_edit() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
