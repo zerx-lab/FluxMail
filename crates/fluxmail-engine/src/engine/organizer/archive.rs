@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::{
     AccountId, Bytes, EmailAddress, Event, MailboxId, MailboxRole, MessageId, MessageRecord,
-    RECORD_ARCHIVE_LIMIT, RecordAddition, RecordArchive, RecordImport,
+    RECORD_ARCHIVE_LIMIT, RecordAddition, RecordArchive, RecordImport, ServerSettings,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,18 @@ const MAX_CANDIDATES: u32 = 50_000;
 struct Archive {
     fluxmail_records: u32,
     address: EmailAddress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jmap_mailbox: Option<String>,
     entries: Vec<Entry>,
+}
+
+// The same login can open multiple JMAP mailboxes. Store only the
+// explicitly selected mailbox ID, never the session URL or username.
+fn mailbox(account: &fluxmail_proto::Account) -> Option<&str> {
+    match &account.settings {
+        Some(ServerSettings::Jmap(settings)) => settings.account_id.as_deref(),
+        _ => None,
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,12 +121,13 @@ impl Engine {
         &self,
         account: AccountId,
     ) -> Result<RecordArchive, Error> {
-        let (address, folders, sources) = {
+        let (jmap_mailbox, address, folders, sources) = {
             let storage = self.shared.lock()?;
             let who = storage
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?;
             (
+                mailbox(&who).map(str::to_owned),
                 who.address,
                 folders(&*storage, account)?,
                 storage.record_sources(account, None, MAX_RECORDS + 1)?,
@@ -148,6 +160,7 @@ impl Engine {
         let data = serde_json::to_vec(&Archive {
             fluxmail_records: FORMAT,
             address,
+            jmap_mailbox,
             entries,
         })
         .map_err(|_| invalid())?;
@@ -238,7 +251,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     let mut matching = storage
         .accounts()?
         .into_iter()
-        .filter(|a| a.address == file.address);
+        .filter(|a| a.address == file.address && mailbox(a) == file.jmap_mailbox.as_deref());
     let account = matching
         .next()
         .filter(|_| matching.next().is_none())

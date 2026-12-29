@@ -196,14 +196,22 @@ pub(crate) fn coverage(
         SearchScope::Mailbox(id) => ("id = ?", vec![id.get().into()]),
         SearchScope::Role(role) => ("role = ?", vec![role_text(role).into()]),
     };
+    // The account-removal preview must count work from switched-away
+    // JMAP mailboxes too. No individual folder owns it while parked.
+    let parked = match scope {
+        SearchScope::All => "1",
+        SearchScope::Account(_) => "account_id = ?1",
+        SearchScope::Mailbox(_) | SearchScope::Role(_) => "0",
+    };
     let rows = query(
         db,
         &format!(
-            "WITH folders AS MATERIALIZED (SELECT id, has_older FROM mailboxes WHERE {filter})
+            "WITH folders AS MATERIALIZED (SELECT id, has_older FROM mailboxes WHERE {filter}),
+             parked AS (SELECT record FROM parked_messages WHERE record IS NOT NULL AND {parked})
          SELECT count(*) AS messages, coalesce(sum(m.body_indexed),0) AS indexed_count,
            count(b.message_id) AS originals,
-           count(json_extract(r.record, '$.task')) AS tasks,
-           count(json_extract(r.record, '$.expense')) AS expenses,
+           count(json_extract(r.record, '$.task')) + (SELECT count(json_extract(record, '$.task')) FROM parked) AS tasks,
+           count(json_extract(r.record, '$.expense')) + (SELECT count(json_extract(record, '$.expense')) FROM parked) AS expenses,
            (SELECT count(*) FROM folders WHERE has_older) AS incomplete_folders,
            (SELECT count(*) FROM attachment_pins p JOIN messages held ON p.message_id = held.id
               WHERE held.mailbox_id IN (SELECT id FROM folders)) AS offline_files
@@ -654,9 +662,18 @@ pub(crate) fn hand_over(
          ON CONFLICT(message_id) DO UPDATE SET requested_at = max(requested_at, excluded.requested_at)",
         vec![to.get().into(), from.get().into()],
     )?;
-    let Some(mut source) = record(db, from)?.filter(|r| *r != MessageRecord::default()) else {
+    let Some(source) = record(db, from)?.filter(|r| *r != MessageRecord::default()) else {
         return Ok(());
     };
+    merge_record(db, to, source)
+}
+
+/// An edit made while sync was running takes priority, field by field.
+pub(crate) fn merge_record(
+    db: &impl ConnectionTrait,
+    to: MessageId,
+    mut source: MessageRecord,
+) -> Result<(), StorageError> {
     if let Some(held) = record(db, to)? {
         source.task = held.task.or(source.task);
         source.expense = held.expense.or(source.expense);

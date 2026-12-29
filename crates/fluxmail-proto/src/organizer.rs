@@ -19,6 +19,8 @@ pub struct LocalMailCoverage {
     pub originals: u64,
     /// Folders known to have more history on their server.
     pub incomplete_folders: u64,
+    /// Account and global counts include work waiting for another JMAP
+    /// mailbox to reopen. Removing the account removes that work too.
     pub tasks: u64,
     pub expenses: u64,
     /// Files the person explicitly kept for offline use.

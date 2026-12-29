@@ -326,6 +326,16 @@ fn snoozes_reminders_and_tags_wait_for_their_own_mailbox() {
     let account = harness.account;
     let mut storage = harness.fixture.storage.clone();
     let id = only_message(&harness).id;
+    let record = fluxmail_proto::MessageRecord {
+        task: Some(fluxmail_proto::MailTask {
+            status: fluxmail_proto::TaskStatus::Waiting,
+            note: "Private".to_owned(),
+            due: None,
+            remind_at: Some(LATER),
+        }),
+        expense: None,
+    };
+    storage.set_message_record(id, &record).unwrap();
     let tag = storage
         .insert_tag("Later", fluxmail_proto::KeywordHue::Red)
         .unwrap()
@@ -349,6 +359,18 @@ fn snoozes_reminders_and_tags_wait_for_their_own_mailbox() {
     assert_eq!(theirs.subject, "theirs");
     assert_eq!((theirs.snoozed_until, theirs.tags), (None, Vec::new()));
     assert!(storage.reply_reminders().unwrap().is_empty());
+    assert_eq!(
+        storage.message_record(theirs.id).unwrap(),
+        Some(Default::default())
+    );
+    assert_eq!(storage.next_task_reminder().unwrap(), None);
+    assert_eq!(
+        storage
+            .local_mail_coverage(fluxmail_proto::SearchScope::Account(account))
+            .unwrap()
+            .tasks,
+        1
+    );
 
     open(&harness, "A1").unwrap();
     let event = until(
@@ -360,6 +382,11 @@ fn snoozes_reminders_and_tags_wait_for_their_own_mailbox() {
     };
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].subject, "mine");
+    assert_eq!(storage.message_record(back[0].id).unwrap(), Some(record));
+    assert_eq!(
+        storage.next_task_reminder().unwrap(),
+        Some((back[0].id, LATER))
+    );
     assert_eq!(back[0].snoozed_until, Some(LATER));
     assert_eq!(back[0].tags, [tag]);
     let reminders = storage.reply_reminders().unwrap();

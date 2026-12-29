@@ -201,3 +201,53 @@ fn reject_settings_wrong_versions_oversized_archives_and_invalid_fields() {
         .is_err()
     );
 }
+
+#[test]
+fn an_archive_does_not_follow_a_login_to_another_shared_jmap_mailbox() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account(ADDRESS).id;
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "same@example.org", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let open = |name: &str| {
+        fx.storage
+            .clone()
+            .set_account_settings(
+                who,
+                &ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+                    session_url: "https://private-host.example.org/.well-known/jmap".to_owned(),
+                    username: "internal-user".to_owned(),
+                    auth: fluxmail_proto::Auth::Password,
+                    account_id: Some(name.to_owned()),
+                }),
+            )
+            .unwrap();
+    };
+    open("personal");
+    engine
+        .set_message_record(id, &MessageRecord::default(), &record(1500))
+        .unwrap();
+    let data = engine.record_archive(who).unwrap().data;
+    let text = std::str::from_utf8(&data).unwrap();
+    assert!(
+        text.contains("personal")
+            && !text.contains("private-host")
+            && !text.contains("internal-user")
+    );
+    fx.storage
+        .clone()
+        .set_message_record(id, &MessageRecord::default())
+        .unwrap();
+    let expected = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!(expected.additions.len(), 1);
+    open("team");
+    let preview = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!(preview.account, None);
+    assert!(preview.additions.is_empty());
+    assert!(matches!(
+        engine.import_records(data, expected),
+        Err(Error::RecordChanged)
+    ));
+    assert_eq!(engine.message_record(id).unwrap(), MessageRecord::default());
+}

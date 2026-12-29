@@ -1,17 +1,19 @@
 //! What only this device knows of the messages of a mailbox its account
-//! switched away from: snoozes, tags and reply reminders, kept for when the
-//! mailbox is open again.
+//! switched away from. No local alarm should fire while its mailbox is
+//! closed, or be mistaken for mail in a different shared mailbox.
 
 use std::collections::BTreeSet;
 
 use fluxmail_engine::StorageError;
-use fluxmail_proto::{AccountId, MessageSummary};
+use fluxmail_proto::{AccountId, MessageId, MessageSummary};
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 
+use crate::convert::decode;
 use crate::db::{column, exec, query, write};
 use crate::entity::message_link::OWN;
 use crate::marks::key_sql;
 use crate::messages::summaries_in_order;
+use crate::organizer;
 
 /// Notes the mailbox the account has open, by a name no other one has.
 pub(crate) fn set_opened(
@@ -35,18 +37,22 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
         db,
         &format!(
             "INSERT INTO parked_messages (account_id, opened, folder, remote_id, link, sender,
-                 date, snoozed_until, returned_at, tags, reminder_due, reminder_fired)
+                 date, snoozed_until, returned_at, tags, reminder_due, reminder_fired, record, unsubscribe_requested_at)
              SELECT a.id, a.opened_mailbox, b.remote, m.remote_id,
                  (SELECT min(l.link) FROM message_links AS l
                   WHERE l.message_id = m.id AND l.kind = {OWN}),
-                 {}, m.date, m.snoozed_until, m.returned_at, m.tags, r.due, coalesce(r.fired, 0)
+                 {}, m.date, m.snoozed_until, m.returned_at, m.tags, r.due, coalesce(r.fired, 0),
+                 local.record, u.requested_at
              FROM accounts AS a
              JOIN mailboxes AS b ON b.account_id = a.id AND b.local = 0
              JOIN messages AS m ON m.mailbox_id = b.id
              LEFT JOIN reply_reminders AS r ON r.message_id = m.id
+             LEFT JOIN message_records AS local ON local.message_id = m.id
+             LEFT JOIN unsubscribe_requests AS u ON u.message_id = m.id
              WHERE a.id = ? AND a.opened_mailbox IS NOT NULL
                AND (m.snoozed_until IS NOT NULL OR m.returned_at IS NOT NULL
-                    OR m.tags <> '[]' OR r.message_id IS NOT NULL)
+                    OR m.tags <> '[]' OR r.message_id IS NOT NULL OR local.message_id IS NOT NULL
+                    OR u.message_id IS NOT NULL)
              ORDER BY m.id",
             key_sql("m.sender_address")
         ),
@@ -67,7 +73,7 @@ pub(crate) fn restore(
     account: AccountId,
 ) -> Result<Vec<MessageSummary>, StorageError> {
     let find = format!(
-        "SELECT p.id AS parked, m.id AS message
+        "SELECT p.id AS parked, m.id AS message, p.record, p.unsubscribe_requested_at
          FROM parked_messages AS p
          JOIN accounts AS a ON a.id = p.account_id AND a.opened_mailbox = p.opened
          CROSS JOIN messages AS m ON m.id IN (
@@ -84,18 +90,29 @@ pub(crate) fn restore(
         key_sql("m.sender_address")
     );
     // Most rounds find nothing: they take no write lock.
-    let mut back: Vec<(i64, i64)> = Vec::new();
+    let mut back: Vec<(i64, i64, Option<String>, Option<i64>)> = Vec::new();
     for row in query(db, &find, vec![account.get().into()])? {
-        back.push((column(&row, "parked")?, column(&row, "message")?));
+        back.push((
+            column(&row, "parked")?,
+            column(&row, "message")?,
+            column(&row, "record")?,
+            column(&row, "unsubscribe_requested_at")?,
+        ));
     }
-    back.dedup_by_key(|(parked, _)| *parked);
+    back.dedup_by_key(|(parked, ..)| *parked);
     if back.is_empty() {
         return Ok(Vec::new());
     }
     write(db, |txn| {
         let mut changed = BTreeSet::new();
-        for (parked, message) in back {
+        for (parked, message, record, requested_at) in back {
             let values = || vec![parked.into(), message.into()];
+            if let Some(record) = record {
+                organizer::merge_record(txn, MessageId::new(message), decode(&record)?)?;
+            }
+            if let Some(at) = requested_at {
+                organizer::record_unsubscribe(txn, MessageId::new(message), at)?;
+            }
             // A tag deleted meanwhile stays deleted.
             exec(
                 txn,

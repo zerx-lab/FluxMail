@@ -3025,6 +3025,95 @@ fn switching_the_mailbox_forgets_the_old_one_but_no_local_folder() {
 }
 
 #[test]
+fn private_records_and_one_click_requests_return_only_with_their_own_mailbox() {
+    use fluxmail_proto::{
+        Expense, ExpenseStatus, MailTask, MessageRecord, OrganizerQuery, OrganizerView, TaskStatus,
+    };
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let who = db
+        .insert_account(&new_account("Ada", "ada@example.org"))
+        .unwrap()
+        .id;
+    let next = settings("example.org", Security::Tls, Security::StartTls);
+    let fill = |db: &mut SqliteStorage, name: &str| {
+        db.set_opened_mailbox(who, name).unwrap();
+        let folder = add_mailbox(db, who, "Inbox", MailboxRole::Inbox);
+        let email = NewMessage {
+            list_id: Some("daily".to_owned()),
+            from: Some(Correspondent {
+                name: None,
+                address: "daily@example.org".to_owned(),
+            }),
+            ..remote_message("m1", 120)
+        };
+        db.insert_messages(folder, vec![email]).unwrap().added[0].id
+    };
+    let groups = OrganizerQuery {
+        view: OrganizerView::Subscriptions,
+        account: Some(who),
+        text: String::new(),
+        dated: None,
+        after: None,
+        limit: 5,
+    };
+    let first = fill(&mut db, "own");
+    let original = MessageRecord {
+        task: Some(MailTask {
+            status: TaskStatus::Waiting,
+            note: "Private".to_owned(),
+            due: None,
+            remind_at: Some(260),
+        }),
+        expense: Some(Expense {
+            status: ExpenseStatus::Pending,
+            number: "R21".to_owned(),
+            note: "Station".to_owned(),
+            currency: "CNY".to_owned(),
+            hundredths: Some(400),
+        }),
+    };
+    db.set_message_record(first, &original).unwrap();
+    db.record_unsubscribe(first, 129).unwrap();
+    db.switch_mailbox(who, &next, &[]).unwrap().unwrap();
+    let other = fill(&mut db, "team");
+    assert!(db.restore_parked(who).unwrap().is_empty());
+    assert!(db.next_task_reminder().unwrap().is_none());
+    assert_eq!(
+        db.message_record(other).unwrap(),
+        Some(MessageRecord::default())
+    );
+    assert_eq!(
+        db.organizer(&groups).unwrap().items[0].unsubscribe_requested_at,
+        None
+    );
+    let kept = db.local_mail_coverage(SearchScope::Account(who)).unwrap();
+    assert_eq!((kept.tasks, kept.expenses), (1, 1));
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::Role(MailboxRole::Inbox))
+            .unwrap()
+            .tasks,
+        0
+    );
+    db.switch_mailbox(who, &next, &[]).unwrap().unwrap();
+    let back = fill(&mut db, "own");
+    let mut edited = original.clone();
+    edited.task = None;
+    edited.expense.as_mut().unwrap().note = "Edited since".to_owned();
+    db.set_message_record(back, &edited).unwrap();
+    assert_eq!(db.restore_parked(who).unwrap().len(), 1);
+    let found = db.message_record(back).unwrap().unwrap();
+    assert_eq!(found.task, original.task);
+    assert_eq!(found.expense, edited.expense);
+    assert_eq!(db.next_task_reminder().unwrap(), Some((back, 260)));
+    assert_eq!(
+        db.organizer(&groups).unwrap().items[0].unsubscribe_requested_at,
+        Some(129)
+    );
+    assert_eq!(db.local_mail_coverage(SearchScope::All).unwrap().tasks, 1);
+    assert!(db.restore_parked(who).unwrap().is_empty());
+}
+
+#[test]
 fn what_only_this_device_knows_comes_back_with_its_mailbox() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let ada = storage

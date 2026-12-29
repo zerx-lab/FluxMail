@@ -677,6 +677,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
         requested_at INTEGER NOT NULL
     ) STRICT;",
+    "ALTER TABLE parked_messages ADD COLUMN record TEXT
+        CHECK (record IS NULL OR json_valid(record));
+     ALTER TABLE parked_messages ADD COLUMN unsubscribe_requested_at INTEGER;",
 ];
 
 /// [`copy_logos`] is all of this step.

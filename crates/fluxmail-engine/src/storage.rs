@@ -127,8 +127,8 @@ pub trait Storage: Send {
     /// mailbox, so in the same write everything stored of the old one goes:
     /// the server mailboxes with their messages and sync state, the
     /// operations queued for it, and the outbox entries `abandoned`. Local
-    /// mailboxes stay. The snoozes, reply reminders and tags of the messages
-    /// are parked under the mailbox that
+    /// mailboxes stay. Local records, one-click history, snoozes, reply
+    /// reminders and tags are parked under the mailbox that
     /// [`set_opened_mailbox`](Self::set_opened_mailbox) named last, for
     /// [`restore_parked`](Self::restore_parked).
     fn switch_mailbox(

@@ -197,6 +197,8 @@ struct Parked {
     returned_at: Option<i64>,
     tags: Vec<TagId>,
     reminder: Option<ReplyReminder>,
+    record: fluxmail_proto::MessageRecord,
+    unsubscribe_requested_at: Option<i64>,
 }
 
 impl Parked {
@@ -4097,6 +4099,14 @@ impl Storage for MemoryStorage {
         if let SearchScope::Account(id) = scope {
             snapshot.last_sync = data.last_sync.get(&id).copied();
         }
+        for row in data
+            .parked
+            .iter()
+            .filter(|row| scope == SearchScope::All || scope == SearchScope::Account(row.account))
+        {
+            snapshot.tasks += u64::from(row.record.task.is_some());
+            snapshot.expenses += u64::from(row.record.expense.is_some());
+        }
         for folder in &data.mailboxes {
             let folder = &folder.mailbox;
             if !match scope {
@@ -4664,6 +4674,8 @@ impl Storage for MemoryStorage {
                             && summary.returned_at.is_none()
                             && summary.tags.is_empty()
                             && reminder.is_none()
+                            && message.record == fluxmail_proto::MessageRecord::default()
+                            && message.unsubscribe_requested_at.is_none()
                         {
                             continue;
                         }
@@ -4679,6 +4691,8 @@ impl Storage for MemoryStorage {
                             returned_at: summary.returned_at,
                             tags: summary.tags.clone(),
                             reminder,
+                            record: message.record.clone(),
+                            unsubscribe_requested_at: message.unsubscribe_requested_at,
                         });
                     }
                 }
@@ -4732,6 +4746,11 @@ impl Storage for MemoryStorage {
                 left.push(parked);
                 continue;
             };
+            message.record.task = message.record.task.take().or(parked.record.task);
+            message.record.expense = message.record.expense.take().or(parked.record.expense);
+            message.unsubscribe_requested_at = message
+                .unsubscribe_requested_at
+                .max(parked.unsubscribe_requested_at);
             let summary = &mut message.summary;
             changed.insert(summary.id);
             summary.snoozed_until = summary.snoozed_until.or(parked.snoozed_until);

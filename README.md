@@ -130,6 +130,8 @@ Follow-ups and receipt records live on this device and move with their message. 
 2. Add the same account on the new device, sync the original mail and choose **Import records**. Review the account, additions and reminders before confirming. Existing follow-ups and receipts are kept independently. Past reminders stay off.
 3. Matching uses the account, Message-ID, sender and date. Multiple copies also need a matching folder. Drafts, Spam, Trash and ambiguous messages are skipped. If messages are missing, load older mail and import again.
 
+If one JMAP login opens several mailboxes, export and import with the same mailbox open. Switching away keeps its follow-ups, receipts and one-click request history on this device and pauses reminders. They return when you reopen that mailbox and sync the original mail. Removing the entire account also removes the saved records.
+
 ## Platforms
 
 | Platform | Backend | Status |
