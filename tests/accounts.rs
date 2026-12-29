@@ -568,6 +568,249 @@ fn removing_names_the_unsent_mail_and_private_keys_lost_with_the_account() {
 }
 
 #[test]
+fn removal_warns_that_pop3_inbox_originals_may_need_a_backup_in_both_languages() {
+    use fluxmail_engine::{MailboxRecord, NewMessage};
+    use fluxmail_proto::{
+        Auth, Endpoint, MailboxRole, Pop3Retention, Pop3Settings, Security, ServerSettings,
+    };
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (id, saved) = {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let (account, _) = db
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Grace".into(),
+                address: EmailAddress::parse("grace@example.org").unwrap(),
+            })
+            .unwrap();
+        let endpoint = |port| Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            security: Security::Tls,
+        };
+        db.set_account_settings(
+            account.id,
+            &ServerSettings::Pop3(Pop3Settings {
+                incoming: endpoint(995),
+                outgoing: endpoint(465),
+                username: account.address.to_string(),
+                auth: Auth::Password,
+                retention: Pop3Retention::Keep,
+                sieve: None,
+            }),
+        )
+        .unwrap();
+        let inbox = db
+            .insert_mailbox(
+                account.id,
+                &MailboxRecord {
+                    remote: "INBOX".into(),
+                    path: vec!["INBOX".into()],
+                    role: MailboxRole::Inbox,
+                    subscribed: true,
+                    selectable: true,
+                    parent_remote: None,
+                },
+            )
+            .unwrap();
+        let local = db
+            .create_local_mailbox(
+                account.id,
+                vec!["Private folder".into()],
+                MailboxRole::Other,
+            )
+            .unwrap();
+        let mut add = |mailbox| {
+            db.insert_messages(
+                mailbox,
+                vec![NewMessage {
+                    uid: 1,
+                    subject: "Private medical result".into(),
+                    raw: Some(b"Subject: Private medical result\r\n\r\nPrivate text".to_vec()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .added
+            .first()
+            .unwrap()
+            .id
+        };
+        add(inbox.mailbox.id);
+        (account.id, add(local.mailbox.id))
+    };
+    let mut app = settings_with(dir.path(), &[]);
+    // The POP3 fixture has no password. Close its startup notification
+    // before it can cover the account's Remove button in either locale.
+    let notice = "role:button[Dismiss notification]";
+    app.wait_for(notice).unwrap();
+    app.press(notice).unwrap();
+    app.wait_for_gone(notice, GONE).unwrap();
+    app.answer_dialogs_myself();
+    for (index, (button, cancel, warnings)) in [
+        (
+            "role:button[Remove grace@example.org]",
+            "Cancel",
+            [
+                "Downloaded POP3 inbox messages (1) may have no server copy",
+                // POP3 also creates five local folders for its standard roles.
+                "Folders kept only on this device (6) and their messages (1)",
+            ],
+        ),
+        (
+            "role:button[移除 grace@example.org]",
+            "取消",
+            [
+                "已下载的 1 封邮件可能已无服务器副本",
+                "仅存于本机的 6 个文件夹及其中的 1 封邮件",
+            ],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if index == 1 {
+            app.set_environment("setLocale(zh-Hans-CN)", |environment| {
+                environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+                environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+            })
+            .unwrap();
+        }
+        app.wait_for(button).unwrap();
+        app.press(button).unwrap();
+        app.wait_until("removal notice", GONE, move |screen| {
+            screen.dialogs().len() > index
+        })
+        .unwrap();
+        let message = app.pending_dialog().unwrap().message.clone().unwrap();
+        for warning in warnings {
+            assert!(message.contains(warning), "{message}");
+        }
+        assert!(!message.contains("Private"), "{message}");
+        app.answer_dialog(DialogAnswer::Press(cancel.into()))
+            .unwrap();
+    }
+    drop(app);
+    let db = SqliteStorage::open(&path).unwrap();
+    assert!(db.account(id).unwrap().is_some());
+    assert!(db.message_body(saved).unwrap().is_some());
+}
+
+#[test]
+fn removal_names_unfinished_sends_address_book_changes_and_invitation_calendars_privately() {
+    use fluxmail_engine::{ContactLink, ContactState, StoredContact};
+    use fluxmail_proto::{
+        CalendarKind, Contact, ContactFields, ContactId, ContactSource, KeywordHue,
+    };
+
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let (account, _) = db
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Grace".into(),
+                address: EmailAddress::parse("grace@example.org").unwrap(),
+            })
+            .unwrap();
+        db.insert_calendar(
+            "Private diary",
+            KeywordHue::Blue,
+            CalendarKind::Local,
+            None,
+            true,
+        )
+        .unwrap();
+        db.insert_calendar(
+            "Private team",
+            KeywordHue::Red,
+            CalendarKind::Invitations,
+            Some(account.id),
+            false,
+        )
+        .unwrap();
+        db.insert_contact(&StoredContact {
+            contact: Contact {
+                id: ContactId::new(0),
+                fields: ContactFields {
+                    name: "Private client".into(),
+                    ..Default::default()
+                },
+                uid: "private".into(),
+                collected: false,
+                uses: 0,
+                last_used: None,
+                source: Some(ContactSource {
+                    account: account.id,
+                    addressbook: "Private clients".into(),
+                }),
+            },
+            link: Some(ContactLink {
+                book: "/work/".into(),
+                href: "/work/1.vcf".into(),
+                etag: None,
+            }),
+            vcard: None,
+            members: None,
+            state: ContactState::Modified,
+        })
+        .unwrap();
+        for phase in [
+            OutboxPhase::ServerHeld {
+                until: 2_000_000_000,
+            },
+            OutboxPhase::Submitting,
+            OutboxPhase::Submitted,
+        ] {
+            db.enqueue_outbox(NewOutbox {
+                compose: ComposeId(1),
+                account: account.id,
+                kind: OutboxKind::Send,
+                raw: b"Subject: Private\r\n\r\nText".to_vec(),
+                envelope: Envelope::new("grace@example.org", vec!["private@example.org".into()]),
+                subject: "Private".into(),
+                to: vec![],
+                replaces: None,
+                reply_of: None,
+                forward_of: None,
+                receipt_for: None,
+                queued_at: 100,
+                phase,
+                schedule: None,
+            })
+            .unwrap();
+        }
+    }
+    let mut app = settings_with(dir.path(), &[]);
+    let remove = remove_button("grace@example.org");
+    app.wait_for(&remove).unwrap();
+    app.answer_dialogs_myself();
+    app.press(&remove).unwrap();
+    app.wait_until("removal notice", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let message = app.pending_dialog().unwrap().message.clone().unwrap();
+    for warning in [
+        "won’t cancel sends held by the server (1)",
+        "Sends or drafts with no confirmed outcome (1)",
+        "Accepted messages or drafts (1)",
+        "Unsynced address book changes (1)",
+        "Linked contacts and groups (1)",
+        "Separate local contacts stay.",
+        "invitation calendar",
+        "Local calendars stay.",
+    ] {
+        assert!(message.contains(warning), "{message}");
+    }
+    assert!(!message.to_lowercase().contains("private"), "{message}");
+    assert!(!message.contains("hasn’t reached the server"), "{message}");
+    app.answer_dialog(DialogAnswer::Press("Cancel".into()))
+        .unwrap();
+    app.wait_for(&remove).unwrap();
+}
+
+#[test]
 fn removing_names_the_signing_keys_of_that_account_alone() {
     const LOST: &str = "This account’s DKIM signing keys will be deleted from this device";
     let dir = tempdir().unwrap();

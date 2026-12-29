@@ -2,33 +2,11 @@
 //! what goes with a removed account.
 
 use fluxmail_proto::{
-    Account, AccountId, Command, EmailAddress, MailboxRole, OutboxItem, OutboxKind, Query,
-    Response, ServerSettings,
+    Account, AccountId, AccountRemovalImpact, Command, EmailAddress, Query, Response,
+    ServerSettings,
 };
 
 use super::{Message, Store};
-
-/// What only this device has of an account, lost when it is removed.
-pub(crate) struct RemovalLosses {
-    pub(crate) local: fluxmail_proto::LocalMailCoverage,
-    /// Messages and drafts that have not reached a server.
-    pub(crate) unsent: usize,
-    /// Whether it has folders no server knows.
-    pub(crate) local_folders: bool,
-    /// Whether it has OpenPGP or S/MIME keys of the person's own.
-    pub(crate) private_keys: bool,
-    /// Whether one of its identities signs with a DKIM key kept here.
-    pub(crate) signing_keys: bool,
-}
-
-/// Whether `item` is lost with its account: neither taken by a server for
-/// everyone nor held by one until its time.
-fn is_unsent(item: &OutboxItem) -> bool {
-    let on_server = item.scheduled.is_some_and(|scheduled| scheduled.on_server)
-        || item.undo.is_some_and(|undo| undo.on_server);
-    let sent = item.accepted && !item.partial && item.undelivered.is_empty();
-    item.kind == OutboxKind::SaveDraft || !(sent || on_server)
-}
 
 impl Store {
     /// Whether to ask about removing the account `id`: `false` while an
@@ -48,50 +26,30 @@ impl Store {
             .with(|removals| removals.retain(|known| *known != id));
     }
 
-    pub(crate) async fn removal_losses(self, account: &Account) -> Result<RemovalLosses, Message> {
-        let id = account.id;
-        let private_keys = match self.request(Query::Keys).await? {
-            Response::Keys(keys) => keys.iter().any(|key| key.secret && key.account == Some(id)),
-            _ => return Err(Message::Internal("unexpected keys response".into())),
-        };
-        let mut signing_keys = false;
-        let identities = self.identities().await?;
-        for identity in identities.iter().filter(|known| known.account == id) {
-            match self
-                .request(Query::DkimKey {
-                    identity: identity.id,
-                })
-                .await?
+    /// Get one fresh inventory, including changes not yet applied to UI caches.
+    pub(crate) async fn removal_losses(
+        self,
+        account: &Account,
+    ) -> Result<AccountRemovalImpact, Message> {
+        match self
+            .request(Query::AccountRemovalImpact(account.id))
+            .await?
+        {
+            Response::AccountRemovalImpact(review)
+                if review.account == account.id
+                    && self.accounts.with_untracked(|accounts| {
+                        accounts
+                            .iter()
+                            .any(|known| known.id == account.id && known.address == account.address)
+                    }) =>
             {
-                Response::DkimKey(key) => signing_keys = key.is_some(),
-                _ => return Err(Message::Internal("unexpected DKIM key response".into())),
+                Ok(review)
             }
-            if signing_keys {
-                break;
-            }
+            Response::AccountRemovalImpact(_) => Err(Message::NotFound),
+            _ => Err(Message::Internal(
+                "unexpected removal review response".into(),
+            )),
         }
-        let unsent = self.outbox.with_untracked(|items| {
-            items
-                .iter()
-                .filter(|item| item.account == id && is_unsent(item))
-                .count()
-        });
-        // Only a POP3 account keeps folders here; its inbox is the server's.
-        let local_folders = matches!(account.settings, Some(ServerSettings::Pop3(_)))
-            && self.mailboxes.with_untracked(|mailboxes| {
-                mailboxes
-                    .iter()
-                    .any(|folder| folder.account == id && folder.role != MailboxRole::Inbox)
-            });
-        Ok(RemovalLosses {
-            local: self
-                .local_mail_coverage(fluxmail_proto::SearchScope::Account(id))
-                .await?,
-            unsent,
-            local_folders,
-            private_keys,
-            signing_keys,
-        })
     }
 
     pub(crate) fn server_settings_account(self, id: AccountId) -> Option<Account> {

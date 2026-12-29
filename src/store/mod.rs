@@ -511,8 +511,17 @@ impl Store {
 
     /// Asks the engine to remove an account. It leaves
     /// [`accounts`](Self::accounts) when the engine's event arrives.
-    pub(crate) async fn remove_account(self, id: AccountId) -> Result<(), Message> {
-        self.send(Command::RemoveAccount { id }).await
+    pub(crate) async fn remove_account(
+        self,
+        id: AccountId,
+        expected: fluxmail_proto::AccountRemovalImpact,
+    ) -> Result<(), Message> {
+        self.send(Command::RemoveAccountChecked { id, expected })
+            .await
+            .map_err(|error| match error {
+                Message::Conflict => Message::Label("accounts.list.remove_impact.changed"),
+                other => other,
+            })
     }
 
     /// Asks the engine to update one account's sync interval override; `None`

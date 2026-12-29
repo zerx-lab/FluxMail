@@ -191,11 +191,11 @@ pub(crate) fn mark_all_read_item(
     .into_element()
 }
 
-/// What removing `account` does, then a line for each thing that is lost for
-/// good with it.
-async fn removal_consequence(store: Store, account: &Account) -> Result<String, Message> {
-    let losses = store.removal_losses(account).await?;
+/// Give irreversible outcomes first. Never include subjects, recipient
+/// addresses, contact names, invitation titles or private notes.
+fn removal_consequence(losses: &fluxmail_proto::AccountRemovalImpact) -> String {
     let mut lines = vec![nsh_core::t!("accounts.list.remove_consequence")];
+    let local = losses.local;
     match losses.unsent {
         0 => {}
         1 => lines.push(nsh_core::t!("accounts.list.remove_unsent_one")),
@@ -204,16 +204,61 @@ async fn removal_consequence(store: Store, account: &Account) -> Result<String, 
             count = count
         )),
     }
-    if losses.local_folders {
-        lines.push(nsh_core::t!("accounts.list.remove_folders"));
+    for (count, key) in [
+        (losses.server_held, "accounts.list.remove_impact.held"),
+        (
+            losses.unconfirmed,
+            "accounts.list.remove_impact.unconfirmed",
+        ),
+        (losses.unfinished, "accounts.list.remove_impact.unfinished"),
+        (local.pop3_originals, "accounts.list.remove_impact.pop3"),
+        (
+            local.pending_messages,
+            "accounts.list.remove_impact.pending",
+        ),
+    ] {
+        if count > 0 {
+            lines.push(nsh_core::t!(key, count = count));
+        }
     }
-    if losses.private_keys {
+    if local.folders > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_folders",
+            folders = local.folders,
+            messages = local.folder_messages
+        ));
+    }
+    if losses.private_keys > 0 {
         lines.push(nsh_core::t!("accounts.list.remove_keys"));
     }
-    if losses.signing_keys {
+    if losses.signing_keys > 0 {
         lines.push(nsh_core::t!("accounts.list.remove_signing_keys"));
     }
-    let local = losses.local;
+    if losses.operations > 0 || local.edited_messages > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_impact.sync",
+            operations = losses.operations,
+            edits = local.edited_messages
+        ));
+    }
+    if local.contact_changes > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_impact.contact_changes",
+            count = local.contact_changes
+        ));
+    }
+    if local.contacts > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_impact.contacts",
+            cards = local.contacts
+        ));
+    }
+    if local.invitation_calendars > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_impact.invitations",
+            events = local.invitations
+        ));
+    }
     if local.tasks > 0 || local.expenses > 0 {
         lines.push(nsh_core::t!(
             "accounts.list.remove_records",
@@ -221,28 +266,40 @@ async fn removal_consequence(store: Store, account: &Account) -> Result<String, 
             expenses = local.expenses
         ));
     }
+    if local.reminders > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_impact.reminders",
+            count = local.reminders
+        ));
+    }
+    if local.has_annotations {
+        lines.push(nsh_core::t!("accounts.list.remove_impact.annotations"));
+    }
+    if losses.local_rules {
+        lines.push(nsh_core::t!("accounts.list.remove_impact.rules"));
+    }
     if local.offline_files > 0 {
         lines.push(nsh_core::t!(
             "accounts.list.remove_offline",
             count = local.offline_files
         ));
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 async fn ask_and_remove(store: Store, account: &Account) -> Result<(), Message> {
-    let consequence = removal_consequence(store, account).await?;
+    let losses = store.removal_losses(account).await?;
     let confirmed = ui::confirm_destructive_text(
         nsh_core::t!(
             "accounts.list.remove_title",
             address = account.address.to_string()
         ),
-        consequence,
+        removal_consequence(&losses),
         "accounts.list.remove",
     )
     .await?;
     if confirmed {
-        store.remove_account(account.id).await?;
+        store.remove_account(account.id, losses).await?;
     }
     Ok(())
 }

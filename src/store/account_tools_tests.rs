@@ -304,6 +304,22 @@ impl Server {
         }
     }
 
+    fn removal_impact(&self, account: AccountId) -> fluxmail_proto::AccountRemovalImpact {
+        fluxmail_proto::AccountRemovalImpact {
+            account,
+            local: Default::default(),
+            unsent: 0,
+            server_held: u64::from(self.strands.get()),
+            unconfirmed: 0,
+            unfinished: 0,
+            operations: u64::from(self.queued.get()),
+            private_keys: 0,
+            signing_keys: u64::from(self.key.borrow().is_some()),
+            local_rules: false,
+            version: fluxmail_proto::Bytes(vec![1, 2, 3]),
+        }
+    }
+
     fn query(&self, query: Query) -> Result<Response, Failure> {
         let lacks = || Err(Failure::new(FailureKind::Unsupported, "not offered"));
         let is_jmap = matches!(
@@ -316,6 +332,9 @@ impl Server {
         );
         Ok(match query {
             Query::Accounts => Response::Accounts(self.accounts.borrow().clone()),
+            Query::AccountRemovalImpact(id) => {
+                Response::AccountRemovalImpact(self.removal_impact(id))
+            }
             Query::Mailboxes => Response::Mailboxes(self.mailboxes()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
             Query::Outbox => Response::Outbox(Vec::new()),
@@ -511,7 +530,12 @@ impl Server {
                     mailboxes: self.mailboxes(),
                 });
             }
-            Command::RemoveAccount { id } => {
+            Command::RemoveAccountChecked { id, expected }
+                if self.removal_impact(id) != expected =>
+            {
+                return Err(Failure::new(FailureKind::Conflict, "new local work"));
+            }
+            Command::RemoveAccount { id } | Command::RemoveAccountChecked { id, .. } => {
                 log("remove account".to_owned());
                 self.accounts.borrow_mut().clear();
                 self.provider.take();
@@ -685,8 +709,11 @@ struct Connection(Rc<Server>);
 
 impl Backend for Connection {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
-        let held =
-            self.0.holding.get() && matches!(query, Query::DiscoverOAuth { .. } | Query::Keys);
+        let held = self.0.holding.get()
+            && matches!(
+                query,
+                Query::DiscoverOAuth { .. } | Query::AccountRemovalImpact(_)
+            );
         let answer = self.0.query(query);
         if !held {
             return Box::pin(ready(answer));
@@ -1892,6 +1919,40 @@ fn pressing_remove_again_before_the_question_shows_asks_once() -> Outcome {
         // Once answered, it can be asked again.
         app.press(REMOVE)?;
         app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 2)?;
+        app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
+        app.wait_for_gone(REMOVE, GONE)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn removal_stops_if_the_queue_changes_while_the_question_is_open() -> Outcome {
+    const REMOVE: &str = "role:button[/^Remove /]";
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<FullServer>(), desktop);
+        app.wait_for(REMOVE)?;
+        app.answer_dialogs_myself();
+        app.press(REMOVE)?;
+        app.wait_until("the first review", GONE, |screen| {
+            !screen.dialogs().is_empty()
+        })?;
+        app.send_host_event("queue", JsonValue::from(3))?;
+        app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
+        app.wait_for("The account’s data changed. Nothing was removed. Review it again before removing the account.")?;
+        send(&mut app, "log")?;
+        absent(&mut app, "remove account")?;
+        app.press("role:button[Dismiss notification]")?;
+        app.press(REMOVE)?;
+        app.wait_until("the updated review", GONE, |screen| {
+            screen.dialogs().len() == 2
+        })?;
+        let text = app
+            .pending_dialog()
+            .and_then(|dialog| dialog.message.as_deref())
+            .ok_or("missing updated account removal review")?;
+        if !text.contains("Pending operations (3)") {
+            return Err(format!("missing pending operations in the review: {text}"));
+        }
         app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
         app.wait_for_gone(REMOVE, GONE)?;
     }
