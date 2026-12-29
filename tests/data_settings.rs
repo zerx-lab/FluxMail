@@ -1087,6 +1087,7 @@ fn seed_record(dir: &Path, source: bool) -> fluxmail_proto::MessageId {
             number: "INV-123".to_owned(),
             note: "Train".to_owned(),
         }),
+        ..Default::default()
     };
     db.set_message_record(id, &record).unwrap();
     id

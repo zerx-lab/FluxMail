@@ -19,6 +19,7 @@ fn follow(note: &str, at: i64) -> MessageRecord {
             due: None,
         }),
         expense: None,
+        ..Default::default()
     }
 }
 

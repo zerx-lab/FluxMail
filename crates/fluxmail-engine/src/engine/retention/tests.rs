@@ -336,6 +336,7 @@ fn preview_and_automatic_deletion_keep_local_tasks_and_expenses_until_removed() 
                     remind_at: None,
                 }),
                 expense: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -351,6 +352,7 @@ fn preview_and_automatic_deletion_keep_local_tasks_and_expenses_until_removed() 
                     currency: "CNY".to_owned(),
                     hundredths: Some(5248),
                 }),
+                ..Default::default()
             },
         )
         .unwrap();

@@ -334,6 +334,7 @@ fn snoozes_reminders_and_tags_wait_for_their_own_mailbox() {
             remind_at: Some(LATER),
         }),
         expense: None,
+        ..Default::default()
     };
     storage.set_message_record(id, &record).unwrap();
     let tag = storage

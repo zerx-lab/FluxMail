@@ -45,6 +45,7 @@ fn record(reminder: i64) -> MessageRecord {
             number: "R12".to_owned(),
             note: "Travel".to_owned(),
         }),
+        ..Default::default()
     }
 }
 
@@ -76,6 +77,49 @@ fn export() -> RecordArchive {
     assert!(json.contains("Follow up") && json.contains("R12"));
     assert!(!json.contains("export") && !json.contains("deleted@vendor"));
     archive
+}
+
+#[test]
+fn archived_versions_stay_inactive_and_keep_their_own_details() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account(ADDRESS).id;
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "record@vendor", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let mut combined = record(2000);
+    let mut version = record(1100);
+    version.expense.as_mut().unwrap().number = "Other vendor reference".into();
+    combined.merge_copies(&version);
+    engine
+        .set_message_record(id, &MessageRecord::default(), &combined)
+        .unwrap();
+    assert_eq!(fx.storage.next_task_reminder().unwrap(), Some((id, 2000)));
+    let data = engine.record_archive(who).unwrap().data;
+    fx.storage
+        .clone()
+        .set_message_record(id, &MessageRecord::default())
+        .unwrap();
+    fx.clock.set(1200);
+    let plan = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!(plan.additions.len(), 1);
+    assert_eq!(plan.expired_reminders, 0);
+    engine.import_records(data.clone(), plan).unwrap();
+    assert_eq!(engine.message_record(id).unwrap(), combined);
+    assert_eq!(fx.storage.next_task_reminder().unwrap(), Some((id, 2000)));
+    let repeat = engine.record_import_preview(data).unwrap();
+    assert_eq!(repeat.kept, 2);
+    assert!(repeat.additions.is_empty());
+
+    let mut invalid = combined.clone();
+    invalid.other_tasks.first_mut().unwrap().note = "x".repeat(2049);
+    assert!(matches!(validate(&invalid), Err(Error::InvalidRecord(_))));
+    invalid = combined.clone();
+    invalid.other_expenses.first_mut().unwrap().currency = "123".into();
+    assert!(matches!(validate(&invalid), Err(Error::InvalidRecord(_))));
+    invalid = combined;
+    invalid.task = None;
+    assert!(matches!(validate(&invalid), Err(Error::InvalidRecord(_))));
 }
 
 #[test]

@@ -3071,6 +3071,7 @@ fn private_records_and_one_click_requests_return_only_with_their_own_mailbox() {
             currency: "CNY".to_owned(),
             hundredths: Some(400),
         }),
+        ..Default::default()
     };
     db.set_message_record(first, &original).unwrap();
     db.record_unsubscribe(first, 129).unwrap();

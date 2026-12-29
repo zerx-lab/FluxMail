@@ -191,6 +191,7 @@ fn organizer_cleanup_keeps_unread_starred_pinned_deferred_and_tracked_messages()
         &MessageRecord {
             task: Some(task(TaskStatus::Done)),
             expense: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -199,6 +200,7 @@ fn organizer_cleanup_keeps_unread_starred_pinned_deferred_and_tracked_messages()
         &MessageRecord {
             task: None,
             expense: Some(expense(ExpenseStatus::Pending)),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -245,12 +247,14 @@ fn organizer_records_follow_moves_merge_on_collision_and_leave_with_the_message(
             ..task(TaskStatus::Waiting)
         }),
         expense: None,
+        ..Default::default()
     };
     assert!(db.set_message_record(id, &original).unwrap());
     assert_eq!(db.next_task_reminder().unwrap(), Some((id, 1150)));
     let ignored = MessageRecord {
         task: None,
         expense: Some(expense(ExpenseStatus::Ignored)),
+        ..Default::default()
     };
     db.set_message_record(other, &ignored).unwrap();
     let mut open = query(OrganizerView::Tasks(TaskFilter::Waiting));
@@ -268,6 +272,7 @@ fn organizer_records_follow_moves_merge_on_collision_and_leave_with_the_message(
     let receipt = MessageRecord {
         task: None,
         expense: Some(expense(ExpenseStatus::Submitted)),
+        ..Default::default()
     };
     db.set_message_record(held, &receipt).unwrap();
     db.move_messages(&[id], archive, true).unwrap();
@@ -321,6 +326,7 @@ fn organizer_coverage_distinguishes_copies_text_raw_and_local_records_by_scope()
         &MessageRecord {
             task: Some(task(TaskStatus::Open)),
             expense: Some(expense(ExpenseStatus::Submitted)),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -451,6 +457,7 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
         &MessageRecord {
             task: Some(task(TaskStatus::Waiting)),
             expense: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -473,6 +480,7 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
             &MessageRecord {
                 task: None,
                 expense: Some(expense(status)),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -670,6 +678,7 @@ fn organizer_search_checks_the_current_record_fields_and_not_the_serialization()
                 ..task(TaskStatus::Open)
             }),
             expense: Some(expense(ExpenseStatus::Submitted)),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -716,10 +725,12 @@ fn organizer_record_transfer_reads_only_own_ids_and_rolls_back_on_any_conflict()
             ..task(TaskStatus::Open)
         }),
         expense: None,
+        ..Default::default()
     };
     let receipt = MessageRecord {
         task: None,
         expense: Some(expense(ExpenseStatus::Submitted)),
+        ..Default::default()
     };
     db.set_message_record(original, &receipt).unwrap();
     db.set_message_record(sibling, &follow).unwrap();

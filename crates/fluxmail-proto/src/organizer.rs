@@ -27,7 +27,7 @@ pub struct LocalMailCoverage {
     pub offline_files: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Open,
@@ -35,7 +35,7 @@ pub enum TaskStatus {
     Done,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailTask {
     pub status: TaskStatus,
     /// Seconds since the epoch. A due date is independent of a reply reminder.
@@ -46,7 +46,7 @@ pub struct MailTask {
     pub note: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpenseStatus {
     Pending,
@@ -55,7 +55,7 @@ pub enum ExpenseStatus {
     Ignored,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Expense {
     pub status: ExpenseStatus,
     /// Decimal amount in hundredths. No currency conversion or floating point.
@@ -71,9 +71,54 @@ pub struct Expense {
 pub struct MessageRecord {
     pub task: Option<MailTask>,
     pub expense: Option<Expense>,
+    /// Different work saved on another label of the same server message.
+    /// Only the primary task rings and only the primary expense is counted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_tasks: Vec<MailTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_expenses: Vec<Expense>,
 }
 
 impl MessageRecord {
+    /// When a server label disappears, keep the surviving copy's edits,
+    /// fill any missing fields and retain distinct versions for review.
+    pub fn merge_copies(&mut self, other: &Self) {
+        fn merge<T: Eq + std::hash::Hash + Clone>(
+            active: &mut Option<T>,
+            alternatives: &mut Vec<T>,
+            from: &Option<T>,
+            pending: &[T],
+        ) {
+            if active.is_none() {
+                active.clone_from(from);
+            }
+            if from.is_none() && pending.is_empty() {
+                return;
+            }
+            let mut known: std::collections::HashSet<_> =
+                active.iter().chain(alternatives.iter()).collect();
+            let additional: Vec<_> = from
+                .iter()
+                .chain(pending)
+                .filter(|&item| known.insert(item))
+                .cloned()
+                .collect();
+            alternatives.extend(additional);
+        }
+        merge(
+            &mut self.task,
+            &mut self.other_tasks,
+            &other.task,
+            &other.other_tasks,
+        );
+        merge(
+            &mut self.expense,
+            &mut self.other_expenses,
+            &other.expense,
+            &other.other_expenses,
+        );
+    }
+
     /// A restore never replaces an existing task or expense, even if only
     /// a single field in it would change.
     pub fn with_additions(mut self, extra: &Self) -> Option<Self> {
@@ -82,8 +127,14 @@ impl MessageRecord {
         {
             return None;
         }
-        self.task = self.task.or_else(|| extra.task.clone());
-        self.expense = self.expense.or_else(|| extra.expense.clone());
+        if let Some(task) = &extra.task {
+            self.task = Some(task.clone());
+            self.other_tasks.clone_from(&extra.other_tasks);
+        }
+        if let Some(expense) = &extra.expense {
+            self.expense = Some(expense.clone());
+            self.other_expenses.clone_from(&extra.other_expenses);
+        }
         Some(self)
     }
 }
@@ -240,3 +291,52 @@ pub const RECEIPT_TERMS: &[&str] = &[
     "payment confirmation",
     "tax document",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn organizer_records_read_old_rows_and_merge_different_versions_only_once() {
+        let old = r#"{"task":null,"expense":null}"#;
+        let mut row: MessageRecord = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&row).unwrap(), old);
+        let copy = |label: &str| MessageRecord {
+            task: Some(MailTask {
+                status: TaskStatus::Waiting,
+                due: Some(200),
+                remind_at: Some(100),
+                note: label.into(),
+            }),
+            expense: Some(Expense {
+                status: ExpenseStatus::Pending,
+                hundredths: Some(500),
+                currency: "CNY".into(),
+                number: label.into(),
+                note: String::new(),
+            }),
+            ..MessageRecord::default()
+        };
+        let first = copy("first");
+        let mut second = copy("second");
+        second.merge_copies(&copy("third"));
+        row.merge_copies(&first);
+        row.merge_copies(&second);
+        row.merge_copies(&second);
+        row.merge_copies(&first);
+        assert_eq!(row.task, first.task);
+        assert_eq!(row.expense, first.expense);
+        assert_eq!(row.other_tasks.len(), 2);
+        assert_eq!(row.other_expenses.len(), 2);
+        let encoded = serde_json::to_vec(&row).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<MessageRecord>(&encoded).unwrap(),
+            row
+        );
+        assert_eq!(
+            MessageRecord::default().with_additions(&row),
+            Some(row.clone())
+        );
+        assert!(first.with_additions(&row).is_none());
+    }
+}

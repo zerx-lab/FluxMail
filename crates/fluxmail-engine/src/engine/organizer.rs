@@ -133,22 +133,30 @@ fn validate(record: &MessageRecord) -> Result<(), Error> {
                 .chars()
                 .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
     };
-    if let Some(task) = &record.task
-        && (!valid_text(&task.note, 2048)
+    if (record.task.is_none() && !record.other_tasks.is_empty())
+        || (record.expense.is_none() && !record.other_expenses.is_empty())
+    {
+        return Err(Error::InvalidRecord(
+            "a saved version requires a current record".to_owned(),
+        ));
+    }
+    for task in record.task.iter().chain(&record.other_tasks) {
+        if !valid_text(&task.note, 2048)
             || task.remind_at.is_some_and(|at| {
                 task.status == TaskStatus::Done
-                    || at > 253_402_300_799
+                    || !(-62_135_596_800..=253_402_300_799).contains(&at)
                     || task.due.is_some_and(|end| at > end)
             })
             || task
                 .due
-                .is_some_and(|at| !(-62_135_596_800..=253_402_300_799).contains(&at)))
-    {
-        return Err(Error::InvalidRecord(
-            "invalid follow-up date or note".to_owned(),
-        ));
+                .is_some_and(|at| !(-62_135_596_800..=253_402_300_799).contains(&at))
+        {
+            return Err(Error::InvalidRecord(
+                "invalid follow-up date or note".to_owned(),
+            ));
+        }
     }
-    if let Some(expense) = &record.expense {
+    for expense in record.expense.iter().chain(&record.other_expenses) {
         if !valid_text(&expense.note, 2048) || !valid_text(&expense.number, 128) {
             return Err(Error::InvalidRecord(
                 "invalid expense reference or note".to_owned(),
@@ -193,6 +201,7 @@ mod tests {
                 note: "private".to_owned(),
             }),
             expense: None,
+            ..Default::default()
         };
         {
             let engine = Engine::new(fx.services(), manual_sync(50));
@@ -261,6 +270,7 @@ mod tests {
                 note: "Call".to_owned(),
             }),
             expense: None,
+            ..Default::default()
         };
         engine
             .execute(Command::SetMessageRecord {
@@ -292,6 +302,7 @@ mod tests {
                     number: number.to_owned(),
                     note: String::new(),
                 }),
+                ..Default::default()
             };
             assert!(matches!(
                 engine.set_message_record(id, &saved, &bad),

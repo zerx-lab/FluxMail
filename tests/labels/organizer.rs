@@ -359,6 +359,7 @@ fn missed_task_reminder_opens_the_message_and_does_not_repeat_after_restart() {
                 note: "Private note".to_owned(),
             }),
             expense: None,
+            ..Default::default()
         };
         db.set_message_record(id, &record).unwrap();
         assert_eq!(db.next_task_reminder().unwrap(), Some((id, 1000)));
@@ -402,6 +403,7 @@ fn removing_an_account_names_only_its_private_records_and_cancel_preserves_them(
             number: "X123".to_owned(),
             note: String::new(),
         }),
+        ..Default::default()
     };
     let mut ids = Vec::new();
     {
@@ -476,6 +478,7 @@ fn seed_receipt(dir: &Path) {
                     number: "TX-12".to_owned(),
                     note: "Trip".to_owned(),
                 }),
+                ..Default::default()
             },
         )
         .unwrap();

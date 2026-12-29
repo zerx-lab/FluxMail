@@ -301,9 +301,11 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
         preview.unmatched -= 1;
         let mut extra = entry.record.clone();
         if found.record.task.is_some() && extra.task.take().is_some() {
+            extra.other_tasks.clear();
             preview.kept += 1;
         }
         if found.record.expense.is_some() && extra.expense.take().is_some() {
+            extra.other_expenses.clear();
             preview.kept += 1;
         }
         if extra == MessageRecord::default() {
