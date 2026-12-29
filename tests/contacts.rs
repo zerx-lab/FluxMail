@@ -91,6 +91,74 @@ fn create_group(app: &mut Headless, name: &str) -> Result<(), String> {
     app.wait_for(&format!("role:button[{name}]"))
 }
 
+fn preview_vcard(app: &mut Headless, path: &Path) -> Result<(), String> {
+    app.on_open_dialog(vec![path.to_owned()])?;
+    app.press("role:button[More contact actions]")?;
+    app.press("Import vCard…")?;
+    app.wait_for("role:button[Choose file…]")?;
+    app.press("role:button[Choose file…]")
+}
+
+#[test]
+fn vcard_preview_keeps_local_edits_unless_replacement_is_enabled() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    save(
+        dir.path(),
+        [ContactFields {
+            name: "Local Ada".to_owned(),
+            notes: "Local note".to_owned(),
+            ..ContactFields::default()
+        }],
+    );
+    let path = dir.path().join("people.vcf");
+    let file = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:saved-0\r\nFN:Imported Ada\r\nEND:VCARD\r\n\
+        BEGIN:VCARD\r\nVERSION:4.0\r\nUID:new\r\nFN:New Bob\r\nEND:VCARD\r\n";
+    std::fs::write(&path, file).unwrap();
+    let mut app = open(dir.path(), false);
+    app.wait_for("Local note")?;
+    preview_vcard(&mut app, &path)?;
+    app.wait_for("text:1 new · 1 with changes to local entries")?;
+    app.wait_for("text:Affected entries include Local Ada")?;
+    assert_eq!(database(dir.path()).contacts(&[]).unwrap().len(), 1);
+    app.press("role:button[Cancel]")?;
+    app.wait_for_gone("role:button[Add new entries]", GONE)?;
+    assert_eq!(database(dir.path()).contacts(&[]).unwrap().len(), 1);
+
+    preview_vcard(&mut app, &path)?;
+    app.wait_for("role:button[Add new entries]")?;
+    app.press("role:button[Add new entries]")?;
+    app.wait_for("id:pane-mailbox >> text:New Bob")?;
+    app.wait_for("Local note")?;
+    preview_vcard(&mut app, &path)?;
+    app.wait_for("text:0 new · 1 with changes to local entries")?;
+    app.press("role:switch[Replace matching local entries]")?;
+    // A later edit of the picked file must not swap in unreviewed data.
+    std::fs::write(&path, file.replace("Imported Ada", "Unreviewed")).unwrap();
+    app.press("role:button[Import and replace]")?;
+    app.wait_for("id:pane-mailbox >> text:Imported Ada")?;
+    app.wait_for_gone("Local note", GONE)?;
+    assert_eq!(database(dir.path()).contacts(&[]).unwrap().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn vcard_preview_rejects_conflicting_versions_and_stays_open_to_retry() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conflict.vcf");
+    let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:same\r\nFN:Ada\r\nEND:VCARD\r\n";
+    std::fs::write(&path, format!("{card}{}", card.replace("Ada", "Bob"))).unwrap();
+    let mut app = open(dir.path(), false);
+    app.wait_for("No contacts yet")?;
+    preview_vcard(&mut app, &path)?;
+    app.wait_for("text:/The same vCard ID/")?;
+    assert!(database(dir.path()).contacts(&[]).unwrap().is_empty());
+    std::fs::write(&path, card).unwrap();
+    app.press("role:button[Choose file…]")?;
+    app.wait_for("role:button[Add new entries]")?;
+    app.press("role:button[Add new entries]")?;
+    app.wait_for("id:pane-mailbox >> text:Ada")
+}
+
 fn seed(dir: &Path, count: usize) {
     let mut db = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
     for i in 0..=count {

@@ -319,6 +319,9 @@ impl Engine {
             Query::ContactRemovalReview { people } => self
                 .contact_removal_review(people)
                 .map(Response::ContactRemovalReview),
+            Query::VcardImportReview { data } => self
+                .vcard_import_review(data)
+                .map(Response::VcardImportReview),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
             Query::Calendars => self.calendars().map(Response::Calendars),
@@ -598,7 +601,12 @@ impl Engine {
             Command::RestoreForgottenAddresses { addresses } => {
                 self.restore_forgotten_addresses(&addresses)
             }
-            Command::ImportVcard { data } => self.import_vcard(data),
+            Command::ImportVcard { data } => self.import_vcard(data, None, true),
+            Command::ImportVcardChecked {
+                data,
+                expected,
+                replace_existing,
+            } => self.import_vcard(data, Some(expected), replace_existing),
             Command::AddContactGroup {
                 name,
                 members,

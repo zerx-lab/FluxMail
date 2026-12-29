@@ -1,8 +1,8 @@
 //! Contact group, address-book synchronization and vCard protocol operations.
 
 use fluxmail_proto::{
-    AccountId, Bytes, Command, ContactGroup, ContactId, ContactImport, ContactPageRequest,
-    ContactScope, ContactSort, ContactSummary, Query, Response, ServerSettings,
+    AccountId, Bytes, Command, ContactGroup, ContactId, ContactImport, ContactImportReview,
+    ContactPageRequest, ContactScope, ContactSort, ContactSummary, Query, Response, ServerSettings,
 };
 use nsh_core::prelude::SharedString;
 
@@ -217,8 +217,34 @@ impl Store {
             })
     }
 
-    pub(crate) async fn import_contact_vcard(self, data: Bytes) -> Result<(), Message> {
-        self.send(Command::ImportVcard { data }).await
+    pub(crate) async fn review_contact_vcard(
+        self,
+        data: Bytes,
+    ) -> Result<ContactImportReview, Message> {
+        match self.request(Query::VcardImportReview { data }).await {
+            Ok(Response::VcardImportReview(review)) => Ok(review),
+            Ok(_) => Err(Message::Internal("expected vCard import review".to_owned())),
+            Err(Message::Conflict) => Err(Message::Label("book.import.conflict")),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn import_contact_vcard(
+        self,
+        data: Bytes,
+        expected: Bytes,
+        replace_existing: bool,
+    ) -> Result<(), Message> {
+        self.send(Command::ImportVcardChecked {
+            data,
+            expected,
+            replace_existing,
+        })
+        .await
+        .map_err(|error| match error {
+            Message::Conflict => Message::Label("book.import.changed"),
+            other => other,
+        })
     }
 
     /// Says what an import did: its dialog is closed by then.

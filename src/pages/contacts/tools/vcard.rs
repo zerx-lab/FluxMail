@@ -1,12 +1,11 @@
 //! vCard transfer through the native file dialogs.
 
-use fluxmail_proto::ContactId;
+use fluxmail_proto::{Bytes, ContactId, ContactImport};
 use nsh_core::{platform::Os, prelude::*};
 
 #[cfg(not(target_arch = "wasm32"))]
 use {
     crate::picked_file::PickedFile,
-    fluxmail_proto::Bytes,
     nsh_core::{element::blocking, file_dialog::FileFilter},
     std::io::Read,
 };
@@ -34,10 +33,102 @@ pub(super) fn import(
         }
     };
     let title = tr("contacts.tools.import_title");
+    let owner = Owner::current();
+    let pending = stored(None::<(Bytes, Bytes)>);
+    let review = signal(None::<ContactImport>);
+    let examples = signal(String::new());
+    let replace = signal(false);
+    let choose = move || {
+        operation.run(
+            "contacts.tools.import_failure",
+            async move {
+                let Some(data) = import_file().await? else {
+                    return Ok(None);
+                };
+                let result = store.review_contact_vcard(data.clone()).await?;
+                Ok(Some((result, data)))
+            },
+            move |result| {
+                if owner.is_live()
+                    && let Some((result, data)) = result
+                {
+                    pending.replace(
+                        (result.changes != ContactImport::default())
+                            .then_some((data, result.version)),
+                    );
+                    examples.set(result.examples.join(", "));
+                    replace.set(false);
+                    review.set(Some(result.changes));
+                }
+            },
+        );
+    };
+    let submit = move || {
+        if operation.busy.get_untracked() {
+            return;
+        }
+        let Some((data, version)) = pending.replace(None) else {
+            return;
+        };
+        let overwrite = replace.get_untracked();
+        operation.run(
+            "contacts.tools.import_failure",
+            async move {
+                let result = store.import_contact_vcard(data, version, overwrite).await;
+                if result.is_err() && owner.is_live() {
+                    review.set(None);
+                }
+                result
+            },
+            move |()| close(),
+        );
+    };
     dialog(
         title,
         view()
-            .child(ui::dialog_body().child(ui::note(tr("contacts.tools.import_scope"))))
+            .child(
+                ui::dialog_body()
+                    .gap_3()
+                    .child(ui::note(move || match review.get() {
+                        None => nsh_core::t!("contacts.tools.import_scope"),
+                        Some(ContactImport {
+                            added: 0,
+                            updated: 0,
+                        }) => {
+                            nsh_core::t!("contacts.tools.import_unchanged")
+                        }
+                        Some(changes) => nsh_core::t!(
+                            "book.import.summary",
+                            added = changes.added,
+                            updated = changes.updated
+                        ),
+                    }))
+                    .child(when(
+                        move || review.get().is_some_and(|changes| changes.updated > 0),
+                        move || {
+                            view()
+                                .gap_2()
+                                .child(
+                                    ui::caption(move || {
+                                        nsh_core::t!(
+                                            "book.import.examples",
+                                            entries = examples.get()
+                                        )
+                                    })
+                                    .truncate(),
+                                )
+                                .child(
+                                    ui::switch_row(
+                                        "book.import.replace",
+                                        Some("book.import.replace_hint"),
+                                        move || replace.get(),
+                                        move |on| replace.set(on),
+                                    )
+                                    .disabled(operation.busy),
+                                )
+                        },
+                    )),
+            )
             .child(ui::dialog_footer(
                 view()
                     .flex_1()
@@ -45,22 +136,28 @@ pub(super) fn import(
                     .justify_end()
                     .gap_2()
                     .child(cancel(move || operation.busy.get(), on_close))
-                    .child(
-                        ui::button(Variant::Primary, tr("contacts.tools.choose_vcard"))
-                            .disabled(move || operation.busy.get())
-                            .busy(move || operation.busy.get())
-                            .on_press(move || {
-                                operation.run(
-                                    "contacts.tools.import_failure",
-                                    import_file(store),
-                                    move |imported| {
-                                        if imported {
-                                            close();
-                                        }
-                                    },
-                                );
-                            }),
-                    ),
+                    .child(dynamic(move || {
+                        let changes = review.get().unwrap_or_default();
+                        if changes == ContactImport::default() {
+                            return ui::button(Variant::Primary, tr("contacts.tools.choose_vcard"))
+                                .disabled(operation.busy)
+                                .busy(operation.busy)
+                                .on_press(choose)
+                                .into_element();
+                        }
+                        let (variant, label) = if replace.get() {
+                            (Variant::Danger, "book.import.submit_replace")
+                        } else {
+                            (Variant::Primary, "book.import.submit_new")
+                        };
+                        ui::button(variant, tr(label))
+                            .disabled(move || {
+                                operation.busy.get() || (changes.added == 0 && !replace.get())
+                            })
+                            .busy(operation.busy)
+                            .on_press(submit)
+                            .into_element()
+                    })),
             )),
         on_close,
         false,
@@ -133,7 +230,7 @@ async fn export_file(store: Store, ids: Vec<ContactId>) -> Result<(), Message> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn import_file(store: Store) -> Result<bool, Message> {
+async fn import_file() -> Result<Option<Bytes>, Message> {
     let picked = file_dialog()
         .title(nsh_core::t!("contacts.tools.import_title"))
         .button_label(nsh_core::t!("contacts.tools.import_submit"))
@@ -142,7 +239,7 @@ async fn import_file(store: Store) -> Result<bool, Message> {
         .await
         .map_err(Message::Unavailable)?;
     let Some(path) = picked else {
-        return Ok(false);
+        return Ok(None);
     };
     let data = PickedFile::new(path)
         .read(|path| {
@@ -151,8 +248,7 @@ async fn import_file(store: Store) -> Result<bool, Message> {
                 .and_then(|file| read_vcard(file, 32 * 1024 * 1024))
         })
         .await??;
-    store.import_contact_vcard(data).await?;
-    Ok(true)
+    Ok(Some(data))
 }
 
 /// Read at most the engine's vCard import limit plus a byte to detect overflow.
@@ -187,6 +283,6 @@ async fn export_file(_: Store, _: Vec<ContactId>) -> Result<(), Message> {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn import_file(_: Store) -> Result<bool, Message> {
+async fn import_file() -> Result<Option<Bytes>, Message> {
     Err(Message::Label("contacts.tools.picker_unavailable"))
 }

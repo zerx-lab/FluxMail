@@ -281,6 +281,45 @@ impl VCard {
         (!uid.is_empty()).then(|| uid.to_owned())
     }
 
+    pub(crate) fn has_conflicting_uids(&self) -> bool {
+        let mut values = self
+            .properties
+            .iter()
+            .filter(|property| property.name == "UID")
+            .map(Property::text);
+        values
+            .next()
+            .is_some_and(|first| values.any(|next| next.trim() != first.trim()))
+    }
+
+    /// Compare repeated cards after the importer has checked their visible
+    /// fields and identity. Line order, producer and revision are incidental.
+    /// Preserve differences the editor cannot show, such as vendor fields.
+    pub(crate) fn same_import_properties(&self, other: &Self) -> bool {
+        fn lines(card: &VCard) -> Vec<String> {
+            let mut lines: Vec<_> = card
+                .properties
+                .iter()
+                .filter(|property| {
+                    !matches!(property.name.as_str(), "VERSION" | "UID" | "PRODID" | "REV")
+                })
+                .map(|property| {
+                    if is_member(&property.name)
+                        && property.group.is_none()
+                        && property.params.is_empty()
+                    {
+                        format!("MEMBER:{}", member_key(&property.value))
+                    } else {
+                        line_of(property)
+                    }
+                })
+                .collect();
+            lines.sort_unstable();
+            lines
+        }
+        self == other || lines(self) == lines(other)
+    }
+
     /// Gives the card `uid` unless it has one.
     pub fn ensure_uid(&mut self, uid: &str) {
         if self.uid().is_none() {

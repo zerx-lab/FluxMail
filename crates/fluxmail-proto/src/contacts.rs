@@ -295,6 +295,17 @@ pub struct ContactImport {
     pub updated: u32,
 }
 
+/// A local vCard import before anything has been written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactImportReview {
+    /// Changes if matching local entries are replaced.
+    pub changes: ContactImport,
+    /// Up to three local entries that would be replaced, in file order.
+    pub examples: Vec<String>,
+    /// Opaque version of the file and its matching local entries.
+    pub version: Bytes,
+}
+
 /// The CardDAV server of an account (RFC 6352). Its address books sync with
 /// the account's own sync rounds and on request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

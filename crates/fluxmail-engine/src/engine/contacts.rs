@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, Bytes, CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail,
-    ContactFields, ContactGroup, ContactId, ContactImport, ContactPhone, ContactPhoto,
-    ContactSource, ContactSummary, ContactUrl, EmailAddress, Event, MailboxRole, MessageId,
-    MessageSummary, ServerSettings,
+    ContactFields, ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource,
+    ContactSummary, ContactUrl, EmailAddress, Event, MailboxRole, MessageId, MessageSummary,
+    ServerSettings,
 };
 use sha2::{Digest, Sha256};
 
@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod discovery;
+mod import;
 mod queries;
 mod sync;
 
@@ -44,8 +45,6 @@ const MAX_ENTRIES: usize = 64;
 const MAX_PHOTO: usize = 5 * 1024 * 1024;
 /// How long a CardDAV address may be.
 const MAX_URL: usize = 2048;
-/// The largest vCard text an import reads.
-const MAX_IMPORT: usize = 32 * 1024 * 1024;
 
 const DAY: i64 = 86_400;
 
@@ -343,99 +342,6 @@ impl Engine {
             leave_groups(storage, &stored.contact, self.shared.clock.now())?;
         }
         remove_stored(storage, stored)
-    }
-
-    pub(super) fn import_vcard(&self, data: Bytes) -> Result<(), Error> {
-        if data.0.len() > MAX_IMPORT {
-            return Err(Error::InvalidContact(
-                "the vCard file is too large to import".to_owned(),
-            ));
-        }
-        let cards = VCard::parse_bytes(&data.0)
-            .map_err(|error| Error::InvalidContact(error.to_string()))?;
-        let mut incoming = Vec::new();
-        for mut card in cards {
-            let fields = normalize(card.fields(), false)?;
-            let members = card.is_group().then(|| card.members());
-            if fields.name.is_empty() && (members.is_some() || fields.emails.is_empty()) {
-                continue;
-            }
-            let unnamed = card.uid().is_none();
-            if unnamed {
-                card.ensure_uid(&content_uid(&fields, members.as_deref())?);
-            }
-            incoming.push((card, fields, members, unnamed));
-        }
-        if incoming.is_empty() {
-            return Err(Error::InvalidContact(
-                "the file holds no contact".to_owned(),
-            ));
-        }
-        let mut storage = self.shared.lock()?;
-        let mut by_uid: HashMap<String, StoredContact> = storage
-            .contacts(&[])?
-            .into_iter()
-            .chain(storage.contact_groups()?)
-            // A file is a local import, never an instruction to edit a
-            // matching UID on an account's server.
-            .filter(|stored| stored.contact.source.is_none())
-            .map(|stored| (stored.contact.uid.clone(), stored))
-            .collect();
-        let mut report = ContactImport::default();
-        for (card, fields, members, unnamed) in incoming {
-            let uid = card.uid().unwrap_or_default();
-            let text = card.serialize();
-            let mut stored = match by_uid.remove(&uid) {
-                // A card without a UID of its own is found by what it says:
-                // it was imported before and has nothing new, and what
-                // differs here was edited since.
-                Some(held)
-                    if unnamed
-                        || (!held.contact.collected
-                            && held.contact.fields == fields
-                            && held.members == members
-                            && held.vcard.as_deref() == Some(text.as_str())) =>
-                {
-                    by_uid.insert(uid, held);
-                    continue;
-                }
-                Some(mut held) => {
-                    held.contact.fields = fields;
-                    held.contact.collected = false;
-                    held.vcard = Some(text);
-                    held.members = members;
-                    touched(&mut held);
-                    held
-                }
-                None => StoredContact {
-                    contact: Contact {
-                        id: ContactId::new(0),
-                        fields,
-                        uid: uid.clone(),
-                        collected: false,
-                        uses: 0,
-                        last_used: None,
-                        source: None,
-                    },
-                    link: None,
-                    vcard: Some(text),
-                    members,
-                    state: ContactState::Clean,
-                },
-            };
-            absorb_collected(&mut *storage, &mut stored)?;
-            if stored.contact.id == ContactId::new(0) {
-                stored.contact.id = storage.insert_contact(&stored)?;
-                report.added = report.added.saturating_add(1);
-            } else {
-                storage.update_contact(&stored)?;
-                report.updated = report.updated.saturating_add(1);
-            }
-            by_uid.insert(uid, stored);
-        }
-        storage.publish(Event::ContactsChanged);
-        storage.publish(Event::ContactsImported(report));
-        Ok(())
     }
 
     pub(super) fn set_card_dav(
@@ -1581,6 +1487,14 @@ fn holder(storage: &dyn Storage, address: &str) -> Result<Option<StoredContact>,
 /// one contact for the address, with the uses it had collected. Mail may
 /// collect the addresses of a kept contact again.
 fn absorb_collected(storage: &mut dyn Storage, stored: &mut StoredContact) -> Result<(), Error> {
+    absorb_collected_except(storage, stored, &HashSet::new())
+}
+
+fn absorb_collected_except(
+    storage: &mut dyn Storage,
+    stored: &mut StoredContact,
+    matched: &HashSet<ContactId>,
+) -> Result<(), Error> {
     let addresses: Vec<String> = stored
         .contact
         .fields
@@ -1596,6 +1510,7 @@ fn absorb_collected(storage: &mut dyn Storage, stored: &mut StoredContact) -> Re
             .filter(|other| {
                 other.contact.collected
                     && other.contact.id != stored.contact.id
+                    && !matched.contains(&other.contact.id)
                     && other
                         .contact
                         .fields

@@ -497,6 +497,11 @@ pub enum Query {
     ContactRemovalReview {
         people: Vec<crate::ContactSummary>,
     },
+    /// Checks the entire file without writing. Conflicting versions of a
+    /// UID or a contact/group collision are refused before any import.
+    VcardImportReview {
+        data: Bytes,
+    },
     /// The contacts and contact groups as one vCard file (RFC 6350), in the
     /// order of `ids`; an id that does not exist is refused. An empty `ids`
     /// exports every contact the person saved (not the collected ones) and
@@ -803,6 +808,7 @@ pub enum Response {
     ForgottenAddresses(Vec<String>),
     Contact(Contact),
     ContactRemovalReview(Vec<Bytes>),
+    VcardImportReview(crate::ContactImportReview),
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
@@ -1616,6 +1622,14 @@ pub enum Command {
     ImportVcard {
         data: Bytes,
     },
+    /// Import exactly the reviewed file. A changed local match invalidates
+    /// the review before the first write. When `replace_existing` is false
+    /// only new cards and groups are added.
+    ImportVcardChecked {
+        data: Bytes,
+        expected: Bytes,
+        replace_existing: bool,
+    },
     /// Keeps the account's CardDAV server, or forgets it with `None` (the
     /// contacts synced from it go too). `password` is kept in the secret
     /// store as the server's own password; `None` keeps the one held while
@@ -2250,7 +2264,8 @@ pub enum Event {
     /// synced): ask again with [`Query::Contacts`].
     ContactsChanged,
     /// What an import of contacts did: published exactly once by each
-    /// [`Command::ImportVcard`] that is answered `Ok`, before the answer.
+    /// [`Command::ImportVcard`] or [`Command::ImportVcardChecked`] that is
+    /// answered `Ok`, before the answer.
     ContactsImported(crate::ContactImport),
     /// The account's CardDAV server after a change made here.
     CardDavChanged {
@@ -4657,6 +4672,21 @@ mod tests {
         });
         round_trip(&Query::ExportVcard {
             ids: vec![ContactId::new(7), ContactId::new(9)],
+        });
+        let data = Bytes(b"BEGIN:VCARD\r\nFN:Ada\r\nEND:VCARD\r\n".to_vec());
+        round_trip(&Query::VcardImportReview { data: data.clone() });
+        round_trip(&Response::VcardImportReview(crate::ContactImportReview {
+            changes: crate::ContactImport {
+                added: 1,
+                updated: 2,
+            },
+            examples: vec!["Ada".to_owned()],
+            version: Bytes(vec![1, 2]),
+        }));
+        round_trip(&Command::ImportVcardChecked {
+            data,
+            expected: Bytes(vec![1, 2]),
+            replace_existing: false,
         });
         round_trip(&Query::CardDav {
             account: AccountId::new(2),

@@ -815,6 +815,167 @@ fn import(rig: &Rig, text: &str) -> Result<(), Error> {
     })
 }
 
+fn review_import(rig: &Rig, text: &str) -> (fluxmail_proto::ContactImport, Bytes) {
+    let review = rig
+        .engine
+        .vcard_import_review(Bytes(text.as_bytes().to_vec()))
+        .unwrap();
+    (review.changes, review.version)
+}
+
+fn checked_import(
+    rig: &Rig,
+    text: &str,
+    expected: Bytes,
+    replace_existing: bool,
+) -> Result<(), Error> {
+    rig.engine.execute(Command::ImportVcardChecked {
+        data: Bytes(text.as_bytes().to_vec()),
+        expected,
+        replace_existing,
+    })
+}
+
+#[test]
+fn vcard_import_rejects_conflicting_ids_before_writing_any_card() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    let bob = card("b", "Bob", "bob@example.org");
+    let team = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Friends\r\nMEMBER:a\r\nEND:VCARD\r\n";
+    import(&rig, &format!("{ada}{team}")).unwrap();
+    let before = export(&rig, Vec::new()).unwrap();
+    rig.drain();
+    for conflict in [
+        team.replace("UID:team", "UID:a"),
+        ada.replace("UID:a", "UID:team"),
+        ada.replace("UID:a", "UID:a\r\nUID:other"),
+        bob.replace("FN:Bob", "FN:Bobby"),
+        bob.replace("X-KEEP:yes", "X-KEEP:no"),
+        team.replace("UID:team", "UID:b"),
+    ] {
+        let text = format!("{bob}{conflict}");
+        let result = rig.engine.query(Query::VcardImportReview {
+            data: Bytes(text.as_bytes().to_vec()),
+        });
+        assert!(matches!(result, Err(Error::ContactImportConflict)));
+        let error = import(&rig, &text).unwrap_err();
+        assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
+        assert_eq!(export(&rig, Vec::new()).unwrap(), before);
+        assert!(
+            !rig.drain()
+                .iter()
+                .any(|event| matches!(event, Event::ContactsChanged | Event::ContactsImported(_)))
+        );
+    }
+}
+
+#[test]
+fn vcard_import_counts_equivalent_repetitions_once() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    let reordered = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nX-KEEP:yes\r\nEMAIL:ada@example.org\r\nUID:a\r\nREV:20240101T000000Z\r\nEND:VCARD\r\n";
+    let file = format!("{ada}{ada}{reordered}");
+    let (changes, version) = review_import(&rig, &file);
+    assert_eq!((changes.added, changes.updated), (1, 0));
+    assert!(contacts(&rig).is_empty());
+    checked_import(&rig, &file, version, false).unwrap();
+    assert_eq!(names(&contacts(&rig)), ["Ada"]);
+    assert_eq!(
+        review_import(&rig, &file).0,
+        fluxmail_proto::ContactImport::default()
+    );
+}
+
+#[test]
+fn checked_vcard_import_can_keep_local_cards_and_groups_then_replace_them_explicitly() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    let team = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Friends\r\nMEMBER:a\r\nEND:VCARD\r\n";
+    import(&rig, &format!("{ada}{team}")).unwrap();
+    let original = named(&rig, "Ada");
+    let group = groups(&rig).remove(0);
+    let file = format!(
+        "{}{}{}",
+        card("b", "Bob", "bob@example.org"),
+        ada.replace("FN:Ada", "FN:New name"),
+        team.replace("MEMBER:a", "MEMBER:b")
+    );
+    rig.drain();
+    let (changes, version) = review_import(&rig, &file);
+    assert_eq!((changes.added, changes.updated), (1, 2));
+    assert!(!rig.drain().contains(&Event::ContactsChanged));
+    checked_import(&rig, &file, version, false).unwrap();
+    assert_eq!(named(&rig, "Ada"), original);
+    assert_eq!(groups(&rig), [group]);
+    assert!(
+        rig.drain()
+            .contains(&Event::ContactsImported(fluxmail_proto::ContactImport {
+                added: 1,
+                updated: 0,
+            }))
+    );
+    let (changes, version) = review_import(&rig, &file);
+    assert_eq!((changes.added, changes.updated), (0, 2));
+    let mut updated = state_of(&rig, original.id).unwrap();
+    updated.contact.uses += 1;
+    rig.fx.storage.clone().update_contact(&updated).unwrap();
+    checked_import(&rig, &file, version, true).unwrap();
+    let replaced = named(&rig, "New name");
+    assert_eq!(replaced.id, original.id);
+    assert_eq!(replaced.uses, updated.contact.uses);
+    assert_eq!(groups(&rig).remove(0).members, [named(&rig, "Bob").id]);
+}
+
+#[test]
+fn checked_vcard_import_stops_if_the_file_or_a_matching_card_changed() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    import(&rig, &ada).unwrap();
+    let file = format!(
+        "{}{}",
+        card("b", "Bob", "bob@example.org"),
+        ada.replace("FN:Ada", "FN:New name")
+    );
+    let (_, version) = review_import(&rig, &file);
+    assert!(matches!(
+        checked_import(
+            &rig,
+            &file.replace("FN:Bob", "FN:Other"),
+            version.clone(),
+            true
+        ),
+        Err(Error::ContactImportConflict)
+    ));
+    let mut updated = state_of(&rig, named(&rig, "Ada").id).unwrap();
+    updated.contact.fields.notes = "Do not overwrite me".into();
+    rig.fx.storage.clone().update_contact(&updated).unwrap();
+    assert!(matches!(
+        checked_import(&rig, &file, version, true),
+        Err(Error::ContactImportConflict)
+    ));
+    assert_eq!(contacts(&rig), [updated.contact]);
+}
+
+#[test]
+fn vcard_import_protects_collected_targets_also_named_later_in_the_file() {
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let id = storage
+        .insert_contact(&stored(1, "Collected", "a@example.org", true, 7, Some(NOW)))
+        .unwrap();
+    let file = format!(
+        "{}{}",
+        card("new", "Shared address", "a@example.org"),
+        card("uid-1", "Saved", "b@example.org")
+    );
+    import(&rig, &file).unwrap();
+    let saved = named(&rig, "Saved");
+    assert_eq!(saved.id, id);
+    assert_eq!(saved.uses, 7);
+    assert!(!saved.collected);
+    assert_eq!(named(&rig, "Shared address").uses, 0);
+}
+
 fn exported(response: Response) -> String {
     match response {
         Response::ExportVcard(bytes) => String::from_utf8(bytes.0).unwrap(),
