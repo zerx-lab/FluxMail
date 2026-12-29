@@ -1118,6 +1118,13 @@ pub trait Storage: Send {
         record: &fluxmail_proto::MessageRecord,
     ) -> Result<bool, StorageError>;
 
+    /// Prior request on any issue of this account's list, including
+    /// messages that no longer pass the current folder or search filter.
+    fn subscription_requested(
+        &self,
+        key: &fluxmail_proto::SubscriptionKey,
+    ) -> Result<bool, StorageError>;
+
     /// Record an accepted one-click request, without storing the URL or
     /// duplicating sender details. Returns false if the source is gone.
     fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError>;

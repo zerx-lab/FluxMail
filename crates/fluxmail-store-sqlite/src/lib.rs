@@ -1260,6 +1260,15 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| organizer::save(db, id, &record))
     }
 
+    fn subscription_requested(
+        &self,
+        key: &fluxmail_proto::SubscriptionKey,
+    ) -> Result<bool, StorageError> {
+        let key = key.clone();
+        self.worker
+            .run(move |db| organizer::subscription_requested(db, key))
+    }
+
     fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError> {
         self.worker
             .run(move |db| organizer::record_unsubscribe(db, message, at))

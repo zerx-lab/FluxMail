@@ -1336,6 +1336,13 @@ pub enum Command {
         id: MessageId,
         method: UnsubscribeMethod,
     },
+    /// One confirmed list in a batch. Verify one-click again and submit
+    /// only for this exact latest issue, with no previous request in the
+    /// group. Manual retries from the reader use UnsubscribeConfirmed.
+    UnsubscribeListOnce {
+        message: MessageId,
+        expected: crate::SubscriptionKey,
+    },
     /// Makes the identity sign its outgoing mail with DKIM, replacing an
     /// earlier key. `domain` is the signing domain (`d=`): the address's
     /// domain or a parent of it. The key's DNS record is read back with
@@ -3868,6 +3875,14 @@ mod tests {
             Command::UnsubscribeConfirmed {
                 id,
                 method: UnsubscribeMethod::OneClick,
+            },
+            Command::UnsubscribeListOnce {
+                message: id,
+                expected: crate::SubscriptionKey {
+                    account: AccountId::new(7),
+                    sender: "news@example.org".into(),
+                    list: "weekly.example.org".into(),
+                },
             },
             Command::SetDkimKey {
                 identity: IdentityId::new(2),

@@ -1067,10 +1067,12 @@ impl Engine {
         &self,
         message: MessageId,
         approved: Option<UnsubscribeMethod>,
+        expected: Option<fluxmail_proto::SubscriptionKey>,
     ) -> Result<(), Error> {
         // An explicit mail confirmation selects that route, not an implicit
         // fallback: re-read its exact fields without depending on DKIM DNS.
         let mail_only = matches!(approved, Some(UnsubscribeMethod::Mailto { .. }));
+        let _claim = self.claim_subscription(message, expected.as_ref())?;
         let _scope = self.unsubscribe_scope(message)?;
         let way = self.way_out(message, &self.message_source(message)?.raw, mail_only)?;
         if let Some(method) = approved {
@@ -1098,6 +1100,9 @@ impl Engine {
         }
         match way {
             WayOut::OneClick(url) => {
+                if let Some(group) = expected {
+                    self.recheck_subscription(message, group)?;
+                }
                 self.shared.unsubscribe_http.post_one_click(&url)?;
                 // A local write failure cannot undo the POST. Reporting a
                 // failed request here would invite an accidental resend.

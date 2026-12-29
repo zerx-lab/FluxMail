@@ -321,11 +321,9 @@ async fn unsubscribe(state: Center, rows: Vec<OrganizerItem>) -> Result<bool, Me
         // verifies the same method again at execution. Never follow a web
         // link, expose its token, or send mail on behalf of a batch.
         let outcome = match verified {
-            Ok(UnsubscribeMethod::OneClick) => state
-                .store
-                .confirm_unsubscribe(id, UnsubscribeMethod::OneClick)
-                .await
-                .map(|()| true),
+            Ok(UnsubscribeMethod::OneClick) => {
+                state.store.unsubscribe_list_once(&row.message).await
+            }
             Ok(_) => Ok(false),
             Err(problem) => Err(problem),
         };

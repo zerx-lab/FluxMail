@@ -2,7 +2,7 @@
 
 use fluxmail_proto::{
     CleanupFilter, ExpenseFilter, ExpenseStatus, OrganizerItem, OrganizerView, SubscriptionFilter,
-    TaskFilter, TaskStatus, UnsubscribeHint, sender_key,
+    SubscriptionKey, TaskFilter, TaskStatus, UnsubscribeHint,
 };
 
 use crate::{mail_security::format_file_size, pages::records, ui};
@@ -194,11 +194,7 @@ pub(super) fn sender(row: &OrganizerItem) -> String {
 }
 
 pub(super) fn list_key(row: &OrganizerItem) -> OrganizerView {
-    OrganizerView::Subscription {
-        account: row.message.account,
-        sender: sender_key(&sender(row)),
-        list: sender_key(row.message.list_id.as_deref().unwrap_or_default()),
-    }
+    SubscriptionKey::of(&row.message).view()
 }
 
 /// In the list detail view, selecting mail means marking it as read.

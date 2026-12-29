@@ -44,6 +44,7 @@ pub(crate) mod senders;
 pub(crate) mod sieve;
 pub(crate) mod site_icons;
 pub(crate) mod snooze;
+mod subscriptions;
 mod tags;
 mod templates;
 mod transfer;
@@ -69,6 +70,7 @@ mod trust;
 pub struct Engine {
     shared: Arc<Shared>,
     attachments: attachments::Leases,
+    subscriptions: subscriptions::Claims,
 }
 
 impl Engine {
@@ -108,6 +110,7 @@ impl Engine {
         Self {
             shared,
             attachments: attachments::Leases::new(scratch),
+            subscriptions: subscriptions::Claims::default(),
         }
     }
 
@@ -765,8 +768,15 @@ impl Engine {
                 response,
                 comment,
             } => self.respond_to_invitation(account, message, response, comment),
-            Command::Unsubscribe { message } => self.unsubscribe(message, None),
-            Command::UnsubscribeConfirmed { id, method } => self.unsubscribe(id, Some(method)),
+            Command::Unsubscribe { message } => self.unsubscribe(message, None, None),
+            Command::UnsubscribeConfirmed { id, method } => {
+                self.unsubscribe(id, Some(method), None)
+            }
+            Command::UnsubscribeListOnce { message, expected } => self.unsubscribe(
+                message,
+                Some(fluxmail_proto::UnsubscribeMethod::OneClick),
+                Some(expected),
+            ),
             Command::SetDkimKey {
                 identity,
                 domain,

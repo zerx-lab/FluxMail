@@ -94,6 +94,13 @@ fn organizer_subscriptions_keep_accounts_and_lists_separate_and_page_with_ties()
     let news = tail.items.iter().find(|item| item.count == 2).unwrap();
     assert_eq!((news.unread, news.bytes), (1, 20));
     assert_eq!(news.unsubscribe_requested_at, Some(1550));
+    for row in tail.items.iter().chain(&page.items) {
+        let key = fluxmail_proto::SubscriptionKey::of(&row.message);
+        assert_eq!(
+            db.subscription_requested(&key).unwrap(),
+            row.unsubscribe_requested_at.is_some()
+        );
+    }
     assert_eq!(
         tail.items
             .iter()

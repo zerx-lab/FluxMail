@@ -147,7 +147,7 @@ pub use organizer::{
     AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
     LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
     OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT, RecordAddition,
-    RecordArchive, RecordImport, SubscriptionFilter, TaskFilter, TaskStatus,
+    RecordArchive, RecordImport, SubscriptionFilter, SubscriptionKey, TaskFilter, TaskStatus,
 };
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::ReplyReminder;

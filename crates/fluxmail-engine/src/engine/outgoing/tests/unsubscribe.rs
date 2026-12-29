@@ -141,6 +141,84 @@ fn a_verified_post_requires_the_confirmed_method() {
 }
 
 #[test]
+fn batch_unsubscribe_skips_replaced_issues_and_other_windows_without_sending_twice() {
+    use fluxmail_proto::{SubscriptionKey, UnsubscribeError};
+    let (fixture, account, smtp) = setup();
+    let issue = |title: &str, day: u8| {
+        format!(
+            "From: News <News@example.org>\r\nSubject: {title}\r\nDate: {day} Dec 2023 12:00:00 +0000\r\nList-Id: <Weekly.Example.org>\r\nList-Unsubscribe: <https://lists.example.org/{title}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nRead me."
+        )
+    };
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("previous", 1).as_bytes(), unseen());
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("current", 2).as_bytes(), unseen());
+    let http = Http::default();
+    let (engine, events) = start(&fixture, &smtp, http.clone());
+    let previous = by_subject(&engine, "previous");
+    let current = by_subject(&engine, "current");
+    let group = SubscriptionKey {
+        account,
+        sender: "news@example.org".into(),
+        list: "weekly.example.org".into(),
+    };
+    let run =
+        |message, expected| engine.execute(Command::UnsubscribeListOnce { message, expected });
+    let changed = |result: Result<(), crate::Error>| {
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::Unsubscribe(UnsubscribeError::Changed))
+            ),
+            "{result:?}"
+        );
+    };
+    // No substituting the latest issue, even if it advertises the same method.
+    changed(run(previous, group.clone()));
+    changed(run(
+        current,
+        SubscriptionKey {
+            sender: "another@example.org".into(),
+            ..group.clone()
+        },
+    ));
+    // A reader or another batch already verifying any issue claims the group.
+    let active = engine.claim_subscription(previous, None).unwrap();
+    changed(run(current, group.clone()));
+    drop(active);
+    assert!(http.0.lock().unwrap().is_empty());
+    run(current, group.clone()).unwrap();
+    changed(run(current, group.clone()));
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("later", 3).as_bytes(), unseen());
+    super::sync(&engine, &events, account);
+    let later = by_subject(&engine, "later");
+    changed(run(later, group));
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        ["https://lists.example.org/current"]
+    );
+    // An explicit review and retry in the reader is still possible.
+    engine
+        .execute(Command::UnsubscribeConfirmed {
+            id: later,
+            method: UnsubscribeMethod::OneClick,
+        })
+        .unwrap();
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        [
+            "https://lists.example.org/current",
+            "https://lists.example.org/later"
+        ]
+    );
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn blocked_post_needs_separate_consent_for_the_original_mail_alternative() {
     let (fixture, _, smtp) = setup();
     fixture.server.deliver_raw(

@@ -4330,6 +4330,16 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn subscription_requested(
+        &self,
+        key: &fluxmail_proto::SubscriptionKey,
+    ) -> Result<bool, StorageError> {
+        Ok(locked(&self.0).messages.iter().any(|m| {
+            m.unsubscribe_requested_at.is_some()
+                && fluxmail_proto::SubscriptionKey::of(&m.summary) == *key
+        }))
+    }
+
     fn record_unsubscribe(&mut self, id: MessageId, at: i64) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
         let Some(row) = data.message_mut(id) else {

@@ -34,6 +34,26 @@ impl Store {
         }
     }
 
+    /// A batch confirmation does not authorize a retry or a different issue.
+    pub(crate) async fn unsubscribe_list_once(
+        self,
+        row: &fluxmail_proto::MessageSummary,
+    ) -> Result<bool, Message> {
+        match self
+            .send(Command::UnsubscribeListOnce {
+                message: row.id,
+                expected: fluxmail_proto::SubscriptionKey::of(row),
+            })
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(
+                Message::Unsubscribe(fluxmail_proto::UnsubscribeError::Changed) | Message::NotFound,
+            ) => Ok(false),
+            Err(other) => Err(other),
+        }
+    }
+
     pub(crate) async fn organizer_page(
         self,
         query: OrganizerQuery,

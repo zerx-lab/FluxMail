@@ -91,6 +91,25 @@ pub(crate) fn save(
     })
 }
 
+pub(crate) fn subscription_requested(
+    db: &impl ConnectionTrait,
+    key: fluxmail_proto::SubscriptionKey,
+) -> Result<bool, StorageError> {
+    let rows = query(
+        db,
+        &format!(
+            "SELECT 1 FROM unsubscribe_requests log
+             CROSS JOIN messages m ON m.id = log.message_id
+             JOIN mailboxes b ON b.id = m.mailbox_id
+             WHERE b.account_id = ? AND {} = ? AND {} = ? LIMIT 1",
+            key_sql("m.sender_address"),
+            key_sql("m.list_id")
+        ),
+        vec![key.account.get().into(), key.sender.into(), key.list.into()],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 pub(crate) fn record_unsubscribe(
     db: &impl ConnectionTrait,
     message: MessageId,

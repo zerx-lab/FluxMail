@@ -282,6 +282,36 @@ pub enum SubscriptionFilter {
     LaterMail,
 }
 
+/// Same grouping as the subscription list. Contains no unsubscribe URL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SubscriptionKey {
+    pub account: AccountId,
+    pub sender: String,
+    pub list: String,
+}
+
+impl SubscriptionKey {
+    pub fn of(message: &MessageSummary) -> Self {
+        Self {
+            account: message.account,
+            sender: message
+                .from
+                .as_ref()
+                .map(|from| crate::sender_key(&from.address))
+                .unwrap_or_default(),
+            list: crate::sender_key(message.list_id.as_deref().unwrap_or_default()),
+        }
+    }
+
+    pub fn view(self) -> OrganizerView {
+        OrganizerView::Subscription {
+            account: self.account,
+            sender: self.sender,
+            list: self.list,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type", content = "data")]
 pub enum OrganizerView {
