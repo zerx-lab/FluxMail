@@ -25,11 +25,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_proto::{
     Account, AccountId, Auth, BackupExport, BackupIssue, BackupItem, BackupReason, Bytes,
-    CertificatePin, Contact, ContactFields, EmailAddress, Event, Failure, IdentityFields,
-    KeywordHue, MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind, Proxy, ProxyKind,
-    ProxyLogin, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
-    RevocationPolicy, Rule, RuleAction, Search, SearchScope, SenderDecision, SenderPolicies,
-    ServerSettings, TagId, TrustedCertificate, Vacation, sender_key,
+    CertificatePin, Contact, ContactFields, EmailAddress, Event, Failure, Identity, IdentityFields,
+    IdentityId, KeywordHue, MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind, Proxy,
+    ProxyKind, ProxyLogin, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount,
+    RestoredAccountOutcome, RevocationPolicy, Rule, RuleAction, Search, SearchScope,
+    SenderDecision, SenderPolicies, ServerSettings, TagId, TrustedCertificate, Vacation,
+    sender_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +110,80 @@ struct VacationBackup {
     vacation: Vacation,
     identity: Option<EmailAddress>,
     fcc: Option<Vec<String>>,
+}
+
+/// A specific sender or copy folder must never become the default just
+/// because its counterpart is unavailable on one of the two devices.
+impl VacationBackup {
+    fn capture(
+        vacation: Vacation,
+        identities: &[Identity],
+        paths: &HashMap<MailboxId, Vec<String>>,
+    ) -> Result<Self, BackupReason> {
+        let identity = vacation
+            .identity
+            .map(|id| {
+                identities
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .filter(|entry| reply_identity(identities, &entry.address) == Some(id))
+                    .map(|entry| entry.address.clone())
+                    .ok_or(BackupReason::Incomplete)
+            })
+            .transpose()?;
+        let fcc = vacation
+            .fcc
+            .map(|id| paths.get(&id).cloned().ok_or(BackupReason::FolderMissing))
+            .transpose()?;
+        Ok(Self {
+            vacation: Vacation {
+                identity: None,
+                fcc: None,
+                ..vacation
+            },
+            identity,
+            fcc,
+        })
+    }
+
+    fn resolve(
+        self,
+        identities: &[Identity],
+        folders: &HashMap<Vec<String>, MailboxId>,
+    ) -> Result<Vacation, BackupReason> {
+        if self.vacation.identity.is_some() || self.vacation.fcc.is_some() {
+            return Err(BackupReason::Incomplete);
+        }
+        let identity = self
+            .identity
+            .map(|address| reply_identity(identities, &address).ok_or(BackupReason::Incomplete))
+            .transpose()?;
+        let fcc = self
+            .fcc
+            .map(|path| {
+                folders
+                    .get(&path)
+                    .copied()
+                    .ok_or(BackupReason::FolderMissing)
+            })
+            .transpose()?;
+        Ok(Vacation {
+            identity,
+            fcc,
+            ..self.vacation
+        })
+    }
+}
+
+fn reply_identity(identities: &[Identity], address: &EmailAddress) -> Option<IdentityId> {
+    let mut found = identities.iter().filter(|entry| {
+        entry
+            .address
+            .as_str()
+            .eq_ignore_ascii_case(address.as_str())
+    });
+    let id = found.next()?.id;
+    found.next().is_none().then_some(id)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,10 +425,9 @@ impl Engine {
                 .into_iter()
                 .find(|entry| entry.account == id)
                 .map(|entry| entry.route);
-            let paths: HashMap<MailboxId, Vec<String>> = storage
-                .mailboxes(Some(id))?
+            let paths: HashMap<_, _> = rule_folders(&*storage, id)?
                 .into_iter()
-                .map(|stored| (stored.mailbox.id, stored.mailbox.path))
+                .map(|(path, id)| (id, path))
                 .collect();
             (local, all, junk_filter, proxy, paths)
         };
@@ -362,22 +436,12 @@ impl Engine {
         if account.settings.is_some() {
             match self.rules(id) {
                 Ok(set) if set.editable => {
-                    let mut kept = Vec::with_capacity(set.rules.len());
-                    for rule in set.rules {
-                        let name = rule.name.clone();
-                        match map_rule(rule, &mut |folder| paths.get(&folder).cloned()) {
-                            Some(mut rule) => {
-                                rule.id = None;
-                                kept.push(rule);
-                            }
-                            None => issues.push(
-                                BackupIssue::new(BackupItem::Rules, BackupReason::FolderMissing)
-                                    .of(&account.address)
-                                    .named(name),
-                            ),
-                        }
-                    }
-                    rules = Some(kept);
+                    rules = map_rule_set(
+                        set.rules,
+                        |folder| paths.get(&folder).cloned(),
+                        &account.address,
+                        issues,
+                    );
                 }
                 Ok(set) if set.rules.is_empty() => {}
                 Ok(_) => issues.push(
@@ -392,22 +456,13 @@ impl Engine {
             }
             match self.vacation(id) {
                 Ok(reply) if reply != Vacation::default() => {
-                    let identity = reply.identity.and_then(|wanted| {
-                        all_identities
-                            .iter()
-                            .find(|identity| identity.id == wanted)
-                            .map(|identity| identity.address.clone())
-                    });
-                    let fcc = reply.fcc.and_then(|folder| paths.get(&folder).cloned());
-                    vacation = Some(VacationBackup {
-                        vacation: Vacation {
-                            identity: None,
-                            fcc: None,
-                            ..reply
-                        },
-                        identity,
-                        fcc,
-                    });
+                    match VacationBackup::capture(reply, &all_identities, &paths) {
+                        Ok(backup) => vacation = Some(backup),
+                        Err(reason) => issues.push(
+                            BackupIssue::new(BackupItem::AutomaticReply, reason)
+                                .of(&account.address),
+                        ),
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => leave_out(
@@ -826,48 +881,23 @@ impl Engine {
         issues: &mut Vec<BackupIssue>,
     ) -> Result<(), Error> {
         let refused = |item| failed(item).of(address);
-        let (ids, addresses) = {
+        let (ids, identities) = {
             let storage = self.shared.lock()?;
-            let ids: HashMap<Vec<String>, MailboxId> = storage
-                .mailboxes(Some(id))?
-                .into_iter()
-                .map(|stored| (stored.mailbox.path, stored.mailbox.id))
-                .collect();
-            let addresses: Vec<_> = storage
-                .identities(Some(id))?
-                .into_iter()
-                .map(|identity| (identity.address, identity.id))
-                .collect();
-            (ids, addresses)
+            (rule_folders(&*storage, id)?, storage.identities(Some(id))?)
         };
         if let Some(rules) = rules
             && !rules.is_empty()
             && let Some(current) = note(self.rules(id), issues, refused(BackupItem::Rules))
             && current.editable
             && current.rules.is_empty()
+            && let Some(mapped) =
+                map_rule_set(rules, |path| ids.get(&path).copied(), address, issues)
         {
-            let mut mapped = Vec::with_capacity(rules.len());
-            let mut unplaced = Vec::new();
-            for rule in rules {
-                let name = rule.name.clone();
-                match map_rule(rule, &mut |path| ids.get(&path).copied()) {
-                    Some(rule) => mapped.push(rule),
-                    None => unplaced.push(
-                        BackupIssue::new(BackupItem::Rules, BackupReason::FolderMissing)
-                            .of(address)
-                            .named(name),
-                    ),
-                }
-            }
-            if unplaced.is_empty() {
-                note(
-                    self.set_rules(id, mapped),
-                    issues,
-                    refused(BackupItem::Rules),
-                );
-            } else {
-                issues.append(&mut unplaced);
-            }
+            note(
+                self.set_rules(id, mapped),
+                issues,
+                refused(BackupItem::Rules),
+            );
         }
         if let Some(backup) = vacation
             && let Some(current) = note(
@@ -877,25 +907,18 @@ impl Engine {
             )
             && current == Vacation::default()
         {
-            let identity = backup.identity.and_then(|wanted| {
-                addresses
-                    .iter()
-                    .find(|(address, _)| address == &wanted)
-                    .map(|(_, identity)| *identity)
-            });
-            let fcc = backup.fcc.and_then(|path| ids.get(&path).copied());
-            note(
-                self.set_vacation(
-                    id,
-                    Vacation {
-                        identity,
-                        fcc,
-                        ..backup.vacation
-                    },
-                ),
-                issues,
-                refused(BackupItem::AutomaticReply),
-            );
+            match backup.resolve(&identities, &ids) {
+                Ok(vacation) => {
+                    note(
+                        self.set_vacation(id, vacation),
+                        issues,
+                        refused(BackupItem::AutomaticReply),
+                    );
+                }
+                Err(reason) => {
+                    issues.push(BackupIssue::new(BackupItem::AutomaticReply, reason).of(address))
+                }
+            }
         }
         Ok(())
     }
@@ -1483,6 +1506,50 @@ fn pem_of(der: &[u8]) -> String {
     pem
 }
 
+/// Only paths naming a single usable folder travel safely between devices.
+fn rule_folders(
+    storage: &dyn Storage,
+    account: AccountId,
+) -> Result<HashMap<Vec<String>, MailboxId>, Error> {
+    let mut paths = HashMap::new();
+    for stored in storage.mailboxes(Some(account))? {
+        if stored.mailbox.selectable && !crate::ops::is_placeholder(&stored.remote) {
+            paths
+                .entry(stored.mailbox.path)
+                .and_modify(|id| *id = None)
+                .or_insert(Some(stored.mailbox.id));
+        }
+    }
+    Ok(paths
+        .into_iter()
+        .filter_map(|(path, id)| Some((path, id?)))
+        .collect())
+}
+
+/// Omitting one rule can expose the mail it protects to a later deletion
+/// or forward. Export and restore the complete ordered set or none of it.
+fn map_rule_set<F, G>(
+    rules: Vec<Rule<F>>,
+    mut folder: impl FnMut(F) -> Option<G>,
+    address: &EmailAddress,
+    issues: &mut Vec<BackupIssue>,
+) -> Option<Vec<Rule<G>>> {
+    let count = rules.len();
+    let mut mapped = Vec::with_capacity(count);
+    for rule in rules {
+        let name = rule.name.clone();
+        match map_rule(rule, &mut folder) {
+            Some(rule) => mapped.push(rule),
+            None => issues.push(
+                BackupIssue::new(BackupItem::Rules, BackupReason::FolderMissing)
+                    .of(address)
+                    .named(name),
+            ),
+        }
+    }
+    (mapped.len() == count).then_some(mapped)
+}
+
 /// The rule with its folders turned into `G`; `None` when one has no
 /// counterpart.
 fn map_rule<F, G>(rule: Rule<F>, folder: &mut impl FnMut(F) -> Option<G>) -> Option<Rule<G>> {
@@ -1491,7 +1558,7 @@ fn map_rule<F, G>(rule: Rule<F>, folder: &mut impl FnMut(F) -> Option<G>) -> Opt
         actions.push(map_action(action, folder)?);
     }
     Some(Rule {
-        id: rule.id,
+        id: None,
         name: rule.name,
         enabled: rule.enabled,
         all: rule.all,
