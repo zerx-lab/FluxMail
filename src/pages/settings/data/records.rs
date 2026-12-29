@@ -1,5 +1,7 @@
 //! Moving private notes, receipts and local actions separately from settings.
 
+mod clipboard;
+
 use fluxmail_proto::{AccountId, Bytes, RecordArchive, RecordImport, RecordStateCounts};
 use nsh_core::{file_dialog::FileFilter, prelude::*};
 
@@ -16,6 +18,7 @@ fn file_filter() -> FileFilter {
 
 pub(super) fn section(store: Store) -> impl IntoElement {
     let picker = Picker::new(store);
+    let copies = clipboard::Copies::new(store);
     ui::section(
         tr("data.records.title"),
         view()
@@ -28,18 +31,17 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                     .gap_2()
                     .items_center()
                     .child(dynamic(move || {
-                        if !can_save_files() {
-                            return None;
-                        }
                         let accounts = store.accounts();
                         if accounts.is_empty() {
                             return None;
                         }
-                        let trigger = ui::menu_button(
-                            ButtonSize::Md,
-                            tr("data.records.save"),
-                            tr("data.records.save"),
-                        );
+                        let file = can_save_files();
+                        let key = if file {
+                            "data.records.save"
+                        } else {
+                            "data.records.copy.open"
+                        };
+                        let trigger = ui::menu_button(ButtonSize::Md, tr(key), tr(key));
                         Some(ui::menu(trigger, true).children(accounts.into_iter().map(
                             move |account| {
                                 let address = account.address.to_string();
@@ -48,7 +50,11 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                                     None,
                                     move || label.clone(),
                                     move || {
-                                        picker.run(save(store, account.id, address.clone()));
+                                        if file {
+                                            picker.run(save(store, account.id, address.clone()));
+                                        } else {
+                                            picker.run(copies.choose(account.id, address.clone()));
+                                        }
                                     },
                                 )
                                 .disabled(move || picker.blocked())
@@ -66,12 +72,12 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                             .on_press(move || picker.run(paste(store))),
                     ),
             )
+            .child(copies.controls(picker))
             .child(picker.feedback()),
     )
 }
 
-async fn save(store: Store, account: AccountId, address: String) -> Result<(), Message> {
-    let archive = store.record_archive(account).await?;
+fn check(archive: &RecordArchive) -> Result<(), Message> {
     if archive.written == 0 {
         return Err(Message::Label(if archive.skipped == 0 {
             "data.records.empty"
@@ -79,6 +85,12 @@ async fn save(store: Store, account: AccountId, address: String) -> Result<(), M
             "data.records.unlinked"
         }));
     }
+    Ok(())
+}
+
+async fn save(store: Store, account: AccountId, address: String) -> Result<(), Message> {
+    let archive = store.record_archive(account).await?;
+    check(&archive)?;
     if !ui::confirm_text(
         nsh_core::t!("data.records.export_title", address = address),
         export_text(&archive),

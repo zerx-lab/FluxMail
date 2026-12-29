@@ -544,6 +544,20 @@ impl Store {
         });
     }
 
+    pub(crate) async fn record_parts(
+        self,
+        account: AccountId,
+    ) -> Result<Vec<RecordArchive>, Message> {
+        match self.query_raw(Query::RecordArchiveParts(account)).await {
+            Ok(Response::RecordArchiveParts(parts)) if !parts.is_empty() => Ok(parts),
+            Ok(_) => Err(Message::MailOperation),
+            Err(error) if error.kind == FailureKind::InvalidInput => {
+                Err(Message::Label("data.records.copy.limit"))
+            }
+            Err(error) => Err(describe(&error)),
+        }
+    }
+
     pub(crate) async fn record_archive(self, account: AccountId) -> Result<RecordArchive, Message> {
         match self.query_raw(Query::RecordArchive(account)).await {
             Ok(Response::RecordArchive(archive)) => Ok(archive),

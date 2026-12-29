@@ -33,6 +33,7 @@ const BACK_UP: &str = "role:button[Back up…]";
 const SAVE_RECORDS: &str = "role:button[Export account records…]";
 const LOAD_RECORDS: &str = "role:button[Import records…]";
 const PASTE_RECORDS: &str = "role:button[Paste records…]";
+const COPY_RECORDS: &str = "role:button[Copy account records…]";
 const RESTORE_FROM: &str = "role:button[Restore from backup…]";
 const RESTORE: &str = "role:button[Restore]";
 const EXPORT: &str = "role:button[Export…]";
@@ -1943,6 +1944,163 @@ fn state_only_transfer_reviews_actions_and_explains_which_reply_reminders_were_s
     wait_for(&mut app, "No records to add");
     assert_eq!(app.screen().dialogs().len(), 1);
     assert_eq!(db.reply_reminders().unwrap().len(), 1);
+}
+
+#[test]
+fn a_phone_copies_private_records_only_after_consent_and_a_fresh_review() {
+    let dir = tempdir().unwrap();
+    let id = seed_record(dir.path(), true);
+    let (mut app, _) = open_phone(dir.path());
+    app.set_viewport(Size::new(px(360.0), px(660.0))).unwrap();
+    app.set_clipboard(Some("leave this alone".to_owned()));
+    app.answer_dialogs_myself();
+    app.scroll(COPY_RECORDS, px(5000.0)).unwrap();
+    for n in 1..=3 {
+        app.press(COPY_RECORDS).unwrap();
+        app.press("role:menuitem[ada@example.org]").unwrap();
+        app.wait_until("review copying the records", TIMEOUT, |screen| {
+            screen.dialogs().len() == n
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        assert!(dialog.title.as_deref().unwrap().contains(ADA));
+        let prompt = dialog.message.as_deref().unwrap();
+        assert!(
+            prompt.contains("unencrypted")
+                && prompt.contains("clipboard")
+                && prompt.contains("Other apps")
+        );
+        assert!(!prompt.contains("In transit"));
+        assert_eq!(app.screen().clipboard(), Some("leave this alone"));
+        if n == 2 {
+            let mut db = storage(dir.path());
+            let mut record = db.message_record(id).unwrap().unwrap();
+            record.task.as_mut().unwrap().note = "New private note".to_owned();
+            db.set_message_record(id, &record).unwrap();
+        }
+        let answer = if n == 1 { "Cancel" } else { "Copy records" };
+        app.answer_dialog(DialogAnswer::Press(answer.to_owned()))
+            .unwrap();
+        if n == 2 {
+            app.wait_for("text:/Records changed/").unwrap();
+        }
+        app.wait_until("record copy finished", TIMEOUT, |s| {
+            s.enabled(PASTE_RECORDS) == Ok(true)
+        })
+        .unwrap();
+    }
+    let text = app.screen().clipboard().unwrap().to_owned();
+    assert!(text.contains("New private note") && text.contains("INV-123"));
+    assert!(!text.contains("Do not include") && !text.contains("In transit"));
+    assert!(app.screen().file_requests().is_empty());
+    drop(app);
+
+    let target = tempdir().unwrap();
+    let other = seed_record(target.path(), false);
+    let mut app = open(target.path());
+    app.set_clipboard(Some(text));
+    app.answer_dialogs_myself();
+    app.press(PASTE_RECORDS).unwrap();
+    app.wait_until("paste on the other device", TIMEOUT, |s| {
+        !s.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Add records".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Records imported · Follow-ups 0 · Receipts 1");
+    let restored = storage(target.path())
+        .message_record(other)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.task.unwrap().note, "Edited locally");
+    assert_eq!(restored.expense.unwrap().number, "INV-123");
+}
+
+#[test]
+fn phone_copy_parts_are_separate_complete_documents_and_only_advance_on_request() {
+    use fluxmail_proto::{Correspondent, MailTask, MessageRecord, TaskStatus};
+    let dir = tempdir().unwrap();
+    let folders = seed(dir.path());
+    let mut db = storage(dir.path());
+    let messages = (1..=44)
+        .map(|n| NewMessage {
+            uid: n,
+            from: Some(Correspondent {
+                name: None,
+                address: "work@example.com".into(),
+            }),
+            links: ThreadLinks {
+                message_id: Some(format!("r{n}@x.test")),
+                ..ThreadLinks::default()
+            },
+            ..message("Case", true)
+        })
+        .collect();
+    for m in db
+        .insert_messages(folders.receipts, messages)
+        .unwrap()
+        .added
+    {
+        db.set_message_record(
+            m.id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    status: TaskStatus::Waiting,
+                    due: None,
+                    remind_at: None,
+                    note: "待".repeat(2000),
+                }),
+                ..MessageRecord::default()
+            },
+        )
+        .unwrap();
+    }
+    drop(db);
+    let (mut app, _) = open_phone(dir.path());
+    app.set_viewport(Size::new(px(360.0), px(660.0))).unwrap();
+    app.set_clipboard(Some("keep".into()));
+    app.answer_dialogs_myself();
+    app.scroll(COPY_RECORDS, px(5000.0)).unwrap();
+    app.press(COPY_RECORDS).unwrap();
+    app.press("role:menuitem[ada@example.org]").unwrap();
+    let next = "role:button[Next part]";
+    let previous = "role:button[Previous part]";
+    app.wait_for(next).unwrap();
+    app.scroll(next, px(5000.0)).unwrap();
+    assert!(!app.screen().enabled(previous).unwrap());
+    assert_eq!(app.screen().clipboard(), Some("keep"));
+    let mut keys = std::collections::BTreeSet::new();
+    for n in 1..=2 {
+        let action = format!("role:button[Copy part {n} of 2…]");
+        app.wait_for(&action).unwrap();
+        let old = app.screen().clipboard().unwrap().to_owned();
+        app.press(&action).unwrap();
+        app.wait_until("confirm this part", TIMEOUT, |s| s.dialogs().len() == n)
+            .unwrap();
+        assert_eq!(app.screen().clipboard(), Some(old.as_str()));
+        app.answer_dialog(DialogAnswer::Press("Copy records".to_owned()))
+            .unwrap();
+        app.wait_until("copy this part", TIMEOUT, |s| {
+            s.enabled(&action) == Ok(true) && s.clipboard() != Some(old.as_str())
+        })
+        .unwrap();
+        let text = app.screen().clipboard().unwrap();
+        assert!(text.len() <= 240 * 1024);
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        for entry in parsed.get("entries").unwrap().as_array().unwrap() {
+            let id = entry.pointer("/key/rfc_id").unwrap().as_str().unwrap();
+            assert!(keys.insert(id.to_owned()));
+        }
+        if n == 1 {
+            app.press(next).unwrap();
+        }
+    }
+    assert_eq!(keys.len(), 44);
+    assert!(!app.screen().enabled(next).unwrap());
+    app.press(previous).unwrap();
+    app.wait_for("role:button[Copy part 1 of 2…]").unwrap();
+    app.press("role:button[Finish copying]").unwrap();
+    app.wait_for_gone(next, TIMEOUT).unwrap();
 }
 
 #[test]
