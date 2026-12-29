@@ -49,7 +49,7 @@ IMAP、POP3、JMAP、Gmail REST 与 Microsoft Graph,经 SMTP 或原生接口发�
 <td width="50%" valign="top">
 
 ### 一次登录
-输入地址即可自动发现服务器。Google、Microsoft、Yahoo 支持 OAuth,Microsoft 还支持设备码登录。凭据保存在系统钥匙串中。
+输入地址即可自动发现服务器。Google、Microsoft、Yahoo 支持 OAuth,Microsoft 还支持设备码登录。凭据保存在系统钥匙串中；开启配置同步后，Gmail 和 Outlook 的登录授权由 FluxMail 服务器加密保管，供你的其他设备使用。
 
 </td>
 </tr>
@@ -210,7 +210,7 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 
 缺少某项只会禁用该服务商的登录。
 
-FluxMail 账号、配置同步与匿名统计需要 FluxMail 服务。调试构建默认连接 `http://127.0.0.1:8090`；发布构建只在打包时设置了 `FLUXMAIL_CLOUD_URL` 才包含这些功能，例如 `FLUXMAIL_CLOUD_URL=https://… task package`，发布流程从同名的仓库变量读取。
+FluxMail 账号、配置同步与匿名统计需要 FluxMail 服务。调试构建默认连接 `https://cloud.fluxmail.cn`，且不向它上报统计；构建时设 `FLUXMAIL_CLOUD_URL=http://127.0.0.1:8090` 则改连本机服务。发布构建只在打包时设置了 `FLUXMAIL_CLOUD_URL` 才包含这些功能，例如 `FLUXMAIL_CLOUD_URL=https://… task package`，发布流程从同名的仓库变量读取。Google 与 Microsoft 账户都经该服务登录，有没有 FluxMail 账号都一样，用的是服务自己的网页应用注册；上面的注册信息用于其他服务商，以及服务不可用时的 Google 与 Microsoft 登录。
 
 <details>
 <summary><b>注册信息来源</b></summary>

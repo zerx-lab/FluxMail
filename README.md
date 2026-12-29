@@ -49,7 +49,7 @@ IMAP, POP3, JMAP, Gmail REST and Microsoft Graph, with SMTP or native submission
 <td width="50%" valign="top">
 
 ### Sign in once
-Type an address; discovery finds the servers. OAuth for Google, Microsoft and Yahoo, device-code sign-in for Microsoft. Secrets live in the system keychain.
+Type an address; discovery finds the servers. OAuth for Google, Microsoft and Yahoo, device-code sign-in for Microsoft. Secrets live in the system keychain; with settings sync on, FluxMail's server keeps the Gmail and Outlook sign-ins, encrypted, for your other devices.
 
 </td>
 </tr>
@@ -198,7 +198,7 @@ See [`AGENTS.md`](AGENTS.md) for the full architecture and [`DESIGN.md`](DESIGN.
 
 ## Configuration
 
-Password accounts need no setup. OAuth sign-in needs an application registration per provider, kept out of source control.
+Password accounts need no setup. OAuth sign-in needs an application registration per provider, kept out of source control. Google and Microsoft need none where the FluxMail service is available, as described below.
 
 ```sh
 export FLUXMAIL_OAUTH_CLIENTS='{
@@ -210,7 +210,7 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 
 A missing entry only disables sign-in through that provider.
 
-The FluxMail account, settings sync and anonymous statistics need the FluxMail service. Debug builds use `http://127.0.0.1:8090`; release builds have these features only when `FLUXMAIL_CLOUD_URL` is set while packaging, as in `FLUXMAIL_CLOUD_URL=https://… task package`. The release workflow takes it from the repository variable of that name.
+The FluxMail account, settings sync and anonymous statistics need the FluxMail service. Debug builds use `https://cloud.fluxmail.cn` and send no statistics to it; building with `FLUXMAIL_CLOUD_URL=http://127.0.0.1:8090` uses a service on this machine instead. Release builds have these features only when `FLUXMAIL_CLOUD_URL` is set while packaging, as in `FLUXMAIL_CLOUD_URL=https://… task package`. The release workflow takes it from the repository variable of that name. Google and Microsoft accounts sign in through that service, with or without a FluxMail account, using its own web registrations; the ones above serve the other providers, and Google and Microsoft when the service cannot be reached.
 
 <details>
 <summary><b>Where the registration comes from</b></summary>
