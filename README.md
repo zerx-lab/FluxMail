@@ -106,6 +106,23 @@ Export folders or accounts to mbox or Maildir; import mbox, eml or Maildir. Back
 
 The sender's HTML stays intact: no theme painted over the message, wide layouts scale to fit. Light, dark and system themes with accent palettes, native window glass on macOS and Windows 11, frosted menus and notices on phones, English and 简体中文, and every action reachable from the keyboard.
 
+## Everyday mail tasks
+
+Open **Advanced search** or **Mail organizer** beside the search box in the message list. Choose an account to narrow the scope. Batch actions in the organizer affect selected items on the current page.
+
+| When you need to… | What to do |
+|---|---|
+| Find a contract from a particular month | Combine addresses, inclusive dates, body text, filenames, media types and tags in Advanced search. Run once or save a smart folder. Local copy counts, indexed bodies and a warning about older server mail explain the search scope. |
+| Follow up with a supplier | Choose **Edit follow-up** on a message to set a note, deadline and reminder. Review waiting, overdue, deferred and completed items under **Follow-up**. Open the original from any row. Reminders missed while the app was closed are processed at the next launch. |
+| Reduce marketing mail | Review **Subscriptions** by account, sender and list. After confirmation, only verified one-click requests are sent. Web links and requests requiring email are left for individual review. |
+| Free up space | **Storage** offers eligible read mail, protecting starred, pinned, tracked and offline-kept items. Review estimated sizes before moving mail to Trash, with Undo. Clearing the attachment cache is a separate action across all accounts. Originals and offline-kept files stay in place. |
+| File expenses | **Receipts** finds candidates by subject and indexed filename. You can also register any message. Check the original, enter a number, amount and currency, filter by message month and update statuses together. Review totals per currency and repeated numbers. Save the selected rows as CSV on desktop or confirm copying them on a phone. |
+| Avoid duplicate attachments | In Attachment Center, select several files and compare their contents. Pick one per identical group to keep selected. Originals and unverified selections stay intact. Comparison uses only locally readable data. |
+| Repeat a routine | Use **Quick actions** in the message menu to combine read, star, pin and tag changes with archiving or snoozing. Undo is available. Before sending or scheduling, check warnings for empty subjects, possible missing files, common domain typos, many visible recipients and account changes on replies or forwards. |
+| Schedule a meeting | Create a local event linked to its message. Search visible calendars by year, set weekday or alternate-week repeats and limit the occurrence count. Phones offer Agenda and Day. Preview an `.ics` import up to 8 MiB before adding events to a local calendar. Existing UIDs are kept and unsupported events skipped. Desktop can export an event, series or local calendar. Local creation and import send no invitations. |
+
+Follow-ups and receipt records live on this device and move with their message. Permanently deleting the message or removing the account deletes its records. Settings backups exclude these records, original mail and local calendars. Save any receipt lists, messages, files and calendars you need separately before switching devices.
+
 ## Platforms
 
 | Platform | Backend | Status |
