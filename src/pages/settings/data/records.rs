@@ -1,6 +1,6 @@
 //! Moving private notes, receipts and local actions separately from settings.
 
-use fluxmail_proto::{AccountId, RecordArchive, RecordImport, RecordStateCounts};
+use fluxmail_proto::{AccountId, Bytes, RecordArchive, RecordImport, RecordStateCounts};
 use nsh_core::{file_dialog::FileFilter, prelude::*};
 
 use super::Picker;
@@ -59,6 +59,11 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                         ui::button(Variant::Outline, tr("data.records.open"))
                             .disabled(move || picker.blocked())
                             .on_press(move || picker.run(restore(store))),
+                    )
+                    .child(
+                        ui::button(Variant::Outline, tr("data.records.paste.open"))
+                            .disabled(move || picker.blocked())
+                            .on_press(move || picker.run(paste(store))),
                     ),
             )
             .child(picker.feedback()),
@@ -164,25 +169,37 @@ async fn restore(store: Store) -> Result<(), Message> {
         // Keep the selected bytes through confirmation. Never re-open the
         // path afterwards: it may have changed or been a temporary copy.
         let (data, plan) = store.open_record_archive(path).await?;
-        if plan.account.is_none() {
-            return Err(Message::Invalid(nsh_core::t!(
-                "data.records.no_account",
+        review(store, data, plan).await?;
+    }
+    Ok(())
+}
+
+async fn paste(store: Store) -> Result<(), Message> {
+    // Only an explicit paste reads the clipboard, and only once. The user
+    // can copy something else while considering the preview.
+    let (data, plan) = store.pasted_records(clipboard_text().await).await?;
+    review(store, data, plan).await
+}
+
+async fn review(store: Store, data: Bytes, plan: RecordImport) -> Result<(), Message> {
+    if plan.account.is_none() {
+        return Err(Message::Invalid(nsh_core::t!(
+            "data.records.no_account",
+            address = plan.address.to_string()
+        )));
+    }
+    if plan.additions.is_empty()
+        || ui::confirm_text(
+            nsh_core::t!(
+                "data.records.import_title",
                 address = plan.address.to_string()
-            )));
-        }
-        if plan.additions.is_empty()
-            || ui::confirm_text(
-                nsh_core::t!(
-                    "data.records.import_title",
-                    address = plan.address.to_string()
-                ),
-                preview_text(&plan),
-                "data.records.confirm",
-            )
-            .await?
-        {
-            store.import_records(data, plan);
-        }
+            ),
+            preview_text(&plan),
+            "data.records.confirm",
+        )
+        .await?
+    {
+        store.import_records(data, plan);
     }
     Ok(())
 }

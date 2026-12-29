@@ -32,6 +32,7 @@ const GRACE: &str = "grace@example.org";
 const BACK_UP: &str = "role:button[Back up…]";
 const SAVE_RECORDS: &str = "role:button[Export account records…]";
 const LOAD_RECORDS: &str = "role:button[Import records…]";
+const PASTE_RECORDS: &str = "role:button[Paste records…]";
 const RESTORE_FROM: &str = "role:button[Restore from backup…]";
 const RESTORE: &str = "role:button[Restore]";
 const EXPORT: &str = "role:button[Export…]";
@@ -1942,6 +1943,67 @@ fn state_only_transfer_reviews_actions_and_explains_which_reply_reminders_were_s
     wait_for(&mut app, "No records to add");
     assert_eq!(app.screen().dialogs().len(), 1);
     assert_eq!(db.reply_reminders().unwrap().len(), 1);
+}
+
+#[test]
+fn paste_only_imports_the_reviewed_mail_records_and_never_reads_a_replacement() {
+    let dir = tempdir().unwrap();
+    let id = seed_record(dir.path(), false);
+    let mut app = open(dir.path());
+    app.answer_dialogs_myself();
+    let imported = || storage(dir.path()).message_record(id).unwrap().unwrap();
+    for (value, issue) in [
+        (None, "text:/No text was available/"),
+        (
+            Some("Subject,Date,Status".to_owned()),
+            "text:/Paste one complete set/",
+        ),
+        (
+            Some("x".repeat(usize::try_from(fluxmail_proto::RECORD_ARCHIVE_LIMIT).unwrap() + 1)),
+            "text:/The text exceeds 8 MiB/",
+        ),
+    ] {
+        app.set_clipboard(value);
+        app.press(PASTE_RECORDS).unwrap();
+        app.wait_for(issue).unwrap();
+        assert!(app.screen().dialogs().is_empty());
+        assert!(imported().expense.is_none());
+    }
+    let body = r#"{"fluxmail_records":1,"address":"ada@example.org","entries":[{
+        "key":{"rfc_id":"ticket-321@example.org","sender":"travel@example.org","date":1700000000},
+        "folder":["Receipts"],
+        "record":{"task":null,"expense":{"status":"submitted","hundredths":10025,"currency":"CNY","number":"INV-123","note":"Train"}}
+    }]}"#;
+    for (index, answer) in ["Cancel", "Add records"].into_iter().enumerate() {
+        app.set_clipboard(Some(format!("\u{feff}{body}\n")));
+        app.press(PASTE_RECORDS).unwrap();
+        app.wait_until("review the pasted records", TIMEOUT, |screen| {
+            screen.dialogs().len() == index + 1
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        assert!(dialog.title.as_deref().unwrap().contains(ADA));
+        assert!(
+            dialog
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("New receipts · 1")
+        );
+        assert!(imported().expense.is_none());
+        app.set_clipboard(Some(body.replace("INV-123", "DO-NOT-READ")));
+        app.answer_dialog(DialogAnswer::Press(answer.to_owned()))
+            .unwrap();
+        app.wait_until("paste review answered", TIMEOUT, |screen| {
+            screen.enabled(PASTE_RECORDS) == Ok(true)
+        })
+        .unwrap();
+    }
+    wait_for(&mut app, "Records imported · Follow-ups 0 · Receipts 1");
+    assert_eq!(imported().expense.unwrap().number, "INV-123");
+    assert_eq!(imported().task.unwrap().note, "Edited locally");
+    assert!(app.screen().file_requests().is_empty());
+    assert!(app.screen().clipboard().unwrap().contains("DO-NOT-READ"));
 }
 
 #[test]

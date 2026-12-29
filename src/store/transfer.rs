@@ -597,15 +597,39 @@ impl Store {
         path: PathBuf,
     ) -> Result<(Bytes, RecordImport), Message> {
         let data = PickedFile::new(path).read(files::read_records).await??;
+        self.review_records(data, "data.records.invalid").await
+    }
+
+    pub(crate) async fn pasted_records(
+        self,
+        text: String,
+    ) -> Result<(Bytes, RecordImport), Message> {
+        if !u32::try_from(text.len()).is_ok_and(|len| len <= fluxmail_proto::RECORD_ARCHIVE_LIMIT) {
+            return Err(Message::Label("data.records.paste.limit"));
+        }
+        let text = text.trim().trim_start_matches('\u{feff}');
+        if text.is_empty() {
+            return Err(Message::Label("data.records.paste.empty"));
+        }
+        self.review_records(
+            Bytes(text.as_bytes().to_vec()),
+            "data.records.paste.invalid",
+        )
+        .await
+    }
+
+    async fn review_records(
+        self,
+        data: Bytes,
+        invalid: &'static str,
+    ) -> Result<(Bytes, RecordImport), Message> {
         match self
             .query_raw(Query::RecordImportPreview(data.clone()))
             .await
         {
             Ok(Response::RecordImportPreview(preview)) => Ok((data, preview)),
             Ok(_) => Err(Message::MailOperation),
-            Err(error) if error.kind == FailureKind::InvalidInput => {
-                Err(Message::Label("data.records.invalid"))
-            }
+            Err(error) if error.kind == FailureKind::InvalidInput => Err(Message::Label(invalid)),
             Err(error) => Err(describe(&error)),
         }
     }
