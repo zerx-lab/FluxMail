@@ -23,11 +23,13 @@ struct Editor {
 
 impl Editor {
     fn changed(self) -> bool {
-        let now = self
-            .center
-            .store
-            .attachment_filter_scope(self.center.account.get());
+        let now = self.center.preset_scope.get();
         now.is_none() || self.scope.with(|scope| *scope != now)
+    }
+
+    fn finish_save(self) {
+        self.center.preset_source.set(self.scope.get());
+        self.open.set(false);
     }
 
     fn save_error(self) -> Option<&'static str> {
@@ -71,7 +73,7 @@ impl Editor {
         });
         let current = self.center.filters.get_untracked();
         if prior.as_ref() == Some(&current) {
-            self.open.set(false);
+            self.finish_save();
             return;
         }
         self.change(name, prior, Some(current));
@@ -130,7 +132,7 @@ impl Editor {
                 .ok_or("attachment_preset.changed")
                 .and_then(|scope| store.change_attachment_filter(&scope, name, old.as_ref(), new));
             match result {
-                Ok(()) if saving => self.open.set(false),
+                Ok(()) if saving => self.finish_save(),
                 Ok(()) => {}
                 Err(key) => self.error.set(Some(key)),
             }
@@ -166,8 +168,11 @@ impl Editor {
                                 if !disabled()
                                     && let Some(p) = row.get_untracked()
                                 {
-                                    self.center.filters.set(p.filters);
-                                    self.open.set(false);
+                                    batch(|| {
+                                        self.center.filters.set(p.filters);
+                                        self.center.preset_source.set(self.scope.get());
+                                        self.open.set(false);
+                                    });
                                 }
                             }),
                     )
@@ -196,7 +201,7 @@ impl Editor {
 pub(super) fn dialog(center: Center, open: Signal<bool>) -> impl IntoElement {
     ui::defer_form_sync();
     let account = center.account.get_untracked();
-    let scope = stored(center.store.attachment_filter_scope(account));
+    let scope = stored(center.preset_scope.get_untracked());
     let presets = computed(move || {
         scope.with(|scope| {
             scope

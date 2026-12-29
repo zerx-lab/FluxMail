@@ -1,7 +1,7 @@
 //! Device-only attachment filters. The caller must explicitly save the
 //! current controls. Neither search history nor selected files belong here.
 
-use fluxmail_proto::{Account, AccountId, ServerSettings};
+use fluxmail_proto::{Account, AccountId, Endpoint, ServerSettings};
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,17 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
+    fn server(add: &mut impl FnMut(&str), incoming: &Endpoint, username: &str) {
+        add(&incoming.host.to_ascii_lowercase());
+        add(&incoming.port.to_string());
+        add(match incoming.security {
+            fluxmail_proto::Security::Tls => "tls",
+            fluxmail_proto::Security::StartTls => "starttls",
+            fluxmail_proto::Security::Plain => "plain",
+        });
+        add(username);
+    }
+
     fn mailbox(account: &Account) -> Self {
         // An application data restore can reuse a numeric id. A delegated
         // mailbox can also change under the same sign-in. No credentials or
@@ -44,13 +55,11 @@ impl Scope {
             }
             Some(ServerSettings::Imap(s)) => {
                 add("imap");
-                add(&s.incoming.host.to_ascii_lowercase());
-                add(&s.username);
+                Self::server(&mut add, &s.incoming, &s.username);
             }
             Some(ServerSettings::Pop3(s)) => {
                 add("pop3");
-                add(&s.incoming.host.to_ascii_lowercase());
-                add(&s.username);
+                Self::server(&mut add, &s.incoming, &s.username);
             }
             Some(ServerSettings::Gmail(_)) => add("gmail"),
             None => {}
@@ -192,6 +201,33 @@ mod tests {
             })),
             sync_interval_secs: None,
         }
+    }
+
+    #[test]
+    fn the_same_host_can_serve_different_mail_at_another_port_or_transport() {
+        use fluxmail_proto::{ImapSettings, Security};
+
+        let account = |port, security| {
+            let incoming = Endpoint {
+                host: "imap.example.org".into(),
+                port,
+                security,
+            };
+            Account {
+                settings: Some(ServerSettings::Imap(ImapSettings {
+                    outgoing: incoming.clone(),
+                    incoming,
+                    username: "team".into(),
+                    auth: Auth::Password,
+                    sieve: None,
+                })),
+                ..mailbox("shared")
+            }
+        };
+        let owner = Scope::mailbox(&account(993, Security::Tls));
+        assert!(owner.present(&[account(993, Security::Tls)]));
+        assert!(!owner.present(&[account(1993, Security::Tls)]));
+        assert!(!owner.present(&[account(993, Security::StartTls)]));
     }
 
     #[test]

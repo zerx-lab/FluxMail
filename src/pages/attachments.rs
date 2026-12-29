@@ -23,7 +23,7 @@ use crate::{
     i18n::tr,
     nav::{AddStep, Nav, Tab, ensure_nav},
     pages::records::{Kind as RecordKind, Records},
-    store::{Store, use_store},
+    store::{Store, attachment_filters::Scope as FilterScope, use_store},
     ui::{
         self,
         attachments::{self as styled, Action, Cursor, Filters, Note, Place, Rows, Status},
@@ -122,6 +122,8 @@ struct Center {
     nav: Nav,
     display: Signal<Display>,
     filters: Signal<Filters>,
+    preset_scope: Memo<Option<FilterScope>>,
+    preset_source: Signal<Option<FilterScope>>,
     unresolved: Signal<u32>,
     refresh: Signal<u64>,
     dirty: Signal<bool>,
@@ -431,6 +433,13 @@ fn center(
     let picker = target.is_some();
     // Choosing the same saved period after midnight must resolve it again.
     let filters = signal_with(Filters::default(), SignalEquals::Never);
+    let advanced_open = signal(false);
+    let presets_open = signal(false);
+    let preset_scope = computed(move || store.attachment_filter_scope(account.get()));
+    let preset_source = signal(None::<FilterScope>);
+    let wrong_scope = computed(move || {
+        preset_source.with(|origin| origin.is_some() && preset_scope.with(|now| now != origin))
+    });
     let display = signal_with(Display::default(), SignalEquals::Never);
     let actions = AttachmentActions::new();
     let refresh = signal(0_u64);
@@ -442,6 +451,8 @@ fn center(
         nav,
         display,
         filters,
+        preset_scope,
+        preset_source,
         actions,
         transfer: Transfer::new(target),
         retention: retention::Retention::new(store, display),
@@ -467,7 +478,29 @@ fn center(
         let members = selected.map_or_else(|| store.account_ids(), |id| vec![id]);
         (selected, members)
     });
+    // Manual searches can be compared across accounts. A saved set of
+    // terms (also while editing it) belongs to just the chosen scope.
+    effect(move || {
+        if wrong_scope.get() {
+            batch(|| {
+                advanced_open.set(false);
+                presets_open.set(false);
+                filters.set(Filters::default());
+                preset_source.set(None);
+                display.set(Display::default());
+                center.pending.set(None);
+                center.transfer.cancel();
+                center.retention.dismiss();
+            });
+        } else if preset_source.with(Option::is_some) && filters.with(|f| *f == Filters::default())
+        {
+            preset_source.set(None);
+        }
+    });
     let question = computed(move || {
+        if wrong_scope.get() {
+            return Err("attachment_preset.changed");
+        }
         // A manual refresh can cross a local calendar boundary.
         refresh.with(|_| ());
         scope.with(|(account, accounts)| {
@@ -483,8 +516,6 @@ fn center(
             center.comparing.set(false);
         }
     });
-    let advanced_open = signal(false);
-    let presets_open = signal(false);
     let active = computed(move || {
         visible()
             && !advanced_open.get()

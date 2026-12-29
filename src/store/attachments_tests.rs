@@ -486,6 +486,24 @@ fn Fixture() -> impl IntoElement {
     on_host_event("other-account", move |_| {
         nav.select_attachment_account(Some(AccountId::new(2)));
     });
+    on_host_event("replace-source", move |_| {
+        let mut account = store
+            .accounts()
+            .into_iter()
+            .find(|a| a.id == ACCOUNT)
+            .unwrap();
+        account.settings = Some(ServerSettings::Graph(fluxmail_proto::GraphSettings {
+            mailbox: Some(EmailAddress::parse("delegated@example.org").unwrap()),
+        }));
+        store.apply(Event::AccountUpdated(account));
+    });
+    on_host_event("forget-source", move |_| {
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.messages.retain(|(message, _)| *message != 1);
+            catalog.revision += 1;
+        });
+        store.apply(Event::AccountRemoved { id: ACCOUNT });
+    });
     on_host_event("shared-cache", move |_| {
         store.apply(Event::AccountAdded(Account {
             id: AccountId::new(2),
@@ -1010,6 +1028,45 @@ fn passes_over_all_pages_start_again_when_mail_arrives_between_them() {
     app.press("id:attachment-save-selected").unwrap();
     app.wait_for("Saved 62 attachments").unwrap();
     assert_eq!(names(output.path()).len(), 62);
+}
+
+#[test]
+fn an_applied_attachment_preset_and_its_open_editor_leave_with_the_source() {
+    for action in ["other-account", "forget-source", "replace-source"] {
+        let mut app = center(&[(1, &["quote.txt", "price.txt"]), (2, &["other.txt"])]).unwrap();
+        send(&mut app, "shared-cache").unwrap();
+        app.wait_for_gone(&preview("other.txt"), GONE).unwrap();
+        app.type_text("id:attachment-search", "quote from:buyer")
+            .unwrap();
+        app.wait_for_gone(&preview("price.txt"), GONE).unwrap();
+        app.press("id:attachment-presets").unwrap();
+        app.wait_for("label:Filter name").unwrap();
+        app.type_text("label:Filter name", "Private").unwrap();
+        app.press("id:attachment-preset-save").unwrap();
+        app.wait_for_gone("id:attachment-preset-save", GONE)
+            .unwrap();
+        app.clear("id:attachment-search").unwrap();
+        app.wait_for(&preview("price.txt")).unwrap();
+        app.press("id:attachment-presets").unwrap();
+        let apply = "role:button[Apply “Private”]";
+        app.wait_for(apply).unwrap();
+        app.press(apply).unwrap();
+        app.wait_for_gone(&preview("price.txt"), GONE).unwrap();
+        app.press("id:attachment-filters").unwrap();
+        app.wait_for("id:attachment-filter-apply").unwrap();
+        send(&mut app, action).unwrap();
+        app.wait_for_gone("id:attachment-filter-apply", GONE)
+            .unwrap();
+        app.wait_for(&preview(if action == "replace-source" {
+            "price.txt"
+        } else {
+            "other.txt"
+        }))
+        .unwrap();
+        app.press("id:attachment-presets").unwrap();
+        app.wait_for("id:attachment-preset-save").unwrap();
+        assert!(!app.screen().matches(apply).unwrap());
+    }
 }
 
 #[test]
