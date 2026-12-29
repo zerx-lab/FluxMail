@@ -112,6 +112,7 @@ Open **Advanced search** or **Mail organizer** beside the search box in the mess
 
 | When you need to… | What to do |
 |---|---|
+| Check why older mail is missing | Open **Local mail and sync history** in Settings → Accounts. Check the account’s last successful sync, stored originals and indexed bodies. For each folder with older mail on the server, load up to 50 more messages at a time. |
 | Find a contract from a particular month | Combine addresses, inclusive dates, body text, filenames, media types and tags in Advanced search. Run once or save a smart folder. Local copy counts, indexed bodies and a warning about older server mail explain the search scope. |
 | Follow up with a supplier | Choose **Edit follow-up** on a message to set a note, deadline and reminder. Review waiting, overdue, deferred and completed items under **Follow-up**. Open the original from any row. Reminders missed while the app was closed are processed at the next launch. |
 | Reduce marketing mail | Review **Subscriptions** by account, sender and list. After confirmation, only verified one-click requests are sent. Web links and requests requiring email are left for individual review. |

@@ -29,6 +29,34 @@ fn version_one(path: &Path) {
     connection.pragma_update(None, "user_version", 1).unwrap();
 }
 
+#[test]
+fn mail_sync_time_survives_reopening_and_clears_when_reconfiguring_the_account() {
+    use fluxmail_proto::SearchScope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    version_one(&path);
+    let id = AccountId::new(1);
+    let scope = SearchScope::Account(id);
+    let mut db = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    assert_eq!(db.local_mail_coverage(scope).unwrap().last_sync, None);
+    db.record_mail_sync(id, 1_800_000_000).unwrap();
+    drop(db);
+    let mut db = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    assert_eq!(
+        db.local_mail_coverage(scope).unwrap().last_sync,
+        Some(1_800_000_000)
+    );
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::All).unwrap().last_sync,
+        None
+    );
+    db.set_account_settings(id, &imap_settings())
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.local_mail_coverage(scope).unwrap().last_sync, None);
+}
+
 fn user_version_of(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()

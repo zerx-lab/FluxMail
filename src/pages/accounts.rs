@@ -5,6 +5,7 @@
 //! the engine's events arrive, never when a button is pressed.
 
 mod card_dav;
+mod coverage;
 mod dkim;
 pub(super) mod guard;
 mod identities;
@@ -280,6 +281,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
     let tool = signal(None::<Tool>);
     let servers = signal(false);
     let card_dav = signal(false);
+    let history = signal(false);
     let service = move || {
         account.with(|a| match a.settings {
             Some(ServerSettings::Imap(_)) => nsh_core::t!("accounts.service.imap"),
@@ -330,7 +332,16 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                         Some(ui::note(move || message.text()))
                     }))
                     .child(recovery(store, id, move || servers.set(true)))
-                    .child(sign_in_again(store, id)),
+                    .child(sign_in_again(store, id))
+                    .child(
+                        ui::sized_icon_label_button(
+                            Variant::Ghost,
+                            ui::ButtonSize::Sm,
+                            Icon::Layers,
+                            tr("accounts.history.title"),
+                        )
+                        .on_press(move || history.set(true)),
+                    ),
             ))
             .child(ui::accounts::property(
                 "accounts.interval",
@@ -379,6 +390,9 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                     .child(remove_button(store, account)),
             )
             .child(tool_host(store, account, tool))
+            .child(when(history, move || {
+                coverage::dialog(store, account, move || history.set(false))
+            }))
             .child(when(servers, move || {
                 server_settings_dialog(store, account, move || servers.set(false))
             }))
@@ -438,6 +452,7 @@ enum AccountDialog {
     Servers,
     Identities,
     CardDav,
+    History,
 }
 
 /// The added accounts (phones and tablets), a card each, or what to do when
@@ -489,6 +504,11 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
             |account: &Account| account.id,
             move |account, _| card_dav::card_dav_dialog(store, account, close),
         ))
+        .child(each(
+            move || account_for(AccountDialog::History),
+            |account: &Account| account.id,
+            move |account, _| coverage::dialog(store, account, close),
+        ))
 }
 
 /// One account's card: who it is and where its sync stands, then a row per
@@ -515,6 +535,17 @@ fn account_card(
             }))
             .child(ui::row_divider())
             .child(sync_interval_menu(store, account, interval))
+            .child(ui::row_divider())
+            .child(
+                ui::nav_row(Icon::Layers, tr("accounts.history.title"))
+                    .accessibility_label(move || {
+                        Some(SharedString::from(nsh_core::t!(
+                            "accounts.history.open",
+                            address = account.with(|a| a.address.to_string())
+                        )))
+                    })
+                    .on_press(move || open(AccountDialog::History)),
+            )
             .child(ui::row_divider())
             .child(receipt_row(store, account))
             .child(ui::row_divider())

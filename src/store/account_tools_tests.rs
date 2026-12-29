@@ -50,6 +50,8 @@ struct Server {
     refuses_to: Cell<Option<&'static str>>,
     /// Has not told its folders yet.
     folderless: Cell<bool>,
+    /// Only Team still has server history.
+    more_history: Cell<bool>,
     /// Fails to list whom to share with.
     nameless: Cell<bool>,
     /// Lists nobody to share with.
@@ -224,7 +226,7 @@ impl Server {
             subscribed: true,
             selectable: true,
             color: None,
-            has_older: false,
+            has_older: self.more_history.get() && id == 2,
             shared: false,
             rights: None,
         })
@@ -326,6 +328,16 @@ impl Server {
             Query::SenderPolicies => Response::SenderPolicies(Default::default()),
             Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
             Query::Keys => Response::Keys(Vec::new()),
+            Query::LocalMailCoverage(fluxmail_proto::SearchScope::Account(ACCOUNT)) => {
+                Response::LocalMailCoverage(fluxmail_proto::LocalMailCoverage {
+                    last_sync: Some(1_800_000_000),
+                    messages: if self.more_history.get() { 7 } else { 57 },
+                    originals: 2,
+                    indexed: 4,
+                    incomplete_folders: u64::from(self.more_history.get()),
+                    ..Default::default()
+                })
+            }
             Query::LocalMailCoverage(_) => Response::LocalMailCoverage(Default::default()),
             Query::ServerSettings { .. } => Response::ServerSettings(vec![imap(Auth::Password)]),
             Query::Identities => Response::Identities(vec![Identity {
@@ -490,6 +502,14 @@ impl Server {
                     _ => format!("configure mailbox {mailbox:?} secret {secret:?}"),
                 });
                 self.update(|account| account.settings = Some(settings));
+            }
+            Command::FetchOlder { mailbox, count } => {
+                log(format!("history {} {count}", mailbox.get()));
+                self.more_history.set(false);
+                self.publish(&Event::MailboxesChanged {
+                    account: ACCOUNT,
+                    mailboxes: self.mailboxes(),
+                });
             }
             Command::RemoveAccount { id } => {
                 log("remove account".to_owned());
@@ -871,6 +891,13 @@ fn NamelessServer() -> impl IntoElement {
 }
 
 #[component]
+fn HistoryServer() -> impl IntoElement {
+    server().more_history.set(true);
+    server().add(Some(imap(Auth::Password)));
+    app()
+}
+
+#[component]
 fn FolderlessServer() -> impl IntoElement {
     server().folderless.set(true);
     server().add(Some(imap(Auth::Password)));
@@ -937,6 +964,36 @@ fn absent(app: &mut Headless, selector: &str) -> Outcome {
 fn retype(app: &mut Headless, field: &str, text: &str) -> Outcome {
     app.clear(field)?;
     app.type_text(field, text)
+}
+
+#[test]
+fn local_counts_and_older_mail_follow_the_chosen_folder() -> Outcome {
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<HistoryServer>(), desktop);
+        let open = if desktop {
+            "role:button[Local mail and sync history]"
+        } else {
+            "role:button[Local mail and sync history for ann@example.net]"
+        };
+        app.wait_for(open)?;
+        app.press(open)?;
+        app.wait_for("text:/Last successful sync/")?;
+        app.wait_for("text:/Local copies in this scope: 7/")?;
+        let fetch = "role:button[Load up to 50 older messages from Team]";
+        app.wait_for(fetch)?;
+        absent(
+            &mut app,
+            "role:button[Load up to 50 older messages from Inbox]",
+        )?;
+        app.press(fetch)?;
+        app.wait_for("text:/Local copies in this scope: 57/")?;
+        app.wait_for_gone(fetch, GONE)?;
+        app.wait_for("text:/No folders reported older mail/")?;
+        app.press_key("escape")?;
+        app.wait_for_gone("text:/Last successful sync/", GONE)?;
+        logged(&mut app, "history 2 50")?;
+    }
+    Ok(())
 }
 
 #[test]
