@@ -62,7 +62,7 @@ struct Center {
     chosen: Signal<HashSet<MessageId>>,
     scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
-    cache: Signal<AttachmentCache>,
+    cache: Signal<Option<(Option<AccountId>, AttachmentCache)>>,
     feedback: Signal<HashMap<MessageId, (String, bool)>>,
     summary: Signal<String>,
     issue: Signal<Option<Message>>,
@@ -100,7 +100,7 @@ impl Center {
             chosen: signal(HashSet::new()),
             scheduling: signal(None),
             task_undo: signal(Rc::new(Vec::new())),
-            cache: signal(AttachmentCache::default()),
+            cache: signal(None),
             feedback: signal(HashMap::new()),
             summary: signal(String::new()),
             issue: signal(None),
@@ -126,6 +126,14 @@ impl Center {
             after: self.cursors.with(|stack| stack.last().copied()),
             limit: PAGE,
         }
+    }
+
+    fn cache_for_selection(self) -> Option<AttachmentCache> {
+        let account = self.account.get();
+        self.cache
+            .get()
+            .filter(|(scope, _)| *scope == account)
+            .map(|(_, value)| value)
     }
 
     fn grouped(self) -> bool {
@@ -311,16 +319,15 @@ fn panel(state: Center) -> impl IntoElement {
         move |(query, _, _, _), _| async move {
             let storage = matches!(query.view, OrganizerView::Cleanup(_));
             let grouped = query.view.groups_subscriptions();
+            let account = query.account;
             let page = store.organizer_page(query).await?;
             let cache = if storage {
-                Some(store.attachment_cache().await?)
+                Some((account, store.attachment_cache(account).await?))
             } else {
                 None
             };
             batch(|| {
-                if let Some(cache) = cache {
-                    state.cache.set(cache);
-                }
+                state.cache.set(cache);
                 state.chosen.update(|ids| {
                     ids.retain(|id| {
                         page.items
@@ -675,12 +682,21 @@ fn cache_bar(state: Center) -> impl IntoElement {
         .items_center()
         .gap_2()
         .child(view().flex_1().min_w(px(0.0)).child(ui::caption(move || {
-            let cache = state.cache.get();
-            nsh_core::t!(
-                "organizer.cache",
-                clear = format_file_size(cache.evictable),
-                kept = format_file_size(cache.pinned)
-            )
+            let Some(cache) = state.cache_for_selection() else {
+                return nsh_core::t!("organizer.cache.scope.loading");
+            };
+            let clear = format_file_size(cache.evictable);
+            let kept = format_file_size(cache.pinned);
+            if let Some(account) = state.account.get() {
+                nsh_core::t!(
+                    "organizer.cache.scope.single",
+                    address = state.store.folder_account_address(account),
+                    clear = clear,
+                    kept = kept
+                )
+            } else {
+                nsh_core::t!("organizer.cache", clear = clear, kept = kept)
+            }
         })))
         .child(
             ui::sized_button(
@@ -688,7 +704,12 @@ fn cache_bar(state: Center) -> impl IntoElement {
                 ButtonSize::Sm,
                 tr("organizer.cache.clear"),
             )
-            .disabled(move || state.busy.get() || state.cache.get().evictable == 0)
+            .disabled(move || {
+                state.busy.get()
+                    || state
+                        .cache_for_selection()
+                        .is_none_or(|cache| cache.evictable == 0)
+            })
             .on_press(move || actions::clear_cache(state)),
         )
 }

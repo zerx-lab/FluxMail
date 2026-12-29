@@ -50,21 +50,43 @@ pub(super) fn clear_cache(state: Center) {
     if state.busy.get_untracked() {
         return;
     }
-    let size = format_file_size(state.cache.get_untracked().evictable);
+    let Some(expected) = untracked(|| state.cache_for_selection()).filter(|c| c.evictable > 0)
+    else {
+        return;
+    };
+    let account = state.account.get_untracked();
+    let size = format_file_size(expected.evictable);
+    let detail = if let Some(id) = account {
+        let address = untracked(|| state.store.folder_account_address(id));
+        if address.is_empty() {
+            state.issue.set(Some(Message::NotFound));
+            return;
+        }
+        nsh_core::t!("organizer.cache.scope.detail", address = address)
+    } else {
+        nsh_core::t!("organizer.cache.detail")
+    };
     state.start();
     state.store.run_operation(async move {
         let result = async {
             if !ui::confirm_destructive_text(
                 nsh_core::t!("organizer.cache.title", size = size),
-                nsh_core::t!("organizer.cache.detail"),
+                detail,
                 "organizer.cache.confirm",
             )
             .await?
                 || state.stopped()
+                || state.account.get_untracked() != account
             {
                 return Ok(false);
             }
-            state.store.clear_attachment_cache().await?;
+            if let Err(error) = state.store.clear_attachment_cache(account, expected).await {
+                if state.owner.is_live() {
+                    state.cache.set(None);
+                    state.refresh();
+                }
+                return Err(error);
+            }
             if state.owner.is_live() {
                 state.summary.set(nsh_core::t!("organizer.cache.done"));
             }

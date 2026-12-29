@@ -186,6 +186,79 @@ fn previous_one_click_requests_are_skipped_on_restart_but_can_still_be_reviewed(
 }
 
 #[test]
+fn clearing_one_accounts_cache_rechecks_usage_without_touching_another_mailbox() {
+    const CLEAR: &str = "role:button[Clear cache…]";
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (work, personal, item) = {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let mut add = |address, subject, amount| {
+            let owner = account(&mut db, address, false);
+            let inbox = mailbox(&mut db, owner, "INBOX", MailboxRole::Inbox);
+            let id = db
+                .insert_messages(inbox, vec![message(1, subject)])
+                .unwrap()
+                .added
+                .first()
+                .unwrap()
+                .id;
+            db.set_message_part(id, &fluxmail_proto::PartId("1".into()), vec![1; amount])
+                .unwrap();
+            (owner, id)
+        };
+        let (work, item) = add("work@example.org", "Quarterly totals", 45);
+        let (personal, _) = add("home@example.org", "Travel plans", 160);
+        (work, personal, item)
+    };
+    let mut app = desktop(dir.path());
+    app.wait_for("role:button[work@example.org]").unwrap();
+    app.press("role:button[work@example.org]").unwrap();
+    expect_message(&mut app, "Quarterly totals").unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Storage]").unwrap();
+    app.wait_for("text:/work@example.org · 45 B temporary/")
+        .unwrap();
+    app.answer_dialogs_myself();
+    app.press(CLEAR).unwrap();
+    app.wait_until("review account cache", GONE, |s| !s.dialogs().is_empty())
+        .unwrap();
+    let detail = app.pending_dialog().unwrap().message.clone().unwrap();
+    assert!(detail.contains("work@example.org") && !detail.contains("home@example.org"));
+    let mut db = SqliteStorage::open(&path).unwrap();
+    db.set_message_part(item, &fluxmail_proto::PartId("2".into()), vec![2; 15])
+        .unwrap();
+    let confirm = || DialogAnswer::Press("Clear temporary cache".into());
+    app.answer_dialog(confirm()).unwrap();
+    app.wait_for("text:/Cache usage changed/").unwrap();
+    app.wait_for("text:/work@example.org · 60 B temporary/")
+        .unwrap();
+    assert_eq!(db.attachment_cache().unwrap().evictable, 220);
+    app.press(CLEAR).unwrap();
+    app.wait_until("second review", GONE, |s| !s.dialogs().is_empty())
+        .unwrap();
+    app.answer_dialog(confirm()).unwrap();
+    app.wait_for("text:/work@example.org · 0 B temporary/")
+        .unwrap();
+    assert_eq!(db.attachment_cache_for(Some(work)).unwrap().evictable, 0);
+    assert_eq!(
+        db.attachment_cache_for(Some(personal)).unwrap().evictable,
+        160
+    );
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[All accounts]").unwrap();
+    app.wait_for("text:/All accounts · 160 B temporary/")
+        .unwrap();
+    app.press(CLEAR).unwrap();
+    app.wait_until("review all accounts", GONE, |s| !s.dialogs().is_empty())
+        .unwrap();
+    let detail = app.pending_dialog().unwrap().message.clone().unwrap();
+    assert!(detail.contains("across all accounts"));
+    app.answer_dialog(DialogAnswer::Press("Cancel".into()))
+        .unwrap();
+    assert_eq!(db.attachment_cache().unwrap().evictable, 160);
+}
+
+#[test]
 fn clearing_cache_preserves_the_mail_and_a_cancelled_move_keeps_selection() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");

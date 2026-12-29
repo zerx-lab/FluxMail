@@ -2,8 +2,8 @@
 
 use super::{Message, Store};
 use fluxmail_proto::{
-    AttachmentCache, Command, LocalMailCoverage, MessageId, MessageRecord, OrganizerPage,
-    OrganizerQuery, Query, Response, SearchScope,
+    AccountId, AttachmentCache, Command, LocalMailCoverage, MessageId, MessageRecord,
+    OrganizerPage, OrganizerQuery, Query, Response, SearchScope,
 };
 use nsh_core::{
     notifications::{Notification, NotificationPermission},
@@ -65,14 +65,28 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn attachment_cache(self) -> Result<AttachmentCache, Message> {
-        match self.request(Query::AttachmentCache).await? {
-            Response::AttachmentCache(state) => Ok(state),
+    pub(crate) async fn attachment_cache(
+        self,
+        account: Option<AccountId>,
+    ) -> Result<AttachmentCache, Message> {
+        let query = account.map_or(Query::AttachmentCache, Query::AccountAttachmentCache);
+        match (account, self.request(query).await?) {
+            (None, Response::AttachmentCache(state))
+            | (Some(_), Response::AccountAttachmentCache(state)) => Ok(state),
             _ => Err(Message::MailOperation),
         }
     }
 
-    pub(crate) async fn clear_attachment_cache(self) -> Result<(), Message> {
-        self.send(Command::ClearAttachmentCache).await
+    pub(crate) async fn clear_attachment_cache(
+        self,
+        account: Option<AccountId>,
+        expected: AttachmentCache,
+    ) -> Result<(), Message> {
+        self.send(Command::ClearAttachmentCacheChecked { account, expected })
+            .await
+            .map_err(|error| match error {
+                Message::Conflict => Message::Label("organizer.cache.scope.changed"),
+                other => other,
+            })
     }
 }
