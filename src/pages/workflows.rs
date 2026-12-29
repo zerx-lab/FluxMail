@@ -119,6 +119,7 @@ fn finish_label(end: WorkflowEnd) -> &'static str {
         WorkflowEnd::Tomorrow => "workflow.defer",
         WorkflowEnd::NextWeek => "workflow.week",
         WorkflowEnd::Archive => "mail.reader.archive",
+        WorkflowEnd::Folder => "workflow.folder.move",
     }
 }
 
@@ -136,10 +137,14 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
     let pin = signal(original.pin);
     let tag = signal(original.tag);
     let end = signal(original.end);
+    let folder = signal(original.folder.clone());
+    let choosing = signal(false);
     let error = signal(None::<&'static str>);
     let busy = signal(false);
     let close = move || {
-        if !busy.get_untracked() {
+        if choosing.get_untracked() {
+            choosing.set(false);
+        } else if !busy.get_untracked() {
             editor.0.try_set(None);
         }
     };
@@ -152,6 +157,11 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
             pin: pin.get_untracked(),
             tag: tag.get_untracked(),
             end: end.get_untracked(),
+            folder: if end.get_untracked() == WorkflowEnd::Folder {
+                folder.get_untracked()
+            } else {
+                None
+            },
         };
         let mut all = prefs.workflows();
         let invalid =
@@ -164,6 +174,10 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
                 Some("workflow.no_steps")
             } else if flow.tag.is_some_and(|id| store.tag(id).is_none()) {
                 Some("workflow.missing_tag")
+            } else if flow.end == WorkflowEnd::Folder && flow.folder.is_none() {
+                Some("workflow.folder.required")
+            } else if flow.end == WorkflowEnd::Folder && flow.destination(store).is_none() {
+                Some("workflow.folder.missing")
             } else if all.iter().chain(presets().iter()).any(|other| {
                 *other != base && other.name.to_lowercase() == flow.name.to_lowercase()
             }) {
@@ -255,12 +269,16 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
             WorkflowEnd::Tomorrow,
             WorkflowEnd::NextWeek,
             WorkflowEnd::Archive,
+            WorkflowEnd::Folder,
         ]
         .map(|option| {
             ui::check_menu_item(
                 tr(finish_label(option)),
                 move || end.get() == option,
-                move || end.set(option),
+                move || {
+                    end.set(option);
+                    error.set(None);
+                },
             )
         }),
     );
@@ -305,7 +323,36 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
                         .child(ui::caption(tr("mail.smart.tag")))
                         .child(tag_menu)
                         .child(ui::caption(tr("workflow.end")))
-                        .child(destination),
+                        .child(destination)
+                        .child(when(
+                            move || end.get() == WorkflowEnd::Folder,
+                            move || {
+                                view()
+                                    .gap_2()
+                                    .child(ui::note(tr("workflow.folder.hint")))
+                                    .child(dynamic(move || {
+                                        let chosen = folder.get()?;
+                                        Some(match chosen.current(store) {
+                                            Some(mailbox) => ui::caption(move || {
+                                                nsh_core::t!(
+                                                    "workflow.folder.chosen",
+                                                    name =
+                                                        crate::nav::folder_display_name(&mailbox),
+                                                    account = chosen.address.clone()
+                                                )
+                                            })
+                                            .into_element(),
+                                            None => ui::inline_error(tr("workflow.folder.missing"))
+                                                .into_element(),
+                                        })
+                                    }))
+                                    .child(
+                                        ui::button(Variant::Outline, tr("workflow.folder.choose"))
+                                            .disabled(busy)
+                                            .on_press(move || choosing.set(true)),
+                                    )
+                            },
+                        )),
                 ),
         )
         .child(dynamic(move || {
@@ -340,7 +387,39 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
                         .disabled(busy)
                         .on_press(save),
                 ),
-        ));
+        ))
+        .child(when(choosing, move || {
+            ui::palette(
+                tr("workflow.folder.choose"),
+                tr("mail.reader.find_folder"),
+                tr("mail.reader.no_folders"),
+                move || {
+                    let selected = folder.get();
+                    store
+                        .workflow_folders()
+                        .into_iter()
+                        .map(|(target, label)| ui::PaletteItem {
+                            id: target.id.get().to_string(),
+                            label,
+                            checked: selected.as_ref() == Some(&target),
+                            group: target.address,
+                            shortcut: None,
+                        })
+                        .collect()
+                },
+                move |id| {
+                    let target = store
+                        .workflow_folders()
+                        .into_iter()
+                        .find(|(target, _)| target.id.get().to_string() == id)
+                        .map(|(target, _)| target);
+                    error.set(target.is_none().then_some("workflow.folder.missing"));
+                    folder.set(target);
+                    choosing.set(false);
+                },
+                move || choosing.set(false),
+            )
+        }));
     ui::modal(
         tr(title),
         ui::DIALOG_WIDTH,
