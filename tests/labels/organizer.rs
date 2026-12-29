@@ -535,6 +535,50 @@ fn a_message_becomes_a_private_local_event_with_a_link_back() {
 }
 
 #[test]
+fn missed_reply_reminder_opens_the_sent_message_and_does_not_repeat_after_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let id = {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        let sent = mailbox(&mut db, who, "Sent", MailboxRole::Sent);
+        let id = db
+            .insert_messages(sent, vec![message(1, "Proposal")])
+            .unwrap()
+            .added
+            .first()
+            .unwrap()
+            .id;
+        db.put_reply_reminder(&fluxmail_proto::ReplyReminder {
+            message: id,
+            account: who,
+            due: 1000,
+            fired: false,
+        })
+        .unwrap();
+        id
+    };
+    let body = "Your sent message is still waiting for a reply.";
+    let mut app = desktop(dir.path());
+    app.wait_for(body).unwrap();
+    app.press("role:button[Open message]").unwrap();
+    app.wait_for("text:Body of Proposal.").unwrap();
+    drop(app);
+    let reminders = SqliteStorage::open(&path)
+        .unwrap()
+        .reply_reminders()
+        .unwrap();
+    assert_eq!(reminders.len(), 1);
+    let reminder = reminders.first().unwrap();
+    assert_eq!(reminder.message, id);
+    assert!(reminder.fired);
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    assert!(!app.shows(body));
+}
+
+#[test]
 fn missed_task_reminder_opens_the_message_and_does_not_repeat_after_restart() {
     use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();

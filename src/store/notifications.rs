@@ -34,7 +34,7 @@ pub(crate) struct Notice {
     pub(crate) subject: Option<SharedString>,
     pub(crate) message: Message,
     pub(crate) sync_account: Option<AccountId>,
-    pub(crate) task: Option<MessageId>,
+    pub(crate) task: Option<FollowUpNotice>,
     pub(crate) calendar: Option<CalendarNotice>,
     /// A sync the app started by itself failed: answers go before it.
     background_sync: bool,
@@ -46,6 +46,23 @@ pub(crate) struct Notice {
 pub(crate) struct CalendarNotice {
     pub(crate) token: String,
     pub(crate) end: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FollowUpNotice {
+    pub(crate) message: MessageId,
+    pub(super) at: i64,
+    pub(super) reply: bool,
+}
+
+impl FollowUpNotice {
+    pub(super) fn labels(self) -> (&'static str, &'static str) {
+        if self.reply {
+            ("organizer.reply.alarm", "organizer.reply.due_now")
+        } else {
+            ("organizer.task.alarm", "organizer.task.due_now")
+        }
+    }
 }
 
 /// One message moved: where from, where to, and the junk marks it had when
@@ -209,15 +226,33 @@ impl Notifications {
         }
     }
 
-    pub(super) fn task(self, id: MessageId, subject: String) {
+    pub(super) fn task(self, item: FollowUpNotice, subject: Option<&str>) {
+        let (title, body) = item.labels();
         self.enqueue_answer(Notice {
-            task: Some(id),
+            task: Some(item),
             ..self.notice(
-                "organizer.task.alarm",
-                Some(subject.chars().take(160).collect::<String>().into()),
-                Message::Label("organizer.task.due_now"),
+                title,
+                subject.map(|text| text.chars().take(160).collect::<String>().into()),
+                Message::Label(body),
             )
         });
+    }
+
+    pub(super) fn has_follow_up(self, item: FollowUpNotice) -> bool {
+        self.queue
+            .with_untracked(|queue| queue.iter().any(|notice| notice.task == Some(item)))
+    }
+
+    pub(super) fn clear_follow_ups(self, gone: impl Fn(FollowUpNotice) -> bool) {
+        let remove = |notice: &Rc<Notice>| notice.task.is_some_and(&gone);
+        if self.queue.with_untracked(|queue| queue.iter().any(remove)) {
+            self.queue
+                .update(|queue| queue.retain(|notice| !remove(notice)));
+        }
+    }
+
+    pub(super) fn dismiss_follow_up(self, message: MessageId, at: i64) {
+        self.clear_follow_ups(|item| item.message == message && item.at == at);
     }
 
     pub(super) fn calendar(

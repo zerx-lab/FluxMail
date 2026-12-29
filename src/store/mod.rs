@@ -954,17 +954,10 @@ impl Store {
                 self.mail_changed();
             }),
             Event::FollowUpNeeded { .. }
+            | Event::TaskReminder { .. }
             | Event::MessageRecordChanged { .. }
             | Event::MessageRecordsImported { .. }
             | Event::UnsubscribeRequested { .. } => self.mail_changed(),
-            Event::TaskReminder {
-                message,
-                subject,
-                at,
-            } => {
-                self.mail_changed();
-                self.task_reminder(message, subject, at);
-            }
             Event::AttachmentCacheCleared { .. } => {
                 self.invalidate_attachment_results();
                 self.mail_changed();

@@ -68,6 +68,8 @@
   "organizer.task.after_due": "提醒时间不能晚于截止日期。",
   "organizer.task.past": "请选择将来的提醒时间。",
   "organizer.task.due_now": "你有一封邮件需要跟进。",
+  "organizer.reply.alarm": "回复提醒",
+  "organizer.reply.due_now": "你发出的邮件还没收到回复。",
   "attachments.organize": "整理所选附件",
   "attachments.compare": "比较文件内容",
   "attachments.compare.changed": "所选附件已变化，请重新选择后再比较。",

@@ -124,7 +124,7 @@ pub(crate) fn notification_layer(
                                         .text_sm()
                                         .text_color(move || theme().muted_foreground),
                                 )
-                                .child(notice.task.map(|message| {
+                                .child(notice.task.map(|task| {
                                     let nav = ensure_nav();
                                     sized_button(
                                         Variant::Outline,
@@ -133,7 +133,7 @@ pub(crate) fn notification_layer(
                                     )
                                     .on_press(move || {
                                         dismiss();
-                                        nav.open_attachment_message(message);
+                                        nav.open_attachment_message(task.message);
                                     })
                                 }))
                                 .child(notice.calendar.as_ref().map(|alert| {

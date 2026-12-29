@@ -68,6 +68,8 @@
   "organizer.task.after_due": "Choose a reminder on or before the due date.",
   "organizer.task.past": "Choose a future reminder time.",
   "organizer.task.due_now": "You have an email to follow up on.",
+  "organizer.reply.alarm": "Reply reminder",
+  "organizer.reply.due_now": "Your sent message is still waiting for a reply.",
   "attachments.organize": "Organize selected files",
   "attachments.compare": "Compare file contents",
   "attachments.compare.changed": "The selected files changed. Select the files again to compare.",
