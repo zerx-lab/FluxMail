@@ -126,6 +126,66 @@ fn review_a_list_and_skip_unverified_methods_without_sending() {
 }
 
 #[test]
+fn previous_one_click_requests_are_skipped_on_restart_but_can_still_be_reviewed() {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        let issue = |uid, subject, list: &str| NewMessage {
+            list_id: Some(list.to_owned()),
+            ..message(uid, subject)
+        };
+        let original = db
+            .insert_messages(inbox, vec![issue(1, "First issue", "news.example.org")])
+            .unwrap()
+            .added[0]
+            .id;
+        db.record_unsubscribe(original, 1_700_000_002).unwrap();
+        db.insert_messages(
+            inbox,
+            vec![
+                issue(3, "More news", "news.example.org"),
+                issue(4, "Today in science", "science.example.org"),
+            ],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Subscriptions]").unwrap();
+    app.wait_for("id:organizer-rows >> text:/Unsubscribe requested on/")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:/New mail since request/")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .enabled("label:Select news.example.org")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .enabled("label:Select science.example.org")
+            .unwrap()
+    );
+    app.press("id:organizer-page").unwrap();
+    app.wait_for("1 selected on page").unwrap();
+    app.press("id:organizer-page").unwrap();
+    app.wait_for("0 selected on page").unwrap();
+    app.press("id:organizer-rows >> text:news.example.org")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:First issue")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:/Unsubscribe requested on/")
+        .unwrap();
+    assert!(app.screen().enabled("label:Select First issue").unwrap());
+    app.press("id:organizer-page").unwrap();
+    app.wait_for("2 selected on page").unwrap();
+    app.wait_for("role:button[Mark as read]").unwrap();
+}
+
+#[test]
 fn clearing_cache_preserves_the_mail_and_a_cancelled_move_keeps_selection() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");

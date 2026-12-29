@@ -161,11 +161,14 @@ impl Center {
     }
 
     fn selected(self) -> Vec<OrganizerItem> {
+        let grouped = self.grouped();
         self.page.with(|page| {
             self.chosen.with(|ids| {
                 page.items
                     .iter()
-                    .filter(|item| ids.contains(&item.message.id))
+                    .filter(|item| {
+                        ids.contains(&item.message.id) && model::selectable(item, grouped)
+                    })
                     .cloned()
                     .collect()
             })
@@ -245,6 +248,7 @@ fn panel(state: Center) -> impl IntoElement {
         },
         move |(query, _, _, _), _| async move {
             let storage = matches!(query.view, OrganizerView::Cleanup(_));
+            let grouped = matches!(query.view, OrganizerView::Subscriptions);
             let page = store.organizer_page(query).await?;
             let cache = if storage {
                 Some(store.attachment_cache().await?)
@@ -256,7 +260,11 @@ fn panel(state: Center) -> impl IntoElement {
                     state.cache.set(cache);
                 }
                 state.chosen.update(|ids| {
-                    ids.retain(|id| page.items.iter().any(|row| row.message.id == *id))
+                    ids.retain(|id| {
+                        page.items
+                            .iter()
+                            .any(|row| row.message.id == *id && model::selectable(row, grouped))
+                    })
                 });
                 state.page.set(Rc::new(page));
             });
@@ -357,7 +365,7 @@ fn panel(state: Center) -> impl IntoElement {
                         .child(
                             view().flex_1().min_w(px(0.0)).child(
                                 ui::caption(move || {
-                                    if reader.loading() {
+                                    if reader.loading() && !has_rows.get() {
                                         return nsh_core::t!("mail.loading");
                                     }
                                     state.page.with(|page| {
@@ -440,7 +448,12 @@ fn panel(state: Center) -> impl IntoElement {
                     .child(ui::note(move || state.summary.get()))
             },
         ))
-        .child(ui::dialog_footer(footer(state, disabled)));
+        // A changed filter, account or page clears the rows synchronously.
+        // A background refresh of the same page keeps its checkboxes and
+        // actions usable. Cleanup and unsubscribe re-read before applying.
+        .child(ui::dialog_footer(footer(state, move || {
+            busy.get() || !has_rows.get()
+        })));
     ui::modal(
         tr("organizer.title"),
         px(700.0),
@@ -612,6 +625,9 @@ fn rows(state: Center) -> impl IntoElement {
             };
             let feedback = move || {
                 row.get().and_then(|item| {
+                    if !state.grouped() || item.unsubscribe_requested_at.is_some() {
+                        return None;
+                    }
                     state
                         .feedback
                         .with(|known| known.get(&item.message.id).cloned())
@@ -645,8 +661,14 @@ fn rows(state: Center) -> impl IntoElement {
                 row.get()
                     .is_some_and(|item| state.chosen.with(|ids| ids.contains(&item.message.id)))
             };
+            let blocked = move || {
+                state.busy.get()
+                    || row
+                        .get()
+                        .is_none_or(|item| !model::selectable(&item, state.grouped()))
+            };
             let toggle = move || {
-                if state.busy.get_untracked() {
+                if untracked(blocked) {
                     return;
                 }
                 if let Some(item) = row.get_untracked() {
@@ -664,7 +686,8 @@ fn rows(state: Center) -> impl IntoElement {
                 selected,
                 || false,
                 toggle,
-            );
+            )
+            .disabled(blocked);
             let main = ui::organizer_row(title, context, detail, selected, problem)
                 .disabled(state.busy)
                 .on_press(move || {
@@ -719,7 +742,16 @@ fn rows(state: Center) -> impl IntoElement {
 
 fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl IntoElement {
     let count = move || state.chosen.with(HashSet::len);
-    let all = move || count() > 0 && count() == state.page.with(|p| p.items.len());
+    let available = computed(move || {
+        let grouped = state.grouped();
+        state.page.with(|page| {
+            page.items
+                .iter()
+                .filter(|item| model::selectable(item, grouped))
+                .count()
+        })
+    });
+    let all = move || count() > 0 && count() == available.get();
     let select = ui::selection_box(
         "organizer-page",
         tr("organizer.select_page"),
@@ -732,13 +764,19 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
             let ids = if all() {
                 HashSet::new()
             } else {
-                state
-                    .page
-                    .with_untracked(|page| page.items.iter().map(|i| i.message.id).collect())
+                let grouped = untracked(|| state.grouped());
+                state.page.with_untracked(|page| {
+                    page.items
+                        .iter()
+                        .filter(|item| model::selectable(item, grouped))
+                        .map(|i| i.message.id)
+                        .collect()
+                })
             };
             state.chosen.set(ids);
         },
-    );
+    )
+    .disabled(move || disabled() || available.get() == 0);
     let action = move || match state.section.get() {
         Section::Tasks if state.filter.get() == Filter::Done => "organizer.reopen",
         Section::Tasks if state.filter.get() == Filter::Deferred => "organizer.restore",

@@ -156,6 +156,11 @@ pub(super) fn list_key(row: &OrganizerItem) -> OrganizerView {
     }
 }
 
+/// In the list detail view, selecting mail means marking it as read.
+pub(super) fn selectable(row: &OrganizerItem, grouped: bool) -> bool {
+    !grouped || row.unsubscribe_requested_at.is_none()
+}
+
 pub(super) fn title(row: &OrganizerItem, grouped: bool) -> String {
     if grouped {
         return row
@@ -212,6 +217,17 @@ pub(super) fn size(bytes: u64, unknown: u32) -> String {
 pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> String {
     let m = &row.message;
     let mut parts = Vec::new();
+    if section == Section::Subscriptions
+        && let Some(at) = row.unsubscribe_requested_at
+    {
+        parts.push(nsh_core::t!(
+            "organizer.requested_on",
+            date = records::date_text(at)
+        ));
+        if grouped && m.date > at {
+            parts.push(nsh_core::t!("organizer.more_issues"));
+        }
+    }
     match section {
         Section::Tasks => {
             let (status, due) = task(row);
@@ -247,18 +263,20 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
             }
         }
         Section::Subscriptions if grouped => {
-            parts.push(nsh_core::t!(
-                "organizer.volume",
-                count = row.count,
-                unread = row.unread
-            ));
-            let kind = match m.unsubscribe_hint {
-                Some(UnsubscribeHint::OneClick) => "organizer.can_check",
-                Some(UnsubscribeHint::Mail) => "organizer.mail_method",
-                Some(UnsubscribeHint::Web) => "organizer.web_method",
-                None => "organizer.review_original",
-            };
-            parts.push(nsh_core::t!(kind));
+            parts.push(if row.count == 1 {
+                nsh_core::t!("organizer.volume_one", unread = row.unread)
+            } else {
+                nsh_core::t!("organizer.volume", count = row.count, unread = row.unread)
+            });
+            if row.unsubscribe_requested_at.is_none() {
+                let kind = match m.unsubscribe_hint {
+                    Some(UnsubscribeHint::OneClick) => "organizer.can_check",
+                    Some(UnsubscribeHint::Mail) => "organizer.mail_method",
+                    Some(UnsubscribeHint::Web) => "organizer.web_method",
+                    None => "organizer.review_original",
+                };
+                parts.push(nsh_core::t!(kind));
+            }
             parts.push(size(row.bytes, row.unknown_sizes));
         }
         Section::Storage | Section::Subscriptions => {

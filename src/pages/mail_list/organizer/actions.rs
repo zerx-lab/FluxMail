@@ -288,6 +288,13 @@ async fn unsubscribe(state: Center, rows: Vec<OrganizerItem>) -> Result<bool, Me
     if !accepted || state.stopped() {
         return Ok(false);
     }
+    // While the dialog is open, new mail may change the latest issue or a
+    // request may arrive from another window. Never substitute a new issue
+    // for a confirmed one or submit a request already on file.
+    let current = state
+        .store
+        .organizer_page(untracked(|| state.query()))
+        .await?;
     let mut submitted = HashSet::new();
     let mut skipped = 0;
     let mut failed = 0;
@@ -297,6 +304,15 @@ async fn unsubscribe(state: Center, rows: Vec<OrganizerItem>) -> Result<bool, Me
             break;
         }
         let id = row.message.id;
+        if !current.items.iter().any(|item| {
+            item.message.id == id
+                && model::selectable(item, true)
+                && model::list_key(item) == model::list_key(&row)
+        }) {
+            attempted += 1;
+            skipped += 1;
+            continue;
+        }
         state.summary.set(nsh_core::t!(
             "organizer.checking",
             current = attempted + 1,
@@ -350,6 +366,7 @@ async fn unsubscribe(state: Center, rows: Vec<OrganizerItem>) -> Result<bool, Me
         state
             .chosen
             .update(|ids| ids.retain(|id| !submitted.contains(id)));
+        state.refresh();
     }
     Ok(false)
 }
