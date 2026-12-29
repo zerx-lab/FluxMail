@@ -76,6 +76,9 @@ pub struct AccountRemovalImpact {
     pub unsent: u64,
     /// A server holds the send. Removing the account does not cancel it.
     pub server_held: u64,
+    /// Local copies explicitly kept for editing after confirmed cancellation.
+    #[serde(default)]
+    pub returned: u64,
     /// Submissions or draft saves whose outcome has not been confirmed.
     pub unconfirmed: u64,
     /// At least one recipient got the message. Filing or other deliveries

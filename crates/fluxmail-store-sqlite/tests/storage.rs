@@ -6008,6 +6008,31 @@ fn a_staged_submission_copy_survives_reopening() {
 }
 
 #[test]
+fn a_returned_message_keeps_the_local_copy_without_an_active_hold_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (id, raw) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        let draft = queued(account.id, 1, "Returned", 10);
+        let raw = draft.raw.clone();
+        let id = storage.enqueue_outbox(draft).unwrap().item.id;
+        storage
+            .set_outbox_progress(id, Some(&OutboxState::Returned), Some(&OutboxPhase::Ready))
+            .unwrap();
+        (id, raw)
+    };
+    let storage = SqliteStorage::open(&path).unwrap();
+    let item = storage.outbox_entry(id).unwrap().unwrap().item;
+    assert_eq!(item.state, OutboxState::Returned);
+    assert!(item.undo.is_none() && item.scheduled.is_none());
+    assert!(!item.accepted);
+    assert_eq!(storage.outbox_raw(id).unwrap().unwrap(), raw);
+}
+
+#[test]
 fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
@@ -6036,6 +6061,7 @@ fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
                 submission: "remote-5".to_owned(),
                 until: 22,
                 cancel: true,
+                return_to_editor: true,
             },
             SendUndo {
                 until: 22,
@@ -6129,6 +6155,7 @@ fn a_scheduled_send_keeps_its_time_through_its_phases_and_a_reopening() {
                     submission: "remote-1".to_owned(),
                     until: 500,
                     cancel: true,
+                    return_to_editor: false,
                 }),
             )
             .unwrap();

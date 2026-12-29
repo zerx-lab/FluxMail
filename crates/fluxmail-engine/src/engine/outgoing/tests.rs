@@ -1236,7 +1236,9 @@ fn a_store_that_limits_the_rate_gets_the_message_again_once_the_wait_is_over() {
                 assert!(told, "{kind:?} {retry_after:?}");
                 assert_eq!(failure.kind, FailureKind::RateLimited);
             }
-            state @ OutboxState::Working => panic!("unexpected state: {state:?}"),
+            state @ (OutboxState::Working | OutboxState::Returned) => {
+                panic!("unexpected state: {state:?}")
+            }
         }
 
         fixture.clock.set(now + waits - 1);

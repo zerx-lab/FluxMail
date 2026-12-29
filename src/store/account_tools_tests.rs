@@ -310,6 +310,7 @@ impl Server {
             local: Default::default(),
             unsent: 0,
             server_held: u64::from(self.strands.get()),
+            returned: 0,
             unconfirmed: 0,
             unfinished: 0,
             operations: u64::from(self.queued.get()),

@@ -1286,12 +1286,19 @@ pub enum Command {
     CancelOutgoing {
         id: OutboxId,
     },
-    /// [`CancelOutgoing`](Self::CancelOutgoing) for a message that is to be
-    /// written again: refused, with the entry left as it is, when someone has
-    /// the message, or may have it
-    /// ([`FailureKind::Unconfirmed`](crate::FailureKind::Unconfirmed)).
+    /// Claims a local entry for editing. Only succeeds once removed, and
+    /// only when no recipient can have received it. A server-held entry must
+    /// first be returned by [`Self::ReturnHeldOutgoing`].
     TakeBackOutgoing {
         id: OutboxId,
+    },
+    /// Requests the return of this composition from its server. Success
+    /// means requested only. Once [`crate::OutboxState::Returned`] appears,
+    /// the local copy can be claimed with [`Self::TakeBackOutgoing`].
+    ReturnHeldOutgoing {
+        id: OutboxId,
+        account: AccountId,
+        compose: crate::ComposeId,
     },
     /// Ends the undo window of every send this device holds, which then goes
     /// out now: for an app about to be suspended. Scheduled sends, those a
@@ -2983,6 +2990,7 @@ mod tests {
             },
             unsent: 1,
             server_held: 2,
+            returned: 8,
             unconfirmed: 3,
             unfinished: 4,
             operations: 5,
@@ -3831,6 +3839,11 @@ mod tests {
             },
             Command::TakeBackOutgoing {
                 id: OutboxId::new(5),
+            },
+            Command::ReturnHeldOutgoing {
+                id: OutboxId::new(5),
+                account: AccountId::new(7),
+                compose: crate::ComposeId(8),
             },
             Command::EndUndoWindows,
             Command::RetryOutgoing {

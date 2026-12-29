@@ -362,7 +362,7 @@ fn leaves_only_while_open(item: &OutboxItem) -> bool {
     item.kind == OutboxKind::Send
         && (!item.accepted || item.partial)
         && item.scheduled.is_none()
-        && !matches!(item.state, OutboxState::Failed(_))
+        && matches!(item.state, OutboxState::Queued | OutboxState::Working)
         && item.undo.is_none_or(|undo| !undo.on_server)
 }
 

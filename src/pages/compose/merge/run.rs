@@ -33,12 +33,13 @@ impl Outcome {
         if item.accepted && !item.partial {
             return match &item.state {
                 OutboxState::Failed(error) => Self::SentUnfiled(error.clone()),
-                OutboxState::Queued | OutboxState::Working => Self::Sent,
+                OutboxState::Queued | OutboxState::Working | OutboxState::Returned => Self::Sent,
             };
         }
         match &item.state {
             OutboxState::Queued => Self::Queued(item.id),
             OutboxState::Working => Self::Sending(item.id),
+            OutboxState::Returned => Self::Canceled,
             OutboxState::Failed(error) => {
                 Self::Failed(item.id, outbox_failure(item), error.clone())
             }

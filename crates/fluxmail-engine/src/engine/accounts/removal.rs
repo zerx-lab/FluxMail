@@ -43,6 +43,7 @@ impl Assets {
             local,
             unsent: 0,
             server_held: 0,
+            returned: 0,
             unconfirmed: 0,
             unfinished: 0,
             operations: count(ops::waiting(storage, id)?)?,
@@ -65,7 +66,9 @@ impl Assets {
         for entry in &self.outbox {
             version.update(entry.item.id.get().to_le_bytes());
             version.update(serde_json::to_vec(&entry.phase).map_err(StorageError::backend)?);
-            if matches!(
+            if entry.item.state == OutboxState::Returned {
+                impact.returned += 1;
+            } else if matches!(
                 entry.phase,
                 OutboxPhase::ServerHeld { .. } | OutboxPhase::ServerPending { .. }
             ) {

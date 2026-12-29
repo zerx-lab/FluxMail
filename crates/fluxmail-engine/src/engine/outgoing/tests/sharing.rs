@@ -408,6 +408,7 @@ fn mail_the_server_of_a_gone_mailbox_holds_is_dropped_only_once_agreed() {
             submission: "s1".to_owned(),
             until: i64::MAX,
             cancel: false,
+            return_to_editor: false,
         },
     );
     let stranded = || match harness

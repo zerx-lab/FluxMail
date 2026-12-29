@@ -1426,6 +1426,7 @@ mod deadline_tests {
                 submission: "server".into(),
                 until: 104,
                 cancel: false,
+                return_to_editor: false,
             },
         ];
         assert_eq!(
@@ -1501,6 +1502,7 @@ mod deadline_tests {
                 submission: "server".into(),
                 until,
                 cancel,
+                return_to_editor: false,
             };
             assert_eq!(
                 outbox_wake_delay(std::iter::once(pending), 100, 100),

@@ -444,6 +444,9 @@ pub enum OutboxState {
     Queued,
     /// Being sent or stored now.
     Working,
+    /// The server confirmed cancellation. The local copy stays here for
+    /// the person to edit or discard. It must never be submitted again.
+    Returned,
     /// The last attempt failed; it waits for
     /// [`Command::RetryOutgoing`](crate::Command::RetryOutgoing) or, when
     /// the failure is temporary, the next sync.

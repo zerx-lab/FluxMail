@@ -1,6 +1,6 @@
 use fluxmail_proto::{
     AccountId, AccountRemovalImpact, Command, ComposeId, Event, Failure, FailureKind, MailboxRole,
-    OutboxId, OutboxKind, Query, Response,
+    OutboxId, OutboxKind, OutboxState, Query, Response,
 };
 
 use crate::testing::{Fixture, manual_sync};
@@ -44,6 +44,10 @@ fn account_removal_distinguishes_unsent_unconfirmed_and_server_held_mail() {
     let other = fx.account("other@example.org").id;
     let engine = Engine::new(fx.services(), manual_sync(20));
     queued(&mut fx, id, OutboxKind::SaveDraft, OutboxPhase::Ready);
+    let returned = queued(&mut fx, id, OutboxKind::Send, OutboxPhase::Ready);
+    fx.storage
+        .set_outbox_state(returned, &OutboxState::Returned)
+        .unwrap();
     for phase in [
         OutboxPhase::Ready,
         OutboxPhase::Submitting,
@@ -51,6 +55,7 @@ fn account_removal_distinguishes_unsent_unconfirmed_and_server_held_mail() {
             submission: "pending".into(),
             until: 2000,
             cancel: true,
+            return_to_editor: false,
         },
         OutboxPhase::ServerHeld { until: 3000 },
         OutboxPhase::Submitted,
@@ -64,6 +69,7 @@ fn account_removal_distinguishes_unsent_unconfirmed_and_server_held_mail() {
         .unwrap();
     let impact = review(&engine, id);
     assert_eq!(impact.unsent, 2);
+    assert_eq!(impact.returned, 1);
     assert_eq!(impact.unconfirmed, 1);
     assert_eq!(impact.server_held, 2);
     assert_eq!(impact.unfinished, 1);

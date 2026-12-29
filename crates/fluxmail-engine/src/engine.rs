@@ -751,6 +751,11 @@ impl Engine {
             Command::SaveDraft { draft, replaces } => self.save_draft(draft, replaces),
             Command::CancelOutgoing { id } => self.cancel_outgoing(id),
             Command::TakeBackOutgoing { id } => self.take_back_outgoing(id),
+            Command::ReturnHeldOutgoing {
+                id,
+                account,
+                compose,
+            } => self.return_held_outgoing(id, account, compose),
             Command::EndUndoWindows => self.end_undo_windows(),
             Command::RetryOutgoing { id } => self.retry_outgoing(id),
             Command::SendReceipt { message } => self.send_receipt(message),

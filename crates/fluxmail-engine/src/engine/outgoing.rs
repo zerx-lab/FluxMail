@@ -882,18 +882,54 @@ impl Engine {
         self.cancel_entry(&mut storage, entry)
     }
 
-    /// Cancels a send whose message is to be written again: nobody may have
-    /// it, or they would get two.
+    /// Claims the local copy under one lock. A send that reached the
+    /// server between opening it and asking for it back cannot be claimed.
     pub(super) fn take_back_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-        if entry.item.accepted {
+        check_editable(&entry)?;
+        finish_cancel(&mut storage, &entry)
+    }
+
+    /// A request to edit must survive losing the server's answer, even if
+    /// the writer has closed the app by the time it is received.
+    pub(super) fn return_held_outgoing(
+        &self,
+        id: OutboxId,
+        account: AccountId,
+        compose: ComposeId,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let mut entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        if entry.item.account != account || entry.item.compose != compose {
+            return Err(Error::OutboxNotFound(id));
+        }
+        if made_by_engine(&entry)
+            || entry.item.kind != OutboxKind::Send
+            || entry.item.accepted
+            || entry.item.partial
+        {
             return Err(Error::OutboxBusy(id));
         }
         if unconfirmed(&entry) {
             return Err(Error::OutboxUnconfirmed(id));
         }
-        self.cancel_entry(&mut storage, entry)
+        let OutboxPhase::ServerPending {
+            cancel,
+            return_to_editor,
+            ..
+        } = &mut entry.phase
+        else {
+            return Err(Error::OutboxBusy(id));
+        };
+        if *cancel {
+            return Err(Error::OutboxBusy(id));
+        }
+        *cancel = true;
+        *return_to_editor = true;
+        storage.set_outbox_progress(id, None, Some(&entry.phase))?;
+        self.shared.wake_outbox(account);
+        announce_outbox(&storage)
     }
 
     fn cancel_entry(&self, storage: &mut Locked<'_>, entry: OutboxEntry) -> Result<(), Error> {
@@ -1467,8 +1503,13 @@ fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Er
     let id = entry.item.id;
     give_up_filing(storage, entry)?;
     reopen_receipt(storage, entry)?;
+    // A failed read after deletion would lose the writer's only copy and
+    // leave a caller thinking the cancellation failed. The lock keeps the
+    // rest of the snapshot current through deletion and publication.
+    let mut items = outbox_items(&**storage)?;
+    items.retain(|item| item.id != id);
     if storage.delete_outbox(id)? {
-        announce_outbox(storage)?;
+        storage.publish(Event::OutboxChanged(items));
         if !entry.uncertain {
             storage.publish(Event::OutgoingCanceled {
                 id,

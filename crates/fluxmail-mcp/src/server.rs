@@ -892,9 +892,12 @@ impl MailServer {
                 match event {
                     Event::OutboxChanged(items) => {
                         if let Some(item) = items.into_iter().find(|item| item.compose == compose) {
-                            let failed = matches!(item.state, OutboxState::Failed(_));
+                            let stopped = matches!(
+                                item.state,
+                                OutboxState::Failed(_) | OutboxState::Returned
+                            );
                             entry = Some(item);
-                            if failed {
+                            if stopped {
                                 return false;
                             }
                         }
@@ -924,6 +927,7 @@ impl MailServer {
                 let (state, error) = match item.state {
                     OutboxState::Queued => ("queued", None),
                     OutboxState::Working => ("sending", None),
+                    OutboxState::Returned => ("returned", None),
                     OutboxState::Failed(failure) => (
                         if is_retried(&failure) {
                             "retrying"
@@ -1241,6 +1245,13 @@ fn outcome(sent: bool, entry: Option<OutboxItem>) -> Answer {
         return json(&partly_sent(&entry));
     }
     match entry.state {
+        OutboxState::Returned => json(&Sent {
+            status: "returned",
+            outbox_id: Some(entry.id),
+            note: Some(
+                "Sending was canceled. The local copy stays in the outbox for editing.".to_owned(),
+            ),
+        }),
         OutboxState::Failed(failure) if entry.accepted => json(&Sent {
             outbox_id: Some(entry.id),
             note: Some(format!(
@@ -1270,6 +1281,7 @@ fn outcome(sent: bool, entry: Option<OutboxItem>) -> Answer {
 /// in groups, while others are still to go.
 fn partly_sent(entry: &OutboxItem) -> Sent {
     let others = match &entry.state {
+        OutboxState::Returned => "delivery to the others was canceled".to_owned(),
         OutboxState::Failed(failure) if !is_retried(failure) => format!(
             "sending it to the others failed: {failure}. That is not tried again; ask the user \
              what to do about them"

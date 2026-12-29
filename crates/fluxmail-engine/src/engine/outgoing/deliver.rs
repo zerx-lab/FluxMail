@@ -128,6 +128,9 @@ fn follows_queued_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool, Err
 /// Whether there is something to do for `entry` at `now`: no hold runs, and
 /// it did not fail for good.
 fn is_due(entry: &OutboxEntry, now: i64) -> bool {
+    if entry.item.state == OutboxState::Returned {
+        return false;
+    }
     match &entry.phase {
         // Polling does not clear a failed cancellation or exclude a new cancel request.
         OutboxPhase::ServerPending { until, cancel, .. } => return *cancel || *until <= now,
@@ -227,6 +230,7 @@ fn delivery_action(phase: &OutboxPhase, sending: bool, smtp: bool) -> DeliveryAc
             submission,
             until,
             cancel,
+            ..
         } => DeliveryAction::Reconcile(submission, *until, *cancel),
         OutboxPhase::ServerHeld { .. } => {
             if smtp {
@@ -749,6 +753,7 @@ fn start_hold(
                 submission,
                 until,
                 cancel: false,
+                return_to_editor: false,
             }),
         )?;
         announce_outbox(&storage)?;
@@ -1200,6 +1205,7 @@ fn reconcile_submission(
                         submission: submission.to_owned(),
                         until,
                         cancel: false,
+                        return_to_editor: false,
                     }),
                 )?;
                 announce_outbox(&storage)?;
@@ -1250,7 +1256,29 @@ fn settle_submission(
             Ok(true)
         }
         SubmissionStatus::Canceled => {
-            finish_cancel(&mut ctx.lock()?, entry)?;
+            let mut storage = ctx.lock()?;
+            // The request can arrive while submission_status is in flight.
+            // Use the latest intent and change both checkpoints together.
+            let Some(current) = storage.outbox_entry(entry.item.id)? else {
+                return Ok(false);
+            };
+            if matches!(
+                current.phase,
+                OutboxPhase::ServerPending {
+                    cancel: true,
+                    return_to_editor: true,
+                    ..
+                }
+            ) {
+                storage.set_outbox_progress(
+                    entry.item.id,
+                    Some(&OutboxState::Returned),
+                    Some(&OutboxPhase::Ready),
+                )?;
+                announce_outbox(&storage)?;
+            } else {
+                finish_cancel(&mut storage, &current)?;
+            }
             Ok(true)
         }
     }
@@ -2457,6 +2485,11 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
     let Some(current) = storage.outbox_entry(id)? else {
         return Ok(()); // Concurrent cancellation or account removal.
     };
+    // A failure publishing the new outbox must never requeue mail that
+    // was already given back by its server.
+    if current.item.state == OutboxState::Returned {
+        return Ok(());
+    }
     let now = ctx.shared.clock.now();
     // A copy that ran into the limit was just held, with its own count.
     let copy_limited = current.copies.iter().find_map(|copy| match copy.state {

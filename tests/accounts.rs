@@ -701,7 +701,7 @@ fn removal_warns_that_pop3_inbox_originals_may_need_a_backup_in_both_languages()
 fn removal_names_unfinished_sends_address_book_changes_and_invitation_calendars_privately() {
     use fluxmail_engine::{ContactLink, ContactState, StoredContact};
     use fluxmail_proto::{
-        CalendarKind, Contact, ContactFields, ContactId, ContactSource, KeywordHue,
+        CalendarKind, Contact, ContactFields, ContactId, ContactSource, KeywordHue, OutboxState,
     };
 
     let dir = tempdir().unwrap();
@@ -756,29 +756,39 @@ fn removal_names_unfinished_sends_address_book_changes_and_invitation_calendars_
         })
         .unwrap();
         for phase in [
+            OutboxPhase::Ready,
             OutboxPhase::ServerHeld {
                 until: 2_000_000_000,
             },
             OutboxPhase::Submitting,
             OutboxPhase::Submitted,
         ] {
-            db.enqueue_outbox(NewOutbox {
-                compose: ComposeId(1),
-                account: account.id,
-                kind: OutboxKind::Send,
-                raw: b"Subject: Private\r\n\r\nText".to_vec(),
-                envelope: Envelope::new("grace@example.org", vec!["private@example.org".into()]),
-                subject: "Private".into(),
-                to: vec![],
-                replaces: None,
-                reply_of: None,
-                forward_of: None,
-                receipt_for: None,
-                queued_at: 100,
-                phase,
-                schedule: None,
-            })
-            .unwrap();
+            let returned = phase == OutboxPhase::Ready;
+            let entry = db
+                .enqueue_outbox(NewOutbox {
+                    compose: ComposeId(1),
+                    account: account.id,
+                    kind: OutboxKind::Send,
+                    raw: b"Subject: Private\r\n\r\nText".to_vec(),
+                    envelope: Envelope::new(
+                        "grace@example.org",
+                        vec!["private@example.org".into()],
+                    ),
+                    subject: "Private".into(),
+                    to: vec![],
+                    replaces: None,
+                    reply_of: None,
+                    forward_of: None,
+                    receipt_for: None,
+                    queued_at: 100,
+                    phase,
+                    schedule: None,
+                })
+                .unwrap();
+            if returned {
+                db.set_outbox_state(entry.item.id, &OutboxState::Returned)
+                    .unwrap();
+            }
         }
     }
     let mut app = settings_with(dir.path(), &[]);
@@ -793,6 +803,7 @@ fn removal_names_unfinished_sends_address_book_changes_and_invitation_calendars_
     let message = app.pending_dialog().unwrap().message.clone().unwrap();
     for warning in [
         "won’t cancel sends held by the server (1)",
+        "Local copies of canceled messages (1)",
         "Sends or drafts with no confirmed outcome (1)",
         "Accepted messages or drafts (1)",
         "Unsynced address book changes (1)",

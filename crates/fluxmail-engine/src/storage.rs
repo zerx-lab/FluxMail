@@ -2846,6 +2846,10 @@ pub enum OutboxPhase {
         until: i64,
         /// Whether the user has requested cancellation.
         cancel: bool,
+        /// Keep the local message for the writer on confirmed cancellation.
+        /// A normal cancellation simply removes it.
+        #[serde(default)]
+        return_to_editor: bool,
     },
     /// The server accepted the message and releases it at `until`, with no
     /// way to take it back (SMTP `FUTURERELEASE`, a Graph deferred send).

@@ -206,6 +206,7 @@ fn removal_consequence(losses: &fluxmail_proto::AccountRemovalImpact) -> String 
     }
     for (count, key) in [
         (losses.server_held, "accounts.list.remove_impact.held"),
+        (losses.returned, "accounts.list.remove_impact.returned"),
         (
             losses.unconfirmed,
             "accounts.list.remove_impact.unconfirmed",
