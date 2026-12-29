@@ -534,6 +534,20 @@ fn export_counts_originals_in_the_chosen_scope_before_filtering() {
 }
 
 #[test]
+fn reselecting_the_same_account_does_not_expand_a_folder_transfer() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Receipts");
+    app.press("role:button[Account] >> nth=0").unwrap();
+    app.press(&format!("role:menuitemradio[{ADA}]")).unwrap();
+    app.wait_for(IMPORT_FILES).unwrap();
+    app.wait_for("role:radio[Unread]").unwrap();
+    choose_folder(&mut app, "All folders");
+    assert!(!app.screen().matches(IMPORT_FILES).unwrap());
+}
+
+#[test]
 fn a_folder_is_exported_whole_filtered_or_as_a_maildir() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     seed(dir.path());

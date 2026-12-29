@@ -1,5 +1,8 @@
 //! Export and import of a folder's or a whole account's mail.
 
+#[cfg(test)]
+mod tests;
+
 use std::path::PathBuf;
 
 use fluxmail_proto::{AccountId, ArchiveFormat, ArchiveSource, MailboxId, SearchScope};
@@ -18,8 +21,88 @@ use crate::{
 /// What an export reads and an import fills.
 #[derive(Clone, PartialEq)]
 enum Target {
-    Folder { id: MailboxId, name: SharedString },
-    Account { id: AccountId, name: SharedString },
+    Folder {
+        id: MailboxId,
+        account: AccountId,
+        name: SharedString,
+    },
+    Account {
+        id: AccountId,
+        name: SharedString,
+    },
+}
+
+impl Target {
+    /// The system picker can remain open while the account or mailbox goes
+    /// away. Leaving the view alone is fine if the original target survives.
+    fn check(&self, store: Store, current: Memo<Option<Self>>) -> Result<(), Message> {
+        let valid = untracked(|| {
+            if current
+                .try_get()
+                .is_some_and(|selected| selected.as_ref() != Some(self))
+            {
+                return false;
+            }
+            match self {
+                Self::Account { id, name } => store
+                    .accounts()
+                    .iter()
+                    .any(|account| account.id == *id && account.address.as_str() == name.as_ref()),
+                Self::Folder { id, account, .. } => {
+                    store.account_ids().contains(account)
+                        && store
+                            .managed_folder(*id)
+                            .is_some_and(|folder| folder.account == *account && folder.selectable)
+                }
+            }
+        });
+        valid
+            .then_some(())
+            .ok_or(Message::Label("data.mail.selection.changed"))
+    }
+}
+
+type AccountChoice = (AccountId, SharedString);
+type FolderChoice = (MailboxId, SharedString);
+
+/// Pick a default only once, including when the first accounts arrive after
+/// mounting. A later refresh must never pick a different account for us.
+fn active_account(
+    accounts: Memo<Vec<AccountChoice>>,
+    picked: Signal<Option<AccountId>>,
+) -> Memo<Option<AccountChoice>> {
+    effect(move || {
+        if picked.get_untracked().is_none()
+            && let Some(id) = accounts.with(|accounts| accounts.first().map(|(id, _)| *id))
+        {
+            picked.set(Some(id));
+        }
+    });
+    computed(move || {
+        let id = picked.get()?;
+        accounts.with(|accounts| accounts.iter().find(|(known, _)| *known == id).cloned())
+    })
+}
+
+fn active_target(
+    account: Memo<Option<AccountChoice>>,
+    folders: Memo<Vec<FolderChoice>>,
+    picked: Signal<Option<MailboxId>>,
+) -> Memo<Option<Target>> {
+    computed(move || {
+        let (account, name) = account.get()?;
+        match picked.get() {
+            None => Some(Target::Account { id: account, name }),
+            Some(id) => folders.with(|folders| {
+                let (_, name) = folders.iter().find(|(known, _)| *known == id)?;
+                Some(Target::Folder {
+                    id,
+                    account,
+                    name: name.clone(),
+                })
+            }),
+        }
+    })
 }
 
 pub(super) fn section(store: Store) -> impl IntoElement {
@@ -32,15 +115,7 @@ pub(super) fn section(store: Store) -> impl IntoElement {
             .map(|account| (account.id, SharedString::from(account.address.to_string())))
             .collect::<Vec<_>>()
     });
-    let account = computed(move || {
-        accounts.with(|accounts| {
-            picked_account
-                .get()
-                .and_then(|id| accounts.iter().find(|(known, _)| *known == id))
-                .or_else(|| accounts.first())
-                .cloned()
-        })
-    });
+    let account = active_account(accounts, picked_account);
     let folders = computed(move || {
         let Some((id, _)) = account.get() else {
             return Vec::new();
@@ -57,16 +132,7 @@ pub(super) fn section(store: Store) -> impl IntoElement {
             .map(|folder| (folder.id, SharedString::from(folder_label(folder))))
             .collect::<Vec<_>>()
     });
-    let target = computed(move || {
-        let (id, name) = account.get()?;
-        let folder = picked_folder.get().and_then(|picked| {
-            folders.with(|folders| folders.iter().find(|(known, _)| *known == picked).cloned())
-        });
-        Some(match folder {
-            Some((id, name)) => Target::Folder { id, name },
-            None => Target::Account { id, name },
-        })
-    });
+    let target = active_target(account, folders, picked_folder);
     ui::section(
         tr("data.mail.title"),
         when(
@@ -82,7 +148,11 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                         .child(ui::caption(tr("data.mail.account")))
                         .child(dynamic(move || {
                             let trigger = ui::dropdown_field_trigger(
-                                move || account.get().map(|(_, name)| name).unwrap_or_default(),
+                                move || {
+                                    account.get().map(|(_, name)| name).unwrap_or_else(|| {
+                                        nsh_core::t!("data.mail.selection.account").into()
+                                    })
+                                },
                                 tr("data.mail.account"),
                                 || true,
                             );
@@ -99,6 +169,9 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                                                 })
                                             },
                                             move || {
+                                                if picked_account.get_untracked() == Some(id) {
+                                                    return;
+                                                }
                                                 batch(|| {
                                                     picked_account.set(Some(id));
                                                     picked_folder.set(None);
@@ -121,11 +194,14 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                                 move || {
                                     target.with(|target| match target {
                                         Some(Target::Folder { name, .. }) => name.clone(),
-                                        _ => nsh_core::t!("data.mail.all_folders").into(),
+                                        Some(Target::Account { .. }) => {
+                                            nsh_core::t!("data.mail.all_folders").into()
+                                        }
+                                        None => nsh_core::t!("data.mail.selection.folder").into(),
                                     })
                                 },
                                 tr("data.mail.folder"),
-                                || true,
+                                move || account.with(Option::is_some),
                             );
                             ui::menu(trigger, false)
                                 .child(ui::check_menu_item(
@@ -156,10 +232,14 @@ pub(super) fn section(store: Store) -> impl IntoElement {
 /// The export and import of one folder, for the mail's folder dialog.
 pub(in crate::pages) fn folder_transfer(store: Store, mailbox: MailboxId) -> impl IntoElement {
     let target = computed(move || {
-        store.managed_folder(mailbox).map(|folder| Target::Folder {
-            id: mailbox,
-            name: folder_label(&folder).into(),
-        })
+        store
+            .managed_folder(mailbox)
+            .filter(|folder| folder.selectable && store.account_ids().contains(&folder.account))
+            .map(|folder| Target::Folder {
+                id: mailbox,
+                account: folder.account,
+                name: folder_label(&folder).into(),
+            })
     });
     view()
         .gap_5()
@@ -171,6 +251,10 @@ fn forms(store: Store, target: Memo<Option<Target>>) -> impl IntoElement {
     let picker = Picker::new(store);
     view()
         .gap_5()
+        .child(when(
+            move || target.with(Option::is_none),
+            || ui::inline_error(tr("data.mail.selection.changed")),
+        ))
         .child(if can_save_files() {
             export_form(store, picker, target).into_element()
         } else {
@@ -186,7 +270,7 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
     let local_only = signal(false);
     let whole = move || target.with(|target| matches!(target, Some(Target::Account { .. })));
     let export = move || {
-        let Some(target) = target.get_untracked() else {
+        let Some(chosen) = target.get_untracked() else {
             return;
         };
         let (format, filter) = (format.get_untracked(), filter.get_untracked());
@@ -196,8 +280,8 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
             ArchiveSource::FetchMissing
         };
         picker.run(async move {
-            let (source, name) = match target {
-                Target::Folder { id, name } if format == ArchiveFormat::Mbox => {
+            let (source, name) = match chosen.clone() {
+                Target::Folder { id, name, .. } if format == ArchiveFormat::Mbox => {
                     let file = sanitize_filename(Some(name.as_ref()), "mail").name;
                     let picked = file_dialog()
                         .title(nsh_core::t!("data.export.title"))
@@ -207,6 +291,7 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                         .await
                         .map_err(Message::Unavailable)?;
                     if let Some(path) = picked {
+                        chosen.check(store, target)?;
                         let source = ExportSource::FolderFile {
                             mailbox: id,
                             filter,
@@ -215,7 +300,7 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                     }
                     return Ok(());
                 }
-                Target::Folder { id, name } => (ExportSource::FolderMaildir(id), name),
+                Target::Folder { id, name, .. } => (ExportSource::FolderMaildir(id), name),
                 Target::Account { id, name } => (
                     ExportSource::Account {
                         account: id,
@@ -225,6 +310,7 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                 ),
             };
             if let Some(parent) = pick_folder("data.export.title", "data.export.submit").await? {
+                chosen.check(store, target)?;
                 store.export_mail(source, originals, name, parent);
             }
             Ok(())
@@ -356,7 +442,7 @@ fn export_coverage(
 fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> impl IntoElement {
     let folder = move || target.with(|target| matches!(target, Some(Target::Folder { .. })));
     let import_files = move || {
-        let Some(Target::Folder { id, name }) = target.get_untracked() else {
+        let Some(chosen @ Target::Folder { .. }) = target.get_untracked() else {
             return;
         };
         picker.run(async move {
@@ -370,19 +456,23 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                 .map_err(Message::Unavailable)?;
             if !paths.is_empty() {
                 let files = PickedFile::all(paths);
-                store.import_mail(ImportSource::Files { files, mailbox: id }, name);
+                chosen.check(store, target)?;
+                if let Target::Folder { id, name, .. } = chosen {
+                    store.import_mail(ImportSource::Files { files, mailbox: id }, name);
+                }
             }
             Ok(())
         });
     };
     let import_maildir = move || {
-        let Some(target) = target.get_untracked() else {
+        let Some(chosen) = target.get_untracked() else {
             return;
         };
         picker.run(async move {
             if let Some(path) = pick_folder("data.import.title", "data.import.submit").await? {
-                match target {
-                    Target::Folder { id, name } => {
+                chosen.check(store, target)?;
+                match chosen {
+                    Target::Folder { id, name, .. } => {
                         store.import_mail(ImportSource::Maildir { path, mailbox: id }, name);
                     }
                     Target::Account { id, name } => {
@@ -396,14 +486,19 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
     view()
         .gap_3()
         .child(ui::group_heading(tr("data.import.title")))
-        .child(ui::note(move || {
-            nsh_core::t!(match (folder(), can_save_files()) {
-                (true, true) => "data.import.folder_hint",
-                (true, false) => "data.import.phone_hint",
-                (false, true) => "data.import.account_hint",
-                (false, false) => "data.import.phone_account_hint",
-            })
-        }))
+        .child(when(
+            move || target.with(Option::is_some),
+            move || {
+                ui::note(move || {
+                    nsh_core::t!(match (folder(), can_save_files()) {
+                        (true, true) => "data.import.folder_hint",
+                        (true, false) => "data.import.phone_hint",
+                        (false, true) => "data.import.account_hint",
+                        (false, false) => "data.import.phone_account_hint",
+                    })
+                })
+            },
+        ))
         .child(
             view()
                 .flex_row()
