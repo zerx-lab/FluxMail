@@ -1097,3 +1097,85 @@ fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     wait_for_inbox(&mut app);
     assert!(!app.screen().matches("Departing survey").unwrap());
 }
+
+#[test]
+fn selected_mbox_exports_only_the_checked_copy_and_keeps_the_selection() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(SELECT).unwrap();
+    app.press("role:checkbox[/First survey/]").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+    let path = dir.path().join("project.mbox");
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Export local originals only…]")
+        .unwrap();
+    app.wait_for("Selected messages exported (1)").unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("Results from night one."));
+    assert!(!saved.contains(SECOND) && !saved.contains("Unrelated delivery"));
+    app.wait_for("text:1 selected").unwrap();
+    app.press(SELECT_ALL).unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    app.on_save_dialog(None).unwrap();
+    let requests = app.screen().file_requests().len();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Download missing originals and export…]")
+        .unwrap();
+    app.wait_until("cancelled save", GONE, |screen| {
+        screen.file_requests().len() > requests
+    })
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+    app.wait_for("text:2 selected").unwrap();
+}
+
+#[test]
+fn selected_mbox_can_leave_out_a_missing_original_after_confirmation() {
+    let dir = tempdir().unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let owner = account(&mut db, "sales@example.org");
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox, "Inbox");
+    db.insert_messages(
+        inbox,
+        vec![
+            message(2, FIRST, "The only local copy.", false),
+            NewMessage {
+                raw: None,
+                ..message(1, SECOND, "", false)
+            },
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    let target = dir.path().join("selection.mbox");
+    app.on_dialog(|dialog| {
+        assert_eq!(
+            dialog.title.as_deref(),
+            Some("Export selected messages (2)")
+        );
+        assert!(
+            dialog
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("skip 1 missing")
+        );
+        DialogAnswer::Press("Export".to_owned())
+    });
+    app.on_save_dialog(Some(target.clone())).unwrap();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Export local originals only…]")
+        .unwrap();
+    app.wait_for("Partial export · Saved 1 · Left out 1")
+        .unwrap();
+    let saved = std::fs::read_to_string(target).unwrap();
+    assert!(saved.contains("The only local copy."));
+    assert!(!saved.contains(SECOND));
+    app.wait_for("text:2 selected").unwrap();
+}

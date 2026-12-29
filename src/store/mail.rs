@@ -287,6 +287,17 @@ impl Store {
         });
     }
 
+    /// Metadata only. Checking a selection must work without a connection.
+    pub(crate) async fn mail_originals(
+        self,
+        scope: fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, Message> {
+        match self.request(Query::MailOriginals(scope)).await? {
+            Response::MailOriginals(files) => Ok(files),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     /// Original RFC 5322 bytes, not the sanitized or translated body.
     pub(crate) async fn message_source(self, id: MessageId) -> Result<Vec<u8>, Message> {
         match self

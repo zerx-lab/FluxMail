@@ -1,3 +1,5 @@
+mod export;
+
 use std::{
     collections::{BTreeMap, HashSet},
     rc::Rc,
@@ -1259,6 +1261,7 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                         store,
                         Rc::clone(&more_targets),
                     ))
+                    .child(toolbar::can_save_files().then(|| export::menu(store, list, outcome)))
                     .child(ui::menu_separator())
                     .child(when(
                         move || {
