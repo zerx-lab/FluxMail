@@ -5,7 +5,8 @@ use fluxmail_engine::{RecordSource, StorageError};
 use fluxmail_proto::{
     AccountId, AttachmentCache, CleanupFilter, ExpenseFilter, ExpenseStatus, LocalMailCoverage,
     MailboxId, MessageId, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
-    OrganizerQuery, OrganizerView, ReplyReminder, SearchScope, TaskFilter, sender_key,
+    OrganizerQuery, OrganizerView, ReplyReminder, RetentionPolicy, SearchScope, TaskFilter,
+    sender_key,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value};
 
@@ -365,19 +366,38 @@ fn linked(m: &str, record: &str) -> String {
     )
 }
 
-/// One lookup per cleanup page. A second label may hold the only record.
+/// Apply the same policy to a folder row and to each of its other labels.
+/// The age cutoff and both switches are shared positional bindings.
+fn retained(m: &str, record: &str, reminder: &str) -> String {
+    let work = linked(m, record);
+    format!(
+        "({m}.snoozed_until IS NOT NULL OR {m}.returned_at >= ?2
+          OR {m}.set_aside = 1 OR {m}.pinned = 1 OR {reminder}.fired = 0
+          OR (?3 AND {m}.seen = 0) OR (?4 AND {m}.flagged = 1) OR {work})"
+    )
+}
+
 pub(crate) fn protected(
     db: &impl ConnectionTrait,
     ids: &[i64],
+    policy: RetentionPolicy,
+    cutoff: i64,
 ) -> Result<Vec<MessageId>, StorageError> {
     let sql = format!(
         "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
          LEFT JOIN message_records r ON r.message_id = m.id
-         WHERE m.id IN (SELECT value FROM json_each(?)) AND ({} OR NOT ({}))",
-        linked("m", "r"),
-        no_other_copy(&linked("c", "cr"))
+         LEFT JOIN reply_reminders rem ON rem.message_id = m.id
+         WHERE m.id IN (SELECT value FROM json_each(?1)) AND ({} OR NOT ({}))",
+        retained("m", "r", "rem"),
+        no_other_copy(&retained("c", "cr", "crem"))
     );
-    query(db, &sql, vec![encode(&ids)?.into()])?
+    let values = vec![
+        encode(&ids)?.into(),
+        cutoff.into(),
+        policy.only_read.into(),
+        policy.skip_flagged.into(),
+    ];
+    query(db, &sql, values)?
         .iter()
         .map(|row| Ok(MessageId::new(column(row, "id")?)))
         .collect()

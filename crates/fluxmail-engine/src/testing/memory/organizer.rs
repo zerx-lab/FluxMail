@@ -3,8 +3,8 @@
 use super::{StorageData, StoredMessage, same_server_message};
 use fluxmail_proto::{
     CleanupFilter, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord, OrganizerCursor,
-    OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, Screening,
-    TaskFilter, TaskStatus, sender_key,
+    OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RetentionPolicy,
+    Screening, TaskFilter, TaskStatus, sender_key,
 };
 use std::collections::HashMap;
 
@@ -36,12 +36,28 @@ fn linked(data: &StorageData, stored: &StoredMessage) -> bool {
             .any(|event| event.message == Some(stored.summary.id))
 }
 
-pub(super) fn protected(data: &StorageData, stored: &StoredMessage) -> bool {
-    linked(data, stored)
+pub(super) fn protected(
+    data: &StorageData,
+    stored: &StoredMessage,
+    policy: RetentionPolicy,
+    cutoff: i64,
+) -> bool {
+    let held = |row: &StoredMessage| {
+        let m = &row.summary;
+        m.snoozed_until.is_some()
+            || m.returned_at.is_some_and(|at| at >= cutoff)
+            || m.set_aside
+            || m.pinned
+            || data.reminders.iter().any(|r| r.message == m.id && !r.fired)
+            || (policy.only_read && !m.flags.seen)
+            || (policy.skip_flagged && m.flags.flagged)
+            || linked(data, row)
+    };
+    held(stored)
         || data
             .messages
             .iter()
-            .any(|other| same_server_message(stored, other) && linked(data, other))
+            .any(|other| same_server_message(stored, other) && held(other))
 }
 
 fn safe_to_clean(data: &StorageData, stored: &StoredMessage) -> bool {

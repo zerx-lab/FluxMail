@@ -1087,9 +1087,15 @@ pub trait Storage: Send {
     /// duplicating sender details. Returns false if the source is gone.
     fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError>;
 
-    /// The supplied messages whose local work would be lost on cleanup.
-    /// Includes work held under a different label on the same account.
-    fn protected_from_cleanup(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError>;
+    /// The supplied messages held back by a mark, pending reminder, local
+    /// work or the policy's read/star options on any label in this account.
+    /// A return from snooze at or after the exclusive age cutoff also holds.
+    fn protected_from_cleanup(
+        &self,
+        ids: &[MessageId],
+        policy: RetentionPolicy,
+        cutoff: i64,
+    ) -> Result<Vec<MessageId>, StorageError>;
 
     /// Fetch only the metadata used to transfer records. Without a filter,
     /// return the account's recorded messages. With a filter, include mail

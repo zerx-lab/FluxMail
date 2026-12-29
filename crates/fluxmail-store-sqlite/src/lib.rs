@@ -1230,12 +1230,18 @@ impl Storage for SqliteStorage {
             .run(move |db| organizer::record_unsubscribe(db, message, at))
     }
 
-    fn protected_from_cleanup(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError> {
+    fn protected_from_cleanup(
+        &self,
+        ids: &[MessageId],
+        policy: fluxmail_proto::RetentionPolicy,
+        cutoff: i64,
+    ) -> Result<Vec<MessageId>, StorageError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
-        self.worker.run(move |db| organizer::protected(db, &ids))
+        self.worker
+            .run(move |db| organizer::protected(db, &ids, policy, cutoff))
     }
 
     fn record_sources(

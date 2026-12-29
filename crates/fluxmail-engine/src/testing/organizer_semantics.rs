@@ -3,7 +3,7 @@
 use super::*;
 use fluxmail_proto::{
     CleanupFilter, Expense, ExpenseFilter, ExpenseStatus, MailTask, MessageRecord, OrganizerQuery,
-    OrganizerView, PartId, ReplyReminder, TaskFilter, TaskStatus,
+    OrganizerView, PartId, ReplyReminder, RetentionAction, RetentionPolicy, TaskFilter, TaskStatus,
 };
 
 fn query(view: OrganizerView) -> OrganizerQuery {
@@ -14,6 +14,17 @@ fn query(view: OrganizerView) -> OrganizerQuery {
         dated: None,
         after: None,
         limit: 10,
+    }
+}
+
+fn retention(mailbox: MailboxId) -> RetentionPolicy {
+    RetentionPolicy {
+        mailbox,
+        older_than_days: 30,
+        action: RetentionAction::Delete,
+        archive: None,
+        only_read: false,
+        skip_flagged: false,
     }
 }
 
@@ -424,6 +435,7 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
         .id;
     let elsewhere = folder(&mut db, other, MailboxRole::Inbox);
     let cleanup = query(OrganizerView::Cleanup(CleanupFilter::Largest));
+    let policy = retention(inbox);
     let pending = query(OrganizerView::Expenses(ExpenseFilter::Unreviewed));
     let receipts = query(OrganizerView::Expenses(ExpenseFilter::All));
     let mut letter = mail(1, "Train receipt", &[]);
@@ -445,10 +457,14 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
     assert_eq!(db.organizer(&pending).unwrap().rows, 2);
     for status in [ExpenseStatus::Pending, ExpenseStatus::Ignored] {
         assert_eq!(
-            db.protected_from_cleanup(&[primary, independent]).unwrap(),
+            db.protected_from_cleanup(&[primary, independent], policy, 5000)
+                .unwrap(),
             vec![primary]
         );
-        assert_eq!(db.protected_from_cleanup(&[copy]).unwrap(), vec![copy]);
+        assert_eq!(
+            db.protected_from_cleanup(&[copy], policy, 5000).unwrap(),
+            vec![copy]
+        );
         let page = db.organizer(&cleanup).unwrap();
         assert_eq!(page.rows, 1);
         assert_eq!(page.items[0].message.id, independent);
@@ -477,7 +493,7 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
     db.set_message_record(copy, &MessageRecord::default())
         .unwrap();
     assert!(
-        db.protected_from_cleanup(&[primary, copy])
+        db.protected_from_cleanup(&[primary, copy], policy, 5000)
             .unwrap()
             .is_empty()
     );
@@ -485,10 +501,98 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
 }
 
 #[test]
+fn retention_honors_other_labels_snoozes_marks_and_reply_reminders_in_one_account() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let other = db
+        .insert_account(&NewAccount {
+            display_name: "Eve".to_owned(),
+            address: EmailAddress::parse(EVE).unwrap(),
+        })
+        .unwrap()
+        .id;
+    let elsewhere = folder(&mut db, other, MailboxRole::Inbox);
+    let mut letter = mail(1, "Renewal", &[]);
+    letter.remote_id = Some("renewal".into());
+    let primary = insert(&mut db, inbox, letter.clone());
+    let copy = insert(&mut db, all, letter.clone());
+    let independent = insert(&mut db, elsewhere, letter.clone());
+    // Neither a shared RFC Message-ID nor the same server id on a
+    // different account makes a message another label of this one.
+    letter.remote_id = Some("unrelated".into());
+    let unrelated = insert(&mut db, inbox, letter);
+    let policy = retention(inbox);
+    let protected = |db: &dyn Storage, cutoff| {
+        db.protected_from_cleanup(&[primary, independent, unrelated], policy, cutoff)
+            .unwrap()
+    };
+    assert!(protected(&db, 5000).is_empty());
+    db.set_pinned(&[copy], true).unwrap();
+    assert_eq!(protected(&db, 5000), [primary]);
+    db.set_pinned(&[copy], false).unwrap();
+    db.set_aside(&[copy], true).unwrap();
+    assert_eq!(protected(&db, 5000), [primary]);
+    db.set_aside(&[copy], false).unwrap();
+    let mut reminder = ReplyReminder {
+        message: copy,
+        account: who,
+        due: 6000,
+        fired: false,
+    };
+    db.put_reply_reminder(&reminder).unwrap();
+    assert_eq!(protected(&db, 5000), [primary]);
+    reminder.fired = true;
+    db.put_reply_reminder(&reminder).unwrap();
+    assert!(protected(&db, 5000).is_empty());
+    db.set_snoozed(&[copy], Some(7000)).unwrap();
+    assert_eq!(protected(&db, 5000), [primary]);
+    db.end_snoozes(&[copy], 5000).unwrap();
+    assert_eq!(protected(&db, 5000), [primary]);
+    assert!(protected(&db, 5001).is_empty());
+}
+
+#[test]
+fn retention_respects_read_and_star_options_independently_across_labels() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let targets = [1, 2].map(|uid| {
+        let mut letter = mail(uid, "Updates", &[]);
+        letter.email_id = Some(format!("update-{uid}"));
+        letter.flags.seen = true;
+        let target = insert(&mut db, inbox, letter.clone());
+        letter.flags.seen = uid == 2;
+        letter.flags.flagged = uid == 2;
+        insert(&mut db, all, letter);
+        target
+    });
+    let [unread, starred] = targets;
+    let held = |only_read, skip_flagged| {
+        let policy = RetentionPolicy {
+            only_read,
+            skip_flagged,
+            ..retention(inbox)
+        };
+        db.protected_from_cleanup(&targets, policy, 5000)
+            .unwrap()
+            .into_iter()
+            .collect::<HashSet<_>>()
+    };
+    assert!(held(false, false).is_empty());
+    assert_eq!(held(true, false), HashSet::from([unread]));
+    assert_eq!(held(false, true), HashSet::from([starred]));
+    assert_eq!(held(true, true), HashSet::from(targets));
+}
+
+#[test]
 fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
     let mut db = empty_storage();
     let who = account(&mut db);
     let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let policy = retention(inbox);
     let all = folder(&mut db, who, MailboxRole::All);
     let mut letter = mail(1, "Travel", &[]);
     letter.flags.seen = true;
@@ -501,7 +605,8 @@ fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
     assert!(db.retain_attachment(&source, Some(b"file")).unwrap());
     let original = insert(&mut db, inbox, letter);
     assert_eq!(
-        db.protected_from_cleanup(&[original]).unwrap(),
+        db.protected_from_cleanup(&[original], policy, 5000)
+            .unwrap(),
         vec![original]
     );
     let expenses = query(OrganizerView::Expenses(ExpenseFilter::Unreviewed));
@@ -514,7 +619,7 @@ fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
     assert_eq!(db.organizer(&expenses).unwrap().rows, 1);
     assert!(db.retain_attachment(&source, None).unwrap());
     assert!(
-        db.protected_from_cleanup(&[original, copy])
+        db.protected_from_cleanup(&[original, copy], policy, 5000)
             .unwrap()
             .is_empty()
     );

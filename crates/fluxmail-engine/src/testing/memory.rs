@@ -4177,14 +4177,19 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
-    fn protected_from_cleanup(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError> {
+    fn protected_from_cleanup(
+        &self,
+        ids: &[MessageId],
+        policy: RetentionPolicy,
+        cutoff: i64,
+    ) -> Result<Vec<MessageId>, StorageError> {
         let data = locked(&self.0);
         Ok(ids
             .iter()
             .copied()
             .filter(|id| {
                 data.location(*id)
-                    .is_some_and(|(row, _)| organizer::protected(&data, row))
+                    .is_some_and(|(row, _)| organizer::protected(&data, row, policy, cutoff))
             })
             .collect())
     }

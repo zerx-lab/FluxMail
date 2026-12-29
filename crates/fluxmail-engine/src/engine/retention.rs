@@ -161,12 +161,6 @@ fn candidates(
         flagged: policy.skip_flagged.then_some(false),
         ..SearchCriteria::default()
     };
-    let awaiting_reply: HashSet<MessageId> = storage
-        .reply_reminders()?
-        .into_iter()
-        .filter(|reminder| !reminder.fired)
-        .map(|reminder| reminder.message)
-        .collect();
     let page_len = usize::try_from(PAGE).unwrap_or(usize::MAX);
     let mut busy = ops::busy(storage, folder.account)?;
     busy.extend(ops::in_flight(storage)?);
@@ -178,18 +172,13 @@ fn candidates(
         let full = page.len() >= page_len;
         let possible: Vec<_> = page
             .iter()
-            .filter(|message| {
-                message.snoozed_until.is_none()
-                    && message.returned_at.is_none_or(|at| at < cutoff)
-                    && !message.set_aside
-                    && !message.pinned
-                    && !awaiting_reply.contains(&message.id)
-                    && !busy.contains(&message.id)
-            })
+            .filter(|message| !busy.contains(&message.id))
             .map(|message| message.id)
             .collect();
+        // A different label (including Gmail's All Mail) can carry the
+        // only snooze or reply reminder. Check all copies in one lookup.
         let protected: HashSet<_> = storage
-            .protected_from_cleanup(&possible)?
+            .protected_from_cleanup(&possible, *policy, cutoff)?
             .into_iter()
             .collect();
         ids.extend(possible.into_iter().filter(|id| !protected.contains(id)));

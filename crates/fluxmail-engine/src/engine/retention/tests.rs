@@ -252,6 +252,64 @@ fn what_the_person_put_by_for_later_is_left_alone() {
 }
 
 #[test]
+fn retention_preview_and_deletion_honor_a_snooze_on_another_label() {
+    let fx = rig::server();
+    fx.server.add_mailbox("All Mail", Some(MailboxRole::All));
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let all = rig.mailbox("All Mail").id;
+    let mut storage = rig.fx.storage.clone();
+    let now = rig.fx.clock.now();
+    let [target, copy] = [inbox, all].map(|mailbox| {
+        storage
+            .insert_messages(
+                mailbox,
+                vec![crate::NewMessage {
+                    uid: 1,
+                    date: now - 90 * DAY,
+                    email_id: Some("renewal".into()),
+                    ..crate::NewMessage::default()
+                }],
+            )
+            .unwrap()
+            .added
+            .remove(0)
+            .id
+    });
+    let policy = policy(inbox, 60, RetentionAction::Delete);
+    let preview = |count| {
+        assert_eq!(
+            rig.engine.query(Query::RetentionPreview(policy)).unwrap(),
+            Response::RetentionPreview { count, more: false }
+        );
+    };
+    preview(1);
+    rig.engine
+        .execute(Command::Snooze {
+            messages: vec![copy],
+            until: Some(now + DAY),
+        })
+        .unwrap();
+    preview(0);
+    set(&rig, policy).unwrap();
+    assert_eq!(rig.stored(target).mailbox, inbox);
+    assert_eq!(rig.stored(copy).snoozed_until, Some(now + DAY));
+    rig.engine
+        .execute(Command::RemoveRetention { mailbox: inbox })
+        .unwrap();
+    rig.engine
+        .execute(Command::Snooze {
+            messages: vec![copy],
+            until: None,
+        })
+        .unwrap();
+    rig.fx.clock.set(now + 60 * DAY - 1);
+    preview(0);
+    rig.fx.clock.set(now + 60 * DAY);
+    preview(1);
+}
+
+#[test]
 fn preview_and_automatic_deletion_keep_local_tasks_and_expenses_until_removed() {
     use fluxmail_proto::{Expense, ExpenseStatus, MailTask, MessageRecord, TaskStatus};
     let rig = Rig::new(server_with_mail());
