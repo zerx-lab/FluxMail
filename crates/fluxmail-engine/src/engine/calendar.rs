@@ -1058,35 +1058,82 @@ fn merge_instance_answer(
     }
 }
 
-/// Whether the person declined the instance of `event` that `instance` names,
-/// or the whole event without another answer for the instance.
+/// Match the address the calendar shows and the reply would be sent from.
+/// A second invited alias may have given a different answer.
+fn invited_person<'a>(
+    storage: &Locked<'_>,
+    account: AccountId,
+    attendees: &'a [Participant],
+) -> Result<Option<&'a Participant>, Error> {
+    let listed = |address: &str| {
+        attendees
+            .iter()
+            .find(|person| person.address.trim().eq_ignore_ascii_case(address))
+    };
+    let mut identities = storage.identities(Some(account))?;
+    identities.sort_by_key(|identity| !identity.is_default);
+    for identity in identities {
+        if let Some(person) = listed(identity.address.as_str()) {
+            return Ok(Some(person));
+        }
+    }
+    Ok(storage
+        .account(account)?
+        .and_then(|row| listed(row.address.as_str())))
+}
+
+/// An answer for one occurrence takes precedence over a series answer.
+/// The organizer may report an answer made on a different device even
+/// when this account has never sent a reply here.
 fn declined(
     storage: &Locked<'_>,
     account: AccountId,
     event: &CalendarEvent,
-    instance: i64,
+    occurrence: &CalendarOccurrence,
     reader: &TimeZone,
 ) -> Result<bool, Error> {
-    let own = match event
+    let change = event
         .overrides
         .iter()
-        .find(|change| recurrence::instant(&change.recurrence_id, reader) == instance)
-    {
-        Some(change) => {
-            let key = invites::instance_key(Some(&change.recurrence_id));
-            storage
-                .invitation(account, &event.uid, &key)?
-                .and_then(|record| record.response)
+        .find(|change| recurrence::instant(&change.recurrence_id, reader) == occurrence.instance);
+    if let Some(change) = change {
+        let key = invites::instance_key(Some(&change.recurrence_id));
+        if let Some(answer) = storage
+            .invitation(account, &event.uid, &key)?
+            .and_then(|record| record.response)
+        {
+            return Ok(answer == InvitationResponse::Declined);
         }
-        None => None,
+    }
+    let series = storage
+        .invitation(account, &event.uid, "")?
+        .and_then(|record| record.response);
+    let series_declined = series == Some(InvitationResponse::Declined);
+    let specific = change.filter(|item| !item.attendees.is_empty());
+    if occurrence.organizer.is_none() || (series.is_some() && specific.is_none()) {
+        return Ok(series_declined);
+    }
+    // Most meetings have no declines. Avoid querying the account's
+    // identities unless a reported answer could change this decision.
+    let reported = occurrence
+        .attendees
+        .iter()
+        .any(|person| person.status == ParticipationStatus::Declined);
+    if !series_declined && !reported {
+        return Ok(false);
+    }
+    let Some(person) = invited_person(storage, account, &occurrence.attendees)? else {
+        return Ok(series_declined);
     };
-    let response = match own {
-        Some(response) => Some(response),
-        None => storage
-            .invitation(account, &event.uid, "")?
-            .and_then(|record| record.response),
-    };
-    Ok(response == Some(InvitationResponse::Declined))
+    let answered_separately = specific.is_some_and(|change| {
+        change.attendees.iter().any(|other| {
+            is_person(person, other) && other.status != ParticipationStatus::NeedsAction
+        })
+    });
+    if series.is_none() || answered_separately {
+        return Ok(person.status == ParticipationStatus::Declined);
+    }
+    Ok(series_declined)
 }
 
 /// The instant the local day of a whole-day event's UTC midnight starts in
@@ -1160,13 +1207,7 @@ pub(crate) fn check_reminders(
                     continue;
                 }
                 if let Some(account) = invited
-                    && declined(
-                        storage,
-                        account,
-                        &event,
-                        occurrence.instance,
-                        &reminder_zone,
-                    )?
+                    && declined(storage, account, &event, &occurrence, &reminder_zone)?
                 {
                     continue;
                 }

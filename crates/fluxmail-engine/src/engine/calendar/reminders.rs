@@ -81,7 +81,7 @@ fn resolve(
     }
     if calendar.kind == CalendarKind::Invitations
         && let Some(account) = calendar.account
-        && declined(storage, account, &event, item.instance, &zone)?
+        && declined(storage, account, &event, &item, &zone)?
     {
         return Ok(None);
     }

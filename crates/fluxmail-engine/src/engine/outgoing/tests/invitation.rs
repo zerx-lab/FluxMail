@@ -1292,6 +1292,116 @@ fn a_declined_invitation_does_not_remind() {
     assert_eq!(reminded, ["Other"]);
 }
 
+fn with_status(event: &str, address: &str, status: &str) -> String {
+    event.replace(
+        &format!("PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{address}"),
+        &format!("PARTSTAT={status}:mailto:{address}"),
+    )
+}
+
+fn alarms_at(inbox: &Inbox, now: i64) -> Vec<(String, String)> {
+    let mut storage = inbox.engine.shared.lock().unwrap();
+    inbox.fixture.clock.set(now);
+    check_reminders(&inbox.engine.shared, &mut storage).unwrap();
+    std::iter::from_fn(|| inbox.events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::CalendarReminder { summary, token, .. } => Some((summary, token.unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_decline_on_another_device_silences_only_the_invited_address() {
+    use fluxmail_proto::{EmailAddress, IdentityFields};
+
+    let inbox = Inbox::open();
+    inbox
+        .engine
+        .execute(Command::AddIdentity {
+            account: inbox.account,
+            fields: IdentityFields {
+                name: "Team".to_owned(),
+                address: EmailAddress::parse(BOB).unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: true,
+                signature_position: Default::default(),
+            },
+        })
+        .unwrap();
+    let both = event(1, 1, "20261216T09", "");
+    let only_ada = both.replace(BOB, EVE);
+    for (name, invited, declined) in [
+        ("Default declined", &both, BOB),
+        ("Alias declined", &both, ADA),
+        ("Only alias invited", &only_ada, ADA),
+        ("Someone else declined", &only_ada, EVE),
+    ] {
+        let request = with_status(invited, declined, "DECLINED")
+            .replace("UID:weekly", &format!("UID:{}", name.replace(' ', "-")))
+            .replace("SUMMARY:Weekly", &format!("SUMMARY:{name}"));
+        let shown = inbox.read(GRACE, &ics("REQUEST", &[request]));
+        assert_eq!(shown.state.response, None);
+        assert_eq!(status_of(&shown, declined), ParticipationStatus::Declined);
+    }
+    assert_eq!(inbox.shown().len(), 4);
+    let mut reminded: Vec<_> = alarms_at(&inbox, FIRST - 300)
+        .into_iter()
+        .map(|(summary, _)| summary)
+        .collect();
+    reminded.sort();
+    assert_eq!(reminded, ["Alias declined", "Someone else declined"]);
+}
+
+#[test]
+fn a_decline_reported_for_one_week_overrides_a_local_series_acceptance() {
+    use ParticipationStatus::{Accepted, Declined};
+
+    let inbox = Inbox::open();
+    let weekly = event(1, 1, "20261216T09", WEEKLY);
+    let exception = with_status(&event(2, 2, "20261223T09", SECOND_WEEK), ADA, "DECLINED");
+    let mail = inbox.deliver(GRACE, &ics("REQUEST", &[weekly, exception]));
+    respond(
+        &inbox.engine,
+        inbox.account,
+        mail,
+        InvitationResponse::Accepted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inbox.record().response, Some(InvitationResponse::Accepted));
+    assert_eq!(inbox.standing(ADA), [Accepted, Declined, Accepted]);
+    assert_eq!(alarms_at(&inbox, FIRST - 300).len(), 1);
+    assert!(alarms_at(&inbox, FIRST + WEEK - 300).is_empty());
+    assert_eq!(alarms_at(&inbox, FIRST + 2 * WEEK - 300).len(), 1);
+}
+
+#[test]
+fn a_later_decline_from_the_organizer_retires_a_deferred_reminder() {
+    let inbox = Inbox::open();
+    inbox.read(GRACE, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+    let (_, token) = alarms_at(&inbox, FIRST - 300).pop().unwrap();
+    inbox
+        .engine
+        .execute(Command::SnoozeCalendarReminder { token, minutes: 5 })
+        .unwrap();
+    let update = with_status(&event(1, 2, "20261216T09", ""), ADA, "DECLINED");
+    inbox.read(GRACE, &ics("REQUEST", &[update]));
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::Declined]);
+    assert!(alarms_at(&inbox, FIRST).is_empty());
+    assert!(
+        inbox
+            .fixture
+            .storage
+            .clone()
+            .snoozed_calendar_reminders()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn a_draft_that_cannot_be_an_invitation_is_refused_without_queueing_anything() {
     let (fixture, account, smtp) = setup();
