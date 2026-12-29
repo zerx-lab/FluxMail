@@ -50,14 +50,11 @@ impl Engine {
     ) -> Result<ContactPage, Error> {
         let ContactPageRequest {
             search,
-            mut scope,
+            scope,
             sort,
             offset,
             limit,
         } = request;
-        if let ContactScope::Team { title, .. } = &mut scope {
-            *title = fold(title.trim()).into_owned();
-        }
         let terms: Vec<_> = search
             .split_whitespace()
             .map(fold)
@@ -83,7 +80,7 @@ impl Engine {
                 Err(error) => return Err(error),
             },
             ContactScope::Ids(ids) => Members::Ids(ids.into_iter().collect()),
-            scope => Members::Scope(scope),
+            scope => Members::scope(scope),
         };
         drop(storage);
         let mut selected = match selected {
@@ -229,7 +226,20 @@ enum Members {
     Duplicates(HashMap<ContactId, Vec<String>>),
 }
 
+/// The same saved contacts as the team pager, before sorting and paging.
+pub(super) fn team_filter(scope: ContactScope) -> impl Fn(&ContactSummary) -> bool {
+    let members = Members::scope(scope);
+    move |person| members.contains(person)
+}
+
 impl Members {
+    fn scope(mut scope: ContactScope) -> Self {
+        if let ContactScope::Team { title, .. } = &mut scope {
+            *title = fold(title.trim()).into_owned();
+        }
+        Self::Scope(scope)
+    }
+
     fn contains(&self, contact: &ContactSummary) -> bool {
         match self {
             Self::Scope(scope) => match scope {

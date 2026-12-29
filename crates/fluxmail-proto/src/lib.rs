@@ -109,9 +109,10 @@ pub use compose::{
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
-    ContactGroup, ContactId, ContactImport, ContactImportReview, ContactPage, ContactPageRequest,
-    ContactPhone, ContactPhoto, ContactRosterAction, ContactRosterReview, ContactRosterRow,
-    ContactScope, ContactSort, ContactSource, ContactSummary, ContactTeam, ContactUrl,
+    ContactGroup, ContactGroupReview, ContactId, ContactImport, ContactImportReview, ContactPage,
+    ContactPageRequest, ContactPhone, ContactPhoto, ContactRosterAction, ContactRosterReview,
+    ContactRosterRow, ContactScope, ContactSort, ContactSource, ContactSummary, ContactTeam,
+    ContactUrl,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, DiscoveredCertificate,

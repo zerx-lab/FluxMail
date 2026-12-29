@@ -697,6 +697,13 @@ pub enum Query {
     /// The contact groups of the address book, by name. Ask again after
     /// [`Event::ContactsChanged`].
     ContactGroups,
+    /// Compare the saved contacts of one team with a local group. Only a
+    /// [`crate::ContactScope::Team`] scope is accepted.
+    ContactGroupReview {
+        id: ContactId,
+        #[debug(skip)]
+        scope: crate::ContactScope,
+    },
     /// The keyservers the engine looks keys up on, in the order it asks
     /// them ([`Query::DiscoverKeys`]) and publishes to
     /// ([`Command::PublishKey`]). Until [`Command::SetKeyservers`] is used,
@@ -904,6 +911,7 @@ pub enum Response {
     SavedSearches(Vec<SavedSearch>),
     Tags(Vec<Tag>),
     ContactGroups(Vec<ContactGroup>),
+    ContactGroupReview(crate::ContactGroupReview),
     Keyservers(Vec<Keyserver>),
     KeyPublications(Vec<KeyPublication>),
     Templates(Vec<Template>),
@@ -2028,6 +2036,18 @@ pub enum Command {
         name: String,
         #[debug(skip)]
         people: Vec<crate::ContactSummary>,
+    },
+    /// Apply only explicitly chosen changes from [`Query::ContactGroupReview`].
+    /// The same group and team must still match the review. This only edits
+    /// one local group and publishes [`Event::ContactsChanged`].
+    ApplyContactGroupReview {
+        id: ContactId,
+        #[debug(skip)]
+        scope: crate::ContactScope,
+        #[debug(skip)]
+        expected: Bytes,
+        add: Vec<ContactId>,
+        remove: Vec<ContactId>,
     },
     /// Renames a contact group. Answered with [`Event::ContactsChanged`].
     RenameContactGroup {
@@ -5104,6 +5124,35 @@ mod tests {
         round_trip(&Command::CreateContactGroupChecked {
             name: "Research".to_owned(),
             people: page.items.clone(),
+        });
+        let id = ContactId::new(9);
+        let scope = ContactScope::Team {
+            book: "local".to_owned(),
+            organization: Some("Example".to_owned()),
+            department: Some("Engineering".to_owned()),
+            title: String::new(),
+        };
+        let query = Query::ContactGroupReview {
+            id,
+            scope: scope.clone(),
+        };
+        round_trip(&query);
+        assert!(!format!("{query:?}").contains("Engineering"));
+        let expected = Bytes(vec![7; 32]);
+        let review = Response::ContactGroupReview(crate::ContactGroupReview {
+            name: "Engineering".to_owned(),
+            additions: page.items.clone(),
+            version: expected.clone(),
+            ..Default::default()
+        });
+        round_trip(&review);
+        assert!(!format!("{review:?}").contains("Engineering"));
+        round_trip(&Command::ApplyContactGroupReview {
+            id,
+            scope,
+            expected,
+            add: vec![ContactId::new(8)],
+            remove: vec![ContactId::new(10)],
         });
         round_trip(&Response::ContactPage(page));
         round_trip(&Query::ContactsByEmail {

@@ -27,6 +27,7 @@ use crate::{
 mod discovery;
 mod import;
 mod queries;
+mod review;
 mod roster;
 mod sync;
 

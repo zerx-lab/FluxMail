@@ -350,6 +350,9 @@ impl Engine {
                 .map(Response::ContactRosterReview),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
+            Query::ContactGroupReview { id, scope } => self
+                .contact_group_review(id, &scope)
+                .map(Response::ContactGroupReview),
             Query::Calendars => self.calendars().map(Response::Calendars),
             Query::CalendarImportPreview { calendar, data } => self
                 .calendar_import(calendar, &data.0, None)
@@ -682,6 +685,13 @@ impl Engine {
             Command::CreateContactGroupChecked { name, people } => {
                 self.create_contact_group_checked(&name, &people)
             }
+            Command::ApplyContactGroupReview {
+                id,
+                scope,
+                expected,
+                add,
+                remove,
+            } => self.apply_contact_group_review(id, &scope, expected, &add, &remove),
             Command::RenameContactGroup { id, name } => self.rename_contact_group(id, &name),
             Command::AddContactGroupMembers { id, members } => {
                 self.add_contact_group_members(id, &members)

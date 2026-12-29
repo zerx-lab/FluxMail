@@ -193,6 +193,42 @@ pub struct ContactGroup {
     pub book: Option<String>,
 }
 
+/// One saved team compared with one local group. Only contacts in the
+/// chosen physical book can be selected, once each regardless of how many
+/// addresses they have. The comparison itself never changes membership.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactGroupReview {
+    pub name: String,
+    /// Matching people who have not joined this group.
+    pub additions: Vec<ContactSummary>,
+    /// Same-book members outside the filter. These are retained unless
+    /// the user specifically asks to take them out of this group.
+    pub outside: Vec<ContactSummary>,
+    /// Matching people already in the group.
+    pub included: Vec<ContactSummary>,
+    /// Resolved members of other books and pending uploads. Always kept.
+    pub other_books: u32,
+    /// Existing member keys without a unique contact. Always kept.
+    pub unresolved: u32,
+    /// Matching contacts whose UID cannot identify them in a local group.
+    pub ambiguous: u32,
+    /// Binds the group, original member keys, filter and reviewed people.
+    pub version: Bytes,
+}
+
+impl std::fmt::Debug for ContactGroupReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContactGroupReview").finish_non_exhaustive()
+    }
+}
+
+impl ContactGroupReview {
+    /// An empty or disappeared department cannot authorize any removals.
+    pub fn has_team(&self) -> bool {
+        !self.additions.is_empty() || !self.included.is_empty()
+    }
+}
+
 /// Where a synced contact lives.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContactSource {
