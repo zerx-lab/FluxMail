@@ -773,6 +773,7 @@
   "compose.blind.move": "Move %{count} visible recipients to Bcc",
   "compose.blind.undo": "Undo move to Bcc",
   "compose.review.file": "The message mentions an attachment, but no file is attached.",
+  "office.template.review": "Unfilled template fields remain in this message (%{fields}). Check them before sending.",
   "compose.review.schedule": "Schedule anyway",
   "compose.review.send": "Send anyway",
   "compose.review.failed": "Couldn’t confirm sending. The message wasn’t queued.",

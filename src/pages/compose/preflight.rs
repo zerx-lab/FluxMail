@@ -12,6 +12,7 @@ pub(super) struct Review {
     pub(super) conflict: Option<String>,
     empty_subject: bool,
     missing_file: bool,
+    unfilled: Option<String>,
     other_account: bool,
     exposed: Option<usize>,
     domain: Option<(String, &'static str)>,
@@ -20,7 +21,12 @@ pub(super) struct Review {
 }
 
 impl Review {
-    pub(super) fn for_message(draft: &Draft, entered: &str, original: Option<&Draft>) -> Self {
+    pub(super) fn for_message(
+        draft: &Draft,
+        entered: &str,
+        html: &str,
+        original: Option<&Draft>,
+    ) -> Self {
         let visible = draft.to.len().saturating_add(draft.cc.len());
         let domain = draft
             .to
@@ -34,6 +40,7 @@ impl Review {
                 .as_ref()
                 .map(|invitation| super::meeting::review(draft, invitation)),
             empty_subject: draft.subject.trim().is_empty(),
+            unfilled: unresolved(&draft.subject, entered, html),
             missing_file: !draft
                 .attachments
                 .iter()
@@ -94,6 +101,9 @@ impl Review {
         }
         if self.blind_typo {
             items.push(nsh_core::t!("office.review.blind_typo"));
+        }
+        if let Some(fields) = self.unfilled {
+            items.push(nsh_core::t!("office.template.review", fields = fields));
         }
         if self.missing_file {
             items.push(nsh_core::t!("compose.review.file"));
@@ -164,6 +174,31 @@ fn suspect_domain(address: &str) -> Option<(String, &'static str)> {
         _ => return None,
     };
     Some((domain, suggestion))
+}
+
+/// Check the author's content, including link targets, before the quoted
+/// conversation is appended. Do not copy values or the message into a dialog.
+fn unresolved(subject: &str, entered: &str, html: &str) -> Option<String> {
+    let names = super::templates::field_names([subject, entered, html]);
+    if names.is_empty() {
+        return None;
+    }
+    let mut shown = names
+        .iter()
+        .take(3)
+        .map(|name| {
+            let mut chars = name.chars();
+            let mut field = chars.by_ref().take(36).collect::<String>();
+            if chars.next().is_some() {
+                field.push('…');
+            }
+            format!("{{{{{field}}}}}")
+        })
+        .collect::<Vec<_>>();
+    if names.len() > shown.len() {
+        shown.push("…".to_owned());
+    }
+    Some(shown.join(", "))
 }
 
 // The composer supplies just the new text. A pasted thread may also have
@@ -254,6 +289,34 @@ mod tests {
     }
 
     #[test]
+    fn template_checks_share_the_placeholder_grammar_and_omit_values_and_quotes() {
+        let mut draft = super::super::new_draft(ComposeId(1), AccountId::new(7));
+        draft.subject = "Report {{ team.name }}".to_owned();
+        draft.text = Some("Their quoted {{other}}".to_owned());
+        let review = Review::for_message(
+            &draft,
+            "Hi {{部门}}, {{ team.name }}",
+            "<a href=\"{{project_url}}\">Go</a>",
+            None,
+        );
+        assert_eq!(
+            review.unfilled.as_deref(),
+            Some("{{project_url}}, {{team.name}}, {{部门}}")
+        );
+        assert_eq!(unresolved("{{bad name}}", "{{}}", "{{unclosed"), None);
+        assert_eq!(
+            unresolved("{{bad {{ok}}", "", "").as_deref(),
+            Some("{{ok}}")
+        );
+        assert_eq!(
+            unresolved("{{a}}{{b}}{{c}}{{d}}", "", "").as_deref(),
+            Some("{{a}}, {{b}}, {{c}}, …")
+        );
+        let long = format!("{{{{{}}}}}", "甲".repeat(512));
+        assert_eq!(unresolved(&long, "", "").unwrap().chars().count(), 41);
+    }
+
+    #[test]
     fn checks_only_exposed_addresses_and_ordinary_files() {
         let mut draft = super::super::new_draft(ComposeId(1), AccountId::new(7));
         draft.subject = "Plans".to_owned();
@@ -263,7 +326,7 @@ mod tests {
                 name: None,
             })
             .collect();
-        assert!(Review::for_message(&draft, "", None).is_empty());
+        assert!(Review::for_message(&draft, "", "", None).is_empty());
         draft.to = draft.bcc.split_off(10);
         draft.attachments.push(NewAttachment {
             name: "logo.png".to_owned(),
@@ -271,11 +334,11 @@ mod tests {
             content_id: Some("logo".to_owned()),
             content: AttachmentContent::Bytes(fluxmail_proto::Bytes(Vec::new())),
         });
-        let review = Review::for_message(&draft, "见附件", None);
+        let review = Review::for_message(&draft, "见附件", "", None);
         assert_eq!(review.exposed, Some(10));
         assert!(review.missing_file);
         draft.attachments.first_mut().unwrap().content_id = None;
-        assert!(!Review::for_message(&draft, "见附件", None).missing_file);
+        assert!(!Review::for_message(&draft, "见附件", "", None).missing_file);
     }
 
     #[test]
@@ -284,7 +347,7 @@ mod tests {
         draft.reply_of = Some(MessageId::new(8));
         let original = draft.clone();
         draft.account = AccountId::new(5);
-        let review = Review::for_message(&draft, "", Some(&original));
+        let review = Review::for_message(&draft, "", "", Some(&original));
         assert!(review.other_account && review.empty_subject);
         assert!(suspect_domain("foo@gmial.com.example").is_none());
         assert_eq!(suspect_domain("foo@GMIAL.COM").unwrap().1, "gmail.com");

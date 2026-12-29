@@ -773,6 +773,7 @@
   "compose.blind.move": "将 %{count} 位公开收件人移到密送",
   "compose.blind.undo": "撤销移至密送",
   "compose.review.file": "正文提到了附件，但没有附加文件。",
+  "office.template.review": "仍有未填写的模板占位符 %{fields}。请核对后再发送。",
   "compose.review.schedule": "仍然定时发送",
   "compose.review.send": "仍然发送",
   "compose.review.failed": "无法确认发送，邮件尚未进入发件箱",

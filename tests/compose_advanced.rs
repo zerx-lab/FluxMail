@@ -226,6 +226,55 @@ fn cancelling_a_mail_review_keeps_the_draft_and_resubmission_rechecks_it() {
 }
 
 #[test]
+fn unfilled_template_fields_are_reviewed_before_send_and_schedule_but_do_not_prevent_saving() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.type_text(SUBJECT, "Shift for {{name}}").unwrap();
+    app.press("Markdown").unwrap();
+    app.type_text(BODY, "Please check {{ name }} and {{desk}}.")
+        .unwrap();
+    app.answer_dialogs_myself();
+    for schedule in [false, true] {
+        let before = app.screen().dialogs().len();
+        if schedule {
+            replace(&mut app, SUBJECT, "Shift for Grace");
+            replace(&mut app, BODY, "Please check {{desk}}.");
+            app.press(SEND_LATER).unwrap();
+            replace(&mut app, DATE, "2090-01-19 22:17");
+            app.press("role:button[Schedule]").unwrap();
+        } else {
+            app.press(SEND).unwrap();
+        }
+        app.wait_until("unfilled template fields", GONE, |s| {
+            s.dialogs().len() > before
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        let warning = dialog.message.as_deref().unwrap();
+        assert!(warning.contains("Unfilled template fields"));
+        assert_eq!(warning.matches("{{name}}").count(), usize::from(!schedule));
+        assert_eq!(warning.matches("{{desk}}").count(), 1);
+        assert!(!warning.contains("grace@example.org"));
+        assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+        app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+            .unwrap();
+        app.wait_until("review cancelled", GONE, |s| {
+            s.enabled(SEND).unwrap_or(false)
+        })
+        .unwrap();
+    }
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    let entries = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries.first().unwrap().item.kind,
+        fluxmail_proto::OutboxKind::SaveDraft
+    );
+}
+
+#[test]
 fn custom_local_schedule_uses_alias_and_can_be_canceled_from_outbox() {
     let dir = tempdir().unwrap();
     let mut app = start(dir.path(), "America/New_York");

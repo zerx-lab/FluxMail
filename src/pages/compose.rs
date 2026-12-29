@@ -1393,7 +1393,7 @@ impl ComposeFields {
 
         let (entered_html, entered_text) = self.entered_body(mode);
         let review = if action.sends() {
-            preflight::Review::for_message(&draft, &entered_text, quote)
+            preflight::Review::for_message(&draft, &entered_text, &entered_html, quote)
         } else {
             preflight::Review::default()
         };

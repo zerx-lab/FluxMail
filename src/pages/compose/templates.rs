@@ -730,31 +730,40 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
 }
 
 pub(super) fn placeholders(draft: &TemplateDraft) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for field in [
-        Some(draft.subject.as_str()),
-        draft.text.as_deref(),
-        draft.html.as_deref(),
-    ]
+    field_names(
+        [
+            Some(draft.subject.as_str()),
+            draft.text.as_deref(),
+            draft.html.as_deref(),
+        ]
+        .into_iter()
+        .flatten(),
+    )
     .into_iter()
-    .flatten()
-    {
+    .map(str::to_owned)
+    .collect()
+}
+
+/// Same names as the engine's template expansion. The last opening pair
+/// before a closing pair wins when the preceding text is not a name. Walk
+/// each group only once, including long strings of unmatched opening braces.
+pub(super) fn field_names<'a>(fields: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    for field in fields {
         let mut rest = field;
         while let Some((_, after_open)) = rest.split_once("{{") {
             let Some((inner, after)) = after_open.split_once("}}") else {
                 break;
             };
-            let name = inner.trim();
+            let name = inner.split("{{").last().unwrap_or_default().trim();
             if !name.is_empty()
                 && name
                     .chars()
                     .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
             {
-                names.insert(name.to_owned());
-                rest = after;
-            } else {
-                rest = after_open;
+                names.insert(name);
             }
+            rest = after;
         }
     }
     names
