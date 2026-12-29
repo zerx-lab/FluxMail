@@ -49,6 +49,23 @@ pub struct AttachmentComparison {
     pub unverified: Vec<AttachmentRef>,
 }
 
+/// One explicitly selected part for a local search. Never opens a server
+/// connection, decrypts protected mail or adds a file to recent history.
+/// No payload if stale, unavailable or over the read budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAttachmentPreview {
+    pub data: Option<crate::Bytes>,
+    /// Includes reading the MIME source even if decoding failed. Subtract
+    /// this from the batch allowance before asking about the next file.
+    pub inspected: u64,
+}
+
+impl LocalAttachmentPreview {
+    pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    pub const BATCH_BYTES: u64 = 128 * 1024 * 1024;
+    pub const MAX_FILES: usize = 128;
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentCategory {

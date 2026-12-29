@@ -78,6 +78,11 @@ pub enum Query {
     CompareAttachments {
         files: Vec<crate::AttachmentRef>,
     },
+    /// Read a catalogued part already on this device. No remote fallback.
+    LocalAttachmentPreview {
+        source: crate::AttachmentRef,
+        remaining: u64,
+    },
     /// Up to `limit` messages of `scope`, newest first, older than `before`
     /// when given (the last message of the previous page).
     Messages {
@@ -739,6 +744,7 @@ pub enum Response {
     RefreshAttachmentIndex(crate::AttachmentProgress),
     AttachmentResults(crate::AttachmentResults),
     CompareAttachments(crate::AttachmentComparison),
+    LocalAttachmentPreview(crate::LocalAttachmentPreview),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
     ThreadPage(crate::CorrespondencePage),
@@ -4631,6 +4637,18 @@ mod tests {
         round_trip(&Query::ValidateAttachments {
             files: vec![source.clone()],
         });
+        round_trip(&Query::LocalAttachmentPreview {
+            source: source.clone(),
+            remaining: crate::LocalAttachmentPreview::BATCH_BYTES,
+        });
+        for data in [None, Some(Bytes(vec![0, 128, 255]))] {
+            round_trip(&Response::LocalAttachmentPreview(
+                crate::LocalAttachmentPreview {
+                    data,
+                    inspected: 512,
+                },
+            ));
+        }
         round_trip(&Query::SetAttachmentRetained {
             source: source.clone(),
             retained: true,

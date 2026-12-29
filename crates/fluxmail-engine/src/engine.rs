@@ -199,6 +199,9 @@ impl Engine {
             Query::CompareAttachments { files } => self
                 .compare_attachments(files)
                 .map(Response::CompareAttachments),
+            Query::LocalAttachmentPreview { source, remaining } => self
+                .local_attachment_preview(&source, remaining)
+                .map(Response::LocalAttachmentPreview),
             Query::AttachmentResults {
                 filter,
                 offset,

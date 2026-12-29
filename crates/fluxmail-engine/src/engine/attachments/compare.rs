@@ -3,10 +3,12 @@
 //! protected message, records a use, changes retention or opens a file.
 
 use crate::{Engine, Error, parse};
-use fluxmail_proto::{AttachmentComparison, AttachmentRef, MAX_COMPARE_FILES};
+use fluxmail_proto::{
+    AttachmentComparison, AttachmentRef, Bytes, LocalAttachmentPreview, MAX_COMPARE_FILES,
+};
 use std::collections::{HashMap, HashSet};
 
-const READ_LIMIT: u64 = 128 * 1024 * 1024;
+const READ_LIMIT: u64 = LocalAttachmentPreview::BATCH_BYTES;
 const MAX_PART: u64 = 32 * 1024 * 1024;
 const MAX_SOURCE: u64 = 64 * 1024 * 1024;
 
@@ -30,7 +32,7 @@ impl Engine {
             if !seen.insert(source.clone()) {
                 continue;
             }
-            let Some(bytes) = self.comparison_part(&source, &mut remaining)? else {
+            let Some(bytes) = self.local_part(&source, &mut remaining, MAX_PART)? else {
                 report.unverified.push(source);
                 continue;
             };
@@ -45,10 +47,32 @@ impl Engine {
         Ok(report)
     }
 
-    fn comparison_part(
+    pub(in crate::engine) fn local_attachment_preview(
+        &self,
+        source: &AttachmentRef,
+        remaining: u64,
+    ) -> Result<LocalAttachmentPreview, Error> {
+        let budget = remaining.min(READ_LIMIT);
+        let mut left = budget;
+        let mut data = self
+            .local_part(source, &mut left, LocalAttachmentPreview::MAX_BYTES)?
+            .map(Bytes);
+        // MIME extraction runs without the storage lock. A refresh can
+        // replace a message while its earlier bytes are being decoded.
+        if data.is_some() && !self.shared.lock()?.attachment_member(source)? {
+            data = None;
+        }
+        Ok(LocalAttachmentPreview {
+            data,
+            inspected: budget - left,
+        })
+    }
+
+    fn local_part(
         &self,
         source: &AttachmentRef,
         remaining: &mut u64,
+        max_part: u64,
     ) -> Result<Option<Vec<u8>>, Error> {
         if source
             .part
@@ -63,7 +87,7 @@ impl Engine {
         }
         let id = source.message;
         if let Some(size) = storage.part_len(id, &source.part)? {
-            if size > MAX_PART || size > *remaining {
+            if size > max_part || size > *remaining {
                 return Ok(None);
             }
             *remaining -= size;
@@ -80,6 +104,6 @@ impl Engine {
         drop(storage);
         Ok(body
             .and_then(|raw| parse::part(&raw, &source.part))
-            .filter(|bytes| u64::try_from(bytes.len()).is_ok_and(|size| size <= MAX_PART)))
+            .filter(|bytes| u64::try_from(bytes.len()).is_ok_and(|size| size <= max_part)))
     }
 }

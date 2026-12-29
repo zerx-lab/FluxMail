@@ -313,6 +313,74 @@ fn cancellation_wins_before_commit_and_replays_never_change_pins() {
 }
 
 #[test]
+fn local_attachment_preview_uses_only_this_generation_and_charges_the_actual_source() {
+    use fluxmail_proto::LocalAttachmentPreview;
+    let (rig, source) = reader(1024);
+    // A reader fixture starts with the MIME body only. A search must
+    // resolve the exact attachment from the catalog, as the center does.
+    rig.engine
+        .query(Query::RefreshAttachmentIndex {
+            account: Some(rig.account),
+            before: None,
+            limit: 5,
+            cached_only: vec![rig.account],
+        })
+        .unwrap();
+    assert!(rig.fx.storage.attachment_member(&source).unwrap());
+    let read = |file: &AttachmentRef, remaining| {
+        let Response::LocalAttachmentPreview(result) = rig
+            .engine
+            .query(Query::LocalAttachmentPreview {
+                source: file.clone(),
+                remaining,
+            })
+            .unwrap()
+        else {
+            panic!("local preview response expected")
+        };
+        result
+    };
+    let body_size = rig.fx.storage.body_len(source.message).unwrap().unwrap();
+    let none = LocalAttachmentPreview {
+        data: None,
+        inspected: 0,
+    };
+    assert_eq!(read(&source, body_size - 1), none);
+    assert_eq!(
+        read(&source, body_size),
+        LocalAttachmentPreview {
+            data: Some(Bytes(b"old".to_vec())),
+            inspected: body_size
+        }
+    );
+    let mut db = rig.fx.storage.clone();
+    assert!(!db.part_cached(source.message, &source.part).unwrap());
+    db.set_message_part(source.message, &source.part, b"old".to_vec())
+        .unwrap();
+    assert_eq!(read(&source, 2), none);
+    assert_eq!(
+        read(&source, 3),
+        LocalAttachmentPreview {
+            data: Some(Bytes(b"old".to_vec())),
+            inspected: 3
+        }
+    );
+    let mut stale = source.clone();
+    stale.generation = stale.generation.wrapping_add(1);
+    assert_eq!(read(&stale, u64::MAX), none);
+    let mut protected = source.clone();
+    protected.part = PartId("secure:1".into());
+    assert_eq!(read(&protected, u64::MAX), none);
+    assert!(recent(&rig).groups.is_empty());
+    assert!(
+        db.summaries(&[source.message])
+            .unwrap()
+            .iter()
+            .all(|m| !m.flags.seen)
+    );
+}
+
+#[test]
 fn comparing_files_skips_unknown_sources_and_does_not_record_use() {
     let (rig, source) = reader(1024);
     let mut wrong = source.clone();
