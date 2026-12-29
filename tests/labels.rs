@@ -482,6 +482,64 @@ fn advanced_search_validates_dates_reopens_and_saves_the_same_criteria() {
 }
 
 #[test]
+fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let id = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, id, "INBOX", MailboxRole::Inbox);
+        let mut filed = message(1, "Old document");
+        // Sent in November 2023, filed on January 15, 2027 (UTC).
+        filed.saved = Some(1_800_000_000);
+        db.insert_messages(inbox, vec![filed, message(2, "Other document")])
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    let advanced = "role:button[Advanced search]";
+    let when = "role:button[Date filter]";
+    let date = "label:Start date";
+    app.press(advanced)?;
+    app.wait_for(when)?;
+    app.press(when)?;
+    app.press("role:menuitemradio[Date filed in folder]")?;
+    app.type_text(date, "2027-01-15")?;
+    app.type_text("label:End date", "2027-01-15")?;
+    app.press("role:button[Run search]")?;
+    app.wait_for("Advanced filters · on this device")?;
+    expect_message(&mut app, "Old document")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Other document", GONE)?;
+    app.press(advanced)?;
+    app.wait_for("text:Date filed in folder")?;
+    assert_eq!(app.screen().input_text(date)?, Some("2027-01-15"));
+    app.press(when)?;
+    app.press("role:menuitemradio[Last 7 days]")?;
+    app.wait_for_gone(date, GONE)?;
+    app.type_text(
+        "label:Save as smart folder (leave blank to search once)",
+        "Weekly check",
+    )?;
+    app.press("role:button[Save and search]")?;
+    let row = "id:pane-sidebar >> role:button[Weekly check]";
+    app.wait_for(row)?;
+    let db = SqliteStorage::open(&path).unwrap();
+    let saved = db.saved_searches().unwrap();
+    assert_eq!(
+        saved.first().unwrap().search.criteria,
+        fluxmail_proto::SearchCriteria {
+            younger_than: Some(7 * 86_400),
+            ..Default::default()
+        }
+    );
+    app.right_click(row)?;
+    app.press("role:menuitem[Edit smart folder…]")?;
+    app.wait_for("text:Last 7 days")?;
+    assert!(!app.screen().matches(date)?);
+    Ok(())
+}
+
+#[test]
 fn empty_local_search_explains_which_history_is_missing() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");

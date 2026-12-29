@@ -1,7 +1,9 @@
 //! The same local criteria can be run immediately or saved as a smart folder.
 
+mod dates;
+
+use dates::DateFilter;
 use fluxmail_proto::{AccountId, SavedSearchId, Search, SearchCriteria, SearchScope};
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
@@ -77,10 +79,7 @@ pub(super) fn dialog(
     let media = signal(criteria.attachment_type.clone().unwrap_or_default());
     let keyword = signal(criteria.keyword.clone().unwrap_or_default());
     let zone = ui::local_zone();
-    let first = date_label(criteria.since, false, &zone);
-    let last = date_label(criteria.before, true, &zone);
-    let since = signal(first.clone());
-    let through = signal(last.clone());
+    let dates = DateFilter::new(&criteria, &zone);
     let unread = signal(criteria.unread);
     let starred = signal(criteria.flagged);
     let attachments = signal(criteria.has_attachments);
@@ -120,7 +119,7 @@ pub(super) fn dialog(
         if !finding && trimmed.is_empty() {
             return;
         }
-        let existing = base
+        let mut existing = base
             .as_ref()
             .map(|search| search.criteria.clone())
             .unwrap_or_default();
@@ -131,19 +130,10 @@ pub(super) fn dialog(
                 non_empty(value)
             }
         };
-        let dates = range(
-            (&since.get_untracked(), &through.get_untracked()),
-            (&first, &last),
-            &existing,
-            &zone,
-        );
-        let (start, end) = match dates {
-            Ok(dates) => dates,
-            Err(reason) => {
-                issue.set(Some(Message::Label(reason)));
-                return;
-            }
-        };
+        if let Err(reason) = dates.apply(&mut existing, &zone) {
+            issue.set(Some(Message::Label(reason)));
+            return;
+        }
         if attachments.get_untracked() == Some(false)
             && (!filename.get_untracked().trim().is_empty()
                 || !media.get_untracked().trim().is_empty())
@@ -161,13 +151,11 @@ pub(super) fn dialog(
             attachment_name: edit_text(filename.get_untracked(), &existing.attachment_name),
             attachment_type: edit_text(media.get_untracked(), &existing.attachment_type),
             keyword: edit_text(keyword.get_untracked(), &existing.keyword),
-            since: start,
-            before: end,
             unread: unread.get_untracked(),
             flagged: starred.get_untracked(),
             has_attachments: attachments.get_untracked(),
             tag: selected_tag,
-            ..existing.clone()
+            ..existing
         };
         let scope = account.get_untracked().scope(initial_scope);
         let search = Search {
@@ -371,12 +359,7 @@ pub(super) fn dialog(
                                 .optional()
                                 .disabled(disabled_busy),
                         )
-                        .child(pair(
-                            ("mail.advanced.since", since),
-                            ("mail.advanced.through", through),
-                            busy,
-                        ))
-                        .child(ui::caption(tr("mail.advanced.days")))
+                        .child(dates.fields(busy, issue))
                         .child(choice(
                             "mail.advanced.read",
                             unread,
@@ -549,90 +532,4 @@ fn choice(
             }),
         ),
     )
-}
-
-fn date_label(boundary: Option<i64>, exclusive: bool, zone: &TimeZone) -> String {
-    boundary
-        .and_then(|at| at.checked_sub(i64::from(exclusive)))
-        .and_then(|at| Timestamp::from_second(at).ok())
-        .map(|ts| ts.to_zoned_datetime(zone.clone()).date().to_string())
-        .unwrap_or_default()
-}
-
-type Dates = (Option<i64>, Option<i64>);
-
-fn range(
-    entered: (&str, &str),
-    initial: (&str, &str),
-    existing: &SearchCriteria,
-    zone: &TimeZone,
-) -> Result<Dates, &'static str> {
-    let parse = |value: &str, label: &str, original: Option<i64>, exclusive: bool| {
-        let value = value.trim();
-        if value == label {
-            // Keep a saved search with a sub-day cutoff precise when editing
-            // a different criterion, also after a change of time zone.
-            return Ok(original);
-        }
-        if value.is_empty() {
-            return Ok(None);
-        }
-        let invalid = "mail.advanced.invalid_date";
-        let mut date = value.parse::<Date>().map_err(|_| invalid)?;
-        if date.to_string() != value {
-            return Err(invalid);
-        }
-        if exclusive {
-            date = date.tomorrow().map_err(|_| invalid)?;
-        }
-        let at = date
-            .at(0, 0, 0, 0)
-            .to_zoned_datetime(zone.clone())
-            .map_err(|_| invalid)?;
-        if at.date() != date {
-            return Err(invalid);
-        }
-        Ok(Some(at.timestamp().as_second()))
-    };
-    let start = parse(entered.0, initial.0, existing.since, false)?;
-    let end = parse(entered.1, initial.1, existing.before, true)?;
-    if start.zip(end).is_some_and(|(first, last)| first >= last) {
-        return Err("mail.advanced.reversed");
-    }
-    Ok((start, end))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn calendar_bounds_follow_the_local_day_and_preserve_precise_saved_cutoffs() {
-        let zone = TimeZone::get("America/New_York").unwrap();
-        for (day, hours) in [("2026-03-08", 23), ("2026-11-01", 25)] {
-            let dates = range((day, day), ("", ""), &SearchCriteria::default(), &zone).unwrap();
-            assert_eq!(dates.1.unwrap() - dates.0.unwrap(), hours * 3600);
-            assert_eq!(date_label(dates.1, true, &zone), day);
-            let existing = SearchCriteria {
-                since: dates.0.map(|t| t + 1234),
-                before: dates.1,
-                ..SearchCriteria::default()
-            };
-            assert_eq!(
-                range((day, day), (day, day), &existing, &zone).unwrap(),
-                (existing.since, existing.before)
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_and_reversed_ranges_do_not_silently_broaden_a_search() {
-        for dates in [
-            ("2026-02-29", ""),
-            ("2026-10-01", "2026-09-30"),
-            ("2026-01-01T00:00", ""),
-        ] {
-            assert!(range(dates, ("", ""), &SearchCriteria::default(), &TimeZone::UTC).is_err());
-        }
-    }
 }
