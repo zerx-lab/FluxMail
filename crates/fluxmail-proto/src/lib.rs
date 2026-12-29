@@ -176,8 +176,8 @@ pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, 
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
     BackupItem, BackupReason, ExportReport, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION,
-    MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, RestoreReport,
-    RestoredAccount, RestoredAccountOutcome,
+    MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox,
+    RestoreReport, RestoredAccount, RestoredAccountOutcome,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

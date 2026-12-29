@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use fluxmail_proto::{
     AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Bytes, Command,
     Event, ExportReport, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS, MailImportSource,
-    MailboxId, MailboxRole, MessageFlags, MessageFormat, MessageId, Pop3Retention, Pop3Settings,
-    Query, Response, Screening, ServerSettings,
+    MailboxId, MailboxRole, MessageFlags, MessageFormat, MessageId, Pop3MaildirInbox,
+    Pop3Retention, Pop3Settings, Query, Response, Screening, ServerSettings,
 };
 
 use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread, import, pending_kinds};
@@ -93,6 +93,119 @@ fn local_archive(fx: &Fixture, address: &str) -> (AccountId, MailboxId) {
         .mailbox
         .id;
     (account, mailbox)
+}
+
+#[test]
+fn a_pop3_tree_keeps_the_server_inbox_and_uidls_and_reuses_only_a_confirmed_local_folder() {
+    let fx = Fixture::new();
+    let (account, archive) = local_archive(&fx, "ada@example.com");
+    let (other, _) = local_archive(&fx, "grace@example.com");
+    let mut storage = fx.storage.clone();
+    let inbox = storage.seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let remote = storage.seed_message(inbox, 1, "On server", 10).id;
+    storage
+        .mark_downloaded(account, &["uidl-1".to_owned()], 20)
+        .unwrap();
+    let before = storage.downloaded_uidls(account).unwrap();
+    let foreign = storage
+        .create_local_mailbox(other, vec!["Imported".into()], MailboxRole::Other)
+        .unwrap()
+        .mailbox
+        .id;
+    let root = with_id("one@x", "Restore me");
+    fx.files.put("box/new/one", root.as_bytes());
+    fx.files
+        .put("box/.Kept/cur/two", with_id("two@x", "Second").as_bytes());
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let run = |request, name: &str, mailbox, messages| {
+        engine.execute(Command::ImportMailTracked {
+            request: Bytes(vec![request; ImportReport::REQUEST_BYTES]),
+            source: MailImportSource::Pop3MaildirTree {
+                account,
+                path: "box".to_owned(),
+                inbox: Pop3MaildirInbox {
+                    name: name.to_owned(),
+                    mailbox,
+                    messages,
+                },
+            },
+            checks: Vec::new(),
+        })
+    };
+    assert!(run(1, "Imported", Some(foreign), 1).is_err());
+    assert!(run(2, "INBOX", Some(inbox), 1).is_err());
+    assert!(run(3, "Imported", None, 2).is_err());
+    assert!(run(4, "kept", None, 1).is_err());
+    assert!(run(5, "Kept", Some(archive), 1).is_err());
+    assert!(storage.listing(archive).is_empty());
+    let reports = imports(&engine, || run(6, "Imported", None, 1).unwrap());
+    let first = reports.first().unwrap();
+    assert_eq!((first.stored, first.skipped), (2, 0));
+    let saved = first.local_inbox.unwrap();
+    let destination = storage.mailbox(saved).unwrap().unwrap();
+    assert!(destination.local);
+    assert_eq!(destination.mailbox.account, account);
+    assert_eq!(destination.mailbox.path, ["Imported"]);
+    assert!(run(7, "Imported", None, 1).is_err());
+    let again = imports(&engine, || run(8, "Imported", Some(saved), 1).unwrap());
+    let second = again.first().unwrap();
+    assert_eq!((second.stored, second.skipped), (0, 2));
+    assert_eq!(second.local_inbox, Some(saved));
+    assert_eq!(storage.listing(archive).len(), 1);
+    assert_eq!(storage.listing(inbox).first().unwrap().id, remote);
+    assert_eq!(storage.listing(inbox).len(), 1);
+    assert_eq!(storage.downloaded_uidls(account).unwrap(), before);
+    assert!(storage.listing(foreign).is_empty());
+    let local_id = storage.listing(saved).first().unwrap().id;
+    assert_eq!(
+        storage.message_body(local_id).unwrap().unwrap(),
+        root.as_bytes()
+    );
+    assert!(pending_kinds(&engine).is_empty());
+}
+
+#[test]
+fn a_pop3_tree_retry_pins_the_created_inbox_even_when_it_has_no_message_ids() {
+    let fx = Fixture::new();
+    let (account, archive) = local_archive(&fx, "ada@example.com");
+    fx.files.put("box/cur/one", PLAIN);
+    fx.files.put("box/.Kept/cur/two", b"interrupted");
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let run = |request, mailbox, checks| {
+        engine.execute(Command::ImportMailTracked {
+            request: Bytes(vec![request; ImportReport::REQUEST_BYTES]),
+            source: MailImportSource::Pop3MaildirTree {
+                account,
+                path: "box".to_owned(),
+                inbox: Pop3MaildirInbox {
+                    name: "Imported".into(),
+                    mailbox,
+                    messages: 1,
+                },
+            },
+            checks,
+        })
+    };
+    let failed = imports(&engine, || run(1, None, Vec::new()).unwrap());
+    let failed = failed.first().unwrap();
+    assert!(failed.failure.is_some());
+    assert_eq!(failed.checks.len(), 1);
+    let saved = failed.local_inbox.unwrap();
+    fx.files.put("box/.Kept/cur/two", QUOTING);
+    let finished = imports(&engine, || {
+        run(2, Some(saved), failed.checks.clone()).unwrap()
+    });
+    let finished = finished.first().unwrap();
+    assert_eq!((finished.stored, finished.skipped), (1, 1));
+    assert_eq!(fx.storage.listing(saved).len(), 1);
+    assert_eq!(fx.storage.listing(archive).len(), 1);
+    let mut storage = fx.storage.clone();
+    storage.delete_mailbox(saved).unwrap();
+    let replacement = storage
+        .create_local_mailbox(account, vec!["Imported".into()], MailboxRole::Other)
+        .unwrap();
+    assert!(run(3, Some(saved), failed.checks.clone()).is_err());
+    assert!(storage.listing(replacement.mailbox.id).is_empty());
 }
 
 #[test]
@@ -237,6 +350,7 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
         reports,
         [ImportReport {
             request: None,
+            local_inbox: None,
             account,
             mailbox: Some(mailbox),
             stored: 30,

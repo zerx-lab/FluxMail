@@ -158,6 +158,19 @@ pub struct ImportCheck {
     pub message: MessageId,
 }
 
+/// The separate local destination confirmed for a POP3 Maildir++ inbox.
+/// A POP3 inbox itself is reserved for the server's downloaded messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pop3MaildirInbox {
+    pub name: String,
+    /// An explicitly chosen local folder. If absent, create a new one and
+    /// refuse a name that has since been taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<MailboxId>,
+    /// Number of messages at the root shown when the user confirmed.
+    pub messages: u32,
+}
+
 /// Exactly one source which the user asked to import or retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -174,6 +187,13 @@ pub enum MailImportSource {
     MaildirTree {
         account: AccountId,
         path: String,
+    },
+    /// A tree with mail at its root for a POP3 account. Its other folders
+    /// keep their usual mapping and must not collide with the new inbox.
+    Pop3MaildirTree {
+        account: AccountId,
+        path: String,
+        inbox: Pop3MaildirInbox,
     },
 }
 
@@ -215,6 +235,9 @@ pub struct ImportReport {
     /// The folder the mail went into; `None` for a Maildir tree, which
     /// fills several.
     pub mailbox: Option<MailboxId>,
+    /// A POP3 tree's confirmed local inbox, pinned for a partial retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_inbox: Option<MailboxId>,
     /// Messages stored. They stay when the import then failed.
     pub stored: u32,
     /// Messages left out because their folder holds them, or the import
@@ -511,10 +534,20 @@ mod tests {
                     .of(&EmailAddress::parse("ada@example.com").unwrap()),
             ],
         });
+        round_trip(&MailImportSource::Pop3MaildirTree {
+            account: AccountId::new(1),
+            path: "/tmp/ada".to_owned(),
+            inbox: Pop3MaildirInbox {
+                name: "Imported inbox".to_owned(),
+                mailbox: Some(MailboxId::new(4)),
+                messages: 23,
+            },
+        });
         round_trip(&ImportReport {
             request: Some(Bytes(vec![5; ImportReport::REQUEST_BYTES])),
             account: AccountId::new(1),
-            mailbox: Some(MailboxId::new(4)),
+            mailbox: None,
+            local_inbox: Some(MailboxId::new(4)),
             stored: 20,
             skipped: 3,
             unconfirmed: 2,

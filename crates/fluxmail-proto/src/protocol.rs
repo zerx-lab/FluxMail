@@ -5645,6 +5645,7 @@ mod tests {
         round_trip(&Event::BackupRestored(RestoreReport::default()));
         round_trip(&Event::MailImported(crate::ImportReport {
             request: None,
+            local_inbox: None,
             account,
             mailbox: Some(mailbox),
             stored: 2,

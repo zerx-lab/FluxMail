@@ -160,7 +160,8 @@ impl Store {
                 self.account_of(*mailbox).ok_or(Message::NotFound)?,
                 Some(*mailbox),
             ),
-            MailImportSource::MaildirTree { account, .. } => (*account, None),
+            MailImportSource::MaildirTree { account, .. }
+            | MailImportSource::Pop3MaildirTree { account, .. } => (*account, None),
         };
         let (waiting, report) = WaitingImport::start(account, mailbox);
         let command = Command::ImportMailTracked {
@@ -192,6 +193,7 @@ mod tests {
         let mailbox = MailboxId::new(13);
         Ok(ImportReport {
             request: None,
+            local_inbox: None,
             account: AccountId::new(1),
             mailbox: Some(mailbox),
             stored: count,

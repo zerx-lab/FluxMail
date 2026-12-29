@@ -18,14 +18,16 @@ use std::collections::{BTreeMap, HashSet};
 
 use fluxmail_proto::{
     AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, ExportReport,
-    MAX_ARCHIVE_SELECTION, MailboxId, MailboxRole, MessageId, MessageSummary, SearchCriteria,
-    SearchScope,
+    MAX_ARCHIVE_SELECTION, MailboxId, MailboxRole, MessageId, MessageSummary, Pop3MaildirInbox,
+    SearchCriteria, SearchScope, ServerSettings,
 };
 
 use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
 use super::{MAX_IMPORT_MESSAGE, Tally, import_target, mbox};
+use crate::driver::Placement;
 use crate::engine::Engine;
-use crate::engine::place::role_mailbox;
+use crate::engine::folders::folder_name;
+use crate::engine::place::{account_settings, announce_mailboxes, role_mailbox};
 use crate::{Error, FileError, FileErrorKind, Storage, StoredMailbox};
 
 /// How many messages of a folder are looked up at a time while it is
@@ -378,12 +380,26 @@ impl Engine {
         path: &str,
         tally: &mut Tally,
     ) -> Result<(), Error> {
-        let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
         let found = self.maildir_files(path)?.ok_or_else(|| {
             Error::InvalidTransfer(
                 "the directory is not a Maildir: it has no cur or new".to_owned(),
             )
         })?;
+        self.store_maildir_files(mailbox, found, tally)
+    }
+
+    fn store_maildir_files(
+        &self,
+        mailbox: MailboxId,
+        found: Vec<MaildirFile>,
+        tally: &mut Tally,
+    ) -> Result<(), Error> {
+        let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
+        if tally.local_inbox.is_some() && placement != Placement::Local {
+            return Err(Error::InvalidTransfer(
+                "the POP3 account changed".to_owned(),
+            ));
+        }
         if found.is_empty() {
             return Err(Error::InvalidTransfer(
                 "the Maildir holds no message".to_owned(),
@@ -410,16 +426,17 @@ impl Engine {
         account: AccountId,
         path: &str,
     ) -> Result<(), Error> {
-        self.import_maildir_tree_with(account, path, Tally::default())
+        self.import_maildir_tree_with(account, path, None, Tally::default())
     }
 
     pub(super) fn import_maildir_tree_with(
         &self,
         account: AccountId,
         path: &str,
+        local: Option<Pop3MaildirInbox>,
         mut tally: Tally,
     ) -> Result<(), Error> {
-        let done = self.store_maildir_tree(account, path, &mut tally);
+        let done = self.store_maildir_tree(account, path, local, &mut tally);
         self.conclude_import(account, None, tally, done)
     }
 
@@ -427,6 +444,7 @@ impl Engine {
         &self,
         account: AccountId,
         path: &str,
+        local: Option<Pop3MaildirInbox>,
         tally: &mut Tally,
     ) -> Result<(), Error> {
         let files = &*self.shared.files;
@@ -453,23 +471,131 @@ impl Engine {
                 ));
             }
         }
-        let root_has_mail = self
-            .maildir_files(path)?
-            .is_some_and(|found| !found.is_empty());
-        if !root_has_mail && folders.is_empty() {
+        let root = self.maildir_files(path)?.unwrap_or_default();
+        if root.is_empty() && folders.is_empty() {
             return Err(Error::InvalidTransfer(
                 "the Maildir tree holds no message".to_owned(),
             ));
         }
-        if root_has_mail {
+        if let Some(local) = local {
+            let key = local.name.to_lowercase();
+            if local.messages == 0
+                || u32::try_from(root.len()) != Ok(local.messages)
+                || folders.keys().any(|path| {
+                    path.first()
+                        .is_some_and(|name| name.trim().to_lowercase() == key)
+                })
+            {
+                return Err(Error::InvalidTransfer(
+                    "the Maildir changed after confirmation".to_owned(),
+                ));
+            }
+            let inbox = self.pop3_import_inbox(account, local)?;
+            tally.local_inbox = Some(inbox);
+            self.store_maildir_files(inbox, root, tally)?;
+        } else if !root.is_empty() {
             let inbox = role_mailbox(&*self.shared.lock()?, account, MailboxRole::Inbox)?;
-            self.store_maildir(inbox, path, tally)?;
+            self.store_maildir_files(inbox, root, tally)?;
         }
         for (folder, dir) in folders {
-            let mailbox = self.ensure_folder(account, &folder)?;
+            let mailbox = if let Some(inbox) = tally.local_inbox {
+                self.pop3_import_folder(account, &folder, inbox)?
+            } else {
+                self.ensure_folder(account, &folder)?
+            };
             self.store_maildir(mailbox, &dir, tally)?;
         }
         Ok(())
+    }
+
+    /// Child folders of a confirmed POP3 restore stay local, even if the
+    /// account's settings changed while reading an earlier folder.
+    fn pop3_import_folder(
+        &self,
+        account: AccountId,
+        folder: &[String],
+        inbox: MailboxId,
+    ) -> Result<MailboxId, Error> {
+        let mut storage = self.shared.lock()?;
+        if !matches!(
+            account_settings(&*storage, account)?,
+            ServerSettings::Pop3(_)
+        ) {
+            return Err(Error::InvalidTransfer("expected a POP3 account".to_owned()));
+        }
+        let existing = storage.mailboxes(Some(account))?;
+        let mut path = Vec::new();
+        let mut destination = None;
+        for part in folder {
+            if folder_name(part)? != part.as_str() {
+                return Err(Error::InvalidMailboxName);
+            }
+            path.push(part.clone());
+            let mut found = existing.iter().filter(|row| row.mailbox.path == path);
+            let id = match (found.next(), found.next()) {
+                (Some(row), None)
+                    if row.local && row.mailbox.selectable && row.mailbox.id != inbox =>
+                {
+                    row.mailbox.id
+                }
+                (None, _) => {
+                    let created =
+                        storage.create_local_mailbox(account, path.clone(), MailboxRole::Other)?;
+                    announce_mailboxes(&mut storage, account)?;
+                    created.mailbox.id
+                }
+                _ => {
+                    return Err(Error::InvalidTransfer(
+                        "invalid local Maildir folder".to_owned(),
+                    ));
+                }
+            };
+            destination = Some(id);
+        }
+        destination.ok_or(Error::InvalidMailboxName)
+    }
+
+    /// Check and create under the same lock. A folder created by another
+    /// operation after confirmation is never treated as permission to append.
+    fn pop3_import_inbox(
+        &self,
+        account: AccountId,
+        target: Pop3MaildirInbox,
+    ) -> Result<MailboxId, Error> {
+        let mut storage = self.shared.lock()?;
+        if !matches!(
+            account_settings(&*storage, account)?,
+            ServerSettings::Pop3(_)
+        ) {
+            return Err(Error::InvalidTransfer("expected a POP3 account".to_owned()));
+        }
+        if folder_name(&target.name)? != target.name.as_str() {
+            return Err(Error::InvalidMailboxName);
+        }
+        let key = target.name.to_lowercase();
+        let folders = storage.mailboxes(Some(account))?;
+        let mut matches = folders.iter().filter(
+            |row| matches!(row.mailbox.path.as_slice(), [name] if name.to_lowercase() == key),
+        );
+        match (target.mailbox, matches.next(), matches.next()) {
+            (Some(id), Some(row), None)
+                if row.mailbox.id == id
+                    && row.local
+                    && row.mailbox.selectable
+                    && row.mailbox.role == MailboxRole::Other
+                    && row.mailbox.path.first() == Some(&target.name) =>
+            {
+                Ok(id)
+            }
+            (None, None, None) => {
+                let created =
+                    storage.create_local_mailbox(account, vec![target.name], MailboxRole::Other)?;
+                announce_mailboxes(&mut storage, account)?;
+                Ok(created.mailbox.id)
+            }
+            (Some(id), _, _) => Err(Error::MailboxNotFound(id)),
+            (None, _, _) => Err(Error::MailboxExists(target.name)),
+        }
     }
 
     /// The messages of a Maildir, `cur` then `new`, by name; every one

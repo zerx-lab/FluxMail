@@ -55,8 +55,13 @@ impl Engine {
                 self.import_maildir_with(mailbox, &path, tally)
             }
             MailImportSource::MaildirTree { account, path } => {
-                self.import_maildir_tree_with(account, &path, tally)
+                self.import_maildir_tree_with(account, &path, None, tally)
             }
+            MailImportSource::Pop3MaildirTree {
+                account,
+                path,
+                inbox,
+            } => self.import_maildir_tree_with(account, &path, Some(inbox), tally),
         }
     }
 }

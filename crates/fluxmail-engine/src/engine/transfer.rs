@@ -74,6 +74,7 @@ struct Prepared {
 #[derive(Default)]
 struct Tally {
     request: Option<Bytes>,
+    local_inbox: Option<MailboxId>,
     resume: retry::Resume,
     stored: u32,
     skipped: u32,
@@ -174,6 +175,7 @@ impl Engine {
         mailbox: Option<MailboxId>,
         Tally {
             request,
+            local_inbox,
             resume,
             stored,
             skipped,
@@ -190,6 +192,7 @@ impl Engine {
             .lock()?
             .publish(Event::MailImported(ImportReport {
                 request,
+                local_inbox,
                 account,
                 mailbox,
                 stored,
@@ -257,6 +260,11 @@ impl Engine {
             // looked at again until nothing is left to fetch.
             let mut storage = loop {
                 let storage = self.shared.lock()?;
+                if tally.local_inbox.is_some()
+                    && import_target(&*storage, mailbox)? != (account, Placement::Local)
+                {
+                    return Err(Error::CrossAccount);
+                }
                 let remote = drop_held(&*storage, mailbox, &mut chunk, &asked)?;
                 if remote.is_empty() {
                     tally
