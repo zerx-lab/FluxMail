@@ -81,6 +81,185 @@ fn export() -> RecordArchive {
     archive
 }
 
+fn exported_parts(engine: &Engine, who: AccountId) -> Vec<RecordArchive> {
+    let Response::RecordArchiveParts(parts) = engine.query(Query::RecordArchiveParts(who)).unwrap()
+    else {
+        panic!("expected independent record archives")
+    };
+    parts
+}
+
+#[test]
+fn a_small_or_empty_record_transfer_is_identical_to_the_desktop_archive() {
+    let fx = Fixture::new();
+    let who = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let check = |written: u32, skipped: u32| {
+        let archive = engine.record_archive(who).unwrap();
+        assert_eq!((archive.written, archive.skipped), (written, skipped));
+        assert_eq!(exported_parts(&engine, who), [archive]);
+    };
+    check(0, 0);
+    let unlinked = db.seed_message(inbox, 1, "No identifier", 100).id;
+    db.set_aside(&[unlinked], true).unwrap();
+    check(0, 1);
+    let id = issue(&fx, inbox, 2, "receipt@vendor", 200);
+    db.set_message_record(id, &record(1900)).unwrap();
+    db.set_aside(&[id], true).unwrap();
+    check(1, 1);
+}
+
+fn large_record(due: i64, versions: usize) -> MessageRecord {
+    let mut saved = record(due);
+    let task = saved.task.as_ref().unwrap();
+    saved.other_tasks = (0..versions)
+        .map(|n| MailTask {
+            // Exercise the actual encoded size, including multibyte text
+            // and JSON escaping. Every version fits the ordinary note limit.
+            note: format!("版本 {n}\n\"{}\\\"", "件".repeat(1900)),
+            ..task.clone()
+        })
+        .collect();
+    saved
+}
+
+#[test]
+fn record_parts_keep_nonadjacent_folder_copies_together_and_import_in_any_order_once() {
+    let setup = |fx: &Fixture| {
+        fx.clock.set(1000);
+        let who = fx.account(ADDRESS).id;
+        let mut db = fx.storage.clone();
+        let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let all = db.seed_mailbox(who, "All Mail", MailboxRole::All, 1);
+        let ids = [
+            (inbox, "alias", "object-A"),
+            (inbox, "unique", "object-B"),
+            (inbox, "distinct", "object-C"),
+            (all, "alias", "object-A"),
+            (all, "distinct", "object-D"),
+        ]
+        .map(|(folder, key, remote)| {
+            db.insert_messages(
+                folder,
+                vec![NewMessage {
+                    date: 100,
+                    remote_id: Some(remote.to_owned()),
+                    links: ThreadLinks {
+                        message_id: Some(format!("{key}@vendor")),
+                        ..ThreadLinks::default()
+                    },
+                    from: Some(person(None, "vendor@example.org")),
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap()
+            .added
+            .remove(0)
+            .id
+        });
+        (who, inbox, ids)
+    };
+    let source = Fixture::new();
+    let (who, inbox, ids) = setup(&source);
+    let mut db = source.storage.clone();
+    for (id, due) in ids.into_iter().zip(1500..) {
+        db.set_message_record(id, &large_record(due, 16)).unwrap();
+    }
+    let missing = db.seed_message(inbox, 99, "Unlinked", 100).id;
+    db.set_aside(&[missing], true).unwrap();
+    db.set_aside(&ids, true).unwrap();
+    let engine = Engine::new(source.services(), manual_sync(50));
+    let parts = exported_parts(&engine, who);
+    assert_eq!(parts, exported_parts(&engine, who));
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts.first().unwrap().skipped, 1);
+    assert!(parts.iter().skip(1).all(|part| part.skipped == 0));
+    assert_eq!(parts.iter().map(|part| part.written).sum::<u32>(), 5);
+
+    let target = Fixture::new();
+    let (_, _, restored) = setup(&target);
+    let reader = Engine::new(target.services(), manual_sync(50));
+    for part in parts.iter().rev() {
+        assert!(part.data.len() <= 240 * 1024);
+        let parsed = Archive::parse(&part.data).unwrap();
+        assert_eq!(part.states.set_aside, part.written);
+        for entry in &parsed.entries {
+            assert_eq!(entry.require_folder, entry.key.rfc_id == "distinct@vendor");
+            if entry.key.rfc_id != "unique@vendor" {
+                assert_eq!(
+                    parsed.entries.iter().filter(|e| e.key == entry.key).count(),
+                    2
+                );
+            }
+        }
+        let review = reader.record_import_preview(part.data.clone()).unwrap();
+        assert_eq!(count(review.additions.len()).unwrap(), part.written);
+        reader.import_records(part.data.clone(), review).unwrap();
+    }
+    for part in parts {
+        let again = reader.record_import_preview(part.data).unwrap();
+        assert!(again.additions.is_empty());
+        assert_eq!(again.kept, 3 * part.written);
+    }
+    for (id, due) in restored.into_iter().zip(1500..) {
+        assert_eq!(reader.message_record(id).unwrap(), large_record(due, 16));
+    }
+}
+
+#[test]
+fn record_parts_refuse_an_oversized_folder_group_instead_of_splitting_or_skipping_it() {
+    let fx = Fixture::new();
+    let who = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let all = db.seed_mailbox(who, "All Mail", MailboxRole::All, 1);
+    let first = issue(&fx, inbox, 1, "same@vendor", 100);
+    let second = issue(&fx, all, 1, "same@vendor", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    db.set_message_record(first, &large_record(1600, 24))
+        .unwrap();
+    assert_eq!(exported_parts(&engine, who).len(), 1);
+    db.set_message_record(second, &large_record(1900, 24))
+        .unwrap();
+    assert_eq!(engine.record_archive(who).unwrap().written, 2);
+    let error = engine.query(Query::RecordArchiveParts(who)).unwrap_err();
+    let failure = fluxmail_proto::Failure::from(error);
+    assert_eq!(failure.kind, fluxmail_proto::FailureKind::InvalidInput);
+    assert!(failure.message.contains("240 KiB"));
+}
+
+#[test]
+fn record_parts_include_repeated_headers_in_the_combined_transfer_limit() {
+    let mut file = Archive::parse(&export().data).unwrap();
+    let template = file.entries.pop().unwrap();
+    // Fill the remaining space in a part with an unusually long account
+    // selector so this boundary test only needs a few small records.
+    file.entries.clear();
+    file.jmap_mailbox = Some(String::new());
+    let overhead = file.encode(0).unwrap().data.len();
+    let entry_size = serde_json::to_vec(&template).unwrap().len();
+    file.jmap_mailbox = Some("x".repeat(PART_LIMIT - overhead - entry_size));
+    let count = usize::try_from(RECORD_ARCHIVE_LIMIT).unwrap() / PART_LIMIT + 1;
+    for i in 0..count {
+        file.entries.push(Entry {
+            key: Key {
+                date: 100 + i64::try_from(i).unwrap(),
+                ..template.key.clone()
+            },
+            folder: template.folder.clone(),
+            record: template.record.clone(),
+            state: template.state,
+            require_folder: false,
+        });
+    }
+    // The original file fits comfortably even though the sum of the parts
+    // would exceed the account limit.
+    assert!(file.encode(0).unwrap().data.len() < 2 * PART_LIMIT);
+    assert!(matches!(file.parts(0), Err(Error::InvalidRecord(_))));
+}
+
 #[test]
 fn an_unrecorded_lookalike_in_the_same_source_folder_blocks_an_unsafe_export() {
     let fx = Fixture::new();

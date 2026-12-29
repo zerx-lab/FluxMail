@@ -116,6 +116,11 @@ pub enum Query {
     Organizer(crate::OrganizerQuery),
     MessageRecord(MessageId),
     RecordArchive(AccountId),
+    /// Independently importable JSON documents of at most 240 KiB each.
+    /// Keeps all folders of a message together under the usual account limit.
+    /// Returns at least one part, including for an empty account. Only the
+    /// first part counts skipped messages.
+    RecordArchiveParts(AccountId),
     RecordImportPreview(Bytes),
     /// Counts local copies only. Never starts a sync or remote search.
     LocalMailCoverage(crate::SearchScope),
@@ -856,6 +861,7 @@ pub enum Response {
     Organizer(crate::OrganizerPage),
     MessageRecord(crate::MessageRecord),
     RecordArchive(crate::RecordArchive),
+    RecordArchiveParts(Vec<crate::RecordArchive>),
     RecordImportPreview(crate::RecordImport),
     LocalMailCoverage(crate::LocalMailCoverage),
     AttachmentCache(crate::AttachmentCache),

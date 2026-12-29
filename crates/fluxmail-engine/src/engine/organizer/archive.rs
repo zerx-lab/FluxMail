@@ -16,6 +16,8 @@ use crate::{Error, RecordChange, RecordSource, Storage, engine::reminders};
 const FORMAT: u32 = 1;
 const MAX_RECORDS: u32 = 10_000;
 const MAX_CANDIDATES: u32 = 50_000;
+/// Compact UTF-8 JSON, including the account header, not the transport encoding.
+const PART_LIMIT: usize = 240 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,7 +62,7 @@ fn valid_state(state: RecordState) -> bool {
         .all(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
 }
 
-#[derive(Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Key {
     rfc_id: String,
@@ -142,6 +144,71 @@ impl Archive {
         }
         Ok(file)
     }
+
+    fn encode(&self, skipped: u32) -> Result<RecordArchive, Error> {
+        let data = serde_json::to_vec(self).map_err(|_| invalid())?;
+        if count(data.len())? > RECORD_ARCHIVE_LIMIT {
+            return Err(invalid());
+        }
+        Ok(RecordArchive {
+            data: Bytes(data),
+            written: count(self.entries.len())?,
+            skipped,
+            states: RecordStateCounts::of(self.entries.iter().map(|entry| entry.state)),
+        })
+    }
+
+    fn parts(mut self, mut skipped: u32) -> Result<Vec<RecordArchive>, Error> {
+        let whole = self.encode(skipped)?;
+        if whole.data.len() <= PART_LIMIT {
+            return Ok(vec![whole]);
+        }
+        drop(whole);
+
+        // A key occurring in two folders must never look like a single
+        // movable entry to plan(). The two copies need not be adjacent in
+        // storage. Order by key for repeatable boundaries across requests.
+        let mut groups = BTreeMap::new();
+        for entry in std::mem::take(&mut self.entries) {
+            groups
+                .entry(entry.key.clone())
+                .or_insert_with(Vec::new)
+                .push(entry);
+        }
+        let mut parts = Vec::new();
+        let mut remaining = RECORD_ARCHIVE_LIMIT;
+        let mut emit = |file: &Archive| -> Result<(), Error> {
+            let part = file.encode(std::mem::take(&mut skipped))?;
+            if part.data.len() > PART_LIMIT {
+                return Err(Error::InvalidRecord(
+                    "a message and its folders exceed the 240 KiB record part limit".to_owned(),
+                ));
+            }
+            // The account and mailbox header repeats in every document.
+            remaining = remaining
+                .checked_sub(count(part.data.len())?)
+                .ok_or_else(invalid)?;
+            parts.push(part);
+            Ok(())
+        };
+        let header = serde_json::to_vec(&self).map_err(|_| invalid())?.len();
+        let mut size = header;
+        for group in groups.into_values() {
+            // Measure each compact JSON array once, excluding its brackets.
+            // This accounts for UTF-8 and escaping without re-encoding an
+            // ever-growing part after each entry.
+            let bytes = serde_json::to_vec(&group).map_err(|_| invalid())?.len() - 2;
+            if !self.entries.is_empty() && size + 1 + bytes > PART_LIMIT {
+                emit(&self)?;
+                self.entries.clear();
+                size = header;
+            }
+            size += usize::from(!self.entries.is_empty()) + bytes;
+            self.entries.extend(group);
+        }
+        emit(&self)?;
+        Ok(parts)
+    }
 }
 
 impl Engine {
@@ -149,6 +216,19 @@ impl Engine {
         &self,
         account: AccountId,
     ) -> Result<RecordArchive, Error> {
+        let (file, skipped) = self.collect_records(account)?;
+        file.encode(skipped)
+    }
+
+    pub(in crate::engine) fn record_archive_parts(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<RecordArchive>, Error> {
+        let (file, skipped) = self.collect_records(account)?;
+        file.parts(skipped)
+    }
+
+    fn collect_records(&self, account: AccountId) -> Result<(Archive, u32), Error> {
         let (jmap_mailbox, address, folders, sources, candidates) = {
             let storage = self.shared.lock()?;
             let who = storage
@@ -187,7 +267,8 @@ impl Engine {
             let Some(group) = copies.get(&key) else {
                 continue;
             };
-            if !valid_state(source.state)
+            if folder.path.is_empty()
+                || !valid_state(source.state)
                 || group
                     .resolve(&folder.path, false)
                     .is_none_or(|row| row.message != source.message)
@@ -203,24 +284,16 @@ impl Engine {
                 state: source.state,
             });
         }
-        let written = count(entries.len())?;
-        let states = RecordStateCounts::of(entries.iter().map(|entry| entry.state));
-        let data = serde_json::to_vec(&Archive {
-            fluxmail_records: FORMAT,
-            address,
-            jmap_mailbox,
-            entries,
-        })
-        .map_err(|_| invalid())?;
-        if count(data.len())? > RECORD_ARCHIVE_LIMIT {
-            return Err(invalid());
-        }
-        Ok(RecordArchive {
-            data: Bytes(data),
-            written,
-            skipped: total - written,
-            states,
-        })
+        let skipped = total - count(entries.len())?;
+        Ok((
+            Archive {
+                fluxmail_records: FORMAT,
+                address,
+                jmap_mailbox,
+                entries,
+            },
+            skipped,
+        ))
     }
 
     pub(in crate::engine) fn record_import_preview(

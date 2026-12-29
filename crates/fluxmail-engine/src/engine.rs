@@ -505,6 +505,9 @@ impl Engine {
             Query::RecordArchive(account) => {
                 self.record_archive(account).map(Response::RecordArchive)
             }
+            Query::RecordArchiveParts(account) => self
+                .record_archive_parts(account)
+                .map(Response::RecordArchiveParts),
             Query::RecordImportPreview(data) => self
                 .record_import_preview(data)
                 .map(Response::RecordImportPreview),
