@@ -5,7 +5,9 @@ mod tests;
 
 use std::path::PathBuf;
 
-use fluxmail_proto::{AccountId, ArchiveFormat, ArchiveSource, MailboxId, SearchScope};
+use fluxmail_proto::{
+    AccountId, ArchiveFormat, ArchiveSource, MailboxId, MailboxRole, SearchScope,
+};
 use nsh_core::prelude::*;
 
 use super::{Picker, folder_label, status};
@@ -441,6 +443,11 @@ fn export_coverage(
 
 fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> impl IntoElement {
     let folder = move || target.with(|target| matches!(target, Some(Target::Folder { .. })));
+    let maildrop = computed(move || {
+        target.with(|target| matches!(target, Some(Target::Folder { id, account, .. })
+            if store.pop3_import_account(*account).is_some()
+                && store.managed_folder(*id).is_some_and(|folder| folder.role == MailboxRole::Inbox)))
+    });
     let import_files = move || {
         let Some(chosen @ Target::Folder { .. }) = target.get_untracked() else {
             return;
@@ -476,7 +483,14 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                         store.import_mail(ImportSource::Maildir { path, mailbox: id }, name);
                     }
                     Target::Account { id, name } => {
-                        store.import_mail(ImportSource::MaildirTree { path, account: id }, name);
+                        store.import_mail(
+                            ImportSource::MaildirTree {
+                                path,
+                                account: id,
+                                local_inbox: None,
+                            },
+                            name,
+                        );
                     }
                 }
             }
@@ -490,6 +504,14 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
             move || target.with(Option::is_some),
             move || {
                 ui::note(move || {
+                    if maildrop.get() {
+                        return nsh_core::t!("data.import.pop3.inbox_hint");
+                    }
+                    if can_save_files() && target.with(|selected| {
+                        matches!(selected, Some(Target::Account { id, .. }) if store.pop3_import_account(*id).is_some())
+                    }) {
+                        return nsh_core::t!("data.import.pop3.hint");
+                    }
                     nsh_core::t!(match (folder(), can_save_files()) {
                         (true, true) => "data.import.folder_hint",
                         (true, false) => "data.import.phone_hint",
@@ -506,14 +528,14 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                 .gap_2()
                 .child(when(folder, move || {
                     ui::button(Variant::Outline, tr("data.import.files"))
-                        .disabled(move || picker.blocked())
+                        .disabled(move || picker.blocked() || maildrop.get())
                         .on_press(import_files)
                 }))
                 // A phone hands over a copy of the whole folder, which can
                 // fill its storage.
                 .child(can_save_files().then(|| {
                     ui::button(Variant::Outline, tr("data.import.maildir"))
-                        .disabled(move || picker.blocked() || target.with(Option::is_none))
+                        .disabled(move || picker.blocked() || maildrop.get() || target.with(Option::is_none))
                         .on_press(import_maildir)
                 })),
         )

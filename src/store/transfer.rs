@@ -6,6 +6,7 @@
 //! engine has no way to stop a transfer once it runs, so none is offered.
 
 mod files;
+mod pop3;
 mod retry;
 
 use std::{
@@ -18,8 +19,9 @@ use std::{
 use fluxmail_proto::{
     AccountId, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue, BackupReason,
     Bytes, Command, EmailAddress, ExportReport, FailureKind, ImportCheck, ImportReport,
-    MailImportSource, Mailbox, MailboxId, MailboxRole, MessageId, Query, RecordArchive,
-    RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy, ServerSettings,
+    MailImportSource, Mailbox, MailboxId, MailboxRole, MessageId, Pop3MaildirInbox, Query,
+    RecordArchive, RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy,
+    ServerSettings,
 };
 use nsh_core::{platform::Os, prelude::*};
 
@@ -113,6 +115,8 @@ pub(crate) enum TransferOutcome {
         unconfirmed: u32,
         /// Whether the server gets the messages at the next sync.
         uploads: bool,
+        /// The separate destination for a restored POP3 inbox.
+        local_inbox: Option<String>,
         failed: Vec<ImportFailure>,
         retry: Option<ImportRetry>,
     },
@@ -266,6 +270,9 @@ pub(crate) enum ImportSource<File = PickedFile> {
     MaildirTree {
         path: PathBuf,
         account: AccountId,
+        /// Once a POP3 import has made progress, even a retry must use
+        /// the same local folder, independent of the current selection.
+        local_inbox: Option<Pop3MaildirInbox>,
     },
 }
 
@@ -292,6 +299,15 @@ impl ImportRetry {
             return None;
         }
         let folder = match &self.source {
+            ImportSource::MaildirTree {
+                local_inbox: Some(inbox),
+                ..
+            } => {
+                if !store.valid_pop3_inbox(self.account, inbox) {
+                    return None;
+                }
+                None
+            }
             ImportSource::MaildirTree { .. } => None,
             ImportSource::Files { mailbox, .. } | ImportSource::Maildir { mailbox, .. } => {
                 Some(store.managed_folder(*mailbox)?)
@@ -802,6 +818,7 @@ impl Store {
             })
         });
         let desktop = !matches!(os(), Os::Ios | Os::Android);
+        let previous = self.transfers.last.get_untracked();
         self.run_transfer(TransferJob::Import, name, move |id| async move {
             let (retry, ended) = match source {
                 ImportSource::Files { files, mailbox } => {
@@ -848,20 +865,32 @@ impl Store {
                         vec![(name, result)],
                     )
                 }
-                ImportSource::MaildirTree { path, account } => {
-                    let mut result = self
-                        .import_directory(
-                            id,
-                            &path,
-                            checks.for_path(&path),
-                            files::count_maildir_tree,
-                            |path| MailImportSource::MaildirTree { account, path },
-                        )
-                        .await;
+                ImportSource::MaildirTree {
+                    path,
+                    account,
+                    mut local_inbox,
+                } => {
+                    let mut result = match self
+                        .import_tree(id, &path, account, checks.for_path(&path), &mut local_inbox)
+                        .await
+                    {
+                        Ok(Some(report)) => Ok(report),
+                        Ok(None) => {
+                            // Cancellation is not a failed import. In particular
+                            // keep the receipt and checks of a cancelled retry.
+                            self.transfers.last.set(previous);
+                            return Ok(None);
+                        }
+                        Err(reason) => Err(reason),
+                    };
                     checks.observe(&path, &mut result);
                     let name = file_name(&path);
                     (
-                        ImportSource::MaildirTree { path, account },
+                        ImportSource::MaildirTree {
+                            path,
+                            account,
+                            local_inbox,
+                        },
                         vec![(name, result)],
                     )
                 }
@@ -890,6 +919,12 @@ impl Store {
             if messages == 0 && skipped == 0 && failed.is_empty() {
                 return Ok(None);
             }
+            let local_inbox = match &retry {
+                ImportSource::MaildirTree { local_inbox, .. } => {
+                    local_inbox.as_ref().map(|target| target.name.clone())
+                }
+                _ => None,
+            };
             let retry =
                 owner
                     .filter(|_| desktop && !failed.is_empty())
@@ -903,6 +938,7 @@ impl Store {
                 messages,
                 skipped,
                 unconfirmed,
+                local_inbox,
                 uploads: account.is_some_and(|account| self.keeps_mail_on_server(account)),
                 failed,
                 retry,
@@ -936,9 +972,15 @@ impl Store {
                 mailbox,
             },
             ImportSource::Maildir { path, mailbox } => ImportSource::Maildir { path, mailbox },
-            ImportSource::MaildirTree { path, account } => {
-                ImportSource::MaildirTree { path, account }
-            }
+            ImportSource::MaildirTree {
+                path,
+                account,
+                local_inbox,
+            } => ImportSource::MaildirTree {
+                path,
+                account,
+                local_inbox,
+            },
         };
         self.import_with_checks(source, name.into(), retry.checks.clone());
     }

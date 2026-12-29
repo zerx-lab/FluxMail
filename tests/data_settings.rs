@@ -787,6 +787,190 @@ fn an_account_is_exported_and_its_maildirs_come_back() {
     assert_eq!(subjects(dir.path(), folders.receipts).len(), 4);
 }
 
+fn imported_folder(dir: &Path, account: AccountId, name: &str) -> Option<MailboxId> {
+    storage(dir)
+        .mailboxes(Some(account))
+        .unwrap()
+        .into_iter()
+        .find(|row| row.local && matches!(row.mailbox.path.as_slice(), [part] if part == name))
+        .map(|row| row.mailbox.id)
+}
+
+fn reply_to_inbox_import(app: &mut Headless, dialog: usize, folder: &str, action: &str) {
+    app.wait_until("POP3 inbox import destination", TIMEOUT, |screen| {
+        screen.dialogs().len() == dialog
+    })
+    .unwrap();
+    let prompt = app.pending_dialog().unwrap();
+    assert!(prompt.title.as_deref().unwrap().contains(ADA));
+    let detail = prompt.message.as_deref().unwrap();
+    assert!(
+        detail.contains("Inbox messages (1)") || detail.contains("inbox messages (1)"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(folder) && detail.contains("Nothing is uploaded"),
+        "{detail}"
+    );
+    app.answer_dialog(DialogAnswer::Press(action.to_owned()))
+        .unwrap();
+}
+
+#[test]
+fn a_pop3_account_restores_the_inbox_separately_from_its_namesake_and_keeps_download_history() {
+    let (source, target, files) = (tempdir().unwrap(), tempdir().unwrap(), tempdir().unwrap());
+    let original = seed(source.path());
+    let root = "From: ada@example.org\r\nSubject: Downloaded\r\nMessage-ID: <one@example.org>\r\n\r\nOffline copy.\r\n";
+    let nested = "From: ada@example.org\r\nSubject: Prior import\r\nMessage-ID: <two@example.org>\r\n\r\nAnother copy.\r\n";
+    {
+        let mut db = storage(source.path());
+        db.clear_mailbox(original.receipts).unwrap();
+        let owner = db.mailbox(original.inbox).unwrap().unwrap().mailbox.account;
+        let previous = db
+            .create_local_mailbox(owner, vec!["Imported inbox".into()], MailboxRole::Other)
+            .unwrap()
+            .mailbox
+            .id;
+        for (folder, uid, body) in [(original.inbox, 1, root), (previous, 0, nested)] {
+            db.insert_messages(
+                folder,
+                vec![NewMessage {
+                    uid,
+                    raw: Some(body.as_bytes().to_owned()),
+                    ..message("Letter", false)
+                }],
+            )
+            .unwrap();
+        }
+    }
+    let mut app = open(source.path());
+    app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
+    app.press("role:radio[Folder (Maildir)]").unwrap();
+    app.press(EXPORT).unwrap();
+    wait_for(&mut app, "text:/^Export finished. Messages: 2/");
+    let tree = entries(files.path()).first().unwrap().clone();
+    drop(app);
+
+    let folders = seed(target.path());
+    let mut db = storage(target.path());
+    let owner = db.mailbox(folders.inbox).unwrap().unwrap().mailbox.account;
+    db.mark_downloaded(owner, &["kept".into()], 123).unwrap();
+    let downloaded = db.downloaded_uidls(owner).unwrap();
+    drop(db);
+    let mut app = open(target.path());
+    app.answer_dialogs_myself();
+    let start = |app: &mut Headless| {
+        app.on_open_dialog(vec![tree.clone()]).unwrap();
+        app.press(IMPORT_MAILDIR).unwrap();
+    };
+    start(&mut app);
+    reply_to_inbox_import(&mut app, 1, "“Imported inbox 2”", "Cancel");
+    app.wait_until("inbox import cancelled", TIMEOUT, |screen| {
+        screen.enabled(IMPORT_MAILDIR) == Ok(true)
+    })
+    .unwrap();
+    assert!(!app.screen().matches(DISMISS).unwrap());
+    assert!(imported_folder(target.path(), owner, "Imported inbox 2").is_none());
+    assert!(imported_folder(target.path(), owner, "Imported inbox").is_none());
+    start(&mut app);
+    reply_to_inbox_import(&mut app, 2, "“Imported inbox 2”", "Import");
+    let title = "Import finished. Messages: 2";
+    wait_for(&mut app, title);
+    assert!(announced(&app, title).contains("Local folder for inbox messages · Imported inbox 2"));
+    let restored = imported_folder(target.path(), owner, "Imported inbox 2").unwrap();
+    let previous = imported_folder(target.path(), owner, "Imported inbox").unwrap();
+    assert_eq!(subjects(target.path(), restored), ["Downloaded"]);
+    assert_eq!(subjects(target.path(), previous), ["Prior import"]);
+    let db = storage(target.path());
+    let mails = db
+        .messages(MessageScope::Mailbox(restored), None, 10)
+        .unwrap();
+    assert_eq!(
+        db.message_body(mails.first().unwrap().id).unwrap().unwrap(),
+        root.as_bytes()
+    );
+    drop(db);
+
+    start(&mut app);
+    reply_to_inbox_import(
+        &mut app,
+        3,
+        "or add them to “Imported inbox 2”",
+        "Add to existing",
+    );
+    wait_for(&mut app, "Import finished. Messages: 0");
+    wait_for(
+        &mut app,
+        "Messages skipped because the folder has them already: 2",
+    );
+    assert!(imported_folder(target.path(), owner, "Imported inbox 3").is_none());
+    start(&mut app);
+    reply_to_inbox_import(&mut app, 4, "“Imported inbox 3”", "Create new folder");
+    wait_for(&mut app, "Import finished. Messages: 1");
+    let fresh = imported_folder(target.path(), owner, "Imported inbox 3").unwrap();
+    assert_eq!(subjects(target.path(), fresh), ["Downloaded"]);
+    assert_eq!(subjects(target.path(), restored), ["Downloaded"]);
+    assert_eq!(subjects(target.path(), previous), ["Prior import"]);
+    assert!(subjects(target.path(), folders.inbox).is_empty());
+    assert_eq!(
+        storage(target.path()).downloaded_uidls(owner).unwrap(),
+        downloaded
+    );
+}
+
+#[test]
+fn a_pop3_maildir_retry_keeps_its_inbox_after_a_selection_change_and_cancellation() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let owner = storage(dir.path())
+        .mailbox(folders.inbox)
+        .unwrap()
+        .unwrap()
+        .mailbox
+        .account;
+    let new = files.path().join("new");
+    let nested = files.path().join(".Trash/cur");
+    fs::create_dir(&new).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    write(&new, "one", "Subject: No ID\n\nOriginal.\n");
+    let bad = write(&nested, "two", "interrupted");
+    let mut app = open(dir.path());
+    app.answer_dialogs_myself();
+    app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
+    app.press(IMPORT_MAILDIR).unwrap();
+    reply_to_inbox_import(&mut app, 1, "“Imported inbox”", "Import");
+    let partial = "Messages imported: 1. The rest failed";
+    wait_for(&mut app, partial);
+    let notice = announced(&app, partial);
+    assert!(
+        notice.contains("Imported inbox") && notice.contains("Retry checks"),
+        "{notice}"
+    );
+    let saved = imported_folder(dir.path(), owner, "Imported inbox").unwrap();
+    fs::write(bad, "Subject: Recovered\n\nDone.\n").unwrap();
+    choose_folder(&mut app, "Inbox");
+    assert!(!app.screen().enabled(IMPORT_FILES).unwrap());
+    assert!(!app.screen().enabled(IMPORT_MAILDIR).unwrap());
+    assert!(app.screen().enabled(EXPORT).unwrap());
+    choose_folder(&mut app, "Receipts");
+    app.press(RETRY_MAILDIR).unwrap();
+    reply_to_inbox_import(&mut app, 2, "still go to “Imported inbox”", "Cancel");
+    wait_for(&mut app, partial);
+    assert_eq!(announced(&app, partial), notice);
+    assert!(subjects(dir.path(), folders.trash).is_empty());
+    app.press(RETRY_MAILDIR).unwrap();
+    reply_to_inbox_import(&mut app, 3, "still go to “Imported inbox”", "Retry Maildir");
+    wait_for(&mut app, "Import finished. Messages: 1");
+    wait_for(
+        &mut app,
+        "Messages skipped because the folder has them already: 1",
+    );
+    assert_eq!(subjects(dir.path(), saved), ["No ID"]);
+    assert_eq!(subjects(dir.path(), folders.trash), ["Recovered"]);
+    assert_eq!(subjects(dir.path(), folders.receipts).len(), 2);
+    assert!(subjects(dir.path(), folders.inbox).is_empty());
+}
+
 #[test]
 fn an_unreadable_maildir_subfolder_is_named_before_any_mail_is_imported_and_can_be_retried() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());

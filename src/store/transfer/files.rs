@@ -457,11 +457,19 @@ pub(super) fn count_maildir(path: &Path) -> Result<u32, Message> {
     }
 }
 
-/// As [`count_maildir`] for a whole account: the root and each `.Folder`
-/// below it.
-pub(super) fn count_maildir_tree(path: &Path) -> Result<u32, Message> {
+/// Names already in the backup cannot also hold a POP3 inbox, including
+/// the parents of nested folders.
+pub(super) struct MaildirTree {
+    pub(super) total: u32,
+    pub(super) root: u32,
+    pub(super) occupied: HashSet<String>,
+}
+
+pub(super) fn inspect_maildir_tree(path: &Path) -> Result<MaildirTree, Message> {
     let mut total = maildir_messages(path)?;
+    let root = total.unwrap_or(0);
     let mut folders = HashSet::new();
+    let mut occupied = HashSet::new();
     for entry in fs::read_dir(path).map_err(failed)? {
         let entry = entry.map_err(failed)?;
         let kind = entry.file_type().map_err(failed)?;
@@ -475,12 +483,11 @@ pub(super) fn count_maildir_tree(path: &Path) -> Result<u32, Message> {
         let Some(messages) = maildir_messages(&entry.path())? else {
             continue;
         };
-        if messages > 0
-            && !name
-                .to_str()
-                .and_then(MailImportSource::maildir_folder)
-                .is_some_and(|folder| folders.insert(folder))
-        {
+        let folder = name.to_str().and_then(MailImportSource::maildir_folder);
+        if let Some(parent) = folder.as_ref().and_then(|path| path.first()) {
+            occupied.insert(parent.trim().to_lowercase());
+        }
+        if messages > 0 && !folder.is_some_and(|folder| folders.insert(folder)) {
             // Only the local notice gets the basename. Avoid passing a path
             // or control characters on to the engine or the screen reader.
             return Err(Message::InvalidMaildirFolder(
@@ -492,7 +499,11 @@ pub(super) fn count_maildir_tree(path: &Path) -> Result<u32, Message> {
     match total {
         None => Err(Message::Label("data.import.not_maildir")),
         Some(0) => Err(Message::Label("data.import.empty")),
-        Some(messages) => Ok(messages),
+        Some(total) => Ok(MaildirTree {
+            total,
+            root,
+            occupied,
+        }),
     }
 }
 

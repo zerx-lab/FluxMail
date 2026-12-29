@@ -280,11 +280,17 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             skipped,
             unconfirmed,
             uploads,
+            local_inbox,
             failed,
             retry,
         } => {
             let (stored, skipped, uploads) = (*messages, *skipped, *uploads);
             let unconfirmed = *unconfirmed;
+            if let Some(folder) = local_inbox.clone() {
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.import.pop3.destination", folder = folder.as_str())
+                }));
+            }
             if skipped > 0 {
                 lines.push(Rc::new(move || {
                     nsh_core::t!("data.import.skipped", messages = skipped)
