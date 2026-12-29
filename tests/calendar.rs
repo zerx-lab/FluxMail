@@ -3141,7 +3141,8 @@ fn an_incomplete_series_offers_the_original_without_sending_a_series_reply() {
         ParticipationStatus::NeedsAction
     );
     app.press("role:button[Accept]").unwrap();
-    app.wait_for("Accepted").unwrap();
+    app.wait_for("Reply failed · Accept").unwrap();
+    app.wait_for("Entire series").unwrap();
     drop(app);
     let db = database(dir.path());
     let sent = db.outbox(None).unwrap();
@@ -3156,6 +3157,8 @@ fn an_incomplete_series_offers_the_original_without_sending_a_series_reply() {
 
 #[test]
 fn calendar_card_and_menu_reply_to_one_meeting_then_the_series() {
+    use fluxmail_proto::{FailureKind, OutboxState};
+
     let dir = tempdir().unwrap();
     let mut app = open_weekly_invitation(dir.path());
     app.press("role:tab[Calendar]").unwrap();
@@ -3172,7 +3175,7 @@ fn calendar_card_and_menu_reply_to_one_meeting_then_the_series() {
         "Tuesday, Jan 8, 2030 · 9:00 AM – 10:00 AM",
         "This meeting only",
     );
-    let declined = "role:button[/, Planning session, .*Declined, Tuesday, Jan 8, 2030/]";
+    let declined = "role:button[/, Planning session, .*This meeting only, Reply failed · Decline, Tuesday, Jan 8, 2030/]";
     app.wait_for(declined).unwrap();
     app.press_key("escape").unwrap();
     let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
@@ -3185,7 +3188,7 @@ fn calendar_card_and_menu_reply_to_one_meeting_then_the_series() {
         "Tuesday, Jan 1, 2030",
         "Entire series",
     );
-    app.wait_for("role:button[/, Planning session, .*Tuesday, Jan 15, 2030/]")
+    app.wait_for("role:button[/, Planning session, .*Entire series, Reply failed · Accept, Tuesday, Jan 15, 2030/]")
         .unwrap();
     app.wait_for_gone(first, TIMEOUT).unwrap();
     app.wait_for(declined).unwrap();
@@ -3195,16 +3198,14 @@ fn calendar_card_and_menu_reply_to_one_meeting_then_the_series() {
     let meeting = meetings.first().unwrap();
     assert_eq!(
         meeting.attendees.first().unwrap().status,
-        ParticipationStatus::Accepted
+        ParticipationStatus::NeedsAction
     );
-    let change = meeting.overrides.first().unwrap();
-    assert_eq!(change.recurrence_id, at(7 * 24 + 9));
-    assert_eq!(
-        change.attendees.first().unwrap().status,
-        ParticipationStatus::Declined
-    );
+    assert!(meeting.overrides.is_empty());
     let db = database(dir.path());
     let sent = db.outbox(None).unwrap();
+    assert!(sent.iter().all(|entry| {
+        matches!(&entry.item.state, OutboxState::Failed(error) if error.kind == FailureKind::Unauthenticated)
+    }));
     let mut ids: Vec<_> = sent
         .iter()
         .map(|entry| {
@@ -3215,6 +3216,50 @@ fn calendar_card_and_menu_reply_to_one_meeting_then_the_series() {
         .collect();
     ids.sort();
     assert_eq!(ids, [None, Some(at(7 * 24 + 9).seconds)]);
+    drop(db);
+
+    // The series and the exception both survive a restart. Dropping the
+    // exception exposes the queued series answer for that date as well.
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("Reply 1 of 2").unwrap();
+    app.wait_for("Reply failed · Accept").unwrap();
+    app.press("role:button[Next reply in the outbox]").unwrap();
+    app.wait_for("This meeting only · Jan 8, 2030 9:00 AM")
+        .unwrap();
+    app.wait_for("Reply failed · Decline").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(declined).unwrap();
+    app.press(declined).unwrap();
+    app.wait_for("role:button[Cancel reply…]").unwrap();
+    app.on_dialog(|dialog| {
+        assert!(
+            dialog
+                .title
+                .as_deref()
+                .is_some_and(|title| title.contains("Jan 8, 2030"))
+        );
+        DialogAnswer::Press("Remove from outbox".to_owned())
+    });
+    app.press("role:button[Cancel reply…]").unwrap();
+    app.wait_for_gone(declined, TIMEOUT).unwrap();
+    app.wait_for("role:button[/, Planning session, .*Entire series, Reply failed · Accept, Tuesday, Jan 8, 2030/]").unwrap();
+    app.press("role:button[Open message]").unwrap();
+    app.wait_for("Reply failed · Accept").unwrap();
+    app.wait_for("role:header[Planning session]").unwrap();
+    assert!(!has(&app, "Reply 1 of 2"));
+    assert!(!has(&app, "Reply failed · Decline"));
+    let kept = database(dir.path()).outbox(None).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(
+        kept.first()
+            .unwrap()
+            .item
+            .invitation_reply
+            .as_ref()
+            .unwrap()
+            .recurrence_id
+            .is_none()
+    );
 }
 
 #[test]

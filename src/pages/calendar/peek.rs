@@ -907,6 +907,13 @@ fn answers(planner: Planner, entry: Memo<Rc<Entry>>) -> impl IntoElement {
     let owner = Owner::current();
     // A series reply may leave this meeting's individual answer in place.
     let answered = computed(move || planner.answer(&entry.get().event));
+    let replies = computed(move || {
+        planner
+            .pending_reply(&entry.get().event)
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    let recurring = entry.get_untracked().event.recurring;
     let sending = signal(None::<InvitationResponse>);
     let respond = move |response: InvitationResponse| {
         let occurrence = Rc::clone(&entry.get_untracked().event);
@@ -921,18 +928,35 @@ fn answers(planner: Planner, entry: Memo<Rc<Entry>>) -> impl IntoElement {
     ui::card_footer(
         view()
             .flex_1()
-            .flex_row()
-            .gap_1p5()
-            .children(moves::ANSWERS.into_iter().map(move |(response, key)| {
-                let given = move || answered.get() == Some(response.into());
-                ui::card_answer(key, given)
-                    .busy(move || sending.get() == Some(response))
-                    .disabled(move || sending.with(Option::is_some))
-                    .on_press(move || {
-                        if !untracked(given) {
-                            respond(response);
-                        }
-                    })
-            })),
+            .min_w(px(0.0))
+            .gap_1()
+            .child(crate::pages::reply_delivery(store, replies, recurring))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_1p5()
+                    .children(moves::ANSWERS.into_iter().map(move |(response, key)| {
+                        let given = move || {
+                            replies.with(|rows| {
+                                rows.first().map_or_else(
+                                    || answered.get() == Some(response.into()),
+                                    |item| item.reply.response == response,
+                                )
+                            })
+                        };
+                        ui::card_answer(key, given)
+                            .busy(move || sending.get() == Some(response))
+                            .disabled(move || {
+                                sending.with(Option::is_some)
+                                    || replies
+                                        .with(|rows| rows.iter().any(|item| !item.can_replace()))
+                            })
+                            .on_press(move || {
+                                if !untracked(given) {
+                                    respond(response);
+                                }
+                            })
+                    })),
+            ),
     )
 }

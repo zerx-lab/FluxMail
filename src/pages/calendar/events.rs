@@ -59,7 +59,16 @@ fn spoken(planner: Planner, entry: &Entry) -> String {
             .calendar(event.calendar)
             .map(|calendar| calendar.name),
     );
-    if stand(planner, event) != Stand::Going {
+    if let Some(reply) = planner.pending_reply(event) {
+        if event.recurring {
+            parts.push(nsh_core::t!(if reply.reply.recurrence_id.is_some() {
+                "calendar.reply.one"
+            } else {
+                "calendar.reply.series"
+            }));
+        }
+        parts.push(crate::pages::reply_status(&reply));
+    } else if stand(planner, event) != Stand::Going {
         parts.extend(
             planner
                 .answer(event)
@@ -231,24 +240,33 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
     let Some(given) = planner.answer(event) else {
         return items.child(ui::menu_separator()).child(delete);
     };
+    let pending = {
+        let event = Rc::clone(event);
+        computed(move || planner.pending_reply(&event))
+    };
     let offered = Rc::clone(event);
     items
         .child(ui::menu_separator())
         .children(moves::ANSWERS.into_iter().map(move |(response, key)| {
-            let chosen = given == response.into();
+            let chosen = move || {
+                pending.with(|queued| {
+                    queued.as_ref().map_or(given == response.into(), |item| {
+                        item.reply.response == response
+                    })
+                })
+            };
             let offered = Rc::clone(&offered);
-            ui::check_menu_item(
-                tr(key),
-                move || chosen,
-                move || {
-                    if !chosen {
-                        let occurrence = Rc::clone(&offered);
-                        store.run_operation(async move {
-                            moves::answer(planner, occurrence, response).await;
-                        });
-                    }
-                },
-            )
+            ui::check_menu_item(tr(key), chosen, move || {
+                if !untracked(chosen) {
+                    let occurrence = Rc::clone(&offered);
+                    store.run_operation(async move {
+                        moves::answer(planner, occurrence, response).await;
+                    });
+                }
+            })
+            .disabled(move || {
+                pending.with(|queued| queued.as_ref().is_some_and(|item| !item.can_replace()))
+            })
         }))
         .child(ui::menu_separator())
         .child(delete)

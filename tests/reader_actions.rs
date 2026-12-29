@@ -18,7 +18,7 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_engine::{CacheLocation, CacheOptions, Clock, EngineConfig};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
 const EDITOR_ADDRESS: &str = "ada@example.org";
@@ -715,8 +715,10 @@ fn a_message_without_list_unsubscribe_offers_no_entry() {
 
 #[test]
 fn invitation_replies_are_queued_and_the_readers_status_follows_each_answer() {
+    use fluxmail_proto::{FailureKind, InvitationResponse, OutboxState};
+
     let dir = tempdir().unwrap();
-    seed(
+    let account = seed(
         dir.path(),
         true,
         vec![invitation(1, "Invitation", "REQUEST", EDITOR_ADDRESS)],
@@ -729,33 +731,106 @@ fn invitation_replies_are_queued_and_the_readers_status_follows_each_answer() {
     app.wait_for("Dec 16, 2026 (all day)").unwrap();
     assert!(outbox(dir.path()).is_empty());
 
-    for (action, status) in [
-        ("role:button[Accept]", "Accepted"),
-        ("role:button[Tentative]", "Tentatively accepted"),
-        ("role:button[Decline]", "Declined"),
+    for (choice, subject, intent) in [
+        (
+            "Accept",
+            "Accepted: Planning session",
+            InvitationResponse::Accepted,
+        ),
+        (
+            "Tentative",
+            "Tentative: Planning session",
+            InvitationResponse::Tentative,
+        ),
+        (
+            "Decline",
+            "Declined: Planning session",
+            InvitationResponse::Declined,
+        ),
     ] {
-        app.press(action).unwrap();
-        app.wait_for(status).unwrap();
-        assert!(!app.screen().enabled(action).unwrap());
-    }
-    drop(app);
-    let queued = outbox(dir.path());
-    assert_eq!(queued.len(), 3);
-    for subject in [
-        "Accepted: Planning session",
-        "Tentative: Planning session",
-        "Declined: Planning session",
-    ] {
-        let reply = queued
-            .iter()
-            .find(|entry| entry.item.subject == subject)
-            .unwrap();
+        let action = format!("role:button[{choice}]");
+        app.wait_until("can change the pending answer", GONE, |screen| {
+            screen.enabled(&action) == Ok(true)
+        })
+        .unwrap();
+        app.press(&action).unwrap();
+        // The worker immediately tries the queue. With no credentials it
+        // cannot deliver and the last choice remains available to change.
+        app.wait_for(&format!("Reply failed · {choice}")).unwrap();
+        assert!(!app.screen().enabled(&action).unwrap());
+        let queued = outbox(dir.path());
+        assert_eq!(queued.len(), 1);
+        let reply = queued.first().unwrap();
+        assert_eq!(reply.item.subject, subject);
+        assert!(
+            matches!(&reply.item.state, OutboxState::Failed(error) if error.kind == FailureKind::Unauthenticated)
+        );
+        assert_eq!(
+            reply.item.invitation_reply.as_ref().unwrap().response,
+            intent
+        );
         assert_eq!(reply.envelope.recipients, [ORGANIZER]);
         assert!(reply.reply_of.is_some());
     }
+    drop(app);
+    let confirmed = || {
+        SqliteStorage::open(&dir.path().join("fluxmail.sqlite"))
+            .unwrap()
+            .invitation(account, "meeting-reader@example.org", "")
+            .unwrap()
+            .unwrap()
+            .response
+    };
+    assert_eq!(confirmed(), None);
 
     let mut reopened = desktop(dir.path());
-    reopened.wait_for("Declined").unwrap();
+    reopened.wait_for("Reply failed · Decline").unwrap();
+    let cancel = "role:button[Cancel reply…]";
+    reopened.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    reopened.press(cancel).unwrap();
+    assert_eq!(reopened.screen().dialogs().len(), 1);
+    assert_eq!(outbox(dir.path()).len(), 1);
+    reopened
+        .wait_until("the declined reply can be taken back", GONE, |screen| {
+            screen.enabled(cancel) == Ok(true)
+        })
+        .unwrap();
+    reopened.on_dialog(|_| DialogAnswer::Press("Remove from outbox".to_owned()));
+    reopened.press(cancel).unwrap();
+    reopened.wait_for_gone(cancel, GONE).unwrap();
+    reopened.wait_for("Meeting invitation").unwrap();
+    assert!(reopened.screen().enabled("role:button[Decline]").unwrap());
+    assert!(outbox(dir.path()).is_empty());
+    assert_eq!(confirmed(), None);
+}
+
+#[test]
+fn an_unconfirmed_meeting_reply_does_not_offer_a_second_send() {
+    use fluxmail_proto::{Failure, FailureKind, OutboxState};
+
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        true,
+        vec![invitation(1, "Invitation", "REQUEST", EDITOR_ADDRESS)],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for("role:button[Accept]").unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("Reply failed · Accept").unwrap();
+    drop(app);
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let id = db.outbox(None).unwrap().first().unwrap().item.id;
+        let state = OutboxState::Failed(Failure::new(FailureKind::Unconfirmed, "no receipt"));
+        db.set_outbox_state(id, &state).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for("Delivery unconfirmed · Accept").unwrap();
+    assert!(!app.screen().enabled("role:button[Accept]").unwrap());
+    assert!(!app.screen().enabled("role:button[Decline]").unwrap());
+    assert!(!app.screen().enabled("role:button[Tentative]").unwrap());
+    assert_eq!(outbox(dir.path()).len(), 1);
 }
 
 #[test]

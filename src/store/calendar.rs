@@ -1,14 +1,71 @@
 //! Calendars and their events: queries, commands, and reminders.
 
+use std::collections::HashMap;
+
 use fluxmail_proto::{
-    Bytes, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
+    AccountId, Bytes, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
     CalendarImport, CalendarOccurrence, CalendarReplyScope, Command, EventTime, FailureKind,
-    InvitationResponse, KeywordHue, MessageId, Query, Response,
+    InvitationReply, InvitationResponse, KeywordHue, MessageId, OutboxId, OutboxItem, OutboxKind,
+    OutboxState, Query, Response,
 };
 use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
 
 use super::{Message, Store};
+
+/// What is still in the outbox, independently of any answer already sent.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PendingReply {
+    pub id: OutboxId,
+    pub reply: InvitationReply,
+    pub subject: String,
+    pub state: OutboxState,
+    pub cancelable: bool,
+}
+
+impl PendingReply {
+    /// The current attempt is running or could already have reached the
+    /// organizer. Don't offer a replacement that could arrive twice.
+    pub(crate) fn can_replace(&self) -> bool {
+        match &self.state {
+            OutboxState::Queued => true,
+            OutboxState::Failed(error) => error.kind != FailureKind::Unconfirmed,
+            OutboxState::Working | OutboxState::Returned => false,
+        }
+    }
+}
+
+/// Rebuild once per outbox change rather than scanning every queued message
+/// for each drawing of each occurrence in the calendar.
+#[derive(Clone, PartialEq)]
+pub(super) struct ReplyIndex(HashMap<(AccountId, MessageId), Vec<PendingReply>>);
+
+impl ReplyIndex {
+    pub(super) fn of(items: &[OutboxItem]) -> Self {
+        let mut index = Self(HashMap::new());
+        for item in items {
+            let Some(reply) = &item.invitation_reply else {
+                continue;
+            };
+            if item.kind != OutboxKind::Send || item.accepted || item.state == OutboxState::Returned
+            {
+                continue;
+            }
+            index
+                .0
+                .entry((item.account, reply.message))
+                .or_default()
+                .push(PendingReply {
+                    id: item.id,
+                    reply: reply.clone(),
+                    subject: item.subject.clone(),
+                    state: item.state.clone(),
+                    cancelable: Store::can_cancel_outgoing(item),
+                });
+        }
+        index
+    }
+}
 
 /// The text of a reminder that comes `since_start` seconds after its event
 /// starts, negative before that.
@@ -21,7 +78,29 @@ fn reminder_text(since_start: i64, all_day: bool) -> &'static str {
     }
 }
 
+impl Message {
+    /// A conflict here means the invitation or its outgoing answer changed,
+    /// not that an email address was added twice.
+    pub(crate) fn for_invitation_reply(self) -> Self {
+        match self {
+            Self::Conflict => Self::Label("calendar.delivery.changed"),
+            Self::NotFound => Self::Label("calendar.reply.changed"),
+            other => other,
+        }
+    }
+}
+
 impl Store {
+    pub(crate) fn with_invitation_replies<T>(
+        self,
+        account: AccountId,
+        message: MessageId,
+        read: impl FnOnce(&[PendingReply]) -> T,
+    ) -> T {
+        self.invitation_replies
+            .with(|index| read(index.0.get(&(account, message)).map_or(&[], Vec::as_slice)))
+    }
+
     /// None when queued. If the calendar cannot safely identify a single
     /// meeting, offer the original invitation instead of broadening scope.
     pub(crate) async fn respond_to_calendar_invitation(
@@ -46,10 +125,7 @@ impl Store {
                 FailureKind::Unsupported if scope == CalendarReplyScope::Occurrence => original
                     .map(Some)
                     .ok_or(Message::Label("calendar.reply.changed")),
-                FailureKind::Conflict | FailureKind::NotFound => {
-                    Err(Message::Label("calendar.reply.changed"))
-                }
-                _ => Err(super::describe(&error)),
+                _ => Err(super::describe(&error).for_invitation_reply()),
             },
         }
     }
@@ -257,7 +333,56 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::reminder_text;
+    use fluxmail_proto::{ComposeId, Failure};
+
+    use super::*;
+
+    #[test]
+    fn queued_replies_stay_with_their_account_and_stop_at_acceptance() {
+        let first = AccountId::new(1);
+        let other = AccountId::new(2);
+        let message = MessageId::new(7);
+        let entry = |id, account, state, accepted| OutboxItem {
+            id: OutboxId::new(id),
+            compose: ComposeId(0),
+            account,
+            kind: OutboxKind::Send,
+            subject: String::new(),
+            to: Vec::new(),
+            queued_at: 0,
+            state,
+            undo: None,
+            scheduled: None,
+            accepted,
+            partial: false,
+            undelivered: Vec::new(),
+            invitation_reply: Some(InvitationReply {
+                message,
+                uid: "same@example.org".to_owned(),
+                recurrence_id: None,
+                sequence: 1,
+                response: InvitationResponse::Accepted,
+            }),
+        };
+        let failed = || OutboxState::Failed(Failure::new(FailureKind::Unavailable, "offline"));
+        let items = [
+            entry(1, first, failed(), false),
+            entry(2, other, OutboxState::Working, false),
+            entry(3, first, failed(), true),
+            entry(4, other, OutboxState::Returned, false),
+        ];
+        let index = ReplyIndex::of(&items);
+        let waiting = index.0.get(&(first, message)).map(Vec::as_slice);
+        assert!(matches!(waiting, Some([item]) if item.cancelable));
+        let working = index.0.get(&(other, message)).map(Vec::as_slice);
+        assert!(matches!(working, Some([item]) if !item.cancelable));
+        assert!(!Store::can_cancel_outgoing(&entry(
+            5,
+            other,
+            failed(),
+            true
+        )));
+    }
 
     #[test]
     fn a_reminder_says_whether_its_event_is_ahead_or_under_way() {

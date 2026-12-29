@@ -692,6 +692,23 @@ impl Store {
             .map_err(|error| self.outbox_refused(id, error))
     }
 
+    /// Shared by the task panel and both views of an invitation. A reply
+    /// accepted by the server may still be waiting to file its sent copy.
+    pub(crate) fn can_cancel_outgoing(item: &OutboxItem) -> bool {
+        if item.invitation_reply.is_some()
+            && (item.accepted || matches!(item.state, OutboxState::Working))
+        {
+            return false;
+        }
+        if let Some(scheduled) = item.scheduled {
+            return scheduled.cancelable && !scheduled.cancellation_requested;
+        }
+        if let Some(undo) = item.undo {
+            return !undo.cancellation_requested;
+        }
+        !matches!(item.state, OutboxState::Working)
+    }
+
     pub(crate) async fn cancel_outgoing(self, id: OutboxId) -> Result<(), Message> {
         self.send(Command::CancelOutgoing { id })
             .await

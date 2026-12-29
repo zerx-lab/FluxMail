@@ -41,7 +41,9 @@ use self::{
 use crate::{
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
-    store::{CalendarLook, Load, Message, Preferences, Store, use_preferences, use_store},
+    store::{
+        CalendarLook, Load, Message, PendingReply, Preferences, Store, use_preferences, use_store,
+    },
     ui::{self, ButtonSize, Icon, Turn, Variant},
 };
 
@@ -593,6 +595,31 @@ impl Planner {
         if let Some((_, offer)) = offer {
             self.store.notifications().consume_offer(offer);
         }
+    }
+
+    /// One week's reply takes priority over the series in the outbox. A
+    /// rescheduled week keeps the original recurrence ID, not its new start.
+    /// Only delivered answers count for attendance and availability.
+    fn pending_reply(self, occurrence: &CalendarOccurrence) -> Option<PendingReply> {
+        let message = occurrence.message?;
+        let account = self.calendar(occurrence.calendar)?.account?;
+        self.store
+            .with_invitation_replies(account, message, |items| {
+                items
+                    .iter()
+                    .filter(|item| {
+                        item.reply.uid == occurrence.uid
+                            && item.reply.recurrence_id.as_ref().is_none_or(|id| {
+                                if id.all_day {
+                                    id.seconds == occurrence.instance
+                                } else {
+                                    editor::instant(id) == Some(occurrence.instance)
+                                }
+                            })
+                    })
+                    .max_by_key(|item| item.reply.recurrence_id.is_some())
+                    .cloned()
+            })
     }
 
     /// How the person answered the invitation `occurrence` is from

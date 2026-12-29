@@ -85,6 +85,7 @@ pub(crate) use account_tools::{
 };
 pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use attachments::AttachmentBatch;
+pub(crate) use calendar::PendingReply;
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{
     ComposeSender, Submission, UndoSend, next_compose_id, quote_offset_minutes, reserve_compose_ids,
@@ -252,6 +253,7 @@ pub(crate) struct Store {
     /// The accounts that completed a sync since the app opened.
     synced: Signal<HashSet<AccountId>>,
     outbox: Signal<Vec<OutboxItem>>,
+    invitation_replies: Memo<calendar::ReplyIndex>,
     known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
     session_drafts: Stored<compose::SessionDrafts>,
     /// Unsent quick-reply text by message. Every reader of a message edits
@@ -326,6 +328,7 @@ impl Store {
     pub(crate) fn start(open: Open) -> Self {
         let (requests, retries) = async_channel::bounded(1);
         let (gmail_requests, gmail_jobs) = async_channel::unbounded();
+        let outbox = signal(Vec::<OutboxItem>::new());
         let store = Self {
             open,
             owner: Owner::current(),
@@ -346,7 +349,10 @@ impl Store {
             history_reads: signal(HashMap::new()),
             sync: signal(Vec::new()),
             synced: signal(HashSet::new()),
-            outbox: signal(Vec::new()),
+            outbox,
+            invitation_replies: computed(move || {
+                outbox.with(|items| calendar::ReplyIndex::of(items))
+            }),
             known_outbox: stored(HashMap::new()),
             session_drafts: stored(HashMap::new()),
             quick_replies: signal(HashMap::new()),
@@ -1059,7 +1065,12 @@ impl Store {
         self.notifications.clear_outbox(|id| !active(id));
         for item in &items {
             if let OutboxState::Failed(failure) = &item.state {
-                let message = self.with_servers(item.account, outbox_reason(failure));
+                let reason = if item.invitation_reply.is_some() && !item.accepted {
+                    describe(failure).for_invitation_reply()
+                } else {
+                    outbox_reason(failure)
+                };
+                let message = self.with_servers(item.account, reason);
                 if self
                     .outbox_failures
                     .with(|known| known.get(&item.id) != Some(&message))

@@ -314,7 +314,11 @@ impl Store {
         id: MessageId,
         response: InvitationResponse,
     ) -> Result<(), Message> {
-        let account = self.message_summary(id).await?.account;
+        let account = self
+            .message_summary(id)
+            .await
+            .map_err(Message::for_invitation_reply)?
+            .account;
         self.send(Command::RespondToInvitation {
             account,
             message: id,
@@ -322,6 +326,7 @@ impl Store {
             comment: None,
         })
         .await
+        .map_err(Message::for_invitation_reply)
     }
 }
 

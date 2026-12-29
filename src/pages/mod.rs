@@ -71,7 +71,7 @@ pub(crate) use records::{provide_record_dialogs, record_dialog};
 pub(crate) use settings::{
     certificate_review, over_pages, provide_over_pages, settings_tab_surface,
 };
-pub(crate) use tasks::task_bell;
+pub(crate) use tasks::{calendar_time, reply_delivery, reply_status, task_bell};
 pub(crate) use translation::translation_settings_surface;
 pub(crate) use welcome::{status_surface, welcome_panel_surface, welcome_surface};
 pub(crate) use workbench::workbench_surface;

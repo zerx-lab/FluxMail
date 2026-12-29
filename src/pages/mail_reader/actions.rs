@@ -1,8 +1,9 @@
+use std::rc::Rc;
+
 use fluxmail_proto::{
     EventStatus, EventTime, EventZone, Invitation, InvitationMethod, InvitationResponse, MessageId,
-    UnsubscribeError, UnsubscribeHint, UnsubscribeMethod,
+    MessageSummary, UnsubscribeError, UnsubscribeHint, UnsubscribeMethod,
 };
-use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::{element::open_url, prelude::*};
 
 use super::{
@@ -12,7 +13,8 @@ use super::{
 use crate::{
     i18n::tr,
     mail_security::{LinkDecision, LinkWarning, clean_invisible_text, inspect_link},
-    store::{Message, Store},
+    pages::{calendar_time, reply_delivery},
+    store::{Message, PendingReply, Store},
     ui::{self, ButtonSize, Variant},
 };
 
@@ -330,8 +332,45 @@ fn unsubscribe_dialog(
     .into_element()
 }
 
-pub(super) fn invitation(store: Store, id: MessageId, body: BodyHandle, focus: Focus) -> Notice {
+pub(super) fn invitation(
+    store: Store,
+    id: MessageId,
+    body: BodyHandle,
+    selected: Memo<Option<Rc<MessageSummary>>>,
+    focus: Focus,
+) -> Notice {
     let owner = Owner::current();
+    let outgoing = computed(move || {
+        selected.with(|message| {
+            let Some(message) = message.as_ref().filter(|message| message.id == id) else {
+                return Vec::new();
+            };
+            store.with_invitation_replies(message.account, id, <[PendingReply]>::to_vec)
+        })
+    });
+    // The engine records attendance before it announces acceptance or
+    // removal. Reload that invitation alone, even if it stayed open behind
+    // the calendar. Queueing never changes the underlying invitation.
+    let previous = stored(Vec::new());
+    effect(move || {
+        let ids = outgoing.with(|items| items.iter().map(|item| item.id).collect::<Vec<_>>());
+        let departed = previous.with(|known| {
+            let gone = known.iter().any(|id| !ids.contains(id));
+            *known = ids;
+            gone
+        });
+        if departed {
+            untracked(|| body.refresh(owner));
+        }
+    });
+    let replies = computed(move || {
+        body.with(|data| {
+            let Some(invite) = data.and_then(|body| body.invitation.as_deref()) else {
+                return Vec::new();
+            };
+            outgoing.with(|items| matching_replies(invite, items))
+        })
+    });
     let sending = signal(false);
     let failure = signal(None::<Message>);
     let respond = move |response| {
@@ -343,7 +382,9 @@ pub(super) fn invitation(store: Store, id: MessageId, body: BodyHandle, focus: F
             let outcome = store.respond_to_invitation(id, response).await;
             if sending.try_get().is_some() {
                 batch(|| {
-                    owner.run(move || body.refetch());
+                    if outcome.is_err() {
+                        body.refresh(owner);
+                    }
                     sending.set(false);
                     if outcome.is_ok() {
                         focus.settled(Kind::Invitation, Weight::Request);
@@ -358,7 +399,9 @@ pub(super) fn invitation(store: Store, id: MessageId, body: BodyHandle, focus: F
     let weight = move || {
         body.with(|data| {
             let invite = data?.invitation.as_deref()?;
-            Some(if answerable(invite) && invite.state.response.is_none() {
+            Some(if replies.with(|items| !items.is_empty()) {
+                Weight::Active
+            } else if answerable(invite) && invite.state.response.is_none() {
                 Weight::Request
             } else {
                 Weight::Offer
@@ -370,7 +413,9 @@ pub(super) fn invitation(store: Store, id: MessageId, body: BodyHandle, focus: F
             body.with(|data| {
                 data.and_then(|b| b.invitation.as_deref()).map(|invite| {
                     invitation_card(
+                        store,
                         invite,
+                        replies,
                         move || sending.get() || body.loading(),
                         failure,
                         respond,
@@ -380,6 +425,49 @@ pub(super) fn invitation(store: Store, id: MessageId, body: BodyHandle, focus: F
             })
         })
     })
+}
+
+/// Zone names can change in transit. Absolute times compare by instant;
+/// an unzoned wall time and a whole date both retain their original kind.
+fn same_instance(a: &EventTime, b: &EventTime) -> bool {
+    a.seconds == b.seconds
+        && a.all_day == b.all_day
+        && (a.all_day || (a.zone == EventZone::Floating) == (b.zone == EventZone::Floating))
+}
+
+/// A reply to one week can name the original series message. Keep it
+/// available for review without treating it as an answer to the series.
+fn matching_replies(invite: &Invitation, items: &[PendingReply]) -> Vec<PendingReply> {
+    if !answerable(invite) {
+        return Vec::new();
+    }
+    let mut replies = items
+        .iter()
+        .filter(|item| {
+            let reply = &item.reply;
+            if reply.uid != invite.uid {
+                return false;
+            }
+            let sequence = match (&invite.recurrence_id, &reply.recurrence_id) {
+                (Some(a), Some(b)) if same_instance(a, b) => invite.sequence,
+                (None, None) => invite.sequence,
+                (None, Some(id)) if invite.recurrence.is_some() => invite
+                    .exceptions
+                    .iter()
+                    .find(|part| {
+                        part.recurrence_id
+                            .as_ref()
+                            .is_some_and(|time| same_instance(id, time))
+                    })
+                    .map_or(invite.sequence, |part| part.sequence),
+                _ => return false,
+            };
+            reply.sequence == sequence
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    replies.sort_by_key(|item| item.reply.recurrence_id.as_ref().map(|time| time.seconds));
+    replies
 }
 
 /// Whether the organizer waits for, or would take, an answer.
@@ -392,13 +480,24 @@ fn answerable(invite: &Invitation) -> bool {
 }
 
 fn invitation_card(
+    store: Store,
     invite: &Invitation,
+    replies: Memo<Vec<PendingReply>>,
     busy: impl Fn() -> bool + Copy + 'static,
     failure: Signal<Option<Message>>,
     respond: impl Fn(InvitationResponse) + Copy + 'static,
 ) -> impl IntoElement {
     let status = invitation_status(invite);
-    let response = invite.state.response;
+    let confirmed = invite.state.response;
+    let instance = invite.recurrence_id.is_some();
+    let recurring = invite.recurrence.is_some() || invite.state.unexpanded_recurrence || instance;
+    let pending = computed(move || {
+        replies.with(|rows| {
+            rows.iter()
+                .find(|item| item.reply.recurrence_id.is_some() == instance)
+                .map(|item| (item.reply.response, item.can_replace()))
+        })
+    });
     let can_respond = answerable(invite);
     let title: Option<SharedString> = invite
         .summary
@@ -446,6 +545,7 @@ fn invitation_card(
                     .map(|value| detail("mail.reader.invitation.location", value)),
             )
             .child(organizer)
+            .child(reply_delivery(store, replies, recurring))
             .child(
                 (invite.recurrence_id.is_none()
                     && (invite.recurrence.is_some() || invite.state.unexpanded_recurrence))
@@ -476,7 +576,13 @@ fn invitation_card(
                     .into_iter()
                     .map(move |(choice, key)| {
                         ui::sized_button(Variant::Outline, ButtonSize::Sm, tr(key))
-                            .disabled(move || busy() || response == Some(choice))
+                            .disabled(move || {
+                                busy()
+                                    || pending.get().map_or(
+                                        confirmed == Some(choice),
+                                        |(intent, replaceable)| !replaceable || intent == choice,
+                                    )
+                            })
                             .on_press(move || respond(choice))
                     }),
                 )
@@ -536,28 +642,6 @@ fn calendar_times(invite: &Invitation) -> Option<String> {
         (Some(from), _) => Some(from),
         (None, Some(to)) => Some(nsh_core::t!("mail.reader.invitation.ends", time = to)),
         _ => None,
-    }
-}
-
-fn calendar_time(time: &EventTime, inclusive_end: bool) -> Option<String> {
-    if !time.all_day && time.zone != EventZone::Floating {
-        return ui::message_date(time.seconds).map(|time| time.to_string());
-    }
-    // Floating times keep their wall clock. An all-day end is the day after the
-    // last date on the invitation, so display its preceding calendar day.
-    let at = Timestamp::from_second(time.seconds)
-        .ok()?
-        .to_zoned_datetime(TimeZone::UTC);
-    let date = if inclusive_end {
-        at.date().yesterday().ok()?
-    } else {
-        at.date()
-    };
-    let date = date.strftime(&nsh_core::t!("mail.date.full")).to_string();
-    if time.all_day {
-        Some(nsh_core::t!("mail.reader.invitation.all_day", date = date))
-    } else {
-        Some(format!("{date} {}", ui::wall_time(at.time())))
     }
 }
 
