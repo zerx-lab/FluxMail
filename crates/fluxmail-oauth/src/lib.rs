@@ -27,9 +27,14 @@
 //!
 //! Access tokens are for one purpose ([`TokenPurpose`](fluxmail_engine::TokenPurpose)):
 //! Microsoft issues separate ones for IMAP, POP and SMTP and for Graph.
+//!
+//! A mailbox the person shares between their devices is signed in through
+//! FluxMail's own service instead, which keeps the grant for all of them:
+//! [`CloudAuthorizer`].
 
 mod assertion;
 mod authorizer;
+mod cloud;
 mod device;
 mod error;
 mod http;
@@ -41,6 +46,7 @@ mod provider;
 mod redirect;
 mod register;
 mod revoke;
+mod way_back;
 
 #[cfg(test)]
 mod fake;
@@ -48,3 +54,4 @@ mod fake;
 mod tests;
 
 pub use authorizer::{ClientConfig, OAuthAuthorizer, OAuthClients, Redirect};
+pub use cloud::{CloudAuthorizer, CloudMailboxes};

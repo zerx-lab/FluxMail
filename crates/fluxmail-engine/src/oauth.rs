@@ -210,6 +210,20 @@ pub trait Authorizer: Send + Sync {
         refresh_token: &str,
     ) -> Result<Refreshed, AuthError>;
 
+    /// The refresh token of a sign-in to `address` that was made elsewhere
+    /// and serves this device too, if there is one: the person signed in on
+    /// another device and shares it. The engine asks when it has no grant for
+    /// the account, or one that is refused, and keeps the answer like a grant
+    /// of its own.
+    fn held(
+        &self,
+        _provider: &OAuthProvider,
+        _purpose: TokenPurpose,
+        _address: &str,
+    ) -> Result<Option<String>, AuthError> {
+        Ok(None)
+    }
+
     /// Starts a sign-in with `provider` through the device authorization
     /// grant (RFC 8628): asks the provider for the code the person enters at
     /// the verification address on another device. Fails with

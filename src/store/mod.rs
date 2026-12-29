@@ -90,8 +90,8 @@ pub(crate) use account_tools::{
 pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use attachments::AttachmentBatch;
 pub(crate) use cloud::{
-    CLOUD_URL, Cloud, CloudAccount, CloudFailure, CloudSource, Credentials, Entry, LOCAL_CLOUD,
-    SharedCopy, Standing as CloudStanding, Usage,
+    CLOUD_URL, Cloud, CloudAccount, CloudFailure, CloudSource, CodeFor, Credentials, Entry,
+    LOCAL_CLOUD, SharedCopy, Standing as CloudStanding, Usage,
 };
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{

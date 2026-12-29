@@ -1,15 +1,19 @@
 //! The FluxMail account and the settings it carries between devices.
 
-use fluxmail_proto::EmailAddress;
+use fluxmail_proto::{AccountId, EmailAddress};
 use nsh_core::prelude::*;
 
 use crate::{
     extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
     pages::accounts::guard::{Guard, error_line},
-    store::{Cloud, CloudFailure, CloudStanding, Credentials, Entry, Message, Store},
+    store::{Cloud, CloudFailure, CloudStanding, CodeFor, Credentials, Entry, Message, Store},
     ui::{self, ModalPlacement, Variant},
 };
+
+mod code;
+
+use code::{Codes, typed};
 
 /// Standalone hot-swappable FluxMail account settings surface.
 pub(crate) fn cloud_settings_surface() -> impl IntoElement {
@@ -59,13 +63,33 @@ fn head(cloud: Cloud) -> impl IntoElement {
     });
     let signed_in = move || email.with(Option::is_some);
     let failure = signal(None::<CloudFailure>);
+    let leave = move || {
+        failure.set(None);
+        cloud.sign_out(move |result| {
+            failure.try_set(result.err());
+        });
+    };
+    let store = use_context::<Store>();
     let sign_out = when(signed_in, move || {
         ui::sized_button(Variant::Outline, ui::ButtonSize::Sm, tr("cloud.sign_out"))
             .busy(move || cloud.busy())
             .on_press(move || {
-                failure.set(None);
-                cloud.sign_out(move |result| {
-                    failure.try_set(result.err());
+                // Mail of accounts that sign in through it stops here.
+                let Some(store) = store.filter(|_| untracked(|| cloud.holds_any())) else {
+                    return leave();
+                };
+                store.run_operation(async move {
+                    let agreed = ui::confirm_destructive(
+                        nsh_core::t!("cloud.sign_out_title"),
+                        "cloud.sign_out_consequence",
+                        "cloud.sign_out",
+                    )
+                    .await;
+                    match agreed {
+                        Ok(true) => leave(),
+                        Ok(false) => {}
+                        Err(message) => store.report("cloud.sign_out_title", message),
+                    }
                 });
             })
     });
@@ -111,23 +135,42 @@ fn refusal(failure: impl Fn() -> Option<CloudFailure> + 'static) -> impl IntoEle
 /// Signing in, or creating an account: one form, which keeps what was typed
 /// as it turns from one to the other.
 fn signed_out(cloud: Cloud) -> View {
-    let entry = signal(Entry::SignIn);
+    let registering = signal(false);
     let email = signal(String::new());
+    let code = signal(String::new());
     let password = signal(String::new());
     let failure = signal(None::<CloudFailure>);
+    let codes = Codes::new(cloud);
+    let proof = element_ref();
     let secret = element_ref();
-    let registers = move || entry.get() == Entry::Register;
-    let ready = move || filled([email, password]);
+    let registers = move || registering.get();
+    let address = move || email.with(|email| email.trim().to_owned());
+    let ready = move || filled([email, password]) && (!registers() || filled([code]));
+    let send = move || {
+        failure.set(None);
+        let to = untracked(address);
+        codes.send(CodeFor::Register { email: to.clone() }, to, move |result| {
+            if result.is_ok() {
+                proof.focus();
+            }
+            failure.try_set(result.err());
+        });
+    };
     let submit = move || {
         if !untracked(ready) {
             return;
         }
         failure.set(None);
         let credentials = Credentials {
-            email: email.with_untracked(|email| email.trim().to_owned()),
+            email: untracked(address),
             password: password.get_untracked(),
         };
-        cloud.enter(entry.get_untracked(), credentials, move |result| {
+        let entry = if untracked(registers) {
+            Entry::Register { code: typed(code) }
+        } else {
+            Entry::SignIn
+        };
+        cloud.enter(entry, credentials, move |result| {
             // Signed in, this form is gone.
             failure.try_set(result.err());
         });
@@ -135,12 +178,7 @@ fn signed_out(cloud: Cloud) -> View {
     let turn = move || {
         batch(|| {
             failure.set(None);
-            entry.update(|entry| {
-                *entry = match entry {
-                    Entry::SignIn => Entry::Register,
-                    Entry::Register => Entry::SignIn,
-                };
-            });
+            registering.update(|registering| *registering = !*registering);
         });
     };
     ui::task_column()
@@ -155,8 +193,22 @@ fn signed_out(cloud: Cloud) -> View {
                         .email()
                         .disabled(move || cloud.busy())
                         .on_edit(move || failure.set(None))
-                        .on_submit(move || secret.focus()),
+                        .on_submit(move || {
+                            if untracked(registers) {
+                                proof.focus();
+                            } else {
+                                secret.focus();
+                            }
+                        }),
                 )
+                .child(when(registers, move || {
+                    codes
+                        .field("cloud.code", code, address, send)
+                        .handle(proof)
+                        .disabled(move || cloud.busy())
+                        .on_edit(move || failure.set(None))
+                        .on_submit(move || secret.focus())
+                }))
                 .child(
                     ui::text_field("cloud.password", password)
                         .masked()
@@ -166,11 +218,16 @@ fn signed_out(cloud: Cloud) -> View {
                         .on_submit(submit),
                 )
                 .child(ui::hint_text(move || {
-                    if registers() {
-                        nsh_core::t!("cloud.register.about")
-                    } else {
-                        nsh_core::t!("cloud.sign_in.about")
+                    if !registers() {
+                        return nsh_core::t!("cloud.sign_in.about");
                     }
+                    let about = nsh_core::t!("cloud.register.about");
+                    let address = address();
+                    if codes.wait(&address).is_none() {
+                        return about;
+                    }
+                    let sent = nsh_core::t!("cloud.code.sent", address = address);
+                    format!("{sent}\n{about}")
                 }))
                 .child(refusal(move || failure.get())),
         )
@@ -214,6 +271,9 @@ enum Change {
 
 fn signed_in(cloud: Cloud) -> impl IntoElement {
     let change = signal(None::<Change>);
+    let leaving = Codes::new(cloud);
+    let arriving = Codes::new(cloud);
+    let renewing = Codes::new(cloud);
     let password_changed = signal(false);
     let close = move || {
         change.try_set(None);
@@ -257,7 +317,7 @@ fn signed_in(cloud: Cloud) -> impl IntoElement {
                 )
                 .overlay(when(
                     move || change.get() == Some(Change::Email),
-                    move || email_dialog(cloud, close),
+                    move || email_dialog(cloud, leaving, arriving, close),
                 ))
                 .overlay(when(
                     move || change.get() == Some(Change::Password),
@@ -265,7 +325,7 @@ fn signed_in(cloud: Cloud) -> impl IntoElement {
                         let changed = move || {
                             password_changed.try_set(true);
                         };
-                        password_dialog(cloud, changed, close)
+                        password_dialog(cloud, renewing, changed, close)
                     },
                 )),
         ))
@@ -279,10 +339,10 @@ fn tr_label(key: &'static str) -> impl Fn() -> Option<SharedString> + 'static {
 fn sharing(cloud: Cloud, store: Store) -> impl IntoElement {
     let accounts = computed(move || {
         cloud.shares().then(|| {
-            let here: Vec<EmailAddress> = store
+            let here: Vec<_> = store
                 .accounts()
                 .into_iter()
-                .map(|account| account.address)
+                .map(|account| (account.id, account.address))
                 .collect();
             (here, cloud.offered())
         })
@@ -344,24 +404,60 @@ fn sharing(cloud: Cloud, store: Store) -> impl IntoElement {
         accounts
             .get()
             .filter(|(here, offered)| !here.is_empty() || !offered.is_empty())
-            .map(|(here, offered)| untracked(|| shared_accounts(cloud, here, offered)))
+            .map(|(here, offered)| untracked(|| shared_accounts(cloud, store, here, offered)))
     }))
 }
 
 fn shared_accounts(
     cloud: Cloud,
-    here: Vec<EmailAddress>,
+    store: Store,
+    here: Vec<(AccountId, EmailAddress)>,
     offered: Vec<EmailAddress>,
 ) -> impl IntoElement {
-    let mut form = ui::form();
-    for address in here {
+    let mut form = ui::form().footer(move || {
+        if cloud.holds_any() {
+            nsh_core::t!("cloud.sync.accounts.about")
+        } else {
+            String::new()
+        }
+    });
+    for (id, address) in here {
         let address = stored(address);
-        form = form.row(ui::named_switch_row(
-            move || address.with(|address| address.to_string()),
-            String::new,
-            move || address.with(|address| cloud.shares_account(address)),
-            move |on| address.with(|address| cloud.set_shares_account(address, on)),
-        ));
+        let name = move || address.with(|address| address.to_string());
+        let shared = move || address.with(|address| cloud.shares_account(address));
+        let held = move || address.with(|address| cloud.holds(address));
+        form = form
+            .row(ui::named_switch_row(
+                name,
+                move || {
+                    if shared() && held() && store.can_share_sign_in(id) {
+                        nsh_core::t!("cloud.sync.sign_in.shared")
+                    } else {
+                        String::new()
+                    }
+                },
+                shared,
+                move |on| address.with(|address| cloud.set_shares_account(address, on)),
+            ))
+            .row_when(
+                move || shared() && !held() && store.can_share_sign_in(id),
+                move || {
+                    ui::setting(tr("cloud.sync.sign_in.here")).control(
+                        ui::button(Variant::Outline, tr("cloud.sync.sign_in.share"))
+                            .accessibility_label(move || {
+                                Some(
+                                    nsh_core::t!(
+                                        "cloud.sync.sign_in.share_named",
+                                        address = name()
+                                    )
+                                    .into(),
+                                )
+                            })
+                            .busy(move || store.authorizing(id))
+                            .on_press(move || store.reauthorize(id)),
+                    )
+                },
+            );
     }
     for address in offered {
         let address = stored(address);
@@ -398,37 +494,76 @@ fn shared_accounts(
 }
 
 /// Whether every field has something in it (tracked).
-fn filled(fields: [Signal<String>; 2]) -> bool {
+fn filled<const N: usize>(fields: [Signal<String>; N]) -> bool {
     fields
         .iter()
         .all(|field| field.with(|text| !text.trim().is_empty()))
 }
 
-/// Closes the dialog that asked for a change, or says there why it was
+/// Goes on in the dialog that asked for something, or says there why it was
 /// refused.
-fn settled(result: Result<(), CloudFailure>, error: Signal<Option<Message>>, close: impl Fn()) {
+fn settled(result: Result<(), CloudFailure>, error: Signal<Option<Message>>, go_on: impl Fn()) {
     match result {
-        Ok(()) => close(),
+        Ok(()) => go_on(),
         Err(failure) => {
             error.try_set(Some(Message::Label(failure.label())));
         }
     }
 }
 
-/// The dialog that changes the account's email address or password: `form`
-/// edits `draft`, which is not lost without asking.
-fn change_dialog(
+/// The account's address (tracked).
+fn own_address(cloud: Cloud) -> String {
+    match cloud.standing() {
+        CloudStanding::SignedIn(account) => account.email,
+        _ => String::new(),
+    }
+}
+
+/// Where the code to the account's address went, or that one is needed.
+fn code_note(cloud: Cloud, codes: Codes) -> String {
+    let address = own_address(cloud);
+    if codes.wait(&address).is_some() {
+        nsh_core::t!("cloud.code.sent", address = address)
+    } else {
+        nsh_core::t!("cloud.code.about", address = address)
+    }
+}
+
+/// What the dialog that changes the email address or the password edits.
+struct ChangeDraft<const N: usize> {
+    /// What is not lost without asking.
+    fields: [Signal<String>; N],
+    /// Whether the step on screen is filled in.
+    ready: Memo<bool>,
+    /// Whether a step follows the one on screen.
+    more: Signal<bool>,
+    /// Whether what leads to that step is under way.
+    moving: Memo<bool>,
+    error: Signal<Option<Message>>,
+}
+
+/// The dialog that changes the account's email address or password. `save`
+/// goes on to the next step while there is one.
+fn change_dialog<const N: usize>(
     cloud: Cloud,
     title: &'static str,
-    form: ui::Form,
-    draft: [Signal<String>; 2],
-    error: Signal<Option<Message>>,
+    steps: usize,
+    body: impl IntoElement,
+    draft: ChangeDraft<N>,
     save: impl Fn() + Copy + 'static,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let ChangeDraft {
+        fields,
+        ready,
+        more,
+        moving,
+        error,
+    } = draft;
     let guard = Guard::new(error);
-    let dirty = move || draft.iter().any(|field| !field.with(String::is_empty));
+    let dirty = move || fields.iter().any(|field| !field.with(String::is_empty));
     guard.hold(dirty, move || cloud.busy());
+    let can_go_back = move || steps > 1 && !more.get();
     let dismiss = move || {
         if !untracked(|| cloud.busy()) {
             guard.leave(untracked(dirty), close);
@@ -441,15 +576,36 @@ fn change_dialog(
                 .justify_end()
                 .gap_2()
                 .child(
-                    ui::button(Variant::Outline, tr("common.cancel"))
-                        .disabled(move || cloud.busy())
-                        .on_press(dismiss),
+                    ui::button(Variant::Outline, move || {
+                        if can_go_back() {
+                            nsh_core::t!("cloud.change.back")
+                        } else {
+                            nsh_core::t!("common.cancel")
+                        }
+                    })
+                    .disabled(move || cloud.busy())
+                    .on_press(move || {
+                        if untracked(can_go_back) {
+                            batch(|| {
+                                error.set(None);
+                                more.set(true);
+                            });
+                        } else {
+                            dismiss();
+                        }
+                    }),
                 )
                 .child(
-                    ui::button(Variant::Primary, tr(title))
-                        .busy(move || cloud.busy())
-                        .disabled(move || !filled(draft))
-                        .on_press(save),
+                    ui::button(Variant::Primary, move || {
+                        if more.get() {
+                            nsh_core::t!("cloud.change.next")
+                        } else {
+                            nsh_core::t!(title)
+                        }
+                    })
+                    .busy(move || cloud.busy() || moving.get())
+                    .disabled(move || !ready.get())
+                    .on_press(save),
                 ),
         ),
     );
@@ -467,84 +623,165 @@ fn change_dialog(
                     .flex_shrink(1.0)
                     .min_h(px(0.0))
                     .keyboard_taps(KeyboardTaps::Handled)
-                    .child(ui::dialog_body().child(form)),
+                    .child(ui::dialog_body().child(body)),
             )
             .child(footer),
     )
 }
 
-fn email_dialog(cloud: Cloud, close: impl Fn() + Copy + 'static) -> impl IntoElement {
+/// Two steps: the code sent to the account's address (`leaving`) lets a new
+/// address be entered, and the code sent there (`arriving`) makes it the
+/// account's.
+fn email_dialog(
+    cloud: Cloud,
+    leaving: Codes,
+    arriving: Codes,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let proof = signal(String::new());
     let email = signal(String::new());
-    let password = signal(String::new());
+    let code = signal(String::new());
     let error = signal(None::<Message>);
-    let secret = element_ref();
-    let ready = move || filled([email, password]);
+    let entering = signal(true);
+    let proof_field = element_ref();
+    let email_field = element_ref();
+    let code_field = element_ref();
+    let address = move || email.with(|email| email.trim().to_owned());
+    let ready = computed(move || {
+        if entering.get() {
+            filled([proof, email])
+        } else {
+            filled([code])
+        }
+    });
+    let send_leaving = move || {
+        error.set(None);
+        let to = untracked(|| own_address(cloud));
+        leaving.send(CodeFor::LeaveEmail, to, move |result| {
+            settled(result, error, || proof_field.focus());
+        });
+    };
+    let send_arriving = move || {
+        error.set(None);
+        let to = untracked(address);
+        let what = CodeFor::NewEmail {
+            email: to.clone(),
+            code: typed(proof),
+        };
+        arriving.send(what, to, move |result| {
+            settled(result, error, || {
+                entering.try_set(false);
+                code_field.focus();
+            });
+        });
+    };
     let save = move || {
-        if !untracked(ready) {
+        if !untracked(|| ready.get()) {
             return;
         }
-        error.set(None);
-        cloud.change_email(
-            password.get_untracked(),
-            email.with_untracked(|email| email.trim().to_owned()),
-            move |result| settled(result, error, close),
-        );
+        if !entering.get_untracked() {
+            error.set(None);
+            cloud.change_email(untracked(address), typed(code), move |result| {
+                settled(result, error, close);
+            });
+        } else if untracked(|| arriving.wait(&address())).is_some_and(|wait| wait > 0) {
+            // Back from a step whose code is on its way.
+            entering.set(false);
+        } else {
+            send_arriving();
+        }
     };
-    let form = ui::form()
-        .row(
-            ui::text_field("cloud.email.next", email)
-                .email()
-                .inline()
-                .auto_focus()
-                .disabled(move || cloud.busy())
-                .on_edit(move || error.set(None))
-                .on_submit(move || secret.focus()),
-        )
-        .row(
-            ui::text_field("cloud.password", password)
-                .masked()
-                .inline()
-                .handle(secret)
-                .disabled(move || cloud.busy())
-                .on_edit(move || error.set(None))
-                .on_submit(save),
-        );
-    let draft = [email, password];
-    change_dialog(cloud, "cloud.email.change", form, draft, error, save, close)
+    let locked = move || cloud.busy() || arriving.sending();
+    let body = dynamic(move || {
+        if entering.get() {
+            return ui::form()
+                .row(
+                    leaving
+                        .field(
+                            "cloud.code.current",
+                            proof,
+                            move || own_address(cloud),
+                            send_leaving,
+                        )
+                        .inline()
+                        .auto_focus()
+                        .handle(proof_field)
+                        .disabled(locked)
+                        .on_edit(move || error.set(None))
+                        .on_submit(move || email_field.focus()),
+                )
+                .row(
+                    ui::text_field("cloud.email.next", email)
+                        .email()
+                        .inline()
+                        .handle(email_field)
+                        .disabled(locked)
+                        .on_edit(move || error.set(None))
+                        .on_submit(save),
+                )
+                .footer(move || code_note(cloud, leaving));
+        }
+        ui::form()
+            .row(
+                arriving
+                    .field("cloud.code.next", code, address, send_arriving)
+                    .inline()
+                    .auto_focus()
+                    .handle(code_field)
+                    .disabled(move || cloud.busy())
+                    .on_edit(move || error.set(None))
+                    .on_submit(save),
+            )
+            .footer(move || nsh_core::t!("cloud.code.sent", address = address()))
+    });
+    let draft = ChangeDraft {
+        fields: [proof, email, code],
+        ready,
+        more: entering,
+        moving: computed(move || entering.get() && arriving.sending()),
+        error,
+    };
+    change_dialog(cloud, "cloud.email.change", 2, body, draft, save, close)
 }
 
 fn password_dialog(
     cloud: Cloud,
+    codes: Codes,
     changed: impl Fn() + Copy + 'static,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    let current = signal(String::new());
+    let code = signal(String::new());
     let next = signal(String::new());
     let error = signal(None::<Message>);
+    let proof = element_ref();
     let following = element_ref();
-    let ready = move || filled([current, next]);
+    let ready = computed(move || filled([code, next]));
+    let send = move || {
+        error.set(None);
+        let to = untracked(|| own_address(cloud));
+        codes.send(CodeFor::NewPassword, to, move |result| {
+            settled(result, error, || proof.focus());
+        });
+    };
     let save = move || {
-        if !untracked(ready) {
+        if !untracked(|| ready.get()) {
             return;
         }
         error.set(None);
-        cloud.change_password(
-            current.get_untracked(),
-            next.get_untracked(),
-            move |result| {
-                if result.is_ok() {
-                    changed();
-                }
-                settled(result, error, close);
-            },
-        );
+        cloud.change_password(typed(code), next.get_untracked(), move |result| {
+            if result.is_ok() {
+                changed();
+            }
+            settled(result, error, close);
+        });
     };
     let form = ui::form()
         .row(
-            ui::text_field("cloud.password.current", current)
-                .masked()
+            codes
+                .field("cloud.code.current", code, move || own_address(cloud), send)
                 .inline()
                 .auto_focus()
+                .handle(proof)
                 .disabled(move || cloud.busy())
                 .on_edit(move || error.set(None))
                 .on_submit(move || following.focus()),
@@ -558,15 +795,16 @@ fn password_dialog(
                 .on_edit(move || error.set(None))
                 .on_submit(save),
         )
-        .footer(tr("cloud.password.about"));
-    let draft = [current, next];
-    change_dialog(
-        cloud,
-        "cloud.password.change",
-        form,
-        draft,
+        .footer(move || {
+            let about = nsh_core::t!("cloud.password.about");
+            format!("{}\n{about}", code_note(cloud, codes))
+        });
+    let draft = ChangeDraft {
+        fields: [code, next],
+        ready,
+        more: signal(false),
+        moving: computed(|| false),
         error,
-        save,
-        close,
-    )
+    };
+    change_dialog(cloud, "cloud.password.change", 1, form, draft, save, close)
 }

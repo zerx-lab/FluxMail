@@ -688,9 +688,10 @@ pub(crate) fn resolve_token(
 ) -> Result<String, Error> {
     let tokens = shared.oauth_state.tokens(account)?;
     let mut tokens = tokens.lock().map_err(|_| Error::Poisoned)?;
-    if shared.lock()?.account(account)?.is_none() {
-        return Err(Error::AccountNotFound(account));
-    }
+    let row = shared
+        .lock()?
+        .account(account)?
+        .ok_or(Error::AccountNotFound(account))?;
     tokens.save_rotated(shared, account);
     let valid_until = shared.clock.now().saturating_add(EXPIRY_MARGIN);
     if let Some((_, token)) = tokens.tokens.get(&purpose).filter(|(issued_by, token)| {
@@ -708,24 +709,54 @@ pub(crate) fn resolve_token(
     let saved = saved
         .as_deref()
         .and_then(parse_saved)
-        .filter(|saved| !saved.refresh.is_empty() && same_grant(&saved.provider, provider))
-        .ok_or_else(|| {
-            AuthError::new(AuthErrorKind::Denied, "sign in to this email account first")
-        })?;
-    let refreshed = shared
-        .authorizer
-        .refresh(&saved.provider, purpose, saved.refresh)?;
+        .filter(|saved| !saved.refresh.is_empty() && same_grant(&saved.provider, provider));
+    let own = match &saved {
+        Some(saved) => shared
+            .authorizer
+            .refresh(&saved.provider, purpose, saved.refresh),
+        None => Err(AuthError::new(
+            AuthErrorKind::Denied,
+            "sign in to this email account first",
+        )),
+    };
+    let (issuer, refreshed) = match own {
+        Ok(refreshed) => (
+            saved.map_or_else(|| provider.clone(), |saved| saved.provider),
+            refreshed,
+        ),
+        Err(error) if error.kind == AuthErrorKind::Denied => {
+            let refused = saved.map(|saved| saved.refresh);
+            let held = match shared
+                .authorizer
+                .held(provider, purpose, row.address.as_str())
+            {
+                Ok(held) => held,
+                // Whether there is one is not known: without a grant of its
+                // own the account is not to be signed in yet, but tried again.
+                Err(lookup) if refused.is_none() => return Err(lookup.into()),
+                Err(lookup) => {
+                    log::warn!("cannot look for another grant of account {account}: {lookup}");
+                    None
+                }
+            };
+            let Some(held) = held.filter(|held| Some(held.as_str()) != refused) else {
+                return Err(error.into());
+            };
+            let mut refreshed = shared.authorizer.refresh(provider, purpose, &held)?;
+            // Kept below, as a rotated one is.
+            refreshed.refresh_token.get_or_insert(held);
+            (provider.clone(), refreshed)
+        }
+        Err(error) => return Err(error.into()),
+    };
     if let Some(rotated) = refreshed.refresh_token.as_deref() {
-        tokens.unsaved = Some(grant_secret(&saved.provider, rotated)?);
+        tokens.unsaved = Some(grant_secret(&issuer, rotated)?);
         tokens.save_rotated(shared, account);
     }
     let access_token = refreshed.token.access_token.clone();
     tokens.tokens.insert(
         purpose,
-        (
-            saved.provider.without_secret().into_owned(),
-            refreshed.token,
-        ),
+        (issuer.without_secret().into_owned(), refreshed.token),
     );
     Ok(access_token)
 }

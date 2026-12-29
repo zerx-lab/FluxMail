@@ -208,6 +208,15 @@ impl Store {
         })
     }
 
+    /// Whether FluxMail's service can keep the account's sign-in for the
+    /// person's other devices (tracked).
+    pub(crate) fn can_share_sign_in(self, id: AccountId) -> bool {
+        matches!(
+            self.oauth_provider(id),
+            Some(OAuthProvider::Google | OAuthProvider::Microsoft)
+        )
+    }
+
     pub(crate) fn uses_oauth(self, id: AccountId) -> bool {
         self.oauth_provider(id).is_some()
     }

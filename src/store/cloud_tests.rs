@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fluxmail_proto::Bytes;
+use fluxmail_proto::{Bytes, EmailAddress, GmailSettings, ServerSettings};
 use nsh_core::platform::{Idiom, Os};
 use nsh_engine::{Clock, EngineConfig, Root};
 use nsh_testing::Headless;
@@ -23,14 +23,32 @@ const SWITCH: &str = "role:switch[Send anonymous usage statistics]";
 const TO_REGISTER: &str = "role:button[New here? Create account]";
 const CHANGE_EMAIL: &str = "role:button[Change email address]";
 const CHANGE_PASSWORD: &str = "role:button[Change password]";
+const GMAIL: &str = "cay@gmail.com";
+const SEND: &str = "role:button[Send code]";
+/// What the service sends to an account's address, and to a new one.
+const CODE: &str = "402913";
+const NEW_CODE: &str = "118844";
 
 #[derive(Default)]
 struct Service {
     reports: RefCell<Vec<Usage>>,
     account: RefCell<Option<Credentials>>,
     signed_in: RefCell<bool>,
+    /// The last code sent, and what for.
+    sent: RefCell<Option<(CodeFor, &'static str)>>,
     copy: RefCell<SharedCopy>,
     writes: RefCell<usize>,
+    /// The mailboxes kept signed in.
+    held: RefCell<Vec<String>>,
+}
+
+impl Service {
+    fn proves(&self, what: &CodeFor, code: &str) -> Result<(), CloudFailure> {
+        match &*self.sent.borrow() {
+            Some((sent, right)) if sent == what && *right == code => Ok(()),
+            _ => Err(CloudFailure::Code),
+        }
+    }
 }
 
 struct Scripted(Rc<Service>, Signal<Vec<String>>);
@@ -72,9 +90,13 @@ impl CloudSource for Scripted {
         let result = match entry {
             Entry::SignIn if account.as_ref() == Some(&credentials) => Ok(()),
             Entry::SignIn => Err(CloudFailure::Refused),
-            Entry::Register => {
-                *account = Some(credentials);
-                Ok(())
+            Entry::Register { code } => {
+                let email = credentials.email.clone();
+                let proven = self.0.proves(&CodeFor::Register { email }, &code);
+                if proven.is_ok() {
+                    *account = Some(credentials);
+                }
+                proven
             }
         };
         if result.is_ok() {
@@ -88,31 +110,34 @@ impl CloudSource for Scripted {
         Box::pin(ready(Ok(())))
     }
 
-    fn change_password(
-        &self,
-        current: String,
-        next: String,
-    ) -> BoxFuture<Result<(), CloudFailure>> {
-        let mut account = self.0.account.borrow_mut();
-        let result = match account.as_mut() {
-            Some(account) if account.password == current => {
-                account.password = next;
-                Ok(())
-            }
-            _ => Err(CloudFailure::Password),
+    fn send_code(&self, what: CodeFor) -> BoxFuture<Result<(), CloudFailure>> {
+        let (proven, code) = match &what {
+            CodeFor::NewEmail { code, .. } => (self.0.proves(&CodeFor::LeaveEmail, code), NEW_CODE),
+            _ => (Ok(()), CODE),
         };
+        if proven.is_ok() {
+            self.0.sent.replace(Some((what, code)));
+        }
+        Box::pin(ready(proven))
+    }
+
+    fn change_password(&self, code: String, next: String) -> BoxFuture<Result<(), CloudFailure>> {
+        let result = self.0.proves(&CodeFor::NewPassword, &code);
+        if let (Ok(()), Some(account)) = (result, self.0.account.borrow_mut().as_mut()) {
+            account.password = next;
+        }
         Box::pin(ready(result))
     }
 
-    fn change_email(&self, password: String, email: String) -> BoxFuture<Result<(), CloudFailure>> {
-        let mut account = self.0.account.borrow_mut();
-        let result = match account.as_mut() {
-            Some(account) if account.password == password => {
-                account.email = email;
-                Ok(())
-            }
-            _ => Err(CloudFailure::Email),
+    fn change_email(&self, email: String, code: String) -> BoxFuture<Result<(), CloudFailure>> {
+        let what = CodeFor::NewEmail {
+            email: email.clone(),
+            code: CODE.to_owned(),
         };
+        let result = self.0.proves(&what, &code);
+        if let (Ok(()), Some(account)) = (result, self.0.account.borrow_mut().as_mut()) {
+            account.email = email;
+        }
         Box::pin(ready(result))
     }
 
@@ -156,6 +181,20 @@ impl CloudSource for Scripted {
     fn delete_settings(&self) -> BoxFuture<Result<(), CloudFailure>> {
         self.0.copy.take();
         self.1.set(vec!["copy none".to_owned()]);
+        Box::pin(ready(Ok(())))
+    }
+
+    fn share_mailboxes(&self, _: Option<&[EmailAddress]>) {}
+
+    fn mailboxes(&self) -> BoxFuture<Result<Vec<String>, CloudFailure>> {
+        Box::pin(ready(Ok(self.0.held.borrow().clone())))
+    }
+
+    fn forget_mailbox(&self, address: &EmailAddress) -> BoxFuture<Result<(), CloudFailure>> {
+        self.0
+            .held
+            .borrow_mut()
+            .retain(|held| held != address.as_str());
         Box::pin(ready(Ok(())))
     }
 }
@@ -203,6 +242,33 @@ fn WholeApp() -> impl IntoElement {
 /// The settings with a mail engine of their own, signed in to an account.
 #[component]
 fn Sharing() -> impl IntoElement {
+    sharing_page(Service::default())
+}
+
+/// [`Sharing`], where another device shares a Gmail account and its sign-in.
+#[component]
+fn SharingGmail() -> impl IntoElement {
+    let copy = serde_json::json!({
+        "format": 1,
+        "items": [{
+            "kind": "account",
+            "account": GMAIL,
+            "name": "",
+            "value": ServerSettings::Gmail(GmailSettings::default()),
+        }]
+    });
+    sharing_page(Service {
+        copy: RefCell::new(SharedCopy {
+            revision: Some("another device".to_owned()),
+            data: Some(Bytes(serde_json::to_vec(&copy).unwrap())),
+        }),
+        writes: RefCell::new(1),
+        held: RefCell::new(vec![GMAIL.to_owned()]),
+        ..Service::default()
+    })
+}
+
+fn sharing_page(service: Service) -> impl IntoElement {
     let log = signal(vec!["copy none".to_owned()]);
     let store = Store::start(crate::backend::open_ephemeral);
     provide_context(store);
@@ -210,7 +276,7 @@ fn Sharing() -> impl IntoElement {
     provide_context(prefs);
     provide_context(crate::extensions::Extensions::new());
     crate::ui::provide_today();
-    let service = Rc::new(Service::default());
+    let service = Rc::new(service);
     service.account.replace(Some(Credentials {
         email: "ada@example.org".to_owned(),
         password: "correct horse".to_owned(),
@@ -359,32 +425,119 @@ fn settings_are_shared_on_request_and_account_by_account() {
 }
 
 #[test]
+fn a_synced_sign_in_shows_and_goes_with_its_account() {
+    const SIGN_OUT: &str = "role:button[Sign out]";
+    const SWITCH: &str = "role:switch[cay@gmail.com]";
+    const AGAIN: &str = "role:button[Sign in to cay@gmail.com again to sync the sign-in]";
+    let answer = |app: &mut Headless, button: &str| {
+        let button = button.to_owned();
+        app.on_dialog(move |_| nsh_testing::DialogAnswer::Press(button.clone()));
+    };
+    let mut app = start_root(Root::of::<SharingGmail>());
+    app.wait_for("role:switch[Sync mail settings]").unwrap();
+    app.press("role:switch[Sync mail settings]").unwrap();
+    app.wait_for("role:button[Add cay@gmail.com to this device]")
+        .unwrap();
+    app.press("role:button[Add cay@gmail.com to this device]")
+        .unwrap();
+    app.wait_for("Sign-in synced").unwrap();
+    assert!(!app.screen().matches(AGAIN).unwrap());
+
+    // Leaving would stop its mail here, which is said first.
+    answer(&mut app, "Cancel");
+    app.press(SIGN_OUT).unwrap();
+    app.run_for(Duration::from_secs(1)).unwrap();
+    assert!(app.screen().matches(SIGN_OUT).unwrap());
+
+    // Not shared, its sign-in leaves the service. Shared again, it is not
+    // back by itself.
+    app.press(SWITCH).unwrap();
+    app.wait_for_gone("Sign-in synced", Duration::from_secs(5))
+        .unwrap();
+    app.wait_for_gone(
+        "Turning an account off removes its synced sign-in. Every device then has to sign in to it again.",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(!app.screen().matches(AGAIN).unwrap());
+    app.press(SWITCH).unwrap();
+    app.wait_for(AGAIN).unwrap();
+
+    // Nothing depends on the account any more: no question.
+    app.press(SIGN_OUT).unwrap();
+    app.wait_for(TO_REGISTER).unwrap();
+}
+#[test]
 fn a_person_changes_the_email_address() {
+    const CURRENT: &str = "label:Code from current email";
+    const NEW: &str = "label:Code from new email";
+    const NEXT: &str = "role:button[Next]";
+    const WRONG: &str = "The code is wrong or has expired. Check it, or send a new one.";
     let mut app = start_root(Root::of::<Sharing>());
-    const PASSWORD: &str = "label:FluxMail password";
     let save = format!("role:dialog >> {CHANGE_EMAIL}");
     app.wait_for(CHANGE_EMAIL).unwrap();
     app.press(CHANGE_EMAIL).unwrap();
-    app.wait_for("label:New email address").unwrap();
-    assert!(!app.screen().enabled(&save).unwrap());
-    app.type_text("label:New email address", "lovelace@example.org")
+    app.wait_for("We’ll send a verification code to ada@example.org to confirm it’s you.")
         .unwrap();
-    app.type_text(PASSWORD, "wrong").unwrap();
-    app.press(&save).unwrap();
-    app.wait_for("The password is wrong, or the new email address isn’t valid.")
+    assert!(!app.screen().enabled(NEXT).unwrap());
+    app.press(SEND).unwrap();
+    app.wait_for("Verification code sent to ada@example.org. It works for 10 minutes.")
         .unwrap();
+    assert!(!app.screen().enabled("role:button[Resend in 60s]").unwrap());
+    app.type_text("label:New email address", " lovelace@example.org ")
+        .unwrap();
+    app.type_text(CURRENT, "000000").unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for(WRONG).unwrap();
 
     // What was typed is not lost to Escape.
     app.on_dialog(|_| nsh_testing::DialogAnswer::Press("Cancel".to_owned()));
     app.press_key("Escape").unwrap();
     app.wait_for("label:New email address").unwrap();
 
-    app.clear(PASSWORD).unwrap();
-    app.type_text(PASSWORD, "correct horse").unwrap();
-    app.press(&save).unwrap();
-    app.wait_for_gone("label:New email address", Duration::from_secs(5))
+    // Pasted as some mail apps group it.
+    app.clear(CURRENT).unwrap();
+    app.type_text(CURRENT, "402 913").unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("Verification code sent to lovelace@example.org. It works for 10 minutes.")
         .unwrap();
+    assert!(!app.screen().enabled(&save).unwrap());
+
+    // A step back keeps what was typed, and the code on its way.
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(NEXT).unwrap();
+    assert_eq!(app.screen().input_text(CURRENT).unwrap(), Some("402 913"));
+    app.press(NEXT).unwrap();
+    app.wait_for(NEW).unwrap();
+
+    app.type_text(NEW, CODE).unwrap();
+    app.press(&save).unwrap();
+    app.wait_for(WRONG).unwrap();
+    app.clear(NEW).unwrap();
+    app.type_text(NEW, NEW_CODE).unwrap();
+    app.press(&save).unwrap();
+    app.wait_for_gone(NEW, Duration::from_secs(5)).unwrap();
     app.wait_for("lovelace@example.org").unwrap();
+}
+
+#[test]
+fn another_code_waits_even_when_the_dialog_is_opened_again() {
+    let mut app = start_root(Root::of::<Sharing>());
+    app.wait_for(CHANGE_PASSWORD).unwrap();
+    app.press(CHANGE_PASSWORD).unwrap();
+    app.wait_for(SEND).unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("role:button[Resend in 60s]").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone("role:dialog", Duration::from_secs(5))
+        .unwrap();
+    app.run_for(Duration::from_secs(20)).unwrap();
+    app.press(CHANGE_PASSWORD).unwrap();
+    app.wait_for("label:Code from current email").unwrap();
+    assert!(!app.screen().matches(SEND).unwrap());
+    assert!(!app.screen().matches("role:button[Resend]").unwrap());
+    app.run_for(Duration::from_secs(45)).unwrap();
+    assert!(app.screen().enabled("role:button[Resend]").unwrap());
 }
 
 #[test]
@@ -412,18 +565,31 @@ fn a_person_registers_changes_the_password_and_signs_in_again() {
     // Turning to the other form keeps what was typed, not the refusal.
     app.press(TO_REGISTER).unwrap();
     assert!(!app.shows("The email address or password is wrong."));
-    app.press("role:button[Create account]").unwrap();
-    app.wait_for("ada@example.org").unwrap();
+    const CREATE: &str = "role:button[Create account]";
+    assert!(!app.screen().enabled(CREATE).unwrap());
+    app.press(SEND).unwrap();
+    app.wait_for("role:button[Resend in 60s]").unwrap();
+    fill(&mut app, "Verification code", CODE);
+    // The code is good for the address it went to, and another can have one.
+    fill(&mut app, "Email address", "bob@example.org");
+    app.press(CREATE).unwrap();
+    app.wait_for("The code is wrong or has expired. Check it, or send a new one.")
+        .unwrap();
+    assert!(app.screen().enabled(SEND).unwrap());
+    fill(&mut app, "Email address", "ada@example.org");
+    app.press(CREATE).unwrap();
+    app.wait_for(CHANGE_PASSWORD).unwrap();
 
     let save = format!("role:dialog >> {CHANGE_PASSWORD}");
     app.press(CHANGE_PASSWORD).unwrap();
-    app.wait_for("label:Current password").unwrap();
-    fill(&mut app, "Current password", "wrong");
+    app.wait_for(SEND).unwrap();
+    app.press(SEND).unwrap();
+    fill(&mut app, "Code from current email", "000000");
     fill(&mut app, "New password", "battery staple");
     app.press(&save).unwrap();
-    app.wait_for("The current password is wrong, or the new one is shorter than 10 characters.")
+    app.wait_for("The code is wrong or has expired. Check it, or send a new one.")
         .unwrap();
-    fill(&mut app, "Current password", "correct horse");
+    fill(&mut app, "Code from current email", CODE);
     app.press(&save).unwrap();
     app.wait_for("Password changed. Other devices are signed out.")
         .unwrap();

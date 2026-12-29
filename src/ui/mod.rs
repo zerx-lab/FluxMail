@@ -153,7 +153,8 @@ pub(crate) use dialog::{
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{
-    TYPING_PAUSE, caption, field_row, inline_error, search_field, search_with_ref, text_field,
+    TYPING_PAUSE, TextField, caption, field_row, inline_error, search_field, search_with_ref,
+    text_field,
 };
 pub(crate) use form::{Form, Setting, form, form_section, hint_text, setting};
 pub(crate) use glass::floating_mark;

@@ -1,5 +1,6 @@
 //! FluxMail's own service: the account a person can have with it, and the
-//! anonymous count of installs. Mail never goes through it.
+//! anonymous count of installs. Mail never goes through it, though it keeps
+//! the sign-ins to the Gmail and Outlook mailboxes the person shares.
 //!
 //! Only a build that knows a service ([`CLOUD_URL`]) has either. The
 //! report and the account know nothing of each other: the report carries a
@@ -12,7 +13,7 @@ use std::{rc::Rc, time::Duration};
 use nsh_core::{prelude::*, storage::Storage};
 use serde::{Deserialize, Serialize};
 
-use fluxmail_proto::Bytes;
+use fluxmail_proto::{Bytes, EmailAddress};
 
 use super::{Preferences, Store, this_version, try_use_store};
 use crate::{backend::BoxFuture, ui};
@@ -22,25 +23,24 @@ mod sync;
 pub(crate) use sync::SharedCopy;
 use sync::Sharing;
 
-/// The service this build was made for, set when it is packaged.
-const PACKAGED_URL: Option<&str> = match option_env!("FLUXMAIL_CLOUD_URL") {
+/// Where the service answers, without a trailing slash. A development build
+/// uses the real one unless it is given another; a release build that was
+/// given none has none.
+pub(crate) const CLOUD_URL: Option<&str> = match option_env!("FLUXMAIL_CLOUD_URL") {
     // CI passes a variable that is not set as an empty one.
-    Some(url) if url.is_empty() => None,
-    url => url,
+    Some(url) if !url.is_empty() => Some(url),
+    _ if cfg!(debug_assertions) => Some("https://cloud.fluxmail.cn"),
+    _ => None,
 };
 
-/// Whether this is a development build that uses the service on this
-/// machine. It shares its data and keychain with an installed FluxMail, so
-/// what it keeps of the service has names of its own.
-pub(crate) const LOCAL_CLOUD: bool = cfg!(debug_assertions) && PACKAGED_URL.is_none();
-
-/// Where the service answers, without a trailing slash. A release build that
-/// was given none has none.
-pub(crate) const CLOUD_URL: Option<&str> = if LOCAL_CLOUD {
-    Some("http://127.0.0.1:8090")
-} else {
-    PACKAGED_URL
-};
+/// Whether this is a development build that uses a service on this machine,
+/// the only kind without TLS. It shares its data and keychain with an
+/// installed FluxMail, so what it keeps of the service has names of its own.
+pub(crate) const LOCAL_CLOUD: bool = cfg!(debug_assertions)
+    && match CLOUD_URL {
+        Some(url) => matches!(url.as_bytes(), [b'h', b't', b't', b'p', b':', ..]),
+        None => false,
+    };
 
 /// The storage key of [`Install`] (JSON).
 const INSTALL_KEY: &str = if LOCAL_CLOUD {
@@ -65,10 +65,26 @@ pub(crate) struct Usage {
     pub(crate) app_version: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Entry {
     SignIn,
-    Register,
+    Register {
+        /// The one sent to the address ([`CodeFor::Register`]).
+        code: String,
+    },
+}
+
+/// What a code the service sends by email is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CodeFor {
+    /// To the address of a new account.
+    Register { email: String },
+    /// To the account's address, before another takes its place.
+    LeaveEmail,
+    /// To the address that takes its place, for the code of the old one.
+    NewEmail { email: String, code: String },
+    /// To the account's address, before the password changes.
+    NewPassword,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -93,10 +109,14 @@ pub(crate) enum CloudFailure {
     Taken,
     /// Not an address, or too short a password.
     Invalid,
-    /// The current password is wrong, or the new one too short.
+    /// Too short a new password.
     Password,
-    /// The current password is wrong, or the new address is none.
+    /// The new address is none, or the one the account has.
     Email,
+    /// The code is wrong, too old or used up.
+    Code,
+    /// The service could not send the code.
+    CodeNotSent,
     TooMany,
     /// The service no longer knows this device.
     SignedOut,
@@ -120,6 +140,8 @@ impl CloudFailure {
             Self::Invalid => "cloud.error.invalid",
             Self::Password => "cloud.error.password",
             Self::Email => "cloud.error.email",
+            Self::Code => "cloud.error.code",
+            Self::CodeNotSent => "cloud.error.code_not_sent",
             Self::TooMany => "cloud.error.too_many",
             Self::SignedOut => "cloud.error.signed_out",
             Self::Keychain => "cloud.error.keychain",
@@ -133,15 +155,21 @@ impl CloudFailure {
 
 /// The service, and where this device keeps its sign-in.
 pub(crate) trait CloudSource {
+    /// Whether this build belongs in the service's statistics.
+    fn counts(&self) -> bool {
+        true
+    }
     fn report(&self, usage: Usage) -> BoxFuture<Result<(), CloudFailure>>;
     /// The account this device is signed in to, if any.
     fn account(&self) -> BoxFuture<Result<Option<CloudAccount>, CloudFailure>>;
     /// Signs this device in, to a new account or one there is.
     fn enter(&self, entry: Entry, credentials: Credentials) -> BoxFuture<Result<(), CloudFailure>>;
     fn sign_out(&self) -> BoxFuture<Result<(), CloudFailure>>;
-    fn change_password(&self, current: String, next: String)
-    -> BoxFuture<Result<(), CloudFailure>>;
-    fn change_email(&self, password: String, email: String) -> BoxFuture<Result<(), CloudFailure>>;
+    fn send_code(&self, what: CodeFor) -> BoxFuture<Result<(), CloudFailure>>;
+    /// Takes the code for [`CodeFor::NewPassword`].
+    fn change_password(&self, code: String, next: String) -> BoxFuture<Result<(), CloudFailure>>;
+    /// Takes the code for [`CodeFor::NewEmail`].
+    fn change_email(&self, email: String, code: String) -> BoxFuture<Result<(), CloudFailure>>;
     /// The shared settings, without their content when `known` is their
     /// revision.
     fn settings(&self, known: Option<String>) -> BoxFuture<Result<SharedCopy, CloudFailure>>;
@@ -152,7 +180,15 @@ pub(crate) trait CloudSource {
         base: Option<String>,
         data: Bytes,
     ) -> BoxFuture<Result<Option<String>, CloudFailure>>;
+    /// Deletes the shared settings, and every sign-in kept with them.
     fn delete_settings(&self) -> BoxFuture<Result<(), CloudFailure>>;
+    /// From now on the service keeps new sign-ins to all mailboxes but
+    /// `left_out`, or with `None` to no mailbox.
+    fn share_mailboxes(&self, left_out: Option<&[EmailAddress]>);
+    /// The addresses of the mailboxes the service keeps signed in.
+    fn mailboxes(&self) -> BoxFuture<Result<Vec<String>, CloudFailure>>;
+    /// Gives up the sign-in to a mailbox on every device.
+    fn forget_mailbox(&self, address: &EmailAddress) -> BoxFuture<Result<(), CloudFailure>>;
 }
 
 /// This copy of the app in the statistics.
@@ -189,6 +225,8 @@ pub(crate) struct Cloud {
     syncing: Signal<bool>,
     /// Something changed during a round that it may have missed.
     sync_again: Stored<bool>,
+    /// The mailboxes the service keeps signed in, as last seen.
+    held: Signal<Vec<String>>,
 }
 
 impl Cloud {
@@ -204,15 +242,18 @@ impl Cloud {
             sharing_failure: signal(None),
             syncing: signal(false),
             sync_again: stored(false),
+            held: signal(Vec::new()),
         };
         cloud.keep_sharing();
-        spawn(async move {
-            timer(FIRST_REPORT).await;
-            loop {
-                cloud.report().await;
-                timer(REPORT_EVERY).await;
-            }
-        });
+        if cloud.source.get().counts() {
+            spawn(async move {
+                timer(FIRST_REPORT).await;
+                loop {
+                    cloud.report().await;
+                    timer(REPORT_EVERY).await;
+                }
+            });
+        }
         cloud
     }
 
@@ -261,27 +302,46 @@ impl Cloud {
         self.act(self.source.get().sign_out(), move |result| {
             if result.is_ok() {
                 self.sharing_of("");
+                self.held.set(Vec::new());
             }
             done(result);
         });
     }
 
+    /// Has a code sent. It changes nothing about the account, so it neither
+    /// waits for other requests nor holds them up.
+    pub(crate) fn send_code(
+        self,
+        what: CodeFor,
+        done: impl FnOnce(Result<(), CloudFailure>) + 'static,
+    ) {
+        self.owner.run(|| {
+            spawn(async move {
+                let result = self.source.get().send_code(what).await;
+                done(result);
+                if result == Err(CloudFailure::SignedOut) {
+                    self.act(async { Err(CloudFailure::SignedOut) }, |_| {});
+                }
+            });
+        });
+    }
+
     pub(crate) fn change_password(
         self,
-        current: String,
+        code: String,
         next: String,
         done: impl FnOnce(Result<(), CloudFailure>) + 'static,
     ) {
-        self.act(self.source.get().change_password(current, next), done);
+        self.act(self.source.get().change_password(code, next), done);
     }
 
     pub(crate) fn change_email(
         self,
-        password: String,
         email: String,
+        code: String,
         done: impl FnOnce(Result<(), CloudFailure>) + 'static,
     ) {
-        self.act(self.source.get().change_email(password, email), done);
+        self.act(self.source.get().change_email(email, code), done);
     }
 
     /// Does `work`, then looks at who is signed in. One runs at a time.
@@ -309,8 +369,14 @@ impl Cloud {
                     };
                     self.standing.set(standing);
                 }
+                let signed_in = self
+                    .standing
+                    .with_untracked(|standing| matches!(standing, Standing::SignedIn(_)));
                 self.busy.set(false);
                 done(result);
+                if signed_in {
+                    self.look_at_mailboxes().await;
+                }
             });
         });
     }

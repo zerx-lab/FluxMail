@@ -48,6 +48,7 @@ pub(crate) struct TextField {
     masked: bool,
     code: bool,
     inline: bool,
+    beside: Option<AnyElement>,
     handle: Option<ElementRef>,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
@@ -68,6 +69,7 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         masked: false,
         code: false,
         inline: false,
+        beside: None,
         handle: None,
         disabled: None,
         on_edit: None,
@@ -109,6 +111,12 @@ impl TextField {
         self
     }
 
+    /// Holds digits only, such as a code sent by email.
+    pub(crate) fn digits(mut self) -> Self {
+        self.keyboard_type = KeyboardType::Number;
+        self
+    }
+
     /// A multiline field for prose such as notes.
     pub(crate) fn multiline(mut self) -> Self {
         self.multiline = true;
@@ -137,6 +145,13 @@ impl TextField {
     /// A form's row: the label at its start, the field at its end.
     pub(crate) fn inline(mut self) -> Self {
         self.inline = true;
+        self
+    }
+
+    /// Puts a control on the field's line, after it: a button that fetches
+    /// what goes in it.
+    pub(crate) fn beside(mut self, control: impl IntoElement) -> Self {
+        self.beside = Some(control.into_element());
         self
     }
 
@@ -180,6 +195,7 @@ impl IntoElement for TextField {
             masked,
             code,
             inline,
+            beside,
             handle,
             disabled,
             on_edit,
@@ -244,6 +260,16 @@ impl IntoElement for TextField {
             .transition_colors()
             .duration(INSTANT_MS)
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
+        let control = match beside {
+            Some(beside) => view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(control.flex_1().min_w(px(0.0)))
+                .child(beside)
+                .into_element(),
+            None => control.into_element(),
+        };
         if inline {
             return setting(tr(label)).text_field(control).into_element();
         }

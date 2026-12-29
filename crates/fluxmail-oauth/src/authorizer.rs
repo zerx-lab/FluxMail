@@ -24,10 +24,11 @@ use crate::assertion::ASSERTION_TYPE;
 use crate::device::Device;
 use crate::error::{from_provider, invalid};
 use crate::http::{Http, Reply};
-use crate::loopback::{self, Arrival, Bind, Loopback};
+use crate::loopback::{self, Bind, Loopback};
 use crate::pkce::{Pkce, random_state};
 use crate::provider::{self, Spec};
 use crate::revoke::Request;
+use crate::way_back::WayBack;
 use crate::{identity, redirect, register};
 
 /// The app's registration with one provider, made in the provider's
@@ -361,7 +362,6 @@ impl Authorizer for OAuthAuthorizer {
             name: provider::name(provider),
             url,
             redirect_uri,
-            state,
             verifier: pkce.verifier,
             client,
             spec,
@@ -369,8 +369,7 @@ impl Authorizer for OAuthAuthorizer {
             hint: hint.map(str::to_owned),
             http: self.http.clone(),
             clock: Arc::clone(&self.clock),
-            loopback,
-            finished: false,
+            back: WayBack::new(loopback, state),
         }))
     }
 
@@ -552,40 +551,21 @@ struct Pending {
     /// The redirect address of the authorization request, repeated verbatim
     /// in the token request.
     redirect_uri: String,
-    state: String,
     /// The PKCE code verifier.
     verifier: String,
     client: ClientConfig,
     spec: Spec,
     http: Http,
     clock: Arc<dyn Clock>,
-    loopback: Loopback,
+    back: WayBack,
     /// The device id sent with the sign-in, for providers that tie a token
     /// to a device.
     device: Option<String>,
     /// The address the person said they sign in with.
     hint: Option<String>,
-    /// The redirect was received: there is no more to wait for.
-    finished: bool,
 }
 
 impl Pending {
-    /// Fails when the sign-in was cancelled or is over.
-    fn ensure_open(&self) -> Result<(), AuthError> {
-        if self.loopback.cancelled() {
-            return Err(cancelled());
-        }
-        if self.finished {
-            return Err(invalid("this sign-in is already over"));
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) {
-        self.finished = true;
-        self.loopback.close();
-    }
-
     /// Trades the authorization code for the first tokens.
     fn exchange(&self, code: &str) -> Result<Grant, AuthError> {
         let mut form = vec![
@@ -635,49 +615,22 @@ impl PendingGrant for Pending {
     }
 
     fn wait(&mut self, timeout: Duration) -> Result<Grant, AuthError> {
-        self.ensure_open()?;
-        match self.loopback.wait(timeout) {
-            Arrival::Cancelled => Err(cancelled()),
-            Arrival::TimedOut => Err(AuthError::new(
-                AuthErrorKind::TimedOut,
-                "timed out waiting for the browser to return to the app",
-            )),
-            Arrival::Answer(answer) => {
-                // The listener ended with its answer; nothing else will come.
-                self.finished = true;
-                self.exchange(&answer?)
-            }
-        }
+        let code = self.back.wait(timeout)?;
+        self.exchange(&code)
     }
 
     fn complete(&mut self, redirect_url: &str) -> Result<Grant, AuthError> {
-        self.ensure_open()?;
-        let query = redirect::query_of(redirect_url.trim())
-            .ok_or_else(|| invalid("the redirect address carries no query"))?;
-        let code = match redirect::authorization_code(query, &self.state) {
-            Ok(code) => code,
-            // The right address may still be pasted, or reach the listener.
-            Err(redirect::NoCode::Unrelated(error)) => return Err(error),
-            Err(redirect::NoCode::Refused(error)) => {
-                self.finish();
-                return Err(error);
-            }
-        };
-        self.finish();
+        let code = self.back.complete(redirect_url)?;
         self.exchange(&code)
     }
 
     fn is_open(&self) -> bool {
-        !self.finished && !self.loopback.cancelled()
+        self.back.is_open()
     }
 
     fn interrupter(&self) -> Arc<dyn Interrupt> {
-        self.loopback.interrupter()
+        self.back.interrupter()
     }
-}
-
-fn cancelled() -> AuthError {
-    AuthError::new(AuthErrorKind::Denied, "the sign-in was cancelled")
 }
 
 /// The host of the loopback redirect address. A provider that has the IPv4
@@ -779,7 +732,7 @@ fn check_scope(spec: &Spec, reply: &Reply) -> Result<(), AuthError> {
 }
 
 /// An access token that lives `lifetime` seconds from now.
-fn token_of(clock: &dyn Clock, access_token: String, lifetime: i64) -> Token {
+pub(crate) fn token_of(clock: &dyn Clock, access_token: String, lifetime: i64) -> Token {
     Token {
         access_token,
         expires_at: clock.now().saturating_add(lifetime),

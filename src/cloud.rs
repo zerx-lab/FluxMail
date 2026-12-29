@@ -1,21 +1,21 @@
 //! FluxMail's service over HTTP, with this device's token in the system
 //! keychain.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-use fluxmail_host::Keychain;
-use fluxmail_proto::Bytes;
+use fluxmail_host::{CloudMailboxes, Keychain};
+use fluxmail_proto::{Bytes, EmailAddress};
 use nsh_core::{
     platform::{HttpCache, HttpRequest},
-    prelude::{blocking, fetch},
+    prelude::{blocking, fetch, locale},
 };
 use serde_json::{Value, json};
 
 use crate::{
     backend::{BoxFuture, KEYCHAIN_SERVICE},
     store::{
-        CloudAccount, CloudFailure, CloudSource, Credentials, Entry, LOCAL_CLOUD, SharedCopy,
-        Usage, this_version,
+        CLOUD_URL, CloudAccount, CloudFailure, CloudSource, CodeFor, Credentials, Entry,
+        LOCAL_CLOUD, SharedCopy, Usage, this_version,
     },
 };
 
@@ -26,6 +26,19 @@ const TOKEN_SERVICE: &str = if LOCAL_CLOUD {
 } else {
     KEYCHAIN_SERVICE
 };
+
+/// One for the process: the settings decide what is shared, and the mail
+/// engine signs in by it on its own threads.
+static MAILBOXES: LazyLock<Option<Arc<CloudMailboxes>>> = LazyLock::new(|| {
+    let keychain = Keychain::system(TOKEN_SERVICE);
+    let session = move || keychain.cloud_token().map_err(|error| error.to_string());
+    CLOUD_URL.map(|url| Arc::new(CloudMailboxes::new(url, session)))
+});
+
+/// The mailboxes whose sign-ins the service keeps, for the mail engine.
+pub(crate) fn mailboxes() -> Option<Arc<CloudMailboxes>> {
+    MAILBOXES.clone()
+}
 
 #[derive(Clone)]
 pub(crate) struct Hosted {
@@ -59,8 +72,15 @@ impl Hosted {
         token: Option<&str>,
         body: Option<Value>,
     ) -> Result<(u16, Value), CloudFailure> {
+        // The service writes its letters in the language shown here.
+        let language = if locale().language() == "zh" {
+            "zh"
+        } else {
+            "en"
+        };
         let mut request = HttpRequest::new(method, format!("{}/api/client/v1/{path}", self.url))
-            .cache(HttpCache::NoStore);
+            .cache(HttpCache::NoStore)
+            .header("Accept-Language", language);
         if let Some(token) = token {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
@@ -96,6 +116,11 @@ impl Hosted {
 }
 
 impl CloudSource for Hosted {
+    /// A development build is nobody's install.
+    fn counts(&self) -> bool {
+        !cfg!(debug_assertions) || LOCAL_CLOUD
+    }
+
     fn report(&self, usage: Usage) -> BoxFuture<Result<(), CloudFailure>> {
         let service = self.clone();
         Box::pin(async move {
@@ -123,17 +148,20 @@ impl CloudSource for Hosted {
     fn enter(&self, entry: Entry, credentials: Credentials) -> BoxFuture<Result<(), CloudFailure>> {
         let service = self.clone();
         Box::pin(async move {
-            let path = match entry {
-                Entry::SignIn => "session",
-                Entry::Register => "register",
+            let Credentials { email, password } = credentials;
+            let device = json!({ "platform": std::env::consts::OS, "appVersion": this_version() });
+            let (path, body) = match entry {
+                Entry::SignIn => (
+                    "session",
+                    json!({ "email": email, "password": password, "device": device }),
+                ),
+                Entry::Register { code } => (
+                    "register",
+                    json!({ "email": email, "code": code, "password": password, "device": device }),
+                ),
             };
-            let body = json!({
-                "email": credentials.email,
-                "password": credentials.password,
-                "device": { "platform": std::env::consts::OS, "appVersion": this_version() },
-            });
             let (status, answer) = service.call("POST", path, None, Some(body)).await?;
-            accepted(status, CloudFailure::Invalid)?;
+            proven(status, &answer, CloudFailure::Invalid)?;
             let token = text(&answer, "token").ok_or(CloudFailure::Unreachable)?;
             service.keep(Some(token)).await
         })
@@ -151,27 +179,53 @@ impl CloudSource for Hosted {
         })
     }
 
-    fn change_password(
-        &self,
-        current: String,
-        next: String,
-    ) -> BoxFuture<Result<(), CloudFailure>> {
+    fn send_code(&self, what: CodeFor) -> BoxFuture<Result<(), CloudFailure>> {
         let service = self.clone();
         Box::pin(async move {
-            let body = json!({ "current": current, "next": next });
-            let (status, _) = service
-                .call_signed_in("PUT", "password", Some(body))
-                .await?;
-            accepted(status, CloudFailure::Password)
+            let (status, answer) = match what {
+                CodeFor::Register { email } => {
+                    let body = json!({ "email": email });
+                    service
+                        .call("POST", "register/code", None, Some(body))
+                        .await?
+                }
+                CodeFor::LeaveEmail => service.call_signed_in("POST", "email/code", None).await?,
+                CodeFor::NewEmail { email, code } => {
+                    let body = json!({ "email": email, "code": code });
+                    service
+                        .call_signed_in("POST", "email/new-code", Some(body))
+                        .await?
+                }
+                CodeFor::NewPassword => {
+                    service
+                        .call_signed_in("POST", "password/code", None)
+                        .await?
+                }
+            };
+            match status {
+                502 => Err(CloudFailure::CodeNotSent),
+                _ => proven(status, &answer, CloudFailure::Email),
+            }
         })
     }
 
-    fn change_email(&self, password: String, email: String) -> BoxFuture<Result<(), CloudFailure>> {
+    fn change_password(&self, code: String, next: String) -> BoxFuture<Result<(), CloudFailure>> {
         let service = self.clone();
         Box::pin(async move {
-            let body = json!({ "password": password, "email": email });
-            let (status, _) = service.call_signed_in("PUT", "email", Some(body)).await?;
-            accepted(status, CloudFailure::Email)
+            let body = json!({ "code": code, "next": next });
+            let (status, answer) = service
+                .call_signed_in("PUT", "password", Some(body))
+                .await?;
+            proven(status, &answer, CloudFailure::Password)
+        })
+    }
+
+    fn change_email(&self, email: String, code: String) -> BoxFuture<Result<(), CloudFailure>> {
+        let service = self.clone();
+        Box::pin(async move {
+            let body = json!({ "email": email, "code": code });
+            let (status, answer) = service.call_signed_in("PUT", "email", Some(body)).await?;
+            proven(status, &answer, CloudFailure::Email)
         })
     }
 
@@ -226,10 +280,54 @@ impl CloudSource for Hosted {
             accepted(status, CloudFailure::Unreachable)
         })
     }
+
+    fn share_mailboxes(&self, left_out: Option<&[EmailAddress]>) {
+        if let Some(mailboxes) = &*MAILBOXES {
+            mailboxes.share(left_out.map(|all| all.iter().map(ToString::to_string).collect()));
+        }
+    }
+
+    fn mailboxes(&self) -> BoxFuture<Result<Vec<String>, CloudFailure>> {
+        let service = self.clone();
+        Box::pin(async move {
+            let (status, answer) = service.call_signed_in("GET", "mailboxes", None).await?;
+            accepted(status, CloudFailure::Unreachable)?;
+            let mailboxes = answer
+                .get("mailboxes")
+                .and_then(Value::as_array)
+                .ok_or(CloudFailure::Unreachable)?;
+            Ok(mailboxes
+                .iter()
+                .filter_map(|mailbox| text(mailbox, "address"))
+                .collect())
+        })
+    }
+
+    fn forget_mailbox(&self, address: &EmailAddress) -> BoxFuture<Result<(), CloudFailure>> {
+        let service = self.clone();
+        let body = json!({ "address": address.to_string() });
+        Box::pin(async move {
+            let (status, _) = service
+                .call_signed_in("POST", "mailboxes/forget", Some(body))
+                .await?;
+            accepted(status, CloudFailure::Unreachable)
+        })
+    }
 }
 
 fn text(answer: &Value, field: &str) -> Option<String> {
     answer.get(field).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// [`accepted`] for a request that carries a code sent by email, which can be
+/// what is wrong with it.
+fn proven(status: u16, answer: &Value, invalid: CloudFailure) -> Result<(), CloudFailure> {
+    let reason = answer.pointer("/error/code").and_then(Value::as_str);
+    let invalid = match reason {
+        Some("wrong_code") => CloudFailure::Code,
+        _ => invalid,
+    };
+    accepted(status, invalid)
 }
 
 /// `invalid` is what a refused request means where it was made.

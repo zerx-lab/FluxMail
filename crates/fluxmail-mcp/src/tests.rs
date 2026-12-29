@@ -271,6 +271,7 @@ impl Rig {
             Box::new(Keychain::memory()),
             // Known providers are found without the network.
             true,
+            None,
         );
         services.pop3 = Box::new(Maildrop);
         services.submitter = Box::new(relay.clone());

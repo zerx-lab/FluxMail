@@ -124,13 +124,62 @@ impl Cloud {
         self.sync_now();
     }
 
+    /// Whether the service keeps the account signed in for all devices
+    /// (tracked).
+    pub(crate) fn holds(self, address: &EmailAddress) -> bool {
+        self.held.with(|held| {
+            held.iter()
+                .any(|other| other.eq_ignore_ascii_case(address.as_str()))
+        })
+    }
+
+    /// Whether the service keeps any account signed in (tracked).
+    pub(crate) fn holds_any(self) -> bool {
+        self.held.with(|held| !held.is_empty())
+    }
+
+    /// Learns which mailboxes the service keeps signed in. A new one may be
+    /// what an account of this device is waiting for.
+    pub(super) async fn look_at_mailboxes(self) {
+        let held = match self.source.get().mailboxes().await {
+            Ok(held) => held,
+            Err(failure) => {
+                log::debug!("shared sign-ins: {failure:?}");
+                return;
+            }
+        };
+        if self.held.with_untracked(|known| *known == held) {
+            return;
+        }
+        self.held.set(held);
+        if self.sharing.with_untracked(|sharing| sharing.on)
+            && let Some(store) = self.store
+            && let Err(failure) = store.send_raw(Command::Sync { account: None }).await
+        {
+            log::debug!(
+                "shared sign-ins: accounts not tried again: {:?}",
+                failure.kind
+            );
+        }
+    }
+
+    /// Tells the service's side of the engine which sign-ins are shared.
+    fn share_mailboxes(self) {
+        self.sharing.with_untracked(|sharing| {
+            self.source
+                .get()
+                .share_mailboxes(sharing.on.then_some(sharing.left_out.as_slice()));
+        });
+    }
+
     /// Accounts that another device shares and this one lacks (tracked).
     pub(crate) fn offered(self) -> Vec<EmailAddress> {
         self.sharing.with(|sharing| sharing.offered.clone())
     }
 
     /// Adds an [`offered`](Self::offered) account to this device. Its
-    /// password or sign-in is still the person's to enter.
+    /// password is still the person's to enter, as is a sign-in the service
+    /// does not keep.
     pub(crate) fn take_offered(self, address: &EmailAddress) {
         self.change_sharing(|sharing| {
             sharing.left_out.retain(|other| other != address);
@@ -198,7 +247,11 @@ impl Cloud {
                 loop {
                     self.sync_again.replace(false);
                     let result = self.round().await;
+                    let ended_well = result.is_ok();
                     self.round_ended(result);
+                    if ended_well {
+                        self.look_at_mailboxes().await;
+                    }
                     if !self.sync_again.get() {
                         break;
                     }
@@ -214,6 +267,18 @@ impl Cloud {
     }
 
     pub(super) fn keep_sharing(self) {
+        self.share_mailboxes();
+        if let Some(store) = self.store {
+            store.subscribe_events(move |event| {
+                if matches!(event, Event::AuthorizationCompleted { .. })
+                    && self.sharing.with_untracked(|sharing| sharing.on)
+                {
+                    self.owner.run(|| {
+                        spawn(self.look_at_mailboxes());
+                    });
+                }
+            });
+        }
         effect(move || {
             if self.engine_ready() && self.sync_again.replace(false) {
                 untracked(|| self.sync_now());
@@ -245,6 +310,7 @@ impl Cloud {
 
     fn change_sharing(self, change: impl FnOnce(&mut Sharing)) {
         self.sharing.update(change);
+        self.share_mailboxes();
         let saved = self
             .sharing
             .with_untracked(serde_json::to_string)
@@ -305,6 +371,9 @@ impl Cloud {
             } else {
                 copy.revision
             };
+            for address in &now.remove {
+                source.forget_mailbox(address).await?;
+            }
             let mut left_out = now.left_out.clone();
             left_out.extend(merge.withdrawn.iter().cloned());
             let applied = apply(store, &now, left_out, merge.data).await?;
