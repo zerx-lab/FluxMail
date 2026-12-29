@@ -86,6 +86,9 @@ fn event(out: &mut String, base: &CalendarEvent, change: Option<&EventOverride>)
     );
     if let Some(exception) = change {
         time(out, "RECURRENCE-ID", &exception.recurrence_id)?;
+        if exception.replace_attendees {
+            fold("X-FLUXMAIL-REPLACE-ATTENDEES:TRUE", out);
+        }
         let start = exception.start.as_ref().unwrap_or(&exception.recurrence_id);
         time(out, "DTSTART", start)?;
         if !exception.cancelled {

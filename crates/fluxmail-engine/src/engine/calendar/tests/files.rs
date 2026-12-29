@@ -338,3 +338,89 @@ fn file_round_trip_keeps_wall_times_exclusions_exceptions_and_local_reminders() 
     assert_eq!(series.description.as_deref(), Some("First\nSecond; plan"));
     assert_eq!(series.reminders, vec![EventReminder { minutes_before: 15 }]);
 }
+
+#[test]
+fn local_rosters_follow_each_original_slot_through_a_move_clear_and_file_round_trip() {
+    let (_fx, app) = engine();
+    let calendar = local_calendar(&app);
+    let source = file(
+        "BEGIN:VEVENT\nUID:roster\nSUMMARY:Planning\nDTSTART:20260301T090000Z\n\
+         RRULE:FREQ=DAILY;COUNT=4\nATTENDEE;CN=Ada:mailto:ada@example.org\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:roster\nRECURRENCE-ID:20260302T090000Z\n\
+         DTSTART:20260302T233000Z\nDTEND:20260303T003000Z\nSUMMARY:Later\n\
+         ATTENDEE;CN=Bo;PARTSTAT=ACCEPTED:mailto:bo@example.org\nEND:VEVENT",
+    );
+    let import = |app: &Engine, calendar, data: &Bytes| {
+        let review = preview(app, calendar, data);
+        assert_eq!(review.add, 1);
+        app.calendar_import(calendar, &data.0, Some(review))
+            .unwrap();
+    };
+    let all = |app: &Engine| occurrences(app, 1_767_225_600, 1_798_761_600);
+    import(&app, calendar, &source);
+    let before = all(&app);
+    let [original, moved, third, last]: &[CalendarOccurrence; 4] =
+        before.as_slice().try_into().unwrap();
+    assert_ne!(moved.instance, moved.start);
+    // A legacy file's normal incremental list still inherits Ada.
+    let [ada, bo]: &[Participant; 2] = moved.attendees.as_slice().try_into().unwrap();
+    assert_eq!(ada.address, "ada@example.org");
+    assert_eq!(bo.status, ParticipationStatus::Accepted);
+    let save =
+        |meeting: &CalendarOccurrence, shift: i64, roster: Option<(i64, Vec<Participant>)>| {
+            app.execute(Command::SaveCalendarEvent {
+                draft: CalendarEventDraft {
+                    id: Some(meeting.event),
+                    calendar,
+                    recurrence_id: Some(at(meeting.instance)),
+                    summary: meeting.summary.clone(),
+                    description: None,
+                    location: None,
+                    start: at(meeting.start + shift),
+                    end: Some(at(meeting.end + shift)),
+                    reminders: Vec::new(),
+                    recurrence: None,
+                    exdates: Vec::new(),
+                    overrides: roster
+                        .map(|(time, attendees)| EventOverride {
+                            attendees,
+                            replace_attendees: true,
+                            ..unchanged(at(time))
+                        })
+                        .into_iter()
+                        .collect(),
+                    // A client still sending the master list cannot undo a
+                    // previous explicit exception by moving it.
+                    attendees: original.attendees.clone(),
+                    message: None,
+                },
+            })
+        };
+    assert!(save(moved, 0, Some((third.instance, Vec::new()))).is_err());
+    assert_eq!(all(&app), before);
+    save(
+        moved,
+        0,
+        Some((moved.instance, vec![bo.clone(), bo.clone()])),
+    )
+    .unwrap();
+    save(moved, 3600, None).unwrap();
+    save(third, 0, Some((third.instance, Vec::new()))).unwrap();
+    let check = |app: &Engine| {
+        let events = all(app);
+        let [a, b, c, d]: &[CalendarOccurrence; 4] = events.as_slice().try_into().unwrap();
+        assert_eq!(a.attendees, original.attendees);
+        assert_eq!(b.instance, moved.instance);
+        assert_eq!(b.start, moved.start + 3600);
+        assert_eq!(b.attendees, std::slice::from_ref(bo));
+        assert!(c.attendees.is_empty());
+        assert_eq!(d.attendees, last.attendees);
+    };
+    check(&app);
+    let output = app.calendar_export(calendar, Some(moved.event)).unwrap();
+    let ics = std::str::from_utf8(&output.0).unwrap();
+    assert_eq!(ics.matches("X-FLUXMAIL-REPLACE-ATTENDEES:TRUE").count(), 2);
+    let (_other, reopened) = engine();
+    import(&reopened, local_calendar(&reopened), &output);
+    check(&reopened);
+}

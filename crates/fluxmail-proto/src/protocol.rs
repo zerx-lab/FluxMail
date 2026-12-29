@@ -5386,6 +5386,7 @@ mod tests {
                 reminders: None,
                 cancelled: false,
                 attendees: Vec::new(),
+                replace_attendees: false,
                 invited_addresses: vec!["ada@example.org".to_owned()],
                 message: Some(MessageId::new(5)),
             }],
@@ -5401,7 +5402,12 @@ mod tests {
         old.as_object_mut().unwrap().remove("invited_addresses");
         let restored: EventOverride = serde_json::from_value(old).unwrap();
         assert!(restored.invited_addresses.is_empty());
+        assert!(!restored.replace_attendees);
         assert_eq!(restored.message, Some(MessageId::new(5)));
+        round_trip(&EventOverride {
+            replace_attendees: true,
+            ..restored
+        });
         round_trip(&Query::Calendars);
         round_trip(&Query::CalendarEvents {
             from: 0,

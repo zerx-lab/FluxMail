@@ -8,7 +8,11 @@ use fluxmail_proto::{
 use std::collections::BTreeMap;
 
 type AlarmList = Option<Vec<EventReminder>>;
-pub(crate) type FileSeries = (Invitation, Vec<EventReminder>, Vec<(Invitation, AlarmList)>);
+pub(crate) type FileSeries = (
+    Invitation,
+    Vec<EventReminder>,
+    Vec<(Invitation, AlarmList, bool)>,
+);
 
 fn alarms(event: &Component) -> AlarmList {
     let mut kept = Vec::new();
@@ -149,7 +153,14 @@ pub(crate) fn read_file(raw: &[u8]) -> Option<(Vec<FileSeries>, u32)> {
             let changes = components
                 .iter()
                 .filter(|e| e.line("RECURRENCE-ID").is_some())
-                .map(|e| Some((read(e, &zones)?, alarms(e))))
+                .map(|e| {
+                    // This private marker has meaning only in a local file,
+                    // never while processing a mailed invitation or reply.
+                    let replace = e
+                        .line("X-FLUXMAIL-REPLACE-ATTENDEES")
+                        .is_some_and(|line| line.value.trim().eq_ignore_ascii_case("TRUE"));
+                    Some((read(e, &zones)?, alarms(e), replace))
+                })
                 .collect::<Option<Vec<_>>>();
             let Some(changes) = changes else {
                 skipped += 1;

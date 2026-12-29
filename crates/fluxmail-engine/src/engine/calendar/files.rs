@@ -41,7 +41,7 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
         return None;
     }
     let mut overrides = Vec::with_capacity(changes.len());
-    for (change, alarms) in changes {
+    for (change, alarms, replace_attendees) in changes {
         let instance = change.recurrence_id?;
         if change.recurrence.is_some()
             || !change.exdates.is_empty()
@@ -72,6 +72,7 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
             reminders: alarms,
             cancelled: change.status == Some(EventStatus::Cancelled),
             attendees: normalize_attendees(change.attendees),
+            replace_attendees,
             invited_addresses: Vec::new(),
             message: None,
         });

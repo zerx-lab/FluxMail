@@ -472,6 +472,7 @@ fn find_a_time_ignores_only_the_edited_instance_and_honours_moved_and_skipped_da
             location: None,
             reminders: None,
             attendees: Vec::new(),
+            replace_attendees: false,
             invited_addresses: Vec::new(),
             message: None,
             cancelled: false,
@@ -1111,6 +1112,7 @@ fn reuse_event_copies_the_overnight_exception_and_its_reminders_without_the_seri
                 description: Some(String::new()),
                 reminders: Some(alarms.clone()),
                 attendees: Vec::new(),
+                replace_attendees: false,
                 invited_addresses: Vec::new(),
                 message: None,
                 cancelled: false,
@@ -2345,6 +2347,7 @@ fn event_zone_in_the_card_follows_a_moved_occurrence_and_names_both_dates() {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            replace_attendees: false,
             invited_addresses: Vec::new(),
             message: None,
         }],
@@ -2419,6 +2422,7 @@ fn a_series_dragged_to_whole_days_takes_its_changed_ones_along() {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            replace_attendees: false,
             invited_addresses: Vec::new(),
             message: None,
         }],
@@ -2661,6 +2665,7 @@ fn whole_days_of_one_event_give_all_of_them_their_own_hours() {
                 reminders: None,
                 cancelled: false,
                 attendees: Vec::new(),
+                replace_attendees: false,
                 invited_addresses: Vec::new(),
                 message: None,
             }],
@@ -3151,6 +3156,7 @@ fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending(
                 location: None,
                 description: None,
                 reminders: None,
+                replace_attendees: false,
                 invited_addresses: roster.iter().map(|p| p.address.clone()).collect(),
                 attendees: roster,
                 message: None,
@@ -3626,6 +3632,7 @@ fn an_invitation_says_whether_the_person_goes() {
             reminders: None,
             cancelled: false,
             attendees: vec![person("SUPPORT@example.org", ParticipationStatus::Declined)],
+            replace_attendees: false,
             invited_addresses: vec!["support@example.org".to_owned()],
             message: None,
         }],
@@ -4148,5 +4155,92 @@ fn a_phone_can_pick_a_saved_contacts_secondary_address_and_review_it_locally() {
     let selected = event.attendees.first().unwrap();
     assert_eq!(selected.name.as_deref(), Some("Ada"));
     assert_eq!(selected.address, "ada@work.test");
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn editing_a_moved_meetings_roster_never_replaces_the_series_list() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    let ada = person("ada@example.org", ParticipationStatus::Accepted);
+    let bo = person("bo@example.org", ParticipationStatus::Tentative);
+    db.insert_calendar_event(&CalendarEvent {
+        attendees: vec![ada.clone()],
+        overrides: vec![EventOverride {
+            recurrence_id: at(24 + 9),
+            start: Some(at(24 + 11)),
+            end: None,
+            summary: Some("Later".to_owned()),
+            location: None,
+            description: None,
+            reminders: None,
+            cancelled: false,
+            attendees: vec![bo],
+            replace_attendees: false,
+            invited_addresses: Vec::new(),
+            message: None,
+        }],
+        ..series(calendar, "Review", 9, "FREQ=DAILY;COUNT=3")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    let moved = "role:button[/^11:00 AM – 12:00 PM, Later, Personal, /]";
+    app.wait_for(moved).unwrap();
+    edit(&mut app, moved);
+    app.press("role:button[Participants (2)]").unwrap();
+    app.wait_for("role:button[Remove participant ada@example.org]")
+        .unwrap();
+    app.press("role:button[Remove participant ada@example.org]")
+        .unwrap();
+    app.press("role:button[Apply list (1)]").unwrap();
+    app.wait_for("role:button[Participants (1)]").unwrap();
+
+    // Changing scope cannot apply a one-day change to everybody.
+    app.answer_dialogs_myself();
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_until("confirm switching", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.wait_until("keep this event", TIMEOUT, |screen| {
+        screen.enabled(SAVE).unwrap_or_default()
+    })
+    .unwrap();
+    assert!(has(&app, "role:button[Edit: This event]"));
+    // Wait for the calendar to display the changed occurrence before
+    // opening it again. The old and new times are deliberately the same.
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Project review").unwrap();
+    save(&mut app);
+    let current = "role:button[/^11:00 AM – 12:00 PM, Project review, Personal, /]";
+    app.wait_for(current).unwrap();
+    app.press(current).unwrap();
+    app.wait_for("label:bo@example.org: Tentatively accepted")
+        .unwrap();
+    assert!(!has(&app, "text:ada@example.org"));
+    app.press(EDIT).unwrap();
+    app.wait_for("role:button[Participants (1)]").unwrap();
+    app.press("role:button[Participants (1)]").unwrap();
+    app.wait_for("role:button[Remove participant bo@example.org]")
+        .unwrap();
+    app.press("role:button[Remove participant bo@example.org]")
+        .unwrap();
+    app.press("role:button[Apply list (0)]").unwrap();
+    app.wait_for("role:button[Participants (0)]").unwrap();
+    save(&mut app);
+    drop(app);
+    let after = stored(dir.path());
+    let event = after.first().unwrap();
+    assert_eq!(event.attendees, [ada]);
+    let change = event.overrides.first().unwrap();
+    assert_eq!(change.recurrence_id, at(24 + 9));
+    assert_eq!(change.start, Some(at(24 + 11)));
+    assert_eq!(change.summary.as_deref(), Some("Project review"));
+    assert!(change.replace_attendees && change.attendees.is_empty());
     assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }

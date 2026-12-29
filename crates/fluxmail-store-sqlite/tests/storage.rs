@@ -12462,6 +12462,7 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
                 status: ParticipationStatus::Declined,
                 rsvp: false,
             }],
+            replace_attendees: false,
             invited_addresses: vec!["ada@example.org".to_owned()],
             message: Some(MessageId::new(6)),
         }],

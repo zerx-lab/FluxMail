@@ -267,9 +267,9 @@ impl Engine {
             if draft.calendar != held.calendar {
                 return Err(invalid("a single instance stays in its calendar"));
             }
-            // Preserve per-instance attendees and message links. The form
-            // edits neither. A field inherited from the series must follow
-            // later series edits until this occurrence actually changes it.
+            // Preserve the message link and any fields not explicitly
+            // edited. A field inherited from the series must follow later
+            // series edits until this occurrence actually changes it.
             let previous = held
                 .overrides
                 .iter_mut()
@@ -278,6 +278,24 @@ impl Engine {
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(|| unchanged(instance.clone()));
+            // Legacy clients may pass the master attendees even when
+            // moving just one meeting. Only a matching explicit replacement
+            // can change the guests, including clearing the list entirely.
+            if draft.overrides.iter().any(|item| item.replace_attendees) {
+                let [roster] = draft.overrides.as_slice() else {
+                    return Err(invalid(
+                        "a single edit can only change one participant list",
+                    ));
+                };
+                if !same_instance(&roster.recurrence_id, &instance)
+                    || !roster.invited_addresses.is_empty()
+                {
+                    return Err(invalid("the participant list does not match this instance"));
+                }
+                change.attendees = normalize_attendees(roster.attendees.clone());
+                change.replace_attendees = true;
+                change.invited_addresses.clear();
+            }
             let duration = end.seconds.saturating_sub(draft.start.seconds);
             let usual = held.end.seconds.saturating_sub(held.start.seconds);
             let moved = !same_instance(change.start.as_ref().unwrap_or(&instance), &draft.start);
@@ -549,6 +567,7 @@ fn unchanged(recurrence_id: EventTime) -> EventOverride {
         reminders: None,
         cancelled: false,
         attendees: Vec::new(),
+        replace_attendees: false,
         invited_addresses: Vec::new(),
         message: None,
     }
@@ -926,6 +945,7 @@ fn put_override(
         reminders: None,
         cancelled,
         attendees,
+        replace_attendees: false,
         invited_addresses,
         message,
     };

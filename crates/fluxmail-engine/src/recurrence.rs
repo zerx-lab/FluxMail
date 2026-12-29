@@ -898,7 +898,11 @@ fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
     if change.message.is_some() {
         item.message = change.message;
     }
-    apply_attendees(&mut item.attendees, &change.attendees);
+    if change.replace_attendees {
+        item.attendees.clone_from(&change.attendees);
+    } else {
+        apply_attendees(&mut item.attendees, &change.attendees);
+    }
     if !change.invited_addresses.is_empty() {
         let invited: HashSet<_> = change
             .invited_addresses
@@ -1077,6 +1081,7 @@ mod tests {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            replace_attendees: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1090,6 +1095,7 @@ mod tests {
             reminders: None,
             cancelled: true,
             attendees: Vec::new(),
+            replace_attendees: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1376,6 +1382,7 @@ mod tests {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            replace_attendees: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1401,6 +1408,7 @@ mod tests {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            replace_attendees: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1479,6 +1487,7 @@ mod tests {
                 reminders: None,
                 cancelled: n % 2 == 0,
                 attendees: Vec::new(),
+                replace_attendees: false,
                 invited_addresses: Vec::new(),
                 message: None,
             })

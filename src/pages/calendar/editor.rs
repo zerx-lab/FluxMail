@@ -766,9 +766,27 @@ impl Fields {
                 let value = value.trim();
                 (!value.is_empty()).then(|| value.to_owned())
             };
+            let instance = occurrence_instance(event, occurrence);
+            let mut overrides = Vec::new();
+            if self.attendees != initial.attendees {
+                overrides.push(EventOverride {
+                    recurrence_id: instance.clone(),
+                    start: None,
+                    end: None,
+                    summary: None,
+                    location: None,
+                    description: None,
+                    reminders: None,
+                    cancelled: false,
+                    attendees: self.attendees.as_ref().clone(),
+                    replace_attendees: true,
+                    invited_addresses: Vec::new(),
+                    message: None,
+                });
+            }
             return Ok(CalendarEventDraft {
                 id: Some(event.id),
-                recurrence_id: Some(occurrence_instance(event, occurrence)),
+                recurrence_id: Some(instance),
                 calendar: event.calendar,
                 summary: self.title.trim().to_owned(),
                 description: text(&self.description),
@@ -777,7 +795,7 @@ impl Fields {
                 end: Some(single_end),
                 recurrence: event.recurrence.clone(),
                 exdates: Vec::new(),
-                overrides: Vec::new(),
+                overrides,
                 reminders: match self.reminder {
                     Reminder::None => Vec::new(),
                     Reminder::Before(minutes_before) => {
@@ -1555,10 +1573,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 .disabled(locked)
                 .on_edit(edited),
         )
-        .child(when(
-            move || scope.get() == Scope::Series,
-            move || roster.button(locked),
-        ))
+        .child(roster.button(locked))
         .child(calendar_select(planner, calendar, move || {
             locked() || scope.get() == Scope::Occurrence
         }))

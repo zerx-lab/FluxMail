@@ -277,10 +277,13 @@ pub struct EventOverride {
     /// The organizer cancelled this instance.
     #[serde(default)]
     pub cancelled: bool,
-    /// Who stands differently for this instance than for the event, or is
-    /// invited to it alone; everybody else is as the event has them.
+    /// Changes to the series list, unless replace_attendees is set.
     #[serde(default)]
     pub attendees: Vec<Participant>,
+    /// Explicit local list for just this instance. An empty list means
+    /// nobody. Older records and iTIP replies remain incremental changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_attendees: bool,
     /// The addresses explicitly invited by the organizer's request for this
     /// instance. Empty on a status-only change or an older record, which
     /// inherits the series list. Individual replies never replace the list.
@@ -352,6 +355,9 @@ pub struct CalendarEventDraft {
     pub recurrence: Option<String>,
     #[serde(default)]
     pub exdates: Vec<EventTime>,
+    /// When editing a single occurrence, pass one override with its exact
+    /// recurrence_id and replace_attendees to change that list. Otherwise
+    /// leave empty to keep the existing list, including any exceptions.
     #[serde(default)]
     pub overrides: Vec<EventOverride>,
     #[serde(default)]
