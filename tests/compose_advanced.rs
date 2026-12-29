@@ -1,5 +1,8 @@
 #![cfg(test)]
 
+#[path = "compose_advanced/teams.rs"]
+mod teams;
+
 use std::{
     path::Path,
     time::{Duration, UNIX_EPOCH},

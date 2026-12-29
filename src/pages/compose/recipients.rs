@@ -344,7 +344,7 @@ impl Recipients {
                         Field::Cc => cc_ref,
                         Field::Bcc => bcc_ref,
                     };
-                    picker::recipient_picker(store, self, field, edit, move || {
+                    picker::recipient_picker(store, sender, self, field, edit, move || {
                         open.set(None);
                         if is_desktop() {
                             anchor.focus();

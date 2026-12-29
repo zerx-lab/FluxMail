@@ -1,5 +1,7 @@
 //! Browse contacts, then review the exact mailboxes added to a compose field.
 
+mod teams;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     rc::Rc,
@@ -15,7 +17,7 @@ use nsh_core::prelude::*;
 use crate::{
     i18n::tr,
     recipient::recipient_address,
-    store::{Message, Store},
+    store::{ComposeSender, Message, Store},
     ui::{self, ButtonSize, ModalPlacement, Variant, composer::recipient_choice_row},
 };
 
@@ -28,11 +30,13 @@ const WIDTH: Points = px(520.0);
 enum Browse {
     Contacts,
     Groups,
+    Colleagues,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum Choice {
     Address(Correspondent),
+    Colleague(Rc<ContactSummary>),
     Group {
         id: ContactId,
         name: String,
@@ -46,6 +50,7 @@ struct Selection {
     revision: u64,
     people: Vec<Correspondent>,
     groups: BTreeMap<ContactId, String>,
+    colleagues: BTreeMap<ContactId, Rc<ContactSummary>>,
 }
 
 impl Selection {
@@ -57,7 +62,7 @@ impl Selection {
     }
 
     fn is_empty(&self) -> bool {
-        self.people.is_empty() && self.groups.is_empty()
+        self.people.is_empty() && self.groups.is_empty() && self.colleagues.is_empty()
     }
 
     fn can_review(&self, revision: u64) -> bool {
@@ -77,6 +82,7 @@ impl Selection {
                 .iter()
                 .any(|item| mailbox_key(&item.address) == mailbox_key(&person.address)),
             Choice::Group { id, .. } => self.groups.contains_key(id),
+            Choice::Colleague(card) => self.colleagues.contains_key(&card.id),
             Choice::NoAddress(_) => false,
         }
     }
@@ -97,6 +103,11 @@ impl Selection {
             Choice::Group { id, name, .. } => {
                 if self.groups.remove(id).is_none() {
                     self.groups.insert(*id, name.clone());
+                }
+            }
+            Choice::Colleague(card) => {
+                if self.colleagues.remove(&card.id).is_none() {
+                    self.colleagues.insert(card.id, Rc::clone(card));
                 }
             }
             Choice::NoAddress(_) => {}
@@ -131,11 +142,14 @@ fn usable_addresses(card: &ContactSummary) -> Vec<Correspondent> {
 
 pub(super) fn recipient_picker(
     store: Store,
+    sender: Signal<ComposeSender>,
     recipients: Recipients,
     field: Field,
     edit: impl Fn() + Copy + 'static,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    store.notifications().defer_sync();
+    let directory = teams::Directory::new(sender, field);
     let search = signal(String::new());
     let browse = signal(Browse::Contacts);
     let offset = signal(0_u32);
@@ -145,20 +159,28 @@ pub(super) fn recipient_picker(
     let reviewing = signal(false);
     let changed = signal(false);
     let used = computed(move || recipients.entered(field));
+    let invalidate = move || {
+        let revision = untracked(|| store.contacts_revision());
+        batch(|| {
+            let mut had_selection = false;
+            selected.update(|selection| {
+                had_selection = selection.invalidate(revision);
+            });
+            if had_selection {
+                changed.set(true);
+            }
+            reviewing.set(false);
+            offset.set(0);
+            if untracked(|| directory.stale()) {
+                directory.reset();
+            }
+        });
+    };
     effect(move || {
         let revision = store.contacts_revision();
-        if selected.with_untracked(|selection| selection.revision != revision) {
-            batch(|| {
-                let mut had_selection = false;
-                selected.update(|selection| {
-                    had_selection = selection.invalidate(revision);
-                });
-                if had_selection {
-                    changed.set(true);
-                }
-                reviewing.set(false);
-                offset.set(0);
-            });
+        if directory.stale() || selected.with_untracked(|selection| selection.revision != revision)
+        {
+            invalidate();
         }
     });
     let title = move || {
@@ -187,8 +209,10 @@ pub(super) fn recipient_picker(
                 let reviewed_revision = selection.revision;
                 review(
                     store,
+                    (!selection.colleagues.is_empty()).then_some(directory),
                     selection,
                     used,
+                    invalidate,
                     move || reviewing.set(false),
                     move |people| {
                         if store.contacts_revision() == reviewed_revision
@@ -204,6 +228,7 @@ pub(super) fn recipient_picker(
                 browse_contacts(
                     store,
                     BrowseState {
+                        directory,
                         search,
                         browse,
                         offset,
@@ -234,6 +259,7 @@ pub(super) fn recipient_picker(
 
 #[derive(Clone, Copy)]
 struct BrowseState {
+    directory: teams::Directory,
     search: Signal<String>,
     browse: Signal<Browse>,
     offset: Signal<u32>,
@@ -249,6 +275,7 @@ fn browse_contacts(
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let BrowseState {
+        directory,
         search,
         browse,
         offset,
@@ -256,66 +283,70 @@ fn browse_contacts(
         used,
         changed,
     } = state;
-    let page = signal(None::<((String, u32, u64), Result<Page, Message>)>);
     let groups = signal(None::<(u64, Result<Rc<Vec<ContactGroup>>, Message>)>);
-    let retry = signal(0_u32);
     let groups_retry = signal(0_u32);
     let groups_requested = signal(browse.get_untracked() == Browse::Groups);
     let term = computed(move || search.with(|value| value.trim().to_owned()));
-    effect(move || {
-        if browse.get() != Browse::Contacts {
-            return;
-        }
-        retry.get();
+    let request = computed(move || {
+        let scope = match browse.get() {
+            Browse::Contacts => ContactScope::All,
+            Browse::Groups => return None,
+            Browse::Colleagues => directory.scope()?,
+        };
         let term = term.get();
-        let offset = offset.get();
-        let revision = store.contacts_revision();
-        page.set(None);
-        spawn(async move {
-            if !term.is_empty() {
+        Some((
+            ContactPageRequest {
+                sort: if term.is_empty() {
+                    ContactSort::Name
+                } else {
+                    ContactSort::Relevance
+                },
+                search: term,
+                scope,
+                offset: offset.get(),
+                limit: PAGE_SIZE,
+            },
+            store.contacts_revision(),
+        ))
+    });
+    let page = resource(
+        move || request.get(),
+        move |(request, _), _| async move {
+            if !request.search.is_empty() {
                 timer(Duration::from_millis(125)).await;
             }
-            let result = store
-                .contact_page(ContactPageRequest {
-                    sort: if term.is_empty() {
-                        ContactSort::Name
-                    } else {
-                        ContactSort::Relevance
-                    },
-                    search: term.clone(),
-                    scope: ContactScope::All,
-                    offset,
-                    limit: PAGE_SIZE,
-                })
-                .await
-                .map(|result| Page {
-                    rows: Rc::new(
-                        result
-                            .items
-                            .into_iter()
-                            .flat_map(|card| {
-                                let mut addresses: Vec<_> = usable_addresses(&card)
-                                    .into_iter()
-                                    .map(Choice::Address)
-                                    .collect();
-                                if addresses.is_empty() {
-                                    let label = if card.name.trim().is_empty() {
-                                        card.organization
-                                    } else {
-                                        card.name
-                                    };
-                                    addresses.push(Choice::NoAddress(label));
-                                }
-                                addresses
-                            })
-                            .collect(),
-                    ),
-                    offset,
-                    total: result.total,
-                });
-            page.set(Some(((term, offset, revision), result)));
-        });
-    });
+            let offset = request.offset;
+            let team = matches!(request.scope, ContactScope::Team { .. });
+            store.contact_page(request).await.map(|result| Page {
+                rows: Rc::new(
+                    result
+                        .items
+                        .into_iter()
+                        .flat_map(|card| {
+                            if team {
+                                return vec![Choice::Colleague(Rc::new(card))];
+                            }
+                            let mut addresses: Vec<_> = usable_addresses(&card)
+                                .into_iter()
+                                .map(Choice::Address)
+                                .collect();
+                            if addresses.is_empty() {
+                                let label = if card.name.trim().is_empty() {
+                                    card.organization
+                                } else {
+                                    card.name
+                                };
+                                addresses.push(Choice::NoAddress(label));
+                            }
+                            addresses
+                        })
+                        .collect(),
+                ),
+                offset,
+                total: result.total,
+            })
+        },
+    );
     effect(move || {
         if !groups_requested.get() {
             return;
@@ -363,13 +394,14 @@ fn browse_contacts(
         })
     });
     let current = computed(move || match browse.get() {
-        Browse::Contacts => {
-            let key = (term.get(), offset.get(), store.contacts_revision());
-            page.with(|page| {
-                page.as_ref()
-                    .filter(|(loaded, _)| *loaded == key)
-                    .map(|(_, result)| result.clone())
-            })
+        Browse::Contacts | Browse::Colleagues => {
+            if request.with(Option::is_none) || page.loading() {
+                None
+            } else if let Some(error) = page.error() {
+                Some(Err(error))
+            } else {
+                page.get().map(Ok)
+            }
         }
         Browse::Groups => matching_groups.get(),
     });
@@ -378,11 +410,16 @@ fn browse_contacts(
         offset.set(0);
     });
     let input_ref = element_ref();
+    let choosing = move || directory.choosing(browse);
     if is_desktop() {
-        effect(move || input_ref.focus());
+        effect(move || {
+            if !choosing() {
+                input_ref.focus();
+            }
+        });
     }
     let retry_page = move || match browse.get_untracked() {
-        Browse::Contacts => retry.update(|value| *value = value.wrapping_add(1)),
+        Browse::Contacts | Browse::Colleagues => page.refetch(),
         Browse::Groups => groups_retry.update(|value| *value = value.wrapping_add(1)),
     };
     let no_results = computed(move || {
@@ -419,6 +456,7 @@ fn browse_contacts(
                         used.with(|used| used.contains(mailbox_key(&person.address).as_ref()))
                     }
                     Some(Choice::Group { .. }) => false,
+                    Some(Choice::Colleague(card)) => usable_addresses(card).is_empty(),
                     Some(Choice::NoAddress(_)) | None => true,
                 })
             };
@@ -466,25 +504,29 @@ fn browse_contacts(
     });
     view()
         .flex_1().min_h(px(0.0))
-        .child(view().px_5().pt_4().pb_2().gap_2().child(ui::search_with_ref(
+        .child(view().px_5().pt_4().pb_2().gap_2().child(view().style_when(choosing, |s| s.hidden()).child(ui::search_with_ref(
             "contacts.search", search, move || search.with(|value| !value.is_empty()), || {}, move || search.set(String::new()), input_ref,
-        )).child(ui::choice(
+        ))).child(ui::choice(
             "compose.picker_browse", vec![
                 ui::option(Browse::Contacts, "contacts.title"),
                 ui::option(Browse::Groups, "compose.picker_groups"),
+                ui::option(Browse::Colleagues, "contacts.team.picker_tab"),
             ], move || browse.get(), move |mode| batch(|| {
                 browse.set(mode);
+                offset.set(0);
                 if mode == Browse::Groups { groups_requested.set(true); }
             }),
         )))
-        .child(view().flex_1().min_h(px(0.0)).px_5()
+        .child(when(choosing, move || directory.panel(store, state)))
+        .child(when(move || browse.get() == Browse::Colleagues && !choosing(), move || directory.heading(state)))
+        .child(view().flex_1().min_h(px(0.0)).px_5().style_when(choosing, |s| s.hidden())
             .child(when(move || current.with(Option::is_none), || ui::loading_state("contacts.loading")))
             .child(when(move || current.with(|result| matches!(result, Some(Err(_)))), move || {
                 ui::retry_state("contacts.load_failed", retry_page)
             }))
             .child(when(no_results, || view().p_3().child(ui::note(tr("compose.picker_no_results")))))
             .child(rows.style_when(move || current.with(|result| !matches!(result, Some(Ok(page)) if !page.rows.is_empty())), |style| style.hidden())))
-        .child(when(move || browse.get() == Browse::Contacts && current.with(|result| {
+        .child(when(move || browse.get() != Browse::Groups && !choosing() && current.with(|result| {
             matches!(result, Some(Ok(page)) if page.offset != 0 || page.total > PAGE_SIZE)
         }), move || {
             view().flex_row().items_center().justify_between().gap_2().px_5().py_2()
@@ -499,7 +541,13 @@ fn browse_contacts(
                     .on_press(move || change_page(true)))
         }))
         .child(ui::dialog_footer(view().w_full().flex_row().flex_wrap().items_center().justify_between().gap_2()
-            .child(ui::note(move || selected.with(|selected| nsh_core::t!("compose.picker_selection", people = selected.people.len(), groups = selected.groups.len()))))
+            .child(ui::note(move || selected.with(|selected| {
+                if selected.colleagues.is_empty() {
+                    nsh_core::t!("compose.picker_selection", people = selected.people.len(), groups = selected.groups.len())
+                } else {
+                    nsh_core::t!("contacts.team.picker_selected", people = selected.people.len(), groups = selected.groups.len(), colleagues = selected.colleagues.len())
+                }
+            })))
             .child(view().flex_row().gap_2()
                 .child(ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("common.cancel")).on_press(close))
                 .child(ui::sized_button(Variant::Primary, ButtonSize::Sm, tr("compose.picker_review"))
@@ -510,6 +558,7 @@ fn browse_contacts(
 fn choice_title(row: &Option<Choice>) -> String {
     match row {
         Some(Choice::Address(person)) => person.name.as_ref().unwrap_or(&person.address).clone(),
+        Some(Choice::Colleague(card)) => teams::title(card),
         Some(Choice::Group { name, .. } | Choice::NoAddress(name)) if !name.trim().is_empty() => {
             name.clone()
         }
@@ -528,6 +577,7 @@ fn choice_detail(row: &Option<Choice>, disabled: bool) -> String {
             .as_ref()
             .map_or_else(String::new, |_| person.address.clone()),
         Some(Choice::Group { count, .. }) => nsh_core::t!("compose.picker_members", count = count),
+        Some(Choice::Colleague(card)) => teams::detail(card),
         Some(Choice::NoAddress(_)) => nsh_core::t!("compose.picker_no_address"),
         None => String::new(),
     }
@@ -537,6 +587,7 @@ fn choice_detail(row: &Option<Choice>, disabled: bool) -> String {
 struct Member {
     id: ContactId,
     name: String,
+    display: String,
     choices: Vec<Correspondent>,
 }
 
@@ -599,8 +650,12 @@ struct ReviewSelection {
     members: HashMap<ContactId, usize>,
 }
 
-async fn load_review(store: Store, selection: Selection) -> Result<Review, Message> {
-    if selection.groups.is_empty() {
+async fn load_review(
+    store: Store,
+    selection: Selection,
+    directory: Option<teams::Directory>,
+) -> Result<Review, Message> {
+    if selection.groups.is_empty() && selection.colleagues.is_empty() {
         return Ok(make_review(
             selection.people,
             &BTreeSet::new(),
@@ -610,30 +665,40 @@ async fn load_review(store: Store, selection: Selection) -> Result<Review, Messa
     }
     // Reload memberships when entering review. A group may have changed
     // while the person was browsing, so the displayed snapshot must be fresh.
-    let mut groups: HashMap<_, _> = store
-        .contact_groups()
-        .await?
-        .into_iter()
-        .map(|group| (group.id, group))
-        .collect();
-    let mut ids = BTreeSet::new();
+    if let Some(directory) = directory {
+        directory.validate(store, &selection).await?;
+    }
+    let mut ids: BTreeSet<_> = selection.colleagues.keys().copied().collect();
     let mut unavailable = Vec::new();
-    for (id, name) in selection.groups {
-        match groups.remove(&id) {
-            Some(group) if !group.members.is_empty() => ids.extend(group.members),
-            Some(group) => unavailable.push(group.name),
-            None => unavailable.push(name),
+    if !selection.groups.is_empty() {
+        let mut groups: HashMap<_, _> = store
+            .contact_groups()
+            .await?
+            .into_iter()
+            .map(|group| (group.id, group))
+            .collect();
+        for (id, name) in selection.groups {
+            match groups.remove(&id) {
+                Some(group) if !group.members.is_empty() => ids.extend(group.members),
+                Some(group) => unavailable.push(group.name),
+                None => unavailable.push(name),
+            }
         }
     }
     let ids_list: Vec<_> = ids.iter().copied().collect();
-    let mut found = Vec::with_capacity(ids.len());
-    for chunk in ids_list.chunks(usize::try_from(PAGE_SIZE).unwrap_or(32)) {
-        let request = ContactPageRequest {
-            scope: ContactScope::Ids(chunk.to_vec()),
-            limit: PAGE_SIZE,
-            ..ContactPageRequest::default()
-        };
-        found.extend(store.contact_page(request).await?.items);
+    let found = store.contact_summaries(&ids_list).await?;
+    if !selection.colleagues.is_empty() {
+        let mut current = HashSet::new();
+        for card in &found {
+            if let Some(before) = selection.colleagues.get(&card.id)
+                && (!current.insert(card.id) || !before.same_recipient(card))
+            {
+                return Err(Message::Conflict);
+            }
+        }
+        if current.len() != selection.colleagues.len() {
+            return Err(Message::Conflict);
+        }
     }
     Ok(make_review(selection.people, &ids, found, unavailable))
 }
@@ -652,6 +717,7 @@ fn make_review(
             let choices = usable_addresses(&card);
             Member {
                 id: card.id,
+                display: teams::title(&card),
                 name: card.name,
                 choices,
             }
@@ -668,8 +734,10 @@ fn make_review(
 
 fn review(
     store: Store,
+    directory: Option<teams::Directory>,
     selection: Selection,
     used: Memo<HashSet<String>>,
+    invalidate: impl Fn() + Copy + 'static,
     back: impl Fn() + Copy + 'static,
     add: impl Fn(Vec<Correspondent>) + Copy + 'static,
 ) -> impl IntoElement {
@@ -677,13 +745,19 @@ fn review(
     let loaded = signal(None::<Result<Rc<Review>, Message>>);
     let decisions = signal(ReviewSelection::default());
     let retry = signal(0_u32);
+    let checking = signal(false);
+    let selection = stored(selection);
     effect(move || {
         retry.get();
-        let selection = selection.clone();
+        let selection = selection.get();
         loaded.set(None);
         spawn(async move {
-            let result = load_review(store, selection).await;
+            let result = load_review(store, selection, directory).await;
             if store.contacts_revision() != revision {
+                return;
+            }
+            if matches!(result, Err(Message::Conflict)) {
+                invalidate();
                 return;
             }
             batch(|| {
@@ -707,6 +781,33 @@ fn review(
     if is_desktop() {
         effect(move || back_ref.focus());
     }
+    let submit = move || {
+        let people = addable.get_untracked();
+        if people.is_empty() || checking.get_untracked() {
+            return;
+        }
+        if directory.is_none() {
+            add(people);
+            return;
+        }
+        let Some(Ok(approved)) = loaded.get_untracked() else {
+            return;
+        };
+        let snapshot = selection.get();
+        checking.set(true);
+        spawn(async move {
+            let current = load_review(store, snapshot, directory).await;
+            checking.set(false);
+            if store.contacts_revision() != revision || addable.get_untracked() != people {
+                return;
+            }
+            match current {
+                Ok(current) if current == *approved => add(people),
+                Ok(_) | Err(Message::Conflict) => invalidate(),
+                Err(error) => loaded.set(Some(Err(error))),
+            }
+        });
+    };
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -714,6 +815,7 @@ fn review(
             view()
                 .px_5()
                 .py_3()
+                .child(directory.map(teams::Directory::summary))
                 .child(ui::note(tr("compose.picker_review_hint"))),
         )
         .child(
@@ -727,7 +829,9 @@ fn review(
                         retry.update(|n| *n = n.wrapping_add(1))
                     })
                     .into_element(),
-                    Some(Ok(review)) => review_list(review, decisions, used).into_element(),
+                    Some(Ok(review)) => {
+                        review_list(review, decisions, used, directory.is_some()).into_element()
+                    }
                 })),
         )
         .child(ui::dialog_footer(
@@ -739,19 +843,16 @@ fn review(
                 .child(
                     ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("compose.picker_back"))
                         .element_ref(&back_ref)
+                        .disabled(checking)
                         .on_press(back),
                 )
                 .child(
                     ui::sized_button(Variant::Primary, ButtonSize::Sm, move || {
                         nsh_core::t!("compose.picker_add", count = addable.with(Vec::len))
                     })
-                    .disabled(move || addable.with(Vec::is_empty))
-                    .on_press(move || {
-                        let people = addable.get_untracked();
-                        if !people.is_empty() {
-                            add(people);
-                        }
-                    }),
+                    .disabled(move || checking.get() || addable.with(Vec::is_empty))
+                    .busy(checking)
+                    .on_press(submit),
                 ),
         ))
 }
@@ -769,6 +870,7 @@ fn review_list(
     review: Rc<Review>,
     decisions: Signal<ReviewSelection>,
     used: Memo<HashSet<String>>,
+    team: bool,
 ) -> impl IntoElement {
     let omit = {
         let review = Rc::clone(&review);
@@ -811,7 +913,18 @@ fn review_list(
         .gap_2()
         .child(when(
             move || omit.get() != 0,
-            move || ui::note(move || nsh_core::t!("compose.picker_omitted", count = omit.get())),
+            move || {
+                ui::note(move || {
+                    nsh_core::t!(
+                        if team {
+                            "contacts.team.picker_omitted"
+                        } else {
+                            "compose.picker_omitted"
+                        },
+                        count = omit.get()
+                    )
+                })
+            },
         ))
         .child(
             nsh_core::element::list(len, move |at| {
@@ -875,15 +988,15 @@ impl ReviewRow {
     }
 
     fn title(self, review: &Review) -> String {
+        if let ReviewRow::Choice { member, .. } | ReviewRow::NoAddress(member) = self
+            && let Some(card) = review.members.get(member)
+        {
+            return card.display.clone();
+        }
         if let Some(person) = self.person(review) {
             return person.name.as_ref().unwrap_or(&person.address).clone();
         }
         match self {
-            ReviewRow::NoAddress(index) => review
-                .members
-                .get(index)
-                .and_then(|member| (!member.name.is_empty()).then(|| member.name.clone()))
-                .unwrap_or_else(|| nsh_core::t!("compose.picker_unnamed")),
             ReviewRow::MissingMembers => nsh_core::t!(
                 "compose.picker_missing_members",
                 count = review.unavailable_members
