@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 /// two folders counts twice, even when search would collapse the copies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalMailCoverage {
+    /// Last successful scheduled or manual full mail round. Only populated
+    /// for a single account. A completed round can still leave older history.
+    #[serde(default)]
+    pub last_sync: Option<i64>,
     pub messages: u64,
     /// Message text has been indexed, including bodies with no plain text.
     pub indexed: u64,

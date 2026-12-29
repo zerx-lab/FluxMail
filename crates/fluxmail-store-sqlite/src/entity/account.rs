@@ -25,6 +25,8 @@ pub struct Model {
     /// has; `NULL` until the server told, or where a login has only one.
     #[sea_orm(column_type = "Text", nullable)]
     pub opened_mailbox: Option<String>,
+    /// The last successful full message sync for the current server setup.
+    pub last_mail_sync: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

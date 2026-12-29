@@ -672,6 +672,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     UPDATE messages SET body_indexed = 1
         WHERE id IN (SELECT rowid FROM message_search WHERE body IS NOT NULL);
     CREATE INDEX messages_by_body_index ON messages(mailbox_id, body_indexed);",
+    "ALTER TABLE accounts ADD COLUMN last_mail_sync INTEGER;",
 ];
 
 /// [`copy_logos`] is all of this step.

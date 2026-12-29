@@ -99,6 +99,19 @@ pub(crate) fn coverage(
     db: &impl ConnectionTrait,
     scope: SearchScope,
 ) -> Result<LocalMailCoverage, StorageError> {
+    let last_sync = if let SearchScope::Account(id) = scope {
+        query(
+            db,
+            "SELECT last_mail_sync FROM accounts WHERE id = ?",
+            vec![id.get().into()],
+        )?
+        .first()
+        .map(|row| column::<Option<i64>>(row, "last_mail_sync"))
+        .transpose()?
+        .flatten()
+    } else {
+        None
+    };
     let (filter, values): (&str, Vec<Value>) = match scope {
         SearchScope::All => ("1", vec![]),
         SearchScope::Account(id) => ("account_id = ?", vec![id.get().into()]),
@@ -127,6 +140,7 @@ pub(crate) fn coverage(
         || Ok(LocalMailCoverage::default()),
         |row| {
             Ok(LocalMailCoverage {
+                last_sync,
                 messages: size(row, "messages")?,
                 indexed: size(row, "indexed_count")?,
                 originals: size(row, "originals")?,

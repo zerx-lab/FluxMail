@@ -82,6 +82,7 @@ pub(crate) fn set_settings_in(
     let updated = account::Entity::update_many()
         .set(account::ActiveModel {
             settings: Set(Some(convert::encode(settings)?)),
+            last_mail_sync: Set(None),
             ..Default::default()
         })
         .filter(account::Column::Id.eq(id.get()))
@@ -170,6 +171,19 @@ pub(crate) fn set_display_name(
         .next()
         .map(convert::account)
         .transpose()
+}
+
+pub(crate) fn record_sync(
+    db: &impl ConnectionTrait,
+    id: AccountId,
+    at: i64,
+) -> Result<(), StorageError> {
+    crate::db::exec(
+        db,
+        "UPDATE accounts SET last_mail_sync = ? WHERE id = ? AND last_mail_sync IS NOT ?",
+        vec![at.into(), id.get().into(), at.into()],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn set_sync_interval(

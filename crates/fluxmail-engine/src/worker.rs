@@ -492,6 +492,20 @@ impl Worker<'_> {
                     self.scan_contacts();
                 }
                 if let Some(state) = state {
+                    // A partial poll, a push update or a failed retry must
+                    // not make an account's entire history look current.
+                    if full && matches!(state, SyncState::Idle) {
+                        let at = self.shared.clock.now();
+                        if let Err(error) = self.ctx.lock().and_then(|mut db| {
+                            db.record_mail_sync(account, at)?;
+                            Ok(())
+                        }) && !self.signals.is_stopped()
+                        {
+                            log::warn!(
+                                "account {account}: could not record last mail sync: {error}"
+                            );
+                        }
+                    }
                     self.shared.set_sync(account, state, retry_at, self.signals);
                 }
                 if full {

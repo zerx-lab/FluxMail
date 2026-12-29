@@ -295,6 +295,11 @@ impl Storage for SqliteStorage {
             .run(move |db| accounts::set_display_name(db, id, &display_name))
     }
 
+    fn record_mail_sync(&mut self, account: AccountId, at: i64) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| accounts::record_sync(db, account, at))
+    }
+
     fn set_account_sync_interval(
         &mut self,
         id: AccountId,

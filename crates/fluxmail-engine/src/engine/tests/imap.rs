@@ -54,6 +54,42 @@ fn synced(
 }
 
 #[test]
+fn account_coverage_remembers_the_last_success_across_disconnect_and_recovery() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+    let last_sync = || {
+        let response = engine
+            .query(Query::LocalMailCoverage(SearchScope::Account(account)))
+            .unwrap();
+        let Response::LocalMailCoverage(held) = response else {
+            panic!("{response:?}")
+        };
+        held.last_sync
+    };
+    assert_eq!(last_sync(), Some(1000));
+    fx.clock.set(2000);
+    fx.server.set_unreachable(true);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    wait_for(&events, is_failure(FailureKind::Unavailable));
+    assert_eq!(last_sync(), Some(1000));
+    fx.clock.set(3000);
+    fx.server.set_unreachable(false);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    wait_for(&events, is_idle);
+    assert_eq!(last_sync(), Some(3000));
+}
+
+#[test]
 fn offline_move_survives_restart_with_its_id_and_later_flag_changes() {
     let fx = Fixture::new();
     fx.server.offer(|features| features.uidplus = true);

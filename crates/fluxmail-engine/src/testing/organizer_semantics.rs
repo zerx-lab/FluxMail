@@ -245,6 +245,7 @@ fn organizer_coverage_distinguishes_copies_text_raw_and_local_records_by_scope()
     )
     .unwrap();
     let inbox_only = LocalMailCoverage {
+        last_sync: None,
         messages: 2,
         indexed: 1,
         originals: 1,
@@ -277,6 +278,17 @@ fn organizer_coverage_distinguishes_copies_text_raw_and_local_records_by_scope()
         all
     );
     assert_eq!(db.local_mail_coverage(SearchScope::All).unwrap(), all);
+    db.record_mail_sync(who, 1100).unwrap();
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::Account(who))
+            .unwrap()
+            .last_sync,
+        Some(1100)
+    );
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::All).unwrap().last_sync,
+        None
+    );
     db.delete_messages(&[header, partial]).unwrap();
     let later = db.local_mail_coverage(SearchScope::All).unwrap();
     assert_eq!(
@@ -284,6 +296,13 @@ fn organizer_coverage_distinguishes_copies_text_raw_and_local_records_by_scope()
         (2, 1, 0, 0)
     );
     db.delete_account(who).unwrap();
+    db.record_mail_sync(who, 1200).unwrap();
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::Account(who))
+            .unwrap()
+            .last_sync,
+        None
+    );
     assert_eq!(
         db.local_mail_coverage(SearchScope::All).unwrap(),
         LocalMailCoverage::default()

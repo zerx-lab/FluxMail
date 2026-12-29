@@ -45,6 +45,7 @@ pub(crate) struct MemoryStorage(Arc<Mutex<StorageData>>);
 #[derive(Default)]
 struct StorageData {
     accounts: Vec<Account>,
+    last_sync: HashMap<AccountId, i64>,
     mailboxes: Vec<StoredMailbox>,
     messages: Vec<StoredMessage>,
     catalog: attachments::Clock,
@@ -1439,6 +1440,7 @@ impl Storage for MemoryStorage {
         };
         account.settings = Some(settings.clone());
         let account = account.clone();
+        data.last_sync.remove(&id);
         let identity = (!data
             .identities
             .iter()
@@ -1450,6 +1452,7 @@ impl Storage for MemoryStorage {
 
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
+        data.last_sync.remove(&id);
         let before = data.accounts.len();
         data.accounts.retain(|account| account.id != id);
         let gone: Vec<MailboxId> = data
@@ -1533,6 +1536,16 @@ impl Storage for MemoryStorage {
             return Ok(Some(updated));
         }
         Ok(Some(account.clone()))
+    }
+
+    fn record_mail_sync(&mut self, account: AccountId, at: i64) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data.accounts.iter().any(|row| row.id == account)
+            && data.last_sync.insert(account, at) != Some(at)
+        {
+            data.writes += 1;
+        }
+        Ok(())
     }
 
     fn set_account_sync_interval(
@@ -4074,6 +4087,9 @@ impl Storage for MemoryStorage {
     ) -> Result<fluxmail_proto::LocalMailCoverage, StorageError> {
         let data = locked(&self.0);
         let mut snapshot = fluxmail_proto::LocalMailCoverage::default();
+        if let SearchScope::Account(id) = scope {
+            snapshot.last_sync = data.last_sync.get(&id).copied();
+        }
         for folder in &data.mailboxes {
             let folder = &folder.mailbox;
             if !match scope {

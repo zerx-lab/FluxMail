@@ -172,6 +172,10 @@ pub trait Storage: Send {
         interval_secs: Option<u32>,
     ) -> Result<Option<Account>, StorageError>;
 
+    /// Record a successful full mail round. An interrupted worker must
+    /// never recreate the account or claim a newer unsuccessful sync.
+    fn record_mail_sync(&mut self, account: AccountId, at: i64) -> Result<(), StorageError>;
+
     // Mailboxes
 
     /// The mailboxes of `account`, or of every account when `None`: by
