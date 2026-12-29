@@ -111,7 +111,11 @@ impl InvitationDispatch {
         {
             return Ok(false);
         }
-        if !instance.is_empty() {
+        self.series_current(storage, account)
+    }
+
+    fn series_current(&self, storage: &Locked<'_>, account: AccountId) -> Result<bool, Error> {
+        if self.choice.recurrence_id.is_some() {
             let series = storage.invitation(account, &self.choice.uid, "")?;
             if series.as_ref().map(version) != self.series
                 || series
@@ -122,6 +126,24 @@ impl InvitationDispatch {
             }
         }
         Ok(true)
+    }
+
+    /// The local invitation record and the calendar mirror are separate
+    /// writes. A crash can leave just the former. Only repair this exact
+    /// reply, never an older choice, newer schedule or local deletion.
+    fn recorded(&self, storage: &Locked<'_>, account: AccountId, at: i64) -> Result<bool, Error> {
+        let key = invites::instance_key(self.choice.recurrence_id.as_ref());
+        let Some(held) = storage.invitation(account, &self.choice.uid, &key)? else {
+            return Ok(false);
+        };
+        Ok(!held.cancelled
+            && version(&held) == (self.choice.sequence, self.request.stamp)
+            && held.response == Some(self.choice.response)
+            && person(&held, &self.attendee.address).is_some_and(|answer| {
+                answer.stamp == at && answer.participant.status == self.attendee.status
+            })
+            && self.series_current(storage, account)?
+            && !deleted_here(storage, account, &held)?)
     }
 
     pub(in crate::engine::outgoing) fn replacement(
@@ -182,7 +204,8 @@ pub(in crate::engine::outgoing) fn confirmed(
         return Ok(());
     };
     let account = entry.item.account;
-    if !reply.current(storage, account)? {
+    let replay = !reply.current(storage, account)?;
+    if replay && !reply.recorded(storage, account, entry.item.queued_at)? {
         return Ok(());
     }
     let mut request = reply.request.clone();
@@ -193,6 +216,6 @@ pub(in crate::engine::outgoing) fn confirmed(
         &mut request,
         (reply.attendee.clone(), reply.choice.response),
         entry.item.queued_at,
-        reply.attendance_only,
+        replay || reply.attendance_only,
     )
 }

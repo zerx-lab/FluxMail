@@ -1335,7 +1335,7 @@ fn submit(
                 Burl::Plain(copy) => staged = copy,
             }
         }
-        set_phase(ctx, id, &submitting(staged.as_ref()))?;
+        submitting_entry(ctx, entry, &submitting(staged.as_ref()))?;
         if let Err(failed) = relay.send(&route, id, &entry.envelope, raw) {
             // Only a lost connection leaves it open whether the message
             // arrived: any other failure is the server's answer that it did
@@ -1370,7 +1370,7 @@ fn submit(
     } else {
         None
     };
-    set_phase(ctx, id, &OutboxPhase::Submitting)?;
+    submitting_entry(ctx, entry, &OutboxPhase::Submitting)?;
     let submitted = match replacement_id(ctx, entry)? {
         Some(replaces) => {
             session.submit_replacing(raw, &entry.envelope, sent.as_deref(), &replaces)
@@ -1448,9 +1448,9 @@ fn submit_by_url(
         Prepared::Plain(copy) => return Ok(Burl::Plain(copy)),
         Prepared::Ready { copy, url } => (copy, url),
     };
-    set_phase(
+    submitting_entry(
         ctx,
-        id,
+        entry,
         &OutboxPhase::Staged {
             copy: copy.clone(),
             submitting: true,
@@ -2370,18 +2370,13 @@ fn set_phase(ctx: &Ctx<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Err
     checkpoint(&mut ctx.lock()?, id, phase)
 }
 
+fn submitting_entry(ctx: &Ctx<'_>, entry: &OutboxEntry, phase: &OutboxPhase) -> Result<(), Error> {
+    let mut storage = ctx.lock()?;
+    dispatch::verify(&storage, entry)?;
+    checkpoint(&mut storage, entry.item.id, phase)
+}
+
 fn checkpoint(storage: &mut Locked<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Error> {
-    if matches!(
-        phase,
-        OutboxPhase::Submitting
-            | OutboxPhase::Staged {
-                submitting: true,
-                ..
-            }
-    ) {
-        let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-        dispatch::verify(storage, &entry)?;
-    }
     storage
         .set_outbox_progress(id, None, Some(phase))?
         .ok_or(Error::OutboxNotFound(id))?;

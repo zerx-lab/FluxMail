@@ -140,3 +140,32 @@ fn a_lost_submission_cannot_be_replaced_as_if_it_were_unsent() {
     assert_eq!(inbox.record().response, None);
     assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 1);
 }
+
+#[test]
+fn an_accepted_reply_repairs_an_interrupted_calendar_write_but_never_reverts_a_new_choice() {
+    use crate::engine::outgoing::invitation::dispatch::confirmed;
+    let inbox = Inbox::open();
+    let message = original(&inbox);
+    let id = failed_reply(&inbox, message, InvitationResponse::Declined);
+    let event = inbox.shown().first().unwrap().event;
+    let mut storage = inbox.engine.shared.lock().unwrap();
+    let before = storage.calendar_event(event).unwrap().unwrap();
+    let accepted = storage
+        .set_outbox_progress(id, None, Some(&crate::OutboxPhase::Submitted))
+        .unwrap()
+        .unwrap();
+    confirmed(&mut storage, &accepted).unwrap();
+    assert!(storage.update_calendar_event(&before).unwrap());
+    drop(storage);
+    assert_eq!(inbox.record().response, Some(InvitationResponse::Declined));
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::NeedsAction; 3]);
+    let mut storage = inbox.engine.shared.lock().unwrap();
+    confirmed(&mut storage, &accepted).unwrap();
+    storage.delete_outbox(id).unwrap();
+    drop(storage);
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::Declined; 3]);
+    inbox.respond(message, InvitationResponse::Accepted);
+    confirmed(&mut inbox.engine.shared.lock().unwrap(), &accepted).unwrap();
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::Accepted; 3]);
+    assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 2);
+}
