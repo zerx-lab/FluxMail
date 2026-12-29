@@ -3341,6 +3341,18 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn keep_on_transfer(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError> {
+        let data = locked(&self.0);
+        Ok(ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                data.location(*id)
+                    .is_some_and(|(row, _)| organizer::keep_on_transfer(&data, row))
+            })
+            .collect())
+    }
+
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError> {
         Ok(locked(&self.0)
             .location(id)

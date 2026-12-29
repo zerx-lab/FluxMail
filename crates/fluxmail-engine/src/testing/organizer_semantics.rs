@@ -755,6 +755,10 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
     assert_eq!(db.organizer(&pending).unwrap().rows, 2);
     for status in [ExpenseStatus::Pending, ExpenseStatus::Ignored] {
         assert_eq!(
+            db.keep_on_transfer(&[primary, independent]).unwrap(),
+            [primary]
+        );
+        assert_eq!(
             db.protected_from_cleanup(&[primary, independent], policy, 5000)
                 .unwrap(),
             vec![primary]
@@ -823,15 +827,22 @@ fn retention_honors_other_labels_snoozes_marks_and_reply_reminders_in_one_accoun
     letter.remote_id = Some("unrelated".into());
     let unrelated = insert(&mut db, inbox, letter);
     let policy = retention(inbox);
+    let keep_on_transfer = |db: &dyn Storage| {
+        db.keep_on_transfer(&[primary, independent, unrelated])
+            .unwrap()
+    };
     let protected = |db: &dyn Storage, cutoff| {
         db.protected_from_cleanup(&[primary, independent, unrelated], policy, cutoff)
             .unwrap()
     };
     assert!(protected(&db, 5000).is_empty());
+    assert!(keep_on_transfer(&db).is_empty());
     db.set_pinned(&[copy], true).unwrap();
+    assert_eq!(keep_on_transfer(&db), [primary]);
     assert_eq!(protected(&db, 5000), [primary]);
     db.set_pinned(&[copy], false).unwrap();
     db.set_aside(&[copy], true).unwrap();
+    assert_eq!(keep_on_transfer(&db), [primary]);
     assert_eq!(protected(&db, 5000), [primary]);
     db.set_aside(&[copy], false).unwrap();
     let mut reminder = ReplyReminder {
@@ -845,11 +856,29 @@ fn retention_honors_other_labels_snoozes_marks_and_reply_reminders_in_one_accoun
     reminder.fired = true;
     db.put_reply_reminder(&reminder).unwrap();
     assert!(protected(&db, 5000).is_empty());
+    assert_eq!(keep_on_transfer(&db), [primary]);
+    db.delete_reply_reminder(copy).unwrap();
     db.set_snoozed(&[copy], Some(7000)).unwrap();
+    assert_eq!(keep_on_transfer(&db), [primary]);
     assert_eq!(protected(&db, 5000), [primary]);
     db.end_snoozes(&[copy], 5000).unwrap();
     assert_eq!(protected(&db, 5000), [primary]);
     assert!(protected(&db, 5001).is_empty());
+    assert!(keep_on_transfer(&db).is_empty());
+    let tag = db
+        .insert_tag("Owner", fluxmail_proto::KeywordHue::Blue)
+        .unwrap()
+        .id;
+    db.set_message_tags(&[(copy, vec![tag])]).unwrap();
+    assert_eq!(keep_on_transfer(&db), [primary]);
+    db.set_message_tags(&[(copy, vec![])]).unwrap();
+    assert!(keep_on_transfer(&db).is_empty());
+    let flag = fluxmail_proto::FollowUp {
+        due: Some(8000),
+        completed: None,
+    };
+    db.set_follow_ups(&[(copy, Some(flag))]).unwrap();
+    assert_eq!(keep_on_transfer(&db), [primary]);
 }
 
 #[test]
@@ -903,6 +932,7 @@ fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
     let source = indexed_file(&mut db, copy);
     assert!(db.retain_attachment(&source, Some(b"file")).unwrap());
     let original = insert(&mut db, inbox, letter);
+    assert_eq!(db.keep_on_transfer(&[original]).unwrap(), [original]);
     assert_eq!(
         db.protected_from_cleanup(&[original], policy, 5000)
             .unwrap(),
@@ -917,6 +947,7 @@ fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
     indexed_file(&mut db, original);
     assert_eq!(db.organizer(&expenses).unwrap().rows, 1);
     assert!(db.retain_attachment(&source, None).unwrap());
+    assert!(db.keep_on_transfer(&[original, copy]).unwrap().is_empty());
     assert!(
         db.protected_from_cleanup(&[original, copy], policy, 5000)
             .unwrap()

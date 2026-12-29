@@ -991,6 +991,15 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::dirty(db, account))
     }
 
+    fn keep_on_transfer(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        self.worker
+            .run(move |db| organizer::keep_on_transfer(db, &ids))
+    }
+
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError> {
         self.worker.run(move |db| messages::location(db, id))
     }

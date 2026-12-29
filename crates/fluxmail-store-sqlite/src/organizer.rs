@@ -557,20 +557,45 @@ pub(crate) fn protected(
     policy: RetentionPolicy,
     cutoff: i64,
 ) -> Result<Vec<MessageId>, StorageError> {
-    let sql = format!(
-        "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
-         LEFT JOIN message_records r ON r.message_id = m.id
-         LEFT JOIN reply_reminders rem ON rem.message_id = m.id
-         WHERE m.id IN (SELECT value FROM json_each(?1)) AND ({} OR NOT ({}))",
-        retained("m", "r", "rem"),
-        no_other_copy(&retained("c", "cr", "crem"))
-    );
     let values = vec![
         encode(&ids)?.into(),
         cutoff.into(),
         policy.only_read.into(),
         policy.skip_flagged.into(),
     ];
+    held_across_labels(db, retained, values)
+}
+
+pub(crate) fn keep_on_transfer(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> Result<Vec<MessageId>, StorageError> {
+    // A cross-account transfer keeps flags. The new account cannot inherit
+    // private tags, calendar links or the source server's follow-up dates.
+    let held = |m: &str, record: &str, reminder: &str| {
+        let work = linked(m, record);
+        format!(
+            "({m}.snoozed_until IS NOT NULL OR {m}.set_aside = 1 OR {m}.pinned = 1
+              OR {m}.tags <> '[]' OR {m}.follow_up_due IS NOT NULL OR {m}.follow_up_done IS NOT NULL
+              OR {reminder}.message_id IS NOT NULL OR {work})"
+        )
+    };
+    held_across_labels(db, held, vec![encode(&ids)?.into()])
+}
+
+fn held_across_labels(
+    db: &impl ConnectionTrait,
+    held: impl Fn(&str, &str, &str) -> String,
+    values: Vec<Value>,
+) -> Result<Vec<MessageId>, StorageError> {
+    let sql = format!(
+        "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         LEFT JOIN message_records r ON r.message_id = m.id
+         LEFT JOIN reply_reminders rem ON rem.message_id = m.id
+         WHERE m.id IN (SELECT value FROM json_each(?1)) AND ({} OR NOT ({}))",
+        held("m", "r", "rem"),
+        no_other_copy(&held("c", "cr", "crem"))
+    );
     query(db, &sql, values)?
         .iter()
         .map(|row| Ok(MessageId::new(column(row, "id")?)))

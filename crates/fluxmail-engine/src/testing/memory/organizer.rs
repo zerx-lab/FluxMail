@@ -36,6 +36,24 @@ pub(super) fn linked(data: &StorageData, stored: &StoredMessage) -> bool {
             .any(|event| event.message == Some(stored.summary.id))
 }
 
+pub(super) fn keep_on_transfer(data: &StorageData, stored: &StoredMessage) -> bool {
+    let held = |row: &StoredMessage| {
+        let m = &row.summary;
+        m.snoozed_until.is_some()
+            || m.set_aside
+            || m.pinned
+            || !m.tags.is_empty()
+            || m.follow_up.is_some()
+            || data.reminders.iter().any(|r| r.message == m.id)
+            || linked(data, row)
+    };
+    held(stored)
+        || data
+            .messages
+            .iter()
+            .any(|other| same_server_message(stored, other) && held(other))
+}
+
 pub(super) fn protected(
     data: &StorageData,
     stored: &StoredMessage,

@@ -819,6 +819,10 @@ pub trait Storage: Send {
     /// server, by mailbox then uid. Pending messages are left out.
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError>;
 
+    /// Originals with work that a cross-account copy would leave behind.
+    /// Check every label of the same server object within its own account.
+    fn keep_on_transfer(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError>;
+
     /// Where the message lives on its server, with its flags; `Ok(None)`
     /// when there is no such message.
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError>;
