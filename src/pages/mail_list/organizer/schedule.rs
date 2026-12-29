@@ -1,0 +1,410 @@
+//! Batch changes to the current local follow-up. The organizer keeps one
+//! undo receipt for this account scope, independent of filtering and paging.
+
+mod editor;
+
+pub(super) use editor::{button, dialog};
+
+use super::{Center, Section, model};
+use crate::{
+    store::Message,
+    ui::{self, ButtonSize, Variant},
+};
+use fluxmail_proto::{MailTask, MessageId, MessageRecord, OrganizerItem, TaskStatus};
+use jiff::{Span, Timestamp, tz::TimeZone};
+use nsh_core::prelude::*;
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+enum DateEdit {
+    Keep,
+    Set(i64),
+    Clear,
+}
+
+impl DateEdit {
+    fn apply(self, old: Option<i64>) -> Option<i64> {
+        match self {
+            Self::Keep => old,
+            Self::Set(at) => Some(at),
+            Self::Clear => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Plan {
+    Set { due: DateEdit, alarm: DateEdit },
+    Delay(i32),
+}
+
+const BAD_DATE: Message = Message::Label("mail.advanced.invalid_date");
+
+fn local(at: i64, zone: &TimeZone) -> Result<jiff::ZonedDateTime, Message> {
+    Ok(Timestamp::from_second(at)
+        .map_err(|_| BAD_DATE)?
+        .to_zoned_datetime(zone.clone()))
+}
+
+fn end_of_day(at: i64, zone: &TimeZone) -> Result<i64, Message> {
+    let date = local(at, zone)?.date();
+    let end = date
+        .at(23, 59, 59, 0)
+        .to_zoned_datetime(zone.clone())
+        .map_err(|_| BAD_DATE)?;
+    if end.date() != date {
+        return Err(BAD_DATE);
+    }
+    Ok(end.timestamp().as_second())
+}
+
+impl Plan {
+    fn apply(
+        self,
+        task: &mut MailTask,
+        effective: Option<i64>,
+        now: i64,
+        zone: &TimeZone,
+    ) -> Result<(), Message> {
+        match self {
+            Self::Set { due, alarm } => {
+                task.due = due.apply(task.due);
+                task.remind_at = alarm.apply(task.remind_at);
+                if matches!(due, DateEdit::Set(at) if at <= now) {
+                    return Err(Message::Label("organizer.schedule.past_due"));
+                }
+            }
+            Self::Delay(days) => {
+                // Calendar days keep local wall times across DST. For a
+                // backlog start at the end of today, not the missed date.
+                let shift = |at| {
+                    local(at, zone)?
+                        .checked_add(Span::new().days(days))
+                        .map(|time| time.timestamp().as_second())
+                        .map_err(|_| BAD_DATE)
+                };
+                let anchor = match effective {
+                    Some(at) if at > now => at,
+                    _ => end_of_day(task.remind_at.unwrap_or(now).max(now), zone)?,
+                };
+                task.due = Some(shift(anchor)?);
+                task.remind_at = task
+                    .remind_at
+                    .filter(|at| *at > now)
+                    .map(shift)
+                    .transpose()?;
+            }
+        }
+        if let Some(alarm) = task.remind_at {
+            if alarm <= now {
+                return Err(Message::Label("organizer.task.past"));
+            }
+            if task.due.is_some_and(|due| alarm > due) {
+                return Err(Message::Label("organizer.schedule.after_due"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Edit {
+    id: MessageId,
+    before: MessageRecord,
+    after: MessageRecord,
+    effective: (TaskStatus, Option<i64>),
+}
+
+impl Edit {
+    fn task(row: &OrganizerItem) -> MailTask {
+        row.record.task.clone().unwrap_or_else(|| {
+            let (status, due) = model::task(row);
+            MailTask {
+                status,
+                due,
+                remind_at: None,
+                note: String::new(),
+            }
+        })
+    }
+
+    fn new(row: &OrganizerItem, task: MailTask) -> Self {
+        let mut after = row.record.clone();
+        after.task = Some(task);
+        Self {
+            id: row.message.id,
+            before: row.record.clone(),
+            after,
+            effective: model::task(row),
+        }
+    }
+
+    fn matches(&self, row: &OrganizerItem) -> bool {
+        self.id == row.message.id && self.before == row.record && self.effective == model::task(row)
+    }
+
+    fn restore(&self, now: i64) -> (MessageRecord, bool) {
+        let mut record = self.before.clone();
+        if let Some(task) = &mut record.task
+            && task.remind_at.is_some_and(|at| at <= now)
+        {
+            task.remind_at = None;
+            return (record, true);
+        }
+        (record, false)
+    }
+}
+
+fn prepare(rows: &[OrganizerItem], plan: Plan) -> Result<Vec<Edit>, Message> {
+    let now = ui::now_seconds().ok_or(BAD_DATE)?;
+    let zone = ui::local_zone();
+    let mut edits = Vec::new();
+    for row in rows {
+        let old = Edit::task(row);
+        let mut task = old.clone();
+        plan.apply(&mut task, model::task(row).1, now, &zone)?;
+        if old != task {
+            edits.push(Edit::new(row, task));
+        }
+    }
+    Ok(edits)
+}
+
+pub(super) async fn set_status(
+    state: Center,
+    rows: Vec<OrganizerItem>,
+    status: TaskStatus,
+) -> Result<bool, Message> {
+    let mut edits = Vec::new();
+    for row in rows {
+        let mut task = Edit::task(&row);
+        if task.status != status {
+            task.status = status;
+            if status == TaskStatus::Done {
+                task.remind_at = None;
+            }
+            edits.push(Edit::new(&row, task));
+        }
+    }
+    save(state, edits).await
+}
+
+async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Message> {
+    if state.stopped() {
+        return Ok(false);
+    }
+    // Do not substitute rows if the selection moved while a picker was
+    // open. A fresh page also catches changed server flags or reply dates,
+    // which are outside the private record's compare-and-swap.
+    let current = state
+        .store
+        .organizer_page(untracked(|| state.query()))
+        .await?;
+    let total = edits.len();
+    let mut saved = Vec::new();
+    let mut problem = None;
+    for edit in edits {
+        if state.stopped() {
+            break;
+        }
+        if !current.items.iter().any(|row| edit.matches(row)) {
+            continue;
+        }
+        match state
+            .store
+            .save_record(edit.id, edit.before.clone(), edit.after.clone())
+            .await
+        {
+            Ok(()) => saved.push(edit),
+            Err(Message::Conflict | Message::NotFound) => {}
+            Err(error) => problem = Some(error),
+        }
+    }
+    if state.owner.is_live() {
+        let count = saved.len();
+        if count > 0 {
+            state.task_undo.set(Rc::new(saved));
+        }
+        report(
+            state,
+            nsh_core::t!("organizer.updated", count = count),
+            total - count,
+            0,
+        );
+    }
+    problem.map_or(Ok(true), Err)
+}
+
+fn report(state: Center, mut text: String, skipped: usize, expired: usize) {
+    if skipped > 0 {
+        text.push(' ');
+        text.push_str(&nsh_core::t!("organizer.schedule.skipped", count = skipped));
+    }
+    if expired > 0 {
+        text.push(' ');
+        text.push_str(&nsh_core::t!("organizer.schedule.expired", count = expired));
+    }
+    state.summary.set(text);
+}
+
+pub(super) fn can_undo(state: Center) -> bool {
+    state.section.get() == Section::Tasks && state.task_undo.with(|edits| !edits.is_empty())
+}
+
+pub(super) fn undo_button(state: Center) -> impl IntoElement {
+    ui::sized_button(Variant::Outline, ButtonSize::Sm, move || {
+        nsh_core::t!(
+            "organizer.schedule.undo",
+            count = state.task_undo.with(|edits| edits.len())
+        )
+    })
+    .disabled(state.busy)
+    .on_press(move || {
+        if state.busy.get_untracked() || !untracked(|| can_undo(state)) {
+            return;
+        }
+        let edits = state.task_undo.get_untracked();
+        state.start();
+        state.store.run_operation(async move {
+            state.finish(undo(state, &edits).await);
+        });
+    })
+}
+
+async fn undo(state: Center, edits: &[Edit]) -> Result<bool, Message> {
+    let mut restored = 0;
+    let mut expired = 0;
+    let mut retry = Vec::new();
+    let mut problem = None;
+    for edit in edits {
+        if state.stopped() {
+            retry.push(edit.clone());
+            continue;
+        }
+        let (original, missed) = edit.restore(ui::now_seconds().ok_or(BAD_DATE)?);
+        match state
+            .store
+            .save_record(edit.id, edit.after.clone(), original)
+            .await
+        {
+            Ok(()) => {
+                restored += 1;
+                expired += usize::from(missed);
+            }
+            Err(Message::Conflict | Message::NotFound) => {}
+            Err(error) => {
+                problem = Some(error);
+                retry.push(edit.clone());
+            }
+        }
+    }
+    if state.owner.is_live() {
+        state.task_undo.set(Rc::new(retry));
+        report(
+            state,
+            nsh_core::t!("organizer.schedule.restored", count = restored),
+            edits.len() - restored,
+            expired,
+        );
+    }
+    problem.map_or(Ok(true), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn follow_up(due: Option<i64>, remind_at: Option<i64>) -> MailTask {
+        MailTask {
+            status: TaskStatus::Waiting,
+            due,
+            remind_at,
+            note: "Ask for receipt".to_owned(),
+        }
+    }
+
+    #[test]
+    fn delay_preserves_wall_times_and_skips_expired_reminders() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let seconds = |iso: &str| iso.parse::<Timestamp>().unwrap().as_second();
+        let morning = seconds("2026-03-07T09:00:00-05:00");
+        let due = seconds("2026-03-07T17:00:00-05:00");
+        let mut task = follow_up(Some(due), Some(morning));
+        Plan::Delay(1)
+            .apply(&mut task, Some(due), morning - 1, &zone)
+            .unwrap();
+        assert_eq!(
+            task,
+            follow_up(
+                Some(seconds("2026-03-08T17:00:00-04:00")),
+                Some(seconds("2026-03-08T09:00:00-04:00"))
+            )
+        );
+        for past in [None, Some(morning - 30 * 86400)] {
+            let mut task = follow_up(past, past);
+            Plan::Delay(1)
+                .apply(&mut task, past, morning, &zone)
+                .unwrap();
+            assert_eq!(
+                task,
+                follow_up(Some(seconds("2026-03-08T23:59:59-04:00")), None)
+            );
+        }
+        let mut undated = follow_up(None, Some(seconds("2026-03-20T09:00:00-04:00")));
+        Plan::Delay(1)
+            .apply(&mut undated, None, morning, &zone)
+            .unwrap();
+        assert_eq!(
+            undated,
+            follow_up(
+                Some(seconds("2026-03-21T23:59:59-04:00")),
+                Some(seconds("2026-03-21T09:00:00-04:00"))
+            )
+        );
+    }
+
+    #[test]
+    fn batch_set_rejects_past_and_late_reminders() {
+        let result = |due, alarm| {
+            let mut task = follow_up(Some(120), Some(110));
+            Plan::Set { due, alarm }.apply(&mut task, Some(120), 100, &TimeZone::UTC)?;
+            Ok::<_, Message>(task)
+        };
+        assert_eq!(
+            result(DateEdit::Keep, DateEdit::Set(100)),
+            Err(Message::Label("organizer.task.past"))
+        );
+        assert_eq!(
+            result(DateEdit::Set(105), DateEdit::Keep),
+            Err(Message::Label("organizer.schedule.after_due"))
+        );
+        assert_eq!(
+            result(DateEdit::Keep, DateEdit::Clear).unwrap(),
+            follow_up(Some(120), None)
+        );
+        assert_eq!(
+            result(DateEdit::Clear, DateEdit::Keep).unwrap(),
+            follow_up(None, Some(110))
+        );
+    }
+
+    #[test]
+    fn restoring_a_changed_task_does_not_reschedule_an_expired_alarm() {
+        let edit = Edit {
+            id: MessageId::new(1),
+            before: MessageRecord {
+                task: Some(follow_up(Some(150), Some(110))),
+                ..Default::default()
+            },
+            after: MessageRecord {
+                task: Some(follow_up(Some(250), Some(210))),
+                ..Default::default()
+            },
+            effective: (TaskStatus::Waiting, Some(150)),
+        };
+        assert_eq!(edit.restore(109), (edit.before.clone(), false));
+        let (restored, expired) = edit.restore(110);
+        assert!(expired);
+        assert_eq!(restored.task, Some(follow_up(Some(150), None)));
+    }
+}

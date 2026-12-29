@@ -1,13 +1,13 @@
 //! Explicit selection and revalidation for batch operations.
 
-use super::{Center, Filter, Kind, Section, export, model};
+use super::{Center, Filter, Kind, Section, export, model, schedule};
 use crate::{
     mail_security::format_file_size,
     pages::mail_list::batch::{self as operations, Action},
     store::Message,
     ui,
 };
-use fluxmail_proto::{MailTask, OrganizerItem, TaskStatus, UnsubscribeMethod};
+use fluxmail_proto::{OrganizerItem, TaskStatus, UnsubscribeMethod};
 use nsh_core::prelude::*;
 use std::{collections::HashSet, rc::Rc};
 
@@ -247,34 +247,7 @@ async fn update_tasks(
     } else {
         TaskStatus::Done
     };
-    let mut failed = None;
-    let mut count = 0;
-    for row in rows {
-        if state.stopped() {
-            break;
-        }
-        let mut record = row.record.clone();
-        let task = record.task.get_or_insert_with(|| MailTask {
-            status,
-            due: model::task(&row).1,
-            remind_at: None,
-            note: String::new(),
-        });
-        task.status = status;
-        if status == TaskStatus::Done {
-            task.remind_at = None;
-        }
-        match store.save_record(row.message.id, row.record, record).await {
-            Ok(()) => count += 1,
-            Err(error) => failed = Some(error),
-        }
-    }
-    if state.owner.is_live() {
-        state
-            .summary
-            .set(nsh_core::t!("organizer.updated", count = count));
-    }
-    failed.map_or(Ok(true), Err)
+    schedule::set_status(state, rows, status).await
 }
 
 async fn unsubscribe(state: Center, rows: Vec<OrganizerItem>) -> Result<bool, Message> {

@@ -5,6 +5,7 @@ mod actions;
 mod export;
 mod model;
 mod receipts;
+mod schedule;
 
 use super::MailList;
 use crate::{
@@ -47,6 +48,8 @@ struct Center {
     cursors: Signal<Vec<OrganizerCursor>>,
     page: Signal<Rc<OrganizerPage>>,
     chosen: Signal<HashSet<MessageId>>,
+    scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
+    task_undo: Signal<Rc<Vec<schedule::Edit>>>,
     cache: Signal<AttachmentCache>,
     feedback: Signal<HashMap<MessageId, (String, bool)>>,
     summary: Signal<String>,
@@ -83,6 +86,8 @@ impl Center {
             cursors: signal(Vec::new()),
             page: signal(Rc::new(OrganizerPage::default())),
             chosen: signal(HashSet::new()),
+            scheduling: signal(None),
+            task_undo: signal(Rc::new(Vec::new())),
             cache: signal(AttachmentCache::default()),
             feedback: signal(HashMap::new()),
             summary: signal(String::new()),
@@ -440,14 +445,27 @@ fn panel(state: Center) -> impl IntoElement {
             })
         }))
         .child(when(
-            move || state.summary.with(|s| !s.is_empty()),
+            move || state.summary.with(|s| !s.is_empty()) || schedule::can_undo(state),
             move || {
                 view()
                     .px_4()
                     .py_1()
-                    .child(ui::note(move || state.summary.get()))
+                    .flex_row()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(ui::note(move || state.summary.get())),
+                    )
+                    .child(when(
+                        move || schedule::can_undo(state),
+                        move || schedule::undo_button(state),
+                    ))
             },
         ))
+        .child(schedule::dialog(state))
         // A changed filter, account or page clears the rows synchronously.
         // A background refresh of the same page keeps its checkboxes and
         // actions usable. Cleanup and unsubscribe re-read before applying.
@@ -570,6 +588,9 @@ fn set_account(state: Center, id: Option<AccountId>) {
         return;
     }
     batch(|| {
+        if state.account.get_untracked() != id {
+            state.task_undo.set(Rc::new(Vec::new()));
+        }
         state.account.set(id);
         state.search();
     });
@@ -807,6 +828,14 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
             }
         }))
         .child(view().flex_1())
+        .child(when(
+            move || {
+                state.section.get() == Section::Tasks
+                    && !matches!(state.filter.get(), Filter::Done | Filter::Deferred)
+                    && count() > 0
+            },
+            move || schedule::button(state, disabled),
+        ))
         .child(when(
             move || state.section.get() == Section::Tasks && count() > 0,
             move || {

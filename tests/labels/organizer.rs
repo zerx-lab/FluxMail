@@ -988,3 +988,165 @@ fn reviewing_versions_does_not_overwrite_a_concurrent_change() {
     );
     assert_eq!(db.message_record(id).unwrap(), Some(newer));
 }
+
+const RESCHEDULE: &str = "role:button[Reschedule follow-ups]";
+const APPLY_DATES: &str = "role:button[Apply changes]";
+
+fn schedule_page(app: &mut Headless) -> Result<(), String> {
+    app.wait_for(ROWS)?;
+    app.press("id:organizer-page")?;
+    app.wait_for(RESCHEDULE)?;
+    app.press(RESCHEDULE)?;
+    app.wait_for(APPLY_DATES)
+}
+
+fn waiting_tasks(db: &SqliteStorage) -> Vec<fluxmail_proto::OrganizerItem> {
+    use fluxmail_proto::{OrganizerQuery, OrganizerView, TaskFilter};
+    db.organizer(&OrganizerQuery {
+        view: OrganizerView::Tasks(TaskFilter::Waiting),
+        account: None,
+        text: String::new(),
+        dated: None,
+        after: None,
+        limit: 50,
+    })
+    .unwrap()
+    .items
+}
+
+#[test]
+fn reschedule_a_page_and_undo_only_unchanged_follow_ups() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    schedule_page(&mut app)?;
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let before = waiting_tasks(&db);
+    assert_eq!(before.len(), 2);
+    app.press("role:button[+1 week]")?;
+    app.press(APPLY_DATES)?;
+    let undo = "role:button[Undo changes (2)]";
+    app.wait_for(undo)?;
+    let mut newer = None;
+    for row in &before {
+        let mut shifted = row.record.clone();
+        let task = shifted.task.as_mut().unwrap();
+        task.due = Some(1_900_604_800);
+        task.remind_at = Some(1_900_594_800);
+        assert_eq!(
+            db.message_record(row.message.id).unwrap(),
+            Some(shifted.clone())
+        );
+        if row.message.subject == "Hotel receipt" {
+            shifted.expense.as_mut().unwrap().note = "Filed separately".to_owned();
+            db.set_message_record(row.message.id, &shifted).unwrap();
+            newer = Some(shifted);
+        }
+    }
+    app.press(undo)?;
+    app.wait_for("text:/Follow-ups restored · 1.*Skipped · 1/")?;
+    for row in before {
+        let expected = if row.message.subject == "Hotel receipt" {
+            newer.clone().unwrap()
+        } else {
+            row.record
+        };
+        assert_eq!(db.message_record(row.message.id).unwrap(), Some(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn reschedule_preserves_versions_and_rejects_a_stale_picker() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let (id, original) = seed_versions(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    schedule_page(&mut app)?;
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let tomorrow = "role:button[Tomorrow at 8 AM]";
+    assert!(!app.screen().enabled(APPLY_DATES)?);
+    app.press(tomorrow)?;
+    app.press_key("escape")?;
+    app.wait_for_gone(APPLY_DATES, GONE)?;
+    assert_eq!(db.message_record(id).unwrap(), Some(original.clone()));
+    app.press(RESCHEDULE)?;
+    app.wait_for(tomorrow)?;
+    app.press(tomorrow)?;
+    app.press(APPLY_DATES)?;
+    app.wait_for("role:button[Undo changes (1)]")?;
+    let mut expected = original;
+    let current = expected.task.as_mut().unwrap();
+    current.due = Some(1_800_143_999);
+    current.remind_at = Some(1_800_086_400);
+    assert_eq!(db.message_record(id).unwrap(), Some(expected.clone()));
+    schedule_page(&mut app)?;
+    app.press("role:switch[Clear follow-up reminders]")?;
+    app.press("role:switch[Clear local due dates]")?;
+    expected.task.as_mut().unwrap().note = "Discussed with organizer".to_owned();
+    db.set_message_record(id, &expected).unwrap();
+    app.press(APPLY_DATES)?;
+    app.wait_for("text:/Updated 0 follow-ups.*Skipped · 1/")?;
+    assert_eq!(db.message_record(id).unwrap(), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn undo_completion_from_an_empty_page_preserves_reminders() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    app.wait_for(ROWS)?;
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let before = waiting_tasks(&db);
+    app.press("id:organizer-page")?;
+    app.press("role:button[Mark complete]")?;
+    app.wait_for_gone(ROWS, GONE)?;
+    assert!(db.next_task_reminder().unwrap().is_none());
+    app.press("role:button[Undo changes (2)]")?;
+    app.wait_for("Follow-ups restored · 2.")?;
+    app.wait_for("id:organizer-rows >> text:Train receipt")?;
+    assert_eq!(waiting_tasks(&db), before);
+    Ok(())
+}
+
+#[test]
+fn phone_can_clear_local_dates_without_altering_receipts() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    schedule_page(&mut app)?;
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let before = waiting_tasks(&db);
+    for target in [
+        "role:switch[Clear local due dates]",
+        "role:switch[Clear follow-up reminders]",
+        APPLY_DATES,
+    ] {
+        let layout = app.screen().layout(target)?.unwrap();
+        assert!(!layout.hidden && !layout.clipped);
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+        app.press(target)?;
+    }
+    app.wait_for("role:button[Undo changes (2)]")?;
+    for row in before {
+        let mut expected = row.record;
+        let task = expected.task.as_mut().unwrap();
+        task.due = None;
+        task.remind_at = None;
+        assert_eq!(db.message_record(row.message.id).unwrap(), Some(expected));
+    }
+    Ok(())
+}
