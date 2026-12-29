@@ -47,11 +47,11 @@ impl Report {
     pub(super) fn read(store: Store, source: &Source, selected: Option<AccountId>) -> Self {
         let scope = match source {
             Source::Search(query) => query.scope,
-            Source::SmartFolder(id) => {
-                let Some(saved) = store.saved_search(*id) else {
+            Source::SmartFolder(_, search) => {
+                let Some(search) = search else {
                     return Self::default();
                 };
-                saved.search.scope
+                search.scope
             }
             _ => selected.map_or(SearchScope::All, SearchScope::Account),
         };

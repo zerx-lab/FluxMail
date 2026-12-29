@@ -630,5 +630,91 @@ fn empty_local_search_explains_which_history_is_missing() {
         .unwrap();
 }
 
+#[test]
+fn smart_folders_explain_missing_history_and_body_text_in_their_own_scope() {
+    use fluxmail_proto::{Search, SearchCriteria, SearchScope};
+
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        // Both accounts have the display name Ada. Only one has indexed
+        // the requested text, the other knows it has more history.
+        let first = account(&mut db, "first@example.org", false);
+        let second = account(&mut db, "second@example.org", false);
+        let header = mailbox(&mut db, first, "INBOX", MailboxRole::Inbox);
+        let complete = mailbox(&mut db, second, "INBOX", MailboxRole::Inbox);
+        db.insert_messages(
+            header,
+            vec![NewMessage {
+                uid: 1,
+                subject: "Only a header".to_owned(),
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap();
+        db.set_mailbox_has_older(header, true).unwrap();
+        let inserted = db
+            .insert_messages(complete, vec![message(2, "Orion chart")])
+            .unwrap();
+        db.set_message_text(
+            inserted.added.first().unwrap().id,
+            &fluxmail_engine::MessageText {
+                text: "Body of Orion chart.".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (name, scope) in [
+            ("First charts", SearchScope::Account(first)),
+            ("Second charts", SearchScope::Account(second)),
+            ("Both charts", SearchScope::All),
+        ] {
+            db.insert_saved_search(
+                name,
+                &Search {
+                    scope,
+                    criteria: SearchCriteria {
+                        body: Some("Orion".to_owned()),
+                        ..Default::default()
+                    },
+                    remote: false,
+                    limit: 50,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    let first = "id:pane-sidebar >> role:button[First charts]";
+    let second = "id:pane-sidebar >> role:button[Second charts]";
+    let both = "id:pane-sidebar >> role:button[Both charts]";
+    let row = "id:pane-mailbox >> text:Orion chart";
+    app.wait_for(first).unwrap();
+    app.press(first).unwrap();
+    app.wait_for("On this device · first@example.org").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Local copies in this scope: 1. Bodies indexed: 0. Originals stored: 0/")
+        .unwrap();
+    app.wait_for("text:/Folders with older mail still on the server: 1/")
+        .unwrap();
+    assert!(!app.screen().matches(row).unwrap());
+    app.press(both).unwrap();
+    app.wait_for("On this device · all accounts").unwrap();
+    app.wait_for(row).unwrap();
+    app.wait_for("id:search-limits >> text:/Message bodies outside the index · 1/")
+        .unwrap();
+    app.wait_for("id:search-limits >> text:/Folders with older mail still on the server: 1/")
+        .unwrap();
+    app.press(second).unwrap();
+    app.wait_for("On this device · second@example.org").unwrap();
+    app.wait_for(row).unwrap();
+    app.wait_for_gone("id:search-limits", GONE).unwrap();
+    app.press(first).unwrap();
+    app.wait_for("On this device · first@example.org").unwrap();
+    app.wait_for_gone(row, GONE).unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+}
+
 #[path = "labels/organizer.rs"]
 mod organizer;

@@ -8,6 +8,7 @@ use std::{
 
 mod batch;
 mod conversation;
+mod coverage;
 mod groups;
 mod organizer;
 mod pins;
@@ -24,8 +25,8 @@ pub(super) use swipes::action_label as swipe_label;
 
 use fluxmail_proto::{
     AccountId, Correspondent, Event, GmailView, JunkState, MailView, Mailbox as Folder, MailboxId,
-    MailboxRole, MessageId, MessageScope, MessageSummary, SavedSearchId, Screening, Search,
-    SearchCriteria, SearchCursor, SearchScope,
+    MailboxRole, MessageId, MessageScope, MessageSummary, RemoteSearch, SavedSearchId, Screening,
+    Search, SearchCriteria, SearchCursor, SearchScope,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::{element::StyleRefinement, prelude::*};
@@ -66,7 +67,9 @@ enum Source {
     Archives(Rc<[ArchiveSource]>),
     Empty(AccountId),
     Search(Rc<Search>),
-    SmartFolder(SavedSearchId),
+    /// The definition is part of the cache key. Editing a smart folder in
+    /// place must not leave results for a previous account under its title.
+    SmartFolder(SavedSearchId, Option<Rc<Search>>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,6 +102,7 @@ struct Page {
     rows: Vec<Rc<MessageSummary>>,
     more: bool,
     next: Option<SearchCursor>,
+    remote: RemoteSearch,
 }
 
 /// What stands in for the rows of a list that shows none.
@@ -118,7 +122,6 @@ enum Placeholder {
         more: bool,
     },
     NoResults,
-    SmartFolder(SavedSearchId),
     Unsynced {
         mailbox: Mailbox,
         title: &'static str,
@@ -231,6 +234,7 @@ impl Page {
             rows,
             more: self.more,
             next: self.next.clone(),
+            remote: self.remote.clone(),
         })
     }
 }
@@ -273,6 +277,14 @@ impl Missed {
 }
 
 impl Source {
+    fn query(&self) -> Option<&Search> {
+        match self {
+            Self::Search(query) => Some(query),
+            Self::SmartFolder(_, query) => query.as_deref(),
+            _ => None,
+        }
+    }
+
     fn includes_folder(&self, folder: &Folder) -> bool {
         match self {
             Self::Mailbox(MessageScope::Mailbox(id)) => folder.id == *id,
@@ -284,10 +296,14 @@ impl Source {
             Self::Mailbox(MessageScope::View(_)) => folder.selectable,
             Self::Archives(sources) => sources.iter().any(|source| source.id() == folder.id),
             Self::Empty(_) => false,
-            Self::Search(query) => {
-                !matches!(query.scope, SearchScope::Account(id) if id != folder.account)
+            Self::Search(..) | Self::SmartFolder(..) => {
+                self.query().is_some_and(|query| match query.scope {
+                    SearchScope::Account(id) => folder.account == id,
+                    SearchScope::Mailbox(id) => folder.id == id,
+                    SearchScope::Role(role) => folder.role == role,
+                    SearchScope::All => true,
+                })
             }
-            Self::SmartFolder(_) => true,
         }
     }
 
@@ -313,7 +329,7 @@ impl Source {
         match self {
             Self::Mailbox(scope) => vec![*scope],
             Self::Archives(sources) => sources.iter().map(|source| source.scope()).collect(),
-            Self::Empty(_) | Self::Search(..) | Self::SmartFolder(_) => Vec::new(),
+            Self::Empty(_) | Self::Search(..) | Self::SmartFolder(..) => Vec::new(),
         }
     }
 
@@ -322,7 +338,7 @@ impl Source {
         let keeps_snoozed = matches!(
             self,
             Self::Search(..)
-                | Self::SmartFolder(_)
+                | Self::SmartFolder(..)
                 | Self::Mailbox(MessageScope::View(MailView::Snoozed))
         );
         (keeps_snoozed || new.snoozed_until.is_none())
@@ -375,7 +391,7 @@ impl Source {
     fn keeps(&self, store: Store, row: &MessageSummary) -> bool {
         let clear = row.screening == Screening::Clear;
         match self {
-            Self::Search(..) | Self::SmartFolder(_) | Self::Empty(_) => true,
+            Self::Search(..) | Self::SmartFolder(..) | Self::Empty(_) => true,
             Self::Mailbox(MessageScope::View(view)) => match view {
                 MailView::Everything | MailView::Snoozed => true,
                 MailView::SetAside => row.set_aside,
@@ -451,6 +467,7 @@ pub(super) struct MailList {
     draft: Signal<String>,
     source: Memo<Source>,
     sync: Memo<Report>,
+    coverage: super::search_editor::Coverage,
     search: Signal<Option<Rc<Search>>>,
     filter: Signal<Filter>,
     limit: Signal<u32>,
@@ -559,7 +576,10 @@ impl MailList {
                 return Source::Empty(id);
             }
             if let Some(Mailbox::SmartFolder(id)) = nav.unified_mailbox() {
-                return Source::SmartFolder(id);
+                return Source::SmartFolder(
+                    id,
+                    store.saved_search(id).map(|saved| Rc::new(saved.search)),
+                );
             }
             let scope = mailbox_scope.get();
             if scope == MessageScope::Role(MailboxRole::Archive) {
@@ -794,7 +814,7 @@ impl MailList {
                     });
                     const PREFIX: usize = PAGE_SIZE as usize;
                     let prefix =
-                        if !matches!(page.source, Source::Search(..) | Source::SmartFolder(_))
+                        if !matches!(page.source, Source::Search(..) | Source::SmartFolder(..))
                             && page.rows.len() > PREFIX
                         {
                             Rc::new(Page {
@@ -802,6 +822,7 @@ impl MailList {
                                 rows: page.rows.iter().take(PREFIX).cloned().collect(),
                                 more: true,
                                 next: None,
+                                remote: RemoteSearch::NotRequested,
                             })
                         } else {
                             page
@@ -976,6 +997,15 @@ impl MailList {
             sync: computed(move || {
                 source.with(|source| Report::read(store, source, account.get()))
             }),
+            coverage: super::search_editor::Coverage::new(store, move || {
+                displayed.with(|page| {
+                    let page = page.as_ref()?;
+                    if page.remote == RemoteSearch::Complete {
+                        return None;
+                    }
+                    Some(page.source.query()?.scope)
+                })
+            }),
             search,
             filter,
             limit,
@@ -1099,13 +1129,9 @@ impl MailList {
             // Opening a message can fetch the complete original, which
             // removes it from a "missing" search. Do not walk the whole
             // result set downloading mail just by showing the reader pane.
-            let missing = match &here {
-                Source::Search(query) => query.criteria.local_original == Some(false),
-                Source::SmartFolder(id) => store
-                    .saved_search(*id)
-                    .is_some_and(|saved| saved.search.criteria.local_original == Some(false)),
-                _ => false,
-            };
+            let missing = here
+                .query()
+                .is_some_and(|query| query.criteria.local_original == Some(false));
             if missing {
                 return;
             }
@@ -1385,7 +1411,9 @@ async fn load(
         .saturating_sub(u32::try_from(prefix).unwrap_or(u32::MAX));
     match &source {
         Source::Empty(_) => {}
-        Source::Search(..) | Source::SmartFolder(_) => {
+        Source::Search(..) | Source::SmartFolder(..) => {
+            let mut remote =
+                previous.map_or(RemoteSearch::NotRequested, |page| page.remote.clone());
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             let need = u32::try_from(limit.saturating_sub(prefix)).unwrap_or(u32::MAX);
             if need == 0 {
@@ -1396,19 +1424,16 @@ async fn load(
                     rows,
                     more: next.is_some(),
                     next,
+                    remote,
                 });
             }
-            let search = match &source {
-                Source::Search(query) => Some(query.as_ref().clone()),
-                Source::SmartFolder(id) => store.saved_search(*id).map(|saved| saved.search),
-                _ => None,
-            };
-            let Some(mut search) = search else {
+            let Some(mut search) = source.query().cloned() else {
                 return Ok(Page {
                     source,
                     rows: Vec::new(),
                     more: false,
                     next: None,
+                    remote,
                 });
             };
             let cursor = if prefix == 0 {
@@ -1422,12 +1447,18 @@ async fn load(
                     rows,
                     more: false,
                     next: None,
+                    remote,
                 });
             }
             search.limit = need;
             search.cursor = cursor;
             let next = loop {
                 let result = store.search_page(search.clone()).await?;
+                // An unavailable server on any page leaves a gap until
+                // the whole displayed prefix is read again.
+                if !matches!(remote, RemoteSearch::Failed(_)) {
+                    remote = result.remote;
+                }
                 if result.messages.is_empty() {
                     break result.next;
                 }
@@ -1450,6 +1481,7 @@ async fn load(
                 rows,
                 more,
                 next,
+                remote,
             });
         }
         Source::Mailbox(scope) => {
@@ -1481,6 +1513,7 @@ async fn load(
         rows,
         more,
         next: None,
+        remote: RemoteSearch::NotRequested,
     })
 }
 
@@ -1613,7 +1646,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     // keeps no count, so its loaded rows say whether any unread is left.
     let read_scope = move || match list.source.get() {
         Source::Mailbox(scope) => Some(scope),
-        Source::Archives(_) | Source::Empty(_) | Source::Search(..) | Source::SmartFolder(_) => {
+        Source::Archives(_) | Source::Empty(_) | Source::Search(..) | Source::SmartFolder(..) => {
             None
         }
     };
@@ -1675,13 +1708,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         )
     };
     let subtitle = move || match list.source.get() {
-        Source::Search(query) => match query.scope {
-            SearchScope::Account(id) => nsh_core::t!(
-                "mail.search_account_scope",
-                address = store.folder_account_address(id)
-            ),
-            _ => nsh_core::t!("mail.search_scope"),
-        },
+        Source::Search(..) | Source::SmartFolder(..) => coverage::subtitle(store, list),
         _ if phone => whose(),
         _ => match list.sync.with(Report::behind) {
             Some(Behind::Paused) => nsh_core::t!("mail.sync_paused"),
@@ -1914,6 +1941,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 .child(filter_pills(store, nav, list)),
         )
         .child(recovery::strip(store, nav, list.sync))
+        .child(coverage::notice(list))
         .child(
             extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
                 mailbox: SharedString::from(nav.mailbox().key()),
@@ -2389,8 +2417,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
             return Placeholder::Filtered { glyph, title, more };
         }
         match list.source.get() {
-            Source::Search(..) => return Placeholder::NoResults,
-            Source::SmartFolder(id) => return Placeholder::SmartFolder(id),
+            Source::Search(..) | Source::SmartFolder(..) => return Placeholder::NoResults,
             Source::Mailbox(_) | Source::Archives(_) | Source::Empty(_) => {}
         }
         let mailbox = nav.mailbox();
@@ -2482,28 +2509,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                     }),
             )
             .into_element(),
-        Placeholder::NoResults => {
-            let coverage =
-                super::search_editor::coverage_text(store, move || match list.source.get() {
-                    Source::Search(request) => Some(request.scope),
-                    _ => None,
-                });
-            ui::pane_placeholder(Icon::Search, tr("mail.no_results"), move || {
-                format!("{} {}", nsh_core::t!("mail.no_results_hint"), coverage())
-            })
-            .into_element()
-        }
-        Placeholder::SmartFolder(id) => ui::pane_placeholder(
-            Icon::Filter,
-            move || {
-                store
-                    .saved_search(id)
-                    .map(|saved| saved.name)
-                    .unwrap_or_else(|| nsh_core::t!("mailbox.smart"))
-            },
-            tr("mail.smart.empty"),
-        )
-        .into_element(),
+        Placeholder::NoResults => coverage::empty(store, list).into_element(),
         Placeholder::Unsynced {
             mailbox,
             title,
@@ -2550,7 +2556,7 @@ fn row_data(
 ) -> ui::MessageRowData {
     let searching = list
         .source
-        .with(|source| matches!(source, Source::Search(..) | Source::SmartFolder(_)));
+        .with(|source| matches!(source, Source::Search(..) | Source::SmartFolder(..)));
     let show_account = list.account.get().is_none()
         || list
             .source

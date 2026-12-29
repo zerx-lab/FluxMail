@@ -12,7 +12,7 @@ use std::{
 use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
     GmailSettings, MailView, MailboxRole, MessageFlags, MessageScope, MessageSummary, NewAccount,
-    ServerSettings, ThreadId,
+    RemoteSearch, SavedSearchId, Search, SearchCriteria, SearchScope, ServerSettings, ThreadId,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::platform::{Idiom, Os};
@@ -54,12 +54,35 @@ thread_local! {
     static READS: Cell<u32> = const { Cell::new(0) };
     /// Whether [`ARRIVAL`] is there and pages are read slowly.
     static ARRIVED: Cell<bool> = const { Cell::new(false) };
+    /// A saved search restored with server lookup enabled. The local engine
+    /// supplies its real matches and the scripted server supplies the status.
+    static SEARCH_ONLINE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct HoldingBackend(SharedBackend);
 
 impl Backend for HoldingBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if let Query::Search(search) = &query
+            && search.remote
+        {
+            let local = self.0.request(Query::Search(Search {
+                remote: false,
+                ..search.clone()
+            }));
+            let online = SEARCH_ONLINE.get();
+            return Box::pin(async move {
+                let mut response = local.await?;
+                if let Response::Search(page) = &mut response {
+                    page.remote = if online {
+                        RemoteSearch::Complete
+                    } else {
+                        RemoteSearch::Failed(Failure::new(FailureKind::Unavailable, "offline"))
+                    };
+                }
+                Ok(response)
+            });
+        }
         // The sidebar counts what is set aside with a page read of its own.
         let listed = matches!(
             &query,
@@ -172,6 +195,21 @@ fn ListApp() -> impl IntoElement {
         store.apply(Event::SyncStateChanged(
             serde_json::from_value(event.clone()).unwrap(),
         ));
+    });
+    on_host_event("saved-search", move |event| {
+        let id = SavedSearchId::new(1);
+        store.apply(Event::SavedSearchesChanged(vec![SavedSearch {
+            id,
+            name: "Saved sky".to_owned(),
+            search: serde_json::from_value(event.clone()).unwrap(),
+        }]));
+        nav.select_mailbox(crate::nav::Mailbox::SmartFolder(id));
+    });
+    on_host_event("search-online", |event| {
+        SEARCH_ONLINE.set(event.as_bool().unwrap());
+    });
+    on_host_event("indexed", move |_| {
+        store.apply(Event::MessagesUpserted(Vec::new()));
     });
     on_host_event("sync", move |state| {
         store.apply(Event::SyncStateChanged(AccountSync {
@@ -538,6 +576,96 @@ fn a_filtered_search_does_not_warn_about_an_unrelated_accounts_sync() {
     app.press("role:button[Clear search]").unwrap();
     app.wait_for("id:mail-sync-problems >> role:button[Retry sync for ben@example.org]")
         .unwrap();
+}
+
+fn saved_sky(app: &mut Headless, scope: SearchScope, subject: &str, remote: bool) {
+    app.send_host_event(
+        "saved-search",
+        json!(Search {
+            scope,
+            criteria: SearchCriteria {
+                subject: Some(subject.to_owned()),
+                ..Default::default()
+            },
+            remote,
+            limit: 50,
+            cursor: None,
+        }),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_saved_search_keeps_local_matches_and_retries_an_incomplete_server_search() {
+    const TRY: &str = "id:search-limits >> role:button[Try again]";
+    const PARTIAL: &str = "Couldn’t search every server. Some matches may be missing.";
+    const EMPTY: &str = "No matches in the available mail";
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", true);
+    app.wait_for("Device and servers · ada@example.org")
+        .unwrap();
+    app.wait_for(PARTIAL).unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+    saved_sky(&mut app, SearchScope::All, "Elsewhere", true);
+    app.wait_for("Device and servers · All accounts").unwrap();
+    app.wait_for(EMPTY).unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+    assert!(!app.shows("No matching messages"));
+    app.send_host_event("search-online", json!(true)).unwrap();
+    app.press(TRY).unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for_gone("id:search-limits", GONE).unwrap();
+    assert!(!app.shows(EMPTY));
+    app.send_host_event("search-online", json!(false)).unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", true);
+    app.wait_for(PARTIAL).unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", false);
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+    app.wait_for_gone(TRY, GONE).unwrap();
+    assert!(!app.shows(PARTIAL));
+    app.press("role:tab[Inbox]").unwrap();
+    app.wait_for("id:pane-mailbox >> text:All accounts")
+        .unwrap();
+    assert!(!app.shows(PARTIAL));
+}
+
+#[test]
+fn an_empty_search_recounts_newly_indexed_bodies_without_changing_the_query() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.type_text("label:Search mail", "Elsewhere").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    db.set_message_text(
+        MESSAGE,
+        &fluxmail_engine::MessageText {
+            text: "Sky chart".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.wait_for("text:/Bodies indexed: 1/").unwrap();
+    assert!(app.shows("No matching messages"));
+    db.set_message_text(
+        MESSAGE,
+        &fluxmail_engine::MessageText {
+            text: "Elsewhere under the dome".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+    app.wait_for_gone("No matching messages", GONE).unwrap();
+    assert!(!app.screen().matches("id:search-limits").unwrap());
 }
 
 #[test]

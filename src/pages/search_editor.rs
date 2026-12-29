@@ -3,7 +3,9 @@
 mod dates;
 
 use dates::DateFilter;
-use fluxmail_proto::{AccountId, SavedSearchId, Search, SearchCriteria, SearchScope};
+use fluxmail_proto::{
+    AccountId, LocalMailCoverage, SavedSearchId, Search, SearchCriteria, SearchScope,
+};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
@@ -282,7 +284,7 @@ pub(super) fn dialog(
         )
         .disabled(busy)
     }));
-    let counts = coverage_text(store, move || Some(account.get().scope(initial_scope)));
+    let counts = Coverage::new(store, move || Some(account.get().scope(initial_scope)));
     let disabled_busy = move || busy.get();
     let content = view()
         .style_when(ui::is_compact, |s| s.flex_1())
@@ -354,7 +356,7 @@ pub(super) fn dialog(
                                 .gap_1p5()
                                 .child(ui::caption(tr("mail.smart.account")))
                                 .child(account_menu)
-                                .child(ui::note(counts)),
+                                .child(ui::note(move || counts.text())),
                         )
                         .child(
                             ui::text_field("mail.advanced.body", body)
@@ -459,20 +461,54 @@ pub(super) fn dialog(
     )
 }
 
-pub(super) fn coverage_text(
-    store: Store,
-    scope: impl Fn() -> Option<SearchScope> + Copy + 'static,
-) -> impl Fn() -> String + Copy {
-    // One snapshot per scope, independent of typing and of the number of
-    // results. A failed count never prevents running the search.
-    let coverage = resource(scope, move |scope, _| async move {
-        store.local_mail_coverage(scope).await
-    });
-    move || {
-        if coverage.loading() {
+#[derive(Clone, Copy, PartialEq)]
+struct CoverageKey {
+    scope: SearchScope,
+    revision: u64,
+}
+
+/// A search and its editor count copies in the same scope. A count is
+/// independent of the terms and pagination, but indexing and older mail
+/// can change it even while the list stays empty.
+#[derive(Clone, Copy)]
+pub(super) struct Coverage {
+    key: Memo<Option<CoverageKey>>,
+    counts: Resource<(CoverageKey, LocalMailCoverage), Message>,
+}
+
+impl Coverage {
+    pub(super) fn new(store: Store, scope: impl Fn() -> Option<SearchScope> + 'static) -> Self {
+        // The store already coalesces bursts of delivery and index events
+        // into mail revisions. Paging the same scope reuses this count.
+        let key = computed(move || {
+            Some(CoverageKey {
+                scope: scope()?,
+                revision: store.mail_revision(),
+            })
+        });
+        let counts = resource(
+            move || key.get(),
+            move |key, _| async move {
+                store
+                    .local_mail_coverage(key.scope)
+                    .await
+                    .map(|held| (key, held))
+            },
+        );
+        Self { key, counts }
+    }
+
+    pub(super) fn current(self) -> Option<LocalMailCoverage> {
+        let key = self.key.get()?;
+        let (loaded, held) = self.counts.get()?;
+        (key == loaded && self.counts.error().is_none()).then_some(held)
+    }
+
+    pub(super) fn text(self) -> String {
+        if self.counts.loading() {
             return nsh_core::t!("mail.advanced.counting");
         }
-        let Some(held) = coverage.get().filter(|_| coverage.error().is_none()) else {
+        let Some(held) = self.current() else {
             return nsh_core::t!("mail.advanced.no_count");
         };
         let mut line = nsh_core::t!(
