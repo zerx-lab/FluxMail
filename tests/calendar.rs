@@ -1050,8 +1050,9 @@ fn an_event_from_mail_is_never_edited_but_can_be_deleted() {
 
     let mut app = open(dir.path());
     app.wait_for("role:switch[Work mail]").unwrap();
-    app.press("role:button[/^9:00 AM – 10:00 AM, Kickoff, Hall, Work mail, /]")
-        .unwrap();
+    let kickoff = "role:button[/^9:00 AM – 10:00 AM, Kickoff, Hall, Work mail, /]";
+    app.wait_for(kickoff).unwrap();
+    app.press(kickoff).unwrap();
     app.wait_for("Ada <ada@example.org>").unwrap();
     app.wait_for("Bo <bo@example.org>: Declined").unwrap();
     app.wait_for("This event follows your mail and cannot be edited.")
