@@ -4,6 +4,7 @@
 mod copies;
 mod intake;
 mod matches;
+mod related;
 pub(super) mod team;
 
 use std::rc::Rc;
@@ -490,6 +491,9 @@ fn form(
     });
     let remove = Rc::clone(&submit);
     let locked = move || busy.get();
+    let (related_button, related_dialog) = (kind == Kind::Task)
+        .then(|| related::review(store, request.account, id, fields, busy))
+        .unzip();
     let options = match kind {
         Kind::Task => view()
             .gap_3()
@@ -513,6 +517,7 @@ fn form(
                 fields.person,
                 locked,
             ))
+            .child(related_button)
             .child(ui::caption(tr("organizer.team.local")))
             .child(
                 ui::text_field("organizer.task.due", fields.due)
@@ -643,6 +648,7 @@ fn form(
                         .on_press(move || submit(false)),
                 ),
         ))
+        .child(related_dialog)
 }
 
 #[cfg(test)]

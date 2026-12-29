@@ -1689,6 +1689,179 @@ fn bulk_team_changes_preserve_private_data_and_only_undo_unmodified_rows() {
     }
 }
 
+const RELATED: &str = "role:button[Related follow-ups]";
+const RELATED_BY: &str = "role:button[Match labels]";
+const RELATED_STATUS: &str = "role:button[Follow-up status]";
+const RELATED_BACK: &str = "role:button[Back to follow-up]";
+const RELATED_HOTEL: &str = "id:related-rows >> text:Hotel receipt";
+const RELATED_NEXT: &str = "role:button[Next page of related follow-ups]";
+const RELATED_PREVIOUS: &str = "role:button[Previous page of related follow-ups]";
+
+#[test]
+fn related_follow_ups_match_only_this_account_and_preserve_the_unsaved_editor() {
+    use fluxmail_proto::TaskStatus;
+    let dir = tempdir().unwrap();
+    seed_another_team(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let hotel = waiting_tasks(&db)
+            .into_iter()
+            .find(|row| row.message.subject == "Hotel receipt")
+            .unwrap();
+        for (uid, title, project, person, status) in [
+            (3, "Same work", "Travel %_2026", "Sal", TaskStatus::Open),
+            (4, "Same owner", "Other work", "@Tanya", TaskStatus::Waiting),
+            (5, "Finished", "Travel %_2026", "@Tanya", TaskStatus::Done),
+        ] {
+            let id = db
+                .insert_messages(hotel.message.mailbox, vec![message(uid, title)])
+                .unwrap()
+                .added
+                .first()
+                .unwrap()
+                .id;
+            let mut record = hotel.record.clone();
+            let task = record.task.as_mut().unwrap();
+            task.project = project.to_owned();
+            task.person = person.to_owned();
+            task.status = status;
+            task.remind_at = None;
+            // A matching historical copy must not make the primary match.
+            record.other_tasks.push(hotel.record.task.clone().unwrap());
+            db.set_message_record(id, &record).unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.press(TRAIN).unwrap();
+    app.wait_for(SAVE).unwrap();
+    assert!(!app.screen().matches(RELATED).unwrap());
+    app.type_text("label:Project", "  travel %_2026  ").unwrap();
+    app.type_text("label:Owner or contact", "@TANYA").unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Unsaved call details").unwrap();
+    app.press(RELATED).unwrap();
+    app.wait_for(RELATED_HOTEL).unwrap();
+    app.wait_for("text:Matches · 1 · Page 1").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:related-rows >> text:Other follow-up")
+            .unwrap()
+    );
+    let private = "id:related-rows >> text:/Check the booking/";
+    assert!(!app.screen().matches(private).unwrap());
+    app.press("role:switch[Show private notes]").unwrap();
+    app.wait_for(private).unwrap();
+    app.press(RELATED_BY).unwrap();
+    app.press("role:menuitemradio[Same project]").unwrap();
+    app.wait_for("id:related-rows >> text:Same work").unwrap();
+    app.wait_for("text:Matches · 2 · Page 1").unwrap();
+    assert!(!app.screen().matches(private).unwrap());
+    app.press(RELATED_BY).unwrap();
+    app.press("role:menuitemradio[Same person]").unwrap();
+    app.wait_for("id:related-rows >> text:Same owner").unwrap();
+    app.wait_for("text:Matches · 2 · Page 1").unwrap();
+    app.press(RELATED_STATUS).unwrap();
+    app.press("role:menuitemradio[Completed]").unwrap();
+    app.wait_for("id:related-rows >> text:Finished").unwrap();
+    app.wait_for_gone(RELATED_HOTEL, GONE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(RELATED_BACK, GONE).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Note").unwrap(),
+        Some("Unsaved call details")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Owner or contact").unwrap(),
+        Some("@TANYA")
+    );
+    save(&mut app).unwrap();
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let train = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Train receipt")
+        .unwrap();
+    let task = train.record.task.unwrap();
+    assert_eq!(task.note, "Unsaved call details");
+    assert_eq!(task.project, "travel %_2026");
+    assert_eq!(task.person, "@TANYA");
+    assert_eq!(train.record.expense.unwrap().number, "TX-12");
+}
+
+#[test]
+fn phone_related_follow_ups_page_back_and_keep_the_original_save_conflict_check() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let hotel = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let mut next = hotel.record.clone();
+    next.task.as_mut().unwrap().due = Some(1_900_010_000);
+    let others = db
+        .insert_messages(
+            hotel.message.mailbox,
+            (3..=27)
+                .map(|uid| message(uid, &format!("Progress {uid}")))
+                .collect(),
+        )
+        .unwrap()
+        .added;
+    for item in others {
+        db.set_message_record(item.id, &next).unwrap();
+    }
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press(HOTEL).unwrap();
+    app.wait_for(RELATED).unwrap();
+    app.press(RELATED).unwrap();
+    app.wait_for(RELATED_HOTEL).unwrap();
+    app.wait_for("id:related-rows >> text:/This message · saved version/")
+        .unwrap();
+    app.wait_for("text:Matches · 26 · Page 1").unwrap();
+    for control in [RELATED_BY, RELATED_STATUS, RELATED_NEXT, RELATED_BACK] {
+        let layout = app.screen().layout(control).unwrap().unwrap();
+        assert!(
+            !layout.hidden && !layout.clipped,
+            "clipped {control} at {:?}",
+            layout.bounds
+        );
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+    }
+    app.press(RELATED_NEXT).unwrap();
+    app.wait_for("text:Matches · 26 · Page 2").unwrap();
+    app.wait_for("id:related-rows >> text:Progress 3").unwrap();
+    assert!(!app.screen().enabled(RELATED_NEXT).unwrap());
+    app.press(RELATED_PREVIOUS).unwrap();
+    app.wait_for(RELATED_HOTEL).unwrap();
+    let mut changed = hotel.record.clone();
+    changed.task.as_mut().unwrap().note = "Changed elsewhere".into();
+    db.set_message_record(hotel.message.id, &changed).unwrap();
+    app.press(RELATED_BACK).unwrap();
+    app.wait_for_gone(RELATED_BACK, GONE).unwrap();
+    app.clear("label:Owner or contact").unwrap();
+    app.type_text("label:Owner or contact", "Aria").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("text:/This record changed elsewhere/")
+        .unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Owner or contact").unwrap(),
+        Some("Aria")
+    );
+    assert_eq!(db.message_record(hotel.message.id).unwrap(), Some(changed));
+}
+
 #[test]
 fn reuse_an_existing_project_and_contact_without_replacing_private_notes_or_receipts() {
     let dir = tempdir().unwrap();
