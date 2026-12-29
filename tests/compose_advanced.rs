@@ -1258,3 +1258,68 @@ fn a_turned_phone_gives_the_composer_the_layout_of_its_new_width() {
     app.press("role:button[Undo]").unwrap();
     app.wait_for_gone("Kept", GONE).unwrap();
 }
+
+#[test]
+fn moving_visible_recipients_to_bcc_keeps_the_envelope_without_disclosing_any_addresses() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.press("role:button[Bcc]").unwrap();
+    app.type_text("label:Bcc", "Private <quiet@example.org>,")
+        .unwrap();
+    app.type_text(TO, "Client <ann@example.org>,").unwrap();
+    app.press("role:button[Cc]").unwrap();
+    app.type_text(CC, "guest@example.org").unwrap();
+    app.type_text(SUBJECT, "Schedule").unwrap();
+    let move_all = "role:button[Move 2 visible recipients to Bcc]";
+    let undo = "role:button[Undo move to Bcc]";
+    app.wait_for(move_all).unwrap();
+    app.press(move_all).unwrap();
+    app.wait_for(undo).unwrap();
+    assert_eq!(app.screen().input_text(CC).unwrap(), Some(""));
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    app.press(undo).unwrap();
+    app.wait_for(move_all).unwrap();
+    app.press(move_all).unwrap();
+    app.wait_for(undo).unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let db = storage(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    let entry = outbox.first().unwrap();
+    let mut recipients = entry.envelope.recipients.clone();
+    recipients.sort();
+    assert_eq!(
+        recipients,
+        ["ann@example.org", "guest@example.org", "quiet@example.org"]
+    );
+    let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    assert!(parsed.cc().is_none() && parsed.bcc().is_none());
+    for address in &recipients {
+        assert!(!String::from_utf8_lossy(&raw).contains(address));
+    }
+}
+
+#[test]
+fn bcc_move_preserves_an_incomplete_entry_and_cannot_undo_over_later_edits_on_a_phone() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    open_phone_composer(&mut app);
+    let action = "id:compose-blind";
+    app.type_text(TO, "a@demo.org,b@demo.org,unfinished@")
+        .unwrap();
+    app.wait_for(action).unwrap();
+    assert!(shown_bounds(&app, action).size.height >= px(44.0));
+    app.press(action).unwrap();
+    assert_eq!(app.screen().input_text(TO).unwrap(), Some("unfinished@"));
+    assert!(!app.screen().matches("label:Bcc").unwrap());
+    app.clear(TO).unwrap();
+    app.press(action).unwrap();
+    app.wait_for("role:button[Undo move to Bcc]").unwrap();
+    app.type_text("label:Bcc", "new@example.org").unwrap();
+    app.wait_for_gone(action, GONE).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Bcc").unwrap(),
+        Some("new@example.org")
+    );
+}

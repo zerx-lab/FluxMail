@@ -2353,6 +2353,7 @@ fn compose_editor_body(
             store,
             sender,
             RecipientSession {
+                quote,
                 show_cc,
                 show_bcc,
                 busy: editing_busy,

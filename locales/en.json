@@ -292,6 +292,8 @@
   "compose.review.account": "You’re sending from a different account than the original message.",
   "compose.review.domain": "A recipient’s domain is %{typed}. Did you mean %{suggested}?",
   "compose.review.exposed": "Everyone can see %{count} recipient addresses. Consider Bcc if they don’t know each other.",
+  "compose.blind.move": "Move %{count} visible recipients to Bcc",
+  "compose.blind.undo": "Undo move to Bcc",
   "compose.review.file": "The message mentions an attachment, but no file is attached.",
   "compose.review.schedule": "Schedule anyway",
   "compose.review.send": "Send anyway",

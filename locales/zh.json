@@ -292,6 +292,8 @@
   "compose.review.account": "发件账户和原邮件所在的账户不同。",
   "compose.review.domain": "收件地址中的 %{typed} 可能有误。你想填的是 %{suggested} 吗？",
   "compose.review.exposed": "%{count} 个地址将公开给所有收件人。如果他们互不认识，建议改用密送。",
+  "compose.blind.move": "将 %{count} 位公开收件人移到密送",
+  "compose.blind.undo": "撤销移至密送",
   "compose.review.file": "正文提到了附件，但没有附加文件。",
   "compose.review.schedule": "仍然定时发送",
   "compose.review.send": "仍然发送",

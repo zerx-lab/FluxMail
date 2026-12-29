@@ -1,6 +1,7 @@
 //! Address entry, browsing entry points and recipient deduplication for the composer.
 
 mod picker;
+mod privacy;
 
 use std::{
     borrow::Cow,
@@ -227,7 +228,11 @@ impl Recipients {
         let busy = session.busy;
         let show_cc = session.show_cc;
         let show_bcc = session.show_bcc;
-        let edit = session.edit;
+        let moved = signal(None);
+        let edit = move || {
+            moved.set(None);
+            (session.edit)();
+        };
         let issue = session.issue;
         let landing = session.landing;
         // The pressed button goes away with its press: the keyboard goes on
@@ -305,6 +310,7 @@ impl Recipients {
             .child(recipient_row(Field::To, to_ref))
             .child(when(show_cc, move || recipient_row(Field::Cc, cc_ref)))
             .child(when(show_bcc, move || recipient_row(Field::Bcc, bcc_ref)))
+            .child(privacy::action(self, session, moved))
             .child(dynamic(move || {
                 open.get().map(|field| {
                     let anchor = match field {
@@ -325,6 +331,7 @@ impl Recipients {
 
 #[derive(Clone, Copy)]
 pub(super) struct RecipientSession<E> {
+    pub(super) quote: Signal<Option<std::rc::Rc<fluxmail_proto::Draft>>>,
     pub(super) show_cc: Signal<bool>,
     pub(super) show_bcc: Signal<bool>,
     pub(super) busy: Signal<bool>,
@@ -334,6 +341,7 @@ pub(super) struct RecipientSession<E> {
     pub(super) landing: Stored<Option<Landing>>,
 }
 
+#[derive(Clone, PartialEq)]
 pub(super) struct RecipientLists {
     pub(super) to: Vec<Correspondent>,
     pub(super) cc: Vec<Correspondent>,
