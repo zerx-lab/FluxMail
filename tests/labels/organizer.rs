@@ -885,6 +885,82 @@ fn export_selected_follow_ups_with_times_without_expenses_or_status_changes() {
 }
 
 #[test]
+fn stale_follow_up_export_preserves_the_existing_file_until_reviewed_again() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    let select = "id:organizer-rows >> label:Select Hotel receipt";
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    let export = "role:button[Export CSV…]";
+    app.wait_until("follow-up page ready", GONE, |screen| {
+        screen.enabled(export) == Ok(true)
+    })
+    .unwrap();
+    let path = dir.path().join("tasks.csv");
+    std::fs::write(&path, "Earlier export").unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut row = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    row.record.task.as_mut().unwrap().note = "Confirm rates".to_owned();
+    db.set_message_record(row.message.id, &row.record).unwrap();
+    app.press(export).unwrap();
+    app.wait_for("text:/The selected mail changed/").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Earlier export");
+    app.wait_for("id:organizer-rows >> text:/Confirm rates/")
+        .unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press(export).unwrap();
+    app.wait_for("Follow-ups exported: 1.").unwrap();
+    let csv = std::fs::read_to_string(path).unwrap();
+    assert!(csv.contains("Confirm rates") && csv.contains("Hotel receipt"));
+    assert!(!csv.contains("Check the booking") && !csv.contains("Train receipt"));
+}
+
+#[test]
+fn phone_cannot_copy_a_deleted_follow_up_from_an_open_confirmation() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    let select = "id:organizer-rows >> label:Select Train receipt";
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    let copy = "role:button[Copy CSV…]";
+    app.wait_until("follow-up page ready", GONE, |screen| {
+        screen.enabled(copy) == Ok(true)
+    })
+    .unwrap();
+    app.answer_dialogs_myself();
+    app.press(copy).unwrap();
+    app.wait_until("clipboard warning", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let row = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Train receipt")
+        .unwrap();
+    db.delete_messages(&[row.message.id]).unwrap();
+    app.answer_dialog(DialogAnswer::Press("Copy CSV".to_owned()))
+        .unwrap();
+    app.wait_for("text:/The selected mail changed/").unwrap();
+    app.wait_for_gone(select, GONE).unwrap();
+    app.wait_for_gone(copy, GONE).unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+}
+
+#[test]
 fn phone_follow_up_copy_warns_before_exposing_private_notes() {
     let dir = tempdir().unwrap();
     seed_receipt(dir.path());

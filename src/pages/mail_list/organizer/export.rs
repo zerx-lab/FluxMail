@@ -173,10 +173,9 @@ pub(super) async fn selected(
                 "organizer.task.copy_failed",
             )
         };
-        if !ui::confirm_text(title, detail, "organizer.copy_confirm").await? || state.stopped() {
-            return Ok(false);
-        }
-        if kind == Kind::Expense && !receipts::current(state, rows).await? {
+        if !ui::confirm_text(title, detail, "organizer.copy_confirm").await?
+            || !state.current(kind, rows).await?
+        {
             return Ok(false);
         }
         let data = String::from_utf8(table(store, kind, rows)?)
@@ -214,7 +213,7 @@ pub(super) async fn selected(
     let Some(path) = path else {
         return Ok(false);
     };
-    if state.stopped() || (kind == Kind::Expense && !receipts::current(state, rows).await?) {
+    if !state.current(kind, rows).await? {
         return Ok(false);
     }
     let data = table(store, kind, rows)?;

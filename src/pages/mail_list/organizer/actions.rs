@@ -25,6 +25,29 @@ impl Center {
         !self.owner.is_live() || self.stop.get_untracked()
     }
 
+    /// A save picker or confirmation can outlive the selection it was
+    /// opened from. Never silently export or change a replacement row.
+    pub(super) async fn current(self, kind: Kind, rows: &[OrganizerItem]) -> Result<bool, Message> {
+        if self.stopped() {
+            return Ok(false);
+        }
+        let latest = self
+            .store
+            .organizer_page(untracked(|| self.query()))
+            .await?;
+        if self.stopped() {
+            return Ok(false);
+        }
+        if !rows.iter().all(|shown| latest.items.contains(shown)) {
+            self.refresh();
+            return Err(Message::Label(match kind {
+                Kind::Expense => "organizer.matches.changed",
+                Kind::Task => "organizer.changed_selection",
+            }));
+        }
+        Ok(true)
+    }
+
     pub(super) fn finish(self, result: Result<bool, Message>) {
         if !self.owner.is_live() {
             if let Err(error) = result {

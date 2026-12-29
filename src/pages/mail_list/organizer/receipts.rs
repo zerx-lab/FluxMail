@@ -1,7 +1,7 @@
 //! Review the receipts selected on the current page. No conversion, OCR or
 //! matching by amount alone. Similar references are a warning, never a merge.
 
-use super::Center;
+use super::{Center, Kind};
 use crate::{
     i18n::tr,
     pages::records,
@@ -216,26 +216,6 @@ impl Review {
     }
 }
 
-/// A save picker or confirmation can outlive the page it was opened
-/// from. Do not silently substitute fresh rows for what was reviewed.
-pub(super) async fn current(state: Center, rows: &[OrganizerItem]) -> Result<bool, Message> {
-    if state.stopped() {
-        return Ok(false);
-    }
-    let latest = state
-        .store
-        .organizer_page(untracked(|| state.query()))
-        .await?;
-    if state.stopped() {
-        return Ok(false);
-    }
-    if !rows.iter().all(|shown| latest.items.contains(shown)) {
-        state.refresh();
-        return Err(Message::Label("organizer.matches.changed"));
-    }
-    Ok(true)
-}
-
 pub(super) fn summary(state: Center) -> impl IntoElement {
     let lines = computed(move || {
         let review = Review::of(&state.selected());
@@ -308,7 +288,7 @@ async fn change(
     if !ui::confirm_text(title, detail, "organizer.apply").await? || state.stopped() {
         return Ok(false);
     }
-    if !current(state, &rows).await? {
+    if !state.current(Kind::Expense, &rows).await? {
         return Ok(false);
     }
     let mut updated = 0;
