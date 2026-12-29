@@ -171,6 +171,49 @@ fn organizer_keeps_one_click_history_until_the_source_is_permanently_removed() {
 }
 
 #[test]
+fn organizer_cleanup_combines_thresholds_before_counting_and_paging_safe_mail() {
+    use fluxmail_proto::CleanupCriteria;
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    for uid in 1..=9 {
+        let mut msg = mail(uid, &format!("Weekly {uid}"), &[]);
+        msg.flags.seen = uid != 1;
+        msg.flags.flagged = uid == 2;
+        msg.size = match uid {
+            3 => 0,
+            4 => 999,
+            9 => 1_500,
+            _ => 1_000,
+        };
+        msg.date = if uid == 5 { 800 } else { 799 };
+        msg.has_attachments = Some(uid != 6);
+        msg.list_id = (uid != 7).then(|| "weekly".into());
+        insert(&mut db, inbox, msg);
+    }
+    let filter = CleanupFilter::Matching(CleanupCriteria {
+        minimum_bytes: Some(1_000),
+        before: Some(800),
+        with_files: true,
+        subscriptions: true,
+    });
+    let mut q = query(OrganizerView::Cleanup(filter));
+    q.limit = 1;
+    q.text = "weekly".into();
+    q.account = Some(who);
+    let page = db.organizer(&q).unwrap();
+    assert_eq!(
+        (page.messages, page.bytes, page.unknown_sizes),
+        (2, 2_500, 0)
+    );
+    assert_eq!(page.items.first().unwrap().message.subject, "Weekly 9");
+    q.after = Some(page.next.unwrap());
+    let next = db.organizer(&q).unwrap();
+    assert_eq!(next.items.first().unwrap().message.subject, "Weekly 8");
+    assert_eq!(next.next, None);
+}
+
+#[test]
 fn organizer_cleanup_keeps_unread_starred_pinned_deferred_and_tracked_messages() {
     let mut db = empty_storage();
     let who = account(&mut db);

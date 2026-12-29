@@ -498,25 +498,29 @@ fn safe_to_clean(m: &str, folder: &str, record: &str, reminder: &str) -> String 
 }
 
 fn cleanup_filter(filter: CleanupFilter, values: &mut Vec<Value>) -> String {
-    let extra = match filter {
-        CleanupFilter::AtLeast(bytes) => {
-            values.push(i64::from(bytes).into());
-            "m.size >= ?"
-        }
-        CleanupFilter::Before(at) => {
-            values.push(at.into());
-            "max(m.date, coalesce(m.returned_at,m.date)) < ?"
-        }
-        CleanupFilter::WithFiles => "m.has_attachments = 1",
-        CleanupFilter::Subscriptions => SUBSCRIPTION,
-        CleanupFilter::Largest => "1",
-    };
+    let criteria = filter.criteria();
+    let mut tests = vec!["b.role <> 'all'"];
+    if let Some(bytes) = criteria.minimum_bytes {
+        values.push(i64::from(bytes).into());
+        tests.push("m.size >= ?");
+    }
+    if let Some(at) = criteria.before {
+        values.push(at.into());
+        tests.push("max(m.date, coalesce(m.returned_at,m.date)) < ?");
+    }
+    if criteria.with_files {
+        tests.push("m.has_attachments = 1");
+    }
+    if criteria.subscriptions {
+        tests.push(SUBSCRIPTION);
+    }
     // Moving one label to Trash can trash the entire remote message.
     // All Mail may veto that move but is never itself a cleanup target.
     let safe = safe_to_clean("m", "b", "r", "rem");
     let sibling = safe_to_clean("c", "cb", "cr", "crem");
     let no_protected_copy = no_other_copy(&format!("NOT ({sibling})"));
-    format!("b.role <> 'all' AND {safe} AND {extra} AND {no_protected_copy}")
+    tests.extend([safe.as_str(), no_protected_copy.as_str()]);
+    tests.join(" AND ")
 }
 
 fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {

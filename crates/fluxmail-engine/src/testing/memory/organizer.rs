@@ -2,9 +2,9 @@
 
 use super::{StorageData, StoredMessage, same_server_message};
 use fluxmail_proto::{
-    CleanupFilter, Expense, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord,
-    OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS,
-    RetentionPolicy, Screening, TaskFilter, TaskStatus, sender_key,
+    Expense, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord, OrganizerCursor,
+    OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RetentionPolicy,
+    Screening, TaskFilter, TaskStatus, sender_key,
 };
 use std::collections::HashMap;
 
@@ -294,14 +294,14 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 {
                     continue;
                 }
-                let matches = match filter {
-                    CleanupFilter::Largest => true,
-                    CleanupFilter::AtLeast(min) => m.size >= *min,
-                    CleanupFilter::Before(at) => m.date.max(m.returned_at.unwrap_or(m.date)) < *at,
-                    CleanupFilter::WithFiles => m.has_attachments == Some(true),
-                    CleanupFilter::Subscriptions => subscription,
-                };
-                if !matches {
+                let criteria = filter.criteria();
+                if criteria.minimum_bytes.is_some_and(|min| m.size < min)
+                    || criteria
+                        .before
+                        .is_some_and(|at| m.date.max(m.returned_at.unwrap_or(m.date)) >= at)
+                    || (criteria.with_files && m.has_attachments != Some(true))
+                    || (criteria.subscriptions && !subscription)
+                {
                     continue;
                 }
                 i64::from(m.size)

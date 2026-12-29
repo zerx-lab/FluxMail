@@ -235,6 +235,35 @@ pub enum CleanupFilter {
     Before(i64),
     WithFiles,
     Subscriptions,
+    /// All supplied conditions must hold for the same message. Ordinary
+    /// cleanup exclusions and protections on other labels still apply.
+    Matching(CleanupCriteria),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CleanupCriteria {
+    /// Inclusive byte limit. Unknown sizes never match a positive limit.
+    pub minimum_bytes: Option<u32>,
+    /// Both receipt and the last return from snooze precede this instant.
+    pub before: Option<i64>,
+    pub with_files: bool,
+    pub subscriptions: bool,
+}
+
+impl CleanupFilter {
+    pub fn criteria(self) -> CleanupCriteria {
+        let mut criteria = CleanupCriteria::default();
+        match self {
+            Self::Largest => {}
+            Self::AtLeast(minimum) => criteria.minimum_bytes = Some(minimum),
+            Self::Before(at) => criteria.before = Some(at),
+            Self::WithFiles => criteria.with_files = true,
+            Self::Subscriptions => criteria.subscriptions = true,
+            Self::Matching(custom) => return custom,
+        }
+        criteria
+    }
 }
 
 /// Filters apply to the whole sender/list group in one account, after
@@ -363,6 +392,30 @@ pub const RECEIPT_TERMS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn organizer_cleanup_presets_and_combined_conditions_use_the_same_units() {
+        let large = CleanupFilter::AtLeast(1024);
+        assert_eq!(
+            serde_json::to_string(&large).unwrap(),
+            r#"{"at_least":1024}"#
+        );
+        let filter = CleanupFilter::Matching(CleanupCriteria {
+            before: Some(1_234),
+            subscriptions: true,
+            ..large.criteria()
+        });
+        let parsed: CleanupFilter = serde_json::from_str(
+            r#"{"matching":{"minimum_bytes":1024,"before":1234,"subscriptions":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, filter);
+        assert_eq!(
+            serde_json::from_str::<CleanupFilter>(&serde_json::to_string(&filter).unwrap())
+                .unwrap(),
+            filter
+        );
+    }
 
     #[test]
     fn organizer_records_read_old_rows_and_merge_different_versions_only_once() {
