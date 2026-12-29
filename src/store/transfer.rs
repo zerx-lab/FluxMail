@@ -8,6 +8,7 @@
 mod files;
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -15,11 +16,11 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue, Bytes,
-    Command, ExportReport, FailureKind, ImportReport, MailboxId, MailboxRole, MessageId, Query,
-    RecordArchive, RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy,
-    ServerSettings,
+    Command, EmailAddress, ExportReport, FailureKind, ImportReport, Mailbox, MailboxId,
+    MailboxRole, MessageId, Query, RecordArchive, RecordImport, Response, RestoreReport,
+    RetentionAction, RetentionPolicy, ServerSettings,
 };
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 
 use super::{Message, Store, describe, message};
 use crate::{mail_security::sanitize_filename, picked_file::PickedFile};
@@ -109,6 +110,7 @@ pub(crate) enum TransferOutcome {
         /// Whether the server gets the messages at the next sync.
         uploads: bool,
         failed: Vec<ImportFailure>,
+        retry: Option<ImportRetry>,
     },
 }
 
@@ -222,11 +224,11 @@ pub(crate) enum ExportSource {
     },
 }
 
-#[derive(Debug)]
-pub(crate) enum ImportSource {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ImportSource<File = PickedFile> {
     /// mbox and eml files.
     Files {
-        files: Vec<PickedFile>,
+        files: Vec<File>,
         mailbox: MailboxId,
     },
     Maildir {
@@ -238,6 +240,47 @@ pub(crate) enum ImportSource {
         path: PathBuf,
         account: AccountId,
     },
+}
+
+/// Only desktop paths can be reopened. A phone's picker hands over a
+/// temporary copy which is gone by the time the result is shown.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImportRetry {
+    source: ImportSource<PathBuf>,
+    account: AccountId,
+    address: EmailAddress,
+}
+
+impl ImportRetry {
+    /// The current destination, provided the original account and folder
+    /// still exist. Changing the picker cannot redirect a retry.
+    pub(crate) fn destination(&self, store: Store) -> Option<(EmailAddress, Option<Mailbox>)> {
+        let valid = store.accounts.with(|accounts| {
+            accounts
+                .iter()
+                .any(|known| known.id == self.account && known.address == self.address)
+        });
+        if !valid {
+            return None;
+        }
+        let folder = match &self.source {
+            ImportSource::MaildirTree { .. } => None,
+            ImportSource::Files { mailbox, .. } | ImportSource::Maildir { mailbox, .. } => {
+                Some(store.managed_folder(*mailbox)?)
+            }
+        };
+        if folder
+            .as_ref()
+            .is_some_and(|folder| folder.account != self.account || !folder.selectable)
+        {
+            return None;
+        }
+        Some((self.address.clone(), folder))
+    }
+
+    pub(crate) fn is_maildir(&self) -> bool {
+        !matches!(self.source, ImportSource::Files { .. })
+    }
 }
 
 /// The store's transfer state.
@@ -686,41 +729,73 @@ impl Store {
         }
     }
 
-    /// Imports mail; `name` is the target folder's or account's.
+    /// Imports mail. Keep a desktop retry only for the files which did not
+    /// finish, including their original target. Never retain the mail bytes.
     pub(crate) fn import_mail(self, source: ImportSource, name: SharedString) {
+        let account = match &source {
+            ImportSource::Files { mailbox, .. } | ImportSource::Maildir { mailbox, .. } => {
+                self.account_of(*mailbox)
+            }
+            ImportSource::MaildirTree { account, .. } => Some(*account),
+        };
+        let owner = account.and_then(|account| {
+            self.accounts.with_untracked(|accounts| {
+                accounts
+                    .iter()
+                    .find(|known| known.id == account)
+                    .map(|known| (account, known.address.clone()))
+            })
+        });
+        let desktop = !matches!(os(), Os::Ios | Os::Android);
         self.run_transfer(TransferJob::Import, name, move |id| async move {
-            let (account, ended) = match source {
+            let (retry, ended) = match source {
                 ImportSource::Files { files, mailbox } => {
                     let mut ended = Vec::with_capacity(files.len());
+                    let mut failed = Vec::new();
+                    let mut seen = HashSet::new();
                     for file in files {
-                        let name = file_name(file.path());
-                        ended.push((name, self.import_file(id, file, mailbox).await));
+                        let path = file.path().to_owned();
+                        if !seen.insert(path.clone()) {
+                            continue;
+                        }
+                        let result = self.import_file(id, file, mailbox).await;
+                        let name = file_name(&path);
+                        if !result.as_ref().is_ok_and(|report| report.failure.is_none()) {
+                            failed.push(path);
+                        }
+                        ended.push((name, result));
                     }
-                    (self.account_of(mailbox), ended)
+                    (
+                        ImportSource::Files {
+                            files: failed,
+                            mailbox,
+                        },
+                        ended,
+                    )
                 }
                 ImportSource::Maildir { path, mailbox } => {
-                    let (name, text) = (file_name(&path), path_text(&path)?);
-                    let found = disk(move || files::count_maildir(&path)).await?;
-                    self.update_transfer(id, |progress| progress.messages = Some(found));
-                    let report = self
-                        .import(Command::ImportMaildir {
-                            mailbox,
-                            path: text,
+                    let result = self
+                        .import_directory(id, &path, files::count_maildir, |path| {
+                            Command::ImportMaildir { mailbox, path }
                         })
-                        .await?;
-                    (self.account_of(mailbox), vec![(name, Ok(report))])
+                        .await;
+                    let name = file_name(&path);
+                    (
+                        ImportSource::Maildir { path, mailbox },
+                        vec![(name, result)],
+                    )
                 }
                 ImportSource::MaildirTree { path, account } => {
-                    let (name, text) = (file_name(&path), path_text(&path)?);
-                    let found = disk(move || files::count_maildir_tree(&path)).await?;
-                    self.update_transfer(id, |progress| progress.messages = Some(found));
-                    let report = self
-                        .import(Command::ImportMaildirTree {
-                            account,
-                            path: text,
+                    let result = self
+                        .import_directory(id, &path, files::count_maildir_tree, |path| {
+                            Command::ImportMaildirTree { account, path }
                         })
-                        .await?;
-                    (Some(account), vec![(name, Ok(report))])
+                        .await;
+                    let name = file_name(&path);
+                    (
+                        ImportSource::MaildirTree { path, account },
+                        vec![(name, result)],
+                    )
                 }
             };
             let (mut messages, mut skipped, mut unconfirmed) = (0_u32, 0_u32, 0_u32);
@@ -747,14 +822,70 @@ impl Store {
             if messages == 0 && skipped == 0 && failed.is_empty() {
                 return Ok(None);
             }
+            let retry =
+                owner
+                    .filter(|_| desktop && !failed.is_empty())
+                    .map(|(account, address)| ImportRetry {
+                        account,
+                        address,
+                        source: retry,
+                    });
             Ok(Some(TransferOutcome::Imported {
                 messages,
                 skipped,
                 unconfirmed,
                 uploads: account.is_some_and(|account| self.keeps_mail_on_server(account)),
                 failed,
+                retry,
             }))
         });
+    }
+
+    /// Revalidate against the exact result the person clicked, even if a
+    /// different transfer completed in another view in the meantime.
+    pub(crate) fn retry_import(self, result: &Rc<TransferResult>) {
+        let current = self
+            .transfers
+            .last
+            .with_untracked(|last| last.as_ref().is_some_and(|last| Rc::ptr_eq(last, result)));
+        let Ok(TransferOutcome::Imported {
+            retry: Some(retry), ..
+        }) = &result.result
+        else {
+            return;
+        };
+        if !current || matches!(os(), Os::Ios | Os::Android) {
+            return;
+        }
+        let Some((address, folder)) = untracked(|| retry.destination(self)) else {
+            return;
+        };
+        let name = folder.map_or_else(|| address.to_string(), |folder| folder.path.join(" / "));
+        let source = match retry.source.clone() {
+            ImportSource::Files { files, mailbox } => ImportSource::Files {
+                files: PickedFile::all(files),
+                mailbox,
+            },
+            ImportSource::Maildir { path, mailbox } => ImportSource::Maildir { path, mailbox },
+            ImportSource::MaildirTree { path, account } => {
+                ImportSource::MaildirTree { path, account }
+            }
+        };
+        self.import_mail(source, name.into());
+    }
+
+    async fn import_directory(
+        self,
+        id: u64,
+        path: &Path,
+        count: fn(&Path) -> Result<u32, Message>,
+        command: impl FnOnce(String) -> Command,
+    ) -> Result<ImportReport, Message> {
+        let text = path_text(path)?;
+        let path = path.to_owned();
+        let found = disk(move || count(&path)).await?;
+        self.update_transfer(id, |progress| progress.messages = Some(found));
+        self.import(command(text)).await
     }
 
     /// Runs an import command and waits for its one report, which comes as an

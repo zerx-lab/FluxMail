@@ -37,6 +37,8 @@ const RESTORE: &str = "role:button[Restore]";
 const EXPORT: &str = "role:button[Export…]";
 const IMPORT_FILES: &str = "role:button[Import files…]";
 const IMPORT_MAILDIR: &str = "role:button[Import Maildir…]";
+const RETRY_FILES: &str = "role:button[Retry failed files]";
+const RETRY_MAILDIR: &str = "role:button[Retry Maildir]";
 /// The page's folder field, or the one of the dialog over it.
 const FOLDER: &str = "role:button[Folder] >> nth=0";
 const DISMISS: &str = "role:button[Dismiss]";
@@ -737,6 +739,64 @@ fn imports_name_the_files_that_failed() {
 }
 
 #[test]
+fn retry_only_reads_failed_files_and_remembers_the_original_folder() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let mail = write(files.path(), "old.mbox", MBOX);
+    let missing = files.path().join("later.eml");
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Trash");
+    app.on_open_dialog(vec![mail.clone(), mail, missing.clone()])
+        .unwrap();
+    app.press(IMPORT_FILES).unwrap();
+    let title = "Messages imported: 2. The rest failed";
+    wait_for(&mut app, title);
+    let spoken = announced(&app, title);
+    assert!(
+        spoken.contains("later.eml") && spoken.contains("Trash") && spoken.contains(ADA),
+        "{spoken}"
+    );
+    app.wait_for(RETRY_FILES).unwrap();
+    choose_folder(&mut app, "Receipts");
+    fs::write(missing, "Subject: Recovered\r\n\r\nHere.\r\n").unwrap();
+    app.press(RETRY_FILES).unwrap();
+    wait_for(&mut app, "Import finished. Messages: 1");
+    assert!(!app.screen().matches(RETRY_FILES).unwrap());
+    assert_eq!(
+        subjects(dir.path(), folders.trash),
+        ["First import", "Recovered", "Second import"]
+    );
+    assert_eq!(
+        subjects(dir.path(), folders.receipts),
+        ["Read note", "Unread note"]
+    );
+}
+
+#[test]
+fn retry_maildir_rechecks_its_original_path_and_dismiss_forgets_it() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Trash");
+    app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
+    app.press(IMPORT_MAILDIR).unwrap();
+    app.wait_for_within(RETRY_MAILDIR, TIMEOUT).unwrap();
+    let new = files.path().join("new");
+    fs::create_dir(&new).unwrap();
+    write(&new, "one.host", "Subject: In Maildir\n\nSaved.\n");
+    app.press(RETRY_MAILDIR).unwrap();
+    wait_for(&mut app, "Import finished. Messages: 1");
+    assert_eq!(subjects(dir.path(), folders.trash), ["In Maildir"]);
+    assert!(!app.screen().matches(RETRY_MAILDIR).unwrap());
+
+    app.on_open_dialog(vec![new]).unwrap();
+    app.press(IMPORT_MAILDIR).unwrap();
+    app.wait_for_within(RETRY_MAILDIR, TIMEOUT).unwrap();
+    app.press(DISMISS).unwrap();
+    assert!(!app.screen().matches(RETRY_MAILDIR).unwrap());
+}
+
+#[test]
 fn files_that_all_fail_are_all_named_under_a_failed_title() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());
@@ -1093,6 +1153,21 @@ fn open_phone(dir: &Path) -> (Headless, Size<Points>) {
     app.press("role:button[Data]").unwrap();
     app.wait_for(RESTORE_FROM).unwrap();
     (app, full)
+}
+
+#[test]
+fn a_phone_does_not_retry_a_discarded_file_picker_copy() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let (mut app, _) = open_phone(dir.path());
+    choose_folder(&mut app, "Trash");
+    let copy = write(files.path(), "broken.mbox", "No mail.");
+    app.on_open_dialog(vec![copy.clone()]).unwrap();
+    app.press(IMPORT_FILES).unwrap();
+    wait_for(&mut app, "Couldn’t import mail");
+    assert!(!app.screen().matches(RETRY_FILES).unwrap());
+    assert!(!copy.exists());
+    assert!(subjects(dir.path(), folders.trash).is_empty());
 }
 
 #[test]

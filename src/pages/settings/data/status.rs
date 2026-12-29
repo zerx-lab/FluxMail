@@ -102,7 +102,7 @@ fn ended(store: Store, last: Rc<TransferResult>, place: Place) -> AnyElement {
             Err(_) => nsh_core::t!(last.job.failure()),
         })
     };
-    let (facts, problems) = match &last.result {
+    let (mut facts, problems) = match &last.result {
         Ok(outcome) => (facts(outcome), problems(outcome)),
         Err(message) => {
             let message = message.clone();
@@ -111,6 +111,32 @@ fn ended(store: Store, last: Rc<TransferResult>, place: Place) -> AnyElement {
         }
     };
     let outcome = last.result.as_ref().ok();
+    let retry = match outcome {
+        Some(TransferOutcome::Imported {
+            retry: Some(retry), ..
+        }) => {
+            let key = if retry.is_maildir() {
+                "data.import.retry.maildir"
+            } else {
+                "data.import.retry.files"
+            };
+            let retry = retry.clone();
+            let target = computed(move || retry.destination(store));
+            facts.push(Rc::new(move || match target.get() {
+                Some((address, Some(folder))) => nsh_core::t!(
+                    "data.import.retry.folder",
+                    folder = super::folder_label(&folder),
+                    address = address.to_string()
+                ),
+                Some((address, None)) => {
+                    nsh_core::t!("data.import.retry.account", address = address.to_string())
+                }
+                None => nsh_core::t!("data.import.retry.gone"),
+            }));
+            Some((key, target))
+        }
+        _ => None,
+    };
     let path = outcome
         .and_then(TransferOutcome::path)
         .map(|path| path.to_owned());
@@ -138,6 +164,12 @@ fn ended(store: Store, last: Rc<TransferResult>, place: Place) -> AnyElement {
                         path.filter(|_| can_save_files())
                             .map(|path| reveal_button(store, path)),
                     )
+                    .child(retry.map(|(key, target)| {
+                        let result = Rc::clone(&last);
+                        ui::button(Variant::Outline, tr(key))
+                            .disabled(move || store.transferring() || target.with(Option::is_none))
+                            .on_press(move || store.retry_import(&result))
+                    }))
                     .child(
                         ui::button(Variant::Ghost, tr("data.dismiss"))
                             .on_press(move || store.dismiss_transfer()),
@@ -249,6 +281,7 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             unconfirmed,
             uploads,
             failed,
+            retry,
         } => {
             let (stored, skipped, uploads) = (*messages, *skipped, *uploads);
             let unconfirmed = *unconfirmed;
@@ -271,7 +304,9 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
                     })
                 }));
             }
-            if stored > 0 && !failed.is_empty() {
+            if failed.iter().any(|file| file.stored > 0)
+                || (retry.is_none() && stored > 0 && !failed.is_empty())
+            {
                 lines.push(Rc::new(|| nsh_core::t!("data.import.again")));
             }
         }
@@ -325,6 +360,8 @@ fn problems(outcome: &TransferOutcome) -> Vec<Line> {
                             messages = stored,
                             reason = reason.text()
                         )
+                    } else if reason == Message::Label("data.import.not_maildir") {
+                        reason.text()
                     } else {
                         nsh_core::t!(
                             "data.import.file_failed",
