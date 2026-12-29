@@ -3192,6 +3192,8 @@
   "contacts.team.picker_all": "全选匹配的 %{count} 人",
   "contacts.team.picker_clear": "清除已选的 %{count} 位同事",
   "contacts.team.picker_limit": "一次最多选择 %{count} 位同事。请缩小筛选范围后再全选。",
+  "contacts.team.roster_done": "员工名录已存到本机，新增 %{added} 人，更新 %{updated} 人",
+  "contacts.team.roster_unchanged": "本机员工名录没有变化。",
   "contacts.tools.more": "更多联系人操作",
   "contacts.tools.new_group": "新建分组…",
   "contacts.tools.new_group_title": "新建分组",

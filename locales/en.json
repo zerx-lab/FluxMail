@@ -3045,6 +3045,8 @@
   "contacts.team.picker_all": "Select all matches (%{count})",
   "contacts.team.picker_clear": "Clear colleagues (%{count})",
   "contacts.team.picker_limit": "Choose up to %{count} colleagues at once. Narrow the list to select all.",
+  "contacts.team.roster_done": "Staff directory saved on this device · %{added} added · %{updated} updated",
+  "contacts.team.roster_unchanged": "No changes to the local staff directory.",
   "contacts.tools.more": "More contact actions",
   "contacts.tools.new_group": "New group…",
   "contacts.tools.new_group_title": "New group",

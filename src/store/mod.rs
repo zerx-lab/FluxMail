@@ -1023,6 +1023,7 @@ impl Store {
             Event::BackupRestored(report) => self.backup_restored(report),
             Event::MailImported(report) => self.mail_imported(report),
             Event::ContactsImported(report) => self.contacts_imported(report),
+            Event::ContactRosterImported(report) => self.contact_roster_imported(report),
             Event::TemplatesChanged(_) | Event::NewMailSettingsChanged(_) => {}
             Event::SenderPoliciesChanged(policies) => self.triage.set_policies(policies),
             Event::ScreenedSendersChanged => self.refresh_screened(),

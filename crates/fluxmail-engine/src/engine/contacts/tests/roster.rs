@@ -62,7 +62,7 @@ fn roster_is_idempotent_and_only_saves_history_and_fills_local_gaps_by_choice() 
     commit(&rig, &rows, first, false).unwrap();
     assert!(
         rig.drain()
-            .contains(&Event::ContactsImported(ContactImport {
+            .contains(&Event::ContactRosterImported(ContactImport {
                 added: 1,
                 updated: 0
             }))
@@ -218,6 +218,6 @@ fn roster_aborts_insertions_if_a_later_saved_card_cannot_be_updated_safely() {
     assert!(
         !rig.drain()
             .iter()
-            .any(|event| matches!(event, Event::ContactsImported(_)))
+            .any(|event| matches!(event, Event::ContactRosterImported(_)))
     );
 }

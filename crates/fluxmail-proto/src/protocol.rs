@@ -2446,6 +2446,8 @@ pub enum Event {
     /// [`Command::ImportVcard`] or [`Command::ImportVcardChecked`] that is
     /// answered `Ok`, before the answer.
     ContactsImported(crate::ContactImport),
+    /// A reviewed local roster finished. Only counts are broadcast.
+    ContactRosterImported(crate::ContactImport),
     /// The account's CardDAV server after a change made here.
     CardDavChanged {
         account: AccountId,
@@ -5249,6 +5251,10 @@ mod tests {
         round_trip(&Event::ContactsImported(crate::ContactImport {
             added: 2,
             updated: 1,
+        }));
+        round_trip(&Event::ContactRosterImported(crate::ContactImport {
+            added: 3,
+            updated: 2,
         }));
         round_trip(&Event::CardDavChanged {
             account: AccountId::new(2),

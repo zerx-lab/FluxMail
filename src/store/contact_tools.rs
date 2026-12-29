@@ -265,6 +265,19 @@ impl Store {
     }
 
     /// Says what an import did: its dialog is closed by then.
+    pub(super) fn contact_roster_imported(self, report: ContactImport) {
+        let summary = if report == ContactImport::default() {
+            nsh_core::t!("contacts.team.roster_unchanged")
+        } else {
+            nsh_core::t!(
+                "contacts.team.roster_done",
+                added = report.added,
+                updated = report.updated
+            )
+        };
+        self.notifications.done(summary);
+    }
+
     pub(super) fn contacts_imported(self, report: ContactImport) {
         self.notifications
             .done(if report == ContactImport::default() {

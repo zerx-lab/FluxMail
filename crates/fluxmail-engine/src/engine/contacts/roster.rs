@@ -272,7 +272,7 @@ impl Engine {
                 Err(error) => return Err(error.into()),
             }
         }
-        storage.publish(Event::ContactsImported(report));
+        storage.publish(Event::ContactRosterImported(report));
         Ok(())
     }
 }
