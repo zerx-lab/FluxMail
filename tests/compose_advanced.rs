@@ -182,17 +182,40 @@ fn cancelling_a_mail_review_keeps_the_draft_and_resubmission_rechecks_it() {
     app.press("Markdown").unwrap();
     app.type_text(BODY, "Please see the attached report.")
         .unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
-    app.press(SEND).unwrap();
-    app.run_for(Duration::from_millis(150)).unwrap();
+    // The sender check uses a worker. Advancing the manual UI clock does
+    // not mean it has shown the review or processed its cancellation.
+    app.answer_dialogs_myself();
+    let review = |app: &mut Headless, empty_subject: bool| {
+        let before = app.screen().dialogs().len();
+        app.press(SEND).unwrap();
+        app.wait_until("a fresh send review", GONE, |screen| {
+            screen.dialogs().len() > before
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        assert_eq!(dialog.title.as_deref(), Some("Send from ada@example.org?"));
+        let message = dialog.message.as_deref().unwrap();
+        assert!(message.contains("no file is attached"));
+        assert_eq!(message.contains("The subject is empty."), empty_subject);
+        assert!(!app.screen().enabled(SEND).unwrap());
+    };
+    review(&mut app, true);
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.wait_until("Send enabled after cancelling", GONE, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
     assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
     assert_eq!(
         app.screen().input_text(BODY).unwrap(),
         Some("Please see the attached report.")
     );
     app.type_text(SUBJECT, "Report").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Send anyway".to_owned()));
-    app.press(SEND).unwrap();
+    review(&mut app, false);
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    app.answer_dialog(DialogAnswer::Press("Send anyway".to_owned()))
+        .unwrap();
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
     let outbox = storage(dir.path()).outbox(None).unwrap();
     assert_eq!(outbox.len(), 1);
