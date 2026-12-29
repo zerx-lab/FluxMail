@@ -1141,9 +1141,9 @@ fn space_forgets_a_file_that_left_with_the_focus() {
         .unwrap();
     app.wait_for(&preview("b.txt")).unwrap();
     app.press_key("ctrl+f").unwrap();
-    // Tab through the toolbar, including the four filter controls, and
+    // Tab through the toolbar, including the saved filters button, and
     // the sortable columns without using Down to set the list cursor.
-    for _ in 0..16 {
+    for _ in 0..17 {
         app.press_key("tab").unwrap();
     }
     app.press_key("space").unwrap();

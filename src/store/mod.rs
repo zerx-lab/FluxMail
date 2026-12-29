@@ -12,6 +12,7 @@ mod account_tools_tests;
 mod alert_rules;
 #[cfg(test)]
 mod alert_tests;
+pub(crate) mod attachment_filters;
 mod attachment_leases;
 pub(crate) mod attachment_retention;
 pub(crate) use attachment_leases::{RetentionLease, StagedFile};
@@ -270,6 +271,7 @@ pub(crate) struct Store {
     contacts_revision: Signal<u64>,
     calendar_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
+    attachment_filters: Signal<attachment_filters::Book>,
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
     /// The brand logos sender domains earned, by domain.
@@ -366,6 +368,7 @@ impl Store {
             contacts_revision: signal(0),
             calendar_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
+            attachment_filters: signal(attachment_filters::Book::load()),
             contact_prefs_unsaved: stored(false),
             sender_logos: signal(HashMap::new()),
             site_icons: signal(HashMap::new()),
@@ -658,7 +661,10 @@ impl Store {
         // `apply` is idempotent and later events win.
         let events = backend.subscribe();
         match backend.request(Query::Accounts).await {
-            Ok(Response::Accounts(accounts)) => self.accounts.set(accounts),
+            Ok(Response::Accounts(accounts)) => {
+                self.accounts.set(accounts);
+                self.prune_attachment_filters();
+            }
             Ok(_) => {
                 return unexpected_snapshot("accounts");
             }
@@ -794,6 +800,7 @@ impl Store {
                         None => accounts.push(account),
                     }
                 });
+                self.prune_attachment_filters();
             }),
             Event::AccountRemoved { id } => batch(|| {
                 // A message of another account can be loading: the engine
@@ -811,6 +818,7 @@ impl Store {
                 }
                 self.accounts
                     .update(|accounts| accounts.retain(|known| known.id != id));
+                self.prune_attachment_filters();
                 self.mailboxes
                     .update(|folders| folders.retain(|folder| folder.account != id));
                 self.sync

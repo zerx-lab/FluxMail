@@ -14,6 +14,7 @@ pub(crate) use fluxmail_proto::{AttachmentCategory as Kind, AttachmentOrder as S
 use nsh_base::{CheckboxElement, checkbox, theme};
 use nsh_core::prelude::*;
 
+pub(crate) use crate::attachment_search::{Direction, Filters, Period};
 use crate::i18n::tr;
 use crate::store::AttachmentBatch;
 use crate::ui::appearance::content_surface;
@@ -24,26 +25,9 @@ use crate::ui::{
 };
 pub(crate) use columns::columns;
 pub(crate) use cursor::Cursor;
-pub(crate) use filters::{Filters, advanced, resolve};
+pub(crate) use filters::{advanced, resolve};
 pub(crate) use rows::results;
 pub(crate) use toolbar::toolbar;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Direction {
-    #[default]
-    All,
-    Received,
-    Sent,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Period {
-    #[default]
-    All,
-    Today,
-    Week,
-    Month,
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Controls {

@@ -4,22 +4,14 @@ use fluxmail_proto::{AccountId, AttachmentFilter};
 use nsh_base::{sheet, theme};
 use nsh_core::{element::StyleRefinement, prelude::*};
 
-use super::{Action, Direction, Kind, Period, Sort};
+use super::{Action, Direction, Filters, Period};
+#[cfg(test)]
+use super::{Kind, Sort};
 use crate::{
     attachment_search::{SearchError, Terms, Window as SearchWindow},
     i18n::tr,
     ui::{self, ButtonSize, Variant, sized_button},
 };
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Filters {
-    pub query: String,
-    pub kind: Kind,
-    pub direction: Direction,
-    pub period: Period,
-    pub sort: Sort,
-    pub recent: bool,
-}
 
 fn error_key(error: SearchError) -> &'static str {
     match error {
@@ -118,6 +110,7 @@ pub(crate) fn advanced(
     filters: Signal<Filters>,
     act: impl Fn(Action) + Copy + 'static,
     open: Signal<bool>,
+    presets: Signal<bool>,
     error: impl Fn() -> Option<&'static str> + 'static,
 ) -> impl IntoElement {
     let summary = computed(move || {
@@ -171,6 +164,21 @@ pub(crate) fn advanced(
             .px_2()
             .disabled(malformed)
             .on_press(move || open.set(true)),
+        )
+        .child(
+            ui::sized_icon_button(
+                ButtonSize::Sm,
+                ui::Icon::Bookmark,
+                tr("attachment_preset.title"),
+            )
+            .test_id("attachment-presets")
+            .when(is_desktop(), |button| {
+                button.tooltip(ui::tooltip::tip(
+                    tr("attachment_preset.title"),
+                    Placement::Bottom,
+                ))
+            })
+            .on_press(move || presets.set(true)),
         )
         .child(when(
             move || filters.with(|f| f.recent),

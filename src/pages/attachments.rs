@@ -4,6 +4,7 @@ mod catalog;
 mod compare;
 mod find;
 mod model;
+mod presets;
 mod retention;
 
 use std::rc::Rc;
@@ -428,7 +429,8 @@ fn center(
     target: Option<ImportTarget>,
 ) -> impl IntoElement {
     let picker = target.is_some();
-    let filters = signal(Filters::default());
+    // Choosing the same saved period after midnight must resolve it again.
+    let filters = signal_with(Filters::default(), SignalEquals::Never);
     let display = signal_with(Display::default(), SignalEquals::Never);
     let actions = AttachmentActions::new();
     let refresh = signal(0_u64);
@@ -482,9 +484,11 @@ fn center(
         }
     });
     let advanced_open = signal(false);
+    let presets_open = signal(false);
     let active = computed(move || {
         visible()
             && !advanced_open.get()
+            && !presets_open.get()
             && !center.comparing.get()
             && !center.finding.get()
             && !actions.previewing()
@@ -795,9 +799,13 @@ fn center(
         .child(styled::toolbar(
             filters, count, act, search, cursor, controls,
         ))
-        .child(styled::advanced(filters, act, advanced_open, move || {
-            question.with(|q| q.as_ref().err().copied())
-        }))
+        .child(styled::advanced(
+            filters,
+            act,
+            advanced_open,
+            presets_open,
+            move || question.with(|q| q.as_ref().err().copied()),
+        ))
         .child(if picker {
             extensions::picker_toolbar()
         } else {
@@ -852,6 +860,10 @@ fn center(
             move || results.loading() || stale.get() || results.with_error(|e| e.is_some()),
             cursor,
             act,
+        ))
+        .child(when(
+            move || presets_open.get(),
+            move || presets::dialog(center, presets_open),
         ))
         .child(when(
             move || center.comparing.get(),

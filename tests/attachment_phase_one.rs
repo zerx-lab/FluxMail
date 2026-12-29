@@ -782,3 +782,128 @@ fn a_receipt_is_recorded_directly_from_a_selected_attachment() {
     click(&mut app, "role:menuitem[Record expense…]");
     app.wait_for("Team trip").unwrap();
 }
+
+const PRESETS: &str = "id:attachment-presets";
+const PRESET_NAME: &str = "label:Filter name";
+const PRESET_SAVE: &str = "id:attachment-preset-save";
+const APPLY_REPORTS: &str = "role:button[Apply “Reports”]";
+const REMOVE_REPORTS: &str = "role:button[Remove saved filter “Reports”]";
+
+fn save_reports(app: &mut Headless) {
+    click(app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    app.type_text(PRESET_NAME, "  Reports  ").unwrap();
+    click(app, PRESET_SAVE);
+    app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+}
+
+#[test]
+fn saved_attachment_filters_are_scoped_and_work_in_the_compose_picker_after_restart() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        true,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    seed(
+        dir.path(),
+        "ben@example.org",
+        false,
+        &[("chart2.txt", "Other")],
+    );
+    {
+        let mut app = start(dir.path(), false);
+        click(&mut app, CENTER);
+        click(&mut app, "role:button[ada@example.org]");
+        app.wait_for("notes.txt").unwrap();
+        app.type_text(SEARCH, "chart from:grace type:txt").unwrap();
+        app.wait_for_gone("notes.txt", GONE).unwrap();
+        click(&mut app, FIRST);
+        app.wait_for("1 selected").unwrap();
+        save_reports(&mut app);
+        app.wait_for("1 selected").unwrap();
+        click(&mut app, "role:button[ben@example.org]");
+        app.wait_for("chart2.txt").unwrap();
+        click(&mut app, PRESETS);
+        app.wait_for(PRESET_SAVE).unwrap();
+        assert!(!app.screen().matches(APPLY_REPORTS).unwrap());
+        app.press_key("escape").unwrap();
+        app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+    }
+    let mut app = start(dir.path(), false);
+    app.press_key("Control+n").unwrap();
+    picker(&mut app);
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, PRESETS);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    assert!(!app.shows("chart2.txt"));
+    assert!(!app.shows("1 selected"));
+    click(&mut app, FIRST);
+    click(&mut app, ADD);
+    app.wait_for(CHART).unwrap();
+    assert!(!app.screen().matches(NOTES).unwrap());
+}
+
+#[test]
+fn a_phone_confirms_replacing_and_removing_a_saved_attachment_filter() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), true);
+    app.set_viewport(Size::new(px(360.0), px(660.0))).unwrap();
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("notes.txt").unwrap();
+    app.type_text(SEARCH, "chart").unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    save_reports(&mut app);
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "notes").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    app.type_text(PRESET_NAME, "Reports").unwrap();
+    click(&mut app, PRESET_SAVE);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    app.wait_for("chart.txt").unwrap();
+
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "notes").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Replace".to_owned()));
+    save_reports(&mut app);
+    app.clear(SEARCH).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, PRESETS);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+
+    app.on_dialog(|_| DialogAnswer::Press("Remove".to_owned()));
+    click(&mut app, PRESETS);
+    click(&mut app, REMOVE_REPORTS);
+    app.wait_for_gone(APPLY_REPORTS, GONE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    assert!(!app.shows("chart.txt"));
+    drop(app);
+
+    let mut app = start(dir.path(), true);
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("chart.txt").unwrap();
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_SAVE).unwrap();
+    assert!(!app.screen().matches(APPLY_REPORTS).unwrap());
+}
