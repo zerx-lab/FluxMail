@@ -526,7 +526,7 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
     }
     let sender = key_sql("m.sender_address");
     let list = key_sql("m.list_id");
-    let grouped = matches!(request.view, OrganizerView::Subscriptions);
+    let grouped = request.view.groups_subscriptions();
     if uses_search(request) {
         // Match field values only. JSON keys and escaped quotes aren't
         // user text, and a receipt note is separate from a follow-up.
@@ -558,7 +558,9 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
         "twin_box.role NOT IN ('junk','trash','drafts') AND twin.draft = 0",
     );
     match &request.view {
-        OrganizerView::Subscriptions | OrganizerView::Subscription { .. } => {
+        OrganizerView::Subscriptions
+        | OrganizerView::FilteredSubscriptions(_)
+        | OrganizerView::Subscription { .. } => {
             tests.push(preferred);
             tests.push(format!(
                 "{SUBSCRIPTION} AND {sender} <> '' AND b.role <> 'sent'"
@@ -607,7 +609,7 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
         }
         _ => "m.date".to_owned(),
     };
-    let (fields, window) = if matches!(request.view, OrganizerView::Subscriptions) {
+    let (fields, window) = if request.view.groups_subscriptions() {
         (
             "row_number() OVER recent AS position, count(*) OVER copies AS volume,
           sum(1 - m.seen) OVER copies AS unread, sum(m.size) OVER copies AS bytes,
@@ -660,9 +662,9 @@ pub(crate) fn page(
     };
     // A newer issue, a different preferred label or a date filter must not
     // make a submitted request disappear. Start at the sparse log and join
-    // the result only after paging. Never group across accounts or lists.
+    // after paging unless the filter itself needs the request history.
     let (history, requested_at) = match request.view {
-        OrganizerView::Subscriptions => (
+        OrganizerView::Subscriptions | OrganizerView::FilteredSubscriptions(_) => (
             format!(
                 "JOIN mailboxes b ON b.id = m.mailbox_id
                  LEFT JOIN (
@@ -687,12 +689,43 @@ pub(crate) fn page(
         ),
         _ => (String::new(), "NULL"),
     };
+    // A filter on the latest issue must neither shrink the group's total
+    // volume nor change its representative. Apply it before counts/cursors.
+    let (qualified, history, requested_at) = if let OrganizerView::FilteredSubscriptions(filter) =
+        request.view
+    {
+        use fluxmail_proto::SubscriptionFilter;
+        let test = match filter {
+            SubscriptionFilter::Unread => "ranked.unread > 0",
+            SubscriptionFilter::Checkable => "prev.requested_at IS NULL AND m.unsubscribe_hint = 1",
+            SubscriptionFilter::Manual => {
+                "prev.requested_at IS NULL AND coalesce(m.unsubscribe_hint,0) <> 1"
+            }
+            SubscriptionFilter::Requested => "prev.requested_at IS NOT NULL",
+            SubscriptionFilter::LaterMail => "m.date > prev.requested_at",
+        };
+        (
+            format!(
+                "SELECT ranked.*, prev.requested_at AS group_request
+                     FROM ranked JOIN messages m ON m.id = ranked.id {history}
+                     WHERE ranked.position = 1 AND {test}"
+            ),
+            String::new(),
+            "slice.group_request",
+        )
+    } else {
+        (
+            "SELECT * FROM ranked WHERE position = 1".to_owned(),
+            history,
+            requested_at,
+        )
+    };
     values.push((i64::from(request.limit) + 1).into());
     let sql = format!(
         "WITH ranked AS ({ranked}), chosen AS (
            SELECT ranked.*, count(*) OVER () AS row_count, sum(volume) OVER () AS mail_count,
                   sum(bytes) OVER () AS all_bytes, sum(unknown_sizes) OVER () AS unknown_count
-           FROM ranked WHERE position = 1
+           FROM ({qualified}) ranked
          ), slice AS (
            SELECT * FROM chosen {rest} ORDER BY ranking DESC, id DESC LIMIT ?
          )

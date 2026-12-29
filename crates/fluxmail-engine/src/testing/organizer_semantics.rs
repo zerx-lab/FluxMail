@@ -951,3 +951,68 @@ fn organizer_record_transfer_reads_only_own_ids_and_rolls_back_on_any_conflict()
     assert_eq!(db.message_record(reply).unwrap(), Some(receipt));
     assert_eq!(db.message_record(sibling).unwrap(), Some(follow));
 }
+
+#[test]
+fn subscription_filters_keep_the_latest_issue_the_whole_volume_and_cross_page_counts() {
+    use fluxmail_proto::{SubscriptionFilter as Filter, UnsubscribeHint};
+    let mut db = empty_storage();
+    let owner = account(&mut db);
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox);
+    for (uid, list, hint, sent) in [
+        (1, "Still", Some(UnsubscribeHint::OneClick), Some(150)),
+        (2, "still", Some(UnsubscribeHint::Web), None),
+        (3, "Done", None, Some(300)),
+        (4, "Magazine", Some(UnsubscribeHint::Mail), None),
+        (5, "Magazine", Some(UnsubscribeHint::OneClick), None),
+        (6, "Manual", Some(UnsubscribeHint::Web), None),
+        (7, "Second", Some(UnsubscribeHint::OneClick), None),
+        (8, "No links", None, None),
+    ] {
+        let mut row = mail(uid, &format!("Issue {uid}"), &[]);
+        row.date = i64::from(uid) * 100;
+        row.size = 10;
+        row.flags.seen = uid != 1 && uid != 4;
+        row.list_id = Some(list.to_owned());
+        row.unsubscribe_hint = hint;
+        let id = insert(&mut db, inbox, row);
+        if let Some(at) = sent {
+            assert!(db.record_unsubscribe(id, at).unwrap());
+        }
+    }
+    let groups = |filter| query(OrganizerView::FilteredSubscriptions(filter));
+    for (filter, expected, volume) in [
+        (Filter::Unread, vec!["Magazine", "still"], 4),
+        (Filter::Manual, vec!["No links", "Manual"], 2),
+        (Filter::Checkable, vec!["Second", "Magazine"], 3),
+        (Filter::Requested, vec!["Done", "still"], 3),
+        (Filter::LaterMail, vec!["still"], 2),
+    ] {
+        let mut request = groups(filter);
+        request.limit = 1;
+        let mut names = Vec::new();
+        loop {
+            let page = db.organizer(&request).unwrap();
+            assert_eq!(page.messages, volume);
+            assert_eq!(page.bytes, u64::from(volume) * 10);
+            assert_eq!(page.rows, u32::try_from(expected.len()).unwrap());
+            let item = page.items.first().unwrap();
+            names.push(item.message.list_id.clone().unwrap());
+            if page.next.is_none() {
+                break;
+            }
+            assert_ne!(request.after, page.next);
+            request.after = page.next;
+        }
+        assert_eq!(names, expected);
+    }
+    let mut later = groups(Filter::LaterMail);
+    later.dated = Some((180, 230));
+    later.text = "STILL".into();
+    let page = db.organizer(&later).unwrap();
+    let latest = page.items.first().unwrap();
+    assert_eq!(latest.count, 1);
+    assert_eq!(latest.unsubscribe_requested_at, Some(150));
+    assert_eq!(latest.message.subject, "Issue 2");
+    later.account = Some(AccountId::new(-1));
+    assert!(db.organizer(&later).unwrap().items.is_empty());
+}

@@ -237,10 +237,27 @@ pub enum CleanupFilter {
     Subscriptions,
 }
 
+/// Filters apply to the whole sender/list group in one account, after
+/// selecting its latest issue. A hint alone never authorizes a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionFilter {
+    Unread,
+    /// No prior request. The latest issue advertises a one-click route.
+    Checkable,
+    /// No prior request and no one-click hint on the latest issue.
+    Manual,
+    Requested,
+    /// The latest message is dated later than the last recorded request.
+    /// It may have been in transit, or the sender's clock may be wrong.
+    LaterMail,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type", content = "data")]
 pub enum OrganizerView {
     Subscriptions,
+    FilteredSubscriptions(SubscriptionFilter),
     /// Individual messages belonging to one subscription, never across accounts.
     Subscription {
         account: AccountId,
@@ -250,6 +267,12 @@ pub enum OrganizerView {
     Cleanup(CleanupFilter),
     Tasks(TaskFilter),
     Expenses(ExpenseFilter),
+}
+
+impl OrganizerView {
+    pub fn groups_subscriptions(&self) -> bool {
+        matches!(self, Self::Subscriptions | Self::FilteredSubscriptions(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

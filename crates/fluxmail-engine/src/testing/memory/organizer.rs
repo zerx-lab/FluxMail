@@ -225,7 +225,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             || term.is_empty()
             || sender.contains(&term)
             || list.contains(&term)
-            || (!matches!(request.view, OrganizerView::Subscriptions)
+            || (!request.view.groups_subscriptions()
                 && (contains(&m.subject) || matches_record() || files().any(contains))))
         {
             continue;
@@ -249,7 +249,9 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             file: None,
         };
         let key = match &request.view {
-            OrganizerView::Subscriptions | OrganizerView::Subscription { .. } => {
+            OrganizerView::Subscriptions
+            | OrganizerView::FilteredSubscriptions(_)
+            | OrganizerView::Subscription { .. } => {
                 if !preferred()
                     || !subscription
                     || sender.is_empty()
@@ -362,6 +364,21 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
     rows.extend(
         grouped
             .into_values()
+            .filter(|row| {
+                use fluxmail_proto::{SubscriptionFilter, UnsubscribeHint};
+                let OrganizerView::FilteredSubscriptions(filter) = request.view else {
+                    return true;
+                };
+                let sent = row.unsubscribe_requested_at;
+                let checkable = row.message.unsubscribe_hint == Some(UnsubscribeHint::OneClick);
+                match filter {
+                    SubscriptionFilter::Unread => row.unread > 0,
+                    SubscriptionFilter::Checkable => sent.is_none() && checkable,
+                    SubscriptionFilter::Manual => sent.is_none() && !checkable,
+                    SubscriptionFilter::Requested => sent.is_some(),
+                    SubscriptionFilter::LaterMail => sent.is_some_and(|at| row.message.date > at),
+                }
+            })
             .map(|row| ((row.message.date, row.message.id), row)),
     );
     rows.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
