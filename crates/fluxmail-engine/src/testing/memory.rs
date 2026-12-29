@@ -4434,6 +4434,20 @@ impl Storage for MemoryStorage {
     ) -> Result<Vec<crate::RecordSource>, StorageError> {
         let links = links.map(|list| list.iter().collect::<HashSet<_>>());
         let data = locked(&self.0);
+        let reminders: HashMap<_, _> = data
+            .reminders
+            .iter()
+            .filter(|item| item.account == account)
+            .map(|item| (item.message, item))
+            .collect();
+        let state = |row: &StoredMessage| fluxmail_proto::RecordState {
+            set_aside: row.summary.set_aside,
+            snoozed_until: row.summary.snoozed_until,
+            reply_due: reminders
+                .get(&row.summary.id)
+                .filter(|item| !item.fired)
+                .map(|item| item.due),
+        };
         Ok(data
             .messages
             .iter()
@@ -4445,7 +4459,10 @@ impl Storage for MemoryStorage {
                             .message_id
                             .as_ref()
                             .is_some_and(|s| wanted.contains(s)),
-                        None => m.record != fluxmail_proto::MessageRecord::default(),
+                        None => {
+                            m.record != fluxmail_proto::MessageRecord::default()
+                                || !state(m).is_empty()
+                        }
                     }
             })
             .take(usize::try_from(limit).map_err(StorageError::backend)?)
@@ -4459,34 +4476,75 @@ impl Storage for MemoryStorage {
                 date: m.summary.date,
                 draft: m.summary.flags.draft,
                 record: m.record.clone(),
+                state: state(m),
+                returned: m.summary.returned_at.is_some(),
+                has_follow_up: m.summary.follow_up.is_some()
+                    || reminders.contains_key(&m.summary.id),
             })
             .collect())
     }
 
     fn add_message_records(
         &mut self,
-        additions: &[(MessageId, fluxmail_proto::MessageRecord)],
-    ) -> Result<(), StorageError> {
+        additions: &[crate::RecordChange],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
         let mut data = locked(&self.0);
         let mut staged = HashMap::new();
-        for (id, extra) in additions {
-            let previous = staged
-                .remove(id)
-                .or_else(|| data.location(*id).map(|(m, _)| m.record.clone()))
+        let mut changed = Vec::new();
+        let mut pending = Vec::new();
+        for change in additions {
+            let id = change.message;
+            let state = change.state;
+            let (row, folder) = data.location(id).ok_or(StorageError::Duplicate)?;
+            let mut summary = row.summary.clone();
+            if staged.contains_key(&id)
+                || (state.set_aside && summary.set_aside)
+                || (state.snoozed_until.is_some()
+                    && (summary.snoozed_until.is_some() || summary.returned_at.is_some()))
+            {
+                return Err(StorageError::Duplicate);
+            }
+            if let Some(due) = state.reply_due {
+                if folder.mailbox.role != MailboxRole::Sent
+                    || summary.follow_up.is_some()
+                    || data.reminders.iter().any(|item| item.message == id)
+                {
+                    return Err(StorageError::Duplicate);
+                }
+                pending.push(ReplyReminder {
+                    message: id,
+                    account: summary.account,
+                    due,
+                    fired: false,
+                });
+                summary.follow_up = Some(fluxmail_proto::FollowUp {
+                    due: Some(due),
+                    completed: None,
+                });
+            }
+            let combined = row
+                .record
+                .clone()
+                .with_additions(&change.record)
                 .ok_or(StorageError::Duplicate)?;
-            staged.insert(
-                *id,
-                previous
-                    .with_additions(extra)
-                    .ok_or(StorageError::Duplicate)?,
-            );
+            summary.set_aside |= state.set_aside;
+            summary.snoozed_until = summary.snoozed_until.or(state.snoozed_until);
+            if !state.is_empty() {
+                changed.push(summary.clone());
+            }
+            staged.insert(id, (combined, summary));
         }
         for row in &mut data.messages {
-            if let Some(record) = staged.remove(&row.summary.id) {
+            if let Some((record, summary)) = staged.remove(&row.summary.id) {
                 row.record = record;
+                row.summary = summary;
             }
         }
-        Ok(())
+        data.reminders.extend(pending);
+        if !changed.is_empty() {
+            data.catalog.changed();
+        }
+        Ok(changed)
     }
 
     fn attachment_cache_for(

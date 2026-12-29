@@ -1,5 +1,6 @@
 //! The same scenarios exercise the SQL implementation and the in-memory one.
 
+use super::super::engine::RecordChange;
 use super::*;
 use fluxmail_proto::{
     CleanupFilter, Expense, ExpenseFilter, ExpenseStatus, MailTask, MessageRecord, OrganizerQuery,
@@ -1081,17 +1082,28 @@ fn organizer_record_transfer_reads_only_own_ids_and_rolls_back_on_any_conflict()
     assert_eq!(other_hits[0].email_id.as_deref(), Some("mail-object"));
     assert_eq!(other_hits[0].remote_id, None);
     assert!(db.record_sources(who, Some(&[]), 10).unwrap().is_empty());
+    let change = |message, record| RecordChange {
+        message,
+        record,
+        state: Default::default(),
+    };
     assert!(
-        db.add_message_records(&[(reply, follow.clone()), (original, receipt.clone())])
-            .is_err()
+        db.add_message_records(&[
+            change(reply, follow.clone()),
+            change(original, receipt.clone())
+        ])
+        .is_err()
     );
     assert_eq!(
         db.message_record(reply).unwrap(),
         Some(MessageRecord::default())
     );
     assert_eq!(db.message_record(original).unwrap(), Some(receipt.clone()));
-    db.add_message_records(&[(original, follow.clone()), (reply, receipt.clone())])
-        .unwrap();
+    db.add_message_records(&[
+        change(original, follow.clone()),
+        change(reply, receipt.clone()),
+    ])
+    .unwrap();
     assert_eq!(db.next_task_reminder().unwrap(), Some((original, 1201)));
     assert_eq!(
         db.message_record(original).unwrap(),
@@ -1099,6 +1111,91 @@ fn organizer_record_transfer_reads_only_own_ids_and_rolls_back_on_any_conflict()
     );
     assert_eq!(db.message_record(reply).unwrap(), Some(receipt));
     assert_eq!(db.message_record(sibling).unwrap(), Some(follow));
+}
+
+#[test]
+fn record_transfer_includes_state_only_mail_and_rolls_back_actions_and_notes_together() {
+    use fluxmail_proto::RecordState;
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let sent = folder(&mut db, who, MailboxRole::Sent);
+    let held = insert(&mut db, inbox, mail(1, "Later", &[]));
+    let waiting = insert(&mut db, sent, mail(1, "Check", &[]));
+    let fired = insert(&mut db, sent, mail(2, "Already fired", &[]));
+    let another = insert(&mut db, inbox, mail(2, "Nothing", &[]));
+    db.put_reply_reminder(&ReplyReminder {
+        message: fired,
+        account: who,
+        due: 900,
+        fired: true,
+    })
+    .unwrap();
+    let snooze = RecordChange {
+        message: held,
+        record: MessageRecord::default(),
+        state: RecordState {
+            set_aside: true,
+            snoozed_until: Some(5000),
+            ..Default::default()
+        },
+    };
+    let follow = RecordChange {
+        message: waiting,
+        record: MessageRecord {
+            task: Some(task(TaskStatus::Waiting)),
+            ..Default::default()
+        },
+        state: RecordState {
+            reply_due: Some(6000),
+            ..Default::default()
+        },
+    };
+    // Neither a pre-existing reminder nor a non-Sent message may receive a
+    // new reminder. Earlier changes in that same import must roll back.
+    for conflict in [fired, another] {
+        let invalid = RecordChange {
+            message: conflict,
+            ..follow.clone()
+        };
+        assert!(
+            db.add_message_records(&[snooze.clone(), follow.clone(), invalid])
+                .is_err()
+        );
+        assert!(db.record_sources(who, None, 10).unwrap().is_empty());
+        assert_eq!(row(&db, waiting).follow_up, None);
+        assert_eq!(row(&db, held).snoozed_until, None);
+        assert!(!row(&db, held).set_aside);
+        assert_eq!(
+            db.message_record(waiting).unwrap(),
+            Some(MessageRecord::default())
+        );
+        assert_eq!(db.reply_reminders().unwrap().len(), 1);
+    }
+    let changed = db
+        .add_message_records(&[snooze.clone(), follow.clone()])
+        .unwrap();
+    assert_eq!(ids(&changed), [held, waiting]);
+    let sources = db.record_sources(who, None, 10).unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0].message, held);
+    assert_eq!(sources[0].state, snooze.state);
+    assert_eq!(sources[0].record, MessageRecord::default());
+    assert_eq!(sources[1].message, waiting);
+    assert_eq!(sources[1].state, follow.state);
+    assert_eq!(sources[1].record, follow.record);
+    assert!(sources[1].has_follow_up);
+    assert_eq!(row(&db, waiting).follow_up.unwrap().due, Some(6000));
+    assert_eq!(db.snoozed_until(5000).unwrap(), [held]);
+    let target = db
+        .record_sources(who, Some(&["Already fired@x".into()]), 10)
+        .unwrap();
+    assert!(target[0].has_follow_up && target[0].state.is_empty());
+    db.end_snoozes(&[held], 4200).unwrap();
+    db.set_aside(&[held], false).unwrap();
+    assert!(db.add_message_records(&[snooze]).is_err());
+    assert!(!row(&db, held).set_aside);
+    assert_eq!(row(&db, held).returned_at, Some(4200));
 }
 
 #[test]

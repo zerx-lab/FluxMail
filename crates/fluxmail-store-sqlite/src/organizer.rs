@@ -1,7 +1,7 @@
 //! Organizer pages use narrow rows for counting and ranking. Only the page
 //! that is returned is hydrated into summaries. No MIME body is read.
 
-use fluxmail_engine::{RecordSource, StorageError};
+use fluxmail_engine::{RecordChange, RecordSource, StorageError};
 use fluxmail_proto::{
     AccountId, AttachmentCache, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
     LocalMailCoverage, MailboxId, MessageId, MessageRecord, OrganizerCursor, OrganizerItem,
@@ -195,26 +195,39 @@ pub(crate) fn sources(
     links: Option<&[String]>,
     limit: u32,
 ) -> Result<Vec<RecordSource>, StorageError> {
-    // Start from the sparse records on export and the account/link index
-    // on restore. No mailbox scan, MIME body or per-message round trip.
+    // Actions can exist without a note or receipt. Union the sparse sets
+    // before applying the limit so each message counts just once.
     let mut values = vec![message_link::OWN.into(), account.get().into()];
     let source = if let Some(links) = links {
         values.push(encode(&links)?.into());
         "FROM message_links l
          JOIN messages m ON m.id = l.message_id
+         JOIN mailboxes b ON b.id = m.mailbox_id AND b.account_id = l.account_id
          LEFT JOIN message_records r ON r.message_id = m.id
+         LEFT JOIN reply_reminders rr ON rr.message_id = m.id
          WHERE l.kind = ? AND l.account_id = ?
            AND l.link IN (SELECT value FROM json_each(?))"
     } else {
-        "FROM message_records r
-         CROSS JOIN messages m ON m.id = r.message_id
+        "FROM (
+             SELECT message_id FROM message_records
+             UNION SELECT id FROM messages WHERE set_aside = 1
+             UNION SELECT id FROM messages WHERE snoozed_until IS NOT NULL
+             UNION SELECT message_id FROM reply_reminders WHERE fired = 0
+         ) saved
+         CROSS JOIN messages m ON m.id = saved.message_id
          JOIN mailboxes b ON b.id = m.mailbox_id
+         LEFT JOIN message_records r ON r.message_id = m.id
+         LEFT JOIN reply_reminders rr ON rr.message_id = m.id
          LEFT JOIN message_links l ON l.message_id = m.id AND l.kind = ?
-         WHERE b.account_id = ? ORDER BY r.message_id"
+         WHERE b.account_id = ? ORDER BY saved.message_id"
     };
     values.push(i64::from(limit).into());
     let sql = format!(
-        "SELECT m.id, m.mailbox_id, l.link, m.remote_id, m.email_id, m.sender_address, m.date, m.draft, r.record
+        "SELECT m.id, m.mailbox_id, l.link, m.remote_id, m.email_id, m.sender_address, m.date, m.draft, r.record,
+                m.set_aside, m.snoozed_until, m.returned_at IS NOT NULL AS returned,
+                CASE WHEN rr.fired = 0 THEN rr.due END AS reply_due,
+                (rr.message_id IS NOT NULL OR m.follow_up_due IS NOT NULL OR m.follow_up_done IS NOT NULL)
+                  AS has_follow_up
          {source} LIMIT ?"
     );
     query(db, &sql, values)?
@@ -232,6 +245,13 @@ pub(crate) fn sources(
                 date: column(row, "date")?,
                 draft: column(row, "draft")?,
                 record: read_record(row)?,
+                state: fluxmail_proto::RecordState {
+                    set_aside: column(row, "set_aside")?,
+                    snoozed_until: column(row, "snoozed_until")?,
+                    reply_due: column(row, "reply_due")?,
+                },
+                returned: column(row, "returned")?,
+                has_follow_up: column(row, "has_follow_up")?,
             })
         })
         .collect()
@@ -239,18 +259,60 @@ pub(crate) fn sources(
 
 pub(crate) fn add_records(
     db: &DatabaseConnection,
-    additions: &[(MessageId, MessageRecord)],
-) -> Result<(), StorageError> {
+    additions: &[RecordChange],
+) -> Result<Vec<fluxmail_proto::MessageSummary>, StorageError> {
     write(db, |txn| {
-        for (id, extra) in additions {
-            let combined = record(txn, *id)?
-                .and_then(|previous| previous.with_additions(extra))
-                .ok_or(StorageError::Duplicate)?;
-            if !put(txn, *id, &combined)? {
+        let mut changed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for change in additions {
+            let id = change.message;
+            if !seen.insert(id) {
                 return Err(StorageError::Duplicate);
             }
+            if change.record != MessageRecord::default() {
+                let combined = record(txn, id)?
+                    .and_then(|previous| previous.with_additions(&change.record))
+                    .ok_or(StorageError::Duplicate)?;
+                if !put(txn, id, &combined)? {
+                    return Err(StorageError::Duplicate);
+                }
+            }
+            let state = change.state;
+            if state.is_empty() {
+                continue;
+            }
+            let updated = exec(
+                txn,
+                "UPDATE messages SET set_aside = (set_aside OR ?2),
+                    snoozed_until = coalesce(?3, snoozed_until),
+                    follow_up_due = coalesce(?4, follow_up_due)
+                 WHERE id = ?1 AND (NOT ?2 OR set_aside = 0)
+                   AND (?3 IS NULL OR (snoozed_until IS NULL AND returned_at IS NULL))
+                   AND (?4 IS NULL OR (follow_up_due IS NULL AND follow_up_done IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM reply_reminders WHERE message_id = ?1)
+                       AND mailbox_id IN (SELECT id FROM mailboxes WHERE role = 'sent')))",
+                vec![
+                    id.get().into(),
+                    state.set_aside.into(),
+                    state.snoozed_until.into(),
+                    state.reply_due.into(),
+                ],
+            )?;
+            if updated != 1 {
+                return Err(StorageError::Duplicate);
+            }
+            if let Some(due) = state.reply_due {
+                exec(
+                    txn,
+                    "INSERT INTO reply_reminders(message_id, account_id, due, fired)
+                     SELECT m.id, b.account_id, ?, 0 FROM messages m
+                     JOIN mailboxes b ON b.id = m.mailbox_id WHERE m.id = ?",
+                    vec![due.into(), id.get().into()],
+                )?;
+            }
+            changed.push(id.get());
         }
-        Ok(())
+        summaries_in_order(txn, &changed)
     })
 }
 

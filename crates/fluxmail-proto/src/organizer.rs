@@ -159,11 +159,51 @@ impl MessageRecord {
 /// A separate, opt-in transfer file. Never bundled into the settings backup.
 pub const RECORD_ARCHIVE_LIMIT: u32 = 8 * 1024 * 1024;
 
+/// Local actions that can exist without a task or a receipt. Only a
+/// pending reply reminder can be carried to another device.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RecordState {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub set_aside: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_due: Option<i64>,
+}
+
+impl RecordState {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordStateCounts {
+    pub set_aside: u32,
+    pub snoozed: u32,
+    pub reply_reminders: u32,
+}
+
+impl RecordStateCounts {
+    pub fn of(states: impl IntoIterator<Item = RecordState>) -> Self {
+        let mut counts = Self::default();
+        for state in states {
+            counts.set_aside += u32::from(state.set_aside);
+            counts.snoozed += u32::from(state.snoozed_until.is_some());
+            counts.reply_reminders += u32::from(state.reply_due.is_some());
+        }
+        counts
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordArchive {
     pub data: Bytes,
     pub written: u32,
     pub skipped: u32,
+    #[serde(default)]
+    pub states: RecordStateCounts,
 }
 
 /// Links are local to this preview. The engine resolves them again before
@@ -175,6 +215,8 @@ pub struct RecordAddition {
     pub task: bool,
     pub expense: bool,
     pub reminder: bool,
+    #[serde(default, skip_serializing_if = "RecordState::is_empty")]
+    pub state: RecordState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,11 +224,16 @@ pub struct RecordImport {
     pub address: EmailAddress,
     pub account: Option<AccountId>,
     pub additions: Vec<RecordAddition>,
-    /// Individual tasks or expenses already present locally.
+    /// Individual records or actions already present locally.
     pub kept: u32,
     /// Unmatched or ambiguous messages.
     pub unmatched: u32,
     pub expired_reminders: u32,
+    #[serde(default)]
+    pub answered: u32,
+    /// A reply reminder requires a matching message in Sent.
+    #[serde(default)]
+    pub outside_sent: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

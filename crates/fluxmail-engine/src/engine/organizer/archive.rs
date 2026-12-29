@@ -1,16 +1,17 @@
 //! Opt-in migration of local follow-ups and expenses. No server traffic and
 //! no message bodies. IDs assigned by a local database never enter the file.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fluxmail_proto::{
-    AccountId, Bytes, EmailAddress, Event, MailboxId, MailboxRole, MessageId, MessageRecord,
-    RECORD_ARCHIVE_LIMIT, RecordAddition, RecordArchive, RecordImport, ServerSettings,
+    AccountId, Bytes, EmailAddress, Event, MailboxId, MailboxRole, MessageRecord,
+    RECORD_ARCHIVE_LIMIT, RecordAddition, RecordArchive, RecordImport, RecordState,
+    RecordStateCounts, ReplyReminder, ServerSettings,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{Engine, validate};
-use crate::{Error, RecordSource, Storage};
+use crate::{Error, RecordChange, RecordSource, Storage, engine::reminders};
 
 const FORMAT: u32 = 1;
 const MAX_RECORDS: u32 = 10_000;
@@ -46,6 +47,17 @@ struct Entry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_folder: bool,
     record: MessageRecord,
+    /// Old readers reject unknown entry fields rather than silently
+    /// dropping actions. A notes-only archive keeps its original format.
+    #[serde(default, skip_serializing_if = "RecordState::is_empty")]
+    state: RecordState,
+}
+
+fn valid_state(state: RecordState) -> bool {
+    [state.snoozed_until, state.reply_due]
+        .into_iter()
+        .flatten()
+        .all(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
 }
 
 #[derive(Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,10 +93,12 @@ fn count(size: usize) -> Result<u32, Error> {
     u32::try_from(size).map_err(|_| invalid())
 }
 
-fn folders(
-    storage: &dyn Storage,
-    account: AccountId,
-) -> Result<HashMap<MailboxId, Vec<String>>, Error> {
+struct Folder {
+    path: Vec<String>,
+    sent: bool,
+}
+
+fn folders(storage: &dyn Storage, account: AccountId) -> Result<HashMap<MailboxId, Folder>, Error> {
     Ok(storage
         .mailboxes(Some(account))?
         .into_iter()
@@ -95,7 +109,15 @@ fn folders(
                 MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts
             )
         })
-        .map(|folder| (folder.id, folder.path))
+        .map(|folder| {
+            (
+                folder.id,
+                Folder {
+                    path: folder.path,
+                    sent: folder.role == MailboxRole::Sent,
+                },
+            )
+        })
         .collect())
 }
 
@@ -111,7 +133,8 @@ impl Archive {
         for entry in &file.entries {
             if !entry.key.valid()
                 || entry.folder.is_empty()
-                || entry.record == MessageRecord::default()
+                || (entry.record == MessageRecord::default() && entry.state.is_empty())
+                || !valid_state(entry.state)
             {
                 return Err(invalid());
             }
@@ -164,21 +187,24 @@ impl Engine {
             let Some(group) = copies.get(&key) else {
                 continue;
             };
-            if group
-                .resolve(folder, false)
-                .is_none_or(|row| row.message != source.message)
+            if !valid_state(source.state)
+                || group
+                    .resolve(&folder.path, false)
+                    .is_none_or(|row| row.message != source.message)
             {
                 continue;
             }
             validate(&source.record)?;
             entries.push(Entry {
                 key,
-                folder: folder.clone(),
+                folder: folder.path.clone(),
                 require_folder: group.distinct_objects,
                 record: source.record,
+                state: source.state,
             });
         }
         let written = count(entries.len())?;
+        let states = RecordStateCounts::of(entries.iter().map(|entry| entry.state));
         let data = serde_json::to_vec(&Archive {
             fluxmail_records: FORMAT,
             address,
@@ -193,6 +219,7 @@ impl Engine {
             data: Bytes(data),
             written,
             skipped: total - written,
+            states,
         })
     }
 
@@ -220,13 +247,30 @@ impl Engine {
             return Ok(());
         }
         let account = expected.account.ok_or(Error::RecordChanged)?;
-        storage.add_message_records(&plan.changes)?;
+        let changed = storage.add_message_records(&plan.changes)?;
+        if !changed.is_empty() {
+            storage.publish(Event::MessagesUpserted(changed));
+        }
         storage.publish(Event::MessageRecordsImported { account });
+        let replies = expected
+            .additions
+            .iter()
+            .any(|addition| addition.state.reply_due.is_some());
+        let announcement = if replies {
+            reminders::announce(&storage)
+        } else {
+            Ok(())
+        };
         drop(storage);
-        if expected.additions.iter().any(|addition| addition.reminder) {
+        if replies
+            || expected
+                .additions
+                .iter()
+                .any(|addition| addition.reminder || addition.state.snoozed_until.is_some())
+        {
             self.shared.wake_snooze_timer();
         }
-        Ok(())
+        announcement
     }
 }
 
@@ -244,7 +288,26 @@ fn duplicates(entries: &[Entry]) -> HashSet<usize> {
 
 struct Plan {
     preview: RecordImport,
-    changes: Vec<(MessageId, MessageRecord)>,
+    changes: Vec<RecordChange>,
+}
+
+#[derive(Default)]
+struct Occupied {
+    task: bool,
+    expense: bool,
+    set_aside: bool,
+    snooze: bool,
+    reply: bool,
+}
+
+impl Occupied {
+    fn include(&mut self, row: &RecordSource) {
+        self.task |= row.record.task.is_some();
+        self.expense |= row.record.expense.is_some();
+        self.set_aside |= row.state.set_aside;
+        self.snooze |= row.state.snoozed_until.is_some() || row.returned;
+        self.reply |= row.has_follow_up;
+    }
 }
 
 #[derive(Default)]
@@ -275,7 +338,12 @@ impl<'a> Copies<'a> {
         } else {
             self.first = Some(row);
         }
-        if row.record.task.is_some() || row.record.expense.is_some() {
+        if row.record.task.is_some()
+            || row.record.expense.is_some()
+            || !row.state.is_empty()
+            || row.returned
+            || row.has_follow_up
+        {
             self.recorded.push(row);
         }
         self.folders
@@ -293,18 +361,17 @@ impl<'a> Copies<'a> {
 
     /// Keep each existing field, including edits after the first import.
     /// Archives with separate entries per folder keep those independent.
-    fn occupied(&self, found: &RecordSource, single_entry: bool) -> (bool, bool) {
-        let mut task = found.record.task.is_some();
-        let mut expense = found.record.expense.is_some();
+    fn occupied(&self, found: &RecordSource, single_entry: bool) -> Occupied {
+        let mut occupied = Occupied::default();
+        occupied.include(found);
         if single_entry {
             for row in &self.recorded {
                 if same_object(found, row) {
-                    task |= row.record.task.is_some();
-                    expense |= row.record.expense.is_some();
+                    occupied.include(row);
                 }
             }
         }
-        (task, expense)
+        occupied
     }
 }
 
@@ -325,12 +392,12 @@ fn candidate_sources(
 
 fn by_key<'a>(
     candidates: &'a [RecordSource],
-    folders: &'a HashMap<MailboxId, Vec<String>>,
+    folders: &'a HashMap<MailboxId, Folder>,
 ) -> HashMap<Key, Copies<'a>> {
     let mut copies = HashMap::<Key, Copies>::new();
     for source in candidates {
         if let (Some(key), Some(folder)) = (Key::of(source), folders.get(&source.mailbox)) {
-            copies.entry(key).or_default().add(folder, source);
+            copies.entry(key).or_default().add(&folder.path, source);
         }
     }
     copies
@@ -352,6 +419,8 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
         kept: 0,
         unmatched: count(file.entries.len())?,
         expired_reminders: 0,
+        answered: 0,
+        outside_sent: 0,
     };
     let mut changes = Vec::new();
     let Some(account) = account else {
@@ -366,6 +435,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     for entry in &file.entries {
         *occurrences.entry(&entry.key).or_insert(0usize) += 1;
     }
+    let mut own = BTreeMap::new();
     for (index, entry) in file.entries.iter().enumerate() {
         if duplicates.contains(&index) {
             continue;
@@ -381,18 +451,15 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             continue;
         };
         preview.unmatched -= 1;
-        let (task, expense) = group.occupied(found, single_entry);
+        let occupied = group.occupied(found, single_entry);
         let mut extra = entry.record.clone();
-        if task && extra.task.take().is_some() {
+        if occupied.task && extra.task.take().is_some() {
             extra.other_tasks.clear();
             preview.kept += 1;
         }
-        if expense && extra.expense.take().is_some() {
+        if occupied.expense && extra.expense.take().is_some() {
             extra.other_expenses.clear();
             preview.kept += 1;
-        }
-        if extra == MessageRecord::default() {
-            continue;
         }
         if let Some(task) = &mut extra.task
             && task.remind_at.is_some_and(|at| at <= now)
@@ -400,17 +467,63 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             task.remind_at = None;
             preview.expired_reminders += 1;
         }
+        let mut state = entry.state;
+        if occupied.set_aside && state.set_aside {
+            state.set_aside = false;
+            preview.kept += 1;
+        }
+        if let Some(until) = state.snoozed_until {
+            if occupied.snooze {
+                state.snoozed_until = None;
+                preview.kept += 1;
+            } else if until <= now {
+                state.snoozed_until = None;
+                preview.expired_reminders += 1;
+            }
+        }
+        if let Some(due) = state.reply_due.take() {
+            if occupied.reply {
+                preview.kept += 1;
+            } else if due <= now {
+                preview.expired_reminders += 1;
+            } else if !folders
+                .get(&found.mailbox)
+                .is_some_and(|folder| folder.sent)
+            {
+                preview.outside_sent += 1;
+            } else {
+                let reminder = ReplyReminder {
+                    message: found.message,
+                    account,
+                    due,
+                    fired: false,
+                };
+                if reminders::replied(storage, &reminder, &mut own)? {
+                    preview.answered += 1;
+                } else {
+                    state.reply_due = Some(due);
+                }
+            }
+        }
+        if extra == MessageRecord::default() && state.is_empty() {
+            continue;
+        }
         preview.additions.push(RecordAddition {
             index: count(index)?,
             message: found.message,
             task: extra.task.is_some(),
             expense: extra.expense.is_some(),
+            state,
             reminder: extra
                 .task
                 .as_ref()
                 .is_some_and(|task| task.remind_at.is_some()),
         });
-        changes.push((found.message, extra));
+        changes.push(RecordChange {
+            message: found.message,
+            record: extra,
+            state,
+        });
     }
     Ok(Plan { preview, changes })
 }

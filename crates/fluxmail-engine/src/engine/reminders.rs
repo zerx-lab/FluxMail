@@ -143,7 +143,7 @@ pub(crate) fn cancel_answered(ctx: &Ctx<'_>) -> Result<(), Error> {
 }
 
 /// Whether the conversation of the reminder's message holds an answer.
-fn replied(
+pub(super) fn replied(
     storage: &dyn Storage,
     reminder: &ReplyReminder,
     own: &mut BTreeMap<AccountId, Vec<String>>,

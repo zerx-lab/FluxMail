@@ -1329,8 +1329,8 @@ impl Storage for SqliteStorage {
 
     fn add_message_records(
         &mut self,
-        additions: &[(MessageId, fluxmail_proto::MessageRecord)],
-    ) -> Result<(), StorageError> {
+        additions: &[fluxmail_engine::RecordChange],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
         let additions = additions.to_vec();
         self.worker
             .run(move |db| organizer::add_records(db, &additions))

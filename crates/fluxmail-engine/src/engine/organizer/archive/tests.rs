@@ -3,7 +3,9 @@ use crate::{
     NewMessage, ThreadLinks,
     testing::{Fixture, manual_sync, person},
 };
-use fluxmail_proto::{Command, Expense, ExpenseStatus, MailTask, Query, Response, TaskStatus};
+use fluxmail_proto::{
+    Command, Expense, ExpenseStatus, MailTask, MessageId, Query, Response, TaskStatus,
+};
 
 const ADDRESS: &str = "ada@example.org";
 
@@ -548,4 +550,228 @@ fn an_archive_does_not_follow_a_login_to_another_shared_jmap_mailbox() {
         Err(Error::RecordChanged)
     ));
     assert_eq!(engine.message_record(id).unwrap(), MessageRecord::default());
+}
+
+fn action_mail(fx: &Fixture, sent_role: MailboxRole) -> (AccountId, [MessageId; 3]) {
+    let owner = fx.account(ADDRESS).id;
+    let inbox = fx
+        .storage
+        .seed_mailbox(owner, "Inbox", MailboxRole::Inbox, 1);
+    let sent = fx.storage.seed_mailbox(owner, "Filed", sent_role, 1);
+    let held = issue(fx, inbox, 1, "aside@vendor", 100);
+    let later = issue(fx, inbox, 2, "later@vendor", 200);
+    let waiting = fx
+        .storage
+        .clone()
+        .insert_messages(
+            sent,
+            vec![NewMessage {
+                uid: 1,
+                date: 300,
+                from: Some(person(None, ADDRESS)),
+                links: ThreadLinks {
+                    message_id: Some("request@example.org".to_owned()),
+                    ..ThreadLinks::default()
+                },
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap()
+        .added[0]
+        .id;
+    (owner, [held, later, waiting])
+}
+
+fn action_archive() -> RecordArchive {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let (owner, [held, later, waiting]) = action_mail(&fx, MailboxRole::Sent);
+    let inbox = fx.storage.message_location(held).unwrap().unwrap().mailbox;
+    let missing = fx.storage.seed_message(inbox, 4, "No identifier", 400).id;
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    engine.set_aside(vec![held, missing], true).unwrap();
+    engine.snooze(vec![later], Some(3000)).unwrap();
+    engine
+        .set_message_record(later, &MessageRecord::default(), &record(2000))
+        .unwrap();
+    engine.set_reply_reminder(waiting, 1500).unwrap();
+    let file = engine.record_archive(owner).unwrap();
+    assert_eq!((file.written, file.skipped), (3, 1));
+    assert_eq!(
+        file.states,
+        RecordStateCounts {
+            set_aside: 1,
+            snoozed: 1,
+            reply_reminders: 1,
+        }
+    );
+    let text = std::str::from_utf8(&file.data).unwrap();
+    assert!(!text.contains("Never export") && !text.contains("Do not export"));
+    file
+}
+
+#[test]
+fn migrate_local_actions_once_without_sending_or_rearming_a_reply_reminder() {
+    let file = action_archive();
+    let fx = Fixture::new();
+    fx.clock.set(1100);
+    let work = fx.account("work@example.org").id;
+    let other_box = fx
+        .storage
+        .seed_mailbox(work, "Inbox", MailboxRole::Inbox, 1);
+    let other = issue(&fx, other_box, 1, "aside@vendor", 100);
+    let (owner, [held, later, waiting]) = action_mail(&fx, MailboxRole::Sent);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    let preview = engine.record_import_preview(file.data.clone()).unwrap();
+    assert_eq!(preview.account, Some(owner));
+    assert_eq!(preview.additions.len(), 3);
+    assert_eq!(
+        RecordStateCounts::of(preview.additions.iter().map(|a| a.state)),
+        file.states
+    );
+    assert_eq!(fx.storage.next_snooze().unwrap(), None);
+    assert!(engine.reply_reminders().unwrap().is_empty());
+    engine.import_records(file.data.clone(), preview).unwrap();
+    let summaries = fx
+        .storage
+        .summaries(&[other, held, later, waiting])
+        .unwrap();
+    assert!(!summaries[0].set_aside);
+    assert!(summaries[1].set_aside);
+    assert_eq!(summaries[2].snoozed_until, Some(3000));
+    assert_eq!(summaries[3].follow_up.as_ref().unwrap().due, Some(1500));
+    assert_eq!(engine.message_record(later).unwrap(), record(2000));
+    let expected = ReplyReminder {
+        message: waiting,
+        account: owner,
+        due: 1500,
+        fired: false,
+    };
+    assert_eq!(engine.reply_reminders().unwrap(), [expected]);
+    let changes: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(changes.contains(&Event::ReplyRemindersChanged(vec![expected])));
+    assert!(changes.contains(&Event::MessageRecordsImported { account: owner }));
+    assert!(
+        changes
+            .iter()
+            .any(|event| matches!(event, Event::MessagesUpserted(rows) if rows.len() == 3))
+    );
+    let repeat = engine.record_import_preview(file.data.clone()).unwrap();
+    assert!(repeat.additions.is_empty());
+    assert_eq!(repeat.kept, 5);
+    fx.clock.set(1500);
+    assert!(crate::engine::snooze::pass(&engine.shared).is_some());
+    let fired = Event::FollowUpNeeded {
+        messages: vec![waiting],
+    };
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| event == fired));
+    assert!(engine.reply_reminders().unwrap()[0].fired);
+    let repeat = engine.record_import_preview(file.data).unwrap();
+    assert!(repeat.additions.is_empty());
+    assert_eq!(repeat.kept, 5);
+    assert_eq!(
+        engine.record_archive(owner).unwrap().states.reply_reminders,
+        0
+    );
+}
+
+#[test]
+fn a_new_reply_invalidates_the_review_and_is_not_rearmed_on_the_other_device() {
+    let data = action_archive().data;
+    let fx = Fixture::new();
+    fx.clock.set(1100);
+    let (_, [held, later, _]) = action_mail(&fx, MailboxRole::Sent);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let preview = engine.record_import_preview(data.clone()).unwrap();
+    let inbox = fx.storage.message_location(held).unwrap().unwrap().mailbox;
+    fx.storage
+        .clone()
+        .insert_messages(
+            inbox,
+            vec![NewMessage {
+                uid: 3,
+                date: 800,
+                from: Some(person(None, "customer@example.org")),
+                links: ThreadLinks {
+                    message_id: Some("response@example.org".to_owned()),
+                    in_reply_to: vec!["request@example.org".to_owned()],
+                    references: vec!["request@example.org".to_owned()],
+                    ..ThreadLinks::default()
+                },
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.import_records(data.clone(), preview),
+        Err(Error::RecordChanged)
+    ));
+    assert_eq!(
+        engine.message_record(later).unwrap(),
+        MessageRecord::default()
+    );
+    assert!(!fx.storage.summaries(&[held]).unwrap()[0].set_aside);
+    let checked = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!((checked.answered, checked.additions.len()), (1, 2));
+    engine.import_records(data, checked).unwrap();
+    assert!(engine.reply_reminders().unwrap().is_empty());
+    assert_eq!(fx.storage.next_snooze().unwrap(), Some(3000));
+}
+
+#[test]
+fn migrate_only_missing_actions_and_respect_a_later_local_time_or_return() {
+    let data = action_archive().data;
+    let fx = Fixture::new();
+    fx.clock.set(1100);
+    let (_, [held, later, waiting]) = action_mail(&fx, MailboxRole::Sent);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let initial = engine.record_import_preview(data.clone()).unwrap();
+    engine.snooze(vec![later], Some(7000)).unwrap();
+    engine.set_reply_reminder(waiting, 8000).unwrap();
+    assert!(matches!(
+        engine.import_records(data.clone(), initial),
+        Err(Error::RecordChanged)
+    ));
+    let checked = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!(checked.kept, 2);
+    engine.import_records(data.clone(), checked).unwrap();
+    assert_eq!(engine.reply_reminders().unwrap()[0].due, 8000);
+    assert_eq!(fx.storage.next_snooze().unwrap(), Some(7000));
+    assert!(fx.storage.summaries(&[held]).unwrap()[0].set_aside);
+    assert_eq!(engine.message_record(later).unwrap(), record(2000));
+    engine.snooze(vec![later], None).unwrap();
+    let repeat = engine.record_import_preview(data).unwrap();
+    assert!(repeat.additions.is_empty());
+    assert_eq!(fx.storage.next_snooze().unwrap(), None);
+}
+
+#[test]
+fn expired_imports_and_mail_outside_sent_never_raise_a_new_alarm() {
+    let data = action_archive().data;
+    let fx = Fixture::new();
+    fx.clock.set(1100);
+    let (_, [_, later, _]) = action_mail(&fx, MailboxRole::Archive);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let initial = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!((initial.outside_sent, initial.additions.len()), (1, 2));
+    fx.clock.set(3000);
+    assert!(matches!(
+        engine.import_records(data.clone(), initial),
+        Err(Error::RecordChanged)
+    ));
+    let expired = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!((expired.expired_reminders, expired.outside_sent), (3, 0));
+    engine.import_records(data, expired).unwrap();
+    assert!(engine.reply_reminders().unwrap().is_empty());
+    assert_eq!(fx.storage.next_snooze().unwrap(), None);
+    assert_eq!(
+        engine
+            .message_record(later)
+            .unwrap()
+            .task
+            .unwrap()
+            .remind_at,
+        None
+    );
 }

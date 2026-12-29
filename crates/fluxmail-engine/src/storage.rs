@@ -1166,7 +1166,8 @@ pub trait Storage: Send {
     ) -> Result<Vec<MessageId>, StorageError>;
 
     /// Fetch only the metadata used to transfer records. Without a filter,
-    /// return the account's recorded messages. With a filter, include mail
+    /// return the account's records, snoozes, set-aside marks and pending
+    /// reply reminders. With a filter, include mail
     /// without records if its own RFC Message-ID is in the supplied set.
     fn record_sources(
         &self,
@@ -1175,11 +1176,13 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<RecordSource>, StorageError>;
 
-    /// Add missing fields atomically. Reject the entire set on collision.
+    /// Add missing fields and actions atomically. Reject the entire set on
+    /// collision. Return updated summaries for the messages whose local
+    /// state changed, without emitting updates for notes alone.
     fn add_message_records(
         &mut self,
-        additions: &[(MessageId, fluxmail_proto::MessageRecord)],
-    ) -> Result<(), StorageError>;
+        additions: &[RecordChange],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
 
     fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
         self.attachment_cache_for(None)
@@ -2386,6 +2389,19 @@ pub struct RecordSource {
     pub date: i64,
     pub draft: bool,
     pub record: fluxmail_proto::MessageRecord,
+    pub state: fluxmail_proto::RecordState,
+    /// A local cancellation or return must not be hidden again by a restore.
+    pub returned: bool,
+    /// Includes a fired reminder and a server's existing follow-up flag.
+    pub has_follow_up: bool,
+}
+
+/// One reviewed, additive import into an existing message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordChange {
+    pub message: MessageId,
+    pub record: fluxmail_proto::MessageRecord,
+    pub state: fluxmail_proto::RecordState,
 }
 
 /// A message as listed by its server, to store.
