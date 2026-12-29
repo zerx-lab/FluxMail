@@ -21,6 +21,18 @@ pub(crate) fn recipient_address(address: &str) -> Option<EmailAddress> {
     }
 }
 
+/// For comparing valid outgoing mailboxes, never for display or delivery.
+/// Treat an international domain and its ASCII spelling as one destination.
+pub(crate) fn mailbox_key(address: &str) -> Option<String> {
+    let address = recipient_address(address)?;
+    let (local, domain) = address.as_str().rsplit_once('@')?;
+    Some(format!(
+        "{}@{}",
+        local.to_lowercase(),
+        idna::domain_to_ascii_strict(domain).ok()?
+    ))
+}
+
 /// Separators in a pasted list, excluding those inside quotes or angle brackets.
 pub(crate) fn delimiters(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
     let mut quoted = false;
@@ -122,5 +134,17 @@ mod tests {
         ] {
             assert!(recipient_address(raw).is_none(), "{raw:?}");
         }
+    }
+    #[test]
+    fn visible_aliases_and_international_domains_cannot_duplicate_guests() {
+        assert_eq!(
+            mailbox_key("Guest@bücher.de").unwrap(),
+            mailbox_key("guest@XN--BCHER-KVA.DE").unwrap()
+        );
+        assert_ne!(
+            mailbox_key("sales+east@example.com"),
+            mailbox_key("Sales@example.com")
+        );
+        assert!(mailbox_key("two@example.org, one@example.org").is_none());
     }
 }

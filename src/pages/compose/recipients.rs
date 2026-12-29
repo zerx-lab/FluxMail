@@ -416,10 +416,9 @@ impl RecipientLists {
 /// the spelling of the address we actually send.
 fn mailbox_key(address: &str) -> Cow<'_, str> {
     let address = address.trim();
-    if address
-        .bytes()
-        .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
-    {
+    if !address.is_ascii() {
+        Cow::Owned(crate::recipient::mailbox_key(address).unwrap_or_else(|| address.to_lowercase()))
+    } else if address.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(address.to_lowercase())
     } else {
         Cow::Borrowed(address)
@@ -827,6 +826,31 @@ fn recipient_header_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_blind_copy_hides_both_spellings_of_an_international_domain() {
+        for (shown, hidden) in [
+            ("Guest@bücher.de", "guest@xn--bcher-kva.de"),
+            ("Guest@xn--bcher-kva.de", "guest@bücher.de"),
+        ] {
+            let lists = RecipientLists {
+                to: parse_recipient_tokens(shown, &[], "compose.to").unwrap(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+            }
+            .with_pending(|field| {
+                let raw = match field {
+                    Field::To | Field::Cc => shown,
+                    Field::Bcc => hidden,
+                };
+                parse_recipient_tokens(raw, &[], field.label())
+            })
+            .unwrap();
+            assert!(lists.to.is_empty() && lists.cc.is_empty());
+            assert_eq!(lists.bcc.len(), 1);
+            assert_eq!(lists.bcc.first().unwrap().address, hidden);
+        }
+    }
 
     #[test]
     fn prefilled_blind_recipient_keeps_exact_spelling_and_suppresses_visible_variants() {

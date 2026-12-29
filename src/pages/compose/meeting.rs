@@ -14,7 +14,8 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
-use super::{Action, ButtonSize, Icon, Issue, Store, Variant, recipient_address, tr, ui};
+use super::{Action, ButtonSize, Icon, Issue, Store, Variant, tr, ui};
+use crate::recipient::mailbox_key;
 
 pub(super) const BLIND: &str = "office.meeting.blind";
 pub(super) const SELF: &str = "office.meeting.self";
@@ -27,16 +28,6 @@ fn supported(invite: &NewInvitation) -> bool {
         && invite.recurrence.is_none()
         && invite.summary.is_none()
         && time::picks(invite, ui::local_zone()).is_some()
-}
-
-fn mailbox(address: &str) -> Option<String> {
-    let address = recipient_address(address)?;
-    let (local, domain) = address.as_str().rsplit_once('@')?;
-    Some(format!(
-        "{}@{}",
-        local.to_lowercase(),
-        idna::domain_to_ascii_strict(domain).ok()?
-    ))
 }
 
 pub(super) fn check_time(invite: &NewInvitation, action: Action) -> Result<(), Issue> {
@@ -74,7 +65,7 @@ pub(super) fn prepare(
         return Err(Issue::Meeting("office.meeting.subject"));
     }
     check_time(&invite, action)?;
-    let organizer = mailbox(sender).ok_or(Issue::SenderMissing)?;
+    let organizer = mailbox_key(sender).ok_or(Issue::SenderMissing)?;
     let mut seen = HashSet::new();
     invite.attendees.clear();
     for (people, role, label) in [
@@ -82,7 +73,7 @@ pub(super) fn prepare(
         (&draft.cc, ParticipantRole::Optional, "compose.cc"),
     ] {
         for who in people {
-            let key = mailbox(&who.address).ok_or(Issue::InvalidAddress(label))?;
+            let key = mailbox_key(&who.address).ok_or(Issue::InvalidAddress(label))?;
             if key == organizer {
                 return Err(Issue::Meeting(SELF));
             }

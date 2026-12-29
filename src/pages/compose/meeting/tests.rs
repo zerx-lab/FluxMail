@@ -78,16 +78,3 @@ fn a_malformed_day_or_an_unresolved_clock_is_never_silently_shifted() {
     event.end = None;
     assert!(time::picks(&event, TimeZone::UTC).is_none());
 }
-
-#[test]
-fn visible_aliases_and_international_domains_cannot_duplicate_guests() {
-    assert_eq!(
-        mailbox("Guest@bücher.de").unwrap(),
-        mailbox("guest@XN--BCHER-KVA.DE").unwrap()
-    );
-    assert_ne!(
-        mailbox("sales+east@example.com"),
-        mailbox("Sales@example.com")
-    );
-    assert!(mailbox("two@example.org, one@example.org").is_none());
-}
