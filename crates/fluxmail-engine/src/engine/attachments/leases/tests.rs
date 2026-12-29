@@ -162,7 +162,7 @@ fn local_message_files_are_exact_account_scoped_and_do_not_mark_a_file_used() {
     assert_eq!(group.group.message.id, source.message);
     assert_eq!(group.group.message.account, rig.account);
     assert_eq!(group.generation, source.generation);
-    assert_eq!(group.matched, [source.part.clone()]);
+    assert_eq!(group.matched, std::slice::from_ref(&source.part));
     assert_eq!(group.group.attachments.len(), 1);
     assert_eq!(
         group.group.attachments.first().unwrap().name.as_deref(),

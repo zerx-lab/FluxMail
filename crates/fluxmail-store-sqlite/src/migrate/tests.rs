@@ -484,7 +484,7 @@ fn department_migration_indexes_saved_units_without_overwriting_local_edits() {
         .iter()
         .position(|step| *step == CONTACT_DEPARTMENT_STEP)
         .unwrap();
-    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
     let card = "BEGIN:VCARD\nVERSION:4.0\nFN:Ada\nORG:Acme\\; Inc;R&D\\; Labs;West\nEND:VCARD\n";
     for (uid, text, details) in [
         ("ada", card, r#"{"title":"Lead","extra":3}"#),
@@ -523,7 +523,7 @@ fn directory_migration_projects_only_text_fields_and_keeps_unknown_details() {
         .iter()
         .position(|step| *step == CONTACT_DIRECTORY_STEP)
         .unwrap();
-    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
     for (uid, details) in [
         (
             "valid",
