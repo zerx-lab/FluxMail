@@ -553,9 +553,16 @@ fn phone_receipt_copy_asks_before_sharing_and_fits_the_screen() {
     let copy = "role:button[Copy CSV…]";
     app.wait_for(select).unwrap();
     app.press(select).unwrap();
+    let amount = "text:USD 22.50";
+    let warning = "text:/Same number outside selection/";
+    app.wait_for(amount).unwrap();
+    let bounds = |target| app.screen().layout(target).unwrap().unwrap().bounds;
+    assert!(bounds(amount).bottom() <= bounds(warning).top());
     for target in [
         select,
         copy,
+        amount,
+        warning,
         "label:Update selected receipt status",
         "role:button[Receipts]",
     ] {
@@ -1099,6 +1106,73 @@ fn reschedule_preserves_versions_and_rejects_a_stale_picker() -> Result<(), Stri
     app.press(APPLY_DATES)?;
     app.wait_for("text:/Updated 0 follow-ups.*Skipped · 1/")?;
     assert_eq!(db.message_record(id).unwrap(), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn clearing_local_dates_skips_server_flags_without_a_local_task() -> Result<(), String> {
+    use fluxmail_proto::{FollowUp, MailTask, MessageRecord, TaskStatus};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let who = account(&mut db, "ada@example.org", false);
+    let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+    let id = |db: &mut SqliteStorage, uid, subject| {
+        db.insert_messages(inbox, vec![message(uid, subject)])
+            .unwrap()
+            .added
+            .remove(0)
+            .id
+    };
+    let server = id(&mut db, 1, "Only on server");
+    let local = id(&mut db, 2, "Local due date");
+    let flag = FollowUp {
+        due: Some(1_900_000_000),
+        completed: None,
+    };
+    db.set_follow_ups(&[(server, Some(flag))]).unwrap();
+    let mut expected = MessageRecord {
+        task: Some(MailTask {
+            status: TaskStatus::Open,
+            due: Some(1_900_000_000),
+            remind_at: None,
+            note: "Keep work".to_owned(),
+        }),
+        ..Default::default()
+    };
+    db.set_message_record(local, &expected).unwrap();
+    drop(db);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    let select = "id:organizer-rows >> label:Select Only on server";
+    app.wait_for(select)?;
+    app.press(select)?;
+    app.press(RESCHEDULE)?;
+    let clear = "role:switch[Clear local due dates]";
+    app.wait_for(clear)?;
+    app.press(clear)?;
+    app.press(APPLY_DATES)?;
+    app.wait_for("These follow-ups already have those settings.")?;
+    app.press_key("escape")?;
+    app.wait_for_gone(APPLY_DATES, GONE)?;
+    app.press("id:organizer-rows >> label:Select Local due date")?;
+    app.press(RESCHEDULE)?;
+    app.wait_for(clear)?;
+    app.press(clear)?;
+    app.press(APPLY_DATES)?;
+    app.wait_for("role:button[Undo changes (1)]")?;
+    expected.task.as_mut().unwrap().due = None;
+    let db = SqliteStorage::open(&path).unwrap();
+    assert_eq!(db.message_record(local).unwrap(), Some(expected));
+    assert_eq!(
+        db.message_record(server).unwrap(),
+        Some(MessageRecord::default())
+    );
+    assert_eq!(
+        db.summaries(&[server]).unwrap().first().unwrap().follow_up,
+        Some(flag)
+    );
     Ok(())
 }
 

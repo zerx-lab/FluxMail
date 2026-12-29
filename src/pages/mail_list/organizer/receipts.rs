@@ -181,7 +181,7 @@ impl Review {
         }
     }
 
-    pub(super) fn text(&self) -> String {
+    fn numbers(&self) -> String {
         let mut fields = Vec::new();
         if self.repeats > 0 {
             fields.push(nsh_core::t!("organizer.duplicate", count = self.repeats));
@@ -192,15 +192,27 @@ impl Review {
                 count = self.outside
             ));
         }
+        fields.join(" · ")
+    }
+
+    fn amounts(&self) -> String {
+        let mut fields = self
+            .totals
+            .iter()
+            .map(|(currency, amount)| format!("{currency} {}", records::amount_text(*amount)))
+            .collect::<Vec<_>>();
         if self.missing > 0 {
             fields.push(nsh_core::t!("organizer.no_amount", count = self.missing));
         }
-        fields.extend(
-            self.totals
-                .iter()
-                .map(|(currency, amount)| format!("{currency} {}", records::amount_text(*amount))),
-        );
         fields.join(" · ")
+    }
+
+    pub(super) fn text(&self) -> String {
+        [self.numbers(), self.amounts()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 }
 
@@ -225,8 +237,20 @@ pub(super) async fn current(state: Center, rows: &[OrganizerItem]) -> Result<boo
 }
 
 pub(super) fn summary(state: Center) -> impl IntoElement {
-    let review = computed(move || Review::of(&state.selected()).text());
-    ui::caption(move || review.get()).truncate()
+    let lines = computed(move || {
+        let review = Review::of(&state.selected());
+        if ui::is_compact() && review.warning().is_some() {
+            (review.amounts(), review.numbers())
+        } else {
+            (review.text(), String::new())
+        }
+    });
+    view()
+        .child(ui::caption(move || lines.get().0).truncate())
+        .child(when(
+            move || lines.with(|(_, warning)| !warning.is_empty()),
+            move || ui::caption(move || lines.get().1).truncate(),
+        ))
 }
 
 pub(super) fn status_menu(

@@ -1,8 +1,6 @@
 //! Read-only comparison in the receipt form. Keep the person's draft in
 //! its own fields and look up one other current receipt at a time.
 
-use std::time::Duration;
-
 use fluxmail_proto::{
     AccountId, Expense, ExpenseFilter, ExpenseStatus, MessageId, OrganizerItem, OrganizerQuery,
     OrganizerView,
@@ -75,7 +73,7 @@ fn lookup(
             };
             async move {
                 if after.is_none() {
-                    timer(Duration::from_millis(180)).await;
+                    timer(ui::TYPING_PAUSE).await;
                 }
                 store.organizer_page(request).await
             }

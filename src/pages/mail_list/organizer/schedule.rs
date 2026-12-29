@@ -160,6 +160,19 @@ fn prepare(rows: &[OrganizerItem], plan: Plan) -> Result<Vec<Edit>, Message> {
     let zone = ui::local_zone();
     let mut edits = Vec::new();
     for row in rows {
+        // Clearing a local date on a reply reminder or server flag must
+        // not create a new local task that shadows its future changes.
+        if row.record.task.is_none()
+            && matches!(
+                plan,
+                Plan::Set {
+                    due: DateEdit::Keep | DateEdit::Clear,
+                    alarm: DateEdit::Keep | DateEdit::Clear,
+                }
+            )
+        {
+            continue;
+        }
         let old = Edit::task(row);
         let mut task = old.clone();
         plan.apply(&mut task, model::task(row).1, now, &zone)?;
