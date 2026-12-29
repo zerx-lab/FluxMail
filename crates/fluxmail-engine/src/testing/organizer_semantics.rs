@@ -472,6 +472,118 @@ fn organizer_team_filters_count_and_page_only_current_tasks_in_the_chosen_accoun
 }
 
 #[test]
+fn project_week_counts_each_message_once_before_paging_and_never_guesses_completion_time() {
+    use fluxmail_proto::OrganizerPage;
+
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let second = db
+        .insert_account(&NewAccount {
+            display_name: "Other".into(),
+            address: EmailAddress::parse("elsewhere@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let other = folder(&mut db, second, MailboxRole::Inbox);
+    let mut add = |folder, uid, date, due, project: &str, person: &str, status| {
+        let mut letter = mail(uid, "Progress", &[]);
+        letter.date = date;
+        let id = insert(&mut db, folder, letter);
+        db.set_message_record(
+            id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    project: project.into(),
+                    person: person.into(),
+                    due,
+                    ..task(status)
+                }),
+                other_tasks: vec![MailTask {
+                    project: "Plan_%".into(),
+                    person: "Jo".into(),
+                    due: Some(1200),
+                    ..task(TaskStatus::Done)
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        id
+    };
+    let start = add(inbox, 1, 1000, None, "Plan_%", "jo", TaskStatus::Waiting);
+    let due = add(inbox, 2, 920, Some(1000), "plan_%", "JO", TaskStatus::Done);
+    let both = add(inbox, 3, 1999, Some(1999), "Plan_%", "Jo", TaskStatus::Open);
+    let inherited = add(inbox, 4, 920, None, "Plan_%", "Jo", TaskStatus::Open);
+    add(inbox, 5, 2000, Some(2000), "Plan_%", "Jo", TaskStatus::Done);
+    add(inbox, 6, 999, Some(999), "Plan_%", "Jo", TaskStatus::Done);
+    add(
+        inbox,
+        7,
+        1200,
+        Some(1200),
+        "Plan_x",
+        "Jo",
+        TaskStatus::Waiting,
+    );
+    add(inbox, 8, 1500, None, "Plan_%", "Josh", TaskStatus::Waiting);
+    add(other, 1, 1500, Some(1500), "Plan_%", "Jo", TaskStatus::Open);
+    db.put_reply_reminder(&ReplyReminder {
+        message: inherited,
+        account: who,
+        due: 1500,
+        fired: false,
+    })
+    .unwrap();
+    let weekly = TaskFilter::Week {
+        start: 1000,
+        end: 2000,
+    };
+    let view = |filter, project: Option<&str>, person: Option<&str>| OrganizerView::TeamTasks {
+        filter,
+        project: project.map(str::to_owned),
+        person: person.map(str::to_owned),
+    };
+    let mut request = query(view(weekly, Some(" Plan_% "), Some(" jo ")));
+    assert_eq!(db.organizer(&request).unwrap(), OrganizerPage::default());
+    request.account = Some(who);
+    request.limit = 2;
+    let head = db.organizer(&request).unwrap();
+    assert_eq!((head.rows, head.messages), (4, 4));
+    let ids = |page: &OrganizerPage| {
+        page.items
+            .iter()
+            .map(|row| row.message.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&head), [both, start]);
+    request.after = Some(head.next.unwrap());
+    let tail = db.organizer(&request).unwrap();
+    assert_eq!(ids(&tail), [inherited, due]);
+    assert_eq!((tail.rows, tail.messages), (4, 4));
+    assert!(tail.next.is_none());
+    request.after = None;
+    request.view = view(weekly, Some("Plan_%"), None);
+    assert_eq!(db.organizer(&request).unwrap().rows, 5);
+    for invalid in [
+        OrganizerView::Tasks(weekly),
+        view(weekly, None, Some("Jo")),
+        view(weekly, Some("  "), None),
+        view(
+            TaskFilter::Week {
+                start: 1500,
+                end: 1500,
+            },
+            Some("Plan_%"),
+            None,
+        ),
+    ] {
+        request.view = invalid;
+        assert_eq!(db.organizer(&request).unwrap(), OrganizerPage::default());
+    }
+}
+
+#[test]
 fn selected_tasks_include_untracked_mail_and_existing_versions_in_one_account_before_paging() {
     let mut db = empty_storage();
     let who = account(&mut db);

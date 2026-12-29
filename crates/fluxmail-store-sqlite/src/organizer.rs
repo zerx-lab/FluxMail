@@ -492,6 +492,13 @@ fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
             values.push(at.into());
             format!("{TASK} IN ('open','waiting') AND {DUE} > ?")
         }
+        TaskFilter::Week { start, end } => {
+            values.extend([start, end, start, end].map(Value::from));
+            format!(
+                "json_extract(r.record,'$.task.status') IS NOT NULL
+                 AND ((m.date >= ? AND m.date < ?) OR ({DUE} >= ? AND {DUE} < ?))"
+            )
+        }
         TaskFilter::Undated => format!("{TASK} IN ('open','waiting') AND {DUE} IS NULL"),
         TaskFilter::Waiting => format!("{TASK} = 'waiting'"),
         TaskFilter::Deferred => "(m.set_aside = 1 OR m.snoozed_until IS NOT NULL)".to_owned(),
@@ -867,7 +874,10 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
             | TaskFilter::Waiting => {
                 format!("coalesce(-({DUE}),-9223372036854775807)")
             }
-            TaskFilter::Starred | TaskFilter::Undated | TaskFilter::Done => "m.date".to_owned(),
+            TaskFilter::Starred
+            | TaskFilter::Undated
+            | TaskFilter::Done
+            | TaskFilter::Week { .. } => "m.date".to_owned(),
         },
         _ => "m.date".to_owned(),
     };
@@ -910,6 +920,9 @@ pub(crate) fn page(
     db: &impl ConnectionTrait,
     request: &OrganizerQuery,
 ) -> Result<OrganizerPage, StorageError> {
+    if !request.task_week_is_scoped() {
+        return Ok(OrganizerPage::default());
+    }
     let (ranked, mut values) = ranked(request);
     let rest = if let Some(cursor) = request.after {
         values.extend([cursor.rank.into(), cursor.id.get().into()]);

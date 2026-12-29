@@ -150,6 +150,12 @@ fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
             (active && due? > after && due? <= through).then(|| order(due))
         }
         TaskFilter::DueAfter(at) => (active && due? > at).then(|| order(due)),
+        TaskFilter::Week { start, end } => {
+            let range = start..end;
+            (task.is_some()
+                && (range.contains(&m.date) || due.is_some_and(|at| range.contains(&at))))
+            .then_some(m.date)
+        }
         TaskFilter::Undated => (active && due.is_none()).then_some(m.date),
         TaskFilter::Waiting => (status == Some(TaskStatus::Waiting)).then(|| order(due)),
         TaskFilter::Deferred => {
@@ -202,6 +208,9 @@ pub(super) fn task_labels(
 }
 
 pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPage {
+    if !request.task_week_is_scoped() {
+        return OrganizerPage::default();
+    }
     let selected = if let OrganizerView::SelectedTasks(ids) = &request.view {
         if request.account.is_none()
             || ids.is_empty()

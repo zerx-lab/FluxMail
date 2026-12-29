@@ -277,6 +277,14 @@ pub enum TaskFilter {
     },
     /// Open or waiting, due strictly after the supplied second.
     DueAfter(i64),
+    /// Project report only. Match a primary task in any current status
+    /// whose message date or effective deadline is in [start, end). These
+    /// are local week boundaries expressed in Unix seconds, not completion
+    /// timestamps. Requires a TeamTasks view, one account and a named project.
+    Week {
+        start: i64,
+        end: i64,
+    },
     /// Open or waiting without a local, reply or server deadline.
     Undated,
     Waiting,
@@ -445,6 +453,26 @@ pub struct OrganizerQuery {
 }
 
 impl OrganizerQuery {
+    /// An incomplete project report must never become a cross-account
+    /// query or include another project's private notes.
+    pub fn task_week_is_scoped(&self) -> bool {
+        match &self.view {
+            OrganizerView::Tasks(TaskFilter::Week { .. }) => false,
+            OrganizerView::TeamTasks {
+                filter: TaskFilter::Week { start, end },
+                project,
+                ..
+            } => {
+                self.account.is_some()
+                    && start < end
+                    && project
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+            }
+            _ => true,
+        }
+    }
+
     pub fn selected_tasks(account: AccountId, messages: Vec<MessageId>) -> Self {
         Self {
             limit: u32::try_from(messages.len()).unwrap_or(u32::MAX),
