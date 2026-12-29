@@ -1154,23 +1154,29 @@ fn selected_mbox_can_leave_out_a_missing_original_after_confirmation() {
     wait_for_inbox(&mut app);
     select_both(&mut app);
     let target = dir.path().join("selection.mbox");
-    app.on_dialog(|dialog| {
-        assert_eq!(
-            dialog.title.as_deref(),
-            Some("Export selected messages (2)")
-        );
-        assert!(
-            dialog
-                .message
-                .as_deref()
-                .unwrap()
-                .contains("skip 1 missing")
-        );
-        DialogAnswer::Press("Export".to_owned())
-    });
+    app.answer_dialogs_myself();
     app.on_save_dialog(Some(target.clone())).unwrap();
     choose(&mut app, "Export selected messages");
     app.press("role:menuitem[Export local originals only…]")
+        .unwrap();
+    app.wait_until("export preview", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap();
+    assert_eq!(
+        review.title.as_deref(),
+        Some("Export selected messages (2)")
+    );
+    assert!(
+        review
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("skip 1 missing")
+    );
+    assert!(!target.exists());
+    app.answer_dialog(DialogAnswer::Press("Export".to_owned()))
         .unwrap();
     app.wait_for("Partial export · Saved 1 · Left out 1")
         .unwrap();
