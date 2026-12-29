@@ -1369,6 +1369,7 @@ mod tests {
                 "https://carddav.yandex.ru",
                 "https://yandex.ru",
             ),
+            ("gmx.com", "https://carddav.gmx.com", "https://gmx.com"),
             ("gmx.net", "https://carddav.gmx.net", "https://gmx.net"),
             ("web.de", "https://carddav.web.de", "https://web.de"),
             (
