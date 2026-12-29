@@ -1,6 +1,6 @@
-//! Moving private notes and receipts separately from the settings backup.
+//! Moving private notes, receipts and local actions separately from settings.
 
-use fluxmail_proto::{AccountId, RecordImport};
+use fluxmail_proto::{AccountId, RecordArchive, RecordImport, RecordStateCounts};
 use nsh_core::{file_dialog::FileFilter, prelude::*};
 
 use super::Picker;
@@ -76,11 +76,7 @@ async fn save(store: Store, account: AccountId, address: String) -> Result<(), M
     }
     if !ui::confirm_text(
         nsh_core::t!("data.records.export_title", address = address),
-        nsh_core::t!(
-            "data.records.export_detail",
-            written = archive.written,
-            skipped = archive.skipped
-        ),
+        export_text(&archive),
         "data.records.choose_save",
     )
     .await?
@@ -101,6 +97,27 @@ async fn save(store: Store, account: AccountId, address: String) -> Result<(), M
     Ok(())
 }
 
+pub(super) fn state_counts(counts: RecordStateCounts) -> String {
+    nsh_core::t!(
+        "data.records.state.counts",
+        aside = counts.set_aside,
+        snoozed = counts.snoozed,
+        replies = counts.reply_reminders
+    )
+}
+
+fn export_text(archive: &RecordArchive) -> String {
+    let detail = nsh_core::t!(
+        "data.records.export_detail",
+        written = archive.written,
+        skipped = archive.skipped
+    );
+    if archive.states == RecordStateCounts::default() {
+        return detail;
+    }
+    format!("{}\n{detail}", state_counts(archive.states))
+}
+
 fn preview_text(plan: &RecordImport) -> String {
     let review = nsh_core::t!(
         "data.records.preview",
@@ -114,7 +131,25 @@ fn preview_text(plan: &RecordImport) -> String {
         unmatched = plan.unmatched,
         expired = plan.expired_reminders
     );
-    format!("{review}\n{skipped}")
+    let mut lines = vec![review];
+    let counts = RecordStateCounts::of(plan.additions.iter().map(|a| a.state));
+    if counts != RecordStateCounts::default() {
+        lines.push(state_counts(counts));
+    }
+    lines.push(skipped);
+    if plan.answered > 0 {
+        lines.push(nsh_core::t!(
+            "data.records.state.answered",
+            count = plan.answered
+        ));
+    }
+    if plan.outside_sent > 0 {
+        lines.push(nsh_core::t!(
+            "data.records.state.outside_sent",
+            count = plan.outside_sent
+        ));
+    }
+    lines.join("\n")
 }
 
 async fn restore(store: Store) -> Result<(), Message> {

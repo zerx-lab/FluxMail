@@ -234,8 +234,14 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
         TransferOutcome::BackedUp { .. } => {
             lines.push(Rc::new(|| nsh_core::t!("data.backup.keep_safe")));
         }
-        TransferOutcome::RecordsSaved { skipped, .. } => {
+        TransferOutcome::RecordsSaved {
+            skipped, states, ..
+        } => {
             let skipped = *skipped;
+            let counts = *states;
+            if counts != Default::default() {
+                lines.push(Rc::new(move || super::records::state_counts(counts)));
+            }
             lines.push(Rc::new(move || {
                 nsh_core::t!("data.records.keep_safe", skipped = skipped)
             }));
@@ -244,9 +250,16 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             kept,
             unmatched,
             expired,
+            states,
+            answered,
+            outside_sent,
             ..
         } => {
             let (kept, unmatched, expired) = (*kept, *unmatched, *expired);
+            let counts = *states;
+            if counts != Default::default() {
+                lines.push(Rc::new(move || super::records::state_counts(counts)));
+            }
             lines.push(Rc::new(move || {
                 nsh_core::t!(
                     "data.records.skipped",
@@ -255,6 +268,18 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
                     expired = expired
                 )
             }));
+            if *answered > 0 {
+                let count = *answered;
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.records.state.answered", count = count)
+                }));
+            }
+            if *outside_sent > 0 {
+                let count = *outside_sent;
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.records.state.outside_sent", count = count)
+                }));
+            }
             if unmatched > 0 {
                 lines.push(Rc::new(|| nsh_core::t!("data.records.retry")));
             }

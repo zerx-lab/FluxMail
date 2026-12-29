@@ -20,8 +20,8 @@ use fluxmail_proto::{
     AccountId, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue, BackupReason,
     Bytes, Command, EmailAddress, ExportReport, FailureKind, ImportCheck, ImportReport,
     MailImportSource, Mailbox, MailboxId, MailboxRole, MessageId, Pop3MaildirInbox, Query,
-    RecordArchive, RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy,
-    ServerSettings,
+    RecordArchive, RecordImport, RecordStateCounts, Response, RestoreReport, RetentionAction,
+    RetentionPolicy, ServerSettings,
 };
 use nsh_core::{platform::Os, prelude::*};
 
@@ -92,6 +92,7 @@ pub(crate) enum TransferOutcome {
         path: PathBuf,
         written: u32,
         skipped: u32,
+        states: RecordStateCounts,
     },
     RecordsImported {
         tasks: usize,
@@ -99,6 +100,9 @@ pub(crate) enum TransferOutcome {
         kept: u32,
         unmatched: u32,
         expired: u32,
+        states: RecordStateCounts,
+        answered: u32,
+        outside_sent: u32,
     },
     Exported {
         path: PathBuf,
@@ -143,8 +147,16 @@ impl TransferOutcome {
             Self::RecordsImported {
                 tasks: 0,
                 expenses: 0,
+                states,
                 ..
-            } => nsh_core::t!("data.records.no_changes"),
+            } => {
+                let count = states.set_aside + states.snoozed + states.reply_reminders;
+                if count == 0 {
+                    nsh_core::t!("data.records.no_changes")
+                } else {
+                    nsh_core::t!("data.records.state.applied", count = count)
+                }
+            }
             Self::RecordsImported {
                 tasks, expenses, ..
             } => nsh_core::t!(
@@ -554,6 +566,7 @@ impl Store {
                     path,
                     written: archive.written,
                     skipped: archive.skipped,
+                    states: archive.states,
                 }))
             },
         );
@@ -588,6 +601,9 @@ impl Store {
                     kept: expected.kept,
                     unmatched: expected.unmatched,
                     expired: expected.expired_reminders,
+                    states: RecordStateCounts::of(expected.additions.iter().map(|a| a.state)),
+                    answered: expected.answered,
+                    outside_sent: expected.outside_sent,
                 };
                 if !expected.additions.is_empty() {
                     self.send(Command::ImportRecords { data, expected })

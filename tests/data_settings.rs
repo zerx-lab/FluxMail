@@ -1779,6 +1779,129 @@ fn private_records_move_to_another_device_only_after_preview_and_do_not_overwrit
 }
 
 #[test]
+fn state_only_transfer_reviews_actions_and_explains_which_reply_reminders_were_skipped() {
+    use fluxmail_proto::{Correspondent, ReplyReminder};
+
+    const DUE: i64 = 4_000_000_000;
+    let setup = |dir: &Path, exporting| {
+        let folders = seed(dir);
+        let mut db = storage(dir);
+        let owner = db
+            .mailbox(folders.receipts)
+            .unwrap()
+            .unwrap()
+            .mailbox
+            .account;
+        let sent = db
+            .create_local_mailbox(owner, vec!["Sent".to_owned()], MailboxRole::Sent)
+            .unwrap()
+            .mailbox
+            .id;
+        let item = |name: &str| NewMessage {
+            from: Some(Correspondent {
+                name: None,
+                address: ADA.to_owned(),
+            }),
+            links: ThreadLinks {
+                message_id: Some(format!("{name}@example.org")),
+                ..ThreadLinks::default()
+            },
+            ..message(name, true)
+        };
+        let insert = |db: &mut SqliteStorage, folder, mail| {
+            db.insert_messages(folder, vec![mail])
+                .unwrap()
+                .added
+                .remove(0)
+                .id
+        };
+        let held = insert(&mut db, folders.receipts, item("later"));
+        let waiting = insert(&mut db, sent, item("waiting"));
+        let answered = insert(&mut db, sent, item("answered"));
+        let filed = insert(
+            &mut db,
+            if exporting { sent } else { folders.receipts },
+            item("filed"),
+        );
+        if exporting {
+            db.set_aside(&[held], true).unwrap();
+            db.set_snoozed(&[held], Some(DUE)).unwrap();
+            for message in [waiting, answered, filed] {
+                db.put_reply_reminder(&ReplyReminder {
+                    message,
+                    account: owner,
+                    due: DUE,
+                    fired: false,
+                })
+                .unwrap();
+            }
+        } else {
+            let mut answer = item("reply");
+            answer.date += 100;
+            answer.from.as_mut().unwrap().address = "customer@example.org".to_owned();
+            answer.links.in_reply_to = vec!["answered@example.org".to_owned()];
+            answer.links.references = answer.links.in_reply_to.clone();
+            insert(&mut db, folders.receipts, answer);
+        }
+        (held, waiting)
+    };
+    let source = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    setup(source.path(), true);
+    let (held, waiting) = setup(target.path(), false);
+    let path = source.path().join("actions.json");
+    let mut app = open(source.path());
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.answer_dialogs_myself();
+    app.press(SAVE_RECORDS).unwrap();
+    app.press("role:menuitem[ada@example.org]").unwrap();
+    app.wait_until("review local actions", TIMEOUT, |s| s.dialogs().len() == 1)
+        .unwrap();
+    let message = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    assert!(message.contains("Set aside 1 · Snoozed 1 · Reply reminders 3"));
+    assert!(message.contains("unencrypted"));
+    app.answer_dialog(DialogAnswer::Press("Choose location".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Records exported · Messages included 4");
+    drop(app);
+
+    let mut app = open(target.path());
+    app.on_open_dialog(vec![path.clone()]).unwrap();
+    app.answer_dialogs_myself();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_until("review pending reminders", TIMEOUT, |s| {
+        s.dialogs().len() == 1
+    })
+    .unwrap();
+    let preview = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    let counts = "Set aside 1 · Snoozed 1 · Reply reminders 1";
+    assert!(preview.contains(counts));
+    assert!(preview.contains("Replies received · 1") && preview.contains("Outside Sent · 1"));
+    assert!(storage(target.path()).reply_reminders().unwrap().is_empty());
+    app.answer_dialog(DialogAnswer::Press("Add records".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Mail actions restored · 3");
+    wait_for(&mut app, counts);
+    let db = storage(target.path());
+    let current = db.summaries(&[held]).unwrap().remove(0);
+    assert!(current.set_aside && current.snoozed_until == Some(DUE));
+    assert_eq!(
+        db.reply_reminders().unwrap(),
+        [ReplyReminder {
+            message: waiting,
+            account: current.account,
+            due: DUE,
+            fired: false
+        }]
+    );
+    app.on_open_dialog(vec![path]).unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    wait_for(&mut app, "No records to add");
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert_eq!(db.reply_reminders().unwrap().len(), 1);
+}
+
+#[test]
 fn a_phone_imports_the_reviewed_records_even_after_releasing_the_temporary_copy() {
     let dir = tempdir().unwrap();
     let files = tempdir().unwrap();
