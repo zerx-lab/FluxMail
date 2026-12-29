@@ -163,6 +163,39 @@ pub struct ExportReport {
     pub bytes: u64,
 }
 
+/// Maximum number of originals checked on one explicit retry. Callers
+/// importing several files together share this budget across those files.
+pub const MAX_IMPORT_CHECKS: usize = 4096;
+
+/// A message without a Message-ID written before an import stopped. This
+/// only names a candidate. The engine checks the target and original bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportCheck {
+    /// Zero-based position in that import, counting skipped messages too.
+    pub position: u32,
+    pub mailbox: MailboxId,
+    pub message: MessageId,
+}
+
+/// Exactly one source which the user asked to retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum MailImportSource {
+    File {
+        mailbox: MailboxId,
+        format: MessageFormat,
+        data: Bytes,
+    },
+    Maildir {
+        mailbox: MailboxId,
+        path: String,
+    },
+    MaildirTree {
+        account: AccountId,
+        path: String,
+    },
+}
+
 /// What an import of mail did
 /// ([`Event::MailImported`](crate::Event::MailImported)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,14 +207,19 @@ pub struct ImportReport {
     /// Messages stored. They stay when the import then failed.
     pub stored: u32,
     /// Messages left out because their folder holds them, or the import
-    /// brought them before: the same Message-ID and the same content. A
-    /// message without a Message-ID is never left out.
+    /// brought them before: the same Message-ID and the same content.
+    /// Only an explicit retry can skip a message without a Message-ID,
+    /// when it still has the same original in the same folder.
     pub skipped: u32,
     /// Messages among the [`stored`](Self::stored) that may be in the folder
     /// twice now: it holds one with the same Message-ID, whose content could
     /// not be fetched from the server to compare.
     #[serde(default)]
     pub unconfirmed: u32,
+    /// On partial failure only, at most [`MAX_IMPORT_CHECKS`] local copies
+    /// from this source which a subsequent retry can check individually.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<ImportCheck>,
     /// Why the rest did not come in, when the import failed midway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
@@ -435,6 +473,11 @@ mod tests {
             stored: 20,
             skipped: 3,
             unconfirmed: 2,
+            checks: vec![ImportCheck {
+                position: 3,
+                mailbox: MailboxId::new(4),
+                message: MessageId::new(10),
+            }],
             failure: Some(Failure::new(crate::FailureKind::Unavailable, "disk")),
         });
         round_trip(&RestoreReport {

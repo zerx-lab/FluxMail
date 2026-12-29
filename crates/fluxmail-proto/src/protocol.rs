@@ -1994,6 +1994,13 @@ pub enum Command {
         account: AccountId,
         path: String,
     },
+    /// Re-read one partially imported source. Only the original positions
+    /// and local copies in its [`ImportReport`](crate::ImportReport) are
+    /// eligible for an additional byte-for-byte check without a Message-ID.
+    RetryMailImport {
+        source: crate::MailImportSource,
+        checks: Vec<crate::ImportCheck>,
+    },
     /// Restores the settings of a backup ([`Query::ExportBackup`]). Accounts
     /// are matched by address: one the engine lacks is made, with its server
     /// settings and no credentials; one it has keeps its server settings,
@@ -5412,6 +5419,17 @@ mod tests {
             account,
             path: "/tmp/ada".to_owned(),
         });
+        round_trip(&Command::RetryMailImport {
+            source: crate::MailImportSource::Maildir {
+                mailbox,
+                path: "/tmp/inbox".to_owned(),
+            },
+            checks: vec![crate::ImportCheck {
+                position: 2,
+                mailbox,
+                message: MessageId::new(10),
+            }],
+        });
         round_trip(&Command::RestoreBackup {
             data: Bytes(b"{}".to_vec()),
             secret_key_passphrase: None,
@@ -5456,6 +5474,7 @@ mod tests {
             stored: 2,
             skipped: 1,
             unconfirmed: 1,
+            checks: Vec::new(),
             failure: None,
         }));
         round_trip(&Event::NewMailSettingsChanged(NewMailSettings {

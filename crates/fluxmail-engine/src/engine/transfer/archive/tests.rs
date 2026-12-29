@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Command, Event, ExportReport,
-    ImportReport, MAX_ARCHIVE_SELECTION, MailboxRole, MessageFlags, MessageFormat, MessageId,
-    Pop3Retention, Pop3Settings, Query, Response, Screening, ServerSettings,
+    AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Command, Event,
+    ExportReport, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS, MailImportSource,
+    MailboxId, MailboxRole, MessageFlags, MessageFormat, MessageId, Pop3Retention, Pop3Settings,
+    Query, Response, Screening, ServerSettings,
 };
 
 use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread, import, pending_kinds};
@@ -67,10 +68,8 @@ fn imports(engine: &Engine, run: impl FnOnce()) -> Vec<ImportReport> {
         .collect()
 }
 
-#[test]
-fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_rest() {
-    let fx = Fixture::new();
-    let account = fx.account("ada@example.com").id;
+fn local_archive(fx: &Fixture, address: &str) -> (AccountId, MailboxId) {
+    let account = fx.account(address).id;
     let imap = imap_settings();
     fx.storage
         .clone()
@@ -93,6 +92,13 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
         .unwrap()
         .mailbox
         .id;
+    (account, mailbox)
+}
+
+#[test]
+fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_rest() {
+    let fx = Fixture::new();
+    let (account, mailbox) = local_archive(&fx, "ada@example.com");
     for index in 0..50 {
         fx.files.put(
             &format!("box/cur/{index:02}.M:2,S"),
@@ -135,6 +141,7 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
             stored: 30,
             skipped: 20,
             unconfirmed: 0,
+            checks: Vec::new(),
             failure: None,
         }]
     );
@@ -148,6 +155,95 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
     subjects.dedup();
     assert_eq!(subjects.len(), 50);
     assert_eq!(fx.storage.listing(mailbox).len(), 50);
+}
+
+#[test]
+fn a_retry_checks_the_exact_original_at_each_position_without_collapsing_equal_mail() {
+    let fx = Fixture::new();
+    let (account, mailbox) = local_archive(&fx, "ada@example.com");
+    let (_, other) = local_archive(&fx, "grace@example.com");
+    let moved = fx
+        .storage
+        .clone()
+        .create_local_mailbox(account, vec!["Moved".to_owned()], MailboxRole::Other)
+        .unwrap()
+        .mailbox
+        .id;
+    for index in 0..22 {
+        fx.files.put(&format!("box/cur/{index:02}"), PLAIN);
+    }
+    fx.files.put("box/cur/20", b"interrupted");
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let initial = imports(&engine, || {
+        engine
+            .execute(Command::ImportMaildir {
+                mailbox,
+                path: "box".to_owned(),
+            })
+            .unwrap();
+    });
+    let first = initial.first().unwrap();
+    assert_eq!((first.stored, first.checks.len()), (20, 20));
+    let retry = |mailbox, checks| Command::RetryMailImport {
+        source: MailImportSource::Maildir {
+            mailbox,
+            path: "box".to_owned(),
+        },
+        checks,
+    };
+    let check = *first.checks.first().unwrap();
+    assert!(
+        engine
+            .execute(retry(mailbox, vec![check; MAX_IMPORT_CHECKS + 1]))
+            .is_err()
+    );
+    assert!(engine.execute(retry(mailbox, vec![check, check])).is_err());
+    assert_eq!(fx.storage.listing(mailbox).len(), 20);
+
+    // Another attempt fails at the very same point. It must not duplicate
+    // the 20 identical originals or forget their evidence.
+    let again = imports(&engine, || {
+        engine
+            .execute(retry(mailbox, first.checks.clone()))
+            .unwrap();
+    });
+    let again = again.first().unwrap();
+    assert_eq!((again.stored, again.skipped), (0, 20));
+    assert_eq!(again.checks, first.checks);
+
+    fx.files.put("box/cur/20", PLAIN);
+    let mut storage = fx.storage.clone();
+    storage.delete_messages(&[check.message]).unwrap();
+    storage
+        .move_messages(&[first.checks.get(1).unwrap().message], moved, false)
+        .unwrap();
+    fx.files.put("box/cur/02", QUOTING);
+    let done = imports(&engine, || {
+        engine
+            .execute(retry(mailbox, again.checks.clone()))
+            .unwrap();
+    });
+    let done = done.first().unwrap();
+    assert_eq!((done.stored, done.skipped), (5, 17));
+    assert!(done.checks.is_empty() && done.failure.is_none());
+    assert_eq!(storage.listing(mailbox).len(), 23);
+    assert_eq!(storage.listing(moved).len(), 1);
+
+    // Another account has none of these copies. Even fabricated checks
+    // with its mailbox id cannot cause an omission.
+    let foreign = first
+        .checks
+        .iter()
+        .map(|check| fluxmail_proto::ImportCheck {
+            mailbox: other,
+            ..*check
+        })
+        .collect();
+    let imported = imports(&engine, || {
+        engine.execute(retry(other, foreign)).unwrap();
+    });
+    assert_eq!(imported.first().unwrap().stored, 22);
+    assert_eq!(storage.listing(other).len(), 22);
 }
 
 #[test]

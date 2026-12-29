@@ -1638,6 +1638,7 @@
   "data.import.uploads": "这些邮件会在下次同步时上传到邮件服务器。",
   "data.import.stays": "这些邮件只保存在这台设备上。",
   "data.import.retry.files": "重试失败的文件",
+  "data.import.resume.checked": "重试时会核对本次导入中最多 %{limit} 封没有 Message-ID 的邮件原件。顺序有变、原件已修改或缺失，以及超出核对上限的邮件仍有可能重复导入。",
   "data.import.retry.maildir": "重试导入 Maildir",
   "data.import.retry.folder": "重试仍会导入到 %{address} 的“%{folder}”，不受下方选择影响。",
   "data.import.retry.account": "重试仍会将 Maildir 目录树导入到 %{address}。",

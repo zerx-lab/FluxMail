@@ -348,8 +348,16 @@ impl Engine {
         mailbox: MailboxId,
         path: &str,
     ) -> Result<(), Error> {
+        self.import_maildir_with(mailbox, path, Tally::default())
+    }
+
+    pub(super) fn import_maildir_with(
+        &self,
+        mailbox: MailboxId,
+        path: &str,
+        mut tally: Tally,
+    ) -> Result<(), Error> {
         let account = import_target(&*self.shared.lock()?, mailbox)?.0;
-        let mut tally = Tally::default();
         let done = self.store_maildir(mailbox, path, &mut tally);
         self.conclude_import(account, Some(mailbox), tally, done)
     }
@@ -392,7 +400,15 @@ impl Engine {
         account: AccountId,
         path: &str,
     ) -> Result<(), Error> {
-        let mut tally = Tally::default();
+        self.import_maildir_tree_with(account, path, Tally::default())
+    }
+
+    pub(super) fn import_maildir_tree_with(
+        &self,
+        account: AccountId,
+        path: &str,
+        mut tally: Tally,
+    ) -> Result<(), Error> {
         let done = self.store_maildir_tree(account, path, &mut tally);
         self.conclude_import(account, None, tally, done)
     }

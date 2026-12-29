@@ -6,6 +6,7 @@
 //! engine has no way to stop a transfer once it runs, so none is offered.
 
 mod files;
+mod retry;
 
 use std::{
     collections::HashSet,
@@ -16,14 +17,15 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue, Bytes,
-    Command, EmailAddress, ExportReport, FailureKind, ImportReport, Mailbox, MailboxId,
-    MailboxRole, MessageId, Query, RecordArchive, RecordImport, Response, RestoreReport,
-    RetentionAction, RetentionPolicy, ServerSettings,
+    Command, EmailAddress, ExportReport, FailureKind, ImportCheck, ImportReport, MailImportSource,
+    Mailbox, MailboxId, MailboxRole, MessageId, Query, RecordArchive, RecordImport, Response,
+    RestoreReport, RetentionAction, RetentionPolicy, ServerSettings,
 };
 use nsh_core::{platform::Os, prelude::*};
 
 use super::{Message, Store, describe, message};
 use crate::{mail_security::sanitize_filename, picked_file::PickedFile};
+use retry::{BatchChecks, WaitingImport};
 
 pub(crate) use files::{BackupFile, write_file, write_private};
 pub(crate) use fluxmail_proto::ArchiveFilter as ExportFilter;
@@ -249,6 +251,7 @@ pub(crate) struct ImportRetry {
     source: ImportSource<PathBuf>,
     account: AccountId,
     address: EmailAddress,
+    checks: BatchChecks,
 }
 
 impl ImportRetry {
@@ -281,6 +284,10 @@ impl ImportRetry {
     pub(crate) fn is_maildir(&self) -> bool {
         !matches!(self.source, ImportSource::Files { .. })
     }
+
+    pub(crate) fn has_checks(&self) -> bool {
+        !self.checks.is_empty()
+    }
 }
 
 /// The store's transfer state.
@@ -292,7 +299,7 @@ pub(super) struct Transfers {
     /// Pages that show transfers; without one a notification tells the end.
     pages: Stored<usize>,
     /// Where the running import waits for what it did.
-    imported: Stored<Option<async_channel::Sender<ImportReport>>>,
+    imported: Stored<Option<WaitingImport>>,
     policies: Signal<Option<Vec<RetentionPolicy>>>,
     /// Counts the engine's policy events: an answer asked for before one is
     /// older than it.
@@ -732,6 +739,10 @@ impl Store {
     /// Imports mail. Keep a desktop retry only for the files which did not
     /// finish, including their original target. Never retain the mail bytes.
     pub(crate) fn import_mail(self, source: ImportSource, name: SharedString) {
+        self.import_with_checks(source, name, BatchChecks::default());
+    }
+
+    fn import_with_checks(self, source: ImportSource, name: SharedString, mut checks: BatchChecks) {
         let account = match &source {
             ImportSource::Files { mailbox, .. } | ImportSource::Maildir { mailbox, .. } => {
                 self.account_of(*mailbox)
@@ -758,7 +769,10 @@ impl Store {
                         if !seen.insert(path.clone()) {
                             continue;
                         }
-                        let result = self.import_file(id, file, mailbox).await;
+                        let mut result = self
+                            .import_file(id, file, mailbox, checks.for_path(&path))
+                            .await;
+                        checks.observe(&path, &mut result);
                         let name = file_name(&path);
                         if !result.as_ref().is_ok_and(|report| report.failure.is_none()) {
                             failed.push(path);
@@ -774,11 +788,16 @@ impl Store {
                     )
                 }
                 ImportSource::Maildir { path, mailbox } => {
-                    let result = self
-                        .import_directory(id, &path, files::count_maildir, |path| {
-                            Command::ImportMaildir { mailbox, path }
-                        })
+                    let mut result = self
+                        .import_directory(
+                            id,
+                            &path,
+                            checks.for_path(&path),
+                            files::count_maildir,
+                            |path| MailImportSource::Maildir { mailbox, path },
+                        )
                         .await;
+                    checks.observe(&path, &mut result);
                     let name = file_name(&path);
                     (
                         ImportSource::Maildir { path, mailbox },
@@ -786,11 +805,16 @@ impl Store {
                     )
                 }
                 ImportSource::MaildirTree { path, account } => {
-                    let result = self
-                        .import_directory(id, &path, files::count_maildir_tree, |path| {
-                            Command::ImportMaildirTree { account, path }
-                        })
+                    let mut result = self
+                        .import_directory(
+                            id,
+                            &path,
+                            checks.for_path(&path),
+                            files::count_maildir_tree,
+                            |path| MailImportSource::MaildirTree { account, path },
+                        )
                         .await;
+                    checks.observe(&path, &mut result);
                     let name = file_name(&path);
                     (
                         ImportSource::MaildirTree { path, account },
@@ -829,6 +853,7 @@ impl Store {
                         account,
                         address,
                         source: retry,
+                        checks,
                     });
             Ok(Some(TransferOutcome::Imported {
                 messages,
@@ -871,39 +896,22 @@ impl Store {
                 ImportSource::MaildirTree { path, account }
             }
         };
-        self.import_mail(source, name.into());
+        self.import_with_checks(source, name.into(), retry.checks.clone());
     }
 
     async fn import_directory(
         self,
         id: u64,
         path: &Path,
+        checks: Vec<ImportCheck>,
         count: fn(&Path) -> Result<u32, Message>,
-        command: impl FnOnce(String) -> Command,
+        source: impl FnOnce(String) -> MailImportSource,
     ) -> Result<ImportReport, Message> {
         let text = path_text(path)?;
         let path = path.to_owned();
         let found = disk(move || count(&path)).await?;
         self.update_transfer(id, |progress| progress.messages = Some(found));
-        self.import(command(text)).await
-    }
-
-    /// Runs an import command and waits for its one report, which comes as an
-    /// event and may be handled after the answer.
-    async fn import(self, command: Command) -> Result<ImportReport, Message> {
-        let (sender, report) = async_channel::bounded(1);
-        self.transfers
-            .imported
-            .with(|waiting| *waiting = Some(sender));
-        self.send(command).await?;
-        report.recv().await.map_err(|_| unexpected())
-    }
-
-    pub(super) fn mail_imported(self, report: ImportReport) {
-        if let Some(waiting) = self.transfers.imported.with(Option::take) {
-            // An import that no longer waits needs no report.
-            waiting.try_send(report).ok();
-        }
+        self.import(source(text), checks).await
     }
 
     async fn import_file(
@@ -911,16 +919,20 @@ impl Store {
         id: u64,
         file: PickedFile,
         mailbox: MailboxId,
+        checks: Vec<ImportCheck>,
     ) -> Result<ImportReport, Message> {
         let file = file.read(files::read_mail).await??;
         self.update_transfer(id, |progress| {
             progress.messages = Some(progress.messages.unwrap_or(0).saturating_add(file.messages));
         });
-        self.import(Command::ImportMessages {
-            mailbox,
-            format: file.format,
-            data: file.data,
-        })
+        self.import(
+            MailImportSource::File {
+                mailbox,
+                format: file.format,
+                data: file.data,
+            },
+            checks,
+        )
         .await
     }
 

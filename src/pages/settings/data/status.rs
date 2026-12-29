@@ -304,7 +304,14 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
                     })
                 }));
             }
-            if failed.iter().any(|file| file.stored > 0)
+            if retry.as_ref().is_some_and(|retry| retry.has_checks()) {
+                lines.push(Rc::new(|| {
+                    nsh_core::t!(
+                        "data.import.resume.checked",
+                        limit = fluxmail_proto::MAX_IMPORT_CHECKS
+                    )
+                }));
+            } else if failed.iter().any(|file| file.stored > 0)
                 || (retry.is_none() && stored > 0 && !failed.is_empty())
             {
                 lines.push(Rc::new(|| nsh_core::t!("data.import.again")));

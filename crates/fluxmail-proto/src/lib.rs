@@ -172,8 +172,9 @@ pub use tag::{Tag, TagId, is_keyword_atom};
 pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
-    BackupItem, BackupReason, ExportReport, ImportReport, MAX_ARCHIVE_SELECTION, MailboxNotify,
-    NewMailSettings, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    BackupItem, BackupReason, ExportReport, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION,
+    MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, RestoreReport,
+    RestoredAccount, RestoredAccountOutcome,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

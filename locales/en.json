@@ -1489,6 +1489,7 @@
   "data.import.uploads": "They’re uploaded to the mail server at the next sync.",
   "data.import.stays": "They’re kept on this device only.",
   "data.import.retry.files": "Retry failed files",
+  "data.import.resume.checked": "Retry checks up to %{limit} originals without a Message-ID from this import. Reordered, changed or missing originals and messages beyond that limit may be imported twice.",
   "data.import.retry.maildir": "Retry Maildir",
   "data.import.retry.folder": "Retry imports into %{folder} in %{address}, even if you select another folder.",
   "data.import.retry.account": "Retry imports the Maildir tree into %{address}.",

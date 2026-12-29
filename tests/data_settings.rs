@@ -947,6 +947,41 @@ fn an_import_that_fails_midway_says_what_stayed_and_a_retry_adds_the_rest() {
 }
 
 #[test]
+fn retry_after_another_failure_keeps_no_id_copies_without_adding_them_again() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let new = files.path().join("new");
+    fs::create_dir(&new).unwrap();
+    let same = "Subject: Repeated\n\nSame original.\n";
+    for index in 0..20 {
+        write(&new, &format!("{index:02}"), same);
+    }
+    write(&new, "20", "Interrupted");
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Trash");
+    app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
+    app.press(IMPORT_MAILDIR).unwrap();
+    let partial = "Messages imported: 20. The rest failed";
+    wait_for(&mut app, partial);
+    assert!(announced(&app, partial).contains("without a Message-ID"));
+    assert_eq!(subjects(dir.path(), folders.trash).len(), 20);
+
+    write(&new, "00", "Interrupted sooner");
+    app.press(RETRY_MAILDIR).unwrap();
+    wait_for(&mut app, "Couldn’t import mail");
+    write(&new, "00", same);
+    write(&new, "20", same);
+    app.press(RETRY_MAILDIR).unwrap();
+    wait_for(&mut app, "Import finished. Messages: 1");
+    wait_for(
+        &mut app,
+        "Messages skipped because the folder has them already: 20",
+    );
+    assert_eq!(subjects(dir.path(), folders.trash), vec!["Repeated"; 21]);
+    assert!(!app.screen().matches(RETRY_MAILDIR).unwrap());
+}
+
+#[test]
 fn an_import_says_how_many_messages_it_could_not_compare() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());

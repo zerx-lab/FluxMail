@@ -855,6 +855,7 @@ impl Engine {
             Command::ImportMaildirTree { account, path } => {
                 self.import_maildir_tree(account, &path)
             }
+            Command::RetryMailImport { source, checks } => self.retry_mail_import(source, checks),
             Command::RestoreBackup {
                 data,
                 secret_key_passphrase,
