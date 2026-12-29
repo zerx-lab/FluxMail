@@ -42,6 +42,7 @@ mod network;
 #[cfg(test)]
 mod notification_tests;
 mod notifications;
+mod organizer;
 mod preferences;
 mod reader_actions;
 #[cfg(test)]
@@ -923,7 +924,21 @@ impl Store {
                 self.reply_reminders.set(reminders);
                 self.mail_changed();
             }),
-            Event::FollowUpNeeded { .. } => self.mail_changed(),
+            Event::FollowUpNeeded { .. } | Event::MessageRecordChanged { .. } => {
+                self.mail_changed()
+            }
+            Event::TaskReminder {
+                message,
+                subject,
+                at,
+            } => {
+                self.mail_changed();
+                self.task_reminder(message, subject, at);
+            }
+            Event::AttachmentCacheCleared { .. } => {
+                self.invalidate_attachment_results();
+                self.mail_changed();
+            }
             Event::AttachmentIndexChanged
             | Event::AttachmentUsageChanged
             | Event::AttachmentChanged { .. } => match event.attachment_change() {

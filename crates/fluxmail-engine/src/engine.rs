@@ -28,6 +28,7 @@ mod marks;
 pub(crate) mod moves;
 mod network;
 pub(crate) mod notify;
+mod organizer;
 pub(crate) mod outgoing;
 mod outlook;
 mod place;
@@ -461,6 +462,14 @@ impl Engine {
                     .lock()?
                     .sender_groups(scope, by, before, limit)?,
             )),
+            Query::Organizer(request) => self.organizer(request).map(Response::Organizer),
+            Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
+            Query::LocalMailCoverage(scope) => Ok(Response::LocalMailCoverage(
+                self.shared.lock()?.local_mail_coverage(scope)?,
+            )),
+            Query::AttachmentCache => Ok(Response::AttachmentCache(
+                self.shared.lock()?.attachment_cache()?,
+            )),
             Query::ScopePage(request) => self.scope_page(&request).map(Response::ScopePage),
             Query::SenderCopies(request) => {
                 self.sender_copies(&request).map(Response::SenderCopies)
@@ -633,6 +642,12 @@ impl Engine {
             } => self.set_quota(account, root, limits),
             Command::SetJunkFilter { account, enabled } => self.set_junk_filter(account, enabled),
             Command::Snooze { messages, until } => self.snooze(messages, until),
+            Command::SetMessageRecord {
+                message,
+                expected,
+                record,
+            } => self.set_message_record(message, &expected, &record),
+            Command::ClearAttachmentCache => self.clear_attachment_cache(),
             Command::SetPinned { messages, pinned } => self.set_pinned(messages, pinned),
             Command::SetAside { messages, aside } => self.set_aside(messages, aside),
             Command::MuteThreads { threads, muted } => self.mute_threads(threads, muted),

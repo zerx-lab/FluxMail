@@ -200,6 +200,20 @@ async fn removal_consequence(store: Store, account: &Account) -> Result<String, 
     if losses.signing_keys {
         lines.push(nsh_core::t!("accounts.list.remove_signing_keys"));
     }
+    let local = losses.local;
+    if local.tasks > 0 || local.expenses > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_records",
+            tasks = local.tasks,
+            expenses = local.expenses
+        ));
+    }
+    if local.offline_files > 0 {
+        lines.push(nsh_core::t!(
+            "accounts.list.remove_offline",
+            count = local.offline_files
+        ));
+    }
     Ok(lines.join("\n"))
 }
 

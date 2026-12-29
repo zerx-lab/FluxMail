@@ -389,3 +389,6 @@ fn screening_counts_only_in_an_inbox_and_returns_with_the_message() {
     let again = insert(&mut storage, inbox, mail(9, "b", &[]));
     assert_eq!(row(&storage, again).screening, Screening::Blocked);
 }
+
+#[path = "organizer_semantics.rs"]
+mod organizer;

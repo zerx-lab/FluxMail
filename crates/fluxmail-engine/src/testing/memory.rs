@@ -2,6 +2,7 @@
 //! keeps the semantics of the SQLite implementation, by plain scans.
 
 mod attachments;
+mod organizer;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
@@ -223,6 +224,7 @@ impl StorageData {
 }
 
 struct StoredMessage {
+    record: fluxmail_proto::MessageRecord,
     summary: MessageSummary,
     /// The screening as stored; the summary only has it in an inbox.
     screening: Screening,
@@ -601,6 +603,18 @@ impl StorageData {
         removed
     }
 
+    fn relink_local_events(&mut self, id: MessageId, next: Option<MessageId>) {
+        for event in &mut self.calendar_events {
+            if event.message == Some(id)
+                && self.calendars.iter().any(|calendar| {
+                    calendar.id == event.calendar && calendar.kind == CalendarKind::Local
+                })
+            {
+                event.message = next;
+            }
+        }
+    }
+
     /// Deletes the messages one by one. The marks of one are kept unless
     /// another copy of it carries them all.
     fn drop_messages(&mut self, ids: &[MessageId]) {
@@ -614,6 +628,7 @@ impl StorageData {
                 continue;
             };
             let old = self.messages.remove(at);
+            self.relink_local_events(id, None);
             self.forget_usage(id);
             let marks = old.marks();
             let Some(name) = old.name().filter(|_| marks != Marks::default()) else {
@@ -728,7 +743,14 @@ impl StorageData {
             marked.insert(holder);
             self.mute_joined(&[holder], marked);
         }
+        if let Some(record) = self.location(id).map(|(m, _)| m.record.clone())
+            && let Some(destination) = self.message_mut(holder)
+        {
+            destination.record.task = destination.record.task.take().or(record.task);
+            destination.record.expense = destination.record.expense.take().or(record.expense);
+        }
         self.hand_over_files(id, holder);
+        self.relink_local_events(id, Some(holder));
         self.drop_messages(&[id]);
     }
 
@@ -2298,6 +2320,7 @@ impl Storage for MemoryStorage {
             };
             let generation = data.catalog.changed();
             data.messages.push(StoredMessage {
+                record: Default::default(),
                 generation,
                 token: generation,
                 indexed: None,
@@ -3305,6 +3328,7 @@ impl Storage for MemoryStorage {
                 data.ascending_uid(to)?
             };
             let mut copy = StoredMessage {
+                record: Default::default(),
                 summary: source.summary.clone(),
                 screening: Screening::Clear,
                 uid,
@@ -4035,6 +4059,94 @@ impl Storage for MemoryStorage {
                     .map(|excerpt| (*id, excerpt))
             })
             .collect())
+    }
+
+    fn organizer(
+        &self,
+        request: &fluxmail_proto::OrganizerQuery,
+    ) -> Result<fluxmail_proto::OrganizerPage, StorageError> {
+        Ok(organizer::page(&locked(&self.0), request))
+    }
+
+    fn local_mail_coverage(
+        &self,
+        scope: SearchScope,
+    ) -> Result<fluxmail_proto::LocalMailCoverage, StorageError> {
+        let data = locked(&self.0);
+        let mut snapshot = fluxmail_proto::LocalMailCoverage::default();
+        for folder in &data.mailboxes {
+            let folder = &folder.mailbox;
+            if !match scope {
+                SearchScope::All => true,
+                SearchScope::Account(id) => folder.account == id,
+                SearchScope::Mailbox(id) => folder.id == id,
+                SearchScope::Role(role) => folder.role == role,
+            } {
+                continue;
+            }
+            snapshot.incomplete_folders += u64::from(folder.has_older);
+            for row in data
+                .messages
+                .iter()
+                .filter(|m| m.summary.mailbox == folder.id)
+            {
+                snapshot.messages += 1;
+                snapshot.indexed += u64::from(row.text.is_some());
+                snapshot.originals += u64::from(row.raw.is_some());
+                snapshot.tasks += u64::from(row.record.task.is_some());
+                snapshot.expenses += u64::from(row.record.expense.is_some());
+                snapshot.offline_files +=
+                    u64::try_from(row.parts.iter().filter(|p| p.retained).count())
+                        .map_err(StorageError::backend)?;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn next_task_reminder(&self) -> Result<Option<(MessageId, i64)>, StorageError> {
+        Ok(locked(&self.0)
+            .messages
+            .iter()
+            .filter_map(|row| Some((row.summary.id, row.record.task.as_ref()?.remind_at?)))
+            .min_by_key(|(id, at)| (*at, *id)))
+    }
+
+    fn message_record(
+        &self,
+        id: MessageId,
+    ) -> Result<Option<fluxmail_proto::MessageRecord>, StorageError> {
+        Ok(locked(&self.0)
+            .messages
+            .iter()
+            .find(|m| m.summary.id == id)
+            .map(|m| m.record.clone()))
+    }
+
+    fn set_message_record(
+        &mut self,
+        id: MessageId,
+        record: &fluxmail_proto::MessageRecord,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(row) = data.message_mut(id) else {
+            return Ok(false);
+        };
+        row.record = record.clone();
+        Ok(true)
+    }
+
+    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
+        let data = locked(&self.0);
+        let mut cache = fluxmail_proto::AttachmentCache::default();
+        for part in data.messages.iter().flat_map(|m| &m.parts) {
+            let bytes = u64::try_from(part.data.len()).map_err(StorageError::backend)?;
+            if part.retained {
+                cache.pinned += bytes;
+            } else {
+                cache.evictable += bytes;
+            }
+        }
+        Ok(cache)
     }
 
     fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {

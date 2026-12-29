@@ -222,6 +222,10 @@ pub enum Error {
     /// cursor no search gave, or a name that is empty or too long.
     #[error("{0}")]
     InvalidSearch(String),
+    #[error("{0}")]
+    InvalidRecord(String),
+    #[error("the local message record changed while it was being edited")]
+    RecordChanged,
     #[error("the destination calendar changed after preview")]
     CalendarChanged,
     /// A keyserver or key publication that cannot be done as given.
@@ -296,6 +300,7 @@ impl From<Error> for Failure {
             | Error::TagExists(_)
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)
+            | Error::RecordChanged
             | Error::CalendarChanged
             | Error::ContactSyncConflict
             | Error::MailboxExists(_) => FailureKind::Conflict,
@@ -358,6 +363,7 @@ impl From<Error> for Failure {
             | Error::InvalidQuota(_)
             | Error::InvalidDirectory(_)
             | Error::InvalidContact(_)
+            | Error::InvalidRecord(_)
             | Error::InvalidSearch(_)
             | Error::InvalidTag(_)
             | Error::InvalidKeyserver(_)

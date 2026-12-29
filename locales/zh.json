@@ -1,5 +1,10 @@
 {
   "app.name": "FluxMail",
+  "accounts.list.remove_records": "此设备上的待办记录（%{tasks}）和票据记录（%{expenses}）会一同删除，重新登录无法恢复。",
+  "accounts.list.remove_offline": "离线保留的附件（%{count}）也会从此设备移除。",
+  "organizer.task.alarm": "待办提醒",
+  "organizer.task.alarm_at": "提醒于 %{time}",
+  "organizer.task.due_now": "你有一封邮件需要跟进。",
   "compose.review.title": "确认使用 %{address} 发送？",
   "compose.review.subject": "邮件没有主题。",
   "compose.review.account": "发件账户和原邮件所在的账户不同。",

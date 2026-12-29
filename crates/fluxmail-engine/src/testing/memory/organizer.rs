@@ -1,0 +1,245 @@
+//! The organizer's test storage scans summaries instead of using SQL.
+
+use super::{StorageData, StoredMessage};
+use fluxmail_proto::{
+    CleanupFilter, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord, OrganizerCursor,
+    OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, Screening,
+    TaskFilter, TaskStatus, sender_key,
+};
+use std::collections::HashMap;
+
+fn has_term(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    RECEIPT_TERMS.iter().any(|term| text.contains(term))
+}
+
+fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
+    let m = &row.message;
+    let task = row.record.task.as_ref();
+    let reminder = row.reminder.as_ref();
+    let follow = m.follow_up.as_ref();
+    let due = task
+        .and_then(|t| t.due)
+        .or_else(|| reminder.map(|r| r.due))
+        .or_else(|| follow.and_then(|f| f.due));
+    let status = task
+        .map(|t| t.status)
+        .or_else(|| {
+            reminder.map(|r| {
+                if r.fired {
+                    TaskStatus::Open
+                } else {
+                    TaskStatus::Waiting
+                }
+            })
+        })
+        .or_else(|| {
+            follow.and_then(|f| {
+                if f.completed.is_some() {
+                    Some(TaskStatus::Done)
+                } else {
+                    f.due.map(|_| TaskStatus::Open)
+                }
+            })
+        });
+    let active = matches!(status, Some(TaskStatus::Open | TaskStatus::Waiting));
+    let order = |at: Option<i64>| at.map_or(-i64::MAX, i64::saturating_neg);
+    match filter {
+        TaskFilter::Active => active.then(|| order(due)),
+        TaskFilter::DueBy(end) => (active && due? <= end).then(|| order(due)),
+        TaskFilter::Waiting => (status == Some(TaskStatus::Waiting)).then(|| order(due)),
+        TaskFilter::Deferred => {
+            (m.set_aside || m.snoozed_until.is_some()).then(|| order(m.snoozed_until))
+        }
+        TaskFilter::Starred => m.flags.flagged.then_some(m.date),
+        TaskFilter::Done => (status == Some(TaskStatus::Done)).then_some(m.date),
+    }
+}
+
+pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPage {
+    let mut rows = Vec::new();
+    let mut grouped = HashMap::new();
+    let eligible = |m: &StoredMessage| {
+        !m.summary.flags.draft
+            && !matches!(
+                data.role_of(m),
+                Some(MailboxRole::Junk | MailboxRole::Trash | MailboxRole::Drafts)
+            )
+    };
+    let term = request.text.to_ascii_lowercase();
+    for stored in data.messages.iter().filter(|m| eligible(m)) {
+        let m = &stored.summary;
+        if request.account.is_some_and(|account| account != m.account) {
+            continue;
+        }
+        if request
+            .dated
+            .is_some_and(|(start, end)| !(start..end).contains(&m.date))
+        {
+            continue;
+        }
+        let role = data.role_of(stored);
+        let subscription = m.list_id.is_some() || m.unsubscribe_hint.is_some();
+        let sender = m
+            .from
+            .as_ref()
+            .map(|p| sender_key(&p.address))
+            .unwrap_or_default();
+        let list = sender_key(m.list_id.as_deref().unwrap_or_default());
+        let files = || {
+            stored
+                .indexed
+                .iter()
+                .flat_map(|l| &l.files)
+                .filter_map(|f| f.name.as_deref())
+        };
+        if !(term.is_empty()
+            || sender.contains(&term)
+            || list.contains(&term)
+            || (!matches!(request.view, OrganizerView::Subscriptions)
+                && (m.subject.to_ascii_lowercase().contains(&term)
+                    || serde_json::to_string(&stored.record)
+                        .unwrap()
+                        .to_ascii_lowercase()
+                        .contains(&term)
+                    || files().any(|name| name.to_ascii_lowercase().contains(&term)))))
+        {
+            continue;
+        }
+        let preferred = data.listed_matching_copy(stored, eligible);
+        let mut row = OrganizerItem {
+            message: m.clone(),
+            record: stored.record.clone(),
+            reminder: data.reminders.iter().find(|r| r.message == m.id).cloned(),
+            count: 1,
+            unread: u32::from(!m.flags.seen),
+            bytes: u64::from(m.size),
+            unknown_sizes: u32::from(m.size == 0),
+            file: None,
+        };
+        let key = match &request.view {
+            OrganizerView::Subscriptions | OrganizerView::Subscription { .. } => {
+                if !preferred
+                    || !subscription
+                    || sender.is_empty()
+                    || role == Some(MailboxRole::Sent)
+                {
+                    continue;
+                }
+                if let OrganizerView::Subscription {
+                    account,
+                    sender: wanted,
+                    list: name,
+                } = &request.view
+                {
+                    if (*account, wanted, name) != (m.account, &sender, &list) {
+                        continue;
+                    }
+                } else {
+                    let group = grouped
+                        .entry((m.account, sender, list))
+                        .or_insert_with(|| row.clone());
+                    if group.message.id != row.message.id {
+                        if (m.date, m.id) > (group.message.date, group.message.id) {
+                            std::mem::swap(group, &mut row);
+                        }
+                        group.count += row.count;
+                        group.unread += row.unread;
+                        group.bytes += row.bytes;
+                        group.unknown_sizes += row.unknown_sizes;
+                    }
+                    continue;
+                }
+                m.date
+            }
+            OrganizerView::Cleanup(filter) => {
+                if !preferred
+                    || !m.flags.seen
+                    || m.flags.flagged
+                    || m.pinned
+                    || m.set_aside
+                    || stored.pending
+                    || m.snoozed_until.is_some()
+                    || m.screening != Screening::Clear
+                    || !m.tags.is_empty()
+                    || stored.record != MessageRecord::default()
+                    || row.reminder.is_some()
+                    || data
+                        .calendar_events
+                        .iter()
+                        .any(|event| event.message == Some(m.id))
+                    || m.follow_up.as_ref().and_then(|f| f.due).is_some()
+                    || matches!(role, Some(MailboxRole::Sent | MailboxRole::All))
+                    || stored.parts.iter().any(|p| p.retained)
+                {
+                    continue;
+                }
+                let matches = match filter {
+                    CleanupFilter::Largest => true,
+                    CleanupFilter::AtLeast(min) => m.size >= *min,
+                    CleanupFilter::Before(at) => m.date.max(m.returned_at.unwrap_or(m.date)) < *at,
+                    CleanupFilter::WithFiles => m.has_attachments == Some(true),
+                    CleanupFilter::Subscriptions => subscription,
+                };
+                if !matches {
+                    continue;
+                }
+                i64::from(m.size)
+            }
+            OrganizerView::Expenses(filter) => {
+                row.file = files().find(|f| has_term(f)).map(ToOwned::to_owned);
+                let status = row.record.expense.as_ref().map(|e| e.status);
+                let candidate = preferred && (has_term(&m.subject) || row.file.is_some());
+                let matches = match filter {
+                    ExpenseFilter::All => status.map_or(candidate, |s| s != ExpenseStatus::Ignored),
+                    ExpenseFilter::Unreviewed => status.is_none() && candidate,
+                    ExpenseFilter::Status(wanted) => status == Some(*wanted),
+                };
+                if !matches {
+                    continue;
+                }
+                m.date
+            }
+            OrganizerView::Tasks(filter) => {
+                let Some(key) = rank(&row, *filter) else {
+                    continue;
+                };
+                key
+            }
+        };
+        rows.push(((key, m.id), row));
+    }
+    rows.extend(
+        grouped
+            .into_values()
+            .map(|row| ((row.message.date, row.message.id), row)),
+    );
+    rows.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    let mut page = OrganizerPage::default();
+    let mut more = false;
+    for (key, row) in rows {
+        page.rows += 1;
+        page.messages += row.count;
+        page.bytes += row.bytes;
+        page.unknown_sizes += row.unknown_sizes;
+        if request
+            .after
+            .is_some_and(|cursor| key >= (cursor.rank, cursor.id))
+        {
+            continue;
+        }
+        if page.items.len() < usize::try_from(request.limit).unwrap() {
+            page.next = Some(OrganizerCursor {
+                rank: key.0,
+                id: key.1,
+            });
+            page.items.push(row);
+        } else {
+            more = true;
+        }
+    }
+    if !more {
+        page.next = None;
+    }
+    page
+}

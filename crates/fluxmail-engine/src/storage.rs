@@ -1048,7 +1048,38 @@ pub trait Storage: Send {
         ids: &[MessageId],
     ) -> Result<Vec<(MessageId, String)>, StorageError>;
 
-    // Saved searches
+    // Local records
+
+    /// Counts local copies, text availability and account-local records
+    /// without loading bodies or contacting any servers.
+    fn local_mail_coverage(
+        &self,
+        scope: fluxmail_proto::SearchScope,
+    ) -> Result<fluxmail_proto::LocalMailCoverage, StorageError>;
+
+    /// A bounded page of local messages, without reading raw bodies.
+    fn organizer(
+        &self,
+        request: &fluxmail_proto::OrganizerQuery,
+    ) -> Result<fluxmail_proto::OrganizerPage, StorageError>;
+
+    /// The earliest active alarm, including ones missed while the app was closed.
+    fn next_task_reminder(&self) -> Result<Option<(MessageId, i64)>, StorageError>;
+
+    /// None when the message disappeared. A message with no notes has an empty record.
+    fn message_record(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<fluxmail_proto::MessageRecord>, StorageError>;
+
+    /// Returns false when the message no longer exists.
+    fn set_message_record(
+        &mut self,
+        message: MessageId,
+        record: &fluxmail_proto::MessageRecord,
+    ) -> Result<bool, StorageError>;
+
+    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError>;
 
     /// Every saved search, by name regardless of case (ASCII letters), then
     /// by id.

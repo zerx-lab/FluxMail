@@ -1943,6 +1943,11 @@ fn the_search_step_keeps_the_index_and_the_trigger_and_queues_read_bodies_for_th
 
     // What the index held is searchable as before, and a deleted message
     // still takes its entry with it.
+    let coverage = storage.local_mail_coverage(SearchScope::All).unwrap();
+    assert_eq!(
+        (coverage.messages, coverage.indexed, coverage.originals),
+        (3, 2, 1)
+    );
     let by = |storage: &SqliteStorage, criteria: SearchCriteria| -> Vec<i64> {
         storage
             .search(SearchScope::All, &criteria, None, 10)

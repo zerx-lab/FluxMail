@@ -105,6 +105,12 @@ pub enum Query {
     /// [`Messages`](Self::Messages), its cursor outlives the message it was
     /// taken from.
     ScopePage(crate::ScopePageRequest),
+    /// Local mail, grouped or filtered for a specific inbox task.
+    Organizer(crate::OrganizerQuery),
+    MessageRecord(MessageId),
+    /// Counts local copies only. Never starts a sync or remote search.
+    LocalMailCoverage(crate::SearchScope),
+    AttachmentCache,
     /// A page of what some senders have in the folders of one role, newest
     /// first: each copy that lies there, whatever other folders or labels
     /// hold the message too, and also those the folder's list leaves out
@@ -790,6 +796,10 @@ pub enum Response {
     NewMailSettings(crate::NewMailSettings),
     SenderGroups(Vec<crate::SenderGroup>),
     ScopePage(crate::ScopePage),
+    Organizer(crate::OrganizerPage),
+    MessageRecord(crate::MessageRecord),
+    LocalMailCoverage(crate::LocalMailCoverage),
+    AttachmentCache(crate::AttachmentCache),
     SenderCopies(crate::CorrespondencePage),
     SenderPolicies(crate::SenderPolicies),
     ScreenedSenders(Vec<crate::ScreenedSender>),
@@ -1021,6 +1031,15 @@ pub enum Command {
         messages: Vec<MessageId>,
         until: Option<i64>,
     },
+    /// Keep private notes, task state and receipt details on this device.
+    /// Reject stale edits instead of overwriting a change from another window.
+    SetMessageRecord {
+        message: MessageId,
+        expected: Box<crate::MessageRecord>,
+        record: Box<crate::MessageRecord>,
+    },
+    /// Evict unpinned decoded parts. Raw messages and saved files are unchanged.
+    ClearAttachmentCache,
     /// Pins messages, or unpins them. Kept on this device only: it survives
     /// restarts and follows a message to another folder. Announced with
     /// [`Event::MessagesUpserted`].
@@ -2194,6 +2213,18 @@ pub enum Event {
     /// The saved searches after a change made here, by name, replacing what
     /// was known.
     SavedSearchesChanged(Vec<SavedSearch>),
+    MessageRecordChanged {
+        message: MessageId,
+    },
+    /// The local follow-up's one-shot reminder was consumed.
+    TaskReminder {
+        message: MessageId,
+        subject: String,
+        at: i64,
+    },
+    AttachmentCacheCleared {
+        bytes: u64,
+    },
     /// The tags after a change made here, by name, replacing what was known.
     TagsChanged(Vec<Tag>),
     /// The keyserver list after a change made here, replacing what was

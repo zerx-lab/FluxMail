@@ -31,6 +31,7 @@ mod messages;
 mod migrate;
 mod network;
 mod notifications;
+mod organizer;
 mod outbox;
 mod parked;
 mod pop;
@@ -1183,6 +1184,45 @@ impl Storage for SqliteStorage {
     }
 
     // Saved searches
+
+    fn organizer(
+        &self,
+        request: &fluxmail_proto::OrganizerQuery,
+    ) -> Result<fluxmail_proto::OrganizerPage, StorageError> {
+        let request = request.clone();
+        self.worker.run(move |db| organizer::page(db, &request))
+    }
+
+    fn local_mail_coverage(
+        &self,
+        scope: fluxmail_proto::SearchScope,
+    ) -> Result<fluxmail_proto::LocalMailCoverage, StorageError> {
+        self.worker.run(move |db| organizer::coverage(db, scope))
+    }
+
+    fn next_task_reminder(&self) -> Result<Option<(MessageId, i64)>, StorageError> {
+        self.worker.run(organizer::next_task_reminder)
+    }
+
+    fn message_record(
+        &self,
+        id: MessageId,
+    ) -> Result<Option<fluxmail_proto::MessageRecord>, StorageError> {
+        self.worker.run(move |db| organizer::record(db, id))
+    }
+
+    fn set_message_record(
+        &mut self,
+        id: MessageId,
+        record: &fluxmail_proto::MessageRecord,
+    ) -> Result<bool, StorageError> {
+        let record = record.clone();
+        self.worker.run(move |db| organizer::save(db, id, &record))
+    }
+
+    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
+        self.worker.run(organizer::cache)
+    }
 
     fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {
         self.worker.run(saved_searches::list)

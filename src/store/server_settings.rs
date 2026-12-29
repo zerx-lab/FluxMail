@@ -10,6 +10,7 @@ use super::{Message, Store};
 
 /// What only this device has of an account, lost when it is removed.
 pub(crate) struct RemovalLosses {
+    pub(crate) local: fluxmail_proto::LocalMailCoverage,
     /// Messages and drafts that have not reached a server.
     pub(crate) unsent: usize,
     /// Whether it has folders no server knows.
@@ -83,6 +84,9 @@ impl Store {
                     .any(|folder| folder.account == id && folder.role != MailboxRole::Inbox)
             });
         Ok(RemovalLosses {
+            local: self
+                .local_mail_coverage(fluxmail_proto::SearchScope::Account(id))
+                .await?,
             unsent,
             local_folders,
             private_keys,

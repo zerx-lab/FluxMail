@@ -34,6 +34,7 @@ pub(crate) struct Notice {
     pub(crate) subject: Option<SharedString>,
     pub(crate) message: Message,
     pub(crate) sync_account: Option<AccountId>,
+    pub(crate) task: Option<MessageId>,
     /// A sync the app started by itself failed: answers go before it.
     background_sync: bool,
     /// The outbox entry that failed.
@@ -194,9 +195,21 @@ impl Notifications {
             subject,
             message,
             sync_account: None,
+            task: None,
             background_sync: false,
             outbox: None,
         }
+    }
+
+    pub(super) fn task(self, id: MessageId, subject: String) {
+        self.enqueue_answer(Notice {
+            task: Some(id),
+            ..self.notice(
+                "organizer.task.alarm",
+                Some(subject.chars().take(160).collect::<String>().into()),
+                Message::Label("organizer.task.due_now"),
+            )
+        });
     }
 
     /// News from the engine, after everything already waiting.
@@ -319,7 +332,9 @@ impl Notifications {
         let defer = self.sync_deferrals.get() > 0;
         self.queue.with(|q| {
             q.iter()
-                .find(|n| !defer || n.sync_account.is_none())
+                .find(|n| {
+                    (!defer || n.sync_account.is_none()) && (dialog.is_none() || n.task.is_none())
+                })
                 .cloned()
         })
     }

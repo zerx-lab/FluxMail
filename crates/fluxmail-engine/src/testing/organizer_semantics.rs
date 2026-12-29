@@ -1,0 +1,291 @@
+//! The same scenarios exercise the SQL implementation and the in-memory one.
+
+use super::*;
+use fluxmail_proto::{
+    CleanupFilter, Expense, ExpenseFilter, ExpenseStatus, MailTask, MessageRecord, OrganizerQuery,
+    OrganizerView, PartId, ReplyReminder, TaskFilter, TaskStatus,
+};
+
+fn query(view: OrganizerView) -> OrganizerQuery {
+    OrganizerQuery {
+        view,
+        account: None,
+        text: String::new(),
+        dated: None,
+        after: None,
+        limit: 10,
+    }
+}
+
+fn task(status: TaskStatus) -> MailTask {
+    MailTask {
+        status,
+        due: Some(1250),
+        remind_at: None,
+        note: "Check quote".to_owned(),
+    }
+}
+
+fn expense(status: ExpenseStatus) -> Expense {
+    Expense {
+        status,
+        hundredths: Some(4500),
+        currency: "CNY".to_owned(),
+        number: "AB-002".to_owned(),
+        note: "Train".to_owned(),
+    }
+}
+
+#[test]
+fn organizer_subscriptions_keep_accounts_and_lists_separate_and_page_with_ties() {
+    let mut db = empty_storage();
+    let first = account(&mut db);
+    let second = db
+        .insert_account(&NewAccount {
+            display_name: "Bob".to_owned(),
+            address: EmailAddress::parse("bob@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    for who in [first, second] {
+        let inbox = folder(&mut db, who, MailboxRole::Inbox);
+        for (uid, list) in [(1, "News"), (2, "news"), (3, "Orders")] {
+            let mut letter = mail(uid, "Dispatch", &[]);
+            letter.date = 1500;
+            letter.list_id = Some(list.to_owned());
+            letter.size = if uid == 3 { 0 } else { 10 };
+            letter.flags.seen = uid == 1;
+            insert(&mut db, inbox, letter);
+        }
+    }
+    let mut request = query(OrganizerView::Subscriptions);
+    request.limit = 2;
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(
+        (page.rows, page.messages, page.bytes, page.unknown_sizes),
+        (4, 6, 40, 2)
+    );
+    assert_eq!(page.items.len(), 2);
+    assert!(page.items.iter().all(|item| item.message.account == second));
+    request.after = Some(page.next.unwrap());
+    let tail = db.organizer(&request).unwrap();
+    assert_eq!(tail.items.len(), 2);
+    assert!(tail.next.is_none());
+    assert!(tail.items.iter().all(|item| item.message.account == first));
+    let news = tail.items.iter().find(|item| item.count == 2).unwrap();
+    assert_eq!((news.unread, news.bytes), (1, 20));
+    request.after = None;
+    request.text = "NEWS".to_owned();
+    request.account = Some(second);
+    assert_eq!(db.organizer(&request).unwrap().rows, 1);
+    request.view = OrganizerView::Subscription {
+        account: first,
+        sender: EVE.to_owned(),
+        list: "news".to_owned(),
+    };
+    assert!(db.organizer(&request).unwrap().items.is_empty());
+    request.account = None;
+    assert_eq!(db.organizer(&request).unwrap().rows, 2);
+    request.text = "%".to_owned();
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+}
+
+#[test]
+fn organizer_cleanup_keeps_unread_starred_pinned_deferred_and_tracked_messages() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let mut ids = Vec::new();
+    for n in 1..=9 {
+        let mut msg = mail(n, &format!("Order {n}"), &[]);
+        msg.flags.seen = n != 1;
+        msg.flags.flagged = n == 2;
+        msg.size = 100 * n;
+        msg.has_attachments = Some(n == 8);
+        ids.push(insert(&mut db, inbox, msg));
+    }
+    db.set_pinned(&[ids[2]], true).unwrap();
+    db.set_aside(&[ids[3]], true).unwrap();
+    db.set_message_record(
+        ids[4],
+        &MessageRecord {
+            task: Some(task(TaskStatus::Done)),
+            expense: None,
+        },
+    )
+    .unwrap();
+    db.set_message_record(
+        ids[5],
+        &MessageRecord {
+            task: None,
+            expense: Some(expense(ExpenseStatus::Pending)),
+        },
+    )
+    .unwrap();
+    db.put_reply_reminder(&ReplyReminder {
+        message: ids[6],
+        account: who,
+        due: 1200,
+        fired: true,
+    })
+    .unwrap();
+    let clean = |filter| {
+        db.organizer(&query(OrganizerView::Cleanup(filter)))
+            .unwrap()
+    };
+    let page = clean(CleanupFilter::Largest);
+    assert_eq!((page.messages, page.bytes), (2, 1700));
+    assert_eq!(page.items[0].message.id, ids[8]);
+    assert_eq!(clean(CleanupFilter::AtLeast(900)).messages, 1);
+    assert_eq!(clean(CleanupFilter::Before(1)).messages, 0);
+    assert_eq!(clean(CleanupFilter::WithFiles).items[0].message.id, ids[7]);
+    assert_eq!(clean(CleanupFilter::Subscriptions).messages, 0);
+    let due = db
+        .organizer(&query(OrganizerView::Tasks(TaskFilter::DueBy(1200))))
+        .unwrap();
+    assert!(due.items[0].reminder.as_ref().unwrap().fired);
+    let part = PartId("1".to_owned());
+    db.set_message_part(ids[7], &part, vec![1, 2, 3]).unwrap();
+    assert_eq!(db.attachment_cache().unwrap().evictable, 3);
+    assert_eq!(db.prune_parts(0).unwrap(), 3);
+    assert_eq!(db.attachment_cache().unwrap().evictable, 0);
+}
+
+#[test]
+fn organizer_records_follow_moves_merge_on_collision_and_leave_with_the_message() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    let id = insert(&mut db, inbox, mail(1, "旅行电子发票", &[]));
+    let other = insert(&mut db, inbox, mail(2, "Invoice 25", &[]));
+    let original = MessageRecord {
+        task: Some(MailTask {
+            remind_at: Some(1150),
+            ..task(TaskStatus::Waiting)
+        }),
+        expense: None,
+    };
+    assert!(db.set_message_record(id, &original).unwrap());
+    assert_eq!(db.next_task_reminder().unwrap(), Some((id, 1150)));
+    let ignored = MessageRecord {
+        task: None,
+        expense: Some(expense(ExpenseStatus::Ignored)),
+    };
+    db.set_message_record(other, &ignored).unwrap();
+    let mut open = query(OrganizerView::Tasks(TaskFilter::Waiting));
+    open.text = "QUOTE".to_owned();
+    assert_eq!(db.organizer(&open).unwrap().items[0].message.id, id);
+    assert_eq!(
+        db.organizer(&query(OrganizerView::Expenses(ExpenseFilter::All)))
+            .unwrap()
+            .messages,
+        1
+    );
+    let to_review = query(OrganizerView::Expenses(ExpenseFilter::Unreviewed));
+    assert_eq!(db.organizer(&to_review).unwrap().items[0].message.id, id);
+    let held = insert(&mut db, archive, mail(7, "旅行电子发票", &[]));
+    let receipt = MessageRecord {
+        task: None,
+        expense: Some(expense(ExpenseStatus::Submitted)),
+    };
+    db.set_message_record(held, &receipt).unwrap();
+    db.move_messages(&[id], archive, true).unwrap();
+    assert_eq!(db.message_record(id).unwrap(), Some(original.clone()));
+    db.relocate_messages(&[Relocation {
+        id,
+        mailbox: archive,
+        uid: Some(7),
+        remote_id: None,
+    }])
+    .unwrap();
+    assert!(db.message_record(id).unwrap().is_none());
+    let merged = db.message_record(held).unwrap().unwrap();
+    assert_eq!(db.next_task_reminder().unwrap(), Some((held, 1150)));
+    assert_eq!(merged.task, original.task);
+    assert_eq!(merged.expense, receipt.expense);
+    let mut saved = query(OrganizerView::Expenses(ExpenseFilter::Status(
+        ExpenseStatus::Submitted,
+    )));
+    saved.text = "AB-002".to_owned();
+    assert_eq!(db.organizer(&saved).unwrap().items[0].message.id, held);
+    let day = db.organizer(&saved).unwrap().items[0].message.date;
+    saved.dated = Some((day - 1, day));
+    assert_eq!(db.organizer(&saved).unwrap().messages, 0);
+    saved.dated = Some((day, day + 1));
+    assert_eq!(db.organizer(&saved).unwrap().items[0].message.id, held);
+    db.delete_messages(&[held]).unwrap();
+    assert_eq!(db.next_task_reminder().unwrap(), None);
+    assert!(db.message_record(held).unwrap().is_none());
+    assert!(!db.set_message_record(held, &merged).unwrap());
+    db.delete_account(who).unwrap();
+    assert!(db.message_record(other).unwrap().is_none());
+}
+
+#[test]
+fn organizer_coverage_distinguishes_copies_text_raw_and_local_records_by_scope() {
+    use fluxmail_proto::{LocalMailCoverage, SearchScope};
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    db.set_mailbox_has_older(inbox, true).unwrap();
+    let raw = insert(&mut db, inbox, mail(1, "Received", &[]));
+    let partial = insert(&mut db, inbox, mail(2, "Partial", &[]));
+    let header = insert(&mut db, archive, mail(3, "Header", &[]));
+    db.set_message_body(raw, vec![1], "Preview".to_owned())
+        .unwrap();
+    db.set_message_text(partial, &Default::default()).unwrap();
+    db.set_message_record(
+        partial,
+        &MessageRecord {
+            task: Some(task(TaskStatus::Open)),
+            expense: Some(expense(ExpenseStatus::Submitted)),
+        },
+    )
+    .unwrap();
+    let inbox_only = LocalMailCoverage {
+        messages: 2,
+        indexed: 1,
+        originals: 1,
+        incomplete_folders: 1,
+        tasks: 1,
+        expenses: 1,
+        offline_files: 0,
+    };
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::Role(MailboxRole::Inbox))
+            .unwrap(),
+        inbox_only
+    );
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::Mailbox(archive))
+            .unwrap(),
+        LocalMailCoverage {
+            messages: 1,
+            ..Default::default()
+        }
+    );
+    db.copy_messages(&[partial], archive, false).unwrap();
+    let all = LocalMailCoverage {
+        messages: 4,
+        indexed: 2,
+        ..inbox_only
+    };
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::Account(who)).unwrap(),
+        all
+    );
+    assert_eq!(db.local_mail_coverage(SearchScope::All).unwrap(), all);
+    db.delete_messages(&[header, partial]).unwrap();
+    let later = db.local_mail_coverage(SearchScope::All).unwrap();
+    assert_eq!(
+        (later.messages, later.indexed, later.tasks, later.expenses),
+        (2, 1, 0, 0)
+    );
+    db.delete_account(who).unwrap();
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::All).unwrap(),
+        LocalMailCoverage::default()
+    );
+}

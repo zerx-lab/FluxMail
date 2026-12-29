@@ -92,6 +92,18 @@ pub(crate) fn notification_layer(
                                         .text_sm()
                                         .text_color(move || theme().muted_foreground),
                                 )
+                                .child(notice.task.map(|message| {
+                                    let nav = ensure_nav();
+                                    sized_button(
+                                        Variant::Outline,
+                                        ButtonSize::Sm,
+                                        tr("calendar.open_mail"),
+                                    )
+                                    .on_press(move || {
+                                        dismiss();
+                                        nav.open_attachment_message(message);
+                                    })
+                                }))
                                 .child(notice.sync_account.and_then(|account| {
                                     let store = use_store();
                                     // The settings open under a dialog,

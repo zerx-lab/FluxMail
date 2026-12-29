@@ -646,6 +646,32 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     INVITATION_SENDER_STEP,
     COPIED_LOGOS_STEP,
     ATTACHMENT_USAGE_STEP,
+    "CREATE TABLE message_records (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        record TEXT NOT NULL CHECK(json_valid(record))
+    ) STRICT;
+    CREATE INDEX messages_lists ON messages(mailbox_id, date, id)
+        WHERE list_id IS NOT NULL OR unsubscribe_hint IS NOT NULL;",
+    // A manually linked event outlives the original mail. The invitation
+    // mirror has its own life cycle, so only unlink a local calendar.
+    "CREATE INDEX calendar_events_by_message ON calendar_events(message_id)
+        WHERE message_id IS NOT NULL;
+    CREATE TRIGGER detach_local_event AFTER DELETE ON messages
+    BEGIN
+        UPDATE calendar_events SET message_id = NULL
+         WHERE message_id = OLD.id AND calendar_id IN (SELECT id FROM calendars WHERE kind = 'local');
+    END;",
+    // SeaORM's SQLite schema reader requires named index columns.
+    "ALTER TABLE message_records ADD COLUMN remind_at INTEGER;
+    UPDATE message_records SET remind_at = json_extract(record,'$.task.remind_at');
+    CREATE INDEX record_reminders ON message_records(remind_at, message_id)
+        WHERE remind_at IS NOT NULL;",
+    // Count indexed bodies from a covering index, without having to read
+    // the FTS contents again every time a person opens advanced search.
+    "ALTER TABLE messages ADD COLUMN body_indexed INTEGER NOT NULL DEFAULT 0;
+    UPDATE messages SET body_indexed = 1
+        WHERE id IN (SELECT rowid FROM message_search WHERE body IS NOT NULL);
+    CREATE INDEX messages_by_body_index ON messages(mailbox_id, body_indexed);",
 ];
 
 /// [`copy_logos`] is all of this step.

@@ -51,6 +51,7 @@ pub mod message;
 pub mod message_body;
 pub mod message_link;
 pub mod message_part;
+pub mod message_record;
 pub mod message_structure;
 pub mod network_option;
 pub mod outbox;

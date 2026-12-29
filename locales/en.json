@@ -1,5 +1,10 @@
 {
   "app.name": "FluxMail",
+  "accounts.list.remove_records": "Local follow-up records (%{tasks}) and receipt records (%{expenses}) will be deleted. Signing in again won’t restore them.",
+  "accounts.list.remove_offline": "Files kept offline (%{count}) will also be removed from this device.",
+  "organizer.task.alarm": "Follow-up reminder",
+  "organizer.task.alarm_at": "Reminder %{time}",
+  "organizer.task.due_now": "You have an email to follow up on.",
   "compose.review.title": "Send from %{address}?",
   "compose.review.subject": "The subject is empty.",
   "compose.review.account": "You’re sending from a different account than the original message.",

@@ -1,0 +1,457 @@
+//! Organizer pages use narrow rows for counting and ranking. Only the page
+//! that is returned is hydrated into summaries. No MIME body is read.
+
+use fluxmail_engine::StorageError;
+use fluxmail_proto::{
+    AttachmentCache, CleanupFilter, ExpenseFilter, ExpenseStatus, LocalMailCoverage, MessageId,
+    MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView,
+    ReplyReminder, SearchScope, TaskFilter,
+};
+use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value};
+
+use crate::{
+    convert::{decode, encode, role_text},
+    db::{column, exec, query, write},
+    marks::key_sql,
+    messages::summaries_in_order,
+    views,
+};
+
+pub(crate) fn next_task_reminder(
+    db: &impl ConnectionTrait,
+) -> Result<Option<(MessageId, i64)>, StorageError> {
+    query(
+        db,
+        "SELECT message_id, remind_at FROM message_records
+         WHERE remind_at IS NOT NULL ORDER BY remind_at, message_id LIMIT 1",
+        vec![],
+    )?
+    .first()
+    .map(|row| {
+        Ok((
+            MessageId::new(column(row, "message_id")?),
+            column(row, "remind_at")?,
+        ))
+    })
+    .transpose()
+}
+
+pub(crate) fn record(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+) -> Result<Option<MessageRecord>, StorageError> {
+    query(db,
+        "SELECT r.record FROM messages m LEFT JOIN message_records r ON r.message_id = m.id WHERE m.id = ?",
+        vec![id.get().into()])?.first().map(read_record).transpose()
+}
+
+fn read_record(row: &QueryResult) -> Result<MessageRecord, StorageError> {
+    column::<Option<String>>(row, "record")?
+        .map_or_else(|| Ok(MessageRecord::default()), |text| decode(&text))
+}
+
+fn put(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    record: &MessageRecord,
+) -> Result<bool, StorageError> {
+    let alarm = record.task.as_ref().and_then(|task| task.remind_at);
+    Ok(exec(
+        db,
+        "INSERT INTO message_records(message_id, record, remind_at)
+         SELECT id, ?, ? FROM messages WHERE id = ?
+         ON CONFLICT(message_id) DO UPDATE SET record = excluded.record, remind_at = excluded.remind_at",
+        vec![encode(record)?.into(), alarm.into(), id.get().into()],
+    )? != 0)
+}
+
+pub(crate) fn save(
+    db: &DatabaseConnection,
+    id: MessageId,
+    record: &MessageRecord,
+) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        if *record == MessageRecord::default() {
+            let exists = !query(
+                txn,
+                "SELECT id FROM messages WHERE id = ?",
+                vec![id.get().into()],
+            )?
+            .is_empty();
+            exec(
+                txn,
+                "DELETE FROM message_records WHERE message_id = ?",
+                vec![id.get().into()],
+            )?;
+            return Ok(exists);
+        }
+        put(txn, id, record)
+    })
+}
+
+fn size(row: &QueryResult, name: &str) -> Result<u64, StorageError> {
+    u64::try_from(column::<i64>(row, name)?).map_err(StorageError::backend)
+}
+
+/// Keep the parts count separate. Multiple offline files on the same
+/// message must not inflate the number of mail copies or private records.
+pub(crate) fn coverage(
+    db: &impl ConnectionTrait,
+    scope: SearchScope,
+) -> Result<LocalMailCoverage, StorageError> {
+    let (filter, values): (&str, Vec<Value>) = match scope {
+        SearchScope::All => ("1", vec![]),
+        SearchScope::Account(id) => ("account_id = ?", vec![id.get().into()]),
+        SearchScope::Mailbox(id) => ("id = ?", vec![id.get().into()]),
+        SearchScope::Role(role) => ("role = ?", vec![role_text(role).into()]),
+    };
+    let rows = query(
+        db,
+        &format!(
+            "WITH folders AS MATERIALIZED (SELECT id, has_older FROM mailboxes WHERE {filter})
+         SELECT count(*) AS messages, coalesce(sum(m.body_indexed),0) AS indexed_count,
+           count(b.message_id) AS originals,
+           count(json_extract(r.record, '$.task')) AS tasks,
+           count(json_extract(r.record, '$.expense')) AS expenses,
+           (SELECT count(*) FROM folders WHERE has_older) AS incomplete_folders,
+           (SELECT count(*) FROM attachment_pins p JOIN messages held ON p.message_id = held.id
+              WHERE held.mailbox_id IN (SELECT id FROM folders)) AS offline_files
+         FROM messages m
+         LEFT JOIN message_bodies b ON b.message_id = m.id
+         LEFT JOIN message_records r ON r.message_id = m.id
+         WHERE m.mailbox_id IN (SELECT id FROM folders)"
+        ),
+        values,
+    )?;
+    rows.first().map_or_else(
+        || Ok(LocalMailCoverage::default()),
+        |row| {
+            Ok(LocalMailCoverage {
+                messages: size(row, "messages")?,
+                indexed: size(row, "indexed_count")?,
+                originals: size(row, "originals")?,
+                incomplete_folders: size(row, "incomplete_folders")?,
+                tasks: size(row, "tasks")?,
+                expenses: size(row, "expenses")?,
+                offline_files: size(row, "offline_files")?,
+            })
+        },
+    )
+}
+
+pub(crate) fn cache(db: &impl ConnectionTrait) -> Result<AttachmentCache, StorageError> {
+    let rows = query(
+        db,
+        "SELECT coalesce(sum(iif(p.message_id IS NULL, length(m.data), 0)), 0) AS evictable,
+                coalesce(sum(iif(p.message_id IS NOT NULL, length(m.data), 0)), 0) AS pinned
+         FROM message_parts m LEFT JOIN attachment_pins p
+             ON p.message_id = m.message_id AND p.part = m.part",
+        vec![],
+    )?;
+    rows.first().map_or_else(
+        || Ok(AttachmentCache::default()),
+        |row| {
+            Ok(AttachmentCache {
+                evictable: size(row, "evictable")?,
+                pinned: size(row, "pinned")?,
+            })
+        },
+    )
+}
+
+const SUBSCRIPTION: &str = "(m.list_id IS NOT NULL OR m.unsubscribe_hint IS NOT NULL)";
+const DUE: &str = "coalesce(json_extract(r.record,'$.task.due'), rem.due, m.follow_up_due)";
+const TASK: &str = "coalesce(json_extract(r.record,'$.task.status'),
+    CASE WHEN rem.fired = 1 THEN 'open' WHEN rem.due IS NOT NULL THEN 'waiting'
+         WHEN m.follow_up_done IS NOT NULL THEN 'done' WHEN m.follow_up_due IS NOT NULL THEN 'open' END)";
+const EXPENSE: &str = "json_extract(r.record,'$.expense.status')";
+
+fn receipt(field: &str) -> String {
+    let terms = fluxmail_proto::RECEIPT_TERMS
+        .iter()
+        .map(|word| format!("instr(lower({field}), '{word}') > 0"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!("({terms})")
+}
+
+fn matching_file() -> String {
+    format!(
+        "(SELECT f.name FROM attachment_files f
+        WHERE f.message_id = m.id AND f.inline = 0 AND {} ORDER BY f.ordinal LIMIT 1)",
+        receipt("f.name")
+    )
+}
+
+fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
+    match filter {
+        TaskFilter::Active => format!("{TASK} IN ('open','waiting')"),
+        TaskFilter::DueBy(at) => {
+            values.push(at.into());
+            format!("{TASK} IN ('open','waiting') AND {DUE} <= ?")
+        }
+        TaskFilter::Waiting => format!("{TASK} = 'waiting'"),
+        TaskFilter::Deferred => "(m.set_aside = 1 OR m.snoozed_until IS NOT NULL)".to_owned(),
+        TaskFilter::Starred => "m.flagged = 1".to_owned(),
+        TaskFilter::Done => format!("{TASK} = 'done'"),
+    }
+}
+
+fn expense_filter(filter: ExpenseFilter) -> String {
+    match filter {
+        ExpenseFilter::All | ExpenseFilter::Unreviewed => {
+            let found = format!(
+                "({} OR {} IS NOT NULL)",
+                receipt("m.subject"),
+                matching_file()
+            );
+            if filter == ExpenseFilter::Unreviewed {
+                format!("{EXPENSE} IS NULL AND {found}")
+            } else {
+                format!(
+                    "({EXPENSE} IN ('pending','submitted','reimbursed') OR ({EXPENSE} IS NULL AND {found}))"
+                )
+            }
+        }
+        ExpenseFilter::Status(status) => {
+            let status = match status {
+                ExpenseStatus::Pending => "pending",
+                ExpenseStatus::Submitted => "submitted",
+                ExpenseStatus::Reimbursed => "reimbursed",
+                ExpenseStatus::Ignored => "ignored",
+            };
+            format!("{EXPENSE} = '{status}'")
+        }
+    }
+}
+
+fn cleanup_filter(filter: CleanupFilter, values: &mut Vec<Value>) -> String {
+    let extra = match filter {
+        CleanupFilter::AtLeast(bytes) => {
+            values.push(i64::from(bytes).into());
+            "m.size >= ?"
+        }
+        CleanupFilter::Before(at) => {
+            values.push(at.into());
+            "max(m.date, coalesce(m.returned_at,m.date)) < ?"
+        }
+        CleanupFilter::WithFiles => "m.has_attachments = 1",
+        CleanupFilter::Subscriptions => SUBSCRIPTION,
+        CleanupFilter::Largest => "1",
+    };
+    format!(
+        "m.seen = 1 AND m.flagged = 0 AND m.pinned = 0 AND m.set_aside = 0
+        AND m.pending = 0 AND m.snoozed_until IS NULL AND m.screening = 0
+        AND m.tags = '[]' AND r.message_id IS NULL AND rem.message_id IS NULL
+        AND m.follow_up_due IS NULL AND b.role NOT IN ('sent','all')
+        AND NOT EXISTS (SELECT 1 FROM attachment_pins p WHERE p.message_id = m.id)
+        AND NOT EXISTS (SELECT 1 FROM calendar_events c WHERE c.message_id = m.id)
+        AND {extra}"
+    )
+}
+
+fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
+    let mut values = vec![];
+    let mut tests = vec!["b.role NOT IN ('junk','trash','drafts') AND m.draft = 0".to_owned()];
+    if let Some(account) = request.account {
+        tests.push("b.account_id = ?".to_owned());
+        values.push(account.get().into());
+    }
+    if let Some((start, end)) = request.dated {
+        tests.push("m.date >= ? AND m.date < ?".to_owned());
+        values.extend([Value::from(start), Value::from(end)]);
+    }
+    let sender = key_sql("m.sender_address");
+    let list = key_sql("m.list_id");
+    let grouped = matches!(request.view, OrganizerView::Subscriptions);
+    if !request.text.is_empty() {
+        let other = if grouped {
+            ""
+        } else {
+            " OR instr(lower(m.subject), needle) OR instr(lower(coalesce(r.record,'')), needle)
+              OR EXISTS(SELECT 1 FROM attachment_files f WHERE f.message_id = m.id AND instr(lower(f.name),needle))"
+        };
+        tests.push(format!(
+            "(instr({sender},needle) OR instr({list},needle) {other})"
+        ));
+    }
+    // Notes and reminders belong to a particular copy, even if a server
+    // shows it under multiple labels. Never hide that copy behind a sibling.
+    let preferred = views::listed_matching_copy_sql(
+        "m",
+        "twin_box.role NOT IN ('junk','trash','drafts') AND twin.draft = 0",
+    );
+    match &request.view {
+        OrganizerView::Subscriptions | OrganizerView::Subscription { .. } => {
+            tests.push(preferred);
+            tests.push(format!(
+                "{SUBSCRIPTION} AND {sender} <> '' AND b.role <> 'sent'"
+            ));
+            if let OrganizerView::Subscription {
+                account,
+                sender: address,
+                list: name,
+            } = &request.view
+            {
+                tests.push(format!("b.account_id = ? AND {sender} = ? AND {list} = ?"));
+                values.extend([
+                    account.get().into(),
+                    address.clone().into(),
+                    name.clone().into(),
+                ]);
+            }
+        }
+        OrganizerView::Tasks(filter) => tests.push(task_filter(*filter, &mut values)),
+        OrganizerView::Cleanup(filter) => {
+            tests.push(preferred);
+            tests.push(cleanup_filter(*filter, &mut values));
+        }
+        OrganizerView::Expenses(filter) => {
+            tests.push(format!("({EXPENSE} IS NOT NULL OR {preferred})"));
+            tests.push(expense_filter(*filter));
+        }
+    }
+    (tests.join(" AND "), values)
+}
+
+fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
+    let (conditions, mut values) = criteria(request);
+    let sort = match request.view {
+        OrganizerView::Cleanup(_) => "m.size".to_owned(),
+        OrganizerView::Tasks(TaskFilter::Deferred) => {
+            "coalesce(-m.snoozed_until,-9223372036854775807)".to_owned()
+        }
+        OrganizerView::Tasks(TaskFilter::Active | TaskFilter::DueBy(_) | TaskFilter::Waiting) => {
+            format!("coalesce(-({DUE}),-9223372036854775807)")
+        }
+        _ => "m.date".to_owned(),
+    };
+    let (fields, window) = if matches!(request.view, OrganizerView::Subscriptions) {
+        (
+            "row_number() OVER recent AS position, count(*) OVER copies AS volume,
+          sum(1 - m.seen) OVER copies AS unread, sum(m.size) OVER copies AS bytes,
+          sum(m.size = 0) OVER copies AS unknown_sizes",
+            format!(
+                "WINDOW copies AS (PARTITION BY b.account_id, {}, {}),
+                         recent AS (copies ORDER BY m.date DESC, m.id DESC)",
+                key_sql("m.sender_address"),
+                key_sql("m.list_id")
+            ),
+        )
+    } else {
+        (
+            "1 AS position, 1 AS volume, 1 - m.seen AS unread, m.size AS bytes, (m.size = 0) AS unknown_sizes",
+            String::new(),
+        )
+    };
+    let needle = if request.text.is_empty() {
+        ""
+    } else {
+        values.insert(0, request.text.to_ascii_lowercase().into());
+        "CROSS JOIN (SELECT ? AS needle)"
+    };
+    let sql = format!(
+        "SELECT m.id, {sort} AS ranking, {fields}
+         FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         LEFT JOIN message_records r ON r.message_id = m.id
+         LEFT JOIN reply_reminders rem ON rem.message_id = m.id
+         {needle} WHERE {conditions} {window}"
+    );
+    (sql, values)
+}
+
+pub(crate) fn page(
+    db: &impl ConnectionTrait,
+    request: &OrganizerQuery,
+) -> Result<OrganizerPage, StorageError> {
+    let (ranked, mut values) = ranked(request);
+    let rest = if let Some(cursor) = request.after {
+        values.extend([cursor.rank.into(), cursor.id.get().into()]);
+        "WHERE (chosen.ranking, chosen.id) < (?,?)"
+    } else {
+        ""
+    };
+    let file = if matches!(request.view, OrganizerView::Expenses(_)) {
+        matching_file()
+    } else {
+        "NULL".to_owned()
+    };
+    values.push((i64::from(request.limit) + 1).into());
+    let sql = format!(
+        "WITH ranked AS ({ranked}), chosen AS (
+           SELECT ranked.*, count(*) OVER () AS row_count, sum(volume) OVER () AS mail_count,
+                  sum(bytes) OVER () AS all_bytes, sum(unknown_sizes) OVER () AS unknown_count
+           FROM ranked WHERE position = 1
+         ), slice AS (
+           SELECT * FROM chosen {rest} ORDER BY ranking DESC, id DESC LIMIT ?
+         )
+         SELECT slice.*, r.record, rem.due, rem.fired, {file} AS file
+         FROM slice JOIN messages m ON m.id = slice.id
+         LEFT JOIN message_records r ON r.message_id = slice.id
+         LEFT JOIN reply_reminders rem ON rem.message_id = slice.id
+         ORDER BY slice.ranking DESC, slice.id DESC"
+    );
+    let rows = query(db, &sql, values)?;
+    let Some(first) = rows.first() else {
+        return Ok(OrganizerPage::default());
+    };
+    let limit = usize::try_from(request.limit).map_err(StorageError::backend)?;
+    let ids = rows
+        .iter()
+        .take(limit)
+        .map(|row| column(row, "id"))
+        .collect::<Result<Vec<i64>, _>>()?;
+    let mut page = OrganizerPage {
+        rows: column(first, "row_count")?,
+        messages: column(first, "mail_count")?,
+        bytes: size(first, "all_bytes")?,
+        unknown_sizes: column(first, "unknown_count")?,
+        ..OrganizerPage::default()
+    };
+    for (row, message) in rows.iter().zip(summaries_in_order(db, &ids)?) {
+        if rows.len() > limit {
+            page.next = Some(OrganizerCursor {
+                rank: column(row, "ranking")?,
+                id: message.id,
+            });
+        }
+        let reminder = match column::<Option<i64>>(row, "due")? {
+            Some(due) => Some(ReplyReminder {
+                message: message.id,
+                account: message.account,
+                due,
+                fired: column(row, "fired")?,
+            }),
+            None => None,
+        };
+        page.items.push(OrganizerItem {
+            message,
+            reminder,
+            record: read_record(row)?,
+            count: column(row, "volume")?,
+            unread: column(row, "unread")?,
+            bytes: size(row, "bytes")?,
+            unknown_sizes: column(row, "unknown_sizes")?,
+            file: column(row, "file")?,
+        });
+    }
+    Ok(page)
+}
+
+/// A pending move can meet the copy already synced at its destination.
+/// Preserve independent fields without replacing a record edited there.
+pub(crate) fn hand_over(
+    db: &impl ConnectionTrait,
+    from: MessageId,
+    to: MessageId,
+) -> Result<(), StorageError> {
+    let Some(mut source) = record(db, from)?.filter(|r| *r != MessageRecord::default()) else {
+        return Ok(());
+    };
+    if let Some(held) = record(db, to)? {
+        source.task = held.task.or(source.task);
+        source.expense = held.expense.or(source.expense);
+        put(db, to, &source)?;
+    }
+    Ok(())
+}

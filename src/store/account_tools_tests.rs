@@ -326,6 +326,7 @@ impl Server {
             Query::SenderPolicies => Response::SenderPolicies(Default::default()),
             Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
             Query::Keys => Response::Keys(Vec::new()),
+            Query::LocalMailCoverage(_) => Response::LocalMailCoverage(Default::default()),
             Query::ServerSettings { .. } => Response::ServerSettings(vec![imap(Auth::Password)]),
             Query::Identities => Response::Identities(vec![Identity {
                 id: IdentityId::new(1),

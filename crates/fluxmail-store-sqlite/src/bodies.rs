@@ -127,6 +127,7 @@ pub(crate) fn set_text_within(
         .set(message::ActiveModel {
             preview: Set(Some(text.preview.clone())),
             has_attachments: Set(Some(text.has_attachments)),
+            body_indexed: Set(true),
             ..Default::default()
         })
         .filter(message::Column::Id.eq(id.get()))

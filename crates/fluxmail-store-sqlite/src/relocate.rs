@@ -101,6 +101,13 @@ fn yield_to(
     marked: &mut BTreeSet<i64>,
 ) -> Result<(), StorageError> {
     marks::hand_over(db, id.get(), holder, marked)?;
+    crate::organizer::hand_over(db, id, MessageId::new(holder))?;
+    exec(
+        db,
+        "UPDATE calendar_events SET message_id = ?
+        WHERE message_id = ? AND calendar_id IN (SELECT id FROM calendars WHERE kind = 'local')",
+        vec![holder.into(), id.get().into()],
+    )?;
     attachment_usage::hand_over(db, id.get(), holder)?;
     delete(db, id)
 }
@@ -218,12 +225,12 @@ pub(crate) fn copy_messages(
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
                      priority, sensitivity, list_id, unsubscribe_hint, category, saved_at,
-                     arrived_at, muted, remote_id, email_id, pending, dirty)
+                     arrived_at, muted, remote_id, email_id, pending, dirty, body_indexed)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
                      priority, sensitivity, list_id, unsubscribe_hint, category, saved_at,
-                     arrived_at, muted, ?, email_id, ?, 0
+                     arrived_at, muted, ?, email_id, ?, 0, body_indexed
                  FROM messages WHERE id = ?
                  RETURNING id",
                 vec![

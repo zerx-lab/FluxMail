@@ -54,6 +54,7 @@ mod keys;
 mod mail;
 mod network;
 mod operation;
+mod organizer;
 mod protocol;
 mod reminder;
 mod retention;
@@ -137,6 +138,11 @@ pub use network::{
 };
 pub use operation::{
     MessageMove, OperationId, OperationKind, PendingOperation, UndoOutcome, UndoneMove,
+};
+pub use organizer::{
+    AttachmentCache, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus, LocalMailCoverage,
+    MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery,
+    OrganizerView, RECEIPT_TERMS, TaskFilter, TaskStatus,
 };
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::ReplyReminder;
