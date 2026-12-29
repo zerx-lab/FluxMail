@@ -57,7 +57,7 @@ Type an address; discovery finds the servers. OAuth for Google, Microsoft and Ya
 <td valign="top">
 
 ### Private by default
-Scripts and tracking pixels blocked, remote images on request. DKIM, SPF, DMARC, ARC and BIMI checks. One-click unsubscribe only after verifying the signature.
+Scripts and tracking pixels blocked, remote images on request. DKIM, SPF, DMARC, ARC and BIMI checks. One-click unsubscribe only after verifying the signature. Official builds may send an anonymous usage report once a day (random number, system, architecture, version); turn it off in Settings. With a FluxMail account you can choose to sync mail settings: no passwords or messages, stored encrypted, viewable by the administrator.
 
 </td>
 <td valign="top">
@@ -209,6 +209,8 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 ```
 
 A missing entry only disables sign-in through that provider.
+
+The FluxMail account, settings sync and anonymous statistics need the FluxMail service. Debug builds use `http://127.0.0.1:8090`; release builds have these features only when `FLUXMAIL_CLOUD_URL` is set while packaging, as in `FLUXMAIL_CLOUD_URL=https://… task package`. The release workflow takes it from the repository variable of that name.
 
 <details>
 <summary><b>Where the registration comes from</b></summary>

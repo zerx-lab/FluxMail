@@ -57,7 +57,7 @@ IMAP、POP3、JMAP、Gmail REST 与 Microsoft Graph,经 SMTP 或原生接口发�
 <td valign="top">
 
 ### 默认保护隐私
-屏蔽脚本与跟踪像素，远程图片按需加载。校验 DKIM、SPF、DMARC、ARC 与 BIMI。一键退订仅在签名验证通过后提供。
+屏蔽脚本与跟踪像素，远程图片按需加载。校验 DKIM、SPF、DMARC、ARC 与 BIMI。一键退订仅在签名验证通过后提供。官方构建可能每天发送一次匿名使用统计(随机编号、系统、架构、版本),可在设置中关闭。登录 FluxMail 账号后可自选同步邮箱配置：不含密码与邮件，云端加密保存，管理员可以查看。
 
 </td>
 <td valign="top">
@@ -209,6 +209,8 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 ```
 
 缺少某项只会禁用该服务商的登录。
+
+FluxMail 账号、配置同步与匿名统计需要 FluxMail 服务。调试构建默认连接 `http://127.0.0.1:8090`；发布构建只在打包时设置了 `FLUXMAIL_CLOUD_URL` 才包含这些功能，例如 `FLUXMAIL_CLOUD_URL=https://… task package`，发布流程从同名的仓库变量读取。
 
 <details>
 <summary><b>注册信息来源</b></summary>
