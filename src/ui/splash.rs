@@ -4,7 +4,7 @@
 //! window's glass, under the app's title bar on the desktops.
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 
 use super::{
     appearance::content_surface,
@@ -54,13 +54,15 @@ fn centered(content: impl IntoElement) -> impl IntoElement {
     )
 }
 
-/// The full-color application icon, `size` wide.
+/// The full-color application icon, `size` wide. Its markup is in the
+/// binary: `cargo run` serves no `asset!` files.
 pub(crate) fn app_mark(size: Points) -> impl IntoElement {
-    image(asset!("icon/square.png"))
-        .size(size)
-        .flex_shrink(0.0)
-        .rounded(px(size.0 * 0.22))
-        .overflow_hidden()
+    svg(ImageSrc::svg_markup(include_str!(
+        "../../assets/icon/mark.svg"
+    )))
+    .size(size)
+    .flex_shrink(0.0)
+    .accessibility_elements_hidden(true)
 }
 
 /// The app as its About page shows it: its icon, its `name` and version, a
