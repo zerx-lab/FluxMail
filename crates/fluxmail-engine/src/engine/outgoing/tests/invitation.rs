@@ -18,6 +18,7 @@ use crate::testing::{Fixture, ScriptedPgp, manual_sync, unseen};
 use crate::{Clock, InvitationRecord, Storage};
 
 mod calendar;
+mod dispatch;
 
 /// A message from `from` carrying `ics` as the calendar alternative of a
 /// `multipart/alternative`, as Google and Exchange send invitations.
@@ -722,6 +723,9 @@ impl Inbox {
 
     fn respond(&self, message: MessageId, response: InvitationResponse) {
         respond(&self.engine, self.account, message, response, None).unwrap();
+        until(&self.events, |event| {
+            matches!(event, Event::MessageSent { .. })
+        });
     }
 
     fn record(&self) -> InvitationRecord {
@@ -1179,14 +1183,7 @@ fn an_answer_for_one_week_leaves_the_others_alone() {
         GRACE,
         &ics("REQUEST", &[event(0, 3, "20261230T09", THIRD_WEEK)]),
     );
-    respond(
-        &inbox.engine,
-        inbox.account,
-        third,
-        InvitationResponse::Accepted,
-        None,
-    )
-    .unwrap();
+    inbox.respond(third, InvitationResponse::Accepted);
     assert_eq!(inbox.standing(ADA), [NeedsAction, NeedsAction, Accepted]);
     assert_eq!(inbox.starts(), [FIRST, FIRST + WEEK, FIRST + 2 * WEEK]);
 }
@@ -1266,14 +1263,7 @@ fn a_declined_invitation_does_not_remind() {
     let inbox = Inbox::open();
     let series = ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]);
     let declined = inbox.deliver(GRACE, &series);
-    respond(
-        &inbox.engine,
-        inbox.account,
-        declined,
-        InvitationResponse::Declined,
-        None,
-    )
-    .unwrap();
+    inbox.respond(declined, InvitationResponse::Declined);
     let other = series
         .replace("UID:weekly", "UID:other")
         .replace("SUMMARY:Weekly", "SUMMARY:Other");
@@ -1363,14 +1353,7 @@ fn a_decline_reported_for_one_week_overrides_a_local_series_acceptance() {
     let weekly = event(1, 1, "20261216T09", WEEKLY);
     let exception = with_status(&event(2, 2, "20261223T09", SECOND_WEEK), ADA, "DECLINED");
     let mail = inbox.deliver(GRACE, &ics("REQUEST", &[weekly, exception]));
-    respond(
-        &inbox.engine,
-        inbox.account,
-        mail,
-        InvitationResponse::Accepted,
-        None,
-    )
-    .unwrap();
+    inbox.respond(mail, InvitationResponse::Accepted);
     assert_eq!(inbox.record().response, Some(InvitationResponse::Accepted));
     assert_eq!(inbox.standing(ADA), [Accepted, Declined, Accepted]);
     assert_eq!(alarms_at(&inbox, FIRST - 300).len(), 1);

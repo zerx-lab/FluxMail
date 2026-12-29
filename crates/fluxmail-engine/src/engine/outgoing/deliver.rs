@@ -7,7 +7,7 @@ use fluxmail_proto::{
     MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
 };
 
-use super::invitation::remember_sent_invitation;
+use super::invitation::{dispatch, remember_sent_invitation};
 use super::relay::{Failed, Relay, Route};
 use super::{
     MDN_SENT, announce_outbox, answer_lost, cannot_hide_recipients, configured, delivers_copies,
@@ -162,11 +162,24 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     // auxiliary history write. An irrevocable server hold counts only once
     // its release time has passed, even if filing the copy then fails.
     let released = matches!(entry.phase, OutboxPhase::ServerHeld { until } if until <= now);
+    dispatch::confirmed(&mut storage, &entry)?;
     if entry.item.accepted || (entry.item.kind == OutboxKind::Send && (entry.delivered || released))
     {
         finish_attachment_send(&mut storage, id);
     }
     if !is_due(&entry, now) {
+        return Ok(None);
+    }
+    // Never let a stale invitation block unrelated messages. An uncertain
+    // delivery keeps its original checkpoint and must be reconciled first.
+    if !answer_lost(&entry)
+        && let Err(error) = dispatch::verify(&storage, &entry)
+    {
+        if !matches!(error, Error::CalendarChanged) {
+            return Err(error);
+        }
+        storage.set_outbox_state(id, &OutboxState::Failed(Failure::from(error)))?;
+        announce_outbox(&storage)?;
         return Ok(None);
     }
     let account = configured(&*storage, entry.item.account)?;
@@ -2358,6 +2371,17 @@ fn set_phase(ctx: &Ctx<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Err
 }
 
 fn checkpoint(storage: &mut Locked<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Error> {
+    if matches!(
+        phase,
+        OutboxPhase::Submitting
+            | OutboxPhase::Staged {
+                submitting: true,
+                ..
+            }
+    ) {
+        let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        dispatch::verify(storage, &entry)?;
+    }
     storage
         .set_outbox_progress(id, None, Some(phase))?
         .ok_or(Error::OutboxNotFound(id))?;
@@ -2386,6 +2410,7 @@ fn mark_submitted(
     let current = storage
         .set_outbox_progress(entry.item.id, state, Some(phase))?
         .ok_or(Error::OutboxNotFound(entry.item.id))?;
+    dispatch::confirmed(&mut storage, &current)?;
     if current.item.accepted && !only_copies(entry) {
         finish_attachment_send(&mut storage, entry.item.id);
     }

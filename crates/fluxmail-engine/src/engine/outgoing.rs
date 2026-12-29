@@ -860,7 +860,7 @@ impl Engine {
             },
             copies,
             &sources,
-            |_| Ok(()),
+            |_| Ok(None),
         )
         .map(|_| ())
     }
@@ -940,6 +940,12 @@ impl Engine {
 
     fn cancel_entry(&self, storage: &mut Locked<'_>, entry: OutboxEntry) -> Result<(), Error> {
         let id = entry.item.id;
+        if entry.dispatch.is_some()
+            && entry.item.accepted
+            && entry.item.state == OutboxState::Working
+        {
+            return Err(Error::OutboxBusy(id));
+        }
         let copies =
             |wanted: fn(&CopyState) -> bool| entry.copies.iter().any(|copy| wanted(&copy.state));
         let undecided =
@@ -1037,6 +1043,7 @@ impl Engine {
     pub(super) fn retry_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+        invitation::dispatch::verify(&storage, &entry)?;
         // The retry gives up the checkpoint that tells so.
         let unanswered = unanswered(&entry);
         let phase = match retry_plan(
@@ -1351,7 +1358,7 @@ pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error>
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
     let account = new.account;
-    let (id, _) = store_copies(shared, new, Vec::new(), &[], |_| Ok(()))?;
+    let (id, _) = store_copies(shared, new, Vec::new(), &[], |_| Ok(None))?;
     announce_queued(shared, account)?;
     Ok(id)
 }
@@ -1372,7 +1379,7 @@ fn store_copies<'a>(
     mut new: NewOutbox,
     mut copies: Vec<NewCopy>,
     sources: &[fluxmail_proto::AttachmentRef],
-    check: impl FnOnce(&Locked<'_>) -> Result<(), Error>,
+    check: impl FnOnce(&Locked<'_>) -> Result<Option<crate::InvitationDispatch>, Error>,
 ) -> Result<(OutboxId, Locked<'a>), Error> {
     let account = new.account;
     // The message is final here, protection included: sign last.
@@ -1425,8 +1432,12 @@ fn store_copies<'a>(
         return Err(invalid("a read receipt has already been queued or sent"));
     }
     let receipt_for = new.receipt_for;
-    check(&storage)?;
-    let entry = storage.enqueue_outbox_copies(new, copies)?;
+    let dispatch = check(&storage)?;
+    let supersedes = match &dispatch {
+        Some(reply) => reply.replacement(&storage, account)?,
+        None => None,
+    };
+    let entry = storage.enqueue_outbox_work(new, copies, dispatch, supersedes)?;
     // Link under the same lock as enqueue: even a worker already draining
     // this account cannot claim the message before the links are recorded.
     if !sources.is_empty()

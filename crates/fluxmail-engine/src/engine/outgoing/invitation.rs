@@ -3,6 +3,7 @@
 //! and remembering the events the account invites to.
 
 mod calendar;
+pub(super) mod dispatch;
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, Invitation, InvitationMethod, InvitationResponse,
@@ -418,7 +419,7 @@ impl Engine {
         };
         let envelope = compose::envelope(&outgoing);
         let raw = compose::build(&outgoing);
-        let (id, mut storage) = store_copies(
+        store_copies(
             &self.shared,
             NewOutbox {
                 compose: ComposeId(0),
@@ -442,26 +443,24 @@ impl Engine {
                 if let Some(target) = &target {
                     target.check(storage, account, message, &identity, &invitation)?;
                 }
-                Ok(())
+                let choice = fluxmail_proto::InvitationReply {
+                    message,
+                    uid: invitation.uid.clone(),
+                    sequence: invitation.sequence,
+                    recurrence_id: invitation.recurrence_id.clone(),
+                    response,
+                };
+                crate::InvitationDispatch::prepare(
+                    storage,
+                    &identity,
+                    invitation,
+                    choice,
+                    me,
+                    target.is_some(),
+                )
+                .map(Some)
             },
         )?;
-        // A calendar answer applies only to the selected attendance. The
-        // message may describe the entire series or just one moved meeting.
-        let result = record_answer(
-            &mut storage,
-            account,
-            message,
-            &mut invitation,
-            (me, response),
-            now,
-            target.is_some(),
-        );
-        if let Err(error) = result {
-            // No worker can have claimed the entry while this lock is held.
-            storage.delete_outbox(id)?;
-            return Err(error);
-        }
-        drop(storage);
         announce_queued(&self.shared, account)
     }
 }
@@ -513,6 +512,9 @@ fn record_answer(
 /// so that the answers that come back reach its attendees. Not before that:
 /// one taken back inside its undo window told nobody anything.
 pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+    if entry.dispatch.is_some() {
+        return Ok(()); // Applied under the durable acceptance checkpoint.
+    }
     const CALENDAR: &[u8] = b"text/calendar";
     let Some(raw) = ctx.lock()?.outbox_raw(entry.item.id)? else {
         return Ok(());
@@ -548,8 +550,8 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
     let Some(mut invitation) = parse::body(MessageId::new(0), &entity).invitation else {
         return Ok(());
     };
-    // An answer was recorded when it was given, and an event of someone else
-    // that is only passed on is not the account's.
+    // A forwarded event is not the account's. Replies from older versions
+    // of the app were recorded when queued.
     let own = matches!(
         invitation.method,
         InvitationMethod::Request | InvitationMethod::Cancel
