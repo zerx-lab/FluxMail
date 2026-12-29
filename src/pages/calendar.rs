@@ -43,7 +43,8 @@ use crate::{
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
     store::{
-        CalendarLook, Load, Message, PendingReply, Preferences, Store, use_preferences, use_store,
+        CalendarLook, Load, Message, PendingReply, Preferences, Store, calendar_addresses,
+        calendar_answer, use_preferences, use_store,
     },
     ui::{self, ButtonSize, Icon, Turn, Variant},
 };
@@ -629,25 +630,9 @@ impl Planner {
     /// How the person answered the invitation `occurrence` is from
     /// (tracked); `None` where nobody asked them.
     fn answer(self, occurrence: &CalendarOccurrence) -> Option<ParticipationStatus> {
-        if occurrence.attendees.is_empty() || occurrence.organizer.is_none() {
-            return None;
-        }
-        let account = self.calendars.with(|calendars| {
-            calendars
-                .iter()
-                .find(|calendar| calendar.id == occurrence.calendar)?
-                .account
-        })?;
-        self.addresses.with(|addresses| {
-            let own = addresses.iter().filter(|(of, _)| *of == account);
-            own.filter_map(|(_, own)| {
-                occurrence
-                    .attendees
-                    .iter()
-                    .find(|attendee| attendee.address.trim().eq_ignore_ascii_case(own))
-            })
-            .map(|attendee| attendee.status)
-            .next()
+        self.calendars.with(|calendars| {
+            self.addresses
+                .with(|addresses| calendar_answer(occurrence, calendars, addresses))
         })
     }
 
@@ -738,16 +723,7 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
         move |_, _| async move { store.identities().await },
     );
     effect(move || {
-        let mut identities = identities.get().unwrap_or_default();
-        identities.sort_by_key(|identity| !identity.is_default);
-        let identities = identities
-            .into_iter()
-            .map(|identity| (identity.account, identity.address.to_string()));
-        let accounts = store
-            .accounts()
-            .into_iter()
-            .map(|account| (account.id, account.address.to_string()));
-        let addresses: Vec<_> = identities.chain(accounts).collect();
+        let addresses = calendar_addresses(store.accounts(), identities.get().unwrap_or_default());
         if planner.addresses.with_untracked(|held| **held != addresses) {
             planner.addresses.set(Rc::new(addresses));
         }

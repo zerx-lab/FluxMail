@@ -67,6 +67,47 @@ fn meeting_mail_suggestions_use_unique_valid_addresses_and_respect_declines() {
 }
 
 #[test]
+fn idn_spellings_select_the_invited_alias_once_without_inviting_ourselves() {
+    let mut event = meeting();
+    event.organizer = Some(person("Chair@bücher.de"));
+    event.attendees = vec![
+        person("chair@xn--bcher-kva.de"),
+        person("Ada@bücher.de"),
+        person("ada+team@bücher.de"),
+        person("ADA+team@xn--bcher-kva.de"),
+    ];
+    let account = AccountId::new(1);
+    let sender = ComposeSender {
+        account,
+        identity: IdentityId::new(2),
+        address: "ada@xn--bcher-kva.de".into(),
+    };
+    let own = HashSet::from([mailbox_key(&sender.address).unwrap()]);
+    let roster = people::roster(&event, &own);
+    assert_eq!(roster.invalid, 0);
+    assert_eq!(roster.people.len(), 3);
+    assert_eq!(
+        people::suggested_sender(&[sender], Some(account), &roster.people),
+        Some(0)
+    );
+    let selected: Vec<_> = roster
+        .people
+        .iter()
+        .filter(|person| person.suggested())
+        .map(|person| person.mail.address.as_str())
+        .collect();
+    assert_eq!(selected, ["Chair@bücher.de", "ada+team@bücher.de"]);
+    let guests: Vec<_> = roster
+        .people
+        .iter()
+        .filter(|person| person.suggest_invite())
+        .filter_map(|person| person.guest())
+        .collect();
+    assert_eq!(guests.len(), 1);
+    assert_eq!(guests.first().unwrap().address, "ada+team@bücher.de");
+}
+
+#[test]
 fn meeting_mail_needs_a_choice_for_a_retired_alias_or_multiple_matching_identities() {
     let own = HashSet::from(["my.alias@example.org".into(), "ada@example.org".into()]);
     let mut event = meeting();

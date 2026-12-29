@@ -88,7 +88,7 @@ pub(crate) use account_tools::{
 };
 pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use attachments::AttachmentBatch;
-pub(crate) use calendar::PendingReply;
+pub(crate) use calendar::{PendingReply, calendar_addresses, calendar_answer};
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{
     ComposeSender, Submission, UndoSend, next_compose_id, quote_offset_minutes, reserve_compose_ids,

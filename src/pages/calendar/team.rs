@@ -22,6 +22,7 @@ use super::{
 use crate::{
     i18n::tr,
     nav::ensure_nav,
+    recipient::mailbox_key,
     store::{ComposeSender, Message, Store},
     ui::{self, ButtonSize, Icon, Variant, composer::recipient_choice_row},
 };
@@ -219,8 +220,12 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
     let accounts = store.accounts();
     let own = accounts
         .iter()
-        .map(|account| account.address.as_str().to_lowercase())
-        .chain(senders.iter().map(|sender| sender.address.to_lowercase()))
+        .filter_map(|account| mailbox_key(account.address.as_str()))
+        .chain(
+            senders
+                .iter()
+                .filter_map(|sender| mailbox_key(&sender.address)),
+        )
         .collect();
     let roster = people::roster(event, &own);
     let suggested = people::suggested_sender(&senders, calendar.account, &roster.people);
@@ -231,7 +236,10 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
             accounts
                 .iter()
                 .find(|account| account.id == sender.account)
-                .filter(|account| !account.address.as_str().eq_ignore_ascii_case(&address))
+                .filter(|account| {
+                    mailbox_key(account.address.as_str())
+                        .is_none_or(|key| Some(key) != mailbox_key(&address))
+                })
                 .map_or_else(
                     || address.clone(),
                     |account| format!("{address} · {}", account.address),

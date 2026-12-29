@@ -12,6 +12,56 @@ use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
 
 use super::{Message, Store};
+use crate::recipient::mailbox_key;
+
+/// As in the engine, prefer an invitation to the default identity. Other
+/// aliases and the account itself may answer for the same person.
+pub(crate) fn calendar_addresses(
+    accounts: Vec<fluxmail_proto::Account>,
+    mut identities: Vec<fluxmail_proto::Identity>,
+) -> Vec<(AccountId, String)> {
+    identities.sort_by_key(|identity| !identity.is_default);
+    identities
+        .into_iter()
+        .map(|identity| (identity.account, identity.address))
+        .chain(
+            accounts
+                .into_iter()
+                .map(|account| (account.id, account.address)),
+        )
+        .filter_map(|(id, address)| Some((id, mailbox_key(address.as_str())?)))
+        .collect()
+}
+
+/// Personal responses only count for the account that owns this calendar.
+pub(crate) fn calendar_answer(
+    event: &CalendarOccurrence,
+    calendars: &[Calendar],
+    addresses: &[(AccountId, String)],
+) -> Option<fluxmail_proto::ParticipationStatus> {
+    if event.attendees.is_empty() || event.organizer.is_none() {
+        return None;
+    }
+    let owner = calendars
+        .iter()
+        .find(|calendar| calendar.id == event.calendar)?
+        .account?;
+    addresses
+        .iter()
+        .filter(|(id, _)| *id == owner)
+        .find_map(|(_, address)| {
+            event
+                .attendees
+                .iter()
+                .find(|guest| {
+                    let raw = guest.address.trim();
+                    raw.eq_ignore_ascii_case(address)
+                        || (!raw.is_ascii()
+                            && mailbox_key(raw).as_deref() == Some(address.as_str()))
+                })
+                .map(|guest| guest.status)
+        })
+}
 
 /// What is still in the outbox, independently of any answer already sent.
 #[derive(Clone, PartialEq)]

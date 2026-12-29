@@ -13,7 +13,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    recipient::{recipient_address, split_display_address, tokens},
+    recipient::{mailbox_key, recipient_address, split_display_address, tokens},
     store::Store,
     ui::{self, ButtonSize, Icon, Variant, composer::recipient_choice_row},
 };
@@ -113,21 +113,21 @@ fn participant(name: Option<&str>, address: &str) -> Option<Participant> {
     })
 }
 
-fn key(row: &Participant) -> String {
-    row.address.trim().to_lowercase()
+fn key(row: &Participant) -> Option<String> {
+    mailbox_key(&row.address)
 }
 
 /// Validate the entire paste before adding anyone. A repeat of a saved
 /// attendee must not reset their previous role, display name or RSVP.
 fn additions(rows: &[Participant], input: &str) -> Result<(Vec<Participant>, usize), usize> {
-    let mut known: HashSet<_> = rows.iter().map(key).collect();
+    let mut known: HashSet<_> = rows.iter().filter_map(key).collect();
     let mut additions = Vec::new();
     let mut skipped = 0;
     for (index, token) in tokens(input).enumerate() {
         let row = split_display_address(token)
             .and_then(|(name, address)| participant(name, address))
             .ok_or(index + 1)?;
-        if known.insert(key(&row)) {
+        if known.insert(key(&row).ok_or(index + 1)?) {
             additions.push(row);
         } else {
             skipped += 1;
@@ -310,7 +310,12 @@ impl Draft {
             },
         )
         .header(header)
-        .key_at(move |i| self.rows.with(|items| items.get(i).map(key)))
+        // Imported entries may use both spellings of an international
+        // domain. Keep both rows editable without merging their metadata.
+        .key_at(move |i| {
+            self.rows
+                .with(|items| items.get(i).map(|row| row.address.clone()))
+        })
         .estimated_item_size(px(74.0))
         .flex_1()
         .min_h(px(0.0));
@@ -421,7 +426,8 @@ fn contacts(page: ContactPage) -> Vec<Participant> {
     for person in page.items {
         for email in person.emails {
             if let Some(row) = participant(Some(&person.name), &email.address)
-                && known.insert(key(&row))
+                && let Some(address) = key(&row)
+                && known.insert(address)
             {
                 result.push(row);
             }
@@ -439,11 +445,14 @@ impl Draft {
         let term = computed(move || search.with(|s| s.trim().to_owned()));
         let offset = signal(0_u32);
         let picked = signal(Vec::<Participant>::new());
+        let picked_keys = computed(move || {
+            picked.with(|rows| rows.iter().filter_map(key).collect::<HashSet<_>>())
+        });
         let changed = signal(false);
         let revision = signal(untracked(|| store.contacts_revision()));
         let used: HashSet<_> = self
             .rows
-            .with_untracked(|rows| rows.iter().map(key).collect());
+            .with_untracked(|rows| rows.iter().filter_map(key).collect());
         let used = Rc::new(used);
         effect(move || {
             let current = store.contacts_revision();
@@ -496,10 +505,11 @@ impl Draft {
             let rows = nsh_core::element::list(people.len(), move |at| {
                 let people = Rc::clone(&people);
                 let row = computed(move || people.get(at.index()).cloned());
+                let address = computed(move || row.with(|who| who.as_ref().and_then(key)));
                 let used = Rc::clone(&used);
                 let unavailable = computed(move || {
                     revision.get() != store.contacts_revision()
-                        || row.with(|row| row.as_ref().is_none_or(|row| used.contains(&key(row))))
+                        || address.with(|key| key.as_ref().is_none_or(|k| used.contains(k)))
                 });
                 let unavailable = move || unavailable.get();
                 recipient_choice_row(
@@ -507,21 +517,24 @@ impl Draft {
                     move || row.get().and_then(|entry| entry.name).unwrap_or_default(),
                     move || {
                         unavailable()
-                            || row.with(|row| {
-                                row.as_ref().is_some_and(|who| {
-                                    picked.with(|rows| rows.iter().any(|p| key(p) == key(who)))
-                                })
+                            || address.with(|value| {
+                                value
+                                    .as_ref()
+                                    .is_some_and(|who| picked_keys.with(|keys| keys.contains(who)))
                             })
                     },
                     unavailable,
                     move || {
                         if !untracked(unavailable)
                             && let Some(person) = row.get_untracked()
+                            && let Some(address) = address.get_untracked()
                         {
                             changed.set(false);
-                            let address = key(&person);
                             picked.update(|rows| {
-                                if let Some(index) = rows.iter().position(|p| key(p) == address) {
+                                if let Some(index) = rows
+                                    .iter()
+                                    .position(|p| key(p).is_some_and(|k| k == address))
+                                {
                                     rows.remove(index);
                                 } else {
                                     rows.push(person);

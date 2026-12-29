@@ -7,7 +7,11 @@ use fluxmail_proto::{
 };
 
 use super::clean;
-use crate::{pages::calendar::moves, recipient::recipient_address, store::ComposeSender};
+use crate::{
+    pages::calendar::moves,
+    recipient::{mailbox_key, recipient_address},
+    store::ComposeSender,
+};
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Person {
@@ -110,7 +114,10 @@ pub(super) fn roster(event: &CalendarOccurrence, own: &HashSet<String>) -> Roste
             invalid += 1;
             continue;
         };
-        let key = address.as_str().to_lowercase();
+        let Some(key) = mailbox_key(address.as_str()) else {
+            invalid += 1;
+            continue;
+        };
         let observer = !organizer && person.role == ParticipantRole::NonParticipant;
         let optional = observer || person.role == ParticipantRole::Optional;
         if let Some(existing) = by_address.get(&key).and_then(|i| people.get_mut(*i)) {
@@ -151,11 +158,14 @@ pub(super) fn suggested_sender(
     account: Option<AccountId>,
     people: &[Person],
 ) -> Option<usize> {
+    let invited: HashSet<_> = people
+        .iter()
+        .filter(|person| person.own)
+        .filter_map(|person| mailbox_key(&person.mail.address))
+        .collect();
     let mut matches = senders.iter().enumerate().filter(|(_, sender)| {
         account.is_none_or(|id| id == sender.account)
-            && people.iter().any(|person| {
-                person.own && person.mail.address.eq_ignore_ascii_case(&sender.address)
-            })
+            && mailbox_key(&sender.address).is_some_and(|key| invited.contains(&key))
     });
     match (matches.next(), matches.next()) {
         (Some((index, _)), None) => Some(index),
