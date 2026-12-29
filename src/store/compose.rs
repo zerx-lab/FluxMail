@@ -20,7 +20,7 @@ use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use nsh_core::prelude::{SharedString, timer};
 
 use super::{
-    Message, Store,
+    Message, RecipientPolicy, Store,
     gmail::{Either, race},
 };
 
@@ -199,6 +199,7 @@ impl Store {
         mut draft: Draft,
         submission: Submission,
         sender: &ComposeSender,
+        reviewed: Option<&RecipientPolicy>,
     ) -> Result<(), Message> {
         draft.expected_sender = Some(sender.address.to_string());
         // Older engines also check the address on files from the mailbox.
@@ -225,6 +226,14 @@ impl Store {
                 .map(|_| id),
             None => None,
         };
+        // Looking up the saved draft can yield. Check the actual mailbox and
+        // the reviewed domain list at the last point before submitting.
+        if submission != Submission::SaveDraft {
+            self.check_recipient_policy(
+                draft.account,
+                reviewed.ok_or(Message::Label("office.domains.changed"))?,
+            )?;
+        }
         self.send(match submission {
             Submission::SaveDraft => Command::SaveDraft { draft, replaces },
             Submission::Send => Command::SendMessage { draft, replaces },

@@ -4258,6 +4258,7 @@ dependencies = [
  "fluxmail-net",
  "fluxmail-proto",
  "fluxmail-store-sqlite",
+ "idna",
  "jiff",
  "log",
  "mail-parser",

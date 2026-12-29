@@ -175,6 +175,7 @@ jiff.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 whatlang = "0.18"
 url.workspace = true
+idna.workspace = true
 sha2.workspace = true
 roxmltree.workspace = true
 ammonia.workspace = true

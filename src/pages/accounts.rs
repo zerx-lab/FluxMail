@@ -7,6 +7,7 @@
 mod card_dav;
 mod coverage;
 mod dkim;
+mod domains;
 pub(super) mod guard;
 mod identities;
 mod limits;
@@ -351,6 +352,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                 "accounts.receipts.title",
                 receipt_picker(store, account),
             ))
+            .child(domains::setting(store, account, true))
             .child(ui::accounts::property(
                 "accounts.card_dav.title",
                 card_dav::property_value(store, account, move || card_dav.set(true)),
@@ -579,6 +581,7 @@ fn account_card(
             )
             .child(ui::row_divider())
             .child(receipt_row(store, account))
+            .child(domains::setting(store, account, false))
             .child(ui::row_divider())
             .child(
                 ui::nav_row(Icon::Pencil, tr("accounts.profile.title"))

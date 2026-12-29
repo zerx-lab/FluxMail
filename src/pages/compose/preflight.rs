@@ -2,6 +2,7 @@
 //! include blind recipient addresses in the dialog, or read attachment bytes.
 
 use super::{Action, ComposeSender, Draft, Store, ui};
+use crate::store::ExternalRecipients;
 
 const EXPOSED_RECIPIENTS: usize = 10;
 
@@ -12,6 +13,8 @@ pub(super) struct Review {
     other_account: bool,
     exposed: Option<usize>,
     domain: Option<(String, &'static str)>,
+    blind_typo: bool,
+    pub(super) external: Option<ExternalRecipients>,
 }
 
 impl Review {
@@ -21,7 +24,6 @@ impl Review {
             .to
             .iter()
             .chain(&draft.cc)
-            .chain(&draft.bcc)
             .find_map(|person| suspect_domain(&person.address));
         Self {
             empty_subject: draft.subject.trim().is_empty(),
@@ -36,6 +38,11 @@ impl Review {
             }),
             exposed: (visible >= EXPOSED_RECIPIENTS).then_some(visible),
             domain,
+            blind_typo: draft
+                .bcc
+                .iter()
+                .any(|person| suspect_domain(&person.address).is_some()),
+            external: None,
         }
     }
 
@@ -53,6 +60,13 @@ impl Review {
         if self.other_account {
             items.push(nsh_core::t!("compose.review.account"));
         }
+        if let Some(external) = &self.external {
+            items.push(format!(
+                "{}\n{}",
+                external_summary(external),
+                nsh_core::t!("office.review.check")
+            ));
+        }
         if let Some((typed, suggested)) = self.domain {
             items.push(nsh_core::t!(
                 "compose.review.domain",
@@ -62,6 +76,9 @@ impl Review {
         }
         if let Some(count) = self.exposed {
             items.push(nsh_core::t!("compose.review.exposed", count = count));
+        }
+        if self.blind_typo {
+            items.push(nsh_core::t!("office.review.blind_typo"));
         }
         if self.missing_file {
             items.push(nsh_core::t!("compose.review.file"));
@@ -88,6 +105,26 @@ impl Review {
             }
         }
     }
+}
+
+pub(super) fn external_summary(review: &ExternalRecipients) -> String {
+    let mut lines = Vec::new();
+    if review.visible > 0 {
+        lines.push(nsh_core::t!(
+            "office.review.visible",
+            count = review.visible
+        ));
+    }
+    if review.blind > 0 {
+        lines.push(nsh_core::t!("office.review.blind", count = review.blind));
+    }
+    if !review.domains.is_empty() {
+        lines.push(nsh_core::t!(
+            "office.review.examples",
+            domains = review.domains.join(", ")
+        ));
+    }
+    lines.join(" ")
 }
 
 fn suspect_domain(address: &str) -> Option<(String, &'static str)> {

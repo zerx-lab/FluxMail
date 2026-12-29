@@ -16,7 +16,7 @@ use crate::{
     i18n::tr,
     pages::people::{display_header, display_mailbox_address, person_card_with_trigger},
     recipient::{delimiters, recipient_address, split_display_address, tokens},
-    store::{ComposeSender, ContactSuggestion, Store},
+    store::{ComposeSender, ContactSuggestion, Domains, Store},
     ui::{self, ButtonSize},
 };
 
@@ -224,6 +224,12 @@ impl Recipients {
         let cc_ref = element_ref();
         let bcc_ref = element_ref();
         let hidden = signal(HashSet::<String>::new());
+        let domains = computed(move || {
+            store
+                .recipient_policy(sender.with(|s| s.account))
+                .map(|policy| policy.domains)
+                .unwrap_or_default()
+        });
         let open = session.picker;
         let busy = session.busy;
         let show_cc = session.show_cc;
@@ -296,6 +302,7 @@ impl Recipients {
                 Autocomplete {
                     store,
                     sender,
+                    domains,
                     busy,
                     picker: open,
                     hidden,
@@ -310,6 +317,25 @@ impl Recipients {
             .child(recipient_row(Field::To, to_ref))
             .child(when(show_cc, move || recipient_row(Field::Cc, cc_ref)))
             .child(when(show_bcc, move || recipient_row(Field::Bcc, bcc_ref)))
+            .child(dynamic(move || {
+                // Count complete addresses still being typed as well as chips.
+                let count = domains.with(|domains| {
+                    if domains.count() == 0 {
+                        return 0;
+                    }
+                    self.everyone()
+                        .iter()
+                        .filter(|address| domains.external(address))
+                        .count()
+                });
+                (count > 0).then(|| {
+                    ui::compose_header_row(
+                        tr("office.review.label"),
+                        ui::note(move || nsh_core::t!("office.review.live", count = count)),
+                        None,
+                    )
+                })
+            }))
             .child(privacy::action(self, session, moved))
             .child(dynamic(move || {
                 open.get().map(|field| {
@@ -430,6 +456,7 @@ pub(super) fn parse_recipient_tokens(
 struct Autocomplete<E> {
     store: Store,
     sender: Signal<ComposeSender>,
+    domains: Memo<Domains>,
     busy: Signal<bool>,
     picker: Signal<Option<Field>>,
     hidden: Signal<HashSet<String>>,
@@ -448,6 +475,7 @@ fn recipient_header_row(
     let Autocomplete {
         store,
         sender,
+        domains,
         busy,
         picker,
         hidden,
@@ -679,6 +707,14 @@ fn recipient_header_row(
                         }
                     };
                     let address = person.address.clone();
+                    let (label, detail) = if domains.with(|domains| domains.external(&address)) {
+                        (
+                            SharedString::from(nsh_core::t!("office.review.badge", name = label)),
+                            SharedString::from(nsh_core::t!("office.review.badge", name = detail)),
+                        )
+                    } else {
+                        (label, detail)
+                    };
                     let trigger = ui::composer::recipient_chip_trigger(
                         label.clone(),
                         detail.clone(),

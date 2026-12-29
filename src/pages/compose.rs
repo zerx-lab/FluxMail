@@ -1637,7 +1637,7 @@ fn compose_editor_body(
             return;
         }
         let mode = editor_mode.get_untracked();
-        let (mut draft, review) = match quote.with_untracked(|quote| {
+        let (mut draft, mut review) = match quote.with_untracked(|quote| {
             fields_for_submit.build_draft(compose, quote.as_deref(), mode, action)
         }) {
             Ok(draft) => draft,
@@ -1645,6 +1645,16 @@ fn compose_editor_body(
                 issue.set(Some(err));
                 return;
             }
+        };
+        let policy = if action.sends() {
+            let Some(policy) = store.recipient_policy(draft.account) else {
+                issue.set(Some(Issue::SenderMissing));
+                return;
+            };
+            review.external = policy.review_draft(&draft);
+            Some(policy)
+        } else {
+            None
         };
         if let Some(cache) = cache
             && !cache.begin(compose.0, action)
@@ -1829,7 +1839,9 @@ fn compose_editor_body(
             waiting.try_set(None);
 
             let protected = draft.protection.is_some();
-            let result = store.queue_composition(draft, submission, &sender).await;
+            let result = store
+                .queue_composition(draft, submission, &sender, policy.as_ref())
+                .await;
             drop(leases);
             batch(|| {
                 end_submission();

@@ -44,6 +44,7 @@ mod network;
 #[cfg(test)]
 mod notification_tests;
 mod notifications;
+mod organization;
 mod organizer;
 mod preferences;
 mod reader_actions;
@@ -103,6 +104,7 @@ pub(crate) use network::{CertificateCheck, Server};
 pub(crate) use notifications::{
     MoveKind, MoveReceipt, Moved, Notifications, UndoOffer, provide_surface_shown,
 };
+pub(crate) use organization::{Domains, ExternalRecipients, RecipientPolicy};
 pub(crate) use preferences::{
     Blur, CalendarLook, CalendarPeriod, CloseAction, Glass, InboxLayout, Language,
     MailNotificationMode, Palette, Preferences, SwipeAction, Swipes, ThemeMode, TranslationTarget,
@@ -273,6 +275,7 @@ pub(crate) struct Store {
     calendar_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
+    organization_domains: Signal<organization::Book>,
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
     /// The brand logos sender domains earned, by domain.
@@ -370,6 +373,7 @@ impl Store {
             calendar_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
+            organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),
             sender_logos: signal(HashMap::new()),
             site_icons: signal(HashMap::new()),
@@ -665,6 +669,7 @@ impl Store {
             Ok(Response::Accounts(accounts)) => {
                 self.accounts.set(accounts);
                 self.prune_attachment_filters();
+                self.prune_organization_domains();
             }
             Ok(_) => {
                 return unexpected_snapshot("accounts");
@@ -802,6 +807,7 @@ impl Store {
                     }
                 });
                 self.prune_attachment_filters();
+                self.prune_organization_domains();
             }),
             Event::AccountRemoved { id } => batch(|| {
                 // A message of another account can be loading: the engine
@@ -820,6 +826,7 @@ impl Store {
                 self.accounts
                     .update(|accounts| accounts.retain(|known| known.id != id));
                 self.prune_attachment_filters();
+                self.prune_organization_domains();
                 self.mailboxes
                     .update(|folders| folders.retain(|folder| folder.account != id));
                 self.sync
