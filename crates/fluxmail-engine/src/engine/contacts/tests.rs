@@ -1407,6 +1407,55 @@ fn importing_the_same_uid_never_retargets_a_remote_group() {
 }
 
 #[test]
+fn creating_a_local_group_uses_only_the_reviewed_unchanged_saved_contacts() {
+    let rig = rig();
+    let ada = add(&rig, "Ada", "shared@example.org");
+    let grace = add(&rig, "Grace", "shared@example.org");
+    let people = page(&rig, Default::default()).items;
+    let create = |name: &str, people| {
+        rig.engine.execute(Command::CreateContactGroupChecked {
+            name: name.to_owned(),
+            people,
+        })
+    };
+    let mut storage = rig.fx.storage.clone();
+    let mut current = state_of(&rig, grace.id).unwrap();
+    current.contact.fields.department = Some("Different team".into());
+    storage.update_contact(&current).unwrap();
+    assert!(
+        matches!(create("Lab", people.clone()), Err(Error::ContactChanged(id)) if id == grace.id)
+    );
+    current.contact.fields.department = None;
+    current.contact.uses = 9;
+    storage.update_contact(&current).unwrap();
+    let mut alias = stored(99, "Duplicate", "other@example.org", false, 0, None);
+    alias.contact.uid = ada.uid.to_uppercase();
+    let alias = storage.insert_contact(&alias).unwrap();
+    assert!(
+        matches!(create("Lab", people.clone()), Err(Error::ContactChanged(id)) if id == ada.id)
+    );
+    storage.delete_contact(alias).unwrap();
+    let mut repeated = people.clone();
+    repeated.extend(people.clone());
+    assert!(create("Lab", repeated).is_err());
+    assert!(create("Lab", Vec::new()).is_err());
+    assert!(groups(&rig).is_empty());
+    let unrelated = add(&rig, "Later", "later@example.org");
+    create("Lab", people.clone()).unwrap();
+    assert!(create(" lab ", people.clone()).is_err());
+    let group = groups(&rig).remove(0);
+    assert_eq!(group.members, [ada.id, grace.id]);
+    assert!(group.source.is_none());
+    assert!(!group.members.contains(&unrelated.id));
+    current.contact.collected = true;
+    storage.update_contact(&current).unwrap();
+    assert!(create("Unsaved", people.clone()).is_err());
+    storage.delete_contact(grace.id).unwrap();
+    assert!(create("Removed", people).is_err());
+    assert_eq!(groups(&rig).len(), 1);
+}
+
+#[test]
 fn local_groups_can_be_edited_exported_and_imported_with_their_members() {
     let rig = rig();
     let ada = add(&rig, "Ada", "ada@example.org");

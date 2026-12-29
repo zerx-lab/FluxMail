@@ -1993,6 +1993,14 @@ pub enum Command {
         #[serde(default)]
         account: Option<AccountId>,
     },
+    /// Create one local group from exactly these reviewed saved contacts.
+    /// Refuse a changed, missing or ambiguous member and an existing local
+    /// group of the same name. Answered with [`Event::ContactsChanged`].
+    CreateContactGroupChecked {
+        name: String,
+        #[debug(skip)]
+        people: Vec<crate::ContactSummary>,
+    },
     /// Renames a contact group. Answered with [`Event::ContactsChanged`].
     RenameContactGroup {
         id: ContactId,
@@ -5062,6 +5070,10 @@ mod tests {
         round_trip(&Command::RemoveContactsChecked {
             people: page.items.clone(),
             expected,
+        });
+        round_trip(&Command::CreateContactGroupChecked {
+            name: "Research".to_owned(),
+            people: page.items.clone(),
         });
         round_trip(&Response::ContactPage(page));
         round_trip(&Query::ContactsByEmail {

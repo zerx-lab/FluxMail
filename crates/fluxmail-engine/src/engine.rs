@@ -668,6 +668,9 @@ impl Engine {
                 members,
                 account,
             } => self.add_contact_group(&name, &members, account),
+            Command::CreateContactGroupChecked { name, people } => {
+                self.create_contact_group_checked(&name, &people)
+            }
             Command::RenameContactGroup { id, name } => self.rename_contact_group(id, &name),
             Command::AddContactGroupMembers { id, members } => {
                 self.add_contact_group_members(id, &members)

@@ -519,6 +519,51 @@ impl Engine {
         Ok(())
     }
 
+    /// The reviewed rows and all current UID references are checked under
+    /// the same lock as the only write. A local group may reference any
+    /// physical book, so every member UID must be unambiguous globally.
+    pub(super) fn create_contact_group_checked(
+        &self,
+        name: &str,
+        people: &[ContactSummary],
+    ) -> Result<(), Error> {
+        let name = group_name(name)?;
+        if people.is_empty() {
+            return Err(Error::InvalidContact(
+                "select at least one saved contact".into(),
+            ));
+        }
+        let uid = new_uid()?;
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let folded = name.to_lowercase();
+        if storage.contact_groups()?.iter().any(|group| {
+            group.contact.source.is_none()
+                && group.contact.fields.name.trim().to_lowercase() == folded
+        }) {
+            return Err(Error::InvalidContact(
+                "a local group already has this name".into(),
+            ));
+        }
+        let candidates = storage.contact_candidates(false)?;
+        let index = MemberIndex::new(&candidates);
+        let mut seen = HashSet::new();
+        let mut keys = Vec::with_capacity(people.len());
+        for row in people {
+            let key = vcard::member_key(&row.uid);
+            let Some([current]) = index.by_uid.get(&key).map(Vec::as_slice) else {
+                return Err(Error::ContactChanged(row.id));
+            };
+            if key.is_empty() || !seen.insert(row.id) || !current.same_recipient(row) {
+                return Err(Error::ContactChanged(row.id));
+            }
+            keys.push(key);
+        }
+        storage.insert_contact(&new_group(uid, name, keys, None, now))?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
     /// Puts a group of this device back from a backup, its members given as
     /// [`vcard::member_key`]s: `held`, when it is still here, gets the
     /// members it lacks; else the group is made.

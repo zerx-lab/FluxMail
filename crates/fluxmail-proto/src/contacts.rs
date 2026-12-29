@@ -322,6 +322,23 @@ pub struct ContactSummary {
     pub source: Option<ContactSource>,
 }
 
+impl ContactSummary {
+    /// Compare the card and its destination as reviewed in a contact list.
+    /// Exchanged mail can change usage counters without changing the person.
+    pub fn same_recipient(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.uid == other.uid
+            && self.source == other.source
+            && self.book == other.book
+            && self.collected == other.collected
+            && self.name == other.name
+            && self.organization == other.organization
+            && self.department == other.department
+            && self.title == other.title
+            && self.emails == other.emails
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactPage {
     pub items: Vec<ContactSummary>,
