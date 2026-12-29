@@ -99,6 +99,63 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
 }
 
 impl Engine {
+    /// Share only the reviewed meeting. A fresh UID prevents an import
+    /// from changing the recipient's copy of the original invitation.
+    pub(in crate::engine) fn calendar_share(
+        &self,
+        occurrence: &CalendarOccurrence,
+        zone: Option<&str>,
+        include_location: bool,
+    ) -> Result<Bytes, Error> {
+        let start = occurrence.start;
+        let current = self
+            .calendar_events(start, start.saturating_add(1), zone.map(str::to_owned))?
+            .into_iter()
+            .find(|item| item == occurrence)
+            .ok_or(Error::CalendarChanged)?;
+        let now = self.shared.clock.now();
+        // Expand floating times in the sharer's zone once. The file carries
+        // instants, or calendar dates with an exclusive end for whole days.
+        let time = |seconds| EventTime {
+            seconds,
+            zone: EventZone::Utc,
+            all_day: current.all_day,
+        };
+        let event = CalendarEvent {
+            id: current.event,
+            calendar: current.calendar,
+            uid: crate::compose::new_message_id("calendar@fluxmail"),
+            summary: current.summary,
+            description: None,
+            location: if include_location {
+                current.location
+            } else {
+                None
+            },
+            start: time(current.start),
+            end: time(current.end),
+            recurrence: None,
+            exdates: Vec::new(),
+            overrides: Vec::new(),
+            status: current.status,
+            organizer: None,
+            attendees: Vec::new(),
+            reminders: Vec::new(),
+            message: None,
+            created: now,
+            updated: now,
+        };
+        if event.summary.trim().is_empty()
+            || event.summary.trim().chars().count() > MAX_NAME_CHARS
+            || !valid_range(&event.start, &event.end)
+        {
+            return Err(invalid("cannot share an invalid event"));
+        }
+        invites::write_file("", &[event])
+            .map(Bytes)
+            .ok_or_else(|| invalid("cannot share this event within the file size limit"))
+    }
+
     pub(in crate::engine) fn calendar_import(
         &self,
         calendar: CalendarId,

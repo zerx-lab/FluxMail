@@ -582,6 +582,15 @@ pub enum Query {
         calendar: CalendarId,
         event: Option<CalendarEventId>,
     },
+    /// A standalone iCalendar copy of the reviewed occurrence. Do not
+    /// include participants, private notes, reminders or the original UID.
+    CalendarShare {
+        occurrence: Box<CalendarOccurrence>,
+        #[serde(default)]
+        zone: Option<String>,
+        #[serde(default)]
+        include_location: bool,
+    },
     /// Instances of the events of enabled calendars between `from` and `to`
     /// (seconds since the Unix epoch), with recurring events expanded.
     /// `zone` is the IANA zone floating times are read in; `None` reads them
@@ -864,6 +873,7 @@ pub enum Response {
     Calendars(Vec<Calendar>),
     CalendarImportPreview(crate::CalendarImport),
     CalendarExport(Bytes),
+    CalendarShare(Bytes),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
     CalendarReminder(Option<Box<CalendarOccurrence>>),
@@ -5389,6 +5399,16 @@ mod tests {
             reminders: Vec::new(),
         };
         round_trip(&Response::CalendarEvents(vec![occurrence.clone()]));
+        for include_location in [false, true] {
+            round_trip(&Query::CalendarShare {
+                occurrence: Box::new(occurrence.clone()),
+                zone: Some("Europe/Berlin".to_owned()),
+                include_location,
+            });
+        }
+        round_trip(&Response::CalendarShare(crate::Bytes(
+            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
+        )));
         for scope in [
             crate::CalendarReplyScope::Occurrence,
             crate::CalendarReplyScope::Series {

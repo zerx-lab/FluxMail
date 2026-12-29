@@ -18,6 +18,120 @@ fn preview(engine: &Engine, calendar: CalendarId, data: &Bytes) -> CalendarImpor
     counts
 }
 
+fn share(event: &CalendarOccurrence, include_location: bool) -> Query {
+    Query::CalendarShare {
+        occurrence: Box::new(event.clone()),
+        zone: Some("Asia/Shanghai".into()),
+        include_location,
+    }
+}
+
+#[test]
+fn shared_meeting_copies_only_the_reviewed_occurrence_with_an_independent_uid() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let source = file(
+        "BEGIN:VEVENT\nUID:private@example.org\nSUMMARY:Team\nDTSTART:20260301T090000Z\n\
+        LOCATION:Office\nDESCRIPTION:Internal notes\nRRULE:FREQ=DAILY;COUNT=2\n\
+        ORGANIZER:mailto:lead@example.org\nATTENDEE:mailto:ada@example.org\n\
+        BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT10M\nDESCRIPTION:Soon\nEND:VALARM\n\
+        END:VEVENT\nBEGIN:VEVENT\nUID:private@example.org\nRECURRENCE-ID:20260302T090000Z\n\
+        DTSTART:20260302T233000Z\nDTEND:20260303T003000Z\nSUMMARY:Planning\n\
+        LOCATION:Room 2\\, upstairs\nEND:VEVENT",
+    );
+    engine
+        .calendar_import(
+            calendar,
+            &source.0,
+            Some(CalendarImport {
+                add: 1,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let events = occurrences(&engine, 1_767_225_600, 1_798_761_600);
+    let [_, moved]: &[CalendarOccurrence; 2] = events.as_slice().try_into().unwrap();
+    assert_ne!(moved.start, moved.instance);
+    assert!(!moved.attendees.is_empty() && !moved.reminders.is_empty());
+    for location in [false, true] {
+        let Response::CalendarShare(data) = engine.query(share(moved, location)).unwrap() else {
+            panic!("expected a calendar file");
+        };
+        assert_eq!(preview(&engine, calendar, &data).add, 1);
+        let text = String::from_utf8(data.0).unwrap();
+        assert_eq!(text.matches("BEGIN:VEVENT").count(), 1);
+        assert!(text.contains("SUMMARY:Planning\r\n"));
+        assert!(text.contains("DTSTART:20260302T233000Z\r\n"));
+        assert!(text.contains("DTEND:20260303T003000Z\r\n"));
+        for field in [
+            "METHOD:",
+            "EXDATE",
+            "RRULE",
+            "RECURRENCE-ID",
+            "VALARM",
+            "DESCRIPTION",
+            "ATTENDEE",
+            "ORGANIZER",
+            "X-WR-CALNAME",
+            "example.org",
+            "Office",
+            "Internal notes",
+        ] {
+            assert!(!text.contains(field), "{field} leaked");
+        }
+        assert_eq!(text.contains("LOCATION:Room 2\\, upstairs"), location);
+    }
+    assert_eq!(occurrences(&engine, 1_767_225_600, 1_798_761_600), events);
+    engine
+        .execute(Command::DeleteCalendarEvent {
+            id: moved.event,
+            recurrence_id: Some(at(moved.instance)),
+        })
+        .unwrap();
+    assert!(matches!(
+        engine.query(share(moved, true)),
+        Err(Error::CalendarChanged)
+    ));
+}
+
+#[test]
+fn shared_meeting_resolves_floating_hours_and_preserves_whole_day_dates() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let data = file(
+        "BEGIN:VEVENT\nUID:day\nSUMMARY:Trip\nDTSTART;VALUE=DATE:20260301\n\
+        DTEND;VALUE=DATE:20260303\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:hour\nSUMMARY:Review\nDTSTART:20260303T090000\n\
+        DTEND:20260303T093000\nEND:VEVENT",
+    );
+    engine
+        .calendar_import(
+            calendar,
+            &data.0,
+            Some(CalendarImport {
+                add: 2,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let events = engine
+        .calendar_events(1_767_225_600, 1_798_761_600, Some("Asia/Shanghai".into()))
+        .unwrap();
+    let [trip, review]: &[CalendarOccurrence; 2] = events.as_slice().try_into().unwrap();
+    let wire = |item| {
+        let Response::CalendarShare(data) = engine.query(share(item, false)).unwrap() else {
+            panic!("expected a calendar file");
+        };
+        String::from_utf8(data.0).unwrap()
+    };
+    assert!(wire(trip).contains("DTSTART;VALUE=DATE:20260301\r\nDTEND;VALUE=DATE:20260303"));
+    assert!(wire(review).contains("DTSTART:20260303T010000Z\r\nDTEND:20260303T013000Z"));
+    assert!(matches!(
+        engine.calendar_share(review, None, false),
+        Err(Error::CalendarChanged)
+    ));
+}
+
 #[test]
 fn preview_is_read_only_and_a_stale_confirmation_cannot_duplicate_a_series() {
     let (_fx, engine) = engine();

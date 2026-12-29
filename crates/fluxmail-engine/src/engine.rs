@@ -350,6 +350,13 @@ impl Engine {
             Query::CalendarExport { calendar, event } => self
                 .calendar_export(calendar, event)
                 .map(Response::CalendarExport),
+            Query::CalendarShare {
+                occurrence,
+                zone,
+                include_location,
+            } => self
+                .calendar_share(&occurrence, zone.as_deref(), include_location)
+                .map(Response::CalendarShare),
             Query::CalendarEvents { from, to, zone } => self
                 .calendar_events(from, to, zone)
                 .map(Response::CalendarEvents),
