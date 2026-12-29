@@ -447,10 +447,47 @@ impl Store {
         self.send(Command::Sync { account }).await
     }
 
-    /// Asks the server for older messages in one folder. The engine caps
-    /// `count` at 500 and announces any downloaded messages through events.
-    pub(crate) async fn fetch_older(self, mailbox: MailboxId, count: u32) -> Result<(), Message> {
-        self.send_mail(Command::FetchOlder { mailbox, count }).await
+    /// The folder for which this account already requested an older page.
+    pub(crate) fn reading_history(self, account: AccountId) -> Option<MailboxId> {
+        self.history_reads
+            .with(|reads| reads.get(&account).copied())
+    }
+
+    /// Reserve the worker before dispatch. The read continues if a dialog
+    /// closes or the person switches folders. Only its final answer frees it.
+    pub(crate) fn fetch_older(
+        self,
+        mailbox: MailboxId,
+        count: u32,
+        finished: impl FnOnce(Result<(), Message>) + 'static,
+    ) {
+        let Some(folder) = self.managed_folder(mailbox) else {
+            return;
+        };
+        let account = folder.account;
+        if !folder.has_older || !folder.selectable || self.reading_history(account).is_some() {
+            return;
+        }
+        self.history_reads.update(|reads| {
+            reads.insert(account, mailbox);
+        });
+        self.run_operation(async move {
+            let result = self.send_mail(Command::FetchOlder { mailbox, count }).await;
+            self.history_reads.update(|reads| {
+                reads.remove(&account);
+            });
+            finished(result);
+        });
+    }
+
+    /// A read may fail while a different account is on screen.
+    pub(crate) fn report_older_failure(self, mailbox: MailboxId, error: Message) {
+        if let Some(folder) = self.managed_folder(mailbox)
+            && let Some(address) = self.account_address(folder.account)
+        {
+            let subject = format!("{address} · {}", folder.path.join(" / "));
+            self.report_for("notifications.fetch_older", subject.into(), error);
+        }
     }
 
     pub(crate) async fn set_flags(self, id: MessageId, change: FlagChange) -> Result<(), Message> {

@@ -1543,7 +1543,14 @@ pub(super) fn mail_shown(nav: Nav) -> impl Fn() -> bool + Copy + 'static {
 pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<bool>) -> AnyElement {
     let extensions = ensure_extensions();
     let draft = list.draft;
-    let backfill_busy = signal(false);
+    let backfill = computed(move || {
+        list.folder.with(|folder| {
+            let folder = folder.as_ref()?;
+            store
+                .reading_history(folder.account)
+                .map(|id| id == folder.id)
+        })
+    });
     let refresh_busy = signal(false);
     let syncing = computed(move || {
         let account = list.account.get();
@@ -2046,20 +2053,18 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 move || {
                     ui::foot_bar(
                         ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.fetch_older"))
-                            .busy(backfill_busy)
-                            .disabled(move || backfill_busy.get() || list.page.loading())
+                            .busy(move || backfill.get() == Some(true))
+                            .disabled(move || backfill.get().is_some() || list.page.loading())
                             .on_press(move || {
                                 let Some(id) = list.folder.with_untracked(|folder| {
                                     folder.as_ref().map(|folder| folder.id)
                                 }) else {
                                     return;
                                 };
-                                backfill_busy.set(true);
-                                store.run_operation(async move {
-                                    if let Err(error) = store.fetch_older(id, PAGE_SIZE).await {
-                                        store.report("notifications.fetch_older", error);
+                                store.fetch_older(id, PAGE_SIZE, move |answer| {
+                                    if let Err(error) = answer {
+                                        store.report_older_failure(id, error);
                                     }
-                                    backfill_busy.try_set(false);
                                 });
                             }),
                     )

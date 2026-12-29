@@ -72,8 +72,8 @@ use std::{
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
     Account, AccountId, AccountSync, Command, EmailAddress, Event, Failure, FailureKind, Mailbox,
-    MessageBody, MessageId, NetworkSettings, OperationId, OutboxId, OutboxItem, OutboxState,
-    PendingOperation, Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
+    MailboxId, MessageBody, MessageId, NetworkSettings, OperationId, OutboxId, OutboxItem,
+    OutboxState, PendingOperation, Query, ReplyReminder, Response, SavedSearch, SyncState, Tag,
 };
 use nsh_core::prelude::*;
 
@@ -246,6 +246,8 @@ pub(crate) struct Store {
     load: Signal<Load>,
     accounts: Signal<Vec<Account>>,
     mailboxes: Signal<Vec<Mailbox>>,
+    /// One older page per account worker, shared by the list and history dialog.
+    history_reads: Signal<HashMap<AccountId, MailboxId>>,
     sync: Signal<Vec<AccountSync>>,
     /// The accounts that completed a sync since the app opened.
     synced: Signal<HashSet<AccountId>>,
@@ -341,6 +343,7 @@ impl Store {
             load: signal(Load::Loading),
             accounts: signal(Vec::new()),
             mailboxes: signal(Vec::new()),
+            history_reads: signal(HashMap::new()),
             sync: signal(Vec::new()),
             synced: signal(HashSet::new()),
             outbox: signal(Vec::new()),

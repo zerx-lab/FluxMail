@@ -18,7 +18,7 @@ pub(super) fn dialog(
 ) -> impl IntoElement {
     ui::defer_form_sync();
     let id = account.with_untracked(|a| a.id);
-    let pending = signal(None::<MailboxId>);
+    let pending = computed(move || store.reading_history(id));
     let failure = signal(None::<Message>);
     let owner = Owner::current();
     let folders = computed(move || {
@@ -42,23 +42,18 @@ pub(super) fn dialog(
         {
             return;
         }
-        pending.set(Some(mailbox));
         failure.set(None);
-        store.run_operation(async move {
-            let answer = store.fetch_older(mailbox, PAGE).await;
+        store.fetch_older(mailbox, PAGE, move |answer| {
             if !owner.is_live() {
                 if let Err(problem) = answer {
-                    store.report("notifications.fetch_older", problem);
+                    store.report_older_failure(mailbox, problem);
                 }
                 return;
             }
-            batch(|| {
-                pending.set(None);
-                match answer {
-                    Ok(()) => source.refetch(),
-                    Err(error) => failure.set(Some(error)),
-                }
-            });
+            match answer {
+                Ok(()) => source.refetch(),
+                Err(error) => failure.set(Some(error)),
+            }
         });
     };
     let list = nsh_core::element::list(

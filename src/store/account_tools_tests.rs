@@ -71,8 +71,8 @@ struct Server {
     strands: Cell<bool>,
     /// How often DNS was asked for the DKIM record.
     lookups: Cell<u32>,
-    /// While set, sign-in servers and removals of someone's access answer
-    /// only once the sender is dropped.
+    /// While set, sign-in servers, history reads and removals of someone's
+    /// access answer only once the sender is dropped.
     holding: Cell<bool>,
     held: RefCell<Vec<Sender<()>>>,
     log: RefCell<Vec<String>>,
@@ -728,6 +728,20 @@ impl Backend for Connection {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if self.0.holding.get()
+            && let Command::FetchOlder { mailbox, count } = &command
+        {
+            self.0
+                .log
+                .borrow_mut()
+                .push(format!("waiting for history {} {count}", mailbox.get()));
+            let (sender, released) = async_channel::bounded::<()>(1);
+            self.0.held.borrow_mut().push(sender);
+            return Box::pin(async move {
+                released.recv().await.ok();
+                Err(Failure::new(FailureKind::Unavailable, "history timed out"))
+            });
+        }
         let held = self.0.holding.get() && matches!(command, Command::DeleteMailboxAcl { .. });
         let answer = self.0.execute(command);
         if !held {
@@ -771,6 +785,24 @@ fn app() -> impl IntoElement {
         server().queued.set(count.unwrap());
     });
     on_host_event("hold", |_| server().holding.set(true));
+    // The mailbox list asks for the same folder again and then for that
+    // of a second account while the first request is still on the wire.
+    on_host_event("other-history", move |_| {
+        let mut account = store.accounts().into_iter().next().unwrap();
+        account.id = AccountId::new(2);
+        account.address = EmailAddress::parse("ben@example.net").unwrap();
+        let mut folder = store.managed_folder(MailboxId::new(2)).unwrap();
+        folder.id = MailboxId::new(3);
+        folder.account = account.id;
+        store.apply(Event::AccountAdded(account));
+        store.apply(Event::MailboxesChanged {
+            account: folder.account,
+            mailboxes: vec![folder],
+        });
+        for id in [2, 3] {
+            store.fetch_older(MailboxId::new(id), 50, |_| {});
+        }
+    });
     on_host_event("release", |_| {
         server().holding.set(false);
         server().held.take();
@@ -1022,6 +1054,59 @@ fn local_counts_and_older_mail_follow_the_chosen_folder() -> Outcome {
         logged(&mut app, "history 2 50")?;
     }
     Ok(())
+}
+
+#[test]
+fn a_history_read_survives_reopening_and_can_be_retried_after_timeout() -> Outcome {
+    const OPEN: &str = "role:button[Local mail and sync history]";
+    const FETCH: &str = "role:button[Load up to 50 older messages from Team]";
+    let mut app = start(Root::of::<HistoryServer>(), true);
+    app.wait_for(OPEN)?;
+    send(&mut app, "hold")?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    app.press(FETCH)?;
+    app.wait_until("waiting for the server", GONE, |s| {
+        s.enabled(FETCH) == Ok(false)
+    })?;
+    app.press_key("escape")?;
+    app.wait_for_gone(FETCH, GONE)?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    same(app.screen().enabled(FETCH)?, false)?;
+    app.press_key("escape")?;
+    app.wait_for_gone(FETCH, GONE)?;
+    send(&mut app, "release")?;
+    app.wait_for("Couldn’t download older messages")?;
+    app.wait_for("ann@example.net · Team")?;
+    app.press("role:button[Dismiss notification]")?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    same(app.screen().enabled(FETCH)?, true)?;
+    app.press(FETCH)?;
+    app.wait_for("text:/Local copies in this scope: 57/")?;
+    app.wait_for_gone(FETCH, GONE)
+}
+
+#[test]
+fn a_pending_history_read_blocks_duplicates_but_not_another_account() -> Outcome {
+    const OPEN: &str = "role:button[Local mail and sync history for ann@example.net]";
+    const FETCH: &str = "role:button[Load up to 50 older messages from Team]";
+    let mut app = start(Root::of::<HistoryServer>(), false);
+    app.wait_for(OPEN)?;
+    send(&mut app, "hold")?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    app.press(FETCH)?;
+    app.press_key("escape")?;
+    app.wait_for_gone(FETCH, GONE)?;
+    logged(&mut app, "waiting for history 2 50")?;
+    send(&mut app, "other-history")?;
+    app.wait_for("role:button[Local mail and sync history for ben@example.net]")?;
+    logged(&mut app, "waiting for history 3 50")?;
+    same(times(&mut app, "waiting for history 2 50")?, 1)?;
+    send(&mut app, "release")?;
+    app.wait_for("ann@example.net · Team")
 }
 
 #[test]
