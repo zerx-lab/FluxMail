@@ -19,7 +19,7 @@ fn person<'a>(record: &'a InvitationRecord, address: &str) -> Option<&'a Invitat
     record
         .attendees
         .iter()
-        .find(|a| compose::same_address(&a.participant.address, address))
+        .find(|a| invites::same_address(&a.participant.address, address))
 }
 
 impl InvitationDispatch {
@@ -176,7 +176,7 @@ pub(in crate::engine::outgoing) fn verify(
     let account = entry.item.account;
     let same_sender = storage.identity(reply.identity)?.is_some_and(|identity| {
         identity.account == account
-            && compose::same_address(identity.address.as_str(), &reply.attendee.address)
+            && invites::same_address(identity.address.as_str(), &reply.attendee.address)
             && compose::wire_address(identity.address.as_str()) == entry.envelope.from
     });
     let same_organizer = reply.request.organizer.as_ref().is_some_and(|organizer| {

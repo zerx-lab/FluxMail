@@ -200,6 +200,10 @@ fn replying_to_a_moved_week_keeps_the_original_id_and_the_new_time() {
 }
 
 fn add_project_alias(inbox: &Inbox) {
+    add_alias(inbox, BOB);
+}
+
+fn add_alias(inbox: &Inbox, address: &str) {
     use fluxmail_proto::{EmailAddress, IdentityFields};
 
     inbox
@@ -208,7 +212,7 @@ fn add_project_alias(inbox: &Inbox) {
             account: inbox.account,
             fields: IdentityFields {
                 name: "Project alias".to_owned(),
-                address: EmailAddress::parse(BOB).unwrap(),
+                address: EmailAddress::parse(address).unwrap(),
                 reply_to: None,
                 signature: String::new(),
                 signature_html: None,
@@ -217,6 +221,78 @@ fn add_project_alias(inbox: &Inbox) {
             },
         })
         .unwrap();
+}
+
+#[test]
+fn idn_aliases_follow_moved_instance_rosters_replies_and_declined_reminders() {
+    const WIRE: &str = "project@xn--bcher-kva.de";
+    const DISPLAY: &str = "project@bücher.de";
+    for (base, moved) in [(DISPLAY, WIRE), (WIRE, DISPLAY)] {
+        let inbox = Inbox::open();
+        add_alias(&inbox, WIRE);
+        let entry = |start, recurrence, guest| {
+            event(2, 1, start, recurrence)
+                .replace(ADA, EVE)
+                .replace(BOB, guest)
+        };
+        let series = with_status(&entry("20261216T09", WEEKLY, base), base, "DECLINED");
+        let exception = entry("20261223T14", SECOND_WEEK, moved);
+        inbox.read(GRACE, &ics("REQUEST", &[series, exception]));
+        let shown = inbox.shown();
+        let week = second_week(&shown);
+        assert_eq!(week.attendees.len(), 2);
+        // The exception has an explicit list but no separate answer.
+        assert_eq!(inbox.standing(base), [ParticipationStatus::Declined; 3]);
+        assert!(alarms_at(&inbox, FIRST - 300).is_empty());
+        inbox
+            .engine
+            .execute(answer_at(
+                week,
+                Occurrence,
+                InvitationResponse::Accepted,
+                None,
+            ))
+            .unwrap();
+        let reply = next_reply(&inbox);
+        assert_eq!(reply.recurrence_id.unwrap().seconds, FIRST + WEEK);
+        assert_eq!(reply.attendees.first().unwrap().address, moved);
+        assert_eq!(
+            inbox.smtp.0.lock().unwrap().sends.last().unwrap().0.from,
+            WIRE
+        );
+        let after = inbox.shown();
+        let changed = second_week(&after);
+        assert_eq!(changed.attendees.len(), 2);
+        assert!(
+            changed
+                .attendees
+                .iter()
+                .any(|who| who.address == base && who.status == ParticipationStatus::Accepted)
+        );
+        assert_eq!(alarms_at(&inbox, week.start - 300).len(), 1);
+        assert!(alarms_at(&inbox, FIRST + 2 * WEEK - 300).is_empty());
+    }
+}
+
+#[test]
+fn a_malformed_invited_address_cannot_borrow_a_valid_idn_identity() {
+    let inbox = Inbox::open();
+    add_alias(&inbox, "project@xn--bcher-kva.de");
+    let malformed = event(2, 1, "20261216T09", WEEKLY)
+        .replace(ADA, EVE)
+        .replace(BOB, "pro ject@bücher.de");
+    let invitation = inbox.deliver(GRACE, &ics("REQUEST", &[malformed]));
+    let failure = respond(
+        &inbox.engine,
+        inbox.account,
+        invitation,
+        InvitationResponse::Accepted,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(failure.kind, FailureKind::InvalidInput);
+    assert!(outbox(&inbox.engine).is_empty());
+    assert!(inbox.smtp.0.lock().unwrap().sends.is_empty());
 }
 
 #[test]

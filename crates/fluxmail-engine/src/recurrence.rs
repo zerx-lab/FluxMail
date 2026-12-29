@@ -907,10 +907,10 @@ fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
         let invited: HashSet<_> = change
             .invited_addresses
             .iter()
-            .map(|address| address.trim().to_ascii_lowercase())
+            .map(|address| crate::invites::address_key(address))
             .collect();
         item.attendees
-            .retain(|person| invited.contains(&person.address.trim().to_ascii_lowercase()));
+            .retain(|person| invited.contains(&crate::invites::address_key(&person.address)));
     }
 }
 
@@ -920,7 +920,7 @@ fn apply_attendees(held: &mut Vec<Participant>, own: &[Participant]) {
     if own.is_empty() {
         return;
     }
-    let key = |person: &Participant| person.address.trim().to_ascii_lowercase();
+    let key = |person: &Participant| crate::invites::address_key(&person.address);
     let mut places: HashMap<String, usize> = held
         .iter()
         .enumerate()

@@ -484,6 +484,76 @@ fn a_sent_invitation_carries_the_identity_as_organizer_and_collects_the_answers_
 }
 
 #[test]
+fn a_reply_from_an_ascii_domain_updates_the_original_unicode_guest_on_a_sent_request() {
+    let inbox = Inbox::open();
+    let guest = "bob@bücher.de";
+    let wire = "bob@xn--bcher-kva.de";
+    let mut request = new_event(None, 0, InvitationMethod::Request);
+    request.attendees = vec![attendee(guest)];
+    let mut draft = invitation_draft(inbox.account, request);
+    draft.to = vec![crate::testing::person(None, guest)];
+    queue(&inbox.engine, draft);
+    until(&inbox.events, |event| {
+        matches!(event, Event::MessageSent { .. })
+    });
+    let shown = inbox.shown();
+    let [initial] = shown.as_slice() else {
+        panic!("expected one meeting")
+    };
+    assert_eq!(
+        inbox
+            .smtp
+            .0
+            .lock()
+            .unwrap()
+            .sends
+            .first()
+            .unwrap()
+            .0
+            .recipients,
+        [wire]
+    );
+    assert_eq!(initial.attendees.first().unwrap().address, guest);
+    assert_eq!(
+        initial.attendees.first().unwrap().status,
+        ParticipationStatus::NeedsAction
+    );
+    let answer_for = |attendee| {
+        let reply = answer(12, &[(attendee, "ACCEPTED")], "")
+            .replace("weekly@example.org", &initial.uid)
+            .replace(GRACE, ADA);
+        ics("REPLY", &[reply])
+    };
+    // The From address must still identify the guest that answered.
+    inbox.read(EVE, &answer_for(wire));
+    assert_eq!(inbox.standing(guest), [ParticipationStatus::NeedsAction]);
+    inbox.read(wire, &answer_for(wire));
+    let record = inbox
+        .fixture
+        .storage
+        .clone()
+        .invitation(inbox.account, &initial.uid, "")
+        .unwrap()
+        .unwrap();
+    let [listed] = record.attendees.as_slice() else {
+        panic!("the reply duplicated the guest")
+    };
+    assert_eq!(listed.participant.address, guest);
+    assert_eq!(listed.participant.status, ParticipationStatus::Accepted);
+    assert_eq!(inbox.standing(guest), [ParticipationStatus::Accepted]);
+    // Later openings of the original request get the same overlay.
+    let mut original = request_from_first_send(&inbox);
+    crate::invites::overlay(&record, &mut original);
+    assert_eq!(status_of(&original, guest), ParticipationStatus::Accepted);
+}
+
+fn request_from_first_send(inbox: &Inbox) -> Invitation {
+    let state = inbox.smtp.0.lock().unwrap();
+    let (_, raw) = state.sends.first().unwrap();
+    *parse::body(MessageId::new(0), raw).invitation.unwrap()
+}
+
+#[test]
 fn a_cancellation_taken_back_in_its_undo_window_leaves_the_event_standing() {
     let (fixture, account, smtp) = setup();
     let (engine, events) = start(&fixture, &smtp, Http::default());

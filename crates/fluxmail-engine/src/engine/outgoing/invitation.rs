@@ -42,7 +42,7 @@ fn mailed(
     let in_person = invitation
         .organizer
         .as_ref()
-        .is_some_and(|organizer| compose::same_address(&organizer.address, &mailed.from));
+        .is_some_and(|organizer| invites::same_address(&organizer.address, &mailed.from));
     if in_person {
         return Ok(mailed);
     }
@@ -93,7 +93,7 @@ fn recover(
     let own = storage
         .identities(Some(account))?
         .iter()
-        .any(|identity| compose::same_address(identity.address.as_str(), organizer));
+        .any(|identity| invites::same_address(identity.address.as_str(), organizer));
     if own {
         record.sender = Some(String::new());
         return Ok(());
@@ -104,7 +104,7 @@ fn recover(
     let Some(from) = from_address(storage, message)? else {
         return Ok(());
     };
-    if compose::same_address(&from, organizer) {
+    if invites::same_address(&from, organizer) {
         record.sender = Some(String::new());
     } else if let Some(raw) = storage.message_body(message)? {
         let (reply_to, sender) = parse::reply_to_and_sender(&raw);
@@ -348,10 +348,7 @@ impl Engine {
                 .into_iter()
                 .find_map(|identity| {
                     let invited = invitation.attendees.iter().find(|attendee| {
-                        attendee
-                            .address
-                            .trim()
-                            .eq_ignore_ascii_case(identity.address.as_str())
+                        invites::same_address(&attendee.address, identity.address.as_str())
                     })?;
                     Some((identity, invited.clone()))
                 })
@@ -574,7 +571,7 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
     ) && invitation
         .organizer
         .as_ref()
-        .is_some_and(|organizer| compose::same_address(&organizer.address, &entry.envelope.from));
+        .is_some_and(|organizer| invites::same_address(&organizer.address, &entry.envelope.from));
     if !own {
         return Ok(());
     }

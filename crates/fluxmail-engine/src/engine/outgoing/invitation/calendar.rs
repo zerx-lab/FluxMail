@@ -9,7 +9,7 @@ use fluxmail_proto::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 
-use super::{Engine, Error, Locked, compose, invites};
+use super::{Engine, Error, Locked, invites};
 use crate::recurrence;
 
 pub(super) struct Target {
@@ -91,7 +91,7 @@ impl Target {
         let item = &self.occurrence;
         let organizer = item.organizer.as_ref().ok_or(Error::CalendarChanged)?;
         let same_organizer =
-            |from: &Participant| compose::same_address(&from.address, &organizer.address);
+            |from: &Participant| invites::same_address(&from.address, &organizer.address);
         if invitation.method != InvitationMethod::Request
             || invitation.uid != item.uid
             || invitation.state.cancelled

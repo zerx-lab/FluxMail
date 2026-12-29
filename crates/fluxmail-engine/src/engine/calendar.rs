@@ -867,7 +867,7 @@ pub(in crate::engine) fn mirror_invitation(
         let invited: HashSet<String> = event
             .attendees
             .iter()
-            .map(|person| person.address.trim().to_ascii_lowercase())
+            .map(|person| invites::address_key(&person.address))
             .collect();
         for (exception, cancelled) in exceptions {
             let Some(instance) = exception.recurrence_id.clone() else {
@@ -925,14 +925,14 @@ fn put_override(
     let mut invited_addresses = Vec::new();
     let mut attendees = Vec::new();
     for person in &invitation.attendees {
-        let address = person.address.trim().to_ascii_lowercase();
+        let address = invites::address_key(&person.address);
         if person.status != ParticipationStatus::NeedsAction
             || inherited.is_none_or(|series| !series.contains(&address))
         {
             attendees.push(person.clone());
         }
         if invitation.method == InvitationMethod::Request {
-            invited_addresses.push(address);
+            invited_addresses.push(person.address.trim().to_ascii_lowercase());
         }
     }
     let change = EventOverride {
@@ -1047,10 +1047,7 @@ fn merge_reply(event: &mut CalendarEvent, invitation: &Invitation) -> bool {
 }
 
 fn is_person(person: &Participant, other: &Participant) -> bool {
-    person
-        .address
-        .trim()
-        .eq_ignore_ascii_case(other.address.trim())
+    invites::same_address(&person.address, &other.address)
 }
 
 fn merge_answer(attendees: &mut [Participant], answer: &Participant) -> bool {
@@ -1112,7 +1109,7 @@ fn invited_person<'a>(
     let listed = |address: &str| {
         attendees
             .iter()
-            .find(|person| person.address.trim().eq_ignore_ascii_case(address))
+            .find(|person| invites::same_address(&person.address, address))
     };
     let mut identities = storage.identities(Some(account))?;
     identities.sort_by_key(|identity| !identity.is_default);

@@ -497,8 +497,9 @@ pub(crate) fn prepare(
 
 // ------------------------------------------------------------- the record
 
-fn same_address(left: &str, right: &str) -> bool {
+pub(crate) fn same_address(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
+        || ((!left.is_ascii() || !right.is_ascii()) && address_key(left) == address_key(right))
 }
 
 fn attendee(participant: &Participant, stamp: i64) -> InvitationAttendee {
@@ -508,8 +509,33 @@ fn attendee(participant: &Participant, stamp: i64) -> InvitationAttendee {
     }
 }
 
-fn address_key(address: &str) -> String {
-    address.trim().to_ascii_lowercase()
+/// Calendar properties can preserve a Unicode domain where the envelope
+/// uses its ASCII spelling. Only compare valid, bare mailboxes this way.
+/// Never repair an untrusted attendee by dropping characters, case-fold
+/// the Unicode local part, or rewrite the address that goes on the wire.
+pub(crate) fn address_key(address: &str) -> String {
+    if address.chars().any(|ch| {
+        ch.is_control()
+            || matches!(ch, '，' | '；' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return address.to_ascii_lowercase();
+    }
+    let original = address.trim().to_ascii_lowercase();
+    let Some((local, domain)) = original.rsplit_once('@') else {
+        return original;
+    };
+    if domain.is_ascii() || crate::engine::outgoing::validate_address(&original).is_err() {
+        return original;
+    }
+    let Ok(ascii) = idna::domain_to_ascii_strict(domain) else {
+        return original;
+    };
+    let key = format!("{local}@{ascii}");
+    if crate::engine::outgoing::validate_address(&key).is_ok() {
+        key
+    } else {
+        original
+    }
 }
 
 /// A record of the event of `invitation` that knows nothing of it yet.
