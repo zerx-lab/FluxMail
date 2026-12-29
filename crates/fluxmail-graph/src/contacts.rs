@@ -14,7 +14,7 @@
 //!   `UID` of its own. The session converts a contact to vCard text (see
 //!   [`contact`]) and, on a write, sends only the properties that differ
 //!   from what the server has, so everything the engine does not model (a
-//!   middle name, a department, a manager, IM addresses, ...) stays.
+//!   middle name, a manager, IM addresses, ...) stays.
 //! - **Changes**: a folder's `contacts/delta`. The state is the delta link
 //!   without its origin. A link Graph no longer knows (HTTP 410, a
 //!   `syncStateNotFound`-like code) starts the folder over; so does a first

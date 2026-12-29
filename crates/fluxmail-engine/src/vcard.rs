@@ -367,10 +367,7 @@ impl VCard {
                 })
             })
             .collect();
-        let organization = self
-            .first("ORG")
-            .map(|property| components(&property.value))
-            .unwrap_or_default();
+        let organization = self.organization_parts();
         let name_parts = self
             .first("N")
             .map(|property| components(&property.value))
@@ -539,7 +536,11 @@ impl VCard {
             });
         }
         if fields.organization != held.organization || fields.department != held.department {
-            self.set_organization(&fields.organization, fields.department.as_deref());
+            self.set_organization(
+                &fields.organization,
+                fields.department.as_deref(),
+                self.organization_parts().get(2..).unwrap_or_default(),
+            );
         }
         if fields.notes != held.notes {
             let value = (!fields.notes.is_empty()).then(|| escape(&fields.notes));
@@ -640,28 +641,30 @@ impl VCard {
         self.set("N", Some(value));
     }
 
-    /// Edit the two visible components of the first ORG. An empty department
-    /// keeps its place: a more specific team cannot move up into its slot.
-    /// Keep other ORGs and the first property's parameters intact.
-    fn set_organization(&mut self, name: &str, department: Option<&str>) {
-        let parts = self
-            .first("ORG")
+    /// The first ORG as its name followed by each unit in descending order.
+    pub fn organization_parts(&self) -> Vec<String> {
+        self.first("ORG")
             .map(|property| components(&property.value))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Write the first ORG without dropping its parameters or other ORGs.
+    /// Keep an empty department in place so subunits retain their levels.
+    pub fn set_organization(&mut self, name: &str, department: Option<&str>, subunits: &[String]) {
         if name.is_empty()
             && department.is_none()
-            && parts.len() <= 2
+            && subunits.is_empty()
             && self.properties.iter().filter(|p| p.name == "ORG").count() <= 1
         {
             self.set("ORG", None);
             return;
         }
         let mut value = escape(name);
-        if department.is_some() || parts.len() > 2 {
+        if department.is_some() || !subunits.is_empty() {
             value.push(';');
             value.push_str(&escape(department.unwrap_or_default()));
         }
-        for unit in parts.iter().skip(2) {
+        for unit in subunits {
             value.push(';');
             value.push_str(&escape(unit));
         }

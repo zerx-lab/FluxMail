@@ -1,7 +1,7 @@
 //! A Graph `contact` as the fields the engine keeps, and the other way
 //! round: what to write so that a contact holds `fields`, merged into what
 //! Graph has, so that everything the engine does not model (the middle
-//! name, the department, the manager, IM addresses, `fileAs`, ...) stays.
+//! name, the manager, IM addresses, `fileAs`, ...) stays.
 //!
 //! Both sides are brought to one shape, a [`Form`] of the properties that
 //! are modeled, and only the properties whose value differs are written.
@@ -111,6 +111,7 @@ struct Form {
     family: String,
     nickname: String,
     company: String,
+    department: String,
     title: String,
     notes: String,
     page: String,
@@ -202,6 +203,7 @@ impl Form {
             family,
             nickname: text("nickName"),
             company: text("companyName"),
+            department: text("department"),
             title: text("jobTitle"),
             notes: notes_of(&text("personalNotes")),
             page: text("businessHomePage"),
@@ -312,6 +314,12 @@ impl Form {
             family,
             nickname: fields.nickname.trim().to_owned(),
             company: fields.organization.trim().to_owned(),
+            department: fields
+                .department
+                .as_deref()
+                .unwrap_or(&have.department)
+                .trim()
+                .to_owned(),
             title: fields.title.trim().to_owned(),
             notes: notes_of(&fields.notes),
             page: fields
@@ -391,7 +399,7 @@ impl Form {
                 .collect(),
             phones,
             organization: self.company.clone(),
-            department: None,
+            department: (!self.department.is_empty()).then(|| self.department.clone()),
             notes: self.notes.clone(),
             given_name: self.given.clone(),
             family_name: self.family.clone(),
@@ -480,6 +488,9 @@ pub(super) fn patch(current: &Value, fields: &ContactFields) -> Map<String, Valu
     });
     set("companyName", have.company != want.company, &|| {
         text_value(&want.company)
+    });
+    set("department", have.department != want.department, &|| {
+        text_value(&want.department)
     });
     set("jobTitle", have.title != want.title, &|| {
         text_value(&want.title)

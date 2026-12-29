@@ -70,6 +70,7 @@ fn a_contact_reads_as_fields_and_writes_back_as_nothing() {
     assert_eq!(fields.family_name, "King");
     assert_eq!(fields.nickname, "Countess");
     assert_eq!(fields.organization, "Analytical Engines");
+    assert_eq!(fields.department.as_deref(), Some("Notes"));
     assert_eq!(fields.title, "Mathematician");
     assert_eq!(fields.notes, "first programmer");
     let addresses: Vec<&str> = fields.emails.iter().map(|e| e.address.as_str()).collect();
@@ -115,6 +116,19 @@ fn a_contact_reads_as_fields_and_writes_back_as_nothing() {
     );
 
     assert_eq!(patch(&contact, &fields), json!({}));
+}
+
+#[test]
+fn graph_writes_a_department_only_if_explicitly_changed_or_cleared() {
+    let contact = ada();
+    let mut fields = through_a_card(&contact);
+    fields.department = Some("Accounts".into());
+    assert_eq!(patch(&contact, &fields), json!({"department": "Accounts"}));
+    fields.department = Some(String::new());
+    assert_eq!(patch(&contact, &fields), json!({"department": null}));
+    fields.department = None;
+    fields.title = "Lead".into();
+    assert_eq!(patch(&contact, &fields), json!({"jobTitle": "Lead"}));
 }
 
 #[test]

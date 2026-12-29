@@ -13,6 +13,8 @@
 //!   the given name and the family name;
 //! - `nicknames`, `organizations`, `titles`, `notes`: the first entry of
 //!   each, as the nickname, organization, job title and notes;
+//! - `organizations.units`: the first unit as department, the remaining
+//!   units kept in order in the original vCard;
 //! - `emails`, `phones`, `addresses`, `links`: the lists of the same names,
 //!   with `contexts` (`work`, `private`) and `label` as the label, and for a
 //!   phone `features` (`mobile`, `fax`);
@@ -45,6 +47,8 @@ pub(crate) type Object = Map<String, Value>;
 pub(crate) struct Card {
     pub(crate) uid: String,
     pub(crate) fields: ContactFields,
+    /// Further levels of the organization, preserved even when uneditable.
+    subunits: Vec<String>,
     /// The members of a group, as the keys the engine keeps (lowercase
     /// `uid`s without a `urn:uuid:` prefix); `None` for a contact.
     pub(crate) members: Option<Vec<String>>,
@@ -217,6 +221,22 @@ fn is_title(entry: &Object) -> bool {
     field(entry, "kind").is_none_or(|kind| kind == "title")
 }
 
+fn organization(card: &Object) -> Option<(&String, &Object)> {
+    let entries = entries(card, "organizations");
+    // Keep targeting the same named organization as older clients.
+    entries
+        .iter()
+        .copied()
+        .find(|(_, org)| field(org, "name").is_some())
+        .or_else(|| {
+            entries.into_iter().find(|(_, org)| {
+                org.get("units")
+                    .and_then(Value::as_array)
+                    .is_some_and(|units| !units.is_empty())
+            })
+        })
+}
+
 fn tags(card: &Object) -> Vec<String> {
     card.get("keywords")
         .and_then(Value::as_object)
@@ -255,6 +275,18 @@ pub(crate) fn read(card: &Object, id: &str) -> Card {
             })
             .collect()
     };
+    let org = organization(card).map(|(_, org)| org);
+    let mut units = org
+        .and_then(|org| org.get("units"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|unit| {
+            unit.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        });
     let fields = ContactFields {
         name: full,
         emails: listed("emails", "address")
@@ -265,8 +297,11 @@ pub(crate) fn read(card: &Object, id: &str) -> Card {
             .into_iter()
             .map(|(number, label)| ContactPhone { number, label })
             .collect(),
-        organization: first_text(card, "organizations", "name", |_| true),
-        department: None,
+        organization: org
+            .and_then(|org| field(org, "name"))
+            .unwrap_or_default()
+            .to_owned(),
+        department: units.next().map(|name| name.trim().to_owned()),
         notes: first_text(card, "notes", "note", |_| true),
         given_name: given.to_owned(),
         family_name: family.to_owned(),
@@ -302,6 +337,7 @@ pub(crate) fn read(card: &Object, id: &str) -> Card {
     Card {
         uid: uid.to_owned(),
         fields,
+        subunits: units.collect(),
         members,
         updated: field(card, "updated")
             .and_then(parse_date)
@@ -314,7 +350,17 @@ pub(crate) fn to_vcard(card: &Object, id: &str) -> String {
     let card = read(card, id);
     match &card.members {
         Some(members) => VCard::new_group(&card.uid, &card.fields.name, members, card.updated),
-        None => VCard::new(&card.uid, &card.fields, card.updated),
+        None => {
+            let mut text = VCard::new(&card.uid, &card.fields, card.updated);
+            if !card.subunits.is_empty() {
+                text.set_organization(
+                    &card.fields.organization,
+                    card.fields.department.as_deref(),
+                    &card.subunits,
+                );
+            }
+            text
+        }
     }
     .serialize()
 }
@@ -330,6 +376,7 @@ pub(crate) fn from_vcard(text: &str) -> Result<Card, String> {
     Ok(Card {
         uid,
         fields: card.fields(),
+        subunits: card.organization_parts().into_iter().skip(2).collect(),
         members: card.is_group().then(|| card.members()),
         updated: 0,
     })
@@ -704,6 +751,55 @@ fn merge_text(
     );
 }
 
+fn merge_organization(patch: &mut Patch<'_>, old: &ContactFields, wanted: &Card) {
+    let new = &wanted.fields;
+    let unit = new.department.as_deref().filter(|unit| {
+        *unit != old.department.as_deref().unwrap_or_default()
+            || !wanted.subunits.is_empty() && old.department.is_none()
+    });
+    if old.organization == new.organization && unit.is_none() {
+        return;
+    }
+    let found = organization(patch.card);
+    let mut entry = found.map(|(_, org)| org.clone()).unwrap_or_default();
+    if old.organization != new.organization {
+        put_text(&mut entry, "name", &new.organization);
+    }
+    if let Some(name) = unit {
+        let mut units = entry
+            .remove("units")
+            .and_then(|list| match list {
+                Value::Array(units) => Some(units),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if units.is_empty() {
+            units.push(json!({"@type": "OrgUnit", "name": name}));
+            units.extend(
+                wanted
+                    .subunits
+                    .iter()
+                    .map(|child| json!({"@type": "OrgUnit", "name": child})),
+            );
+        } else if let Some(unit) = units.first_mut().and_then(Value::as_object_mut) {
+            unit.insert("name".into(), json!(name));
+        }
+        if !name.is_empty() || units.len() > 1 {
+            entry.insert("units".into(), Value::Array(units));
+        }
+    }
+    let key = found.map(|(key, _)| key.clone());
+    if entry.contains_key("name") || entry.contains_key("units") {
+        typed(&mut entry, "Organization");
+        match key {
+            Some(key) => patch.set("organizations", &key, Value::Object(entry)),
+            None => patch.add("organizations", Value::Object(entry)),
+        }
+    } else if let Some(key) = key {
+        patch.remove("organizations", &key);
+    }
+}
+
 fn merge_date(patch: &mut Patch<'_>, kind: &'static str, date: Option<ContactDate>) {
     let write = |entry: &mut Object| {
         if let Some(date) = date {
@@ -838,16 +934,7 @@ pub(crate) fn patch(card: &Object, wanted: &Card) -> Object {
             &|entry| field(entry, "name").is_some(),
         );
     }
-    if old.organization != new.organization {
-        merge_text(
-            &mut patch,
-            "organizations",
-            "name",
-            "Organization",
-            &new.organization,
-            &|entry| field(entry, "name").is_some(),
-        );
-    }
+    merge_organization(&mut patch, old, wanted);
     if old.title != new.title {
         merge_text(
             &mut patch,
