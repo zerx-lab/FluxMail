@@ -2,9 +2,9 @@
 //! switched away from. No local alarm should fire while its mailbox is
 //! closed, or be mistaken for mail in a different shared mailbox.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use fluxmail_engine::StorageError;
+use fluxmail_engine::{ParkedMatches, StorageError};
 use fluxmail_proto::{AccountId, MessageId, MessageSummary};
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 
@@ -66,14 +66,16 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
     Ok(())
 }
 
-/// Gives the messages of the open mailbox that are stored again what was
-/// parked of them; a copy in the folder it was in comes first.
+/// Gives the messages of the open mailbox their parked data once both
+/// the original and the restored copy can be identified unambiguously.
 pub(crate) fn restore(
     db: &DatabaseConnection,
     account: AccountId,
 ) -> Result<Vec<MessageSummary>, StorageError> {
     let find = format!(
-        "SELECT p.id AS parked, m.id AS message, p.record, p.unsubscribe_requested_at
+        "SELECT p.id AS parked, m.id AS message, p.record, p.unsubscribe_requested_at,
+                m.remote_id = p.remote_id AS same_server, b.remote = p.folder AS same_folder,
+                r.message_id IS NOT NULL OR u.message_id IS NOT NULL AS occupied
          FROM parked_messages AS p
          JOIN accounts AS a ON a.id = p.account_id AND a.opened_mailbox = p.opened
          CROSS JOIN messages AS m ON m.id IN (
@@ -84,34 +86,48 @@ pub(crate) fn restore(
              WHERE s.remote_id = p.remote_id AND s.mailbox_id IN
                  (SELECT id FROM mailboxes WHERE account_id = p.account_id))
          JOIN mailboxes AS b ON b.id = m.mailbox_id
+         LEFT JOIN message_records AS r ON r.message_id = m.id
+         LEFT JOIN unsubscribe_requests AS u ON u.message_id = m.id
          WHERE p.account_id = ? AND b.account_id = p.account_id AND b.local = 0
-           AND m.pending = 0 AND m.date = p.date AND {} = p.sender
-         ORDER BY p.id, b.remote = p.folder DESC, m.remote_id IS p.remote_id DESC, m.id",
+           AND m.pending = 0 AND m.date = p.date AND {} = p.sender",
         key_sql("m.sender_address")
     );
     // Most rounds find nothing: they take no write lock.
-    let mut back: Vec<(i64, i64, Option<String>, Option<i64>)> = Vec::new();
+    let mut matches = ParkedMatches::default();
+    let mut private = HashMap::new();
     for row in query(db, &find, vec![account.get().into()])? {
-        back.push((
-            column(&row, "parked")?,
-            column(&row, "message")?,
-            column(&row, "record")?,
-            column(&row, "unsubscribe_requested_at")?,
-        ));
+        let parked: i64 = column(&row, "parked")?;
+        let record: Option<String> = column(&row, "record")?;
+        let requested_at: Option<i64> = column(&row, "unsubscribe_requested_at")?;
+        let held = record.is_some() || requested_at.is_some();
+        matches.consider(
+            parked,
+            MessageId::new(column(&row, "message")?),
+            column(&row, "same_server")?,
+            column(&row, "same_folder")?,
+            held,
+            column(&row, "occupied")?,
+        );
+        if held {
+            private.insert(parked, (record, requested_at));
+        }
     }
-    back.dedup_by_key(|(parked, ..)| *parked);
+    let back = matches.resolve();
     if back.is_empty() {
         return Ok(Vec::new());
     }
     write(db, |txn| {
         let mut changed = BTreeSet::new();
-        for (parked, message, record, requested_at) in back {
+        for (parked, id) in back {
+            let message = id.get();
             let values = || vec![parked.into(), message.into()];
-            if let Some(record) = record {
-                organizer::merge_record(txn, MessageId::new(message), decode(&record)?)?;
-            }
-            if let Some(at) = requested_at {
-                organizer::record_unsubscribe(txn, MessageId::new(message), at)?;
+            if let Some((record, requested_at)) = private.remove(&parked) {
+                if let Some(record) = record {
+                    organizer::merge_record(txn, id, decode(&record)?)?;
+                }
+                if let Some(at) = requested_at {
+                    organizer::record_unsubscribe(txn, id, at)?;
+                }
             }
             // A tag deleted meanwhile stays deleted.
             exec(

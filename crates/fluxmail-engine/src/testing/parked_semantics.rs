@@ -1,0 +1,134 @@
+//! A mailbox may come back a page or a label at a time.
+
+use super::*;
+use fluxmail_proto::{Auth, JmapSettings, MailTask, MessageRecord, ServerSettings, TaskStatus};
+
+fn item(uid: Uid, remote: &str) -> NewMessage {
+    NewMessage {
+        remote_id: Some(remote.to_owned()),
+        ..mail(uid, "Receipt", &[])
+    }
+}
+
+fn follow(note: &str, at: i64) -> MessageRecord {
+    MessageRecord {
+        task: Some(MailTask {
+            status: TaskStatus::Open,
+            note: note.to_owned(),
+            remind_at: Some(at),
+            due: None,
+        }),
+        expense: None,
+    }
+}
+
+fn reopen(db: &mut impl Storage, who: AccountId) {
+    let settings = ServerSettings::Jmap(JmapSettings {
+        session_url: "https://mail.example.org/.well-known/jmap".to_owned(),
+        username: "ada".to_owned(),
+        auth: Auth::Password,
+        account_id: Some("other".to_owned()),
+    });
+    db.switch_mailbox(who, &settings, &[]).unwrap().unwrap();
+    db.set_opened_mailbox(who, "own").unwrap();
+}
+
+#[test]
+fn parked_records_follow_the_server_id_even_if_a_resend_kept_the_folder() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let old = insert(&mut db, inbox, item(1, "first"));
+    let saved = follow("Check original", 5000);
+    db.set_message_record(old, &saved).unwrap();
+    db.set_snoozed(&[old], Some(4500)).unwrap();
+    reopen(&mut db, who);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    let resend = insert(&mut db, inbox, item(1, "second"));
+    let moved = insert(&mut db, archive, item(1, "first"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [moved]);
+    assert_eq!(db.message_record(moved).unwrap(), Some(saved));
+    assert_eq!(row(&db, moved).snoozed_until, Some(4500));
+    assert_eq!(db.next_task_reminder().unwrap(), Some((moved, 5000)));
+    assert_eq!(db.message_record(resend).unwrap(), Some(Default::default()));
+    assert_eq!(row(&db, resend).snoozed_until, None);
+}
+
+#[test]
+fn parked_labels_wait_for_their_own_copy_across_partial_rounds() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    let first = insert(&mut db, inbox, item(1, "shared"));
+    let second = insert(&mut db, archive, item(1, "shared"));
+    let a = follow("Inbox", 5000);
+    let b = follow("Archive", 6000);
+    db.set_message_record(first, &a).unwrap();
+    db.set_message_record(second, &b).unwrap();
+    reopen(&mut db, who);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    let second = insert(&mut db, archive, item(1, "shared"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [second]);
+    assert_eq!(db.message_record(second).unwrap(), Some(b.clone()));
+    assert!(db.restore_parked(who).unwrap().is_empty());
+    assert_eq!(db.next_task_reminder().unwrap(), Some((second, 6000)));
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let first = insert(&mut db, inbox, item(1, "shared"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [first]);
+    assert_eq!(db.message_record(first).unwrap(), Some(a));
+    assert_eq!(db.message_record(second).unwrap(), Some(b));
+    assert_eq!(db.next_task_reminder().unwrap(), Some((first, 5000)));
+    assert!(db.restore_parked(who).unwrap().is_empty());
+}
+
+#[test]
+fn parked_records_do_not_guess_between_identical_headers() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let original = insert(&mut db, inbox, item(1, "first"));
+    let saved = follow("Original", 5000);
+    db.set_message_record(original, &saved).unwrap();
+    reopen(&mut db, who);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    insert(&mut db, inbox, item(1, "second"));
+    // Even a single Message-ID match cannot supersede a conflicting
+    // server ID. Copies without server IDs must also be unambiguous.
+    assert!(db.restore_parked(who).unwrap().is_empty());
+    insert(&mut db, inbox, mail(2, "Receipt", &[]));
+    insert(&mut db, inbox, mail(3, "Receipt", &[]));
+    assert!(db.restore_parked(who).unwrap().is_empty());
+    assert_eq!(db.next_task_reminder().unwrap(), None);
+    let id = insert(&mut db, inbox, item(4, "first"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [id]);
+    assert_eq!(db.message_record(id).unwrap(), Some(saved));
+}
+
+#[test]
+fn parked_rows_competing_for_a_single_weak_match_wait_for_stronger_evidence() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    for (uid, name) in [(1, "one"), (2, "two")] {
+        let id = insert(&mut db, inbox, item(uid, name));
+        db.set_message_record(id, &follow(name, 5000)).unwrap();
+    }
+    reopen(&mut db, who);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let weak = insert(&mut db, inbox, mail(1, "Receipt", &[]));
+    assert!(db.restore_parked(who).unwrap().is_empty());
+    assert_eq!(db.next_task_reminder().unwrap(), None);
+    let second = insert(&mut db, inbox, item(2, "two"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [weak, second]);
+    assert_eq!(
+        db.message_record(second).unwrap(),
+        Some(follow("two", 5000))
+    );
+    assert_eq!(db.message_record(weak).unwrap(), Some(follow("one", 5000)));
+}

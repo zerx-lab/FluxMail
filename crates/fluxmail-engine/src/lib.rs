@@ -34,6 +34,7 @@ mod mailauth;
 mod network;
 mod oauth;
 mod ops;
+mod parked;
 pub mod parse;
 mod pop;
 pub mod recurrence;
@@ -89,6 +90,7 @@ pub use oauth::{
     Token, TokenPurpose, is_https_endpoint, metadata_urls, normalize_issuer, parse_metadata,
     select_identity_claim, select_yandex_identity,
 };
+pub use parked::ParkedMatches;
 pub use pop::{MaildropRename, PopConnector, PopEntry, PopExpire, PopFeatures, PopSession};
 pub use remote::{
     AppendMessage, Appended, BodyPart, CatenatePart, Connector, CopyUid, Disposition, FlagState,

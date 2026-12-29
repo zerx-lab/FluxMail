@@ -4728,25 +4728,40 @@ impl Storage for MemoryStorage {
             .filter(|mailbox| mailbox.mailbox.account == account && !mailbox.local)
             .map(|mailbox| (mailbox.mailbox.id, mailbox.remote.clone()))
             .collect();
+        let mut matches = crate::ParkedMatches::default();
+        for (index, parked) in data.parked.iter().enumerate() {
+            if parked.account != account || parked.opened != *opened {
+                continue;
+            }
+            for message in &data.messages {
+                let Some(folder) = folders.get(&message.summary.mailbox) else {
+                    continue;
+                };
+                if parked.is_of(message) {
+                    matches.consider(
+                        index,
+                        message.summary.id,
+                        message
+                            .remote_id
+                            .as_ref()
+                            .zip(parked.remote_id.as_ref())
+                            .map(|(a, b)| a == b),
+                        folder == &parked.folder,
+                        parked.record != Default::default()
+                            || parked.unsubscribe_requested_at.is_some(),
+                        message.record != Default::default()
+                            || message.unsubscribe_requested_at.is_some(),
+                    );
+                }
+            }
+        }
+        let targets = matches.resolve();
         let mut changed = BTreeSet::new();
         let mut left = Vec::new();
-        for parked in std::mem::take(&mut data.parked) {
-            let found = (parked.account == account && parked.opened == *opened)
-                .then(|| {
-                    data.messages
-                        .iter_mut()
-                        .filter(|message| {
-                            folders.contains_key(&message.summary.mailbox) && parked.is_of(message)
-                        })
-                        .min_by_key(|message| {
-                            (
-                                folders.get(&message.summary.mailbox) != Some(&parked.folder),
-                                message.remote_id != parked.remote_id,
-                                message.summary.id,
-                            )
-                        })
-                })
-                .flatten();
+        for (index, parked) in std::mem::take(&mut data.parked).into_iter().enumerate() {
+            let found = targets
+                .get(&index)
+                .and_then(|id| data.messages.iter_mut().find(|m| m.summary.id == *id));
             let Some(message) = found else {
                 left.push(parked);
                 continue;
