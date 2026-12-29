@@ -362,6 +362,7 @@ impl StorageData {
         filter: &AttachmentFilter,
         offset: u32,
         limit: u32,
+        only: Option<fluxmail_proto::MessageId>,
     ) -> AttachmentResults {
         let mut results = AttachmentResults {
             revision: self.catalog.revision
@@ -390,7 +391,10 @@ impl StorageData {
             let Some(index) = &message.indexed else {
                 continue;
             };
-            if message.waiting || !self.candidate(message, filter.account) {
+            if only.is_some_and(|id| id != message.summary.id)
+                || message.waiting
+                || !self.candidate(message, filter.account)
+            {
                 continue;
             }
             results.incomplete = results

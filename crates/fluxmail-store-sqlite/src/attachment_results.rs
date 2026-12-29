@@ -19,10 +19,11 @@ pub(crate) fn attachment_results(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
+    only: Option<MessageId>,
 ) -> Result<AttachmentResults, StorageError> {
     // Keep the summaries and the versioned page in the same read snapshot.
     let tx = db.begin_with_options(Default::default()).map_err(backend)?;
-    let (sql, values) = page_statement(filter, offset, limit)?;
+    let (sql, values) = page_statement(filter, offset, limit, only)?;
     let rows = query(&tx, &sql, values)?;
     let stats = rows
         .first()
@@ -105,6 +106,7 @@ fn page_statement(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
+    only: Option<MessageId>,
 ) -> Result<(String, Vec<Value>), StorageError> {
     // Number the bindings so the same predicates can both select groups and
     // mark their matching files without duplicating the search text.
@@ -115,6 +117,10 @@ fn page_statement(
     };
     let sent = bind(role_text(MailboxRole::Sent).into());
     let mut scope = String::from("i.eligible = 1 AND i.pending = 0");
+    if let Some(message) = only {
+        scope.push_str(" AND i.message_id = ");
+        scope.push_str(&bind(message.get().into()));
+    }
     if let Some(account) = filter.account {
         scope.push_str(" AND i.account_id = ");
         scope.push_str(&bind(account.get().into()));

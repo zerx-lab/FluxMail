@@ -205,6 +205,9 @@ impl Engine {
             Query::LocalAttachmentPreview { source, remaining } => self
                 .local_attachment_preview(&source, remaining)
                 .map(Response::LocalAttachmentPreview),
+            Query::LocalMessageFiles { account, message } => self
+                .local_message_files(account, message)
+                .map(Response::LocalMessageFiles),
             Query::AttachmentResults {
                 filter,
                 offset,

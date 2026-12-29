@@ -100,6 +100,27 @@ fn ids(page: &AttachmentResults) -> Vec<MessageId> {
 }
 
 #[test]
+fn message_files_select_the_exact_source_even_with_same_named_newer_files() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (account, inbox, _) = folders(&mut db, "one@example.com");
+    let (_, other, _) = folders(&mut db, "two@example.com");
+    let files = [file("1", "bill.pdf", 5), file("2", "bill.pdf", 42)];
+    let wanted = index(&mut db, inbox, 1, 10, &files, false);
+    index(&mut db, inbox, 2, 11, &files, false);
+    index(&mut db, other, 1, 12, &files, false);
+    let empty = index(&mut db, inbox, 3, 13, &[], true);
+    let hit = db.message_files(wanted).unwrap().unwrap();
+    assert_eq!(hit.group.message.id, wanted);
+    assert_eq!(hit.group.message.account, account);
+    assert_eq!(hit.group.attachments, files);
+    assert_eq!(
+        Some(hit.generation),
+        db.attachment_generation(wanted).unwrap()
+    );
+    assert!(db.message_files(empty).unwrap().is_none());
+}
+
+#[test]
 fn terms_share_one_file_and_context_but_siblings_keep_mime_order() {
     let mut db = SqliteStorage::open_in_memory().unwrap();
     let (account, inbox, sent) = folders(&mut db, "one@example.com");

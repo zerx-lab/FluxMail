@@ -536,7 +536,23 @@ impl Storage for SqliteStorage {
     ) -> Result<AttachmentResults, StorageError> {
         let filter = filter.clone();
         self.worker
-            .run(move |db| attachment_results::attachment_results(db, &filter, offset, limit))
+            .run(move |db| attachment_results::attachment_results(db, &filter, offset, limit, None))
+    }
+
+    fn message_files(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError> {
+        self.worker.run(move |db| {
+            let mut page = attachment_results::attachment_results(
+                db,
+                &AttachmentFilter::default(),
+                0,
+                1,
+                Some(message),
+            )?;
+            Ok(page.groups.pop())
+        })
     }
 
     fn attachment_revision(&self) -> Result<u64, StorageError> {

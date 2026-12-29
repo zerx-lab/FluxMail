@@ -391,6 +391,13 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<fluxmail_proto::AttachmentResults, StorageError>;
 
+    /// The visible catalog group for exactly this message. Never fall back
+    /// to the first result of a general search when the group is absent.
+    fn message_files(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError>;
+
     /// Message changes only. Filling a derived entry, or the caches it is made
     /// from, changes the result revision but must not start another pass.
     fn attachment_revision(&self) -> Result<u64, StorageError>;

@@ -80,6 +80,13 @@ pub enum Query {
         offset: u32,
         limit: u32,
     },
+    /// Catalog files of this exact message in this account. Only locally
+    /// stored metadata and MIME sources are consulted. A listed file may
+    /// still need to be downloaded if the caller chooses to use it.
+    LocalMessageFiles {
+        account: AccountId,
+        message: MessageId,
+    },
     /// Compare selected catalog entries using local bytes only.
     CompareAttachments {
         files: Vec<crate::AttachmentRef>,
@@ -796,6 +803,7 @@ pub enum Response {
     Messages(Vec<MessageSummary>),
     RefreshAttachmentIndex(crate::AttachmentProgress),
     AttachmentResults(crate::AttachmentResults),
+    LocalMessageFiles(Option<crate::AttachmentMatch>),
     CompareAttachments(crate::AttachmentComparison),
     LocalAttachmentPreview(crate::LocalAttachmentPreview),
     Threads(Vec<ThreadSummary>),

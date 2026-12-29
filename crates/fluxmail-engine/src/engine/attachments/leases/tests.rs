@@ -145,6 +145,49 @@ fn set(source: &AttachmentRef, operation: u64, retained: bool) -> Query {
 }
 
 #[test]
+fn local_message_files_are_exact_account_scoped_and_do_not_mark_a_file_used() {
+    let (rig, source) = reader(0);
+    let message = source.message;
+    let query = |account| {
+        rig.engine
+            .query(Query::LocalMessageFiles { account, message })
+    };
+    let other = rig.fx.account("other@example.com").id;
+    assert!(matches!(query(other), Err(Error::MessageNotFound(id)) if id == message));
+    assert!(!rig.fx.storage.attachment_member(&source).unwrap());
+    let first = query(rig.account).unwrap();
+    let Response::LocalMessageFiles(Some(group)) = &first else {
+        panic!("missing message files");
+    };
+    assert_eq!(group.group.message.id, source.message);
+    assert_eq!(group.group.message.account, rig.account);
+    assert_eq!(group.generation, source.generation);
+    assert_eq!(group.matched, [source.part.clone()]);
+    assert_eq!(group.group.attachments.len(), 1);
+    assert_eq!(
+        group.group.attachments.first().unwrap().name.as_deref(),
+        Some("report.bin")
+    );
+    assert_eq!(query(rig.account).unwrap(), first);
+    assert!(matches!(query(other), Err(Error::MessageNotFound(_))));
+    assert!(recent(&rig).groups.is_empty());
+    let mailbox = rig
+        .fx
+        .storage
+        .seed_mailbox(rig.account, "More", MailboxRole::Other, 1);
+    let missing = rig.fx.storage.seed_message(mailbox, 3, "File", 1).id;
+    assert_eq!(
+        rig.engine
+            .query(Query::LocalMessageFiles {
+                account: rig.account,
+                message: missing,
+            })
+            .unwrap(),
+        Response::LocalMessageFiles(None)
+    );
+}
+
+#[test]
 fn reader_first_use_publishes_only_real_files_and_never_rebinds_a_reused_part() {
     let (rig, source) = reader(0);
     let secure = AttachmentRef {
