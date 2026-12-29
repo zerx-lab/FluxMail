@@ -52,7 +52,7 @@ fn zone_resolved(line: &Line, at: &EventTime) -> bool {
 /// Avoid quietly converting an unknown named zone to a floating event, or
 /// importing part of a recurrence as if that were the entire series.
 fn read(event: &Component, zones: &Zones) -> Option<Invitation> {
-    let read = read_event(event, InvitationMethod::Publish, zones)?;
+    let mut read = read_event(event, InvitationMethod::Publish, zones)?;
     if event.line("RDATE").is_some()
         || event.line("EXRULE").is_some()
         || (event.line("RRULE").is_some() && read.recurrence.is_none())
@@ -88,6 +88,18 @@ fn read(event: &Component, zones: &Zones) -> Option<Invitation> {
             && !zone_resolved(line, parsed?)
         {
             return None;
+        }
+    }
+    // The invitation reader treats blank text like a missing field. An
+    // occurrence in a file uses blank text to remove a series default.
+    if read.recurrence_id.is_some() {
+        for (name, field) in [
+            ("LOCATION", &mut read.location),
+            ("DESCRIPTION", &mut read.description),
+        ] {
+            if field.is_none() && event.line(name).is_some() {
+                *field = Some(String::new());
+            }
         }
     }
     Some(read)

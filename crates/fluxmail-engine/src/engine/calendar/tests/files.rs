@@ -116,6 +116,60 @@ fn import_skips_unreadable_series_without_changing_the_other_meetings() {
 }
 
 #[test]
+fn file_round_trip_distinguishes_cleared_and_inherited_meeting_details() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let source = file(
+        "BEGIN:VEVENT\nUID:team\nSUMMARY:Team\nDTSTART:20260301T090000Z\n\
+        LOCATION:Room 1\nDESCRIPTION:Meeting link\nRRULE:FREQ=DAILY;COUNT=4\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:team\nRECURRENCE-ID:20260302T090000Z\n\
+        LOCATION:\nDESCRIPTION:\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:team\nRECURRENCE-ID:20260303T090000Z\n\
+        SUMMARY:Longer discussion\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:team\nRECURRENCE-ID:20260304T090000Z\n\
+        LOCATION:Room 2\\, upstairs\nDESCRIPTION:New\\nlink\nEND:VEVENT",
+    );
+    let expected = CalendarImport {
+        add: 1,
+        ..CalendarImport::default()
+    };
+    engine
+        .calendar_import(calendar, &source.0, Some(expected))
+        .unwrap();
+    let events = occurrences(&engine, 1_767_225_600, 1_798_761_600);
+    let [base, cleared, inherited, changed]: &[CalendarOccurrence; 4] =
+        events.as_slice().try_into().unwrap();
+    assert_eq!(base.location.as_deref(), Some("Room 1"));
+    assert_eq!(base.description.as_deref(), Some("Meeting link"));
+    assert_eq!(cleared.location, None);
+    assert_eq!(cleared.description, None);
+    assert_eq!(inherited.location, base.location);
+    assert_eq!(inherited.description, base.description);
+    assert_eq!(changed.location.as_deref(), Some("Room 2, upstairs"));
+    assert_eq!(changed.description.as_deref(), Some("New\nlink"));
+    let exported = engine.calendar_export(calendar, Some(base.event)).unwrap();
+    let (_other_fx, other) = super::engine();
+    let target = local_calendar(&other);
+    other
+        .calendar_import(target, &exported.0, Some(expected))
+        .unwrap();
+    let dates = occurrences(&other, 1_767_225_600, 1_798_761_600);
+    assert_eq!(dates, events);
+    // An inherited location must also follow a future change to the series.
+    let series = other
+        .calendar_event(dates.first().unwrap().event)
+        .unwrap()
+        .unwrap();
+    let change = series
+        .overrides
+        .iter()
+        .find(|change| change.recurrence_id.seconds == inherited.instance)
+        .unwrap();
+    assert_eq!(change.location, None);
+    assert_eq!(change.description, None);
+}
+
+#[test]
 fn file_round_trip_keeps_wall_times_exclusions_exceptions_and_local_reminders() {
     let (_fx, engine) = engine();
     let calendar = local_calendar(&engine);

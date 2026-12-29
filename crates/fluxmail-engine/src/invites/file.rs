@@ -1,7 +1,7 @@
 //! iCalendar files contain no METHOD. A named time is written in its own
 //! time zone so weekly events stay at the same wall time across DST.
 
-use super::{PRODID, fold, person_line, property, text_line, time_line, time_value};
+use super::{PRODID, escape, fold, person_line, property, text_line, time_line, time_value};
 use fluxmail_proto::{
     CalendarEvent, EventOverride, EventReminder, EventStatus, EventTime, EventZone,
     MAX_CALENDAR_BYTES,
@@ -60,20 +60,17 @@ fn event(out: &mut String, base: &CalendarEvent, change: Option<&EventOverride>)
         .and_then(|c| c.summary.as_deref())
         .unwrap_or(&base.summary);
     text_line(out, "SUMMARY", Some(title));
-    text_line(
-        out,
-        "LOCATION",
-        change
-            .and_then(|c| c.location.as_deref())
-            .or(base.location.as_deref()),
-    );
-    text_line(
-        out,
-        "DESCRIPTION",
-        change
-            .and_then(|c| c.description.as_deref())
-            .or(base.description.as_deref()),
-    );
+    // An exception can explicitly clear an inherited field. Leave it out
+    // only when the instance should continue following the series.
+    let (location, description) = match change {
+        Some(c) => (&c.location, &c.description),
+        None => (&base.location, &base.description),
+    };
+    for (name, text) in [("LOCATION", location), ("DESCRIPTION", description)] {
+        if let Some(value) = text {
+            property(out, name, &[], &escape(value));
+        }
+    }
     let status = if change.is_some_and(|c| c.cancelled) {
         EventStatus::Cancelled
     } else {
