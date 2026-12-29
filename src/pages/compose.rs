@@ -1004,9 +1004,18 @@ async fn prepare_request(
         ComposeRequest::Forward(message) => (message, QuoteKind::ForwardInline, None),
     };
     let request = quote_request(store, message, kind, compose).await?;
-    let (quote, sender) = store.prepare_quote(request).await?;
-    let mut senders = store.compose_senders().await.unwrap_or_default();
-    put_sender_first(&mut senders, sender);
+    let quote = store.quoted_draft(request).await?;
+    let (quote, senders) = if Store::quote_needs_sender(&quote) {
+        // Keep the original account first in the menu, without picking it.
+        let mut senders = store.compose_senders().await?;
+        senders.sort_by_key(|sender| sender.account != quote.account);
+        (quote, senders)
+    } else {
+        let (quote, sender) = store.resolve_quote(quote).await?;
+        let mut senders = store.compose_senders().await.unwrap_or_default();
+        put_sender_first(&mut senders, sender);
+        (quote, senders)
+    };
     Ok(Prepared {
         senders,
         quote: Some(Rc::new(quote)),
@@ -1123,6 +1132,7 @@ enum Issue {
     AlreadyBlind(SharedString),
     /// The account or selected address changed while the editor was open.
     SenderMissing,
+    ChooseQuoteSender,
     /// Every file of the last pick that could not be attached, or the one
     /// that could not be sent.
     Files(Vec<FileProblem>),
@@ -1154,6 +1164,7 @@ impl Issue {
                 nsh_core::t!("compose.recipient_blind", address = address)
             }
             Self::SenderMissing => nsh_core::t!("compose.files.sender_missing"),
+            Self::ChooseQuoteSender => nsh_core::t!("compose.quote.choose_sender"),
             Self::Files(problems) => problems
                 .iter()
                 .map(FileProblem::text)
@@ -1336,6 +1347,9 @@ impl ComposeFields {
         mode: EditorMode,
         action: Action,
     ) -> Result<(Draft, preflight::Review), Issue> {
+        if quote.is_some_and(Store::quote_needs_sender) {
+            return Err(Issue::ChooseQuoteSender);
+        }
         let RecipientLists { to, cc, bcc } = self.recipients().for_draft(quote)?;
         if action.sends() && to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(Issue::NoRecipient);
@@ -2302,6 +2316,9 @@ fn compose_editor_body(
         _ => None,
     });
     let sender = fields.sender;
+    let choosing_sender = computed(move || {
+        quote.with(|draft| draft.as_deref().is_some_and(Store::quote_needs_sender))
+    });
     let change_sender = move |next: ComposeSender| {
         let refreshed = resigned.with(|quotes| {
             quotes.as_ref().map(|(written, unsigned)| {
@@ -2326,7 +2343,9 @@ fn compose_editor_body(
         });
     };
     let select_sender = move |next: ComposeSender| {
-        if editing_busy.get_untracked() || sender.with_untracked(|current| *current == next) {
+        if editing_busy.get_untracked()
+            || !choosing_sender.get_untracked() && sender.with_untracked(|current| *current == next)
+        {
             return;
         }
         let sources = attachments_sig.with_untracked(|files| files::source_summary(files));
@@ -2354,7 +2373,13 @@ fn compose_editor_body(
             }
             .await;
             match result {
-                Ok(refreshed) => batch(|| {
+                Ok(mut refreshed) => batch(|| {
+                    // Only the signature was requested above. The choice is
+                    // explicit even when it happens to be the sole default.
+                    if Store::quote_needs_sender(&refreshed) {
+                        refreshed.identity = Some(next.identity);
+                        refreshed.expected_sender = Some(next.address.to_string());
+                    }
                     quote.set(Some(Rc::new(refreshed)));
                     sender.set(next);
                     mark_dirty();
@@ -2364,7 +2389,15 @@ fn compose_editor_body(
         });
     };
     let sender_row = move || {
-        dynamic(move || sender_header_row(sender, senders.get(), editing_busy, select_sender))
+        dynamic(move || {
+            sender_header_row(
+                sender,
+                senders.get(),
+                choosing_sender.get(),
+                editing_busy,
+                select_sender,
+            )
+        })
     };
 
     let recipients = fields.recipients();
@@ -2740,10 +2773,15 @@ fn compose_editor_body(
             },
         )
     };
+    let visible_issue = computed(move || {
+        issue
+            .get()
+            .or_else(|| choosing_sender.get().then_some(Issue::ChooseQuoteSender))
+    });
     let issue_row = move |recipients: bool| {
         when(
             move || {
-                issue.with(|current| {
+                visible_issue.with(|current| {
                     current
                         .as_ref()
                         .is_some_and(|issue| issue.about_recipients() == recipients)
@@ -2753,7 +2791,7 @@ fn compose_editor_body(
                 ui::compose_header_row(
                     SharedString::default(),
                     ui::inline_error(move || {
-                        issue.with(|err| err.as_ref().map(Issue::text).unwrap_or_default())
+                        visible_issue.with(|err| err.as_ref().map(Issue::text).unwrap_or_default())
                     }),
                     None,
                 )
@@ -2896,10 +2934,17 @@ fn sender_choices(store: Store, initial: Vec<ComposeSender>) -> Signal<Vec<Compo
 fn sender_header_row(
     selected: Signal<ComposeSender>,
     senders: Vec<ComposeSender>,
+    choosing: bool,
     busy: Signal<bool>,
     select: impl Fn(ComposeSender) + Copy + 'static,
 ) -> impl IntoElement {
-    let address = move || selected.with(|sender| sender.address.clone());
+    let address = move || {
+        if choosing {
+            nsh_core::t!("compose.choose_sender").into()
+        } else {
+            selected.with(|sender| sender.address.clone())
+        }
+    };
     let trigger =
         ui::dropdown_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
     let control = ui::menu(trigger, false).children(senders.into_iter().map(|sender| {
@@ -2907,7 +2952,7 @@ fn sender_header_row(
         let addr = sender.address.clone();
         ui::check_menu_item(
             move || addr.to_string(),
-            move || selected.with(|current| *current == choice),
+            move || !choosing && selected.with(|current| *current == choice),
             move || {
                 if !busy.get_untracked() {
                     select(sender.clone());

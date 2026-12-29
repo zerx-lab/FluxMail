@@ -2742,6 +2742,8 @@
   "compose.subject": "主题",
   "compose.body": "正文",
   "compose.quote.date": "日期",
+  "compose.quote.choose_sender": "无法确认“已发送”中这封邮件的发件人。请选择发件地址，并填写要联系的收件人。",
+  "compose.quote.open_editor": "请打开邮件，选择发件地址并填写收件人后再回复。",
   "compose.quote.attribution": "{name} 于 {date} 写道：",
   "compose.quote.banner": "---------- 转发邮件 ----------",
   "compose.loading": "正在准备邮件…",

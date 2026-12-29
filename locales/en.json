@@ -2595,6 +2595,8 @@
   "compose.subject": "Subject",
   "compose.body": "Message",
   "compose.quote.date": "Date",
+  "compose.quote.choose_sender": "We can’t verify who sent this copy in Sent. Choose a sender and enter the intended recipients.",
+  "compose.quote.open_editor": "Open the message and choose a sender and recipients before replying.",
   "compose.quote.attribution": "On {date}, {name} wrote:",
   "compose.quote.banner": "---------- Forwarded message ----------",
   "compose.loading": "Preparing message…",

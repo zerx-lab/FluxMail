@@ -136,12 +136,29 @@ impl Store {
         }))
     }
 
-    /// Builds a quote and resolves the exact sender, which may be an alias.
+    /// A quote with a historical From but no matching identity must wait
+    /// for the writer to choose. Older backends can omit both fields.
+    pub(crate) fn quote_needs_sender(draft: &Draft) -> bool {
+        draft.identity.is_none() && draft.expected_sender.is_some()
+    }
+
+    /// Quick replies have no sender or recipient picker.
     pub(crate) async fn prepare_quote(
         self,
         request: QuoteRequest,
     ) -> Result<(Draft, ComposeSender), Message> {
-        let mut draft = self.quoted_draft(request).await?;
+        let draft = self.quoted_draft(request).await?;
+        if Self::quote_needs_sender(&draft) {
+            return Err(Message::Label("compose.quote.open_editor"));
+        }
+        self.resolve_quote(draft).await
+    }
+
+    /// Resolves the exact sender, which may be an alias.
+    pub(crate) async fn resolve_quote(
+        self,
+        mut draft: Draft,
+    ) -> Result<(Draft, ComposeSender), Message> {
         let identity = self
             .identities()
             .await?

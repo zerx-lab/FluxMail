@@ -272,6 +272,108 @@ fn a_reopened_draft_with_a_retired_alias_keeps_its_own_from_until_the_writer_cha
 }
 
 #[test]
+fn a_sent_reply_keeps_the_writers_words_until_they_choose_the_only_sender_even_on_a_phone() {
+    const CHECK: &str = "text:/^We can’t verify who sent this copy/";
+    const CHOOSE: &str = "role:button[Choose sending account]";
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        let account = seed(dir.path());
+        {
+            let mut db = storage(dir.path());
+            let sent = db
+                .insert_mailbox(
+                    account,
+                    &MailboxRecord {
+                        remote: "Sent".into(),
+                        path: vec!["Sent".into()],
+                        role: MailboxRole::Sent,
+                        subscribed: true,
+                        selectable: true,
+                        parent_remote: None,
+                    },
+                )
+                .unwrap();
+            db.insert_messages(
+                sent.mailbox.id,
+                vec![NewMessage {
+                    uid: 1,
+                    subject: "Order history".into(),
+                    date: 1_800_000_000,
+                    from: Some(person("old@example.org")),
+                    to: vec![person("customer@example.org")],
+                    cc: vec![person("team@example.org")],
+                    raw: Some(
+                        b"From: old@example.org\r\nReply-To: list@example.org\r\n\
+To: customer@example.org\r\nCc: team@example.org\r\nSubject: Order history\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\nFirst order."
+                            .to_vec(),
+                    ),
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap();
+        }
+        let mut app = if phone {
+            let mut cfg = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                clock: Clock::manual(UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
+                ..EngineConfig::new(test_root())
+            };
+            cfg.data_dir = Some(dir.path().to_owned());
+            cfg.environment.os = Os::Android;
+            cfg.environment.idiom = Idiom::Phone;
+            let mut app = Headless::start(cfg).unwrap();
+            app.wait_for("label:Search mail").unwrap();
+            app.press("role:button[Mailboxes]").unwrap();
+            app
+        } else {
+            start(dir.path())
+        };
+        app.wait_for("role:tab[Sent]").unwrap();
+        app.press("role:tab[Sent]").unwrap();
+        app.wait_for("Order history").unwrap();
+        app.press("Order history").unwrap();
+        app.wait_for("First order.").unwrap();
+        if !phone {
+            app.type_text("label:Quick reply…", "Please confirm the delivery.")
+                .unwrap();
+        }
+        app.press("role:button[Reply all…]").unwrap();
+        app.wait_for(CHECK).unwrap();
+        if phone {
+            app.type_text(BODY, "Please confirm the delivery.").unwrap();
+        }
+        app.type_text(TO, "chosen@example.org,").unwrap();
+        app.press(SEND).unwrap();
+        app.wait_for(CHECK).unwrap();
+        assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+        if !phone {
+            app.press("role:button[Save draft]").unwrap();
+            assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+            app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+            app.press("role:button[Close Re: Order history]").unwrap();
+            app.wait_for(CHECK).unwrap();
+        }
+        app.press(CHOOSE).unwrap();
+        app.press("role:menuitemradio[ada@example.org]").unwrap();
+        app.wait_for_gone(CHECK, GONE).unwrap();
+        app.press(SEND).unwrap();
+        app.wait_for_gone(SUBJECT, GONE).unwrap();
+        let db = storage(dir.path());
+        let outbox = db.outbox(None).unwrap();
+        assert_eq!(outbox.len(), 1);
+        let entry = outbox.first().unwrap();
+        assert_eq!(entry.envelope.from, "ada@example.org");
+        assert_eq!(entry.envelope.recipients, ["chosen@example.org"]);
+        let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+        let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let text = message.body_text(0).unwrap();
+        assert_eq!(text.matches("Please confirm the delivery.").count(), 1);
+        assert!(text.contains("First order."));
+    }
+}
+
+#[test]
 fn an_open_message_keeps_its_text_when_the_selected_address_changes_under_the_same_id() {
     const MISSING: &str = "The selected sender is no longer available. Check the account and address before continuing.";
     let dir = tempdir().unwrap();
