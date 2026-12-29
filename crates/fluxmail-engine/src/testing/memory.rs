@@ -4099,6 +4099,9 @@ impl Storage for MemoryStorage {
                 && criteria
                     .has_attachments
                     .is_none_or(|wanted| summary.has_attachments == Some(wanted))
+                && criteria
+                    .local_original
+                    .is_none_or(|wanted| message.raw.is_some() == wanted)
                 && keyword.is_none_or(|keyword| {
                     summary
                         .keywords

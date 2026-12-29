@@ -38,6 +38,11 @@ pub struct SearchCriteria {
     pub flagged: Option<bool>,
     /// Matches a known attachment flag. An unknown flag matches neither value.
     pub has_attachments: Option<bool>,
+    /// Whether the complete RFC 5322 original of this copy is stored
+    /// locally. Neither a preview nor an indexed attachment is sufficient.
+    /// Both values are evaluated on-device, even for a remote search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_original: Option<bool>,
     pub keyword: Option<String>,
     /// Saved to its mailbox on or after, seconds since the Unix epoch: the
     /// time the server filed the message (IMAP `SAVEDATE`, RFC 8514), which
@@ -151,7 +156,7 @@ impl SearchCursor {
 pub enum RemoteSearch {
     /// The search did not ask the servers: [`Search::remote`] is `false`, or
     /// the criteria can only be judged on the messages stored here
-    /// ([`SearchCriteria::attachment_name`], [`SearchCriteria::attachment_type`]).
+    /// (attachment details, tags, or [`SearchCriteria::local_original`]).
     NotRequested,
     /// Every server asked answered; the messages include what they found.
     Complete,
@@ -366,5 +371,6 @@ mod tests {
         assert_eq!(search.cursor, None);
         assert_eq!(search.criteria.attachment_name, None);
         assert_eq!(search.criteria.attachment_type, None);
+        assert_eq!(search.criteria.local_original, None);
     }
 }

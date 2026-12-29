@@ -9363,6 +9363,46 @@ fn a_search_across_folders_lists_one_copy_of_a_message_on_every_page() {
 }
 
 #[test]
+fn search_checks_originals_before_selecting_a_copy_and_applying_page_limits() {
+    let (mut db, ada, inbox) = with_inbox();
+    let archived = add_mailbox(&mut db, ada.id, "All Mail", MailboxRole::All);
+    let rows = || {
+        [("g1", 400), ("g2", 300), ("g3", 200)]
+            .map(|(id, date)| NewMessage {
+                raw: None,
+                ..remote_message(id, date)
+            })
+            .to_vec()
+    };
+    let old = ids(&db.insert_messages(archived, rows()).unwrap().added);
+    let new = ids(&db.insert_messages(inbox, rows()).unwrap().added);
+    for id in old.iter().take(2).chain(new.iter().skip(1).take(1)) {
+        db.set_message_body(*id, b"Subject: Remote\r\n\r\nTrip".to_vec(), String::new())
+            .unwrap();
+    }
+    let by = |present| SearchCriteria {
+        local_original: Some(present),
+        ..SearchCriteria::default()
+    };
+    let first_saved = old.first().unwrap();
+    let [first, second, third]: &[MessageId; 3] = new.as_slice().try_into().unwrap();
+    for size in 1..=3 {
+        assert_eq!(
+            paged(&db, SearchScope::All, &by(true), size).concat(),
+            [*first_saved, *second]
+        );
+        assert_eq!(
+            paged(&db, SearchScope::All, &by(false), size).concat(),
+            [*first, *third]
+        );
+    }
+    assert_eq!(find(&db, SearchScope::Mailbox(inbox), by(true)), [*second]);
+    db.set_message_body(*first, b"Subject: Trip".to_vec(), String::new())
+        .unwrap();
+    assert_eq!(find(&db, SearchScope::All, by(false)), [*third]);
+}
+
+#[test]
 fn search_pages_follow_each_other_without_repeating_or_skipping_among_equal_dates() {
     let (mut storage, _account, inbox) = with_inbox();
     // Seven messages of one date, two of another, one newer than all.

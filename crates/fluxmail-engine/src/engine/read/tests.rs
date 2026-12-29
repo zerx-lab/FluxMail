@@ -618,6 +618,42 @@ fn unread_and_flagged_filters_combine_with_a_role_and_a_cursor() {
 }
 
 #[test]
+fn original_availability_is_local_even_if_a_search_asks_for_server_results() {
+    let fx = server();
+    for subject in ["Flight", "Ticket"] {
+        fx.server.deliver_raw(
+            "INBOX",
+            &message(subject, "Mon, 01 Dec 2025 11:00:00 +0000"),
+            unseen(),
+        );
+    }
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let id = rig.id_of(inbox, "Flight");
+    rig.engine.query(Query::MessageSource { id }).unwrap();
+    rig.fx.server.clear_calls();
+    for (ready, expected) in [(true, "Flight"), (false, "Ticket")] {
+        let mut request = search(
+            SearchScope::All,
+            SearchCriteria {
+                local_original: Some(ready),
+                ..SearchCriteria::default()
+            },
+            1,
+        );
+        request.remote = true;
+        let result = run(&rig, request).unwrap();
+        assert_eq!(result.remote, RemoteSearch::NotRequested);
+        assert_eq!(subjects(&result), [expected]);
+        assert!(result.next.is_none());
+    }
+    assert!(rig.fx.server.calls().iter().all(|call| !matches!(
+        call,
+        Call::Search(_) | Call::SearchMailboxes(_) | Call::SearchFetch { .. }
+    )));
+}
+
+#[test]
 fn attachment_names_and_types_are_searched_among_the_stored_bodies_and_ask_no_server() {
     let fx = server();
     fx.server.deliver_raw(

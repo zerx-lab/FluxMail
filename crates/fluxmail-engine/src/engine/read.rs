@@ -938,6 +938,7 @@ fn searchable(
 /// read here, and no server is asked to match them.
 fn judged_here_only(criteria: &SearchCriteria) -> bool {
     criteria.tag.is_some()
+        || criteria.local_original.is_some()
         || [&criteria.attachment_name, &criteria.attachment_type]
             .into_iter()
             .any(|criterion| {

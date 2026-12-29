@@ -235,6 +235,14 @@ fn column_conditions(
         conditions.push(format!("{alias}.has_attachments = ?"));
         values.push(wanted.into());
     }
+    if let Some(wanted) = criteria.local_original {
+        // Apply before the anti-join chooses a representative for a
+        // multi-label message. The newest copy may only have a preview.
+        let op = if wanted { "EXISTS" } else { "NOT EXISTS" };
+        conditions.push(format!(
+            "{op} (SELECT 1 FROM message_bodies AS body WHERE body.message_id = {alias}.id)"
+        ));
+    }
     if let Some(keyword) = &criteria.keyword {
         conditions.push(format!(
             "EXISTS (SELECT 1 FROM json_each({alias}.keywords) AS k WHERE lower(k.value) = ?)"
