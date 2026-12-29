@@ -15,6 +15,11 @@
 - [oauth-provider-quirks](entries/oauth-provider-quirks.md) · fact · OAuth 服务商怪癖:Entra 拒绝 [::1] 回调(重定向主机保持 localhost);设备码只给 Microsoft(Google 禁 Gmail 范围);Fastmail 令牌端点是 /oauth/refresh;Yandex 回调须精确匹配含端口,只能吊销设备令牌
 - [doh-resolver-limits](entries/doh-resolver-limits.md) · fact · DoH JSON 接口差异:doh.pub 不支持 SRV 查询(400),不能作默认解析器;Google/AliDNS 用 /resolve,Cloudflare 用 /dns-query;发现阶段顺序中 Microsoft v2 必须最后(会发送完整地址)
 - [ovnfs-apply-gaps](entries/ovnfs-apply-gaps.md) · gotcha · ovnfs apply / 任务自动合并可能漏掉子代理新增或重新生成的非 .rs 文件(smime .key/.pem/.p12、oauth testdata/*.pem),解决冲突后不要再跑 apply;合并后对 checkout 改过的目录 diff -rq 核对
+- [graph-delta-no-expand](entries/graph-delta-no-expand.md) · gotcha · Graph 的 messages/delta 带 $expand=singleValueExtendedProperties 必回 400(Value cannot be null, Parameter 'initialState')，普通列表和单封读取可以；大小、已回复/转发、会话头须另用 $batch 补取
+- [answered-5xx-may-have-worked](entries/answered-5xx-may-have-worked.md) · decision · 服务器回 5xx 不代表没做成。单个文件夹、变更或名片的 5xx 只推迟它自己(is_put_off)，其余照常；新建文件夹与导入被推迟后，先认领服务器上的那份再列目录，最多让三次，否则会存两份、撤回移动、丢掉导入
+- [pop3-server-quirks](entries/pop3-server-quirks.md) · gotcha · Gmail POP 声明 EXPIRE 0，不得据此发 DELE(近期模式下会进废纸篓);QQ 对密码错、登录过频、系统忙回同一句话;某封 RETR 每次断线须绕过;saslauthd 后的服务器声明 SCRAM/NTLM 却只能验 PLAIN;UTF8 只能在登录前发
+- [jmap-server-quirks](entries/jmap-server-quirks.md) · fact · 自建 JMAP 差异:Cyrus 会话地址不带主机(/jmap/、wss:/jmap/ws/);James 拒绝 anchor、limit 上限 256、建邮箱带 role 键即拒;Stalwart 的 Mailbox/get(ids null)超过 maxObjectsInGet 时截断或回 requestTooLarge
+- [carddav-sieve-server-quirks](entries/carddav-sieve-server-quirks.md) · gotcha · sabre/dav(Nextcloud、Baikal)里一张坏卡会让整个 addressbook-multiget 回 500，须改逐张 GET;Xandikos 失效的 sync-token 回 412;CardDAV 只有 500 算服务器已答复;Cyrus Sieve 默认按 modified UTF-7 认文件夹名，用 mailboxexists 在运行时选名
 - [server-api-quirks](entries/server-api-quirks.md) · fact · iCloud IMAP 常用本地部分，SMTP 必须用完整地址；Graph messageRule PATCH 整体替换 conditions/actions；Gmail 过滤器无 update；JMAP 状态随计数变化，延迟发送靠 HOLDFOR；SMTP FUTURERELEASE 不可撤回
 - [carddav-single-host](entries/carddav-single-host.md) · decision · fluxmail-carddav 只把凭据发往账户配置 URL 的主机,重定向或 href 指向其他主机即报 Protocol 错误;iCloud 这类跨主机服务商因此不可用,放宽前先设计按主机授权
 - [stable-rust-release-build](entries/stable-rust-release-build.md) · gotcha · 本机默认工具链是 nightly,发布 CI(release.yml)用 stable;nightly 借用检查放行的写法(如 if let Some(x) = &mut self.f { return Ok(x) } 后再 insert)在 stable 报 E0499,改动后用 cargo +stable check 复核

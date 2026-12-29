@@ -3,7 +3,7 @@ id: engine-test-barriers
 kind: gotcha
 summary: PushFlags 和发件箱处理都不发 Idle。发件测试等目标条目的结果事件或用 `settled` 作屏障，IMAP 正文请求用暂停点作屏障
 anchors: [crates/fluxmail-engine/src/testing.rs, crates/fluxmail-engine/src/worker.rs, crates/fluxmail-engine/src/engine/tests.rs]
-verified: 2026-12-25
+verified: 2026-12-29
 ttl_days: 90
 ---
 
@@ -12,7 +12,7 @@ ttl_days: 90
 - worker 每轮先发 `Idle` 再同步通讯录，等到 `Idle` 不代表本轮结束。要确认上一轮彻底结束，再发 `Sync` 并等 `Syncing`；不想让 worker 同步通讯录就用 `hold_next_list` 停住这一轮。
 - 配置账户登录两次(验证一次、worker 一次)：断言 `connects()` 前先等首轮 `Idle`，且假服务器须有收件箱。
 - `drain()` 之后仍可能收到命令之前发布的 `MessagesUpserted`。断言前按已存状态过滤(见 `engine/tags/tests.rs` 的 `upserted`)，否则偶发失败。
-- `start` 只拦住一个账户的连接：多账户测试查 `sync_states`，数空闲事件会偶发挂起。`offline` 期间 worker 仍可能认领移动或计一次失败，要测“未发送的操作”用 `hold_next_connect`。
+- `start` 只拦住一个账户的连接：多账户测试查 `sync_states`，数空闲事件会偶发挂起。`offline` 期间 worker 仍可能认领移动或计一次失败，要测“未发送的操作”用 `hold_next_connect`，或断网后先 `Sync` 并 `until_failed()`，等会话断掉再移动(否则撤销偶尔答 `Busy`)。
 - 健康账户的成功 `PushFlags` 轮次只推标志。等 `Store` 调用或发显式 `Sync` 再等 `Idle`。上轮失败时，worker 会把下一次局部请求提升为完整同步。
 - IMAP 在 LIST 前、邮箱之间和推送批次前处理排队请求。正文测试用 `hold_next_list` 暂停，再显式排入 `Request::Body`，避免测试线程调度引起的竞态。
 - 离线首次连接失败后，连续的 `PushFlags` 可能合并。回滚测试等待首个 `Failed`，恢复连接后显式 `Sync`。
