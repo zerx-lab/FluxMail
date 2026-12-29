@@ -7,7 +7,7 @@ pub(super) mod dispatch;
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, Invitation, InvitationMethod, InvitationResponse,
-    MessageBody, MessageId, OutboxKind, Participant, ParticipationStatus,
+    MailboxRole, MessageBody, MessageId, OutboxKind, Participant, ParticipationStatus,
 };
 
 use super::super::calendar::{deleted_here, invitation_event, lone_instance, mirror_invitation};
@@ -249,6 +249,22 @@ impl Engine {
         };
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
+        // Opening a draft is not delivery. Re-read its current location:
+        // moving a message can put it in Drafts without changing its flags.
+        let location = storage
+            .message_location(message)?
+            .ok_or(Error::MessageNotFound(message))?;
+        if location.account != account {
+            return Err(Error::CrossAccount);
+        }
+        if location.flags.draft
+            || storage
+                .mailbox(location.mailbox)?
+                .is_none_or(|mailbox| mailbox.mailbox.role == MailboxRole::Drafts)
+        {
+            body.invitation = None;
+            return Ok(());
+        }
         let mailed = mailed(&storage, account, message, invitation, &body.reply_to)?;
         let record = remember(
             &mut storage,
@@ -512,7 +528,7 @@ fn record_answer(
 /// so that the answers that come back reach its attendees. Not before that:
 /// one taken back inside its undo window told nobody anything.
 pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<(), Error> {
-    if entry.dispatch.is_some() {
+    if entry.item.kind != OutboxKind::Send || entry.dispatch.is_some() {
         return Ok(()); // Applied under the durable acceptance checkpoint.
     }
     const CALENDAR: &[u8] = b"text/calendar";

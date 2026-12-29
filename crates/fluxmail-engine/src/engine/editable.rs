@@ -6,6 +6,8 @@
 //! forwards, how the server is to deliver it) comes from the outbox entry;
 //! a saved draft keeps the last of these in a header field.
 
+pub(super) mod invitation;
+
 use std::borrow::Cow;
 
 use fluxmail_proto::{
@@ -61,16 +63,27 @@ impl Engine {
             subject,
             protection,
         } = self.opened(account, &raw)?;
-        if parse::offers_calendar(&content) {
-            return Err(Error::NotEditable("an invitation cannot be edited"));
-        }
-
+        let calendar = parse::calendar_alternative(&content).map_err(Error::NotEditable)?;
         let subject = match (subject, &entry) {
             (Some(subject), _) => subject,
             (None, Some(entry)) if head.subject == HIDDEN_SUBJECT => entry.item.subject.clone(),
             _ => head.subject,
         };
         let identity = self.writer(account, head.from.as_ref())?;
+        if calendar.is_some()
+            && (!parse::meeting_headers(&raw)
+                || head.from.as_ref().is_none_or(|from| {
+                    !compose::same_address(identity.address.as_str(), &from.address)
+                })
+                || entry.as_ref().is_some_and(|entry| {
+                    entry.reply_of.is_some()
+                        || entry.forward_of.is_some()
+                        || entry.item.invitation_reply.is_some()
+                        || !compose::same_address(identity.address.as_str(), &entry.envelope.from)
+                }))
+        {
+            return Err(invitation::REFUSED);
+        }
         // A removed alias may leave us with only a default identity. Preserve
         // the actual address until the writer selects its replacement. Drafts
         // without a From header still start with the default identity.
@@ -180,7 +193,7 @@ impl Engine {
             },
             _ => parse::draft_delivery(&raw).unwrap_or_default(),
         };
-        Ok(EditableDraft {
+        let mut edited = EditableDraft {
             draft: Draft {
                 compose,
                 account,
@@ -210,7 +223,26 @@ impl Engine {
             html,
             replaces,
             unsigned: bare_quote.map(|(text, html)| QuotedBody { text, html }),
-        })
+        };
+        if let Some(ics) = calendar {
+            let event = body.invitation.ok_or(invitation::REFUSED)?;
+            if self
+                .shared
+                .lock()?
+                .invitation(account, &event.uid, "")?
+                .is_some()
+            {
+                return Err(invitation::REFUSED);
+            }
+            invitation::restore(
+                &mut edited,
+                &identity,
+                head.message_id.as_deref(),
+                *event,
+                &ics,
+            )?;
+        }
+        Ok(edited)
     }
 
     fn written(&self, source: DraftSource) -> Result<Written, Error> {

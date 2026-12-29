@@ -621,6 +621,16 @@ impl Engine {
             Ok(())
         };
         check_sender(draft.expected_sender.as_deref())?;
+        let automatic = draft.invitation.is_some()
+            && draft
+                .text
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
+            && draft
+                .html
+                .as_deref()
+                .is_none_or(|html| html.trim().is_empty());
+        let marker = super::editable::invitation::marker(&draft, automatic);
         let mut attachments = Vec::with_capacity(draft.attachments.len());
         let mut staged = BTreeMap::new();
         let mut sources = Vec::new();
@@ -678,7 +688,10 @@ impl Engine {
                         new,
                         &organizer,
                         &draft.subject,
-                        || compose::new_message_id(&from.address),
+                        || match marker {
+                            Some(prefix) => format!("{prefix}{message_id}"),
+                            None => compose::new_message_id(&from.address),
+                        },
                         date,
                     )
                     .map_err(|reason| invalid(&reason))?,
@@ -694,18 +707,7 @@ impl Engine {
         }
         // An invitation without words of its own says what the event is.
         let text = match &prepared {
-            Some(prepared)
-                if draft
-                    .text
-                    .as_deref()
-                    .is_none_or(|text| text.trim().is_empty())
-                    && draft
-                        .html
-                        .as_deref()
-                        .is_none_or(|html| html.trim().is_empty()) =>
-            {
-                Some(prepared.text.clone())
-            }
+            Some(prepared) if automatic => Some(prepared.text.clone()),
             _ => draft.text,
         };
         // A draft with only HTML has its words as plain text too: signed

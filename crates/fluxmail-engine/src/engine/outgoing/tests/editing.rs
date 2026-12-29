@@ -37,7 +37,7 @@ fn sign(engine: &Engine, account: AccountId, position: SignaturePosition) {
         .unwrap();
 }
 
-fn edit(engine: &Engine, source: DraftSource) -> Result<EditableDraft, Error> {
+pub(super) fn edit(engine: &Engine, source: DraftSource) -> Result<EditableDraft, Error> {
     engine
         .query(Query::EditableDraft {
             source,
@@ -53,7 +53,7 @@ fn editable(response: Response) -> EditableDraft {
     }
 }
 
-fn save(
+pub(super) fn save(
     engine: &Engine,
     events: &Receiver<Event>,
     draft: Draft,
@@ -69,7 +69,7 @@ fn save(
 }
 
 /// The draft as a composer that changed nothing hands it back.
-fn unchanged(edited: &EditableDraft) -> Draft {
+pub(super) fn unchanged(edited: &EditableDraft) -> Draft {
     let mut draft = edited.draft.clone();
     draft.text = Some(format!(
         "{}{}",
@@ -83,7 +83,12 @@ fn unchanged(edited: &EditableDraft) -> Draft {
     draft
 }
 
-fn file(name: &str, mime_type: &str, content_id: Option<&str>, data: &[u8]) -> NewAttachment {
+pub(super) fn file(
+    name: &str,
+    mime_type: &str,
+    content_id: Option<&str>,
+    data: &[u8],
+) -> NewAttachment {
     NewAttachment {
         name: name.to_owned(),
         mime_type: mime_type.to_owned(),
