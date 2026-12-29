@@ -6435,6 +6435,7 @@ impl Storage for MemoryStorage {
                 let contact = &stored.contact;
                 let fields = &contact.fields;
                 ContactCandidate {
+                    book_href: stored.link.as_ref().map(|link| link.book.clone()),
                     summary: ContactSummary {
                         id: contact.id,
                         uid: contact.uid.clone(),

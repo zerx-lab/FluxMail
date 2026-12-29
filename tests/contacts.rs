@@ -210,6 +210,135 @@ fn seed(dir: &Path, count: usize) {
     }
 }
 
+fn seed_shared_addresses(dir: &Path) {
+    let card = |name: &str, addresses: &[&str]| ContactFields {
+        name: name.to_owned(),
+        emails: addresses
+            .iter()
+            .map(|address| ContactEmail {
+                address: (*address).to_owned(),
+                label: None,
+            })
+            .collect(),
+        ..ContactFields::default()
+    };
+    save(
+        dir,
+        [
+            card(
+                "Ada",
+                &[
+                    "personal@example.org",
+                    "team@example.org",
+                    "home@example.org",
+                ],
+            ),
+            card("Bea", &[" TEAM@EXAMPLE.ORG "]),
+            card("Chris", &["home@example.org"]),
+            card("Drew", &["otherteam@example.org"]),
+        ],
+    );
+}
+
+#[test]
+fn shared_addresses_review_a_secondary_email_across_search_and_warn_before_deleting_all()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_shared_addresses(dir.path());
+    let mut app = open(dir.path(), false);
+    app.wait_for("id:pane-mailbox >> text:Drew")?;
+    app.press("id:pane-sidebar >> role:button[Shared email addresses]")?;
+    app.wait_for("role:button[Review matches for team@example.org]")?;
+    app.wait_for("role:button[Review matches for home@example.org]")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Drew", GONE)?;
+    app.type_text("label:Search contacts or recipients", "Ada")?;
+    app.wait_for_gone("id:pane-mailbox >> text:Bea", GONE)?;
+    app.wait_for("role:button[Review matches for team@example.org]")?;
+    app.press("role:button[Review matches for team@example.org]")?;
+    app.wait_for("text:Same address book · team@example.org")?;
+    app.wait_for("id:pane-mailbox >> text:Bea")?;
+    app.wait_for("id:pane-mailbox >> text:Ada")?;
+    if app.screen().matches("id:pane-mailbox >> text:Chris")? {
+        return Err("a different address leaked into the exact match list".to_owned());
+    }
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:2 selected")?;
+    app.answer_dialogs_myself();
+    app.press("id:pane-mailbox >> role:button[Delete]")?;
+    app.wait_until("review deleting all matches", GONE, |s| {
+        !s.dialogs().is_empty()
+    })?;
+    if !app
+        .pending_dialog()
+        .unwrap()
+        .message
+        .as_deref()
+        .is_some_and(|message| message.contains("remove every copy"))
+    {
+        return Err("deleting every matching card omitted the warning".to_owned());
+    }
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
+    app.wait_for("text:2 selected")?;
+    app.press("role:button[Done]")?;
+    app.press("role:button[All shared addresses]")?;
+    app.wait_for("id:pane-mailbox >> text:Chris")?;
+    if database(dir.path()).contacts(&[]).unwrap().len() != 4 {
+        return Err("reviewing matches altered the address book".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn phone_shared_addresses_keep_the_full_secondary_email_in_the_button_name() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_shared_addresses(dir.path());
+    let mut app = open(dir.path(), true);
+    app.wait_for("Drew")?;
+    app.press("role:button[Address books]")?;
+    app.press("role:menuitemradio[Shared email addresses]")?;
+    let row = "role:button[Ada home@example.org · team@example.org]";
+    app.wait_for(row)?;
+    app.press(row)?;
+    app.wait_for("role:button[Review matches for home@example.org]")?;
+    app.press("role:button[Review matches for home@example.org]")?;
+    app.wait_for("text:Same address book · home@example.org")?;
+    app.wait_for("role:button[Chris home@example.org]")?;
+    app.wait_for_gone("Bea", GONE)?;
+    app.press("role:button[All shared addresses]")?;
+    app.wait_for("Bea")
+}
+
+#[test]
+fn shared_addresses_do_not_flag_mail_history_or_a_repeated_email_on_one_card() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 1);
+    let mut db = database(dir.path());
+    let mut saved = db
+        .contacts(&[])
+        .unwrap()
+        .into_iter()
+        .find(|row| !row.contact.collected)
+        .unwrap();
+    for address in ["Friend0@EXAMPLE.ORG", "friend1@example.org"] {
+        saved.contact.fields.emails.push(ContactEmail {
+            address: address.to_owned(),
+            label: None,
+        });
+    }
+    if !db.update_contact(&saved).unwrap() {
+        return Err("could not seed a repeated address".to_owned());
+    }
+    drop(db);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("id:pane-sidebar >> role:button[Shared email addresses]")?;
+    app.wait_for("No shared email addresses")?;
+    app.press("id:pane-sidebar >> role:button[All contacts]")?;
+    app.wait_for("Private note 0")
+}
+
 #[test]
 fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
     let dir = tempdir().unwrap();

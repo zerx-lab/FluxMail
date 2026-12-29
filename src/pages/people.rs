@@ -695,6 +695,7 @@ mod tests {
                         }],
                         total: 1,
                         initials: Vec::new(),
+                        duplicate_addresses: Vec::new(),
                     }))
                 }
                 Query::Accounts => Ok(Response::Accounts(Vec::new())),

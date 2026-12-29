@@ -4630,7 +4630,22 @@ mod tests {
             }],
             total: 4,
             initials: vec!['Z'],
+            duplicate_addresses: vec![vec!["ada@example.org".to_owned()]],
         };
+        for scope in [
+            ContactScope::Duplicates,
+            ContactScope::SharedAddress {
+                contact: ContactId::new(8),
+                address: "ada@example.org".to_owned(),
+            },
+        ] {
+            round_trip(&Query::ContactPage {
+                request: ContactPageRequest {
+                    scope,
+                    ..ContactPageRequest::default()
+                },
+            });
+        }
         round_trip(&Query::ContactPage {
             request: ContactPageRequest {
                 search: "zhang".to_owned(),

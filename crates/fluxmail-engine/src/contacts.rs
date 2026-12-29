@@ -42,6 +42,9 @@ pub fn contact_search_text(fields: &ContactFields) -> String {
 pub struct ContactCandidate {
     pub summary: ContactSummary,
     pub search: String,
+    /// Server collection identity for local grouping only. Display names
+    /// need not be unique, even within a single account.
+    pub book_href: Option<String>,
 }
 
 /// Recovers contact details and group membership from a saved vCard for

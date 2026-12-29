@@ -385,6 +385,7 @@ pub(crate) fn contact_candidates(
                 resolve_source(account, row.addressbook, row.book_href.as_deref(), &books)
             });
             Ok(ContactCandidate {
+                book_href: row.book_href,
                 summary: ContactSummary {
                     id: ContactId::new(row.id),
                     uid: row.uid,

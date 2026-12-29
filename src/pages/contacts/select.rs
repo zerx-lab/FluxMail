@@ -339,6 +339,11 @@ pub(super) fn controls(
             return;
         }
         let people = untracked(|| selection.chosen());
+        let consequence = if book.place.get_untracked() == Place::Duplicates {
+            "book.duplicates.delete_hint"
+        } else {
+            "book.batch.delete_hint"
+        };
         let title = if ids.len() == 1 {
             nsh_core::t!("book.batch.delete_title_one")
         } else {
@@ -354,8 +359,7 @@ pub(super) fn controls(
                 if !outcome.is_live() || selection.ids.with_untracked(|current| *current != ids) {
                     return Ok(false);
                 }
-                if !ui::confirm_destructive(title, "book.batch.delete_hint", "book.batch.delete")
-                    .await?
+                if !ui::confirm_destructive(title, consequence, "book.batch.delete").await?
                     || !outcome.is_live()
                     || selection.ids.with_untracked(|current| *current != ids)
                 {

@@ -375,6 +375,155 @@ fn contact_address_lookup_returns_all_exact_cards_including_collected() {
 }
 
 #[test]
+fn duplicate_pages_match_entire_saved_addresses_before_search_and_pagination() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let mut ada = stored(1, "Ada", "own@example.org", false, 0, None);
+    ada.contact.fields.emails.push(ContactEmail {
+        address: "  Shared@EXAMPLE.org  ".to_owned(),
+        label: Some("work".to_owned()),
+    });
+    let ada = storage.insert_contact(&ada).unwrap();
+    let bea = storage
+        .insert_contact(&stored(2, "Bea", "shared@example.org", false, 0, None))
+        .unwrap();
+    let mut repeated = stored(3, "Repeated", "solo@example.org", false, 0, None);
+    repeated.contact.fields.emails.push(ContactEmail {
+        address: "SOLO@example.org".to_owned(),
+        label: None,
+    });
+    let mut deleted = stored(4, "Deleted", "own@example.org", false, 0, None);
+    deleted.state = ContactState::Deleted;
+    for row in [
+        repeated,
+        deleted,
+        stored(5, "Collected", "own@example.org", true, 0, None),
+        stored(6, "Substring", "notshared@example.org", false, 0, None),
+        stored(7, "Tag", "shared+tag@example.org", false, 0, None),
+        stored(8, "First name only", "", false, 0, None),
+        stored(9, "Second name only", "", false, 0, None),
+    ] {
+        storage.insert_contact(&row).unwrap();
+    }
+    let request = ContactPageRequest {
+        scope: ContactScope::Duplicates,
+        limit: 1,
+        ..Default::default()
+    };
+    let first = page(&rig, request.clone());
+    assert_eq!(first.total, 2);
+    assert_eq!(first.items.first().unwrap().id, ada);
+    assert_eq!(first.duplicate_addresses, [vec!["Shared@EXAMPLE.org"]]);
+    let next = page(
+        &rig,
+        ContactPageRequest {
+            offset: 1,
+            ..request.clone()
+        },
+    );
+    assert_eq!(next.items.first().unwrap().id, bea);
+    assert_eq!(next.duplicate_addresses, [vec!["shared@example.org"]]);
+    let searched = page(
+        &rig,
+        ContactPageRequest {
+            search: "Ada".into(),
+            ..request.clone()
+        },
+    );
+    assert_eq!(searched.total, 1);
+    assert_eq!(searched.duplicate_addresses, first.duplicate_addresses);
+
+    let exact = ContactPageRequest {
+        scope: ContactScope::SharedAddress {
+            contact: ada,
+            address: "  SHARED@example.ORG ".into(),
+        },
+        ..Default::default()
+    };
+    assert_eq!(page(&rig, exact.clone()).total, 2);
+    assert!(
+        page(&rig, Default::default())
+            .duplicate_addresses
+            .is_empty()
+    );
+    assert!(storage.delete_contact(ada).unwrap());
+    assert_eq!(page(&rig, exact).total, 0);
+    assert_eq!(page(&rig, request).total, 0);
+}
+
+#[test]
+fn duplicate_addresses_never_cross_accounts_or_same_named_collections() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let mut insert = |number, source: Option<(AccountId, Option<&str>)>| {
+        let mut card = stored(
+            number,
+            &format!("Name {number}"),
+            "shared@example.org",
+            false,
+            0,
+            None,
+        );
+        if let Some((account, book)) = source {
+            card.contact.source = Some(ContactSource {
+                account,
+                addressbook: "Contacts".to_owned(),
+            });
+            card.link = book.map(|book| crate::ContactLink {
+                book: book.to_owned(),
+                href: format!("{book}/{number}.vcf"),
+                etag: None,
+            });
+        }
+        storage.insert_contact(&card).unwrap()
+    };
+    let source = Some((rig.account, Some("/private/book-a/")));
+    let remote = insert(1, source);
+    let other_book = insert(2, Some((rig.account, Some("/private/book-b/"))));
+    insert(3, Some((AccountId::new(999), Some("/private/book-a/"))));
+    let local = insert(4, None);
+    insert(5, Some((rig.account, None)));
+    let duplicates = || {
+        page(
+            &rig,
+            ContactPageRequest {
+                scope: ContactScope::Duplicates,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(duplicates().total, 0);
+    let same_remote = insert(6, source);
+    let same_local = insert(7, None);
+    let all = duplicates();
+    assert_eq!(all.total, 4);
+    assert!(!serde_json::to_string(&all).unwrap().contains("/private/"));
+    let exact = |contact| {
+        page(
+            &rig,
+            ContactPageRequest {
+                scope: ContactScope::SharedAddress {
+                    contact,
+                    address: "SHARED@example.org".to_owned(),
+                },
+                ..Default::default()
+            },
+        )
+        .items
+        .into_iter()
+        .map(|row| row.id)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(exact(remote), [remote, same_remote]);
+    assert_eq!(exact(local), [local, same_local]);
+    assert!(exact(other_book).is_empty());
+}
+
+#[test]
 fn contact_account_choices_require_configured_mail_and_an_address_book() {
     let rig = rig();
     let mut storage = rig.fx.storage.clone();

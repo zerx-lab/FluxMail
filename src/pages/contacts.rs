@@ -2,6 +2,7 @@
 //! queries and focus bindings live only while the workspace is visible.
 
 mod detail;
+mod duplicates;
 mod select;
 mod tools;
 
@@ -28,6 +29,7 @@ enum Place {
     Favorites,
     Frequent,
     Collected,
+    Duplicates,
     Local,
     Account(AccountId),
     Group(ContactId),
@@ -40,6 +42,7 @@ impl Place {
             Self::Favorites => ContactScope::Ids(store.favorite_contacts()),
             Self::Frequent => ContactScope::Frequent,
             Self::Collected => ContactScope::Collected,
+            Self::Duplicates => ContactScope::Duplicates,
             Self::Local => ContactScope::Local,
             Self::Account(id) => ContactScope::Account(id),
             Self::Group(id) => ContactScope::Group(id),
@@ -52,6 +55,7 @@ impl Place {
             Self::Favorites => "book.favorites",
             Self::Frequent => "book.frequent",
             Self::Collected => "book.collected",
+            Self::Duplicates => "book.duplicates.title",
             Self::Local => "book.local",
             Self::Account(id) => {
                 return store
@@ -84,6 +88,9 @@ pub(crate) struct Book {
     offset: Signal<u32>,
     pub(super) draft: Signal<Option<EditContact>>,
     groups: Signal<Vec<ContactGroup>>,
+    /// An exact address and the contact whose book defines its scope.
+    duplicate_focus: Signal<Option<(ContactId, String)>>,
+    duplicate_addresses: Signal<HashMap<ContactId, Vec<String>>>,
 }
 
 pub(crate) fn provide_book() -> Book {
@@ -97,6 +104,8 @@ pub(crate) fn provide_book() -> Book {
             offset: signal(0),
             draft: signal(None),
             groups: signal(Vec::new()),
+            duplicate_focus: signal(None),
+            duplicate_addresses: signal(HashMap::new()),
         };
         provide_context(book);
         book
@@ -118,6 +127,7 @@ impl Book {
     fn choose(self, place: Place) {
         batch(|| {
             self.place.set(place);
+            self.duplicate_focus.set(None);
             self.search.set(String::new());
             self.sort.set(match place {
                 Place::Frequent => ContactSort::Frequency,
@@ -127,6 +137,16 @@ impl Book {
             self.offset.set(0);
             self.selected.set(None);
         });
+    }
+
+    fn scope(self, store: Store) -> ContactScope {
+        let place = self.place.get();
+        if place == Place::Duplicates
+            && let Some((contact, address)) = self.duplicate_focus.get()
+        {
+            return ContactScope::SharedAddress { contact, address };
+        }
+        place.scope(store)
     }
     pub(crate) fn create(self) {
         if self.draft.with_untracked(Option::is_some) {
@@ -159,7 +179,7 @@ impl Book {
             Place::Local => account.is_none(),
             Place::Account(id) => account == Some(id),
             Place::Group(id) => group == Some(id),
-            Place::Favorites | Place::Frequent | Place::Collected => false,
+            Place::Favorites | Place::Frequent | Place::Collected | Place::Duplicates => false,
         };
         if !listed {
             self.choose(account.map_or(Place::Local, Place::Account));
@@ -213,9 +233,9 @@ pub(crate) fn contact_editor_overlay() -> impl IntoElement {
 
 pub(super) fn mobile_detail(book: Book) -> impl IntoElement {
     let store = use_store();
-    let scope = signal(book.place.get_untracked().scope(store));
+    let scope = signal(untracked(|| book.scope(store)));
     effect(move || {
-        let next = book.place.get().scope(store);
+        let next = book.scope(store);
         if !scope.with_untracked(|current| *current == next) {
             scope.set(next);
         }
@@ -259,9 +279,9 @@ fn contacts_view() -> impl IntoElement {
             book.choose(Place::Saved);
         }
     });
-    let scope = signal(book.place.get_untracked().scope(store));
+    let scope = signal(untracked(|| book.scope(store)));
     effect(move || {
-        let next = book.place.get().scope(store);
+        let next = book.scope(store);
         if !scope.with_untracked(|s| *s == next) {
             scope.set(next);
         }
@@ -300,11 +320,12 @@ fn contacts_view() -> impl IntoElement {
     view().flex_1().min_h(px(0.0)).child(columns)
 }
 
-const VIEWS: [(Place, Icon); 4] = [
+const VIEWS: [(Place, Icon); 5] = [
     (Place::Saved, Icon::Contacts),
     (Place::Favorites, Icon::Star),
     (Place::Frequent, Icon::Clock),
     (Place::Collected, Icon::Send),
+    (Place::Duplicates, Icon::Copy),
 ];
 
 fn sidebar(store: Store, book: Book) -> AnyElement {
@@ -510,17 +531,19 @@ fn directory(
     // A contact's `uses` ranks it (writes and arrivals since collection),
     // it is no message count: the rows show the mail kept on this device.
     let people = computed(move || {
-        results().map(|r| {
-            r.page
-                .items
-                .iter()
-                .map(|row| {
-                    let addresses: Vec<String> =
-                        row.emails.iter().map(|e| e.address.clone()).collect();
-                    (row.id, addresses)
-                })
-                .collect::<Vec<_>>()
-        })
+        results()
+            .filter(|r| r.page.duplicate_addresses.is_empty())
+            .map(|r| {
+                r.page
+                    .items
+                    .iter()
+                    .map(|row| {
+                        let addresses: Vec<String> =
+                            row.emails.iter().map(|e| e.address.clone()).collect();
+                        (row.id, addresses)
+                    })
+                    .collect::<Vec<_>>()
+            })
     });
     let activity = resource(
         move || people.get().map(|people| (people, store.mail_revision())),
@@ -555,6 +578,26 @@ fn directory(
     effect(move || {
         if let Some(result) = results() {
             selection.show(&result.page.items);
+        }
+    });
+    effect(move || {
+        let matches = fresh()
+            .filter(|result| !result.page.duplicate_addresses.is_empty() && list.error().is_none())
+            .map(|result| {
+                result
+                    .page
+                    .items
+                    .iter()
+                    .map(|row| row.id)
+                    .zip(result.page.duplicate_addresses.iter().cloned())
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
+        if book
+            .duplicate_addresses
+            .with_untracked(|previous| *previous != matches)
+        {
+            book.duplicate_addresses.set(matches);
         }
     });
     effect(move || {
@@ -713,6 +756,14 @@ fn directory(
             let id = move || row.with(|r| r.as_ref().map(|c| c.id));
             let title = move || row.with(|row| row.as_ref().map(display_name).unwrap_or_default());
             let secondary = move || {
+                if let Some(addresses) = results().and_then(|r| {
+                    r.page
+                        .duplicate_addresses
+                        .get(at.index())
+                        .map(|values| values.join(" · "))
+                }) {
+                    return addresses;
+                }
                 row.with(|row| {
                     row.as_ref()
                         .map(|row| secondary_line(store, row, &book.search.get()))
@@ -720,6 +771,13 @@ fn directory(
                 })
             };
             let meta = move || {
+                if book.place.get() == Place::Duplicates {
+                    return row.with(|row| {
+                        row.as_ref()
+                            .map(|row| duplicates::source(store, row))
+                            .unwrap_or_default()
+                    });
+                }
                 id().and_then(|id| activity.with(|stats| stats?.get(&id).copied()))
                     .map(meta_line)
                     .unwrap_or_default()
@@ -801,6 +859,10 @@ fn directory(
                         ui::contacts::row(title, secondary, meta, picture, checked, move || {
                             id().is_some_and(|id| store.favorite(id))
                         })
+                        .accessibility_hint(move || {
+                            (book.place.get() == Place::Duplicates)
+                                .then(|| SharedString::from(meta()))
+                        })
                         .flex_1()
                         .min_w(px(0.0))
                         .element_ref(&handle)
@@ -869,6 +931,7 @@ fn directory(
                 }
                 Place::Collected | Place::Frequent => ("book.history_empty", "book.history_hint"),
                 Place::Favorites => ("book.no_favorites", "book.favorite_hint"),
+                Place::Duplicates => ("book.duplicates.empty", "book.duplicates.empty_hint"),
                 Place::Group(_) => ("book.empty_group", "book.group_hint"),
             }
         };
@@ -948,6 +1011,10 @@ fn directory(
         .child(when(
             move || book.place.get() == Place::Collected,
             move || history_settings(store),
+        ))
+        .child(when(
+            move || book.place.get() == Place::Duplicates,
+            move || duplicates::heading(book, total),
         ))
         .child(when(
             move || groups.error().is_some(),

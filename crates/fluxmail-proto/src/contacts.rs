@@ -231,6 +231,15 @@ pub enum ContactScope {
     Group(ContactId),
     /// Contacts the person exchanges mail with.
     Frequent,
+    /// Saved contacts sharing an entire email address with another saved
+    /// card in the same address book. Includes secondary addresses.
+    Duplicates,
+    /// The cards sharing this address in the current book of `contact`.
+    /// Empty if that card no longer has it or there is no duplicate.
+    SharedAddress {
+        contact: ContactId,
+        address: String,
+    },
     /// Contacts with these ids, in the requested sort order.
     Ids(Vec<ContactId>),
 }
@@ -285,6 +294,10 @@ pub struct ContactPage {
     /// [`ContactSort::Name`] has them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initials: Vec<char>,
+    /// For duplicate views only, the shared addresses of each item in
+    /// order. Matched before text filtering and pagination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_addresses: Vec<Vec<String>>,
 }
 
 /// What an import of vCard text did, contacts and groups together. A card

@@ -180,6 +180,7 @@ fn content(
         view()
             .gap_4()
             .child(identity(name, chip_address, affiliation, avatar_picture))
+            .child(super::duplicates::links(book, id))
             .child(actions),
     );
     if !addresses.is_empty() {

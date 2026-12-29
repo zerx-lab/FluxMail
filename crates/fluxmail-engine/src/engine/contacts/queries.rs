@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::{
     AccountId, Contact, ContactId, ContactPage, ContactPageRequest, ContactScope, ContactSort,
-    ContactSummary,
+    ContactSummary, EmailAddress,
 };
 use pinyin::ToPinyin;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -49,14 +49,24 @@ impl Engine {
             ContactScope::Ids(ids) => Members::Ids(ids.into_iter().collect()),
             scope => Members::Scope(scope),
         };
+        drop(storage);
+        let mut selected = match selected {
+            Members::Scope(ContactScope::Duplicates) => {
+                Members::Duplicates(duplicate_addresses(&candidates, None))
+            }
+            Members::Scope(ContactScope::SharedAddress { contact, address }) => {
+                Members::Duplicates(duplicate_addresses(&candidates, Some((contact, &address))))
+            }
+            selected => selected,
+        };
         if matches!(&selected, Members::Ids(ids) if ids.is_empty()) {
             return Ok(ContactPage {
                 items: Vec::new(),
                 total: 0,
                 initials: Vec::new(),
+                duplicate_addresses: Vec::new(),
             });
         }
-        drop(storage);
 
         let now = (sort == ContactSort::Relevance).then(|| self.shared.clock.now());
         let mut ranked: Vec<_> = candidates
@@ -93,6 +103,7 @@ impl Engine {
                 items: Vec::new(),
                 total,
                 initials: Vec::new(),
+                duplicate_addresses: Vec::new(),
             });
         }
         ranked.sort_unstable_by(|a, b| a.compare(b, sort));
@@ -101,6 +112,7 @@ impl Engine {
             n => n.min(Self::MAX_PAGE_SIZE),
         };
         let mut initials = Vec::new();
+        let mut duplicate_addresses = Vec::new();
         let items = ranked
             .into_iter()
             .skip(offset)
@@ -109,6 +121,9 @@ impl Engine {
                 if sort == ContactSort::Name {
                     initials.push(initial(&row.sort_name));
                 }
+                if let Members::Duplicates(matches) = &mut selected {
+                    duplicate_addresses.push(matches.remove(&row.contact.id).unwrap_or_default());
+                }
                 row.contact
             })
             .collect();
@@ -116,6 +131,7 @@ impl Engine {
             items,
             total,
             initials,
+            duplicate_addresses,
         })
     }
 
@@ -174,6 +190,7 @@ impl RankedContact {
 enum Members {
     Scope(ContactScope),
     Ids(HashSet<ContactId>),
+    Duplicates(HashMap<ContactId, Vec<String>>),
 }
 
 impl Members {
@@ -189,11 +206,66 @@ impl Members {
                     .as_ref()
                     .is_some_and(|source| source.account == *id),
                 ContactScope::Frequent => contact.uses > 0,
-                ContactScope::Group(_) | ContactScope::Ids(_) => false,
+                ContactScope::Group(_)
+                | ContactScope::Ids(_)
+                | ContactScope::Duplicates
+                | ContactScope::SharedAddress { .. } => false,
             },
             Self::Ids(ids) => ids.contains(&contact.id),
+            Self::Duplicates(matches) => matches.contains_key(&contact.id),
         }
     }
+}
+
+/// Match whole addresses in a single physical book before ranking,
+/// filtering or pagination. An account may have two books of the same
+/// name. Until an upload establishes a collection, don't guess its book.
+fn duplicate_addresses(
+    candidates: &[crate::ContactCandidate],
+    focus: Option<(ContactId, &str)>,
+) -> HashMap<ContactId, Vec<String>> {
+    let mut groups: HashMap<_, Vec<(ContactId, &str)>> = HashMap::new();
+    for candidate in candidates {
+        let contact = &candidate.summary;
+        if contact.collected {
+            continue;
+        }
+        let book = match (&contact.source, candidate.book_href.as_deref()) {
+            (None, None) => None,
+            (Some(source), Some(href)) if !href.trim().is_empty() => Some((source.account, href)),
+            _ => continue,
+        };
+        for email in &contact.emails {
+            let address = email.address.trim();
+            if focus.is_some_and(|(_, wanted)| !address.eq_ignore_ascii_case(wanted.trim()))
+                || EmailAddress::parse(address).is_err()
+            {
+                continue;
+            }
+            let rows = groups
+                .entry((book, address.to_ascii_lowercase()))
+                .or_default();
+            // A legacy card may list one address more than once.
+            if rows.last().is_none_or(|(id, _)| *id != contact.id) {
+                rows.push((contact.id, address));
+            }
+        }
+    }
+    let mut matches: HashMap<ContactId, Vec<String>> = HashMap::new();
+    for rows in groups.into_values() {
+        if rows.len() < 2
+            || focus.is_some_and(|(origin, _)| !rows.iter().any(|(id, _)| *id == origin))
+        {
+            continue;
+        }
+        for (id, address) in rows {
+            matches.entry(id).or_default().push(address.to_owned());
+        }
+    }
+    for addresses in matches.values_mut() {
+        addresses.sort_unstable();
+    }
+    matches
 }
 
 /// The letter a name files under, `#` when it starts with none.
