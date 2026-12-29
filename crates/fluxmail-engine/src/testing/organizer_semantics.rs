@@ -708,8 +708,12 @@ fn organizer_record_transfer_reads_only_own_ids_and_rolls_back_on_any_conflict()
     let mut db = empty_storage();
     let who = account(&mut db);
     let inbox = folder(&mut db, who, MailboxRole::Inbox);
-    let original = insert(&mut db, inbox, mail(1, "Receipt", &[]));
-    let reply = insert(&mut db, inbox, mail(2, "Other", &["Receipt"]));
+    let mut source = mail(1, "Receipt", &[]);
+    source.remote_id = Some("vendor-label".into());
+    let original = insert(&mut db, inbox, source);
+    let mut response = mail(2, "Other", &["Receipt"]);
+    response.email_id = Some("mail-object".into());
+    let reply = insert(&mut db, inbox, response);
     let other = db
         .insert_account(&NewAccount {
             display_name: String::new(),
@@ -741,17 +745,19 @@ fn organizer_record_transfer_reads_only_own_ids_and_rolls_back_on_any_conflict()
     assert_eq!(recorded[0].mailbox, inbox);
     assert_eq!(recorded[0].record, receipt);
     assert_eq!(recorded[0].rfc_id.as_deref(), Some("Receipt@x"));
+    assert_eq!(recorded[0].remote_id.as_deref(), Some("vendor-label"));
+    assert_eq!(recorded[0].email_id, None);
     assert_eq!(
         db.record_sources(who, Some(&["Receipt@x".to_owned()]), 10)
             .unwrap(),
         recorded
     );
-    assert_eq!(
-        db.record_sources(who, Some(&["Other@x".to_owned()]), 10)
-            .unwrap()[0]
-            .message,
-        reply
-    );
+    let other_hits = db
+        .record_sources(who, Some(&["Other@x".to_owned()]), 10)
+        .unwrap();
+    assert_eq!(other_hits[0].message, reply);
+    assert_eq!(other_hits[0].email_id.as_deref(), Some("mail-object"));
+    assert_eq!(other_hits[0].remote_id, None);
     assert!(db.record_sources(who, Some(&[]), 10).unwrap().is_empty());
     assert!(
         db.add_message_records(&[(reply, follow.clone()), (original, receipt.clone())])

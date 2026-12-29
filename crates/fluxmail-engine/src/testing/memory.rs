@@ -4323,6 +4323,8 @@ impl Storage for MemoryStorage {
                 message: m.summary.id,
                 mailbox: m.summary.mailbox,
                 rfc_id: m.links.message_id.clone(),
+                remote_id: m.remote_id.clone(),
+                email_id: m.email_id.clone(),
                 sender: sender_of(&m.summary),
                 date: m.summary.date,
                 draft: m.summary.flags.draft,

@@ -80,6 +80,129 @@ fn export() -> RecordArchive {
 }
 
 #[test]
+fn repeating_an_import_after_another_label_syncs_will_not_double_count_work() {
+    for imap in [false, true] {
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let who = fx.account(ADDRESS).id;
+        let mut db = fx.storage.clone();
+        let all = db.seed_mailbox(who, "All Mail", MailboxRole::All, 1);
+        let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let notice = |uid, stable: &str| NewMessage {
+            uid,
+            remote_id: (!imap).then(|| stable.to_owned()),
+            email_id: imap.then(|| stable.to_owned()),
+            date: 100,
+            from: Some(person(None, "vendor@example.org")),
+            links: ThreadLinks {
+                message_id: Some("one@vendor".to_owned()),
+                ..ThreadLinks::default()
+            },
+            ..NewMessage::default()
+        };
+        let add = |folder, uid, stable: &str| {
+            fx.storage
+                .clone()
+                .insert_messages(folder, vec![notice(uid, stable)])
+                .unwrap()
+                .added[0]
+                .id
+        };
+        let held = add(all, 1, "device-only-token");
+        let data = export().data;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let first = engine.record_import_preview(data.clone()).unwrap();
+        assert_eq!(first.additions[0].message, held);
+        engine.import_records(data.clone(), first).unwrap();
+        let moved = add(inbox, 1, "device-only-token");
+        let mut edited = engine.message_record(held).unwrap();
+        edited.task.as_mut().unwrap().note = "Local edit".into();
+        db.set_message_record(held, &edited).unwrap();
+        let repeat = engine.record_import_preview(data.clone()).unwrap();
+        assert!(repeat.additions.is_empty());
+        assert_eq!((repeat.kept, repeat.unmatched), (2, 1));
+        assert_eq!(
+            engine.message_record(moved).unwrap(),
+            MessageRecord::default()
+        );
+        let file = engine.record_archive(who).unwrap();
+        assert!(
+            !std::str::from_utf8(&file.data)
+                .unwrap()
+                .contains("device-only-token")
+        );
+        edited.expense = None;
+        db.set_message_record(held, &edited).unwrap();
+        let missing = engine.record_import_preview(data.clone()).unwrap();
+        assert_eq!(missing.kept, 1);
+        assert_eq!(missing.additions.len(), 1);
+        assert!(missing.additions[0].expense);
+        assert!(!missing.additions[0].task);
+        assert!(!missing.additions[0].reminder);
+        engine.import_records(data.clone(), missing).unwrap();
+        assert_eq!(engine.message_record(held).unwrap(), edited);
+        assert_eq!(
+            engine.message_record(moved).unwrap().expense,
+            record(1300).expense
+        );
+
+        // A different server object with the same RFC headers is independent.
+        db.delete_messages(&[moved]).unwrap();
+        let other = add(inbox, 2, "unrelated");
+        let fresh = engine.record_import_preview(data).unwrap();
+        assert_eq!(fresh.kept, 0);
+        assert_eq!(fresh.additions[0].message, other);
+        assert!(fresh.additions[0].task && fresh.additions[0].expense);
+    }
+}
+
+#[test]
+fn separate_entries_in_the_archive_still_restore_independently_by_folder() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let copies = [
+        ("INBOX", MailboxRole::Inbox),
+        ("All Mail", MailboxRole::All),
+    ]
+    .map(|(path, role)| {
+        let folder = db.seed_mailbox(who, path, role, 1);
+        db.insert_messages(
+            folder,
+            vec![NewMessage {
+                date: 100,
+                remote_id: Some("shared".to_owned()),
+                from: Some(person(None, "vendor@example.org")),
+                links: ThreadLinks {
+                    message_id: Some("receipt@vendor".to_owned()),
+                    ..ThreadLinks::default()
+                },
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap()
+        .added[0]
+            .id
+    });
+    let [inbox, all] = copies;
+    db.set_message_record(inbox, &record(1600)).unwrap();
+    db.set_message_record(all, &record(1900)).unwrap();
+    let archive = engine.record_archive(who).unwrap();
+    assert_eq!(archive.written, 2);
+    db.set_message_record(inbox, &MessageRecord::default())
+        .unwrap();
+    let restore = engine.record_import_preview(archive.data.clone()).unwrap();
+    assert_eq!(restore.kept, 2);
+    assert_eq!(restore.additions.len(), 1);
+    assert_eq!(restore.additions[0].message, inbox);
+    engine.import_records(archive.data, restore).unwrap();
+    assert_eq!(engine.message_record(inbox).unwrap(), record(1600));
+    assert_eq!(engine.message_record(all).unwrap(), record(1900));
+}
+
+#[test]
 fn archived_versions_stay_inactive_and_keep_their_own_details() {
     let fx = Fixture::new();
     fx.clock.set(1000);

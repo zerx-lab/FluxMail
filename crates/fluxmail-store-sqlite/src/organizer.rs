@@ -130,7 +130,7 @@ pub(crate) fn sources(
     };
     values.push(i64::from(limit).into());
     let sql = format!(
-        "SELECT m.id, m.mailbox_id, l.link, m.sender_address, m.date, m.draft, r.record
+        "SELECT m.id, m.mailbox_id, l.link, m.remote_id, m.email_id, m.sender_address, m.date, m.draft, r.record
          {source} LIMIT ?"
     );
     query(db, &sql, values)?
@@ -140,6 +140,8 @@ pub(crate) fn sources(
                 message: MessageId::new(column(row, "id")?),
                 mailbox: MailboxId::new(column(row, "mailbox_id")?),
                 rfc_id: column(row, "link")?,
+                remote_id: column(row, "remote_id")?,
+                email_id: column(row, "email_id")?,
                 sender: sender_key(
                     &column::<Option<String>>(row, "sender_address")?.unwrap_or_default(),
                 ),

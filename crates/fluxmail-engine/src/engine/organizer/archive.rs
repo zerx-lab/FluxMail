@@ -229,10 +229,15 @@ struct Plan {
 struct Copies<'a> {
     // More than one message in the same folder is never a safe match.
     folders: HashMap<&'a [String], Option<&'a RecordSource>>,
+    // A prior import may have matched All Mail before Inbox was synced.
+    recorded: Vec<&'a RecordSource>,
 }
 
 impl<'a> Copies<'a> {
     fn add(&mut self, path: &'a [String], row: &'a RecordSource) {
+        if row.record.task.is_some() || row.record.expense.is_some() {
+            self.recorded.push(row);
+        }
         self.folders
             .entry(path)
             .and_modify(|entry| *entry = None)
@@ -244,6 +249,30 @@ impl<'a> Copies<'a> {
             return self.folders.values().next().copied().flatten();
         }
         self.folders.get(folder).copied().flatten()
+    }
+
+    /// Keep each existing field, including edits after the first import.
+    /// Archives with separate entries per folder keep those independent.
+    fn occupied(&self, found: &RecordSource, allow_move: bool) -> (bool, bool) {
+        let mut task = found.record.task.is_some();
+        let mut expense = found.record.expense.is_some();
+        if allow_move {
+            for row in &self.recorded {
+                let same = match (&found.remote_id, &row.remote_id) {
+                    (Some(a), Some(b)) => !a.is_empty() && a == b,
+                    (None, None) => found
+                        .email_id
+                        .as_ref()
+                        .is_some_and(|id| !id.is_empty() && row.email_id.as_ref() == Some(id)),
+                    _ => false,
+                };
+                if same {
+                    task |= row.record.task.is_some();
+                    expense |= row.record.expense.is_some();
+                }
+            }
+        }
+        (task, expense)
     }
 }
 
@@ -292,19 +321,20 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
         // Follow a move only if both the file and this device contain a
         // single unambiguous copy. Otherwise require the original folder.
         let allow_move = occurrences.get(&entry.key) == Some(&1);
-        let Some(found) = copies
-            .get(&entry.key)
-            .and_then(|c| c.resolve(&entry.folder, allow_move))
-        else {
+        let Some(group) = copies.get(&entry.key) else {
+            continue;
+        };
+        let Some(found) = group.resolve(&entry.folder, allow_move) else {
             continue;
         };
         preview.unmatched -= 1;
+        let (task, expense) = group.occupied(found, allow_move);
         let mut extra = entry.record.clone();
-        if found.record.task.is_some() && extra.task.take().is_some() {
+        if task && extra.task.take().is_some() {
             extra.other_tasks.clear();
             preview.kept += 1;
         }
-        if found.record.expense.is_some() && extra.expense.take().is_some() {
+        if expense && extra.expense.take().is_some() {
             extra.other_expenses.clear();
             preview.kept += 1;
         }

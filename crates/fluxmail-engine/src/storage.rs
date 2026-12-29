@@ -2236,6 +2236,10 @@ pub struct RecordSource {
     pub message: MessageId,
     pub mailbox: MailboxId,
     pub rfc_id: Option<String>,
+    /// Used only to recognize labels on the receiving device. Neither
+    /// server identifier is exported in the record archive.
+    pub remote_id: Option<String>,
+    pub email_id: Option<String>,
     pub sender: String,
     pub date: i64,
     pub draft: bool,
