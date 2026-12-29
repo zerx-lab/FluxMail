@@ -140,21 +140,18 @@ impl Filter {
         }
     }
 
-    pub(super) fn view(self, now: i64) -> OrganizerView {
+    pub(super) fn view(self, now: i64, through: i64) -> OrganizerView {
         match self {
             Self::Active => OrganizerView::Tasks(TaskFilter::Active),
             Self::Overdue => OrganizerView::Tasks(TaskFilter::DueBy(now)),
-            Self::Today | Self::Future => {
-                let through = super::schedule::end_of_day(now, &ui::local_zone()).unwrap_or(now);
-                OrganizerView::Tasks(if self == Self::Today {
-                    TaskFilter::DueWithin {
-                        after: now,
-                        through,
-                    }
-                } else {
-                    TaskFilter::DueAfter(through)
-                })
-            }
+            Self::Today | Self::Future => OrganizerView::Tasks(if self == Self::Today {
+                TaskFilter::DueWithin {
+                    after: now,
+                    through,
+                }
+            } else {
+                TaskFilter::DueAfter(through)
+            }),
             Self::Undated => OrganizerView::Tasks(TaskFilter::Undated),
             Self::Waiting => OrganizerView::Tasks(TaskFilter::Waiting),
             Self::Deferred => OrganizerView::Tasks(TaskFilter::Deferred),

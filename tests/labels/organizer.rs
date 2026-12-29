@@ -2984,6 +2984,81 @@ fn deadline_filter(app: &mut Headless, option: &str, subject: &str) -> Result<()
 }
 
 #[test]
+fn travel_resets_the_deadline_page_even_when_the_clock_has_not_advanced() {
+    use fluxmail_proto::{MailTask, MessageRecord};
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        // At 08:00 UTC the 50 evening deadlines are today in UTC but
+        // tomorrow in Shanghai. Each zone therefore has a second page.
+        for uid in 1..=52 {
+            let (subject, due) = match uid {
+                1 => ("Lunch".to_owned(), 1_800_014_400),
+                52 => ("Next lunch".to_owned(), 1_800_100_800),
+                _ => (format!("Evening {uid}"), 1_800_043_200 + i64::from(uid)),
+            };
+            let id = db
+                .insert_messages(inbox, vec![message(uid, &subject)])
+                .unwrap()
+                .added
+                .remove(0)
+                .id;
+            db.set_message_record(
+                id,
+                &MessageRecord {
+                    task: Some(MailTask {
+                        due: Some(due),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(ROWS).unwrap();
+    for (filter, first, last, zone, remaining) in [
+        (
+            "Due later today",
+            "Lunch",
+            "Evening 51",
+            "Asia/Shanghai",
+            "Lunch",
+        ),
+        (
+            "Tomorrow and later",
+            "Evening 2",
+            "Next lunch",
+            "UTC",
+            "Next lunch",
+        ),
+    ] {
+        deadline_filter(&mut app, filter, first).unwrap();
+        app.wait_until("second deadline page available", GONE, |screen| {
+            screen.enabled("role:button[Next page]") == Ok(true)
+        })
+        .unwrap();
+        app.press("role:button[Next page]").unwrap();
+        app.wait_for(&format!("id:organizer-rows >> text:{last}"))
+            .unwrap();
+        app.wait_for("text:/51 messages .* Page 2/").unwrap();
+        app.set_environment("travel across midnight", |environment| {
+            environment.locale_settings.time_zone = TimeZone::parse(zone).unwrap();
+        })
+        .unwrap();
+        app.wait_for("text:/1 message .* Page 1/").unwrap();
+        app.wait_for(&format!("id:organizer-rows >> text:{remaining}"))
+            .unwrap();
+        assert!(!app.screen().enabled("role:button[Previous page]").unwrap());
+    }
+}
+
+#[test]
 fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() {
     use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();

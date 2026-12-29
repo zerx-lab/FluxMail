@@ -82,6 +82,7 @@ struct Center {
     stop: Signal<bool>,
     reload: Signal<u32>,
     now: Signal<i64>,
+    through: Signal<i64>,
 }
 
 impl Center {
@@ -92,6 +93,7 @@ impl Center {
         open: Signal<Option<Section>>,
         initial: Section,
     ) -> Self {
+        let now = ui::now_seconds().unwrap_or_default();
         Self {
             store,
             nav,
@@ -126,14 +128,15 @@ impl Center {
             busy: signal(false),
             stop: signal(false),
             reload: signal(0),
-            now: signal(ui::now_seconds().unwrap_or_default()),
+            now: signal(now),
+            through: signal(schedule::end_of_day(now, &untracked(ui::local_zone)).unwrap_or(now)),
         }
     }
 
     fn query(self) -> OrganizerQuery {
         let view = self.group.with(|group| {
             group.as_ref().map_or_else(
-                || self.filter.get().view(self.now.get()),
+                || self.filter.get().view(self.now.get(), self.through.get()),
                 |detail| detail.view.clone(),
             )
         });
@@ -201,9 +204,32 @@ impl Center {
         });
     }
 
+    /// A deadline cursor belongs to the actual cutoff used in the query.
+    /// Recomputing *both* cutoffs in a new zone misses a travel-day change
+    /// even if the device wakes at precisely the same instant.
+    fn tick(self, now: i64, zone: &jiff::tz::TimeZone) {
+        let through = schedule::end_of_day(now, zone).unwrap_or(now);
+        batch(|| {
+            if through != self.through.get_untracked() {
+                if matches!(self.filter.get_untracked(), Filter::Today | Filter::Future) {
+                    self.cursors.set(Vec::new());
+                    self.reset_rows();
+                }
+                self.through.set(through);
+            }
+            if now != self.now.get_untracked() {
+                self.now.set(now);
+            }
+        });
+    }
+
     fn refresh(self) {
-        self.now.set(ui::now_seconds().unwrap_or_default());
-        self.reload.update(|rev| *rev = rev.wrapping_add(1));
+        batch(|| {
+            if let Some(now) = ui::now_seconds() {
+                self.tick(now, &untracked(ui::local_zone));
+            }
+            self.reload.update(|rev| *rev = rev.wrapping_add(1));
+        });
     }
 
     fn search(self) {
@@ -348,19 +374,7 @@ fn panel(state: Center) -> impl IntoElement {
         let zone = ui::local_zone();
         spawn(async move {
             while let Some(now) = ui::now_seconds() {
-                let previous = state.now.get_untracked();
-                if previous != now {
-                    batch(|| {
-                        if matches!(state.filter.get_untracked(), Filter::Today | Filter::Future)
-                            && schedule::end_of_day(previous, &zone)
-                                != schedule::end_of_day(now, &zone)
-                        {
-                            state.cursors.set(Vec::new());
-                            state.reset_rows();
-                        }
-                        state.now.set(now);
-                    });
-                }
+                state.tick(now, &zone);
                 let rest = 60 - now.rem_euclid(60);
                 timer(Duration::from_secs(rest.unsigned_abs())).await;
             }
