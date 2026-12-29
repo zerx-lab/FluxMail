@@ -109,6 +109,67 @@ fn sync_events(rig: &Rig) -> Vec<Event> {
 }
 
 #[test]
+fn a_reply_reminder_missed_while_closed_waits_for_a_listener_and_fires_once() {
+    use crate::Engine;
+    use crate::testing::{Fixture, manual_sync};
+
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let account = fx.account("ada@example.org").id;
+    let sent = fx
+        .storage
+        .seed_mailbox(account, "Sent", MailboxRole::Sent, 1);
+    let message = fx.storage.seed_message(sent, 1, "Proposal", 900).id;
+    {
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        engine
+            .execute(Command::SetReplyReminder { message, due: 1100 })
+            .unwrap();
+    }
+
+    fx.clock.set(1200);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let mut storage = engine.shared.lock().unwrap();
+    let pending = ReplyReminder {
+        message,
+        account,
+        due: 1100,
+        fired: false,
+    };
+    assert_eq!(storage.reply_reminders().unwrap(), [pending]);
+    // A closed receiver left behind in the engine is not a listener.
+    drop(engine.subscribe());
+    assert_eq!(super::check(&engine.shared, &mut storage).unwrap(), None);
+    assert_eq!(storage.reply_reminders().unwrap(), [pending]);
+    let events = engine.subscribe();
+    assert_eq!(super::check(&engine.shared, &mut storage).unwrap(), None);
+    let fired = ReplyReminder {
+        fired: true,
+        ..pending
+    };
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::ReplyRemindersChanged(vec![fired])
+    );
+    assert_eq!(
+        events.try_recv().unwrap(),
+        Event::FollowUpNeeded {
+            messages: vec![message]
+        }
+    );
+    assert_eq!(super::check(&engine.shared, &mut storage).unwrap(), None);
+    assert!(events.try_recv().is_err());
+    drop(storage);
+    drop(engine);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let mut storage = engine.shared.lock().unwrap();
+    let events = engine.subscribe();
+    assert_eq!(super::check(&engine.shared, &mut storage).unwrap(), None);
+    assert_eq!(storage.reply_reminders().unwrap(), [fired]);
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
 fn a_reminder_fires_once_when_it_comes_due_without_an_answer() {
     let (rig, sent) = start(&[]);
     let due = rig.fx.clock.now() + 3600;
