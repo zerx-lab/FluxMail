@@ -9,7 +9,7 @@ use fluxmail_proto::{
 use pinyin::ToPinyin;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-use super::{Engine, Error, MemberIndex, frecency, new_source, visible_group};
+use super::{Engine, Error, GroupBook, MemberIndex, frecency, new_source, visible_group};
 
 impl Engine {
     pub(in crate::engine) fn contact_teams(&self) -> Result<Vec<ContactTeam>, Error> {
@@ -69,12 +69,13 @@ impl Engine {
             ContactScope::Group(id) => match visible_group(&*storage, id) {
                 Ok(group) => {
                     let index = MemberIndex::new(&candidates);
+                    let book = GroupBook::of(&*storage, &group)?;
                     Members::Ids(
                         group
                             .members
                             .iter()
                             .flatten()
-                            .filter_map(|key| index.resolve(&group.contact.source, key))
+                            .filter_map(|key| index.resolve(&book, key, true))
                             .collect(),
                     )
                 }

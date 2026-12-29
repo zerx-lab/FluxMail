@@ -1271,6 +1271,102 @@ fn groups(rig: &Rig) -> Vec<ContactGroup> {
 }
 
 #[test]
+fn same_named_remote_books_keep_group_membership_local_to_each_collection() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+    const SECOND: &str = "/dav/ada/second/";
+    let rig = rig();
+    dav(&rig);
+    rig.fx.addressbook.add_book(SECOND, "Contacts");
+    for (book, person, group) in [(BOOK, "Ada", "Lab A"), (SECOND, "Bea", "Lab B")] {
+        rig.fx.addressbook.put(
+            book,
+            &format!("{book}person.vcf"),
+            &card("same", person, &format!("{person}@example.org")),
+        );
+        rig.fx.addressbook.put(
+            book,
+            &format!("{book}group.vcf"),
+            &format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:group\r\nKIND:group\r\nFN:{group}\r\nMEMBER:urn:uuid:same\r\nEND:VCARD\r\n"),
+        );
+    }
+    rig.fx.addressbook.put(
+        SECOND,
+        &format!("{SECOND}carla.vcf"),
+        &card("carla", "Carla", "carla@example.org"),
+    );
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    let bea = named(&rig, "Bea");
+    let carla = named(&rig, "Carla");
+    let group = |name| {
+        groups(&rig)
+            .into_iter()
+            .find(|row| row.name == name)
+            .unwrap()
+    };
+    let first = group("Lab A");
+    let second = group("Lab B");
+    assert_eq!(first.source, second.source);
+    assert_ne!(first.book, second.book);
+    assert!(!serde_json::to_string(&first).unwrap().contains("/dav/"));
+    assert_eq!(first.members, [ada.id]);
+    assert_eq!(second.members, [bea.id]);
+    let request = ContactPageRequest {
+        scope: ContactScope::Group(first.id),
+        ..Default::default()
+    };
+    let rows = page(&rig, request);
+    assert_eq!(rows.total, 1);
+    let member = rows.items.first().unwrap();
+    assert_eq!(member.id, ada.id);
+    assert_eq!(member.book, first.book);
+    for command in [
+        Command::AddContactGroupMembers {
+            id: first.id,
+            members: vec![carla.id],
+        },
+        Command::RemoveContactGroupMembers {
+            id: first.id,
+            members: vec![bea.id],
+        },
+        Command::AddContactGroup {
+            name: "Unsafe".into(),
+            members: vec![carla.id],
+            account: Some(rig.account),
+        },
+    ] {
+        assert!(matches!(
+            rig.engine.execute(command),
+            Err(Error::InvalidContact(_))
+        ));
+    }
+    assert_eq!(group("Lab A").members, [ada.id]);
+    // An assigned server UID must only change the groups in this book.
+    let mut current = state_of(&rig, bea.id).unwrap();
+    let mut storage = rig.fx.storage.clone();
+    adopt_uid(&mut storage, &mut current, "updated".to_owned(), NOW).unwrap();
+    storage.update_contact(&current).unwrap();
+    assert_eq!(group("Lab A").members, [ada.id]);
+    assert_eq!(group("Lab B").members, [bea.id]);
+    adopt_uid(&mut storage, &mut current, bea.uid, NOW).unwrap();
+    storage.update_contact(&current).unwrap();
+    rig.engine
+        .execute(Command::AddContactGroupMembers {
+            id: second.id,
+            members: vec![carla.id],
+        })
+        .unwrap();
+    rig.engine
+        .execute(Command::RemoveContact { id: ada.id })
+        .unwrap();
+    sync(&rig);
+    assert!(group("Lab A").members.is_empty());
+    let members = group("Lab B").members;
+    assert_eq!(members.len(), 2);
+    assert!(members.contains(&bea.id) && members.contains(&carla.id));
+}
+
+#[test]
 fn importing_the_same_uid_never_retargets_a_remote_group() {
     use fluxmail_proto::{ContactPageRequest, ContactScope};
     let rig = rig();

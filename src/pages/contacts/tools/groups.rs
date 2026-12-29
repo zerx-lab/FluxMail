@@ -861,6 +861,7 @@ mod tests {
             name: "Friends".to_owned(),
             members: Vec::new(),
             source: None,
+            book: Some("local".into()),
         };
         person.collected = true;
         assert!(!can_join_group(&person, &group));
@@ -873,6 +874,7 @@ mod tests {
             addressbook: "Contacts".to_owned(),
         };
         group.source = Some(source.clone());
+        group.book = Some("book-a".into());
         assert!(!can_join_group(&person, &group));
 
         person.source = Some(ContactSource {
@@ -887,6 +889,13 @@ mod tests {
         assert!(!can_join_group(&person, &group));
 
         person.source = Some(source);
+        person.book = Some("book-b".into());
+        assert!(!can_join_group(&person, &group));
+        person.book = None;
+        group.book = None;
+        assert!(!can_join_group(&person, &group));
+        group.book = Some("book-a".into());
+        person.book = group.book.clone();
         assert!(can_join_group(&person, &group));
 
         group.members.push(person.id);

@@ -5288,6 +5288,7 @@ mod tests {
             name: "Friends".to_owned(),
             members: vec![ContactId::new(7), ContactId::new(9)],
             source: None,
+            book: Some("local".to_owned()),
         };
         round_trip(&Query::ContactGroups);
         round_trip(&Response::ContactGroups(vec![group]));

@@ -11,10 +11,11 @@ use super::{Message, Store};
 /// A synced group can only refer to saved cards in its own address book.
 pub(crate) fn fits_group(person: &ContactSummary, group: &ContactGroup) -> bool {
     !person.collected
-        && group
-            .source
-            .as_ref()
-            .is_none_or(|source| person.source.as_ref() == Some(source))
+        && group.source.as_ref().is_none_or(|source| {
+            person.source.as_ref() == Some(source)
+                && group.book.is_some()
+                && person.book == group.book
+        })
 }
 
 /// Whether `person` fits `group` and is not in it yet.

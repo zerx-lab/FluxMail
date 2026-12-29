@@ -344,7 +344,7 @@ impl Engine {
         // Synced contacts are hidden while awaiting removal. Keep their
         // memberships until the server accepts the deletion.
         if stored.link.is_none() {
-            leave_groups(storage, &stored.contact, self.shared.clock.now())?;
+            leave_groups(storage, &stored, self.shared.clock.now())?;
         }
         remove_stored(storage, stored)
     }
@@ -469,17 +469,21 @@ impl Engine {
         if groups.is_empty() {
             return Ok(Vec::new());
         }
+        let groups = groups
+            .into_iter()
+            .map(|group| Ok((GroupBook::of(&*storage, &group)?, group)))
+            .collect::<Result<Vec<_>, Error>>()?;
         let people = storage.contact_candidates(false)?;
         drop(storage);
         let ids = MemberIndex::new(&people);
         let mut found: Vec<ContactGroup> = groups
             .into_iter()
-            .map(|stored| {
+            .map(|(book, stored)| {
                 let mut members: Vec<ContactId> = stored
                     .members
                     .iter()
                     .flatten()
-                    .filter_map(|key| ids.resolve(&stored.contact.source, key))
+                    .filter_map(|key| ids.resolve(&book, key, true))
                     .collect();
                 members.sort_unstable();
                 members.dedup();
@@ -489,6 +493,7 @@ impl Engine {
                     name: stored.contact.fields.name,
                     members,
                     source: stored.contact.source,
+                    book: book.key,
                 }
             })
             .collect();
@@ -507,7 +512,8 @@ impl Engine {
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
         let source = new_source(&*storage, account, true)?;
-        let keys = member_keys(&*storage, members, &source)?;
+        let book = GroupBook::new(&*storage, source.as_ref(), None)?;
+        let keys = member_keys(&*storage, members, &book, true)?;
         storage.insert_contact(&new_group(uid, name, keys, source, now))?;
         storage.publish(Event::ContactsChanged);
         Ok(())
@@ -574,7 +580,8 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let group = visible_group(&*storage, id)?;
         let mut keys = group.members.clone().unwrap_or_default();
-        for key in member_keys(&*storage, members, &group.contact.source)? {
+        let book = GroupBook::of(&*storage, &group)?;
+        for key in member_keys(&*storage, members, &book, group.link.is_none())? {
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -592,7 +599,8 @@ impl Engine {
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
         let group = visible_group(&*storage, id)?;
-        let gone = member_keys(&*storage, members, &group.contact.source)?;
+        let book = GroupBook::of(&*storage, &group)?;
+        let gone = member_keys(&*storage, members, &book, true)?;
         let keys: Vec<String> = group
             .members
             .iter()
@@ -662,6 +670,73 @@ fn group_name(name: &str) -> Result<String, Error> {
     Ok(name.to_owned())
 }
 
+/// The physical book of a group. A newly-created group will be uploaded
+/// to the first book. Do not infer a pending target from an ambiguous label.
+struct GroupBook {
+    source: Option<ContactSource>,
+    key: Option<String>,
+}
+
+impl GroupBook {
+    fn of(storage: &dyn Storage, group: &StoredContact) -> Result<Self, Error> {
+        Self::new(
+            storage,
+            group.contact.source.as_ref(),
+            group.link.as_ref().map(|link| link.book.as_str()),
+        )
+    }
+
+    fn new(
+        storage: &dyn Storage,
+        source: Option<&ContactSource>,
+        href: Option<&str>,
+    ) -> Result<Self, Error> {
+        let mut key = crate::ContactCandidate::book_key(source, href);
+        if let (Some(source), None) = (source, href) {
+            let books = storage.address_books(source.account)?;
+            if let Some(first) = books.first()
+                && first.name == source.addressbook
+                && !books.iter().skip(1).any(|book| book.name == first.name)
+            {
+                key = crate::ContactCandidate::book_key(Some(source), Some(&first.href));
+            }
+        }
+        Ok(Self {
+            source: source.cloned(),
+            key,
+        })
+    }
+
+    fn matches(
+        &self,
+        source: Option<&ContactSource>,
+        key: Option<&str>,
+        allow_pending: bool,
+    ) -> bool {
+        let Some(owner) = &self.source else {
+            return true;
+        };
+        match key {
+            Some(key) => {
+                self.key.as_deref() == Some(key)
+                    && source.is_some_and(|source| source.account == owner.account)
+            }
+            // An existing group can already list a freshly created contact
+            // whose upload goes to that very group. Do not admit new ones.
+            None => allow_pending && source == Some(owner),
+        }
+    }
+
+    fn lists(&self, stored: &StoredContact) -> bool {
+        let source = stored.contact.source.as_ref();
+        let book = crate::ContactCandidate::book_key(
+            source,
+            stored.link.as_ref().map(|link| link.book.as_str()),
+        );
+        self.matches(source, book.as_deref(), stored.link.is_none())
+    }
+}
+
 /// A UID is meaningful within a remote book. Local groups may reference
 /// another book, but never pick a mailbox arbitrarily if the UID collides.
 struct MemberIndex<'a> {
@@ -686,12 +761,14 @@ impl<'a> MemberIndex<'a> {
         index
     }
 
-    fn resolve(&self, source: &Option<ContactSource>, key: &str) -> Option<ContactId> {
-        let mut matching = self
-            .by_uid
-            .get(key)?
-            .iter()
-            .filter(|person| source.is_none() || &person.source == source);
+    fn resolve(&self, book: &GroupBook, key: &str, allow_pending: bool) -> Option<ContactId> {
+        let mut matching = self.by_uid.get(key)?.iter().filter(|person| {
+            book.matches(
+                person.source.as_ref(),
+                person.book.as_deref(),
+                allow_pending,
+            )
+        });
         let first = matching.next()?;
         matching.next().is_none().then_some(first.id)
     }
@@ -701,7 +778,8 @@ impl<'a> MemberIndex<'a> {
 fn member_keys(
     storage: &dyn Storage,
     ids: &[ContactId],
-    source: &Option<ContactSource>,
+    book: &GroupBook,
+    allow_pending: bool,
 ) -> Result<Vec<String>, Error> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -711,7 +789,7 @@ fn member_keys(
     let mut keys: Vec<String> = Vec::with_capacity(ids.len());
     for &id in ids {
         let key = vcard::member_key(&visible(storage, id)?.contact.uid);
-        if index.resolve(source, &key) != Some(id) {
+        if index.resolve(book, &key, allow_pending) != Some(id) {
             return Err(Error::InvalidContact(
                 "save the contact in this address book and resolve any duplicate card IDs first"
                     .to_owned(),
@@ -741,18 +819,17 @@ fn write_members(
 }
 
 /// Takes the contact called `key` out of every group that lists it.
-fn leave_groups(storage: &mut dyn Storage, contact: &Contact, now: i64) -> Result<(), Error> {
-    let key = &vcard::member_key(&contact.uid);
+fn leave_groups(storage: &mut dyn Storage, stored: &StoredContact, now: i64) -> Result<(), Error> {
+    let key = &vcard::member_key(&stored.contact.uid);
     for group in storage.contact_groups()? {
-        if group.contact.source.is_some() && group.contact.source != contact.source {
-            continue;
-        }
         let kept: Option<Vec<String>> = group
             .members
             .as_ref()
             .filter(|keys| keys.iter().any(|held| held == key))
             .map(|keys| keys.iter().filter(|held| *held != key).cloned().collect());
-        if let Some(kept) = kept {
+        if let Some(kept) = kept
+            && GroupBook::of(storage, &group)?.lists(stored)
+        {
             write_members(storage, group, kept, now)?;
         }
     }
@@ -760,11 +837,11 @@ fn leave_groups(storage: &mut dyn Storage, contact: &Contact, now: i64) -> Resul
 }
 
 /// Calls the contact `old` by its new UID `new` in the groups that list it:
-/// those of the address book `source`, and those of this device, which may
-/// list a contact of any book.
+/// the remote groups of `stored`, when supplied, plus the local groups
+/// that may list a contact of any book.
 fn rename_member(
     storage: &mut dyn Storage,
-    source: &Option<ContactSource>,
+    stored: Option<&StoredContact>,
     old: &str,
     new: &str,
     now: i64,
@@ -774,8 +851,13 @@ fn rename_member(
         return Ok(());
     }
     for group in storage.contact_groups()? {
-        if group.contact.source.is_some() && group.contact.source != *source {
-            continue;
+        if group.contact.source.is_some() {
+            let Some(stored) = stored else {
+                continue;
+            };
+            if !GroupBook::of(storage, &group)?.lists(stored) {
+                continue;
+            }
         }
         let renamed: Option<Vec<String>> = group
             .members
@@ -805,13 +887,7 @@ fn adopt_uid(
     if stored.contact.uid == uid {
         return Ok(());
     }
-    rename_member(
-        storage,
-        &stored.contact.source,
-        &stored.contact.uid,
-        &uid,
-        now,
-    )?;
+    rename_member(storage, Some(stored), &stored.contact.uid, &uid, now)?;
     if stored.vcard.is_some() {
         let mut card = card_of(stored, now);
         card.set_uid(&uid);

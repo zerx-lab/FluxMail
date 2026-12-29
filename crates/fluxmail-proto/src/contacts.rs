@@ -187,6 +187,10 @@ pub struct ContactGroup {
     /// The CardDAV address book the group is synced with; `None` for a
     /// group of this device.
     pub source: Option<ContactSource>,
+    /// The physical book of a synced group. Missing for older servers and
+    /// uploads whose destination is not yet known.
+    #[serde(default)]
+    pub book: Option<String>,
 }
 
 /// Where a synced contact lives.
