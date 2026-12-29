@@ -1,6 +1,7 @@
 //! Secondary actions for the contacts workspace.
 
 mod groups;
+mod review;
 mod roster;
 mod vcard;
 
@@ -25,6 +26,7 @@ enum Tool {
     AddMember(ContactId),
     RemoveMember(ContactId, ContactId),
     WriteGroup(ContactId),
+    ReviewGroup(ContactId),
     Import,
     Roster,
     Export(Option<ContactId>),
@@ -209,6 +211,18 @@ pub(super) fn tools(
                     "contacts.tools.write_group",
                     Tool::WriteGroup(id),
                 ))
+                .child(groups.with(|groups| {
+                    groups
+                        .iter()
+                        .any(|group| group.id == id && group.source.is_none())
+                        .then(|| {
+                            entry(
+                                Icon::Users,
+                                "contacts.team.review_menu",
+                                Tool::ReviewGroup(id),
+                            )
+                        })
+                }))
                 .child(entry(
                     Icon::FileText,
                     "contacts.tools.rename_group",
@@ -323,6 +337,7 @@ pub(super) fn tools(
                 close,
             )
             .into_element(),
+            Some(Tool::ReviewGroup(id)) => review::dialog(store, id, close).into_element(),
             Some(Tool::Import) => vcard::import(store, operation, close).into_element(),
             Some(Tool::Roster) => roster::dialog(store, close).into_element(),
             Some(Tool::Sync(account)) => sync(store, operation, account, close).into_element(),

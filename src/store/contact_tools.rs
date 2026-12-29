@@ -1,9 +1,9 @@
 //! Contact group, address-book synchronization and vCard protocol operations.
 
 use fluxmail_proto::{
-    AccountId, Bytes, Command, ContactGroup, ContactId, ContactImport, ContactImportReview,
-    ContactPageRequest, ContactRosterReview, ContactRosterRow, ContactScope, ContactSort,
-    ContactSummary, Query, Response, ServerSettings,
+    AccountId, Bytes, Command, ContactGroup, ContactGroupReview, ContactId, ContactImport,
+    ContactImportReview, ContactPageRequest, ContactRosterReview, ContactRosterRow, ContactScope,
+    ContactSort, ContactSummary, Query, Response, ServerSettings,
 };
 use nsh_core::prelude::SharedString;
 
@@ -25,6 +25,40 @@ pub(crate) fn can_join_group(person: &ContactSummary, group: &ContactGroup) -> b
 }
 
 impl Store {
+    pub(crate) async fn review_contact_group(
+        self,
+        id: ContactId,
+        scope: ContactScope,
+    ) -> Result<ContactGroupReview, Message> {
+        match self
+            .request(Query::ContactGroupReview { id, scope })
+            .await?
+        {
+            Response::ContactGroupReview(review) if !review.version.0.is_empty() => Ok(review),
+            _ => Err(Message::Internal(
+                "expected a group membership review".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn apply_contact_group_review(
+        self,
+        id: ContactId,
+        scope: ContactScope,
+        expected: Bytes,
+        add: Vec<ContactId>,
+        remove: Vec<ContactId>,
+    ) -> Result<(), Message> {
+        self.send(Command::ApplyContactGroupReview {
+            id,
+            scope,
+            expected,
+            add,
+            remove,
+        })
+        .await
+    }
+
     pub(crate) async fn group_from_selection(
         self,
         name: String,

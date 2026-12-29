@@ -1,6 +1,8 @@
 #![cfg(test)]
 
 //! Real workbench, temporary local database, no real mail accounts or network.
+#[path = "contacts/review.rs"]
+mod review;
 #[path = "contacts/roster.rs"]
 mod roster;
 
