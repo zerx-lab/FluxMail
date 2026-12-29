@@ -3726,7 +3726,7 @@ impl Storage for MemoryStorage {
         let data = locked(&self.0);
         let selected: HashSet<_> = match scope {
             OriginalScope::Selection(ids) => ids.iter().copied().collect(),
-            OriginalScope::Folder(_) => HashSet::new(),
+            OriginalScope::Folder(_) | OriginalScope::FolderUpTo { .. } => HashSet::new(),
         };
         let mut rows: Vec<_> = data
             .messages
@@ -3736,10 +3736,16 @@ impl Storage for MemoryStorage {
                 OriginalScope::Folder(mailbox) => {
                     m.summary.mailbox == *mailbox && !m.pending && m.raw.is_none()
                 }
+                OriginalScope::FolderUpTo { mailbox, max_bytes } => {
+                    m.summary.mailbox == *mailbox
+                        && !m.pending
+                        && m.raw.is_none()
+                        && (1..=*max_bytes).contains(&m.summary.size)
+                }
             })
             .collect();
         rows.sort_by_key(|m| std::cmp::Reverse((m.summary.date, m.summary.id)));
-        if matches!(scope, OriginalScope::Folder(_)) {
+        if !matches!(scope, OriginalScope::Selection(_)) {
             rows.truncate(usize::try_from(ORIGINALS_PER_FOLDER).unwrap());
         }
         Ok(rows

@@ -12576,6 +12576,52 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
 }
 
 #[test]
+fn offline_folder_size_limit_skips_full_pages_of_large_and_unknown_messages() {
+    use fluxmail_proto::{ORIGINALS_PER_FOLDER, OriginalScope};
+    let (mut storage, _, inbox) = with_inbox();
+    let rows = (1..=ORIGINALS_PER_FOLDER + 51)
+        .map(|n| NewMessage {
+            size: match n {
+                1..=51 => 100,
+                _ if n % 2 == 0 => 0,
+                _ => 101,
+            },
+            ..message(n, i64::from(n))
+        })
+        .collect();
+    let added = storage.insert_messages(inbox, rows).unwrap().added;
+    let page = |max_bytes| OriginalScope::FolderUpTo {
+        mailbox: inbox,
+        max_bytes,
+    };
+    assert!(storage.mail_originals(&page(0)).unwrap().is_empty());
+    assert!(storage.mail_originals(&page(99)).unwrap().is_empty());
+    let first = storage
+        .mail_originals(&OriginalScope::Folder(inbox))
+        .unwrap();
+    assert!(first.iter().all(|item| item.size == 0 || item.size > 100));
+    let small = storage.mail_originals(&page(100)).unwrap();
+    assert_eq!(small.len(), usize::try_from(ORIGINALS_PER_FOLDER).unwrap());
+    assert!(small.iter().all(|item| item.size == 100 && !item.local));
+    let last = added.first().unwrap().id;
+    assert!(small.iter().all(|item| item.message != last));
+    for item in small {
+        storage
+            .set_message_body(item.message, b"Subject: a\r\n\r\nb".to_vec(), String::new())
+            .unwrap();
+    }
+    let tail = storage.mail_originals(&page(100)).unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail.first().unwrap().message, last);
+    assert_eq!(
+        storage
+            .mail_originals(&OriginalScope::Folder(inbox))
+            .unwrap(),
+        first
+    );
+}
+
+#[test]
 fn offline_originals_separate_downloaded_mail_from_previews_and_page_only_missing_messages() {
     use fluxmail_proto::{ORIGINALS_PER_FOLDER, OriginalScope};
     let (mut storage, _, inbox) = with_inbox();

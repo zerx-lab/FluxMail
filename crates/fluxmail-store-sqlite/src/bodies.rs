@@ -227,19 +227,24 @@ pub(crate) fn originals(
     scope: fluxmail_proto::OriginalScope,
 ) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError> {
     use fluxmail_proto::{AccountId, MailOriginal, ORIGINALS_PER_FOLDER, OriginalScope};
-    let (filter, limit, argument) = match scope {
+    let (filter, limit, mut args) = match scope {
         OriginalScope::Selection(ids) => {
             let selected: Vec<i64> = ids.into_iter().map(|id| id.get()).collect();
             (
                 "m.id IN (SELECT value FROM json_each(?))",
                 "",
-                crate::convert::encode(&selected)?.into(),
+                vec![crate::convert::encode(&selected)?.into()],
             )
         }
         OriginalScope::Folder(mailbox) => (
             "m.mailbox_id = ? AND m.pending = 0 AND body.message_id IS NULL",
             " LIMIT ?",
-            mailbox.get().into(),
+            vec![mailbox.get().into()],
+        ),
+        OriginalScope::FolderUpTo { mailbox, max_bytes } => (
+            "m.mailbox_id = ? AND m.pending = 0 AND body.message_id IS NULL AND m.size BETWEEN 1 AND ?",
+            " LIMIT ?",
+            vec![mailbox.get().into(), i64::from(max_bytes).into()],
         ),
     };
     let sql = format!(
@@ -249,7 +254,6 @@ pub(crate) fn originals(
            LEFT JOIN message_bodies body ON body.message_id = m.id
           WHERE {filter} ORDER BY m.date DESC, m.id DESC{limit}"
     );
-    let mut args = vec![argument];
     if !limit.is_empty() {
         args.push(i64::from(ORIGINALS_PER_FOLDER).into());
     }

@@ -1082,6 +1082,9 @@ pub enum OriginalScope {
     Selection(Vec<MessageId>),
     /// Newest missing originals among messages already synced in one folder.
     Folder(MailboxId),
+    /// Apply the limit to the server's estimate *before* taking a page.
+    /// Excludes messages with unknown size, even when the limit is zero.
+    FolderUpTo { mailbox: MailboxId, max_bytes: u32 },
 }
 
 /// A small local snapshot for offline reading. A search hit, a server preview

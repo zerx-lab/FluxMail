@@ -3102,6 +3102,10 @@ mod tests {
             vec![id],
         )));
         round_trip(&Query::MailOriginals(crate::OriginalScope::Folder(folder)));
+        round_trip(&Query::MailOriginals(crate::OriginalScope::FolderUpTo {
+            mailbox: folder,
+            max_bytes: 10 * 1024 * 1024,
+        }));
         round_trip(&Response::MailOriginals(vec![crate::MailOriginal {
             message: id,
             account: AccountId::new(3),

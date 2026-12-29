@@ -1502,6 +1502,48 @@ fn a_phone_new_contact_shortcut_follows_contacts_over_a_suspended_composer() -> 
 }
 
 #[test]
+fn offline_reading_finds_an_older_small_original_behind_fifty_unknown_or_large_messages()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let folder = local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        let messages = (1..=51)
+            .map(|uid| NewMessage {
+                uid,
+                subject: format!("Notes {uid}"),
+                date: i64::from(uid),
+                size: match uid {
+                    1 => 256,
+                    _ if uid % 2 == 0 => 0,
+                    _ => 11 * 1024 * 1024,
+                },
+                ..NewMessage::default()
+            })
+            .collect();
+        cache.insert_messages(folder, messages).unwrap();
+        cache.set_mailbox_counts(folder, 51, 51).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(ADA)?;
+    app.press(ADA)?;
+    app.wait_for("id:pane-sidebar >> text:Projects")?;
+    app.right_click("id:pane-sidebar >> text:Projects")?;
+    app.press("role:menuitem[Offline reading…]")?;
+    app.wait_for("role:button[Download originals (50)]")?;
+    app.press("role:switch[Use less data]")?;
+    app.wait_for("text:/Larger or unknown sizes skipped · 50/")?;
+    app.press("role:button[Check next small messages]")?;
+    app.wait_for("role:button[Download originals (1)]")?;
+    app.wait_for("text:/Only messages estimated at 10 MB or less/")?;
+    app.press("role:button[Check all sizes]")?;
+    app.wait_for("role:button[Download originals (50)]")?;
+    app.press_key("escape")?;
+    app.wait_for_gone("role:button[Download originals (50)]", GONE)
+}
+
+#[test]
 fn a_folder_offline_preview_checks_only_the_newest_fifty_missing_originals() -> Result<(), String> {
     let dir = tempdir().unwrap();
     {

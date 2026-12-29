@@ -341,7 +341,9 @@ impl Engine {
                     "too many selected mail originals".to_owned(),
                 ));
             }
-            OriginalScope::Folder(mailbox) if storage.mailbox(*mailbox)?.is_none() => {
+            OriginalScope::Folder(mailbox) | OriginalScope::FolderUpTo { mailbox, .. }
+                if storage.mailbox(*mailbox)?.is_none() =>
+            {
                 return Err(Error::MailboxNotFound(*mailbox));
             }
             _ => {}

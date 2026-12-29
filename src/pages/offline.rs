@@ -80,7 +80,7 @@ async fn check(store: Store, scope: OriginalScope) -> Result<Rc<Vec<MailOriginal
             return Err(Message::Label("mail.offline.limit"));
         }
         OriginalScope::Selection(ids) => Some(ids.len()),
-        OriginalScope::Folder(_) => None,
+        OriginalScope::Folder(_) | OriginalScope::FolderUpTo { .. } => None,
     };
     let rows = store.mail_originals(scope).await.map_err(original_error)?;
     if expected.is_some_and(|len| len == 0 || len != rows.len()) {
@@ -92,15 +92,24 @@ async fn check(store: Store, scope: OriginalScope) -> Result<Rc<Vec<MailOriginal
 fn preview(dialog: Offline, store: Store, scope: OriginalScope) -> impl IntoElement {
     ui::defer_form_sync();
     let folder = match &scope {
-        OriginalScope::Folder(id) => Some(*id),
+        OriginalScope::Folder(id) | OriginalScope::FolderUpTo { mailbox: id, .. } => Some(*id),
         OriginalScope::Selection(_) => None,
     };
+    let small = signal(matches!(scope, OriginalScope::FolderUpTo { .. }));
     let scope = signal(scope);
-    let small = signal(false);
     let loaded = signal(None);
     let reload = move || {
         loaded.set(None);
-        let scope = scope.get_untracked();
+        // Only the user's next explicit check can expand a folder batch.
+        // A retry always targets exactly the displayed messages.
+        let scope = match folder {
+            Some(mailbox) if small.get_untracked() => OriginalScope::FolderUpTo {
+                mailbox,
+                max_bytes: SMALL_MAX,
+            },
+            Some(mailbox) => OriginalScope::Folder(mailbox),
+            None => scope.get_untracked(),
+        };
         store.run_operation(async move {
             loaded.try_set(Some(check(store, scope).await));
         });
@@ -388,11 +397,17 @@ impl Batch {
                 .rows
                 .with_untracked(|rows| u32::try_from(rows.len()) == Ok(ORIGINALS_PER_FOLDER));
         let complete = move || estimate.with(|e| e.excluded == 0 && e.pending == 0);
-        let can_filter = self
-            .rows
-            .with_untracked(|rows| rows.iter().any(|row| !row.local && !include(row, true)));
+        let filtered = folder.is_some() && self.small.get_untracked();
+        let next = move || may_have_more && estimate.with(|e| e.pending == 0);
+        let can_filter = !filtered
+            && (may_have_more
+                || self.rows.with_untracked(|rows| {
+                    rows.iter().any(|row| !row.local && !include(row, true))
+                }));
         let ready = move || {
-            let key = if empty {
+            let key = if filtered && !may_have_more {
+                "mail.offline.small_ready"
+            } else if empty {
                 "mail.offline.folder_ready"
             } else if may_have_more {
                 "mail.offline.batch_ready"
@@ -406,8 +421,21 @@ impl Batch {
             .child(ui::caption(move || self.subject(folder)))
             .child(folder.is_some().then(|| {
                 ui::note(move || {
-                    nsh_core::t!("mail.offline.folder_hint", count = ORIGINALS_PER_FOLDER)
+                    let key = if filtered {
+                        "mail.offline.filtered"
+                    } else {
+                        "mail.offline.folder_hint"
+                    };
+                    nsh_core::t!(key, count = ORIGINALS_PER_FOLDER)
                 })
+            }))
+            .child(filtered.then(|| {
+                ui::button(Variant::Outline, tr("mail.offline.all_sizes"))
+                    .disabled(busy)
+                    .on_press(move || {
+                        self.small.set(false);
+                        reload();
+                    })
             }))
             .child((!empty).then(|| ui::caption(move || estimate.get().description())))
             .child(when(complete, move || ui::note(ready)))
@@ -443,14 +471,12 @@ impl Batch {
             .flex_1()
             .gap_2()
             .child(when(
-                move || {
-                    !busy.get()
-                        && (self.progress.with(|p| !p.failures.is_empty())
-                            || (complete() && may_have_more))
-                },
+                move || !busy.get() && (self.progress.with(|p| !p.failures.is_empty()) || next()),
                 move || {
                     ui::button(Variant::Outline, move || {
-                        if complete() {
+                        if next() && self.small.get() {
+                            nsh_core::t!("mail.offline.next_small")
+                        } else if next() {
                             nsh_core::t!("mail.offline.next")
                         } else {
                             nsh_core::t!("mail.offline.check")
