@@ -41,6 +41,7 @@ mod http;
 mod id_token;
 mod identity;
 mod loopback;
+mod page;
 mod pkce;
 mod provider;
 mod redirect;

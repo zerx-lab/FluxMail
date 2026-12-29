@@ -727,6 +727,24 @@ fn a_declined_redirect_ends_a_waiting_sign_in_as_denied() {
 }
 
 #[test]
+fn the_page_speaks_the_browsers_language() {
+    let (server, auth) = harness();
+    server.reply(200, TOKENS);
+    let mut begun = begin(&auth, Google, TokenPurpose::Mail);
+    let redirect_uri = begun.redirect_uri();
+    let ask = |query: &str, languages: &str| {
+        let request = format!("GET /?{query} HTTP/1.1\r\naccept-language: {languages}");
+        browser(&redirect_uri, &request).1
+    };
+    let stale = ask("code=c&state=stale", "en-US,en;q=0.9,zh;q=0.8");
+    assert!(stale.contains("lang=\"en\""), "{stale}");
+    let answer = ask(&begun.answer("c"), "zh-CN,zh;q=0.9,en;q=0.8");
+    assert!(answer.contains("lang=\"zh-CN\""), "{answer}");
+    assert!(answer.contains("授权已完成"), "{answer}");
+    begun.pending.wait(WAIT).unwrap();
+}
+
+#[test]
 fn stray_requests_do_not_end_the_wait() {
     let (server, auth) = harness();
     server.reply(200, TOKENS);
