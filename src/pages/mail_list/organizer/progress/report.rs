@@ -10,10 +10,10 @@ use fluxmail_proto::{
 };
 use jiff::{Span, civil::Date, tz::TimeZone};
 
-use super::super::{PAGE, export, handoff, model};
+use super::super::{export, handoff, model};
 use crate::{
     pages::records,
-    store::{Message, Store, task_views::MailboxKey},
+    store::{ComposeSender, Message, Store, task_views::MailboxKey},
     ui,
 };
 
@@ -77,10 +77,8 @@ impl Report {
             && self.week.zone == ui::local_zone()
     }
 
-    pub(super) async fn load(&self, store: Store) -> Result<Rc<Vec<OrganizerItem>>, Message> {
-        let revision = store.mail_revision();
-        let mut pages = Pages::default();
-        let mut query = OrganizerQuery {
+    fn query(&self) -> OrganizerQuery {
+        OrganizerQuery {
             account: Some(self.account),
             view: OrganizerView::TeamTasks {
                 filter: TaskFilter::Week {
@@ -93,19 +91,44 @@ impl Report {
             text: String::new(),
             dated: None,
             after: None,
-            limit: PAGE,
-        };
+            // A report is independent of the 50-row list selection. Ask
+            // for its full bound in one read, avoiding repeated full counts.
+            limit: LIMIT,
+        }
+    }
+
+    pub(super) async fn load(
+        &self,
+        store: Store,
+        sender: Option<&ComposeSender>,
+    ) -> Result<Rc<Vec<OrganizerItem>>, Message> {
+        let mut revision = store.mail_revision();
+        let mut query = self.query();
+        let mut read = Read::default();
         if !self.available(store) {
             return Err(CHANGED);
         }
         loop {
             let page = store.organizer_page(query.clone()).await;
-            if !self.available(store) || store.mail_revision() != revision {
+            if let Some(sender) = sender
+                && page.as_ref().is_ok_and(|page| page.next.is_none())
+                && !handoff::senders(store, self.account)
+                    .await?
+                    .contains(sender)
+            {
+                return Err(Message::Label("organizer.team.progress_sender_changed"));
+            }
+            if !self.available(store) {
                 return Err(CHANGED);
             }
-            query.after = pages.accept(self, page)?;
-            if query.after.is_none() {
-                return Ok(Rc::new(pages.items));
+            let now = store.mail_revision();
+            match read.accept(self, page, now != revision)? {
+                Step::Next(cursor) => query.after = Some(cursor),
+                Step::Verify => {
+                    query.after = None;
+                    revision = now;
+                }
+                Step::Complete => return Ok(Rc::new(read.pages.items)),
             }
         }
     }
@@ -210,6 +233,52 @@ pub(super) struct Preview {
 impl Preview {
     pub(super) fn text(&self) -> String {
         format!("{}\n\n{}", self.header, self.items.join("\n\n"))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Next(OrganizerCursor),
+    Verify,
+    Complete,
+}
+
+#[derive(Default)]
+struct Read {
+    pages: Pages,
+    verify: Option<Vec<OrganizerItem>>,
+}
+
+impl Read {
+    fn accept(
+        &mut self,
+        report: &Report,
+        result: Result<OrganizerPage, Message>,
+        changed: bool,
+    ) -> Result<Step, Message> {
+        let continuing = self.pages.total.is_some();
+        let next = self.pages.accept(report, result)?;
+        if changed {
+            // The revision is global. Another account may have synced.
+            // Verify a single atomic result once, requiring identical rows
+            // and a stable second read. Never splice different revisions.
+            if continuing || next.is_some() || self.verify.is_some() {
+                return Err(CHANGED);
+            }
+            self.verify = Some(std::mem::take(&mut self.pages).items);
+            return Ok(Step::Verify);
+        }
+        if let Some(cursor) = next {
+            return Ok(Step::Next(cursor));
+        }
+        if self
+            .verify
+            .as_ref()
+            .is_some_and(|prior| prior != &self.pages.items)
+        {
+            return Err(CHANGED);
+        }
+        Ok(Step::Complete)
     }
 }
 

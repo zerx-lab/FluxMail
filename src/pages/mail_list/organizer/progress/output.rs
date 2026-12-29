@@ -39,7 +39,7 @@ pub(super) fn review(form: Form, request: Report) -> impl IntoElement {
     let report = stored(request);
     let reader = resource(
         || Some(()),
-        move |(), _| async move { report.get().load(store).await },
+        move |(), _| async move { report.get().load(store, None).await },
     );
     dynamic(move || {
         if reader.loading() {
@@ -189,18 +189,14 @@ impl Review {
         if !self.active() {
             return Ok(false);
         }
-        let revision = store.mail_revision();
-        if report.load(store).await?.as_slice() != rows {
-            return Err(CHANGED);
-        }
-        if let Action::Draft(sender) = action
-            && !handoff::senders(store, report.account)
-                .await?
-                .contains(sender)
+        let sender = match action {
+            Action::Draft(sender) => Some(sender),
+            Action::Copy | Action::Csv => None,
+        };
+        if report.load(store, sender).await?.as_slice() != rows
+            || !self.active()
+            || !report.available(store)
         {
-            return Err(Message::Label("organizer.team.progress_sender_changed"));
-        }
-        if !self.active() || !report.available(store) || store.mail_revision() != revision {
             return Err(CHANGED);
         }
         let copy = match action {

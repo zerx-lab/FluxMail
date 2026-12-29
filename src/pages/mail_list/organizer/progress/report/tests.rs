@@ -119,3 +119,81 @@ fn project_reports_refuse_partial_failed_repeated_and_cross_account_pages() {
     assert_eq!(week.accept(&report, Ok(page(1, false))), Ok(None));
     assert_eq!(week.items.len(), 2);
 }
+
+fn full_page(count: u32) -> OrganizerPage {
+    OrganizerPage {
+        rows: count,
+        messages: count,
+        items: (1..=count)
+            .rev()
+            .flat_map(|id| page(i64::from(id), false).items)
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn project_week_requests_the_full_report_bound_and_verifies_an_unrelated_mail_revision_once() {
+    let report = report();
+    assert_eq!(report.query().limit, 500);
+    let mut read = Read::default();
+    assert_eq!(
+        read.accept(&report, Ok(full_page(500)), false),
+        Ok(Step::Complete)
+    );
+    assert_eq!(read.pages.items.len(), 500);
+    let mut pending = Read::default();
+    assert_eq!(
+        pending.accept(&report, Ok(full_page(52)), true),
+        Ok(Step::Verify)
+    );
+    let mut stable = Read::default();
+    assert_eq!(
+        stable.accept(&report, Ok(full_page(52)), true),
+        Ok(Step::Verify)
+    );
+    assert_eq!(
+        stable.accept(&report, Ok(full_page(52)), false),
+        Ok(Step::Complete)
+    );
+    assert_eq!(stable.pages.items.len(), 52);
+    // A second race is not retried forever, even with the same count.
+    assert_eq!(
+        pending.accept(&report, Ok(full_page(52)), true),
+        Err(CHANGED)
+    );
+}
+
+#[test]
+fn project_week_never_combines_revisions_or_accepts_a_changed_verification() {
+    let report = report();
+    let mut read = Read::default();
+    assert_eq!(read.accept(&report, Ok(page(2, true)), true), Err(CHANGED));
+    let mut split = Read::default();
+    assert!(matches!(
+        split.accept(&report, Ok(page(2, true)), false),
+        Ok(Step::Next(_))
+    ));
+    assert_eq!(
+        split.accept(&report, Ok(page(1, false)), true),
+        Err(CHANGED)
+    );
+    let mut changed = full_page(52);
+    changed
+        .items
+        .last_mut()
+        .unwrap()
+        .record
+        .task
+        .as_mut()
+        .unwrap()
+        .person = "New owner".into();
+    for reply in [Ok(changed), Ok(full_page(51)), Err(Message::NotReady)] {
+        let mut read = Read::default();
+        assert_eq!(
+            read.accept(&report, Ok(full_page(52)), true),
+            Ok(Step::Verify)
+        );
+        assert!(read.accept(&report, reply, false).is_err());
+    }
+}
