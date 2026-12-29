@@ -21,14 +21,19 @@ pub enum SearchScope {
 
 /// What a search matches. Every given criterion must hold; text criteria
 /// match case-insensitively anywhere in their field.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SearchCriteria {
     /// Anywhere: correspondents, subject or body.
+    #[debug(skip)]
     pub text: Option<String>,
+    #[debug(skip)]
     pub from: Option<String>,
     /// Any recipient: `To`, `Cc` or `Bcc`.
+    #[debug(skip)]
     pub to: Option<String>,
+    #[debug(skip)]
     pub subject: Option<String>,
+    #[debug(skip)]
     pub body: Option<String>,
     /// Dated on or after, seconds since the Unix epoch.
     pub since: Option<i64>,
@@ -43,6 +48,7 @@ pub struct SearchCriteria {
     /// Both values are evaluated on-device, even for a remote search.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_original: Option<bool>,
+    #[debug(skip)]
     pub keyword: Option<String>,
     /// Saved to its mailbox on or after, seconds since the Unix epoch: the
     /// time the server filed the message (IMAP `SAVEDATE`, RFC 8514), which
@@ -74,11 +80,13 @@ pub struct SearchCriteria {
     /// Judged on the stored messages whose body was read here (the names
     /// are indexed with the body text), so a search with it asks no server.
     #[serde(default)]
+    #[debug(skip)]
     pub attachment_name: Option<String>,
     /// Some attachment of the message has a media type (`type/subtype`)
     /// that contains this: `application/pdf`, or `image/` for every image.
     /// Judged like [`attachment_name`](Self::attachment_name).
     #[serde(default)]
+    #[debug(skip)]
     pub attachment_type: Option<String>,
     /// Carries the tag, as [`MailView::Tag`](crate::MailView::Tag) counts
     /// it. Judged on the stored messages, so a search with it asks no
@@ -188,9 +196,10 @@ pub enum RemoteSearch {
 /// `<mark>` and `</mark>`. A client may render it as markup or strip the tags
 /// and decode the three entities for plain text. The same form comes from a
 /// JMAP server (`SearchSnippet/get`, RFC 8621 §5) and from the local index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchSnippet {
     pub message: MessageId,
+    #[debug(skip)]
     pub text: String,
 }
 

@@ -382,11 +382,19 @@ impl Reply {
 
 /// Identifies the server and mailbox of an approved search. This carries
 /// only the same public settings as an account listing, never a password.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct SearchTarget {
     pub(crate) account: AccountId,
     pub(crate) address: EmailAddress,
     pub(crate) settings: ServerSettings,
+}
+
+impl std::fmt::Debug for SearchTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchTarget")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SearchTarget {

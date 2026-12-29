@@ -114,11 +114,12 @@ pub enum AttachmentOrder {
     Smallest,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AttachmentFilter {
     pub account: Option<AccountId>,
     /// Each term must occur in the message context or in the same filename.
+    #[debug(skip)]
     pub query: String,
     pub kind: AttachmentCategory,
     pub sent: Option<bool>,
@@ -126,12 +127,15 @@ pub struct AttachmentFilter {
     pub dates: Option<(i64, i64)>,
     pub sort: AttachmentOrder,
     /// Case-insensitive filename suffix without the leading dot.
+    #[debug(skip)]
     pub extension: Option<String>,
     /// Inclusive decoded-byte bounds on each matching file.
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
+    #[debug(skip)]
     pub from: Option<String>,
     /// Searches To and Cc, not the sender.
+    #[debug(skip)]
     pub to: Option<String>,
     pub local_only: bool,
     /// Only successfully used files, newest use first, grouped by message.

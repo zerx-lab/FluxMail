@@ -312,7 +312,9 @@ pub enum Query {
     /// the original target on every page. A stale target yields local hits.
     SearchChecked {
         search: Search,
+        #[debug(skip)]
         address: EmailAddress,
+        #[debug(skip)]
         settings: ServerSettings,
     },
     /// Local messages with exact matches in the stored From, To or Cc fields.
@@ -4639,6 +4641,50 @@ mod tests {
             bytes: Bytes::default(),
         });
         check(Response::StageAttachment(PRIVATE.into()));
+    }
+
+    #[test]
+    fn diagnostic_search_requests_keep_scope_without_terms_or_server_logins() {
+        let terms = Some("private-invoice".to_owned());
+        let search = Search {
+            scope: SearchScope::Account(AccountId::new(7)),
+            criteria: SearchCriteria {
+                text: terms.clone(),
+                from: terms.clone(),
+                to: terms.clone(),
+                subject: terms.clone(),
+                body: terms.clone(),
+                attachment_name: terms.clone(),
+                ..Default::default()
+            },
+            remote: true,
+            cursor: None,
+            limit: 8,
+        };
+        for request in [
+            Query::Search(search.clone()),
+            Query::SearchChecked {
+                search,
+                address: address(),
+                settings: settings(),
+            },
+            Query::AttachmentResults {
+                filter: crate::AttachmentFilter {
+                    query: "private-invoice".into(),
+                    from: terms.clone(),
+                    to: terms,
+                    ..Default::default()
+                },
+                offset: 0,
+                limit: 8,
+            },
+        ] {
+            round_trip(&request);
+            let diagnostic = format!("{request:?}");
+            assert!(diagnostic.contains("limit: 8"));
+            assert!(!diagnostic.contains("private-invoice"));
+            assert!(!diagnostic.contains("example.com"));
+        }
     }
 
     #[test]
