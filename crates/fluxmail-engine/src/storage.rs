@@ -978,7 +978,17 @@ pub trait Storage: Send {
 
     /// Evicts oldest unpinned parts until their total is at most `max_bytes`.
     /// Retained parts are outside this budget. Returns the bytes freed.
-    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError>;
+    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
+        self.prune_parts_for(None, max_bytes)
+    }
+
+    /// With a single account, neither the limit nor eviction includes
+    /// another account's parts, even when messages have identical content.
+    fn prune_parts_for(
+        &mut self,
+        account: Option<AccountId>,
+        max_bytes: u64,
+    ) -> Result<u64, StorageError>;
 
     // Threads
 
@@ -1138,7 +1148,14 @@ pub trait Storage: Send {
         additions: &[(MessageId, fluxmail_proto::MessageRecord)],
     ) -> Result<(), StorageError>;
 
-    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError>;
+    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
+        self.attachment_cache_for(None)
+    }
+
+    fn attachment_cache_for(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<fluxmail_proto::AttachmentCache, StorageError>;
 
     /// Every saved search, by name regardless of case (ASCII letters), then
     /// by id.

@@ -65,9 +65,34 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn clear_attachment_cache(&self) -> Result<(), Error> {
+    pub(super) fn account_attachment_cache(
+        &self,
+        account: fluxmail_proto::AccountId,
+    ) -> Result<fluxmail_proto::AttachmentCache, Error> {
+        let storage = self.shared.lock()?;
+        if storage.account(account)?.is_none() {
+            return Err(Error::AccountNotFound(account));
+        }
+        Ok(storage.attachment_cache_for(Some(account))?)
+    }
+
+    pub(super) fn clear_attachment_cache(
+        &self,
+        account: Option<fluxmail_proto::AccountId>,
+        expected: Option<fluxmail_proto::AttachmentCache>,
+    ) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
-        let bytes = storage.prune_parts(0)?;
+        if let Some(account) = account
+            && storage.account(account)?.is_none()
+        {
+            return Err(Error::AccountNotFound(account));
+        }
+        if let Some(expected) = expected
+            && storage.attachment_cache_for(account)? != expected
+        {
+            return Err(Error::AttachmentCacheChanged);
+        }
+        let bytes = storage.prune_parts_for(account, 0)?;
         storage.publish(Event::AttachmentCacheCleared { bytes });
         Ok(())
     }
@@ -182,6 +207,68 @@ mod tests {
     use super::*;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{Command, Expense, ExpenseStatus, MailTask, MailboxRole, TaskStatus};
+
+    #[test]
+    fn checked_cache_clearing_never_broadens_scope_or_discards_new_downloads() {
+        use crate::Storage;
+        use fluxmail_proto::{AccountId, AttachmentCache, PartId, Query, Response};
+        let fx = Fixture::new();
+        let owner = fx.account("ada@example.org").id;
+        let other = fx.account("eve@example.org").id;
+        let mut db = fx.storage.clone();
+        let mut add = |who, size| {
+            let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+            let id = db.seed_message(inbox, 1, "Flyer", 1).id;
+            db.set_message_part(id, &PartId("1".into()), vec![0; size])
+                .unwrap();
+            id
+        };
+        let first = add(owner, 40);
+        add(other, 110);
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let expected = AttachmentCache {
+            evictable: 40,
+            pinned: 0,
+        };
+        assert_eq!(
+            engine.query(Query::AccountAttachmentCache(owner)).unwrap(),
+            Response::AccountAttachmentCache(expected)
+        );
+        let clear = |account, expected| {
+            engine.execute(Command::ClearAttachmentCacheChecked { account, expected })
+        };
+        db.set_message_part(first, &PartId("2".into()), vec![1; 5])
+            .unwrap();
+        assert!(matches!(
+            clear(Some(owner), expected),
+            Err(Error::AttachmentCacheChanged)
+        ));
+        assert!(matches!(
+            clear(Some(AccountId::new(-1)), expected),
+            Err(Error::AccountNotFound(_))
+        ));
+        assert_eq!(db.attachment_cache().unwrap().evictable, 155);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, Event::AttachmentCacheCleared { .. }))
+        );
+        clear(
+            Some(owner),
+            AttachmentCache {
+                evictable: 45,
+                pinned: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, Event::AttachmentCacheCleared { bytes: 45 }))
+        );
+        assert_eq!(db.attachment_cache().unwrap().evictable, 110);
+        clear(None, db.attachment_cache().unwrap()).unwrap();
+        assert_eq!(db.attachment_cache().unwrap().evictable, 0);
+    }
 
     #[test]
     fn a_missed_alarm_fires_once_after_subscription_and_never_for_trash_or_a_completed_task() {

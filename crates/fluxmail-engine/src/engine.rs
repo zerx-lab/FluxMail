@@ -508,6 +508,9 @@ impl Engine {
             Query::AttachmentCache => Ok(Response::AttachmentCache(
                 self.shared.lock()?.attachment_cache()?,
             )),
+            Query::AccountAttachmentCache(account) => self
+                .account_attachment_cache(account)
+                .map(Response::AccountAttachmentCache),
             Query::ScopePage(request) => self.scope_page(&request).map(Response::ScopePage),
             Query::SenderCopies(request) => {
                 self.sender_copies(&request).map(Response::SenderCopies)
@@ -703,7 +706,10 @@ impl Engine {
                 record,
             } => self.set_message_record(message, &expected, &record),
             Command::ImportRecords { data, expected } => self.import_records(data, expected),
-            Command::ClearAttachmentCache => self.clear_attachment_cache(),
+            Command::ClearAttachmentCache => self.clear_attachment_cache(None, None),
+            Command::ClearAttachmentCacheChecked { account, expected } => {
+                self.clear_attachment_cache(account, Some(expected))
+            }
             Command::SetPinned { messages, pinned } => self.set_pinned(messages, pinned),
             Command::SetAside { messages, aside } => self.set_aside(messages, aside),
             Command::MuteThreads { threads, muted } => self.mute_threads(threads, muted),

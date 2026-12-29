@@ -230,6 +230,8 @@ pub enum Error {
     InvalidRecord(String),
     #[error("the local message record changed while it was being edited")]
     RecordChanged,
+    #[error("the attachment cache changed since it was reviewed")]
+    AttachmentCacheChanged,
     #[error("the destination calendar changed")]
     CalendarChanged,
     /// A keyserver or key publication that cannot be done as given.
@@ -307,6 +309,7 @@ impl From<Error> for Failure {
             | Error::ContactChanged(_)
             | Error::ContactImportConflict
             | Error::RecordChanged
+            | Error::AttachmentCacheChanged
             | Error::CalendarChanged
             | Error::ContactSyncConflict
             | Error::MailboxExists(_) => FailureKind::Conflict,

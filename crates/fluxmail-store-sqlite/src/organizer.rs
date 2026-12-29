@@ -242,14 +242,20 @@ pub(crate) fn coverage(
     )
 }
 
-pub(crate) fn cache(db: &impl ConnectionTrait) -> Result<AttachmentCache, StorageError> {
+pub(crate) fn cache(
+    db: &impl ConnectionTrait,
+    account: Option<AccountId>,
+) -> Result<AttachmentCache, StorageError> {
+    let (scope, args) = crate::bodies::part_scope(account);
     let rows = query(
         db,
-        "SELECT coalesce(sum(iif(p.message_id IS NULL, length(m.data), 0)), 0) AS evictable,
+        &format!(
+            "SELECT coalesce(sum(iif(p.message_id IS NULL, length(m.data), 0)), 0) AS evictable,
                 coalesce(sum(iif(p.message_id IS NOT NULL, length(m.data), 0)), 0) AS pinned
          FROM message_parts m LEFT JOIN attachment_pins p
-             ON p.message_id = m.message_id AND p.part = m.part",
-        vec![],
+             ON p.message_id = m.message_id AND p.part = m.part WHERE {scope}"
+        ),
+        args,
     )?;
     rows.first().map_or_else(
         || Ok(AttachmentCache::default()),

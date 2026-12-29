@@ -1133,9 +1133,13 @@ impl Storage for SqliteStorage {
             .run(move |db| bodies::set_part(db, id, &part, data))
     }
 
-    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
+    fn prune_parts_for(
+        &mut self,
+        account: Option<AccountId>,
+        max_bytes: u64,
+    ) -> Result<u64, StorageError> {
         self.worker
-            .run(move |db| bodies::prune_parts(db, max_bytes))
+            .run(move |db| bodies::prune_parts(db, account, max_bytes))
     }
 
     // Threads
@@ -1295,8 +1299,11 @@ impl Storage for SqliteStorage {
             .run(move |db| organizer::add_records(db, &additions))
     }
 
-    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
-        self.worker.run(organizer::cache)
+    fn attachment_cache_for(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
+        self.worker.run(move |db| organizer::cache(db, account))
     }
 
     fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {

@@ -115,6 +115,8 @@ pub enum Query {
     /// Counts local copies only. Never starts a sync or remote search.
     LocalMailCoverage(crate::SearchScope),
     AttachmentCache,
+    /// Only the temporary and offline-kept parts for this account.
+    AccountAttachmentCache(AccountId),
     /// A page of what some senders have in the folders of one role, newest
     /// first: each copy that lies there, whatever other folders or labels
     /// hold the message too, and also those the folder's list leaves out
@@ -851,6 +853,7 @@ pub enum Response {
     RecordImportPreview(crate::RecordImport),
     LocalMailCoverage(crate::LocalMailCoverage),
     AttachmentCache(crate::AttachmentCache),
+    AccountAttachmentCache(crate::AttachmentCache),
     SenderCopies(crate::CorrespondencePage),
     SenderPolicies(crate::SenderPolicies),
     ScreenedSenders(Vec<crate::ScreenedSender>),
@@ -1101,6 +1104,11 @@ pub enum Command {
     },
     /// Evict unpinned decoded parts. Raw messages and saved files are unchanged.
     ClearAttachmentCache,
+    /// Recheck the reviewed byte counts under the same lock as eviction.
+    ClearAttachmentCacheChecked {
+        account: Option<AccountId>,
+        expected: crate::AttachmentCache,
+    },
     /// Pins messages, or unpins them. Kept on this device only: it survives
     /// restarts and follows a message to another folder. Announced with
     /// [`Event::MessagesUpserted`].
@@ -4557,6 +4565,16 @@ mod tests {
 
     #[test]
     fn attachment_catalog_round_trips() {
+        let account = AccountId::new(2);
+        let expected = crate::AttachmentCache {
+            evictable: 50,
+            pinned: 90,
+        };
+        round_trip(&Query::AccountAttachmentCache(account));
+        round_trip(&Response::AccountAttachmentCache(expected));
+        for account in [None, Some(account)] {
+            round_trip(&Command::ClearAttachmentCacheChecked { account, expected });
+        }
         let source = crate::AttachmentRef {
             message: MessageId::new(8),
             generation: 23,

@@ -1016,3 +1016,42 @@ fn subscription_filters_keep_the_latest_issue_the_whole_volume_and_cross_page_co
     later.account = Some(AccountId::new(-1));
     assert!(db.organizer(&later).unwrap().items.is_empty());
 }
+
+#[test]
+fn per_account_attachment_cache_counts_and_evicts_only_its_own_unpinned_parts() {
+    let mut db = empty_storage();
+    let owner = account(&mut db);
+    let other = db
+        .insert_account(&NewAccount {
+            display_name: "Eve".into(),
+            address: EmailAddress::parse("eve@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox);
+    let personal = folder(&mut db, other, MailboxRole::Inbox);
+    let kept = insert(&mut db, inbox, mail(1, "Keep", &[]));
+    let pinned = indexed_file(&mut db, kept);
+    assert!(db.retain_attachment(&pinned, Some(b"file")).unwrap());
+    let part = PartId("3".into());
+    let work = insert(&mut db, inbox, mail(2, "Work", &[]));
+    let home = insert(&mut db, personal, mail(1, "Work", &[]));
+    db.set_message_part(home, &part, vec![8; 13]).unwrap();
+    db.set_message_part(work, &part, vec![2; 19]).unwrap();
+    let amounts = |db: &_, id| {
+        let cache = Storage::attachment_cache_for(db, id).unwrap();
+        (cache.evictable, cache.pinned)
+    };
+    assert_eq!(amounts(&db, None), (32, 4));
+    assert_eq!(amounts(&db, Some(owner)), (19, 4));
+    assert_eq!(amounts(&db, Some(other)), (13, 0));
+    assert_eq!(db.prune_parts_for(Some(owner), 19).unwrap(), 0);
+    assert_eq!(db.prune_parts_for(Some(owner), 0).unwrap(), 19);
+    assert_eq!(amounts(&db, Some(owner)), (0, 4));
+    assert_eq!(amounts(&db, None), (13, 4));
+    assert_eq!(db.message_part(home, &part).unwrap(), Some(vec![8; 13]));
+    assert_eq!(db.message_part(work, &part).unwrap(), None);
+    assert!(db.retain_attachment(&pinned, None).unwrap());
+    assert_eq!(db.prune_parts_for(Some(owner), 0).unwrap(), 4);
+    assert_eq!(amounts(&db, None), (13, 0));
+}

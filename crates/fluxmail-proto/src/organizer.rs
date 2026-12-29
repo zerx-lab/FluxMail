@@ -333,7 +333,7 @@ pub struct OrganizerPage {
     pub unknown_sizes: u32,
 }
 
-/// Decoded attachment cache on this device, across accounts. Excludes raw
+/// Decoded attachment cache for one account or the whole device. Excludes raw
 /// messages, staged drafts, files saved elsewhere and an open file's lease.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentCache {

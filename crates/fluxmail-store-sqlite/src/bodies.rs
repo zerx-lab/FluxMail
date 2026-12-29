@@ -392,15 +392,39 @@ pub(crate) fn set_part(
     })
 }
 
+/// The same scope for the space estimate and the deletion. Resolve the
+/// current owner from the message, independent of attachment index state.
+pub(crate) fn part_scope(
+    account: Option<fluxmail_proto::AccountId>,
+) -> (&'static str, Vec<sea_orm::sea_query::Value>) {
+    if let Some(owner) = account {
+        (
+            "m.message_id IN (SELECT msg.id FROM messages msg JOIN mailboxes box ON box.id = msg.mailbox_id WHERE box.account_id = ?)",
+            vec![owner.get().into()],
+        )
+    } else {
+        ("1", Vec::new())
+    }
+}
+
 /// Deletes the oldest evictable parts until their total fits `max_bytes`.
-pub(crate) fn prune_parts(db: &DatabaseConnection, max_bytes: u64) -> Result<u64, StorageError> {
+pub(crate) fn prune_parts(
+    db: &DatabaseConnection,
+    account: Option<fluxmail_proto::AccountId>,
+    max_bytes: u64,
+) -> Result<u64, StorageError> {
+    let (scope, args) = part_scope(account);
+    let evictable = format!(
+        "{scope} AND NOT EXISTS (SELECT 1 FROM attachment_pins p
+                               WHERE p.message_id = m.message_id AND p.part = m.part)"
+    );
     write(db, |txn| {
         let rows = query(
             txn,
-            "SELECT COALESCE(SUM(length(data)), 0) AS total FROM message_parts m
-             WHERE NOT EXISTS (SELECT 1 FROM attachment_pins p
-                               WHERE p.message_id = m.message_id AND p.part = m.part)",
-            Vec::new(),
+            &format!(
+                "SELECT COALESCE(SUM(length(data)), 0) AS total FROM message_parts m WHERE {evictable}"
+            ),
+            args.clone(),
         )?;
         let Some(row) = rows.first() else {
             return Ok(0);
@@ -414,11 +438,10 @@ pub(crate) fn prune_parts(db: &DatabaseConnection, max_bytes: u64) -> Result<u64
         let mut freed = 0;
         let held = query(
             txn,
-            "SELECT id, length(data) AS size FROM message_parts m
-             WHERE NOT EXISTS (SELECT 1 FROM attachment_pins p
-                               WHERE p.message_id = m.message_id AND p.part = m.part)
-             ORDER BY id",
-            Vec::new(),
+            &format!(
+                "SELECT id, length(data) AS size FROM message_parts m WHERE {evictable} ORDER BY id"
+            ),
+            args,
         )?;
         for row in &held {
             if total <= max_bytes {

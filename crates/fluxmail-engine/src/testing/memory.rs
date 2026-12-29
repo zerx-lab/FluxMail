@@ -3873,7 +3873,11 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
-    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
+    fn prune_parts_for(
+        &mut self,
+        account: Option<AccountId>,
+        max_bytes: u64,
+    ) -> Result<u64, StorageError> {
         let mut data = locked(&self.0);
         #[cfg(test)]
         if std::mem::take(&mut data.fail_part_prune) {
@@ -3882,6 +3886,7 @@ impl Storage for MemoryStorage {
         let mut held: Vec<(u64, MessageId, PartId, u64)> = data
             .messages
             .iter()
+            .filter(|m| account.is_none_or(|owner| m.summary.account == owner))
             .flat_map(|message| {
                 message
                     .parts
@@ -4414,10 +4419,18 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
-    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
+    fn attachment_cache_for(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
         let data = locked(&self.0);
         let mut cache = fluxmail_proto::AttachmentCache::default();
-        for part in data.messages.iter().flat_map(|m| &m.parts) {
+        for part in data
+            .messages
+            .iter()
+            .filter(|m| account.is_none_or(|owner| m.summary.account == owner))
+            .flat_map(|m| &m.parts)
+        {
             let bytes = u64::try_from(part.data.len()).map_err(StorageError::backend)?;
             if part.retained {
                 cache.pinned += bytes;
