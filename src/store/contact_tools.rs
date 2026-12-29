@@ -24,6 +24,22 @@ pub(crate) fn can_join_group(person: &ContactSummary, group: &ContactGroup) -> b
 }
 
 impl Store {
+    pub(crate) async fn group_from_selection(
+        self,
+        name: String,
+        people: Vec<ContactSummary>,
+    ) -> Result<(), Message> {
+        self.send(Command::CreateContactGroupChecked { name, people })
+            .await
+            .map_err(|error| match error {
+                Message::Conflict | Message::NotFound => {
+                    Message::Label("contacts.team.group_changed")
+                }
+                Message::Invalid(_) => Message::Label("contacts.team.group_name"),
+                other => other,
+            })
+    }
+
     pub(crate) async fn create_contact_group(
         self,
         name: String,

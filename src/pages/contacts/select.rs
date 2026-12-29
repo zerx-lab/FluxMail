@@ -261,7 +261,23 @@ pub(super) fn controls(
     let has_addresses =
         computed(move || chosen.with(|rows| rows.iter().any(|row| !row.emails.is_empty())));
     let addressing = signal(None::<(Purpose, Vec<ContactId>, bool)>);
+    let creating = signal(None::<Vec<ContactSummary>>);
+    let new_group = move || {
+        let people = chosen.get_untracked();
+        if !selection.held() && !people.is_empty() && people.len() == count.get_untracked() {
+            creating.set(Some(people));
+        }
+    };
     effect(move || {
+        if creating.with(|rows| {
+            rows.as_ref().is_some_and(|rows| {
+                selection.ids.with(|ids| {
+                    ids.len() != rows.len() || rows.iter().any(|row| !ids.contains(&row.id))
+                })
+            })
+        }) {
+            creating.set(None);
+        }
         if addressing.with(|request| {
             request.as_ref().is_some_and(|(_, ids, _)| {
                 selection.ids.with(|current| {
@@ -372,10 +388,13 @@ pub(super) fn controls(
     };
     let choose_every = move || {
         let request = every();
+        let expected = untracked(total);
+        let revision = untracked(|| store.contacts_revision());
         run(
             "contacts.load_failed",
             Box::pin(async move {
                 let mut rows = Vec::new();
+                let mut seen = HashSet::new();
                 loop {
                     let page = store
                         .contact_page(ContactPageRequest {
@@ -383,9 +402,15 @@ pub(super) fn controls(
                             ..request.clone()
                         })
                         .await?;
-                    let last = page.items.is_empty();
+                    if page.total != expected
+                        || untracked(|| store.contacts_revision()) != revision
+                        || page.items.is_empty()
+                        || !page.items.iter().all(|row| seen.insert(row.id))
+                    {
+                        return Err(Message::Label("contacts.team.selection_changed"));
+                    }
                     rows.extend(page.items);
-                    if last || u32::try_from(rows.len()).is_ok_and(|held| held >= page.total) {
+                    if u32::try_from(rows.len()).is_ok_and(|held| held >= page.total) {
                         break;
                     }
                 }
@@ -440,6 +465,7 @@ pub(super) fn controls(
             && !book.team_open.get_untracked()
             && !book.editing()
             && !selection.picking_group.get_untracked()
+            && creating.with_untracked(Option::is_none)
             && addressing.with_untracked(Option::is_none)
             && !selection.busy.get_untracked()
     };
@@ -517,11 +543,27 @@ pub(super) fn controls(
         let tools = when(
             move || count.get() > 0 && !selection.busy.get(),
             move || {
+                let create = stored(false);
                 let more = ui::trailing_menu(ui::menu_trigger(
                     ButtonSize::Sm,
                     Icon::More,
                     tr("book.batch.actions"),
                 ))
+                .on_close(move || {
+                    if create.replace(false) {
+                        new_group();
+                    }
+                })
+                .child(
+                    ui::menu_item(
+                        Some(Icon::Users),
+                        tr("contacts.team.group_menu"),
+                        move || {
+                            create.replace(true);
+                        },
+                    )
+                    .disabled(move || selection.stale.get()),
+                )
                 .child(
                     ui::menu_item(Some(Icon::Copy), tr("book.batch.copy"), move || {
                         reach(Purpose::Copy);
@@ -611,10 +653,17 @@ pub(super) fn controls(
                     }))
                     .child(
                         ui::header_button(Icon::Folder, "book.batch.add_to_group", || false)
-                            .disabled(move || {
-                                book.groups.with(|groups| !groups.iter().any(joinable))
-                            })
-                            .on_press(move || selection.picking_group.set(true)),
+                            .disabled(move || selection.stale.get())
+                            .on_press(move || {
+                                if book
+                                    .groups
+                                    .with_untracked(|groups| groups.iter().any(joinable))
+                                {
+                                    selection.picking_group.set(true);
+                                } else {
+                                    new_group();
+                                }
+                            }),
                     )
                     .child(
                         ui::header_button(Icon::Trash, "book.batch.delete", || false)
@@ -652,6 +701,7 @@ pub(super) fn controls(
             .child(when(
                 move || {
                     !nav.modal_owns_keyboard()
+                        && creating.with(Option::is_none)
                         && !book.team_open.get()
                         && !book.editing()
                         && nav.standalone_page().is_none()
@@ -669,6 +719,26 @@ pub(super) fn controls(
     };
     view()
         .child(when(selection.active, bar))
+        .child(dynamic(move || {
+            creating.get().map(|rows| {
+                untracked(|| {
+                    tools::group_from_selection(
+                        store,
+                        rows,
+                        book.groups.read_only(),
+                        move |saved| {
+                            batch(|| {
+                                creating.set(None);
+                                if saved {
+                                    selection.clear();
+                                }
+                            });
+                        },
+                    )
+                    .into_element()
+                })
+            })
+        }))
         .child(dynamic(move || {
             addressing.get().map(|(purpose, ids, changed)| {
                 untracked(|| {

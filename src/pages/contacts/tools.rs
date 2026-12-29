@@ -3,7 +3,7 @@
 mod groups;
 mod vcard;
 
-pub(super) use groups::{SelectedAddresses, selected_addresses};
+pub(super) use groups::{SelectedAddresses, group_from_selection, selected_addresses};
 pub(super) use vcard::{export_vcard, native_save_dialog};
 
 use fluxmail_proto::{AccountId, ContactGroup, ContactId, ContactScope, Correspondent};

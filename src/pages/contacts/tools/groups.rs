@@ -18,6 +18,143 @@ use crate::{
 
 use super::{Operation, Purpose, cancel, dialog, reach};
 
+/// A local group can reference saved cards from several address books.
+/// Keep the chosen rows stable even if the list refreshes during review.
+pub(in crate::pages::contacts) fn group_from_selection(
+    store: Store,
+    mut people: Vec<ContactSummary>,
+    groups: ReadSignal<Vec<ContactGroup>>,
+    close: impl Fn(bool) + Copy + 'static,
+) -> impl IntoElement {
+    people.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let count = people.len();
+    let collected = people.iter().filter(|row| row.collected).count();
+    let missing = people
+        .iter()
+        .filter(|row| {
+            !row.emails
+                .iter()
+                .any(|email| recipient_address(&email.address).is_some())
+        })
+        .count();
+    let people = stored(people);
+    let name = signal(String::new());
+    let operation = Operation::new(store);
+    let duplicate = computed(move || {
+        let name = name.with(|name| name.trim().to_lowercase());
+        !name.is_empty()
+            && groups.with(|list| {
+                list.iter()
+                    .any(|group| group.source.is_none() && group.name.trim().to_lowercase() == name)
+            })
+    });
+    let disabled = move || {
+        operation.busy.get()
+            || collected > 0
+            || count == 0
+            || duplicate.get()
+            || name.with(|name| name.trim().is_empty())
+    };
+    let submit = move || {
+        if disabled() {
+            return;
+        }
+        let name = name.with_untracked(|name| name.trim().to_owned());
+        let cards = people.get();
+        operation.run(
+            "contacts.tools.group_failure",
+            store.group_from_selection(name, cards),
+            move |()| close(true),
+        );
+    };
+    let cancel_group = move || {
+        if !operation.busy.get_untracked() {
+            close(false);
+        }
+    };
+    let compact = ui::is_compact();
+    let rows = nsh_core::element::list(
+        move || count,
+        move |at| {
+            dynamic(move || {
+                let row = people.with(|people| people.get(at.index()).cloned())?;
+                let source = if row.collected {
+                    tr("book.collected")()
+                } else {
+                    super::super::duplicates::source(store, &row)
+                };
+                let affiliation = super::super::teams::affiliation(&row);
+                let text = [affiliation, source]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Some(
+                    view()
+                        .py_1()
+                        .gap_0p5()
+                        .child(ui::group_heading(super::super::display_name(&row)).truncate())
+                        .child(ui::caption(text).truncate()),
+                )
+            })
+        },
+    )
+    .keys(move || people.with(|people| people.iter().map(|row| row.id.get()).collect::<Vec<_>>()))
+    .estimated_item_size(px(52.0))
+    .when(compact, |list| list.flex_1().min_h(px(0.0)))
+    .when(!compact, |list| list.h(px(164.0)));
+    dialog(
+        tr("contacts.team.group"),
+        view()
+            .min_h(px(0.0))
+            .when(compact, |view| view.flex_1())
+            .child(
+                ui::dialog_body()
+                    .gap_2()
+                    .when(compact, |view| view.flex_1().min_h(px(0.0)))
+                    .child(
+                        ui::text_field("contacts.tools.group_name", name)
+                            .auto_focus()
+                            .disabled(move || operation.busy.get())
+                            .on_submit(submit),
+                    )
+                    .child(when(duplicate, || {
+                        ui::inline_error(tr("contacts.team.group_duplicate"))
+                    }))
+                    .child(ui::note(move || {
+                        nsh_core::t!("contacts.team.group_summary", count = count)
+                    }))
+                    .child((collected > 0).then(|| {
+                        ui::inline_error(move || {
+                            nsh_core::t!("contacts.team.group_collected", count = collected)
+                        })
+                    }))
+                    .child((missing > 0).then(|| {
+                        ui::note(move || {
+                            nsh_core::t!("contacts.team.group_missing", count = missing)
+                        })
+                    }))
+                    .child(rows),
+            )
+            .child(ui::dialog_footer(
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel(move || operation.busy.get(), cancel_group))
+                    .child(
+                        ui::button(Variant::Primary, tr("contacts.tools.create_submit"))
+                            .busy(operation.busy)
+                            .disabled(disabled)
+                            .on_press(submit),
+                    ),
+            )),
+        cancel_group,
+        true,
+    )
+}
+
 pub(super) fn edit_name(
     store: Store,
     operation: Operation,

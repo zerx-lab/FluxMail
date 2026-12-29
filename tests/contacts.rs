@@ -680,6 +680,70 @@ fn a_contact_created_in_a_group_joins_it() -> Result<(), String> {
 }
 
 #[test]
+fn a_local_group_uses_only_the_reviewed_department_and_keeps_missing_email_members()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    colleagues(dir.path());
+    let mut db = database(dir.path());
+    let mut bea = db.contacts(&["bea".to_owned()]).unwrap().remove(0);
+    bea.contact.fields.emails.clear();
+    db.update_contact(&bea).unwrap();
+    drop(db);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Ada private")?;
+    app.press("id:pane-sidebar >> role:button[Find colleagues]")?;
+    app.wait_for("role:button[Acme · Research]")?;
+    app.press("role:button[Acme · Research]")?;
+    app.wait_for("On this device · Acme · Research")?;
+    app.wait_for("id:pane-mailbox >> text:Bea")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:2 selected")?;
+    app.press("role:button[More actions]")?;
+    app.press("role:menuitem[Create local group…]")?;
+    app.wait_for("No usable email · 1. You can include them, but the group needs their addresses before you can write to everyone.")?;
+    app.type_text("label:Group name", "Research circle")?;
+    app.press("role:button[Create group]")?;
+    app.wait_for("role:button[Research circle]")?;
+    app.press("role:button[Research circle]")?;
+    app.wait_for("id:pane-mailbox >> text:Bea")?;
+    app.wait_for("id:pane-mailbox >> text:Ada")?;
+    let groups = database(dir.path()).contact_groups().unwrap();
+    let group = groups.first().ok_or("missing group")?;
+    if group.contact.source.is_some() || group.members.as_ref().map(Vec::len) != Some(2) {
+        return Err("The local group changed the selected scope".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn creating_a_group_stops_on_changed_members_without_losing_the_selection() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    colleagues(dir.path());
+    let mut app = open(dir.path(), false);
+    app.wait_for("Ada private")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:4 selected")?;
+    app.press("id:pane-mailbox >> role:button[Add to group]")?;
+    app.wait_for("label:Group name")?;
+    app.type_text("label:Group name", "Project")?;
+    let mut db = database(dir.path());
+    let mut ada = db.contacts(&["ada".to_owned()]).unwrap().remove(0);
+    ada.contact.fields.title = "Moved".into();
+    db.update_contact(&ada).unwrap();
+    app.press("role:button[Create group]")?;
+    app.wait_for("A contact changed, disappeared or shares a card ID. Check the selection before creating the group.")?;
+    if !db.contact_groups().unwrap().is_empty()
+        || app.screen().input_text("label:Group name")? != Some("Project")
+    {
+        return Err("A changed contact created a group or discarded the review".into());
+    }
+    app.press("role:button[Cancel]")?;
+    app.wait_for("text:4 selected")
+}
+
+#[test]
 fn a_group_that_holds_one_of_the_chosen_takes_the_others() -> Result<(), String> {
     let dir = tempdir().unwrap();
     seed(dir.path(), 2);
