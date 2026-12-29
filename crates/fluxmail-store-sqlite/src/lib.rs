@@ -964,6 +964,15 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::delete(db, &ids))
     }
 
+    fn remove_synced_copies(
+        &mut self,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = ids.to_vec();
+        self.worker
+            .run(move |db| relocate::remove_synced_copies(db, &ids))
+    }
+
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError> {
         self.worker.run(move |db| messages::dirty(db, account))
     }

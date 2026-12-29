@@ -1618,6 +1618,65 @@ fn an_import_is_uploaded_when_the_server_refuses_to_look_for_it() {
 }
 
 #[test]
+fn an_archive_elsewhere_announces_the_surviving_label_and_its_reply_reminder() {
+    let rig = Rig::new(Placement::Direct);
+    let mut gone = delta(vec![], "done", false, false);
+    gone.removed.push("invoice".to_owned());
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 1),
+            RemoteFolder {
+                role: Some(MailboxRole::All),
+                ..folder("all", "All Mail", None, 1)
+            },
+        ]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("invoice", 15)], "old", false, false),
+        ),
+        Action::Delta(
+            "all",
+            None,
+            delta(vec![item("invoice", 15)], "rest", false, false),
+        ),
+        Action::Delta("in", Some("old"), gone),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let source = rig.message(inbox, "invoice");
+    let held = rig.message(rig.mailbox("all").mailbox.id, "invoice");
+    let reminder = fluxmail_proto::ReplyReminder {
+        message: source,
+        account: rig.account,
+        due: 5000,
+        fired: false,
+    };
+    rig.shared
+        .lock()
+        .unwrap()
+        .put_reply_reminder(&reminder)
+        .unwrap();
+    let events = rig.shared.subscribe();
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    script.assert_done();
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(events.contains(&Event::MessagesRemoved { ids: vec![source] }));
+    assert!(events.contains(&Event::ReplyRemindersChanged(vec![
+        fluxmail_proto::ReplyReminder {
+            message: held,
+            ..reminder
+        }
+    ])));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::MessagesUpserted(rows)
+        if rows.iter().any(|m| m.id == held && m.follow_up.is_some_and(|f| f.due == Some(5000)))))
+    );
+}
+
+#[test]
 fn a_delta_publishes_only_final_rows_after_a_thread_merge_and_removal() {
     let rig = Rig::new(Placement::Direct);
     let named = |name: &str| RemoteItem {

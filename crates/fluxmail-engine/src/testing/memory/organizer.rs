@@ -27,7 +27,7 @@ fn candidate(stored: &StoredMessage) -> bool {
     has_term(&stored.summary.subject) || receipt_name(stored).is_some()
 }
 
-fn linked(data: &StorageData, stored: &StoredMessage) -> bool {
+pub(super) fn linked(data: &StorageData, stored: &StoredMessage) -> bool {
     stored.record != MessageRecord::default()
         || stored.parts.iter().any(|p| p.retained)
         || data

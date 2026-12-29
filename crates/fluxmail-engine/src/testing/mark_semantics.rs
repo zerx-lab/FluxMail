@@ -395,3 +395,6 @@ mod organizer;
 
 #[path = "parked_semantics.rs"]
 mod parked;
+
+#[path = "synced_copies.rs"]
+mod synced_copies;

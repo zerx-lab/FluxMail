@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use fluxmail_proto::{Event, MailboxId, MessageId, MessageSummary};
 
 use super::{Placed, Round};
-use crate::engine::moves::release_sources;
+use crate::engine::moves::{announce_handoffs, release_sources};
 use crate::ops::{self, Copied, Fingerprint, Op, Origin, Sourced};
 use crate::shared::Locked;
 use crate::{
@@ -1419,11 +1419,10 @@ impl Round<'_> {
         if !moves.is_empty() {
             let relocated = storage.relocate_messages(&moves)?;
             removed.extend(relocated.dropped);
-            for upserted in [relocated.moved, relocated.marked] {
-                if !upserted.is_empty() {
-                    storage.publish(Event::MessagesUpserted(upserted));
-                }
+            if !relocated.moved.is_empty() {
+                storage.publish(Event::MessagesUpserted(relocated.moved));
             }
+            announce_handoffs(storage, relocated.marked)?;
         }
         if !removed.is_empty() {
             storage.publish(Event::MessagesRemoved { ids: removed });
@@ -1598,11 +1597,10 @@ impl Round<'_> {
                 replace(&mut upserted, restored);
             }
         }
-        for upserted in [upserted, relocated.marked] {
-            if !upserted.is_empty() {
-                storage.publish(Event::MessagesUpserted(upserted));
-            }
+        if !upserted.is_empty() {
+            storage.publish(Event::MessagesUpserted(upserted));
         }
+        announce_handoffs(storage, relocated.marked)?;
         if !relocated.dropped.is_empty() {
             storage.publish(Event::MessagesRemoved {
                 ids: relocated.dropped,

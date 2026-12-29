@@ -16,7 +16,7 @@ use crate::attachment_usage;
 use crate::db::{backend, column, exec, query, write};
 use crate::entity::message;
 use crate::marks;
-use crate::messages::summaries_in_order;
+use crate::messages::{delete_in, same_server_message_sql, summaries_in_order};
 use crate::uids;
 
 /// Where a message stands now.
@@ -101,6 +101,17 @@ fn yield_to(
     marked: &mut BTreeSet<i64>,
 ) -> Result<(), StorageError> {
     marks::hand_over(db, id.get(), holder, marked)?;
+    if hand_over_local(db, id, holder)? {
+        marked.insert(holder);
+    }
+    delete(db, id)
+}
+
+fn hand_over_local(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    holder: i64,
+) -> Result<bool, StorageError> {
     crate::organizer::hand_over(db, id, MessageId::new(holder))?;
     exec(
         db,
@@ -109,7 +120,74 @@ fn yield_to(
         vec![holder.into(), id.get().into()],
     )?;
     attachment_usage::hand_over(db, id.get(), holder)?;
-    delete(db, id)
+    // Keep the earliest pending reply reminder. An already-fired one
+    // must never supersede a reminder that is still waiting.
+    let changed = exec(
+        db,
+        "INSERT INTO reply_reminders (message_id, account_id, due, fired)
+         SELECT ?, account_id, due, fired FROM reply_reminders WHERE message_id = ?
+         ON CONFLICT(message_id) DO UPDATE SET due = excluded.due, fired = excluded.fired
+         WHERE (excluded.fired, excluded.due) < (reply_reminders.fired, reply_reminders.due)",
+        vec![holder.into(), id.get().into()],
+    )? > 0;
+    if changed {
+        exec(
+            db,
+            "UPDATE messages SET follow_up_done = NULL,
+               follow_up_due = (SELECT due FROM reply_reminders WHERE message_id = ?1)
+             WHERE id = ?1",
+            vec![holder.into()],
+        )?;
+    }
+    Ok(changed)
+}
+
+/// Remote clients can remove one label while the same server message is
+/// still stored under others. A manual deletion never enters this path.
+pub(crate) fn remove_synced_copies(
+    db: &DatabaseConnection,
+    ids: &[MessageId],
+) -> Result<Vec<MessageSummary>, StorageError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let same = same_server_message_sql("c", "m");
+    // Look up siblings only for messages carrying local work. The whole
+    // batch, including later delete chunks, is excluded from the outset.
+    let sql = format!(
+        "WITH gone(id) AS MATERIALIZED (SELECT value FROM json_each(?))
+         SELECT m.id, (
+             SELECT c.id FROM messages c
+             JOIN mailboxes cb ON cb.id = c.mailbox_id
+             WHERE cb.account_id = b.account_id AND cb.local = 0 AND c.pending = 0
+                AND c.draft = m.draft AND {same}
+                AND c.id NOT IN (SELECT id FROM gone)
+             ORDER BY cb.role IN ('trash', 'junk', 'drafts'), cb.role = 'all', c.id
+             LIMIT 1
+         ) AS holder
+         FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         WHERE m.id IN (SELECT id FROM gone)
+           AND b.local = 0 AND m.pending = 0
+           AND (m.remote_id IS NOT NULL OR m.email_id IS NOT NULL)
+           AND (EXISTS (SELECT 1 FROM message_records WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM unsubscribe_requests WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM reply_reminders WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM attachment_pins WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM calendar_events WHERE message_id = m.id))
+         ORDER BY m.id"
+    );
+    let gone: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+    write(db, |txn| {
+        let mut changed = BTreeSet::new();
+        for row in query(txn, &sql, vec![crate::convert::encode(&gone)?.into()])? {
+            if let Some(holder) = column::<Option<i64>>(&row, "holder")? {
+                hand_over_local(txn, MessageId::new(column(&row, "id")?), holder)?;
+                changed.insert(holder);
+            }
+        }
+        delete_in(txn, ids)?;
+        marked_summaries(txn, changed)
+    })
 }
 
 /// The summaries of `marked`, by id, those deleted since left out.

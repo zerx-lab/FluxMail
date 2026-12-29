@@ -12,7 +12,7 @@ use super::{
     sync::{Reset, store_items},
     throttled,
 };
-use crate::engine::moves::release_sources;
+use crate::engine::moves::{announce_handoffs, release_sources};
 use crate::ops::{self, CopyPhase, Op, Origin, Started};
 use crate::shared::Locked;
 use crate::{
@@ -665,7 +665,7 @@ impl Round<'_, '_, '_> {
             },
         }])?;
         announce_upserts(&storage, relocated.moved);
-        announce_upserts(&storage, relocated.marked);
+        announce_handoffs(&storage, relocated.marked)?;
         announce_removals(&storage, relocated.dropped);
         Ok(true)
     }
@@ -832,7 +832,7 @@ impl Round<'_, '_, '_> {
             remote_id: Some(remote),
         }])?;
         announce_upserts(&storage, relocated.moved);
-        announce_upserts(&storage, relocated.marked);
+        announce_handoffs(&storage, relocated.marked)?;
         announce_removals(&storage, relocated.dropped);
         Ok(())
     }

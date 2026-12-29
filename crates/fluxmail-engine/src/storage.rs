@@ -798,6 +798,15 @@ pub trait Storage: Send {
     /// Deletes the messages; ids that do not exist are ignored.
     fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StorageError>;
 
+    /// Drops copies removed by a server delta. In the same transaction,
+    /// hand local work to a surviving server label of the same account,
+    /// identified by remote ID or IMAP EMAILID. No member of `ids` can
+    /// receive it. Returns the changed survivors in ID order.
+    fn remove_synced_copies(
+        &mut self,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
     /// The account's messages whose flags or keywords have to reach the
     /// server, by mailbox then uid. Pending messages are left out.
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError>;

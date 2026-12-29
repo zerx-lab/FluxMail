@@ -11,7 +11,7 @@ use super::{
     label, protocol, rename_labels, throttled,
 };
 use crate::driver::unread;
-use crate::engine::{notify, senders};
+use crate::engine::{moves, notify, senders};
 use crate::ops::{self, Op};
 use crate::shared::{Locked, Shared, Signals};
 use crate::{
@@ -600,8 +600,7 @@ impl Round<'_, '_, '_> {
         let updated = store_items(&mut storage, &stored, &protected, found)?;
         announce_upserts(&storage, updated.changed);
         if !removed.is_empty() {
-            storage.delete_messages(&removed)?;
-            announce_removals(&storage, removed);
+            moves::remove_synced(&mut storage, removed)?;
         }
         reset.save(&mut storage, mailbox)?;
         Ok(next)
@@ -676,7 +675,6 @@ fn apply_delta(
         rebuilding.keep(hits.into_iter().chain(removed.iter().copied()));
     }
     if !removed.is_empty() {
-        storage.delete_messages(&removed)?;
         if !updated.is_empty() {
             // A thread merge can touch a message this same page removes.
             // Never publish it again after the removal.
@@ -685,7 +683,10 @@ fn apply_delta(
             fresh.retain(|id| removed.binary_search(id).is_err());
             added.retain(|id| removed.binary_search(id).is_err());
         }
-        announce_removals(storage, removed);
+        let changed = moves::remove_synced(storage, removed)?;
+        // A thread merge can also have touched a surviving label. Only
+        // publish its final summary, with the transferred follow-up.
+        updated.retain(|row| !changed.contains(&row.id));
     }
     let news = news.filter(|_| !added.is_empty());
     if news.is_some() {

@@ -1576,15 +1576,17 @@ pub(crate) fn delete(db: &DatabaseConnection, ids: &[MessageId]) -> Result<(), S
     if ids.is_empty() {
         return Ok(());
     }
-    write(db, |txn| {
-        for chunk in ids.chunks(CHUNK) {
-            message::Entity::delete_many()
-                .filter(message::Column::Id.is_in(chunk.iter().map(|id| id.get())))
-                .exec(txn)
-                .map_err(backend)?;
-        }
-        Ok(())
-    })
+    write(db, |txn| delete_in(txn, ids))
+}
+
+pub(crate) fn delete_in(txn: &DatabaseTransaction, ids: &[MessageId]) -> Result<(), StorageError> {
+    for chunk in ids.chunks(CHUNK) {
+        message::Entity::delete_many()
+            .filter(message::Column::Id.is_in(chunk.iter().map(|id| id.get())))
+            .exec(txn)
+            .map_err(backend)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, FromQueryResult)]

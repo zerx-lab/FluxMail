@@ -747,19 +747,46 @@ impl StorageData {
             marked.insert(holder);
             self.mute_joined(&[holder], marked);
         }
+        if self.hand_over_local(id, holder) {
+            marked.insert(holder);
+        }
+        self.drop_messages(&[id]);
+    }
+
+    fn hand_over_local(&mut self, id: MessageId, holder: MessageId) -> bool {
         if let Some((record, requested)) = self
             .location(id)
             .map(|(m, _)| (m.record.clone(), m.unsubscribe_requested_at))
             && let Some(destination) = self.message_mut(holder)
         {
-            destination.record.task = destination.record.task.take().or(record.task);
-            destination.record.expense = destination.record.expense.take().or(record.expense);
+            destination.record.merge_copies(&record);
             destination.unsubscribe_requested_at =
                 destination.unsubscribe_requested_at.max(requested);
         }
         self.hand_over_files(id, holder);
         self.relink_local_events(id, Some(holder));
-        self.drop_messages(&[id]);
+        let Some(source) = self.reminders.iter().find(|r| r.message == id).copied() else {
+            return false;
+        };
+        let reminder = ReplyReminder {
+            message: holder,
+            ..source
+        };
+        if let Some(current) = self.reminders.iter_mut().find(|r| r.message == holder) {
+            if (current.fired, current.due) <= (source.fired, source.due) {
+                return false;
+            }
+            *current = reminder;
+        } else {
+            self.reminders.push(reminder);
+        }
+        if let Some(message) = self.message_mut(holder) {
+            message.summary.follow_up = Some(fluxmail_proto::FollowUp {
+                due: Some(reminder.due),
+                completed: None,
+            });
+        }
+        true
     }
 
     /// The summaries of those of `ids` that are stored.
@@ -3184,6 +3211,58 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
+    fn remove_synced_copies(
+        &mut self,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut changed = BTreeSet::new();
+        let gone: BTreeSet<_> = ids.iter().copied().collect();
+        for &id in &gone {
+            let Some((source, home)) = data.location(id) else {
+                continue;
+            };
+            if home.local
+                || source.pending
+                || (source.remote_id.is_none() && source.email_id.is_none())
+                || (!organizer::linked(&data, source)
+                    && source.unsubscribe_requested_at.is_none()
+                    && !data.reminders.iter().any(|r| r.message == id))
+            {
+                continue;
+            }
+            let holder = data
+                .messages
+                .iter()
+                .filter(|copy| {
+                    !copy.pending
+                        && !gone.contains(&copy.summary.id)
+                        && copy.summary.flags.draft == source.summary.flags.draft
+                        && same_server_message(copy, source)
+                })
+                .filter_map(|copy| {
+                    let folder = data.mailbox(copy.summary.mailbox)?;
+                    let role = folder.mailbox.role;
+                    let hidden = matches!(
+                        role,
+                        MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts
+                    );
+                    (!folder.local).then_some((hidden, role == MailboxRole::All, copy.summary.id))
+                })
+                .min();
+            if let Some((_, _, holder)) = holder {
+                data.hand_over_local(id, holder);
+                changed.insert(holder);
+            }
+        }
+        let before = data.messages.len();
+        data.drop_messages(ids);
+        if data.messages.len() != before {
+            data.writes += 1;
+        }
+        Ok(data.stored_summaries(changed))
+    }
+
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError> {
         let data = locked(&self.0);
         let mut dirty: Vec<DirtyMessage> = data
@@ -4766,8 +4845,14 @@ impl Storage for MemoryStorage {
                 left.push(parked);
                 continue;
             };
-            message.record.task = message.record.task.take().or(parked.record.task);
-            message.record.expense = message.record.expense.take().or(parked.record.expense);
+            let mut record = parked.record;
+            if message.record.task.is_some() {
+                record.task = None;
+            }
+            if message.record.expense.is_some() {
+                record.expense = None;
+            }
+            message.record.merge_copies(&record);
             message.unsubscribe_requested_at = message
                 .unsubscribe_requested_at
                 .max(parked.unsubscribe_requested_at);

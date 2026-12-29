@@ -28,7 +28,7 @@ use fluxmail_proto::{
 };
 
 use crate::driver::{Scope, keep_body, text_of, unread};
-use crate::engine::{notify, senders};
+use crate::engine::{moves, notify, senders};
 use crate::ops::{self, Fingerprint, Op};
 use crate::shared::{Ctx, Locked};
 use crate::{
@@ -1706,10 +1706,7 @@ pub(super) fn follow_page(
 /// over, except where changes made here have yet to reach it.
 fn take_over(storage: &mut Locked<'_>, changes: Changes) -> Result<(), Error> {
     if !changes.expunged.is_empty() {
-        storage.delete_messages(&changes.expunged)?;
-        storage.publish(Event::MessagesRemoved {
-            ids: changes.expunged,
-        });
+        moves::remove_synced(storage, changes.expunged)?;
     }
     if !changes.states.is_empty() {
         let updated = storage.merge_flags(&changes.states)?;

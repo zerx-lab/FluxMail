@@ -685,7 +685,11 @@ pub(crate) fn hand_over(
     let Some(source) = record(db, from)?.filter(|r| *r != MessageRecord::default()) else {
         return Ok(());
     };
-    merge_record(db, to, source)
+    if let Some(mut destination) = record(db, to)? {
+        destination.merge_copies(&source);
+        put(db, to, &destination)?;
+    }
+    Ok(())
 }
 
 /// An edit made while sync was running takes priority, field by field.
@@ -694,10 +698,15 @@ pub(crate) fn merge_record(
     to: MessageId,
     mut source: MessageRecord,
 ) -> Result<(), StorageError> {
-    if let Some(held) = record(db, to)? {
-        source.task = held.task.or(source.task);
-        source.expense = held.expense.or(source.expense);
-        put(db, to, &source)?;
+    if let Some(mut held) = record(db, to)? {
+        if held.task.is_some() {
+            source.task = None;
+        }
+        if held.expense.is_some() {
+            source.expense = None;
+        }
+        held.merge_copies(&source);
+        put(db, to, &held)?;
     }
     Ok(())
 }

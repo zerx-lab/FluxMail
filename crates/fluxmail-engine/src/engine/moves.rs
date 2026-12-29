@@ -16,13 +16,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fluxmail_proto::{
     AccountId, Event, Failure, FlagChange, KEYWORD_JUNK, KEYWORD_NOT_JUNK, KEYWORD_PHISHING,
-    MailboxId, MailboxRole, MessageId, MessageMove, Screening, UndoOutcome, UndoneMove,
+    MailboxId, MailboxRole, MessageId, MessageMove, MessageSummary, Screening, UndoOutcome,
+    UndoneMove,
 };
 
 use super::Engine;
 use super::flags::{KeywordRules, change_flags};
 use super::junk;
-use super::marks::{announce, copies};
+use super::marks::copies;
 use super::place::{
     Needs, Placed, announce_mailboxes, by_account, by_mailbox, ensure_rights, place, placement_of,
     role_mailbox, upsert,
@@ -33,6 +34,37 @@ use crate::driver::Placement;
 use crate::ops::{self, Op, Origin};
 use crate::shared::{Ctx, Locked, Shared};
 use crate::{Error, QueuedOp, Relocation, Storage};
+
+/// An external client removed a folder membership. The storage transaction
+/// hands local work to any surviving label before the old copy disappears.
+pub(crate) fn remove_synced(
+    storage: &mut Locked<'_>,
+    ids: Vec<MessageId>,
+) -> Result<HashSet<MessageId>, Error> {
+    let kept = storage.remove_synced_copies(&ids)?;
+    storage.publish(Event::MessagesRemoved { ids });
+    let changed = kept.iter().map(|m| m.id).collect();
+    if !kept.is_empty() {
+        announce_handoffs(storage, kept)?;
+        storage.publish(Event::CalendarEventsChanged);
+        storage.wake_snooze();
+    }
+    Ok(changed)
+}
+
+/// A reply reminder can change its owning message when the original
+/// merges into a label that was already stored.
+pub(crate) fn announce_handoffs(
+    storage: &Locked<'_>,
+    rows: Vec<MessageSummary>,
+) -> Result<(), Error> {
+    let follow_up = rows.iter().any(|m| m.follow_up.is_some());
+    super::marks::announce(storage, rows);
+    if follow_up {
+        super::reminders::announce(storage)?;
+    }
+    Ok(())
+}
 
 impl Engine {
     /// Moves the messages to the mailbox `to`, which can be of another
@@ -689,7 +721,7 @@ fn cancel_moves(
     if !moved.is_empty() {
         storage.publish(Event::MessagesUpserted(moved));
     }
-    announce(storage, relocated.marked);
+    announce_handoffs(storage, relocated.marked)?;
     if !relocated.dropped.is_empty() {
         storage.publish(Event::MessagesRemoved {
             ids: relocated.dropped,
@@ -881,7 +913,7 @@ fn relocate(
     if !upserted.is_empty() {
         storage.publish(Event::MessagesUpserted(upserted));
     }
-    announce(storage, relocated.marked);
+    announce_handoffs(storage, relocated.marked)?;
     if !relocated.dropped.is_empty() {
         storage.publish(Event::MessagesRemoved {
             ids: relocated.dropped,
