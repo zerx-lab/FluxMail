@@ -15,10 +15,10 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, BackupExport, BackupIssue, Command, ExportReport, ImportReport,
-    MailboxId, MailboxRole, MessageFormat, MessageId, MessageSummary, Query, Response,
-    RestoreReport, RetentionAction, RetentionPolicy, Search, SearchCriteria, SearchScope,
-    ServerSettings,
+    AccountId, ArchiveFormat, BackupExport, BackupIssue, Bytes, Command, ExportReport, FailureKind,
+    ImportReport, MailboxId, MailboxRole, MessageFormat, MessageId, MessageSummary, Query,
+    RecordArchive, RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy, Search,
+    SearchCriteria, SearchScope, ServerSettings,
 };
 use nsh_core::prelude::*;
 
@@ -39,6 +39,7 @@ const DAY_SECS: u32 = 86_400;
 pub(crate) enum TransferJob {
     Backup,
     Restore,
+    Records,
     Export,
     Import,
 }
@@ -49,6 +50,7 @@ impl TransferJob {
         match self {
             Self::Backup => "data.backup.failed",
             Self::Restore => "data.restore.failed",
+            Self::Records => "data.records.failed",
             Self::Export => "data.export.failed",
             Self::Import => "data.import.failed",
         }
@@ -85,6 +87,18 @@ pub(crate) enum TransferOutcome {
         issues: Vec<BackupIssue>,
     },
     Restored(RestoreReport),
+    RecordsSaved {
+        path: PathBuf,
+        written: u32,
+        skipped: u32,
+    },
+    RecordsImported {
+        tasks: usize,
+        expenses: usize,
+        kept: u32,
+        unmatched: u32,
+        expired: u32,
+    },
     Exported {
         path: PathBuf,
         report: ExportReport,
@@ -106,6 +120,21 @@ impl TransferOutcome {
     pub(crate) fn summary(&self) -> String {
         match self {
             Self::BackedUp { .. } => nsh_core::t!("data.backup.done"),
+            Self::RecordsSaved { written, .. } => {
+                nsh_core::t!("data.records.saved", written = *written)
+            }
+            Self::RecordsImported {
+                tasks: 0,
+                expenses: 0,
+                ..
+            } => nsh_core::t!("data.records.no_changes"),
+            Self::RecordsImported {
+                tasks, expenses, ..
+            } => nsh_core::t!(
+                "data.records.imported",
+                tasks = *tasks,
+                expenses = *expenses
+            ),
             Self::Restored(report) if report.failure.is_some() => {
                 nsh_core::t!("data.restore.stopped")
             }
@@ -151,8 +180,10 @@ impl TransferOutcome {
     /// The file or folder it wrote.
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
-            Self::BackedUp { path, .. } | Self::Exported { path, .. } => Some(path),
-            Self::Restored(_) | Self::Imported { .. } => None,
+            Self::BackedUp { path, .. }
+            | Self::RecordsSaved { path, .. }
+            | Self::Exported { path, .. } => Some(path),
+            Self::Restored(_) | Self::RecordsImported { .. } | Self::Imported { .. } => None,
         }
     }
 }
@@ -378,6 +409,76 @@ impl Store {
                 self.update_transfer(id, |progress| progress.written = written);
             }
         });
+    }
+
+    pub(crate) async fn record_archive(self, account: AccountId) -> Result<RecordArchive, Message> {
+        match self.query_raw(Query::RecordArchive(account)).await {
+            Ok(Response::RecordArchive(archive)) => Ok(archive),
+            Ok(_) => Err(Message::MailOperation),
+            Err(error) if error.kind == FailureKind::InvalidInput => {
+                Err(Message::Label("data.records.limit"))
+            }
+            Err(error) => Err(describe(&error)),
+        }
+    }
+
+    pub(crate) fn save_record_archive(self, path: PathBuf, archive: RecordArchive) {
+        self.run_transfer(
+            TransferJob::Records,
+            SharedString::default(),
+            move |_| async move {
+                let target = path.clone();
+                disk(move || files::write_private(&target, &archive.data)).await?;
+                Ok(Some(TransferOutcome::RecordsSaved {
+                    path,
+                    written: archive.written,
+                    skipped: archive.skipped,
+                }))
+            },
+        );
+    }
+
+    pub(crate) async fn open_record_archive(
+        self,
+        path: PathBuf,
+    ) -> Result<(Bytes, RecordImport), Message> {
+        let data = PickedFile::new(path).read(files::read_records).await??;
+        match self
+            .query_raw(Query::RecordImportPreview(data.clone()))
+            .await
+        {
+            Ok(Response::RecordImportPreview(preview)) => Ok((data, preview)),
+            Ok(_) => Err(Message::MailOperation),
+            Err(error) if error.kind == FailureKind::InvalidInput => {
+                Err(Message::Label("data.records.invalid"))
+            }
+            Err(error) => Err(describe(&error)),
+        }
+    }
+
+    pub(crate) fn import_records(self, data: Bytes, expected: RecordImport) {
+        self.run_transfer(
+            TransferJob::Records,
+            SharedString::default(),
+            move |_| async move {
+                let outcome = TransferOutcome::RecordsImported {
+                    tasks: expected.additions.iter().filter(|a| a.task).count(),
+                    expenses: expected.additions.iter().filter(|a| a.expense).count(),
+                    kept: expected.kept,
+                    unmatched: expected.unmatched,
+                    expired: expected.expired_reminders,
+                };
+                if !expected.additions.is_empty() {
+                    self.send(Command::ImportRecords { data, expected })
+                        .await
+                        .map_err(|message| match message {
+                            Message::Conflict => Message::Label("data.records.changed"),
+                            message => message,
+                        })?;
+                }
+                Ok(Some(outcome))
+            },
+        );
     }
 
     /// Saves the settings to `path`; secret keys only with a passphrase.

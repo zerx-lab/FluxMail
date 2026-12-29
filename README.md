@@ -122,7 +122,13 @@ Open **Advanced search** or **Mail organizer** beside the search box in the mess
 | Repeat a routine | Use **Quick actions** in the message menu to combine read, star, pin and tag changes with archiving or snoozing. Undo is available. Before sending or scheduling, check warnings for empty subjects, possible missing files, common domain typos, many visible recipients and account changes on replies or forwards. |
 | Schedule a meeting | Create a local event linked to its message. Search visible calendars by year, set weekday or alternate-week repeats and limit the occurrence count. Phones offer Agenda and Day. Preview an `.ics` import up to 8 MiB before adding events to a local calendar. Existing UIDs are kept and unsupported events skipped. Desktop can export an event, series or local calendar. Local creation and import send no invitations. |
 
-Follow-ups and receipt records live on this device and move with their message. Permanently deleting the message or removing the account deletes its records. Settings backups exclude these records, original mail and local calendars. Save follow-ups, receipts, messages, files and calendars separately before switching devices. CSV exports are for reference and cannot restore message associations.
+Follow-ups and receipt records live on this device and move with their message. Permanently deleting the message or removing the account deletes its records. Settings backups exclude these records, original mail and local calendars. Save records, messages, files and calendars separately before switching devices.
+
+### Continue follow-ups and expenses on a new device
+
+1. On the old computer, open **Settings → Data → Move follow-ups and receipts** and choose the account to export. A file can contain records for up to 10,000 messages, with an 8 MiB limit. Keep the unencrypted JSON private. It includes addresses, message IDs, folders, dates, notes and receipt details. CSV exports are for reference only.
+2. Add the same account on the new device, sync the original mail and choose **Import records**. Review the account, additions and reminders before confirming. Existing follow-ups and receipts are kept independently. Past reminders stay off.
+3. Matching uses the account, Message-ID, sender and date. Multiple copies also need a matching folder. Drafts, Spam, Trash and ambiguous messages are skipped. If messages are missing, load older mail and import again.
 
 ## Platforms
 

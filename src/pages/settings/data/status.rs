@@ -64,6 +64,7 @@ fn progress(store: Store, job: TransferJob, subject: SharedString) -> impl IntoE
     let title = move || match job {
         TransferJob::Backup => nsh_core::t!("data.backup.running"),
         TransferJob::Restore => nsh_core::t!("data.restore.running"),
+        TransferJob::Records => nsh_core::t!("data.records.running"),
         TransferJob::Export => nsh_core::t!("data.export.running", name = subject.as_ref()),
         TransferJob::Import => nsh_core::t!("data.import.running", name = subject.as_ref()),
     };
@@ -200,6 +201,31 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
         TransferOutcome::BackedUp { .. } => {
             lines.push(Rc::new(|| nsh_core::t!("data.backup.keep_safe")));
         }
+        TransferOutcome::RecordsSaved { skipped, .. } => {
+            let skipped = *skipped;
+            lines.push(Rc::new(move || {
+                nsh_core::t!("data.records.keep_safe", skipped = skipped)
+            }));
+        }
+        TransferOutcome::RecordsImported {
+            kept,
+            unmatched,
+            expired,
+            ..
+        } => {
+            let (kept, unmatched, expired) = (*kept, *unmatched, *expired);
+            lines.push(Rc::new(move || {
+                nsh_core::t!(
+                    "data.records.skipped",
+                    kept = kept,
+                    unmatched = unmatched,
+                    expired = expired
+                )
+            }));
+            if unmatched > 0 {
+                lines.push(Rc::new(|| nsh_core::t!("data.records.retry")));
+            }
+        }
         TransferOutcome::Exported { report, .. } => {
             let skipped = report.skipped;
             if skipped > 0 {
@@ -321,7 +347,10 @@ fn details(outcome: &TransferOutcome) -> View {
                 .collect(),
         )),
         TransferOutcome::Restored(report) => restored(groups, report),
-        TransferOutcome::Exported { .. } | TransferOutcome::Imported { .. } => groups,
+        TransferOutcome::Exported { .. }
+        | TransferOutcome::Imported { .. }
+        | TransferOutcome::RecordsSaved { .. }
+        | TransferOutcome::RecordsImported { .. } => groups,
     }
 }
 

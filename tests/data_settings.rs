@@ -30,6 +30,8 @@ use tempfile::tempdir;
 const ADA: &str = "ada@example.org";
 const GRACE: &str = "grace@example.org";
 const BACK_UP: &str = "role:button[Back up…]";
+const SAVE_RECORDS: &str = "role:button[Export account records…]";
+const LOAD_RECORDS: &str = "role:button[Import records…]";
 const RESTORE_FROM: &str = "role:button[Restore from backup…]";
 const RESTORE: &str = "role:button[Restore]";
 const EXPORT: &str = "role:button[Export…]";
@@ -950,12 +952,9 @@ fn the_folder_menu_exports_and_imports_one_folder() {
     app.wait_for("id:folder-management-list").unwrap();
 }
 
-#[test]
-fn a_phone_imports_and_restores_but_offers_no_saving() {
-    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
-    let folders = seed(dir.path());
+fn open_phone(dir: &Path) -> (Headless, Size<Points>) {
     let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
-    config.data_dir = Some(dir.path().to_owned());
+    config.data_dir = Some(dir.to_owned());
     config.environment.os = Os::Android;
     config.environment.idiom = Idiom::Phone;
     let full = config.viewport;
@@ -968,7 +967,17 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
     app.press("role:tab[Settings]").unwrap();
     app.press("role:button[Data]").unwrap();
     app.wait_for(RESTORE_FROM).unwrap();
+    (app, full)
+}
+
+#[test]
+fn a_phone_imports_and_restores_but_offers_no_saving() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let (mut app, full) = open_phone(dir.path());
     assert!(!app.screen().matches(BACK_UP).unwrap());
+    assert!(!app.screen().matches(SAVE_RECORDS).unwrap());
+    app.wait_for(LOAD_RECORDS).unwrap();
     assert!(!app.screen().matches(EXPORT).unwrap());
     assert!(!app.screen().matches(IMPORT_MAILDIR).unwrap());
     app.wait_for("This device can’t save files from FluxMail. Export mail on a computer.")
@@ -997,4 +1006,213 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
     app.back().unwrap();
     app.wait_for_gone(RESTORE, TIMEOUT).unwrap();
     app.wait_for(RESTORE_FROM).unwrap();
+}
+
+fn seed_record(dir: &Path, source: bool) -> fluxmail_proto::MessageId {
+    use fluxmail_proto::{
+        Correspondent, Expense, ExpenseStatus, MailTask, MessageRecord, TaskStatus,
+    };
+    let folders = seed(dir);
+    let mut db = storage(dir);
+    let email = NewMessage {
+        from: Some(Correspondent {
+            name: None,
+            address: "travel@example.org".to_owned(),
+        }),
+        links: ThreadLinks {
+            message_id: Some("ticket-321@example.org".to_owned()),
+            ..ThreadLinks::default()
+        },
+        ..message("Do not include this subject", true)
+    };
+    if !source {
+        db.insert_messages(
+            folders.receipts,
+            vec![message("Different local order", true)],
+        )
+        .unwrap();
+    }
+    let id = db
+        .insert_messages(folders.receipts, vec![email])
+        .unwrap()
+        .added[0]
+        .id;
+    let record = MessageRecord {
+        task: Some(MailTask {
+            status: TaskStatus::Waiting,
+            due: None,
+            remind_at: None,
+            note: if source {
+                "In transit"
+            } else {
+                "Edited locally"
+            }
+            .to_owned(),
+        }),
+        expense: source.then(|| Expense {
+            status: ExpenseStatus::Submitted,
+            hundredths: Some(10025),
+            currency: "CNY".to_owned(),
+            number: "INV-123".to_owned(),
+            note: "Train".to_owned(),
+        }),
+    };
+    db.set_message_record(id, &record).unwrap();
+    id
+}
+
+#[test]
+fn private_records_move_to_another_device_only_after_preview_and_do_not_overwrite() {
+    let source = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    let path = output.path().join("work.json");
+    let old = seed_record(source.path(), true);
+    let new = seed_record(target.path(), false);
+    assert_ne!(old, new);
+    let mut app = open(source.path());
+    app.wait_for(SAVE_RECORDS).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.answer_dialogs_myself();
+    app.press(SAVE_RECORDS).unwrap();
+    app.press("role:menuitem[ada@example.org]").unwrap();
+    app.wait_until("requested record export", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let prompt = app.pending_dialog().unwrap();
+    assert!(prompt.title.as_deref().unwrap().contains(ADA));
+    assert!(prompt.message.as_deref().unwrap().contains("unencrypted"));
+    assert!(app.screen().file_requests().is_empty());
+    app.answer_dialog(DialogAnswer::Press("Choose location".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Records exported · Messages included 1");
+    let file = fs::read_to_string(&path).unwrap();
+    assert!(file.contains("In transit") && file.contains("INV-123"));
+    assert!(!file.contains("Do not include") && !file.contains("Local mail."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+    }
+    drop(app);
+    let mut app = open(target.path());
+    app.on_open_dialog(vec![path.clone()]).unwrap();
+    app.answer_dialogs_myself();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_until("import preview", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let dialog = app.pending_dialog().unwrap();
+    assert!(dialog.title.as_deref().unwrap().contains(ADA));
+    let review = dialog.message.as_deref().unwrap();
+    assert!(review.contains("New follow-ups · 0") && review.contains("New receipts · 1"));
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.wait_until("import review cancelled", TIMEOUT, |screen| {
+        screen.enabled(LOAD_RECORDS) == Ok(true)
+    })
+    .unwrap();
+    let current = || storage(target.path()).message_record(new).unwrap().unwrap();
+    assert!(current().expense.is_none());
+    app.on_open_dialog(vec![path.clone()]).unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_until("review again", TIMEOUT, |screen| {
+        screen.dialogs().len() == 2
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Add records".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Records imported · Follow-ups 0 · Receipts 1");
+    assert_eq!(current().task.unwrap().note, "Edited locally");
+    assert_eq!(current().expense.unwrap().number, "INV-123");
+    app.on_open_dialog(vec![path]).unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    wait_for(&mut app, "No records to add");
+    assert_eq!(current().task.unwrap().note, "Edited locally");
+}
+
+#[test]
+fn a_phone_imports_the_reviewed_records_even_after_releasing_the_temporary_copy() {
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let id = seed_record(dir.path(), false);
+    let copy = write(
+        files.path(),
+        "records.json",
+        r#"{
+        "fluxmail_records":1,
+        "address":"ada@example.org",
+        "entries":[{
+            "key":{"rfc_id":"ticket-321@example.org","sender":"travel@example.org","date":1700000000},
+            "folder":["Receipts"],
+            "record":{"task":null,"expense":{"status":"submitted","hundredths":10025,"currency":"CNY","number":"INV-123","note":"Train"}}
+        }]
+    }"#,
+    );
+    let (mut app, _) = open_phone(dir.path());
+    let window = Size::new(px(360.0), px(660.0));
+    app.set_viewport(window).unwrap();
+    app.on_open_dialog(vec![copy.clone()]).unwrap();
+    app.answer_dialogs_myself();
+    app.scroll(LOAD_RECORDS, px(5000.0)).unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_until("record preview on phone", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    assert!(!copy.exists());
+    assert!(
+        app.pending_dialog()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("New receipts · 1")
+    );
+    app.answer_dialog(DialogAnswer::Press("Add records".to_owned()))
+        .unwrap();
+    wait_in_sight(
+        &mut app,
+        "Records imported · Follow-ups 0 · Receipts 1",
+        window,
+    );
+    let record = storage(dir.path()).message_record(id).unwrap().unwrap();
+    assert_eq!(record.expense.unwrap().number, "INV-123");
+    assert_eq!(record.task.unwrap().note, "Edited locally");
+}
+
+#[test]
+fn record_file_picker_refuses_settings_backups_and_oversized_files() {
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let id = seed_record(dir.path(), false);
+    let mut app = open(dir.path());
+    app.on_open_dialog(vec![write(
+        files.path(),
+        "settings.json",
+        r#"{"format":1}"#,
+    )])
+    .unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_for("text:/Can’t read these records/").unwrap();
+    let big = files.path().join("large.json");
+    fs::File::create(&big)
+        .unwrap()
+        .set_len(u64::from(fluxmail_proto::RECORD_ARCHIVE_LIMIT) + 1)
+        .unwrap();
+    app.on_open_dialog(vec![big]).unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_for("The record file exceeds the 8 MiB import limit.")
+        .unwrap();
+    assert!(app.screen().dialogs().is_empty());
+    assert!(
+        storage(dir.path())
+            .message_record(id)
+            .unwrap()
+            .unwrap()
+            .expense
+            .is_none()
+    );
 }

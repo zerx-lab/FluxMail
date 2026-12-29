@@ -1,0 +1,153 @@
+//! Moving private notes and receipts separately from the settings backup.
+
+use fluxmail_proto::{AccountId, RecordImport};
+use nsh_core::{file_dialog::FileFilter, prelude::*};
+
+use super::Picker;
+use crate::{
+    i18n::tr,
+    store::{Message, Store},
+    ui::{self, ButtonSize, Variant, reader::can_save_files},
+};
+
+fn file_filter() -> FileFilter {
+    FileFilter::new(nsh_core::t!("data.records.format"), ["json"])
+}
+
+pub(super) fn section(store: Store) -> impl IntoElement {
+    let picker = Picker::new(store);
+    ui::section(
+        tr("data.records.title"),
+        view()
+            .gap_3()
+            .child(ui::note(tr("data.records.hint")))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(dynamic(move || {
+                        if !can_save_files() {
+                            return None;
+                        }
+                        let accounts = store.accounts();
+                        if accounts.is_empty() {
+                            return None;
+                        }
+                        let trigger = ui::menu_button(
+                            ButtonSize::Md,
+                            tr("data.records.save"),
+                            tr("data.records.save"),
+                        );
+                        Some(ui::menu(trigger, true).children(accounts.into_iter().map(
+                            move |account| {
+                                let address = account.address.to_string();
+                                let label = address.clone();
+                                ui::menu_item(
+                                    None,
+                                    move || label.clone(),
+                                    move || {
+                                        picker.run(save(store, account.id, address.clone()));
+                                    },
+                                )
+                                .disabled(move || picker.blocked())
+                            },
+                        )))
+                    }))
+                    .child(
+                        ui::button(Variant::Outline, tr("data.records.open"))
+                            .disabled(move || picker.blocked())
+                            .on_press(move || picker.run(restore(store))),
+                    ),
+            )
+            .child(picker.feedback()),
+    )
+}
+
+async fn save(store: Store, account: AccountId, address: String) -> Result<(), Message> {
+    let archive = store.record_archive(account).await?;
+    if archive.written == 0 {
+        return Err(Message::Label(if archive.skipped == 0 {
+            "data.records.empty"
+        } else {
+            "data.records.unlinked"
+        }));
+    }
+    if !ui::confirm_text(
+        nsh_core::t!("data.records.export_title", address = address),
+        nsh_core::t!(
+            "data.records.export_detail",
+            written = archive.written,
+            skipped = archive.skipped
+        ),
+        "data.records.choose_save",
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let path = file_dialog()
+        .title(nsh_core::t!("data.records.save"))
+        .button_label(nsh_core::t!("data.backup.submit"))
+        .file_name("fluxmail-records.json")
+        .filter(file_filter())
+        .save_file()
+        .await
+        .map_err(Message::Unavailable)?;
+    if let Some(path) = path {
+        store.save_record_archive(path, archive);
+    }
+    Ok(())
+}
+
+fn preview_text(plan: &RecordImport) -> String {
+    let review = nsh_core::t!(
+        "data.records.preview",
+        tasks = plan.additions.iter().filter(|a| a.task).count(),
+        expenses = plan.additions.iter().filter(|a| a.expense).count(),
+        reminders = plan.additions.iter().filter(|a| a.reminder).count()
+    );
+    let skipped = nsh_core::t!(
+        "data.records.skipped",
+        kept = plan.kept,
+        unmatched = plan.unmatched,
+        expired = plan.expired_reminders
+    );
+    format!("{review}\n{skipped}")
+}
+
+async fn restore(store: Store) -> Result<(), Message> {
+    let picked = file_dialog()
+        .title(nsh_core::t!("data.records.open"))
+        .button_label(nsh_core::t!("data.restore.choose"))
+        .filter(file_filter())
+        .open_file()
+        .await
+        .map_err(Message::Unavailable)?;
+    if let Some(path) = picked {
+        // Keep the selected bytes through confirmation. Never re-open the
+        // path afterwards: it may have changed or been a temporary copy.
+        let (data, plan) = store.open_record_archive(path).await?;
+        if plan.account.is_none() {
+            return Err(Message::Invalid(nsh_core::t!(
+                "data.records.no_account",
+                address = plan.address.to_string()
+            )));
+        }
+        if plan.additions.is_empty()
+            || ui::confirm_text(
+                nsh_core::t!(
+                    "data.records.import_title",
+                    address = plan.address.to_string()
+                ),
+                preview_text(&plan),
+                "data.records.confirm",
+            )
+            .await?
+        {
+            store.import_records(data, plan);
+        }
+    }
+    Ok(())
+}

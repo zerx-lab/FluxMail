@@ -4,7 +4,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, OpenOptions, Permissions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -219,8 +219,26 @@ fn read(path: &Path, limit: u64, too_large: &'static str) -> Result<Vec<u8>, Mes
     } else if meta.len() > limit {
         Err(Message::Label(too_large))
     } else {
-        fs::read(path).map_err(failed)
+        let mut data = Vec::new();
+        fs::File::open(path)
+            .map_err(failed)?
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(failed)?;
+        if u64::try_from(data.len()).unwrap_or(u64::MAX) > limit {
+            return Err(Message::Label(too_large));
+        }
+        Ok(data)
     }
+}
+
+pub(super) fn read_records(path: &Path) -> Result<Bytes, Message> {
+    read(
+        path,
+        u64::from(fluxmail_proto::RECORD_ARCHIVE_LIMIT),
+        "data.records.too_large",
+    )
+    .map(Bytes)
 }
 
 pub(super) fn read_mail(path: &Path) -> Result<MailFile, Message> {
