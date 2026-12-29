@@ -537,6 +537,7 @@
   "attachments.scanning": "正在查找附件，结果尚不完整",
   "attachments.scan_failed": "未能加载全部附件",
   "attachments.selection_failed": "无法准备所选附件，请刷新后重试。",
+  "attachments.export.changed": "原附件已变更或不可用，请刷新后重新选择。",
   "attachments.scope": "已同步邮件 · 不含垃圾邮件、废纸篓和稍后处理的邮件",
   "attachments.incomplete": "有 %{count} 封邮件的附件信息暂不可用，例如加密邮件或尚未下载的邮件",
   "attachments.incomplete_one": "有 1 封邮件的附件信息暂不可用，例如加密邮件或尚未下载的邮件",

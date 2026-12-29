@@ -603,7 +603,8 @@ fn center(
     });
     let subscription = store.subscribe_events(move |event| {
         if let Event::MessagesRemoved { ids } = event {
-            let previewed = center.opened.get().map(|place| place.message());
+            // The row that will get focus may already be a neighbour.
+            let previewed = actions.preview_message();
             center.change_rows(|d| d.remove(ids));
             if previewed.is_some_and(|id| ids.contains(&id)) {
                 actions.close();

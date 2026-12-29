@@ -20,7 +20,7 @@ use nsh_core::{
     platform::{Idiom, Os},
 };
 use nsh_engine::{Clock, EngineConfig, Root};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
 use super::*;
@@ -63,6 +63,8 @@ struct Catalog {
     results: usize,
     scans: usize,
     delay_next_page: bool,
+    delay_validation: bool,
+    replaced: Option<i64>,
     fail_results: bool,
     /// Mail arrives after this many more answers, between two pages.
     arrivals: Vec<usize>,
@@ -73,6 +75,10 @@ thread_local! {
 }
 
 impl Catalog {
+    fn generation(&self, message: i64) -> u64 {
+        1 + u64::from(self.replaced == Some(message))
+    }
+
     fn file(&self, message: i64, index: usize, name: &str) -> Attachment {
         let part = index.to_string();
         let cached = self.cached.contains(&(message, part.clone()));
@@ -141,7 +147,7 @@ impl Catalog {
                     .map(|file| file.part.clone())
                     .collect();
                 (!matched.is_empty()).then(|| AttachmentMatch {
-                    generation: 1,
+                    generation: self.generation(*id),
                     group: AttachmentGroup {
                         message: serde_json::from_value(serde_json::json!({
                             "id": id, "account": account, "mailbox": 1, "thread": id,
@@ -250,6 +256,34 @@ impl Backend for Scripted {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let refused = || Failure::new(FailureKind::Unavailable, "not scripted");
         match query {
+            Query::ValidateAttachments { files } => {
+                return Box::pin(async move {
+                    if CATALOG
+                        .with_borrow_mut(|catalog| std::mem::take(&mut catalog.delay_validation))
+                    {
+                        timer(DOWNLOAD).await;
+                    }
+                    Ok(Response::ValidateAttachments(CATALOG.with_borrow(
+                        |catalog| {
+                            files
+                                .iter()
+                                .map(|file| {
+                                    let message = file.message.get();
+                                    catalog.generation(message) == file.generation
+                                        && catalog.messages.iter().any(|(id, names)| {
+                                            *id == message
+                                                && file
+                                                    .part
+                                                    .0
+                                                    .parse::<usize>()
+                                                    .is_ok_and(|part| part < names.len())
+                                        })
+                                })
+                                .collect()
+                        },
+                    )))
+                });
+            }
             Query::AttachmentResults {
                 filter,
                 offset,
@@ -513,6 +547,26 @@ fn Fixture() -> impl IntoElement {
             catalog.revision += 1;
         });
     });
+    on_host_event("delay-validation", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.delay_validation = true);
+    });
+    // Same message and part numbers, different MIME generation. As when a
+    // sync notification has not reached the attachment center yet.
+    on_host_event("replace", move |id| {
+        let id = id.as_i64().unwrap();
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.replaced = Some(id);
+            catalog.cached.retain(|(message, _)| *message != id);
+            if let Some((_, names)) = catalog
+                .messages
+                .iter_mut()
+                .find(|(message, _)| *message == id)
+            {
+                *names = vec!["replacement.txt".into()];
+            }
+            catalog.revision += 1;
+        });
+    });
     on_host_event("remove", move |id| {
         let id = id.as_i64().unwrap();
         CATALOG.with_borrow_mut(|catalog| {
@@ -688,6 +742,46 @@ fn cancelling_a_batch_keeps_the_files_that_are_done() {
     // The selection is back in the place the progress had.
     app.wait_for("3 selected").unwrap();
     assert_eq!(names(output.path()), ["first.txt", "slow-second.txt"]);
+}
+
+#[test]
+fn stopping_during_an_approved_group_finishes_only_the_current_file() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(1, &["infected-a.txt", "infected-b.txt", "infected-c.txt"])]).unwrap();
+    app.answer_dialogs_myself();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_until("security question", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    send(&mut app, "delay-validation").unwrap();
+    app.answer_dialog(DialogAnswer::Press("Save anyway".into()))
+        .unwrap();
+    app.run_for(DOWNLOAD / 3).unwrap();
+    app.press("id:attachment-save-cancel").unwrap();
+    app.wait_for("Stopped. Attachments saved: 1 of 3.").unwrap();
+    assert_eq!(names(output.path()), ["infected-a.txt"]);
+}
+
+#[test]
+fn a_group_rechecks_each_original_after_the_security_question() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["infected-a.txt"]), (1, &["infected-b.txt"])]).unwrap();
+    app.answer_dialogs_myself();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_until("security question", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.send_host_event("replace", 2.into()).unwrap();
+    app.answer_dialog(DialogAnswer::Press("Save anyway".into()))
+        .unwrap();
+    app.wait_for("Attachments saved: 1 of 2.").unwrap();
+    assert_eq!(names(output.path()), ["infected-b.txt"]);
 }
 
 #[test]
@@ -1041,6 +1135,24 @@ fn a_previewed_file_is_saved_without_a_second_download() {
     app.press("role:button[Save as…]").unwrap();
     app.wait_for("Saved copy.txt").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), content("note.txt"));
+}
+
+#[test]
+fn a_replaced_original_cannot_overwrite_a_destination_from_the_preview_cache() {
+    let output = tempdir().unwrap();
+    let path = output.path().join("copy.txt");
+    std::fs::write(&path, b"keep me").unwrap();
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.press(&preview("note.txt")).unwrap();
+    app.wait_for("Contents of note.txt").unwrap();
+    app.send_host_event("replace", 1.into()).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press("role:button[Save as…]").unwrap();
+    app.wait_for(
+        "The original attachment changed or is no longer available. Refresh and select it again.",
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"keep me");
 }
 
 #[test]

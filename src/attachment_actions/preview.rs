@@ -84,6 +84,11 @@ impl AttachmentActions {
         self.preview.with(Option::is_some)
     }
 
+    pub(crate) fn preview_message(self) -> Option<MessageId> {
+        self.preview
+            .with_untracked(|state| state.as_ref().map(|state| state.message))
+    }
+
     fn preview_busy(self) -> bool {
         self.preview.with(|preview| {
             preview.as_ref().is_some_and(|state| {

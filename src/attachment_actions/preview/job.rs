@@ -12,7 +12,7 @@ use nsh_core::cache_dir;
 use nsh_core::element::blocking;
 use nsh_core::prelude::{IntoElement, SharedString, spawn, view};
 
-use super::super::{AttachmentActions, AttachmentData, history_source, record_use};
+use super::super::{AttachmentActions, AttachmentData, record_use};
 use super::{AttachmentPreviewState, PreviewRequest};
 use crate::attachment_preview::{
     ArchiveFormat, AttachmentFormat, FetchStrategy, ParsedPreview, PreviewLabels, classify_format,
@@ -138,6 +138,7 @@ impl PreviewJob {
         let mut partial = false;
         let mut tail = false;
         let cached = actions.cached_part(message, &attachment.part);
+        let from_cache = cached.is_some();
         let bytes = match (cached, strategy) {
             (Some(bytes), _) => bytes,
             (_, FetchStrategy::PrefixRange(limit))
@@ -177,11 +178,16 @@ impl PreviewJob {
             }
             _ => actions.full(message, attachment.part.clone()).await?,
         };
-        let mut data = AttachmentData {
-            source: history_source(message, actions.generation, &attachment),
+        let mut data = AttachmentData::from_part(
+            message,
+            actions.generation,
             attachment,
             bytes,
-        };
+            actions.original.is_some(),
+        );
+        if from_cache {
+            data.validate(store).await?;
+        }
         // Tail metadata, full archives and extracted entries all pass through
         // the same policy, including extension security inspectors.
         let Some(mut report) = self.inspect(&data, partial).await? else {
@@ -379,6 +385,7 @@ async fn extract_entry(
             .map_err(Message::Unavailable)?;
     Ok(AttachmentData {
         source: None,
+        catalog: data.catalog,
         attachment: Attachment {
             part,
             name: Some(entry_name),

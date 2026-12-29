@@ -6,7 +6,7 @@ use fluxmail_proto::{Attachment, AttachmentAction, AttachmentRef, MessageId, Par
 use nsh_core::element::{blocking, open_path};
 use nsh_core::prelude::{file_dialog, spawn, untracked};
 
-use super::{AttachmentActions, AttachmentData, AttachmentSource, history_source, record_use};
+use super::{AttachmentActions, AttachmentData, AttachmentSource, record_use};
 use crate::attachment_security::{PolicyDecision, evaluate_action};
 use crate::extensions::Extensions;
 use crate::mail_security::sanitize_filename;
@@ -64,11 +64,13 @@ impl AttachmentActions {
             AttachmentSource::Entry(data) => Ok(data),
             AttachmentSource::Part(attachment) => {
                 let bytes = self.full(message, attachment.part.clone()).await?;
-                Ok(AttachmentData {
-                    source: history_source(message, self.generation, &attachment),
+                Ok(AttachmentData::from_part(
+                    message,
+                    self.generation,
                     attachment,
                     bytes,
-                })
+                    self.original.is_some(),
+                ))
             }
         }
     }
@@ -91,11 +93,13 @@ impl AttachmentActions {
                 (AttachmentSource::Part(attachment), Some((stamp, bytes)))
                     if actions.generation == Some(stamp) =>
                 {
-                    AttachmentSource::Entry(AttachmentData {
-                        source: history_source(message, actions.generation, &attachment),
+                    AttachmentSource::Entry(AttachmentData::from_part(
+                        message,
+                        actions.generation,
                         attachment,
                         bytes,
-                    })
+                        actions.original.is_some(),
+                    ))
                 }
                 (source, _) => source,
             };
@@ -122,6 +126,7 @@ impl AttachmentActions {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map_or(name, str::to_owned);
+            data.validate(self.store).await?;
             // The system dialog already asked about replacing a file there.
             blocking(move || write_file(&dest, &data.bytes))
                 .await
@@ -173,6 +178,7 @@ impl AttachmentActions {
                 PolicyDecision::Allow | PolicyDecision::Warn => {}
             }
             let file_name = attachment_filename(&data.attachment);
+            data.validate(self.store).await?;
             let path = private_files::write(Purpose::Attachment, file_name, data.bytes).await?;
             if let Err(error) = open_path(path.clone()).await {
                 private_files::discard(path).await;
@@ -390,11 +396,13 @@ mod tests {
                 inline: false,
                 location: AttachmentLocation::Cached,
             };
-            AttachmentData {
-                source: history_source(MessageId::new(1), Some(42), &attachment),
+            AttachmentData::from_part(
+                MessageId::new(1),
+                Some(42),
                 attachment,
-                bytes: Arc::new(vec![1]),
-            }
+                Arc::new(vec![1]),
+                false,
+            )
         };
         let used: Vec<_> = [("1", "a.txt"), ("2", "../b.txt"), ("secure:3", "c.txt")]
             .into_iter()

@@ -537,6 +537,7 @@
   "attachments.scanning": "Finding attachments · Results are still loading",
   "attachments.scan_failed": "Couldn’t finish loading attachments",
   "attachments.selection_failed": "Couldn’t prepare the selected attachments. Refresh and try again.",
+  "attachments.export.changed": "The original attachment changed or is no longer available. Refresh and select it again.",
   "attachments.scope": "Synced mail · Excludes spam, trash and snoozed messages",
   "attachments.incomplete": "Attachment details unavailable for %{count} messages, such as encrypted or not yet downloaded mail",
   "attachments.incomplete_one": "Attachment details unavailable for 1 message, such as encrypted or not yet downloaded mail",
