@@ -56,6 +56,25 @@ fn reveal(planner: Planner, event: Rc<CalendarOccurrence>, details: bool) {
     }
 }
 
+/// Same-titled meetings in a year's results need dates as well as hours.
+/// A timed end at midnight names the next day, while an all-day end is
+/// exclusive and should name the last date occupied.
+fn result_time(when: When) -> String {
+    let Some((first, last)) = when.days() else {
+        return when.text();
+    };
+    let last = if when.all_day {
+        last
+    } else {
+        model::date_in(when.end, ui::local_zone()).unwrap_or(last)
+    };
+    nsh_core::t!(
+        "calendar.find.when",
+        date = model::days_title(first, last),
+        time = when.text()
+    )
+}
+
 pub(super) fn dialog(planner: Planner) -> impl IntoElement {
     ui::defer_form_sync();
     let store = planner.store;
@@ -74,8 +93,23 @@ pub(super) fn dialog(planner: Planner) -> impl IntoElement {
                 .instants()
                 .ok_or(Message::Label("calendar.load_failed"))?;
             let zone = ui::local_zone().iana_name().map(str::to_owned);
+            // Whole-day dates are stored at UTC midnight. Near New Year a
+            // neighbouring year's day can overlap this local year in UTC.
             let found = store.calendar_events(from, to, zone).await?;
-            Ok::<_, Message>(Rc::new(found.into_iter().map(Hit::new).collect::<Vec<_>>()))
+            let mut local = found
+                .into_iter()
+                .filter_map(|event| {
+                    let (start, end) = When::of(&event).instants()?;
+                    (start < to && end > from).then_some((start, event))
+                })
+                .collect::<Vec<_>>();
+            local.sort_by_key(|(start, _)| *start);
+            Ok::<_, Message>(Rc::new(
+                local
+                    .into_iter()
+                    .map(|(_, event)| Hit::new(event))
+                    .collect::<Vec<_>>(),
+            ))
         },
     );
     let results = computed(move || {
@@ -112,7 +146,7 @@ pub(super) fn dialog(planner: Planner) -> impl IntoElement {
         };
         let time = move || {
             item.get()
-                .map(|event| When::of(&event).text())
+                .map(|event| result_time(When::of(&event)))
                 .unwrap_or_default()
         };
         let detail = move || {
@@ -150,7 +184,7 @@ pub(super) fn dialog(planner: Planner) -> impl IntoElement {
                         Some(SharedString::from(nsh_core::t!(
                             "calendar.find.show",
                             title = title(),
-                            time = time()
+                            time = format!("{} · {}", time(), detail())
                         )))
                     })
                     .on_press(move || show(false)),

@@ -97,6 +97,7 @@
   "calendar.find.none": "No matches this year. Try another year or a different search.",
   "calendar.find.go": "Show in calendar",
   "calendar.find.show": "Show “%{title}” in calendar, %{time}",
+  "calendar.find.when": "%{date} · %{time}",
   "calendar.free.open": "Find a time",
   "calendar.free.hint": "Check visible calendars",
   "calendar.free.previous": "Check previous week",

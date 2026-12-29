@@ -97,6 +97,7 @@
   "calendar.find.none": "这一年没有匹配的日程。可以切换年份或更改关键词。",
   "calendar.find.go": "在日历中定位",
   "calendar.find.show": "在日历中定位“%{title}”，%{time}",
+  "calendar.find.when": "%{date} · %{time}",
   "calendar.free.open": "查找空档",
   "calendar.free.hint": "查看已显示的日历",
   "calendar.free.previous": "查找上一周的空档",

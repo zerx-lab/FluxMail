@@ -3287,14 +3287,59 @@ fn search_combines_attendees_and_place_and_reveals_the_right_month() {
         .unwrap();
     app.press("role:button[Search previous year]").unwrap();
     app.wait_for("1 event").unwrap();
-    app.press("role:button[/^Show “Design” in calendar/]")
+    app.press("role:button[Show “Design” in calendar, Feb 6, 2030 · 9:00 AM – 10:00 AM · Personal · Room 4]")
         .unwrap();
     app.wait_for("February 2030").unwrap();
     app.press("role:button[Find events]").unwrap();
-    app.wait_for("role:button[/^Planning · /]").unwrap();
-    app.press("role:button[/^Planning · /]").unwrap();
+    let row = "role:button[Planning · Feb 6, 2030 · 10:00 AM – 11:00 AM · Personal · Room 4]";
+    app.wait_for(row).unwrap();
+    app.press(row).unwrap();
     app.wait_for("text:Edit event").unwrap();
     app.wait_for("label:Title").unwrap();
+}
+
+#[test]
+fn calendar_search_distinguishes_overnight_shifts_and_uses_the_local_year_for_all_day_dates() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    let day = |d| EventTime {
+        all_day: true,
+        ..at(d * 24)
+    };
+    for (name, first, after) in [("Last year", -1_i64, 0_i64), ("Leave", 0, 2)] {
+        db.insert_calendar_event(&CalendarEvent {
+            start: day(first),
+            end: day(after),
+            ..hour_long(calendar, name, 0)
+        })
+        .unwrap();
+    }
+    db.insert_calendar_event(&series(calendar, "Shift", 9, "FREQ=DAILY;COUNT=2"))
+        .unwrap();
+    drop(db);
+    // 09:00 UTC is 23:00 here and these two shifts both end at midnight.
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "Pacific/Kiritimati");
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:switch[Personal]").unwrap();
+    app.press("role:button[Find events]").unwrap();
+    app.wait_for("3 events").unwrap();
+    app.wait_for("role:button[Leave · Jan 1 – 2, 2030 · All day · Personal]")
+        .unwrap();
+    app.wait_for("role:button[Shift · Jan 1 – 2, 2030 · 11:00 PM – 12:00 AM · Personal]")
+        .unwrap();
+    app.wait_for("role:button[Shift · Jan 2 – 3, 2030 · 11:00 PM – 12:00 AM · Personal]")
+        .unwrap();
+    assert!(!has(&app, "role:button[/^Last year · /]"));
+    app.press(
+        "role:button[Show “Shift” in calendar, Jan 2 – 3, 2030 · 11:00 PM – 12:00 AM · Personal]",
+    )
+    .unwrap();
+    app.wait_for_gone("label:Search visible calendars", TIMEOUT)
+        .unwrap();
+    app.press_key("d").unwrap();
+    app.wait_for("Wednesday, Jan 2, 2030").unwrap();
 }
 
 #[test]
