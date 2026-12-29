@@ -53,7 +53,11 @@ impl Transaction<'_> {
                     .iter()
                     .skip(start)
                     .take(HEADER_BATCH)
-                    .filter(|entry| !self.downloaded.contains_key(&entry.uid))
+                    // A message whose download keeps ending the connection
+                    // would end the search with it.
+                    .filter(|entry| {
+                        !self.downloaded.contains_key(&entry.uid) && !self.is_stalled(&entry.uid)
+                    })
                     .cloned()
                     .collect();
                 if batch.is_empty() {

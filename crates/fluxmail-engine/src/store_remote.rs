@@ -193,6 +193,9 @@ pub struct RemoteItem {
     /// Seconds since the Unix epoch, UTC: the `Date` header, else the time
     /// the server received the message.
     pub date: i64,
+    /// When the server received the message, in the same form: what it orders
+    /// and filters by. `None` when it did not say.
+    pub received: Option<i64>,
     /// Its size on the server, in bytes.
     pub size: u32,
     pub flags: MessageFlags,
@@ -233,7 +236,7 @@ pub struct RemoteEdit {
 pub type Lookup = Result<Option<RemoteItem>, RemoteError>;
 
 /// What changed in a folder since a state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Delta {
     /// New or changed in the folder.
     pub upserted: Vec<RemoteItem>,
@@ -244,6 +247,14 @@ pub struct Delta {
     pub arrived: Vec<String>,
     /// Ids gone from the folder.
     pub removed: Vec<String>,
+    /// The ids in `upserted` of the messages the server did not give in full:
+    /// whether they were answered or forwarded is not known, and what is
+    /// stored of that stays.
+    pub bare: Vec<String>,
+    /// The ids of messages that changed, or came, and could not be read for
+    /// now. The state has moved past them, so the engine asks for the stored
+    /// ones by id until the server answers.
+    pub recheck: Vec<String>,
     /// Pass back next time.
     pub state: String,
     /// More changes wait: call again with `state`.
@@ -308,6 +319,21 @@ pub struct ArchivePage {
     pub messages: Vec<Option<crate::ArchivedFiles>>,
     /// Whether there are older ones.
     pub more: bool,
+    /// When the oldest of them was received, and how many of them in that
+    /// second; `None` when the server did not say. The date of a message is
+    /// no substitute: it can be any time before or after.
+    pub oldest: Option<(i64, u32)>,
+}
+
+impl ArchivePage {
+    /// [`oldest`](Self::oldest) of messages received at `times`.
+    pub fn oldest_of(times: impl IntoIterator<Item = i64>) -> Option<(i64, u32)> {
+        times.into_iter().fold(None, |oldest, time| match oldest {
+            Some((least, count)) if least < time => Some((least, count)),
+            Some((least, count)) if least == time => Some((least, count.saturating_add(1))),
+            _ => Some((time, 1)),
+        })
+    }
 }
 
 /// One signed-in connection to an object-store mail server. Calls block on

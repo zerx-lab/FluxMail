@@ -169,6 +169,38 @@ fn a_self_signed_server_is_refused_with_its_fingerprint_until_it_is_pinned() {
 }
 
 #[test]
+fn a_server_with_no_tls_version_or_cipher_suite_in_common_is_named_as_such() {
+    let network = Network::new();
+    // The fatal alerts `handshake_failure` and `protocol_version`, then an
+    // alert about something else, and a hang-up.
+    let answers: [&[u8]; 4] = [
+        &[21, 3, 3, 0, 2, 2, 40],
+        &[21, 3, 3, 0, 2, 2, 70],
+        &[21, 3, 3, 0, 2, 2, 80],
+        &[],
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The `ClientHello`'s record, so that closing resets nothing.
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).unwrap();
+            let length = u16::from_be_bytes([header[3], header[4]]);
+            let mut hello = vec![0u8; usize::from(length)];
+            stream.read_exact(&mut hello).unwrap();
+            stream.write_all(answer).unwrap();
+        }
+    });
+    for named in [true, true, false, false] {
+        let error = ping(&network, "localhost", port, None).err().unwrap();
+        assert_eq!(incompatible(&error).is_some(), named, "{error:?}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn a_pin_covers_one_host_port_and_one_certificate() {
     let server = Identity::self_signed(&["localhost"]);
     let other = Identity::self_signed(&["localhost"]);

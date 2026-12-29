@@ -57,6 +57,11 @@ impl Server {
         server
     }
 
+    /// Names the server's software.
+    pub(crate) fn implementation(&self, name: &str) {
+        self.0.lock().unwrap().capabilities.implementation = Some(name.to_owned());
+    }
+
     /// Makes `CHECKSCRIPT` refuse every script with `message`.
     pub(crate) fn refuse_scripts(&self, message: &str) {
         self.0.lock().unwrap().refusal = Some(message.to_owned());

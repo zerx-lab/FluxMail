@@ -278,9 +278,9 @@ pub struct ImapSettings {
     pub sieve: Option<Endpoint>,
 }
 
-/// What happens to a message on the POP3 server once it is stored here.
-/// A server that deletes messages on its own (`EXPIRE 0`, RFC 2449) makes
-/// every policy act as [`DeleteAfterDownload`](Self::DeleteAfterDownload).
+/// What happens to a message on the POP3 server once it is stored here. It
+/// alone decides whether the message is deleted there: a server's
+/// announcement that it deletes mail by itself (`EXPIRE`, RFC 2449) does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pop3Retention {

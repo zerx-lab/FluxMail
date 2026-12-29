@@ -4,6 +4,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use fluxmail_engine::{RemoteError, sasl};
 use fluxmail_net::{TlsConfig, Transport};
@@ -23,6 +24,10 @@ const BUFFER: usize = 64 * 1024;
 
 /// The most a `UIDL` or `LIST` answer may hold.
 pub(crate) const MAX_LISTING: usize = 64 * 1024 * 1024;
+
+/// How long to wait for a `UIDL` or `LIST` answer: a server with hundreds of
+/// thousands of messages is minutes in putting one together.
+const LISTING_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// The most a single message may hold.
 pub(crate) const MAX_MESSAGE: usize = 256 * 1024 * 1024;
@@ -124,6 +129,31 @@ impl Conn {
     pub(crate) fn violation(&mut self, message: impl Into<String>) -> RemoteError {
         self.desynced = true;
         protocol(message)
+    }
+
+    /// Gives up on an exchange in the middle: what the server says next
+    /// answers no command of ours, so the session is over.
+    pub(crate) fn abandon(&mut self, error: RemoteError) -> RemoteError {
+        self.desynced = true;
+        error
+    }
+
+    /// Runs `listing` with [`LISTING_WAIT`] for each read, unless the usual
+    /// wait is longer.
+    pub(crate) fn patiently<T>(
+        &mut self,
+        listing: impl FnOnce(&mut Self) -> Result<T, RemoteError>,
+    ) -> Result<T, RemoteError> {
+        let socket = self.reader.get_ref().socket();
+        let usual = socket.read_timeout().map_err(|error| self.lost(&error))?;
+        socket
+            .set_read_timeout(usual.map(|usual| usual.max(LISTING_WAIT)))
+            .map_err(|error| self.lost(&error))?;
+        let listed = listing(self);
+        let restored = self.reader.get_ref().socket().set_read_timeout(usual);
+        let listed = listed?;
+        restored.map_err(|error| self.lost(&error))?;
+        Ok(listed)
     }
 
     /// Sends one command line.

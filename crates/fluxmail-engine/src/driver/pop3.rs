@@ -11,9 +11,7 @@ use super::credentials::{self, check_endpoint, check_transport, check_username};
 use super::{Between, Driver, Listen, Reply, Request, Scope, Serve, stored_reply};
 use crate::pop::{History, maildrop_prefix};
 use crate::shared::{Ctx, Locked, Shared, Signals};
-use crate::{
-    Credential, Error, Login, PopEntry, PopExpire, PopSession, RemoteError, RemoteErrorKind,
-};
+use crate::{Credential, Error, Login, PopEntry, PopSession, RemoteError, RemoteErrorKind};
 
 mod download;
 mod search;
@@ -22,18 +20,30 @@ mod tests;
 
 struct PopDriver {
     settings: Pop3Settings,
-    /// What the server last announced with `LOGIN-DELAY`: the least time it
-    /// wants between two sign-ins.
-    login_delay: Option<Duration>,
+    /// The least time between two polls, as of the last sign-in (see
+    /// [`min_poll`]).
+    min_poll: Option<Duration>,
+    /// See [`Driver::take_refusal`].
+    refusal: Option<RemoteError>,
+    /// See [`Driver::take_incomplete`].
+    incomplete: bool,
+}
+
+impl PopDriver {
+    fn new(settings: Pop3Settings) -> Self {
+        Self {
+            settings,
+            min_poll: None,
+            refusal: None,
+            incomplete: false,
+        }
+    }
 }
 
 /// Prepares the worker's driver. A POP3 connection locks a snapshot of the
 /// maildrop, so it is opened for the next operation rather than kept idle.
 pub(super) fn connect(_ctx: &Ctx<'_>, settings: &Pop3Settings) -> Result<Box<dyn Driver>, Error> {
-    Ok(Box::new(PopDriver {
-        settings: settings.clone(),
-        login_delay: None,
-    }))
+    Ok(Box::new(PopDriver::new(settings.clone())))
 }
 
 /// See [`super::validate`].
@@ -58,6 +68,16 @@ pub(super) fn verify(
 ) -> Result<(), Error> {
     let secret = credentials::resolve(shared, account, &settings.auth, supplied)?;
     log_in(shared, settings, secret.credential())?.quit()?;
+    // The server has taken these credentials: doubts about earlier ones say
+    // nothing about them.
+    let mut storage = shared.lock()?;
+    for row in storage.mailboxes(Some(account))? {
+        if let Some(mut history) = History::read(row.sync_state.as_deref())?
+            && history.refused_since.take().is_some()
+        {
+            storage.set_mailbox_sync_state(row.mailbox.id, Some(&history.sync_state()?))?;
+        }
+    }
     Ok(())
 }
 
@@ -89,12 +109,16 @@ impl Driver for PopDriver {
         if between(self).is_break() || ctx.signals.is_stopped() {
             return Ok(());
         }
-        let tx = Transaction::open(ctx, &self.settings)?;
-        self.login_delay = tx.session.features().login_delay;
+        let tx = Transaction::open(ctx, &self.settings, &mut self.incomplete)?;
+        self.min_poll = min_poll(ctx, tx.session.features().login_delay)?;
         match tx.round(ctx, inbox, between) {
+            Ok(refusal) => {
+                self.refusal = refusal;
+                Ok(())
+            }
             // New settings end the round just as `between` does.
             Err(Error::SyncStopped) => Ok(()),
-            outcome => outcome,
+            Err(error) => Err(error),
         }
     }
 
@@ -103,7 +127,15 @@ impl Driver for PopDriver {
     }
 
     fn min_poll_interval(&self) -> Option<Duration> {
-        self.login_delay
+        self.min_poll
+    }
+
+    fn take_incomplete(&mut self) -> bool {
+        std::mem::take(&mut self.incomplete)
+    }
+
+    fn take_refusal(&mut self) -> Option<RemoteError> {
+        self.refusal.take()
     }
 
     fn hang_up(&mut self) {
@@ -119,8 +151,8 @@ impl Serve for PopDriver {
         if let Some(reply) = download::local_reply(ctx, request)? {
             return Ok(reply);
         }
-        let mut tx = Transaction::open(ctx, &self.settings)?;
-        self.login_delay = tx.session.features().login_delay;
+        let mut tx = Transaction::open(ctx, &self.settings, &mut self.incomplete)?;
+        self.min_poll = min_poll(ctx, tx.session.features().login_delay)?;
         let reply = tx.answer(ctx, request)?;
         tx.finish(ctx, &mut |_| ControlFlow::Continue(()))?;
         Ok(reply)
@@ -131,8 +163,10 @@ impl Serve for PopDriver {
 struct Transaction<'a> {
     session: Box<dyn PopSession>,
     signals: &'a Signals,
-    /// What happens to downloaded messages on the server, after what the
-    /// server itself announced.
+    /// The driver's [`incomplete`](PopDriver::incomplete).
+    incomplete: &'a mut bool,
+    /// What happens to downloaded messages on the server: what the person
+    /// chose, whatever the server announces with `EXPIRE`.
     retention: Pop3Retention,
     prefix: String,
     entries: Option<Vec<PopEntry>>,
@@ -142,23 +176,82 @@ struct Transaction<'a> {
     downloaded: HashMap<String, i64>,
 }
 
-/// The policy the engine carries out on a server that announced `expire`.
-/// `EXPIRE 0` (RFC 2449) is a server that does not keep a message once it
-/// was retrieved: whatever the person chose, the message is gone from the
-/// server after the download. Other `EXPIRE` values, and `NEVER`, change
-/// nothing: the server deleting a message sooner than the policy asks for
-/// is seen as the message leaving the maildrop.
-fn effective_retention(chosen: Pop3Retention, expire: Option<PopExpire>) -> Pop3Retention {
-    match expire {
-        Some(PopExpire::Days(0)) => Pop3Retention::DeleteAfterDownload,
-        _ => chosen,
-    }
-}
-
 const DAY: i64 = 24 * 60 * 60;
 
+/// How long sign-ins may be refused in words that leave the password in
+/// doubt (in seconds) before a refusal is taken to be about it after all.
+const DOUBT: i64 = 2 * 60 * 60;
+
+/// Two such refusals further apart than this (in seconds) are not one
+/// stretch of them: the app was closed or offline, and nothing was tried.
+const DOUBT_PAUSE: i64 = 60 * 60;
+
+/// The least time between two polls of a server that announced
+/// `login_delay`. Without one, and without an interval the person chose, the
+/// inbox is not checked between full rounds: each check is a sign-in of its
+/// own, and a full round reads nothing more.
+fn min_poll(ctx: &Ctx<'_>, login_delay: Option<Duration>) -> Result<Option<Duration>, Error> {
+    if login_delay.is_some() {
+        return Ok(login_delay);
+    }
+    let chosen = ctx
+        .lock()?
+        .account(ctx.account)?
+        .and_then(|row| row.sync_interval_secs);
+    Ok(chosen.is_none().then_some(ctx.shared.options.poll_interval))
+}
+
+/// What a failed sign-in to the maildrop named `prefix` means. A refusal
+/// with a wait may not be about the password (see
+/// [`PopConnector::connect`](crate::PopConnector::connect)): an account that
+/// has synced before tries again after that wait, until such refusals have
+/// gone on for [`DOUBT`]. One that never has is told its login was refused.
+fn sign_in_failed(ctx: &Ctx<'_>, prefix: &str, error: Error) -> Result<Error, Error> {
+    let mut refusal = match error {
+        Error::Remote(refusal)
+            if refusal.kind == RemoteErrorKind::Rejected && refusal.retry_after.is_some() =>
+        {
+            refusal
+        }
+        error => return Ok(error),
+    };
+    let stored = {
+        let storage = ctx.lock()?;
+        storage
+            .mailboxes(Some(ctx.account))?
+            .into_iter()
+            .find(|row| !row.local && row.remote == download::INBOX)
+            .and_then(|row| Some((row.mailbox.id, row.sync_state?)))
+    };
+    let Some((inbox, state)) = stored else {
+        return Ok(refusal.into());
+    };
+    let Some(mut history) =
+        History::read(Some(&state))?.filter(|history| history.maildrop == prefix)
+    else {
+        return Ok(refusal.into());
+    };
+    let now = ctx.shared.clock.now();
+    let goes_on = history
+        .refused_at
+        .is_some_and(|at| now.saturating_sub(at) <= DOUBT_PAUSE);
+    let since = history.refused_since.filter(|_| goes_on).unwrap_or(now);
+    history.refused_since = Some(since);
+    history.refused_at = Some(now);
+    history.save(ctx, inbox)?;
+    if now.saturating_sub(since) >= DOUBT {
+        return Ok(refusal.into());
+    }
+    refusal.kind = RemoteErrorKind::Unreachable;
+    Ok(refusal.into())
+}
+
 impl<'a> Transaction<'a> {
-    fn open(ctx: &Ctx<'a>, settings: &Pop3Settings) -> Result<Self, Error> {
+    fn open(
+        ctx: &Ctx<'a>,
+        settings: &Pop3Settings,
+        incomplete: &'a mut bool,
+    ) -> Result<Self, Error> {
         let prefix = maildrop_prefix(settings);
         let downloaded = ctx
             .lock()?
@@ -172,16 +265,19 @@ impl<'a> Transaction<'a> {
                 Some((key, at))
             })
             .collect();
-        let (session, _) =
-            credentials::sign_in(ctx.shared, ctx.account, &settings.auth, |credential| {
+        let session =
+            match credentials::sign_in(ctx.shared, ctx.account, &settings.auth, |credential| {
                 log_in(ctx.shared, settings, credential)
-            })?;
+            }) {
+                Ok((session, _)) => session,
+                Err(error) => return Err(sign_in_failed(ctx, &prefix, error)?),
+            };
         ctx.signals.set_session_interrupt(session.interrupter());
-        let retention = effective_retention(settings.retention, session.features().expire);
         Ok(Self {
             session,
             signals: ctx.signals,
-            retention,
+            incomplete,
+            retention: settings.retention,
             prefix,
             entries: None,
             history: None,
@@ -194,19 +290,20 @@ impl<'a> Transaction<'a> {
         ctx: &Ctx<'_>,
         inbox: MailboxId,
         between: &mut Between<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<RemoteError>, Error> {
         if between(&mut self).is_break() || self.signals.is_stopped() {
-            return Ok(());
+            return Ok(None);
         }
-        let ControlFlow::Continue(refusal) = self.download(ctx, inbox, between)? else {
-            return Ok(());
+        let refusal = match self.download(ctx, inbox, between)? {
+            ControlFlow::Continue(refusal) => refusal,
+            ControlFlow::Break(refusal) => return Ok(refusal),
         };
         // A queued stop or reconfiguration must be seen before DELE.
         if between(&mut self).is_break() || self.signals.is_stopped() {
-            return Ok(());
+            return Ok(refusal);
         }
         self.finish(ctx, between)?;
-        refusal.map_or(Ok(()), Err)
+        Ok(refusal)
     }
 
     fn listing(&mut self) -> Result<&[PopEntry], Error> {
@@ -220,19 +317,33 @@ impl<'a> Transaction<'a> {
         if self.signals.is_stopped() {
             return Ok(());
         }
+        // This is the turn of what was to be deleted, whatever comes of it.
+        if let Some((inbox, history)) = &mut self.history
+            && std::mem::take(&mut history.unsettled)
+        {
+            history.save(ctx, *inbox)?;
+        }
         let forget = if let Some(entries) = &self.entries {
-            let present: HashSet<&str> = entries.iter().map(|entry| entry.uid.as_str()).collect();
-            if let Some((inbox, history)) = &mut self.history {
-                history.prune(ctx, *inbox, &present, &self.downloaded)?;
+            let mut forget: Vec<String> = Vec::new();
+            // A listing that left a message out does not say which stored
+            // ids are gone: forgetting one would download its message again,
+            // or announce it as new.
+            if !self.session.listing_is_partial() {
+                let present: HashSet<&str> =
+                    entries.iter().map(|entry| entry.uid.as_str()).collect();
+                if let Some((inbox, history)) = &mut self.history {
+                    history.prune(ctx, *inbox, &present, &self.downloaded)?;
+                }
+                // Messages the server no longer lists are done with,
+                // whatever the policy, and do not depend on the outcome of
+                // QUIT.
+                forget = self
+                    .downloaded
+                    .keys()
+                    .filter(|uid| !present.contains(uid.as_str()))
+                    .map(|uid| self.key(uid))
+                    .collect();
             }
-            // Messages the server no longer lists are done with, whatever
-            // the policy, and do not depend on the outcome of QUIT.
-            let mut forget: Vec<String> = self
-                .downloaded
-                .keys()
-                .filter(|uid| !present.contains(uid.as_str()))
-                .map(|uid| self.key(uid))
-                .collect();
             if !forget.is_empty() {
                 ctx.lock()?.forget_downloaded(ctx.account, &forget)?;
                 forget.clear();

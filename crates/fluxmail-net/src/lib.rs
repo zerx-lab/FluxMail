@@ -44,7 +44,9 @@ pub use proxy::{Proxy, ProxyCredentials, ProxyKind};
 pub use scope::Scope;
 pub use status::{Status, crl_status, crl_urls, ocsp_request, ocsp_status, ocsp_urls};
 pub use system::{ProxyTraffic, SystemProxy, SystemProxyProblem, SystemProxySource};
-pub use tls::{ClientIdentity, TlsConfig, UntrustedCertificate, untrusted, untrusted_in};
+pub use tls::{
+    ClientIdentity, TlsConfig, UntrustedCertificate, incompatible, untrusted, untrusted_in,
+};
 
 /// Failure to open, configure or encrypt a connection.
 #[derive(Debug, Error)]

@@ -981,6 +981,14 @@ impl Storage for SqliteStorage {
             .run(move |db| messages::fill_attachment_flags(db, &changes))
     }
 
+    fn fill_details(
+        &mut self,
+        read: &[(MessageId, NewMessage)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let read = read.to_vec();
+        self.worker.run(move |db| messages::fill_details(db, &read))
+    }
+
     fn set_follow_ups(
         &mut self,
         changes: &[(MessageId, Option<fluxmail_proto::FollowUp>)],

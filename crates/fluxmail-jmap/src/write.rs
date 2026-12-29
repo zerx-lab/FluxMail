@@ -16,9 +16,7 @@ use crate::api::{
     unsent, unsettled, unsupported,
 };
 use crate::client::{JmapSession, SubmitContext};
-use crate::email::{
-    DRAFT, IdentityDoc, MailboxDoc, format_utc, keyword_object, keyword_patch, role_name,
-};
+use crate::email::{DRAFT, IdentityDoc, format_utc, keyword_object, keyword_patch, role_name};
 use crate::filter::sort;
 use crate::session::expand;
 
@@ -228,10 +226,16 @@ impl JmapSession {
         };
         let account = self.account();
         let mut batch = Batch::new();
+        let mut mailbox = json!({ "name": name, "parentId": parent });
+        // A server that counts `role` among the server-set properties, as
+        // Apache James does, refuses a create that has the key at all.
+        if let (Some(role), Some(map)) = (named, mailbox.as_object_mut()) {
+            map.insert("role".to_owned(), role.into());
+        }
         let call = batch.call(
             "Mailbox/set",
             &account,
-            json!({ "create": { MESSAGE: { "name": name, "parentId": parent, "role": named } } }),
+            single("create", single(MESSAGE, mailbox)),
         );
         let reply = self.run(&batch)?;
         let set: SetResult = reply.require(&call)?;
@@ -818,9 +822,8 @@ impl JmapSession {
         );
         let reply = self.run(&batch)?;
         let identities: GetResult<IdentityDoc> = reply.require(&identities)?;
-        let mailboxes: GetResult<MailboxDoc> = reply.require(&mailboxes)?;
+        let (_, mailboxes) = self.every_mailbox(&reply, &mailboxes, &["id", "role"])?;
         let drafts = mailboxes
-            .list
             .into_iter()
             .find(|mailbox| {
                 mailbox

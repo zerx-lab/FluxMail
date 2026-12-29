@@ -330,6 +330,9 @@ pub(crate) struct QueryResult {
     pub(crate) query_state: String,
     #[serde(default)]
     pub(crate) can_calculate_changes: bool,
+    /// Where in the whole result the first of `ids` is.
+    #[serde(default)]
+    pub(crate) position: Option<u64>,
     /// Set when the server applied a smaller limit than asked for.
     #[serde(default)]
     pub(crate) limit: Option<u64>,

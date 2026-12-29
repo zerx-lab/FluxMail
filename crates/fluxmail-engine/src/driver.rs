@@ -503,6 +503,16 @@ impl Job {
     }
 }
 
+/// See [`Driver::unsynced`].
+pub(crate) struct Unsynced {
+    /// The listing of the folders is among it.
+    pub listing: bool,
+    pub mailboxes: Vec<MailboxId>,
+    /// Whether the last round failed at any of this, rather than leave it
+    /// untried.
+    pub tried: bool,
+}
+
 /// Something that answers [`Request`]s over a live connection.
 pub(crate) trait Serve {
     /// Answers `request`, keeping and announcing what it downloaded. A
@@ -573,6 +583,12 @@ pub(crate) trait Driver: Serve + Send {
     /// the round completed all the same: everything else is in step, so the
     /// worker goes on as after any success and only shows the refusal.
     fn take_refusal(&mut self) -> Option<RemoteError> {
+        None
+    }
+
+    /// What the rounds could not sync because the server failed at it or put
+    /// it off; the worker tries that again before the next regular round.
+    fn unsynced(&self) -> Option<Unsynced> {
         None
     }
 

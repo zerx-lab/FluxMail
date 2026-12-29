@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_engine::{Credential, Login, RemoteErrorKind, StoreConnector};
 use fluxmail_net::Network;
-use fluxmail_proto::{QuotaResource, SearchCriteria};
+use fluxmail_proto::{MessageFlags, QuotaResource, SearchCriteria};
 
 use super::fake::{Fake, USER};
 use super::{connect, inbox, login, refused, seed};
@@ -14,6 +14,43 @@ use crate::JmapConnector;
 
 fn basic() -> String {
     format!("Basic {}", STANDARD.encode(format!("{USER}:hunter2")))
+}
+
+#[test]
+fn urls_without_a_host_are_taken_from_where_the_session_was_found() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 1);
+    fake.with(|model| {
+        model.config.relative_urls = true;
+        model.config.auth = Some(basic());
+    });
+    // Through the well-known redirect.
+    let mut session = JmapConnector::plain_http()
+        .connect(fake.base(), &login())
+        .unwrap();
+    session.folders().unwrap();
+    assert!(session.fetch_raw(&ids[0]).unwrap().is_some());
+    session
+        .append(
+            &inbox(&fake),
+            b"Subject: x\r\n\r\nx",
+            MessageFlags::default(),
+            None,
+        )
+        .unwrap();
+    session.wait(Duration::from_millis(60)).unwrap();
+    let paths: Vec<String> = fake.requests().into_iter().map(|r| r.path).collect();
+    for path in [
+        "/jmap/api",
+        "/jmap/upload/",
+        "/jmap/download/",
+        "/jmap/events",
+    ] {
+        assert!(
+            paths.iter().any(|p| p.starts_with(path)),
+            "{path}: {paths:?}"
+        );
+    }
 }
 
 #[test]

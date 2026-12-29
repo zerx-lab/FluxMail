@@ -33,6 +33,25 @@ struct Listing {
     backfill: Backfill,
 }
 
+/// Where a page of a listing starts.
+enum Cursor {
+    /// At the newest email.
+    Newest,
+    /// Right after an email (`anchor`).
+    After { id: String, received: Option<i64> },
+    /// For a server without `anchor`, and for an anchor that left the
+    /// folder: among the emails received no later than email `id` was, from
+    /// `position` on.
+    Until {
+        id: String,
+        received: i64,
+        position: usize,
+        /// Email `id` may still be in the folder: what comes down to it was
+        /// listed before.
+        sought: bool,
+    },
+}
+
 /// What a folder's query returned to track the folder from there on.
 #[derive(Default)]
 struct Baseline {
@@ -68,13 +87,13 @@ fn usize_of(value: u32) -> usize {
 }
 
 impl JmapSession {
-    /// The newest `limit` emails matching `filter` (older than `anchor`
-    /// when given), with their listing properties, newest first. `limit`
-    /// is paged by the server's limits: one request when it fits.
+    /// The newest `limit` emails matching `filter` from `cursor` on, with
+    /// their listing properties, newest first. `limit` is paged by the
+    /// server's limits: one request when it fits.
     fn list(
         &mut self,
         filter: &Value,
-        anchor: Option<&str>,
+        mut cursor: Cursor,
         limit: usize,
         want_state: bool,
     ) -> Result<Listing, ListError> {
@@ -90,10 +109,37 @@ impl JmapSession {
             can_calculate_changes: false,
             backfill: Backfill::End,
         };
-        let mut anchor = anchor.map(str::to_owned);
+        // The emails of a sought email's second, which may precede it.
+        let mut ties: Vec<EmailDoc> = Vec::new();
         let mut first = true;
         while listing.items.len() < limit {
+            if let Cursor::After { id, received } = &cursor
+                && self.anchor_refused
+            {
+                let (id, received) = (id.clone(), *received);
+                cursor = self.until(&id, received, true)?;
+            }
             let remaining = limit - listing.items.len();
+            let (args, asked) = match &cursor {
+                Cursor::Newest => (query_args(filter, None, remaining), remaining),
+                Cursor::After { id, .. } => (query_args(filter, Some(id), remaining), remaining),
+                Cursor::Until {
+                    received,
+                    position,
+                    sought,
+                    ..
+                } => {
+                    // Room for the sought email itself.
+                    let asked = remaining.saturating_add(usize::from(*sought));
+                    let mut args = query_args(&no_later_than(filter, *received), None, asked);
+                    if let Some(map) = args.as_object_mut()
+                        && *position > 0
+                    {
+                        map.insert("position".to_owned(), Value::from(*position));
+                    }
+                    (args, asked)
+                }
+            };
             let mut batch = Batch::new();
             // The email state is read before the query: a change that lands
             // in between shows up in both, never in neither.
@@ -115,13 +161,9 @@ impl JmapSession {
             } else {
                 state_call
             };
-            let query = batch.call(
-                "Email/query",
-                &account,
-                query_args(filter, anchor.as_deref(), remaining),
-            );
+            let query = batch.call("Email/query", &account, args);
             // Few enough ids and room for one more call in the same request.
-            let inline = (remaining <= chunk && batch.len() < max_calls).then(|| {
+            let inline = (asked <= chunk && batch.len() < max_calls).then(|| {
                 batch.call(
                     "Email/get",
                     &account,
@@ -135,7 +177,14 @@ impl JmapSession {
             let page: QueryResult = match reply.get(&query) {
                 Ok(page) => page,
                 Err(error) if error.is("anchorNotFound") => return Err(ListError::AnchorNotFound),
-                Err(error) => return Err(error.into_remote("Email/query").into()),
+                Err(error) => {
+                    if matches!(cursor, Cursor::After { .. })
+                        && self.refuses_anchor(&error, filter)?
+                    {
+                        continue;
+                    }
+                    return Err(error.into_remote("Email/query").into());
+                }
             };
             if let Some(call) = &state_call {
                 let got: GetResult<serde::de::IgnoredAny> = reply.require(call)?;
@@ -152,37 +201,100 @@ impl JmapSession {
                 }
                 None => self.fetch_docs(&page.ids)?,
             };
-            let is_last = page.is_last(remaining);
-            let docs = in_order(docs, &page.ids);
-            // Anchor on the last email still present if the tail of the query
-            // page was deleted before its Email/get ran.
-            let boundary = docs
-                .last()
-                .map(|doc| Backfill::After {
-                    id: doc.id.clone(),
-                    received: doc.received(),
-                })
-                .or_else(|| {
-                    page.ids.last().map(|id| Backfill::After {
-                        id: id.clone(),
-                        received: None,
-                    })
-                });
-            if let Some(Backfill::After { id, .. }) = &boundary {
-                anchor = Some(id.clone());
+            first = false;
+            let is_last = page.is_last(asked);
+            let mut docs = in_order(docs, &page.ids);
+            if let Cursor::Until {
+                id,
+                received,
+                position,
+                sought,
+            } = &mut cursor
+            {
+                *position = position.saturating_add(page.ids.len());
+                if *sought {
+                    if let Some(at) = docs.iter().position(|doc| doc.id == *id) {
+                        docs.drain(..=at);
+                        ties.clear();
+                    } else if !is_last
+                        && docs
+                            .iter()
+                            .all(|doc| doc.received().is_none_or(|at| at >= *received))
+                    {
+                        ties.append(&mut docs);
+                        continue;
+                    } else {
+                        // It left the folder: its second is listed again
+                        // rather than an email of it skipped.
+                        docs.splice(0..0, ties.drain(..));
+                    }
+                    *sought = false;
+                }
             }
+            // Anchor on the last email still present if the tail of the query
+            // page was deleted before its Email/get ran. A page by date with
+            // nothing new goes on by position.
+            let boundary = match docs.last() {
+                Some(doc) => Some((doc.id.clone(), doc.received())),
+                None if matches!(cursor, Cursor::Until { .. }) => None,
+                None => page.ids.last().map(|id| (id.clone(), None)),
+            };
             listing.items.extend(self.absorb(docs));
             // Judged by the query's ids: some may have disappeared since.
             if is_last {
                 listing.backfill = Backfill::End;
                 break;
             }
-            if let Some(boundary) = boundary {
-                listing.backfill = boundary;
+            if let Some((id, received)) = boundary {
+                listing.backfill = Backfill::After {
+                    id: id.clone(),
+                    received,
+                };
+                cursor = Cursor::After { id, received };
             }
-            first = false;
         }
         Ok(listing)
+    }
+
+    /// The cursor that goes on after email `id` by the second it was received
+    /// in, `received` when known.
+    fn until(
+        &mut self,
+        id: &str,
+        received: Option<i64>,
+        sought: bool,
+    ) -> Result<Cursor, RemoteError> {
+        let received = match received {
+            Some(received) => Some(received),
+            None => self.received_at(id)?,
+        };
+        let Some(received) = received else {
+            return Err(protocol(format!(
+                "message {id} is gone, so what is older than it is unknown"
+            )));
+        };
+        Ok(Cursor::Until {
+            id: id.to_owned(),
+            received,
+            position: 0,
+            sought,
+        })
+    }
+
+    /// Whether `error`, the answer to a query of `filter` with an `anchor`,
+    /// refuses the anchor as such, as Apache James does with
+    /// `invalidArguments`: the same query without one then goes through.
+    /// Remembered for the session.
+    fn refuses_anchor(&mut self, error: &CallError, filter: &Value) -> Result<bool, RemoteError> {
+        if !error.is("invalidArguments") {
+            return Ok(false);
+        }
+        let account = self.account();
+        let mut batch = Batch::new();
+        let probe = batch.call("Email/query", &account, query_args(filter, None, 1));
+        let reply = self.run(&batch)?;
+        self.anchor_refused = reply.get::<QueryResult>(&probe).is_ok();
+        Ok(self.anchor_refused)
     }
 
     /// What changed in `folder` since `state`; the newest `limit` messages
@@ -207,7 +319,7 @@ impl JmapSession {
     fn fresh(&mut self, folder: &str, limit: u32, reset: bool) -> Result<Delta, RemoteError> {
         let filter = email_filter(Some(folder), &SearchCriteria::default());
         let listing = self
-            .list(&filter, None, usize_of(limit), true)
+            .list(&filter, Cursor::Newest, usize_of(limit), true)
             .map_err(|error| error.into_remote("the anchor of a fresh listing is gone"))?;
         let email = listing
             .email_state
@@ -230,11 +342,9 @@ impl JmapSession {
         };
         Ok(Delta {
             upserted: listing.items,
-            arrived: Vec::new(),
-            removed: Vec::new(),
             state: state.encode(),
-            more: false,
             reset,
+            ..Delta::default()
         })
     }
 
@@ -250,7 +360,9 @@ impl JmapSession {
         let mut ids: Vec<String> = Vec::new();
         let whole = loop {
             let remaining = Members::BASELINE.saturating_sub(ids.len());
-            if remaining == 0 {
+            // Without `anchor` only the newest page is read: the floor stands
+            // for the rest.
+            if remaining == 0 || (self.anchor_refused && !ids.is_empty()) {
                 break false;
             }
             let mut batch = Batch::new();
@@ -270,7 +382,12 @@ impl JmapSession {
                         members: None,
                     });
                 }
-                Err(error) => return Err(error.into_remote("Email/query")),
+                Err(error) => {
+                    if !ids.is_empty() && self.refuses_anchor(&error, filter)? {
+                        break false;
+                    }
+                    return Err(error.into_remote("Email/query"));
+                }
             };
             let is_last = page.is_last(remaining);
             if ids.is_empty() && page.can_calculate_changes && self.asks_query_changes() {
@@ -475,7 +592,7 @@ impl JmapSession {
             removed,
             state: state.encode(),
             more: changed.has_more_changes,
-            reset: false,
+            ..Delta::default()
         }))
     }
 
@@ -509,26 +626,18 @@ impl JmapSession {
         };
         let filter = email_filter(Some(folder), &SearchCriteria::default());
         let limit = usize_of(count);
-        let listing = match self.list(&filter, Some(oldest), limit, false) {
+        let after = Cursor::After {
+            id: oldest.to_owned(),
+            received,
+        };
+        let listing = match self.list(&filter, after, limit, false) {
             Ok(listing) => listing,
             Err(ListError::Remote(error)) => return Err(error),
             Err(ListError::AnchorNotFound) => {
                 // The anchor left the folder. Revisit its arrival second,
                 // including ties, rather than skipping potentially unseen ids.
-                let received = match received {
-                    Some(received) => Some(received),
-                    None => self.received_at(oldest)?,
-                };
-                let Some(received) = received else {
-                    return Err(protocol(format!(
-                        "message {oldest} is gone, so what is older than it is unknown"
-                    )));
-                };
-                let filter = json!({
-                    "operator": "AND",
-                    "conditions": [filter, { "before": format_utc(received.saturating_add(1)) }],
-                });
-                self.list(&filter, None, limit, false).map_err(|error| {
+                let from = self.until(oldest, received, false)?;
+                self.list(&filter, from, limit, false).map_err(|error| {
                     error.into_remote("the server lost an anchor it was not given")
                 })?
             }
@@ -650,7 +759,7 @@ impl JmapSession {
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         let filter = self.search_filter(folder, criteria)?;
         let listing = self
-            .list(&filter, None, usize_of(limit), false)
+            .list(&filter, Cursor::Newest, usize_of(limit), false)
             .map_err(|error| error.into_remote("the server lost an anchor it was not given"))?;
         Ok(listing.items)
     }
@@ -703,6 +812,7 @@ impl JmapSession {
         if items.is_empty() {
             return Ok(ArchivePage::default());
         }
+        let oldest = ArchivePage::oldest_of(items.iter().filter_map(|item| item.received));
         let account = self.account();
         let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
         let mut batch = Batch::new();
@@ -729,7 +839,11 @@ impl JmapSession {
                 Some(ArchivedFiles::of(item, files))
             })
             .collect();
-        Ok(ArchivePage { messages, more })
+        Ok(ArchivePage {
+            messages,
+            more,
+            oldest,
+        })
     }
 
     /// The ids of the unread emails of mailbox `folder` that arrived before
@@ -775,42 +889,49 @@ impl JmapSession {
         filter: &Value,
         sort: &Value,
     ) -> Result<Vec<String>, RemoteError> {
-        let asked = u64::try_from(QUERY_PAGE).unwrap_or(u64::MAX);
         let mut ids: Vec<String> = Vec::new();
         loop {
-            let mut batch = Batch::new();
-            let call = batch.call(
-                method,
-                account,
-                json!({
-                    "filter": filter,
-                    "sort": sort,
-                    "position": ids.len(),
-                    "limit": QUERY_PAGE,
-                    "calculateTotal": false,
-                }),
-            );
-            let reply = self.run(&batch)?;
-            let page: QueryResult = reply.get(&call).map_err(|error| {
-                let lacking = error.is("unsupportedFilter") || error.is("unknownMethod");
-                let error = error.into_remote(method);
-                if lacking {
-                    unsupported(error.message)
-                } else {
-                    error
-                }
-            })?;
-            let returned = page.ids.len();
+            let page = self.query_page(method, account, filter, sort, ids.len())?;
+            let last = page.is_last(QUERY_PAGE);
             ids.extend(page.ids);
-            // A page as long as asked, or as long as the server's cap, may
-            // be followed by more.
-            let capped = page
-                .limit
-                .is_some_and(|cap| cap < asked && usize::try_from(cap) == Ok(returned));
-            if returned == 0 || !(capped || returned >= QUERY_PAGE) {
+            if last {
                 return Ok(ids);
             }
         }
+    }
+
+    /// Up to [`QUERY_PAGE`] results of the query `method`, from `position`
+    /// on; errors as [`query_all`](Self::query_all) reports them.
+    pub(crate) fn query_page(
+        &mut self,
+        method: &'static str,
+        account: &str,
+        filter: &Value,
+        sort: &Value,
+        position: usize,
+    ) -> Result<QueryResult, RemoteError> {
+        let mut batch = Batch::new();
+        let call = batch.call(
+            method,
+            account,
+            json!({
+                "filter": filter,
+                "sort": sort,
+                "position": position,
+                "limit": QUERY_PAGE,
+                "calculateTotal": false,
+            }),
+        );
+        let reply = self.run(&batch)?;
+        reply.get(&call).map_err(|error| {
+            let lacking = error.is("unsupportedFilter") || error.is("unknownMethod");
+            let error = error.into_remote(method);
+            if lacking {
+                unsupported(error.message)
+            } else {
+                error
+            }
+        })
     }
 
     /// The raw message `id`; `None` when it is gone.
@@ -999,8 +1120,18 @@ fn query_args(filter: &Value, anchor: Option<&str>, limit: usize) -> Value {
     args
 }
 
+/// `filter` narrowed to the emails received up to the second `received`.
+fn no_later_than(filter: &Value, received: i64) -> Value {
+    let before = json!({ "before": format_utc(received.saturating_add(1)) });
+    if filter.is_null() {
+        before
+    } else {
+        json!({ "operator": "AND", "conditions": [filter, before] })
+    }
+}
+
 /// How many ids one page of a whole listing asks for.
-const QUERY_PAGE: usize = 500;
+pub(crate) const QUERY_PAGE: usize = 500;
 
 /// `docs` in the order of `ids`, without ids that have no email.
 fn in_order(docs: Vec<EmailDoc>, ids: &[String]) -> Vec<EmailDoc> {

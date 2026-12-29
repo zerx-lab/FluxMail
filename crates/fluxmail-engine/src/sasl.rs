@@ -62,6 +62,16 @@ impl Mechanism {
             Self::Login => "LOGIN",
         }
     }
+
+    /// Whether a refusal of this mechanism leaves open that the password is
+    /// right, so that sending it as it is gets one try. SCRAM and `NTLM`
+    /// need the server to hold a secret of its own, and a server that hands
+    /// passwords to another service (Cyrus `saslauthd`) may offer them
+    /// without being able to check any. Never where that would expose the
+    /// password.
+    pub const fn password_may_still_be_right(self, protection: Protection) -> bool {
+        protection.encrypted && !matches!(self, Self::CramMd5 | Self::Plain | Self::Login)
+    }
 }
 
 /// What a connection allows when a mechanism is picked.
@@ -122,6 +132,15 @@ pub fn password_mechanisms(
         .copied()
         .filter(|mechanism| offered(mechanism.name()))
         .collect()
+}
+
+/// The mechanism that sends the password itself, among those `offered` says
+/// the server has: `PLAIN`, else `LOGIN`. For the one more try
+/// [`Mechanism::password_may_still_be_right`] allows.
+pub fn plain_password_mechanism(offered: impl Fn(&str) -> bool) -> Option<Mechanism> {
+    [Mechanism::Plain, Mechanism::Login]
+        .into_iter()
+        .find(|mechanism| offered(mechanism.name()))
 }
 
 /// Why a SASL exchange cannot go on.

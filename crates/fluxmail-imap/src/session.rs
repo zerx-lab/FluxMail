@@ -19,8 +19,10 @@ use fluxmail_proto::{
 
 use crate::client::{Answer, Client, IdleStart};
 use crate::command::{self, Command, expand, pairs, quote, top_uids, uid_sets};
-use crate::error::{needs_mailbox, no_connection, protocol, unsupported};
-use crate::response::{self, Code, Response, Status};
+use crate::error::{
+    may_blame_a_message, needs_mailbox, no_connection, protocol, refusal, unsupported,
+};
+use crate::response::{self, Code, Completion, Response, Status};
 use crate::search::Return;
 use crate::transport::Link;
 use crate::url::{self, Origin};
@@ -80,6 +82,15 @@ pub(crate) struct ImapSession {
     /// Whether the server states APPENDLIMIT mailbox by mailbox (RFC 7889,
     /// the capability without a number): `STATUS (APPENDLIMIT)` tells it.
     append_limit_per_mailbox: bool,
+    /// The most messages the server processes in one command
+    /// (`MESSAGELIMIT`, RFC 9738).
+    message_limit: Option<usize>,
+    /// The server refused `LSUB` on this connection, which is not sent
+    /// again.
+    lsub_refused: bool,
+    /// The server refused to search by uid on this connection: the uids
+    /// are fetched instead.
+    search_by_fetch: bool,
     /// What `STATUS (APPENDLIMIT)` said of each mailbox asked about.
     append_limits: HashMap<String, Option<u64>>,
     /// The prefixes of the other-users and shared namespaces (RFC 2342):
@@ -134,6 +145,9 @@ impl ImapSession {
             changed: Vec::new(),
             folders_changed: false,
             append_limit_per_mailbox: false,
+            message_limit: None,
+            lsub_refused: false,
+            search_by_fetch: false,
             append_limits: HashMap::new(),
             foreign: None,
             origin: None,
@@ -170,6 +184,10 @@ impl ImapSession {
         };
         self.features = capabilities.features();
         self.append_limit_per_mailbox = capabilities.has("APPENDLIMIT");
+        self.message_limit = capabilities
+            .number("MESSAGELIMIT")
+            .and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| *limit > 0);
 
         if capabilities.has("COMPRESS=DEFLATE") {
             let answer = self.exchange(&Command::new("COMPRESS DEFLATE"))?;
@@ -459,43 +477,200 @@ so mailbox names cannot be exchanged with it",
                 _ => {}
             }
         }
-        found.sort_unstable_by_key(|range| *range.start());
-        let mut merged: Vec<RangeInclusive<Uid>> = Vec::with_capacity(found.len());
-        for range in found {
-            match merged.last_mut() {
-                Some(last) if *range.start() <= last.end().saturating_add(1) => {
-                    let end = *last.end().max(range.end());
-                    *last = *last.start()..=end;
-                }
-                _ => merged.push(range),
-            }
-        }
-        merged
+        merged(found)
     }
 
-    /// `UID SEARCH` of the uids in `uids`, compact when the server can. A
+    /// Whether the server refused a command for the number of messages it
+    /// names, under its message limit.
+    fn over_limit(&self, completion: &Completion) -> bool {
+        self.message_limit.is_some()
+            && completion.status == Status::No
+            && match &completion.code {
+                Some(Code::MessageLimit(_)) => true,
+                Some(Code::Other(name)) => name == "LIMIT",
+                _ => false,
+            }
+    }
+
+    /// The lowest uid the server got to in `answers`, when it stopped there
+    /// at its message limit (RFC 9738). It works from the highest uid down
+    /// and names where it stopped, in the completion or in an untagged
+    /// status. One that only says that a limit was reached (`NO [LIMIT]`,
+    /// as Yahoo may) got to the lowest of the highest `limit` it answered,
+    /// when it answered that many: with fewer it stopped for another reason,
+    /// or refused the command whole, and where it got to is not known.
+    fn reached(&self, answers: &[Vec<u8>], completion: &Completion) -> Option<Uid> {
+        if let Some(Code::MessageLimit(Some(uid))) = completion.code {
+            return Some(uid);
+        }
+        // Only a status line starts `* O` or `* N`.
+        let named = answers
+            .iter()
+            .filter(|line| matches!(line.get(2), Some(b'O' | b'o' | b'N' | b'n')))
+            .find_map(|line| match response::parse(line)? {
+                Response::State(Completion {
+                    code: Some(Code::MessageLimit(uid)),
+                    ..
+                }) => uid,
+                _ => None,
+            });
+        if named.is_some() {
+            return named;
+        }
+        let limit = self.message_limit?;
+        if !self.over_limit(completion) {
+            return None;
+        }
+        let mut answered = Vec::new();
+        for line in answers {
+            match response::parse(line) {
+                Some(Response::Search(numbers)) => {
+                    answered.extend(numbers.into_iter().map(|uid| uid..=uid));
+                }
+                Some(Response::Esearch(data)) => answered.extend(data.all),
+                Some(Response::Fetch(fetch)) => {
+                    answered.extend(fetch.uid.map(|uid| uid..=uid));
+                }
+                _ => {}
+            }
+        }
+        let top = top_uids(&merged(answered), limit);
+        top.first().copied().filter(|_| top.len() == limit)
+    }
+
+    /// Sends `first`, a `UID FETCH` or `UID SEARCH` of uids from `floor`
+    /// on. Where the server stops part-way at its message limit, sends the
+    /// command `below` gives for the uids from `floor` to the highest one
+    /// left, until it got through or `enough` says the answers suffice.
+    /// Returns every untagged answer with the last completion, which is
+    /// `OK` when nothing wanted was left out.
+    fn exchange_paged<'a>(
+        &mut self,
+        first: &Command<'a>,
+        floor: Uid,
+        below: impl Fn(Uid) -> Command<'a>,
+        enough: impl Fn(&[Vec<u8>]) -> bool,
+    ) -> Result<Answer, RemoteError> {
+        let mut answer = self.exchange(first)?;
+        let mut page = 0;
+        let mut top = Uid::MAX;
+        while let Some(reached) = self.reached(
+            answer.untagged.get(page..).unwrap_or_default(),
+            &answer.completion,
+        ) {
+            if reached <= floor.max(1) || enough(&answer.untagged) {
+                answer.completion.status = Status::Ok;
+                break;
+            }
+            if reached > top {
+                return Err(self.failed(protocol(
+                    "the server's message limit stopped it above the uids it was asked for",
+                )));
+            }
+            top = reached - 1;
+            let next = self.exchange(&below(top))?;
+            page = answer.untagged.len();
+            answer.untagged.extend(next.untagged);
+            answer.completion = next.completion;
+        }
+        Ok(answer)
+    }
+
+    /// The answers of a `UID SEARCH`, paged under a message limit until
+    /// `wanted` uids are found or none are left: the uids below are asked
+    /// for with the key `UID` added to `search`.
+    fn search_paged(&mut self, search: &Command<'_>, wanted: usize) -> Result<Answer, RemoteError> {
+        let answer = self.exchange_paged(
+            search,
+            1,
+            |top| search.clone().arg(&format!("UID 1:{top}")),
+            |lines| {
+                wanted < usize::MAX
+                    && lines
+                        .iter()
+                        .map(|line| match response::parse(line) {
+                            Some(Response::Search(numbers)) => numbers.len(),
+                            Some(Response::Esearch(data)) => {
+                                data.all.iter().map(|range| range.clone().count()).sum()
+                            }
+                            _ => 0,
+                        })
+                        .sum::<usize>()
+                        >= wanted
+            },
+        )?;
+        answer.ok().map_err(|error| self.failed(error))
+    }
+
+    /// The uids the server has in `uids`, by `UID SEARCH`, compact when the
+    /// server can. A server that refuses to search by uid (Alibaba) is asked
+    /// to `FETCH` them instead, then and for the rest of the session. A
     /// range without an end is sent as `n:*`: QQ Mail refuses the largest
     /// uid as a number.
     fn search_range(
         &mut self,
         uids: &RangeInclusive<Uid>,
     ) -> Result<Vec<RangeInclusive<Uid>>, RemoteError> {
-        let mut command = Command::new("UID SEARCH");
-        if self.features.esearch {
-            command = command.arg("RETURN (ALL)");
-        }
-        let set = if *uids.end() == Uid::MAX {
-            format!("UID {}:*", uids.start())
-        } else {
-            format!("UID {}:{}", uids.start(), uids.end())
+        let (start, end) = (*uids.start(), *uids.end());
+        let set = |top: Uid| {
+            if top == Uid::MAX {
+                format!("{start}:*")
+            } else {
+                format!("{start}:{top}")
+            }
         };
-        let answer = self.exec(&command.arg(&set))?;
         // `n:*` names the newest message even when its uid is below `n`.
-        Ok(Self::ranges_of(&answer)
-            .into_iter()
-            .map(|found| *found.start().max(uids.start())..=*found.end().min(uids.end()))
-            .filter(|found| !found.is_empty())
-            .collect())
+        let clipped = |found: Vec<RangeInclusive<Uid>>| {
+            found
+                .into_iter()
+                .map(|found| *found.start().max(&start)..=*found.end().min(&end))
+                .filter(|found| !found.is_empty())
+                .collect()
+        };
+        if !self.search_by_fetch {
+            let esearch = self.features.esearch;
+            let search = |top: Uid| {
+                let mut command = Command::new("UID SEARCH");
+                if esearch {
+                    command = command.arg("RETURN (ALL)");
+                }
+                command.arg("UID").arg(&set(top))
+            };
+            let answer = self.exchange_paged(&search(end), start, search, |_| false)?;
+            match refusal(&answer.completion) {
+                None => return Ok(clipped(Self::ranges_of(&answer))),
+                Some(error) if error.kind == RemoteErrorKind::Protocol => {
+                    self.search_by_fetch = true;
+                }
+                Some(error) => return Err(self.failed(error)),
+            }
+        }
+        let fetch = |top: Uid| Command::new("UID FETCH").arg(&set(top)).arg("(UID)");
+        let answer = self.exchange_paged(&fetch(end), start, fetch, |_| false)?;
+        let answer = answer.ok().map_err(|error| self.failed(error))?;
+        let found = answer
+            .untagged
+            .iter()
+            .filter_map(|line| match response::parse(line) {
+                Some(Response::Fetch(fetch)) => fetch.uid.map(|uid| uid..=uid),
+                _ => None,
+            })
+            .collect();
+        Ok(clipped(merged(found)))
+    }
+
+    /// `uids` as the sets commands take, none naming more messages than the
+    /// server processes in one command.
+    fn sets(&self, uids: &[Uid]) -> Vec<String> {
+        match self.message_limit {
+            Some(limit) if uids.len() > limit => {
+                let mut sorted = uids.to_vec();
+                sorted.sort_unstable();
+                sorted.dedup();
+                sorted.chunks(limit).flat_map(uid_sets).collect()
+            }
+            _ => uid_sets(uids),
+        }
     }
 
     /// `COPYUID` of an answer: the code of an untagged `OK` (what `MOVE`
@@ -564,7 +739,7 @@ so mailbox names cannot be exchanged with it",
         if self.features.uidplus {
             return Ok(());
         }
-        let answer = self.exec(&Command::new("UID SEARCH").arg("DELETED"))?;
+        let answer = self.search_paged(&Command::new("UID SEARCH").arg("DELETED"), usize::MAX)?;
         let wanted: HashSet<Uid> = uids.iter().copied().collect();
         if expand(&Self::ranges_of(&answer))?
             .iter()
@@ -626,7 +801,8 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
                     .map(|label| quote(&self.server_name(label)))
                     .collect::<Result<Vec<_>, _>>()?
                     .join(" ");
-                let commands: Vec<Command<'_>> = uid_sets(&uids)
+                let commands: Vec<Command<'_>> = self
+                    .sets(&uids)
                     .iter()
                     .map(|set| {
                         Command::new("UID STORE")
@@ -716,7 +892,8 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
         let modifier = unchanged_since
             .map(|mod_seq| format!("(UNCHANGEDSINCE {mod_seq}) "))
             .unwrap_or_default();
-        let commands: Vec<Command<'_>> = uid_sets(uids)
+        let commands: Vec<Command<'_>> = self
+            .sets(uids)
             .iter()
             .map(|set| {
                 Command::new("UID STORE")
@@ -736,21 +913,111 @@ messages marked \\Deleted, which a plain EXPUNGE would remove too",
     /// The envelopes of the messages with these `uids` (at least one), one
     /// pipelined `UID FETCH` per set, uid ascending.
     fn envelopes_of(&mut self, uids: &[Uid]) -> Result<Vec<RemoteMessage>, RemoteError> {
+        let (mut messages, refused) = self.fetch_envelopes(uids)?;
+        if let Some(refused) = refused {
+            self.salvage(&mut messages, uids, refused)?;
+        }
+        messages.sort_unstable_by_key(|message| message.uid);
+        messages.dedup_by_key(|message| message.uid);
+        Ok(messages)
+    }
+
+    /// One pipelined `UID FETCH` of envelopes per set of `uids`: what
+    /// arrived, and the refusal of a `NO` that may blame one of the messages.
+    /// Any other refusal fails.
+    fn fetch_envelopes(
+        &mut self,
+        uids: &[Uid],
+    ) -> Result<(Vec<RemoteMessage>, Option<RemoteError>), RemoteError> {
         let items = message::envelope_items(self.features);
-        let commands: Vec<Command<'_>> = uid_sets(uids)
+        let commands: Vec<Command<'_>> = self
+            .sets(uids)
             .iter()
             .map(|set| Command::new("UID FETCH").arg(set).arg(&items))
             .collect();
         let mut messages = Vec::with_capacity(uids.len());
-        for answer in self.exec_all(&commands)? {
+        let mut refused = None;
+        for answer in self.exec_each(&commands)? {
             messages.extend(message::envelopes(
                 &answer,
                 Uid::MIN,
                 self.features.utf8_accept,
             ));
+            if let Some(error) = refusal(&answer.completion) {
+                if !may_blame_a_message(&answer.completion) {
+                    return Err(self.failed(error));
+                }
+                refused = Some(error);
+            }
         }
-        messages.sort_unstable_by_key(|message| message.uid);
-        Ok(messages)
+        Ok((messages, refused))
+    }
+
+    /// The server answered `NO` to a `FETCH` of the envelopes of `wanted`,
+    /// which one message it cannot read can cause (Gmail). Asks again for
+    /// those that did not arrive, splitting them until each one it cannot
+    /// give stands alone: that one is left out, as if unanswered. Fails with
+    /// `refused` when the server gives no envelope at all.
+    fn salvage(
+        &mut self,
+        messages: &mut Vec<RemoteMessage>,
+        wanted: &[Uid],
+        refused: RemoteError,
+    ) -> Result<(), RemoteError> {
+        if wanted.is_empty() && messages.is_empty() {
+            return Err(self.failed(refused));
+        }
+        let answered: HashSet<Uid> = messages.iter().map(|message| message.uid).collect();
+        let missing = wanted
+            .iter()
+            .copied()
+            .filter(|uid| !answered.contains(uid))
+            .collect();
+        let mut serves = !messages.is_empty();
+        let mut pending: Vec<Vec<Uid>> = vec![missing];
+        while let Some(mut batch) = pending.pop() {
+            if batch.is_empty() {
+                continue;
+            }
+            let (found, still_refused) = self.fetch_envelopes(&batch)?;
+            let arrived: HashSet<Uid> = found.iter().map(|message| message.uid).collect();
+            serves |= !arrived.is_empty();
+            let asked = batch.len();
+            batch.retain(|uid| !arrived.contains(uid));
+            messages.extend(found);
+            if still_refused.is_none() {
+                continue;
+            }
+            if batch.len() < asked {
+                pending.push(batch);
+            } else if batch.len() > 1 {
+                let rest = batch.split_off(batch.len() / 2);
+                pending.push(rest);
+                pending.push(batch);
+            } else if !serves {
+                serves = self.serves_another(wanted)?;
+                if !serves {
+                    return Err(self.failed(refused));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the server gives the envelope of a message outside `refused`:
+    /// its `NO` then blames messages, not the request.
+    fn serves_another(&mut self, refused: &[Uid]) -> Result<bool, RemoteError> {
+        let listed = self.search_range(&(1..=Uid::MAX))?;
+        let refused: HashSet<Uid> = refused.iter().copied().collect();
+        let other = listed
+            .iter()
+            .rev()
+            .flat_map(|range| range.clone().rev())
+            .find(|uid| !refused.contains(uid));
+        match other {
+            Some(other) => Ok(!self.fetch_envelopes(&[other])?.0.is_empty()),
+            None => Ok(false),
+        }
     }
 
     /// The `FETCH` for the sections of one message, and the sections as
@@ -987,6 +1254,22 @@ fn interrupted() -> RemoteError {
     no_connection("the session was interrupted")
 }
 
+/// `ranges` in order, those that touch joined.
+fn merged(mut ranges: Vec<RangeInclusive<Uid>>) -> Vec<RangeInclusive<Uid>> {
+    ranges.sort_unstable_by_key(|range| *range.start());
+    let mut merged: Vec<RangeInclusive<Uid>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if *range.start() <= last.end().saturating_add(1) => {
+                let end = *last.end().max(range.end());
+                *last = *last.start()..=end;
+            }
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
 /// Whether a message's header section holds bytes beyond ASCII, which an
 /// `APPEND` must then send as `UTF8 (...)` (RFC 6855).
 fn header_is_utf8(raw: &[u8]) -> bool {
@@ -1060,10 +1343,33 @@ impl MailSession for ImapSession {
             listed = Some(answer);
             mailboxes
         } else {
-            // Without LIST-EXTENDED the subscriptions are a second list.
-            let answers = self.exec_all(&[list, mailbox::lsub_command()])?;
-            let answers: Vec<&Answer> = answers.iter().collect();
-            mailbox::parse_list(&answers, self.utf8_mailboxes())
+            // Without LIST-EXTENDED the subscriptions are a second list,
+            // which only tells which mailboxes to show.
+            let mut commands = vec![list];
+            if !self.lsub_refused {
+                commands.push(mailbox::lsub_command());
+            }
+            let mut answers = self.exec_each(&commands)?.into_iter();
+            let Some(list) = answers.next() else {
+                return Err(protocol("the server sent no LIST answer"));
+            };
+            let list = list.ok().map_err(|error| self.failed(error))?;
+            let lsub = answers.next().filter(|lsub| {
+                let Some(error) = refusal(&lsub.completion) else {
+                    return true;
+                };
+                self.lsub_refused = error.is_refusal();
+                false
+            });
+            let answers: Vec<&Answer> = std::iter::once(&list).chain(&lsub).collect();
+            let mut mailboxes = mailbox::parse_list(&answers, self.utf8_mailboxes());
+            if lsub.is_none() {
+                // What is subscribed is not known.
+                for mailbox in &mut mailboxes {
+                    mailbox.subscribed = None;
+                }
+            }
+            mailboxes
         };
         if !self.features.list_status {
             self.add_statuses(&mut mailboxes)?;
@@ -1152,7 +1458,10 @@ impl MailSession for ImapSession {
             command = command.arg("(CONDSTORE)");
         }
         let answer = self.exec(&command)?;
-        let selected = mailbox::parse_select(&answer)?;
+        let mut selected = mailbox::parse_select(&answer)?;
+        // Without CONDSTORE (Yahoo sends one all the same) the value is not
+        // asked of `STATUS`, and changes cannot be followed by it.
+        selected.highest_mod_seq = selected.highest_mod_seq.filter(|_| self.features.condstore);
         self.selected = Some(Selected {
             remote: remote.to_owned(),
             uid_validity: selected.uid_validity,
@@ -1202,7 +1511,13 @@ impl MailSession for ImapSession {
 
     fn fetch_newest(&mut self, count: u32) -> Result<Vec<RemoteMessage>, RemoteError> {
         self.check_open()?;
-        if self.features.uidonly {
+        // A range of as many sequence numbers as the limit, with `*`, may
+        // reach past it.
+        if self.features.uidonly
+            || self
+                .message_limit
+                .is_some_and(|limit| usize::try_from(count).map_or(true, |count| count >= limit))
+        {
             return self.fetch_newest_by_uid(count);
         }
         let exists = self.exists()?;
@@ -1215,20 +1530,49 @@ impl MailSession for ImapSession {
         let command = Command::new("FETCH")
             .arg(&format!("{first}:*"))
             .arg(&message::envelope_items(self.features));
-        let answer = self.exec(&command)?;
-        Ok(message::envelopes(
-            &answer,
-            Uid::MIN,
-            self.features.utf8_accept,
-        ))
+        let answer = self.exchange(&command)?;
+        let mut messages = message::envelopes(&answer, Uid::MIN, self.features.utf8_accept);
+        if let Some(refused) = refusal(&answer.completion) {
+            if !may_blame_a_message(&answer.completion) {
+                return Err(self.failed(refused));
+            }
+            let listed = self.search_range(&(1..=Uid::MAX))?;
+            let newest = top_uids(&listed, usize::try_from(count).unwrap_or(usize::MAX));
+            self.salvage(&mut messages, &newest, refused)?;
+            messages.sort_unstable_by_key(|message| message.uid);
+            messages.dedup_by_key(|message| message.uid);
+        }
+        Ok(messages)
     }
 
     fn fetch_from(&mut self, from: Uid) -> Result<Vec<RemoteMessage>, RemoteError> {
-        let command = Command::new("UID FETCH")
-            .arg(&format!("{from}:*"))
-            .arg(&message::envelope_items(self.features));
-        let answer = self.exec(&command)?;
-        Ok(message::envelopes(&answer, from, self.features.utf8_accept))
+        let items = message::envelope_items(self.features);
+        let fetch = |set: &str| Command::new("UID FETCH").arg(set).arg(&items);
+        let answer = self.exchange_paged(
+            &fetch(&format!("{from}:*")),
+            from,
+            |top| fetch(&format!("{from}:{top}")),
+            |_| false,
+        )?;
+        let mut messages = message::envelopes(&answer, from, self.features.utf8_accept);
+        if self.over_limit(&answer.completion) {
+            // Refused with no word of how far the server got: the messages
+            // are listed and asked for in sets within the limit.
+            let answered: HashSet<Uid> = messages.iter().map(|message| message.uid).collect();
+            let mut rest = self.search_uids(from..=Uid::MAX)?;
+            rest.retain(|uid| !answered.contains(uid));
+            messages.extend(self.envelopes_of(&rest)?);
+        } else if let Some(refused) = refusal(&answer.completion) {
+            if !may_blame_a_message(&answer.completion) {
+                return Err(self.failed(refused));
+            }
+            let listed = self.search_uids(from..=Uid::MAX)?;
+            self.salvage(&mut messages, &listed, refused)?;
+        }
+        // A server that works through a limit answers the highest first.
+        messages.sort_unstable_by_key(|message| message.uid);
+        messages.dedup_by_key(|message| message.uid);
+        Ok(messages)
     }
 
     fn fetch_older(&mut self, before: Uid, count: u32) -> Result<Vec<RemoteMessage>, RemoteError> {
@@ -1268,11 +1612,29 @@ impl MailSession for ImapSession {
             (None, true) => String::from("(UID FLAGS X-GM-LABELS)"),
             (None, false) => String::from("(UID FLAGS)"),
         };
-        let command = Command::new("UID FETCH")
-            .arg(&format!("{}:{}", uids.start(), uids.end()))
-            .arg(&items);
-        let answer = self.exec(&command)?;
-        Ok(message::flag_states(&answer, &uids))
+        let fetch = |top: Uid| {
+            Command::new("UID FETCH")
+                .arg(&format!("{}:{top}", uids.start()))
+                .arg(&items)
+        };
+        let answer = self.exchange_paged(&fetch(*uids.end()), *uids.start(), fetch, |_| false)?;
+        if !self.over_limit(&answer.completion) {
+            let answer = answer.ok().map_err(|error| self.failed(error))?;
+            return Ok(message::flag_states(&answer, &uids));
+        }
+        // Refused with no word of how far the server got: the messages are
+        // listed and asked for in sets within the limit.
+        let listed = self.search_uids(uids.clone())?;
+        let commands: Vec<Command<'_>> = self
+            .sets(&listed)
+            .iter()
+            .map(|set| Command::new("UID FETCH").arg(set).arg(&items))
+            .collect();
+        let mut states = Vec::with_capacity(listed.len());
+        for answer in self.exec_all(&commands)? {
+            states.extend(message::flag_states(&answer, &uids));
+        }
+        Ok(states)
     }
 
     fn search_uids(&mut self, uids: RangeInclusive<Uid>) -> Result<Vec<Uid>, RemoteError> {
@@ -1292,7 +1654,7 @@ impl MailSession for ImapSession {
             .arg("HEADER")
             .arg("Message-ID")
             .arg(&value);
-        let answer = self.exec(&command)?;
+        let answer = self.search_paged(&command, usize::MAX)?;
         expand(&Self::ranges_of(&answer))
     }
 
@@ -1302,7 +1664,9 @@ impl MailSession for ImapSession {
             return Ok(Vec::new());
         }
         let mut found = Vec::new();
-        for answer in self.exec_all(&commands)? {
+        for command in &commands {
+            // Under a message limit one command searches only the newest.
+            let answer = self.search_paged(command, usize::MAX)?;
             found.extend(expand(&Self::ranges_of(&answer))?);
         }
         found.sort_unstable();
@@ -1314,7 +1678,15 @@ impl MailSession for ImapSession {
         // conversations of the messages found hold the members that no
         // header named, replies that only the subject or an older link
         // tie to them.
-        let answer = self.exec(&Command::new("UID THREAD REFERENCES UTF-8 ALL"))?;
+        let answer = self.exchange(&Command::new("UID THREAD REFERENCES UTF-8 ALL"))?;
+        if let Some(refused) = refusal(&answer.completion) {
+            // A server with a message limit cannot thread a mailbox that
+            // holds more (RFC 9738): what the headers name stands.
+            if self.message_limit.is_some() {
+                return Ok(found);
+            }
+            return Err(self.failed(refused));
+        }
         let wanted: HashSet<Uid> = found.iter().copied().collect();
         let mut members = found;
         for line in &answer.untagged {
@@ -1333,13 +1705,14 @@ impl MailSession for ImapSession {
 
     fn search(&mut self, criteria: &SearchCriteria) -> Result<Vec<Uid>, RemoteError> {
         let search = search::command(criteria, self.features, Return::All)?;
-        let answer = self.exec(&search.command)?;
+        let answer = self.search_paged(&search.command, usize::MAX)?;
         let found = expand(&Self::ranges_of(&answer))?;
         let Some(wanted) = search.attachments else {
             return Ok(found);
         };
         // The server cannot search for attachments: read the structures.
-        let commands: Vec<Command<'_>> = uid_sets(&found)
+        let commands: Vec<Command<'_>> = self
+            .sets(&found)
             .iter()
             .map(|set| Command::new("UID FETCH").arg(set).arg("BODYSTRUCTURE"))
             .collect();
@@ -1371,7 +1744,10 @@ impl MailSession for ImapSession {
         let wanted = usize::try_from(count).unwrap_or(usize::MAX);
         // A filter the server cannot apply runs on the whole answer:
         // cutting the hits first would leave it too few.
-        let cuttable = self.features.gmail || criteria.has_attachments.is_none();
+        // Under a message limit the server may cut the window, or refuse to
+        // sort: the whole search is paged instead.
+        let cuttable = self.message_limit.is_none()
+            && (self.features.gmail || criteria.has_attachments.is_none());
         if cuttable && self.features.partial && self.features.esearch {
             let search = search::command(criteria, self.features, Return::Newest(count))?;
             let answer = self.exec(&search.command)?;
@@ -1404,7 +1780,8 @@ impl MailSession for ImapSession {
         criteria: &SearchCriteria,
         count: u32,
     ) -> Result<Option<Vec<RemoteMessage>>, RemoteError> {
-        let chainable = self.features.searchres
+        let chainable = self.message_limit.is_none()
+            && self.features.searchres
             && self.features.partial
             && self.features.esearch
             && (self.features.gmail || criteria.has_attachments.is_none());
@@ -1445,7 +1822,8 @@ impl MailSession for ImapSession {
     }
 
     fn fetch_structures(&mut self, uids: &[Uid]) -> Result<Vec<(Uid, BodyPart)>, RemoteError> {
-        let commands: Vec<Command<'_>> = uid_sets(uids)
+        let commands: Vec<Command<'_>> = self
+            .sets(uids)
             .iter()
             .map(|set| Command::new("UID FETCH").arg(set).arg("BODYSTRUCTURE"))
             .collect();
@@ -1635,13 +2013,24 @@ impl MailSession for ImapSession {
         if uids.is_empty() {
             return Ok(());
         }
-        let set = format!("{}:{}", uids.start(), uids.end());
-        self.exec(
-            &Command::new("UID STORE")
-                .arg(&set)
-                .arg("+FLAGS.SILENT (\\Seen)"),
-        )
-        .map(drop)
+        // A range that may hold more messages than the server's limit would
+        // be stored in part only: those it holds are named in sets then.
+        let span = usize::try_from(uids.end() - uids.start()).unwrap_or(usize::MAX);
+        let sets = if self.message_limit.is_some_and(|limit| span >= limit) {
+            let listed = self.search_uids(uids)?;
+            self.sets(&listed)
+        } else {
+            vec![format!("{}:{}", uids.start(), uids.end())]
+        };
+        let commands: Vec<Command<'_>> = sets
+            .iter()
+            .map(|set| {
+                Command::new("UID STORE")
+                    .arg(set)
+                    .arg("+FLAGS.SILENT (\\Seen)")
+            })
+            .collect();
+        self.exec_all(&commands).map(drop)
     }
 
     fn move_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError> {
@@ -1655,7 +2044,7 @@ impl MailSession for ImapSession {
             self.ensure_exact_expunge(uids)?;
             "UID COPY"
         };
-        let sets = uid_sets(uids);
+        let sets = self.sets(uids);
         let moved = self.transfer_uids(command, &sets, uids.len(), to)?;
         if !self.features.uid_move {
             // Nothing is deleted unless all copies worked.
@@ -1665,7 +2054,8 @@ impl MailSession for ImapSession {
     }
 
     fn copy_messages(&mut self, uids: &[Uid], to: &str) -> Result<Option<CopyUid>, RemoteError> {
-        self.transfer_uids("UID COPY", &uid_sets(uids), uids.len(), to)
+        let sets = self.sets(uids);
+        self.transfer_uids("UID COPY", &sets, uids.len(), to)
     }
 
     fn expunge(&mut self, uids: &[Uid]) -> Result<(), RemoteError> {
@@ -1673,7 +2063,8 @@ impl MailSession for ImapSession {
             return Ok(());
         }
         self.ensure_exact_expunge(uids)?;
-        self.delete_marked(&uid_sets(uids))
+        let sets = self.sets(uids);
+        self.delete_marked(&sets)
     }
 
     fn append(
@@ -2461,15 +2852,18 @@ impl ImapSession {
             return Ok(Vec::new());
         }
         let criteria = SearchCriteria::default();
-        let uids = if self.features.esearch && self.features.partial {
+        let wanted = usize::try_from(count).unwrap_or(usize::MAX);
+        let cut_by_server = self.features.esearch
+            && self.features.partial
+            && self.message_limit.is_none_or(|limit| wanted < limit);
+        let uids = if cut_by_server {
             // The server cuts the window itself (RFC 9394).
             let search = search::command(&criteria, self.features, Return::Newest(count))?;
             let answer = self.exec(&search.command)?;
             Self::window_of(&answer)?
         } else {
             let search = search::command(&criteria, self.features, Return::All)?;
-            let answer = self.exec(&search.command)?;
-            let wanted = usize::try_from(count).unwrap_or(usize::MAX);
+            let answer = self.search_paged(&search.command, wanted)?;
             top_uids(&Self::ranges_of(&answer), wanted)
         };
         if uids.is_empty() {
@@ -2536,16 +2930,24 @@ impl ImapSession {
         listed: Option<HashMap<String, MailboxRights>>,
     ) -> Result<(), RemoteError> {
         if self.foreign.is_none() {
-            let namespaces = self.namespace()?;
-            self.foreign = Some(
+            let namespaces = match self.namespace() {
+                Ok(namespaces) => Some(namespaces),
+                // Which mailboxes are shared then stays unknown: asked
+                // again next time when the server only put it off.
+                Err(error) if self.spares_others(&error) => {
+                    error.is_refusal().then(Namespaces::default)
+                }
+                Err(error) => return Err(error),
+            };
+            self.foreign = namespaces.map(|namespaces| {
                 namespaces
                     .other_users
                     .into_iter()
                     .chain(namespaces.shared)
                     .map(|namespace| namespace.prefix)
                     .filter(|prefix| !prefix.is_empty())
-                    .collect(),
-            );
+                    .collect()
+            });
         }
         let prefixes = self.foreign.clone().unwrap_or_default();
         for mailbox in mailboxes.iter_mut() {

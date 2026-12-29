@@ -220,6 +220,7 @@ impl Message {
             to: listing.to,
             cc: listing.cc,
             date,
+            received: Some(date),
             size: self.size_estimate,
             flags,
             keywords,

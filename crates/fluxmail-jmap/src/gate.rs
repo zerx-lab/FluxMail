@@ -150,6 +150,7 @@ mod tests {
         Limits {
             max_calls: 16,
             max_get: 500,
+            server_max_get: 500,
             max_set: 500,
             max_upload: None,
             max_request: None,

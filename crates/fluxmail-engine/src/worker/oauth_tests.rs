@@ -151,6 +151,7 @@ fn ask_quota(
         next_inbox_poll: None,
         quota_retry: None,
         resend: Resend::default(),
+        refetch: Resend::default(),
         refiling: crate::engine::senders::Refiling::default(),
         listener: None,
         index_due: false,

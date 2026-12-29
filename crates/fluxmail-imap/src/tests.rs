@@ -690,7 +690,7 @@ mod mailboxes {
             delimiter: Some('/'),
             role,
             selectable,
-            subscribed: false,
+            subscribed: Some(false),
             shared: false,
             rights: None,
             status: None,
@@ -704,7 +704,7 @@ mod mailboxes {
     }
 
     fn subscribed(mut mailbox: RemoteMailbox) -> RemoteMailbox {
-        mailbox.subscribed = true;
+        mailbox.subscribed = Some(true);
         mailbox
     }
 
@@ -2836,6 +2836,7 @@ mod connecting {
 }
 
 mod features;
+mod quirks;
 mod uidonly;
 
 mod ntlm {

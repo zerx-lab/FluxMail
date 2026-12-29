@@ -96,6 +96,11 @@ pub(crate) fn failure(status: u16, body: &[u8], retry_after: Option<Duration>) -
             None => format!("Gmail returned HTTP {status} {reason}"),
         },
     );
+    let error = if kind == RemoteErrorKind::Unreachable {
+        error.as_answer()
+    } else {
+        error
+    };
     match retry_after {
         Some(wait)
             if matches!(

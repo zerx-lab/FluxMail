@@ -2232,7 +2232,7 @@ fn destination(
                 remote: mailbox.remote,
                 path: mailbox.path,
                 role,
-                subscribed: mailbox.subscribed,
+                subscribed: mailbox.subscribed.unwrap_or(true),
                 selectable: true,
                 parent_remote: None,
             },

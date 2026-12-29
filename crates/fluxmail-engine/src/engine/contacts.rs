@@ -506,10 +506,11 @@ impl Engine {
                 return Err(no_book_server());
             }
         }
-        if sync_account(&self.shared, account)?.conflicted {
+        let outcome = sync_account(&self.shared, account)?;
+        if outcome.conflicted {
             return Err(Error::ContactSyncConflict);
         }
-        Ok(())
+        outcome.put_off.map_or(Ok(()), |error| Err(error.into()))
     }
 }
 

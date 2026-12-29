@@ -157,7 +157,7 @@ impl CardDavSession {
             )?;
             match reply.status {
                 207 => {}
-                403 | 409 if names_precondition(&reply, "valid-sync-token") => {
+                403 | 409 | 412 if names_precondition(&reply, "valid-sync-token") => {
                     return Ok(Sync::UnknownToken);
                 }
                 403 | 404 | 405 | 415 | 501 => return Ok(Sync::Unsupported),
@@ -380,7 +380,10 @@ impl AddressBookSession for CardDavSession {
                 // control character in it), so each is asked for by itself.
                 207 => xml::parse(&reply.body).ok(),
                 // A server without `addressbook-multiget`.
-                403 | 405 | 415 | 501 => None,
+                // A 500 too: sabre/dav answers the whole report with one for
+                // a card it cannot read. Asked for alone, only that card
+                // fails.
+                403 | 405 | 415 | 500 | 501 => None,
                 _ => return Err(reply.error()),
             };
             let Some(report) = report else {

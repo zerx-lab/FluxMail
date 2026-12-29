@@ -42,6 +42,7 @@ struct Data {
     /// The next upload is saved in part, for a reason of this kind.
     cut_short: Option<RemoteErrorKind>,
     down: bool,
+    listing_down: bool,
     /// What each call was, in order.
     log: Vec<String>,
     /// The `(url, username)` of every session opened.
@@ -104,6 +105,11 @@ impl FakeAddressBook {
         locked(&self.0).refusals.push((text.to_owned(), kind));
     }
 
+    /// Takes back every [`refuse`](Self::refuse).
+    pub(crate) fn accept_all(&self) {
+        locked(&self.0).refusals.clear();
+    }
+
     /// Takes the next upload, and says a later step of it failed.
     pub(crate) fn cut_next_put_short(&self, kind: RemoteErrorKind) {
         locked(&self.0).cut_short = Some(kind);
@@ -112,6 +118,12 @@ impl FakeAddressBook {
     /// Refuses every connection as an unreachable server does.
     pub(crate) fn set_down(&self, down: bool) {
         locked(&self.0).down = down;
+    }
+
+    /// Is found to be down only once the books are listed: connecting sends
+    /// nothing yet, as with CardDAV.
+    pub(crate) fn set_listing_down(&self, down: bool) {
+        locked(&self.0).listing_down = down;
     }
 
     /// Refuses connections to `url` with `kind` before checking the login.
@@ -197,7 +209,16 @@ impl Data {
         self.refusals
             .iter()
             .find(|(text, _)| vcard.contains(text.as_str()))
-            .map(|(text, kind)| RemoteError::new(*kind, format!("no change to {text}")))
+            .map(|(text, kind)| {
+                let error = RemoteError::new(*kind, format!("no change to {text}"));
+                // A server that is away answers no upload: an `Unreachable`
+                // one is its HTTP 500.
+                if *kind == RemoteErrorKind::Unreachable {
+                    error.as_answer()
+                } else {
+                    error
+                }
+            })
     }
     fn book_mut(&mut self, href: &str) -> &mut Book {
         let index = self
@@ -277,7 +298,14 @@ struct Session(Arc<Mutex<Data>>);
 
 impl AddressBookSession for Session {
     fn address_books(&mut self) -> Result<Vec<RemoteAddressBook>, RemoteError> {
-        Ok(locked(&self.0)
+        let data = locked(&self.0);
+        if data.listing_down {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "the address book server is down",
+            ));
+        }
+        Ok(data
             .books
             .iter()
             .map(|book| RemoteAddressBook {

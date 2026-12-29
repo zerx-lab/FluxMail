@@ -13,7 +13,8 @@ use crate::Clock;
 use crate::testing::{FakeClock, Fixture, PASSWORD, imap_settings, manual_sync};
 use crate::{
     AuthError, AuthErrorKind, Authorizer, Credential, Engine, Interrupt, PendingGrant,
-    PopConnector, PopFeatures, Refreshed, SecretSlot, Secrets, Storage, Token, TokenPurpose,
+    PopConnector, PopExpire, PopFeatures, Refreshed, SecretSlot, Secrets, Storage, Token,
+    TokenPurpose,
 };
 
 const ATTACHMENT: &[u8] = b"From: sender@example.test\r\nSubject: retained\r\n\
@@ -42,6 +43,12 @@ struct FakeState {
     top: bool,
     top_refused: bool,
     retr_refused: HashSet<String>,
+    /// The messages whose `RETR` ends the connection.
+    retr_dropped: HashSet<String>,
+    /// The messages `UIDL` leaves out.
+    unlisted: HashSet<String>,
+    /// What every sign-in is answered with.
+    sign_in_refused: Option<RemoteError>,
     quit_refused: bool,
     lost_quit_response: bool,
     delete_refused: bool,
@@ -124,6 +131,9 @@ impl PopConnector for Fake {
         login: &Login<'_>,
     ) -> Result<Box<dyn PopSession>, RemoteError> {
         let mut state = self.0.lock().unwrap();
+        if let Some(refusal) = &state.sign_in_refused {
+            return Err(refusal.clone());
+        }
         let taken = match login.credential {
             Credential::Password(password) => password == PASSWORD,
             Credential::Bearer(token) => {
@@ -200,12 +210,13 @@ impl PopSession for Session {
 
     fn list(&mut self) -> Result<Vec<PopEntry>, RemoteError> {
         self.check()?;
-        self.fake.0.lock().unwrap().calls.push(Call::List);
+        let mut state = self.fake.0.lock().unwrap();
+        state.calls.push(Call::List);
         Ok(self
             .mail
             .iter()
             .enumerate()
-            .filter(|(_, (uid, _))| !self.pending.contains(uid))
+            .filter(|(_, (uid, _))| !self.pending.contains(uid) && !state.unlisted.contains(uid))
             .map(|(index, (uid, raw))| PopEntry {
                 number: u32::try_from(index + 1).unwrap(),
                 uid: uid.clone(),
@@ -244,7 +255,21 @@ impl PopSession for Session {
         if state.retr_refused.contains(uid) {
             return Err(refusal("RETR refused"));
         }
+        if state.retr_dropped.contains(uid) {
+            self.stop.0.store(true, Ordering::Release);
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "the server closed the connection",
+            ));
+        }
         Ok(raw.clone())
+    }
+
+    fn listing_is_partial(&self) -> bool {
+        let state = self.fake.0.lock().unwrap();
+        self.mail
+            .iter()
+            .any(|(uid, _)| state.unlisted.contains(uid))
     }
 
     fn delete(&mut self, numbers: &[u32]) -> Result<(), RemoteError> {
@@ -325,10 +350,7 @@ impl Rig {
         let shared = Shared::new(services, manual_sync(window));
         let clock = fixture.clock.clone();
         let mut rig = Self {
-            driver: PopDriver {
-                settings: settings(retention),
-                login_delay: None,
-            },
+            driver: PopDriver::new(settings(retention)),
             fake,
             shared,
             signals: Signals::default(),
@@ -389,6 +411,13 @@ impl Rig {
             },
             request,
         )
+    }
+
+    /// A sync that goes through but for what the server refused.
+    fn sync_refused(&mut self) {
+        self.sync().unwrap();
+        let refusal = self.driver.take_refusal().unwrap();
+        assert!(refusal.is_refusal(), "{refusal}");
     }
 
     fn downloaded(&self) -> HashMap<String, i64> {
@@ -488,10 +517,7 @@ fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
     drop(rig.fake.calls());
     // A fresh driver must use the persisted paging state, not derive the
     // boundary from the oldest downloaded search hit.
-    rig.driver = PopDriver {
-        settings: settings(Pop3Retention::Keep),
-        login_delay: None,
-    };
+    rig.driver = PopDriver::new(settings(Pop3Retention::Keep));
     rig.sync().unwrap();
     assert!(
         !rig.fake
@@ -574,7 +600,7 @@ fn a_refused_first_page_message_is_retried_without_announcing_old_mail() {
         .unwrap()
         .retr_refused
         .insert("c".to_owned());
-    assert!(is_refusal(&rig.sync().unwrap_err()));
+    rig.sync_refused();
     assert!(rig.fake.calls().contains(&Call::Retr(4)));
     rig.fake.0.lock().unwrap().retr_refused.clear();
     rig.sync().unwrap();
@@ -600,10 +626,10 @@ fn an_empty_first_sync_polls_all_later_arrivals_even_if_one_retr_is_refused() {
         .unwrap()
         .retr_refused
         .insert("a".to_owned());
-    assert!(is_refusal(&rig.sync().unwrap_err()));
+    rig.sync_refused();
     assert_eq!(rig.downloaded().len(), 1);
     assert!(rig.fake.calls().contains(&Call::Retr(2)));
-    assert!(is_refusal(&rig.sync().unwrap_err()));
+    rig.sync_refused();
     assert!(rig.fake.calls().contains(&Call::Retr(3)));
     rig.fake.0.lock().unwrap().retr_refused.clear();
     rig.sync().unwrap();
@@ -1159,7 +1185,7 @@ fn remote_search_uses_top_or_retr_and_keeps_only_whole_hits() {
 }
 
 #[test]
-fn search_keeps_even_nonmatching_messages_if_the_server_expires_retrieved_mail() {
+fn search_keeps_even_nonmatching_messages_the_server_may_drop_once_retrieved() {
     let mut rig = Rig::new(Pop3Retention::Keep, 1);
     rig.fake.deliver("a", "search target");
     rig.fake.deliver("b", "nonmatching");
@@ -1181,7 +1207,7 @@ fn search_keeps_even_nonmatching_messages_if_the_server_expires_retrieved_mail()
         .map(|(found, _)| found)
         .unwrap();
     assert_eq!(found.len(), 1);
-    assert!(rig.fake.remaining().is_empty());
+    assert_eq!(rig.fake.remaining(), ["a", "b", "c"]);
     let row = rig.shared.lock().unwrap().mailbox(inbox).unwrap().unwrap();
     assert_eq!(row.mailbox.total, 3);
     assert!(!row.mailbox.has_older);
@@ -1690,42 +1716,228 @@ fn delete_when_deleted_locally_follows_trash_and_removal_but_not_other_folders()
 }
 
 #[test]
-fn a_server_that_expires_at_once_makes_every_policy_delete_after_download() {
-    for chosen in [
-        Pop3Retention::Keep,
-        Pop3Retention::DeleteAfterDays(30),
-        Pop3Retention::DeleteWhenDeletedLocally,
-        Pop3Retention::DeleteAfterDownload,
+fn no_expire_announcement_has_a_message_deleted_that_the_person_keeps() {
+    // Gmail announces `EXPIRE 0` and trashes what is deleted over POP.
+    for expire in [
+        None,
+        Some(PopExpire::Never),
+        Some(PopExpire::Days(0)),
+        Some(PopExpire::Days(30)),
     ] {
-        let mut rig = Rig::new(chosen, 10);
-        rig.fake.0.lock().unwrap().expire = Some(PopExpire::Days(0));
-        rig.fake.deliver("a", "a");
-        rig.sync().unwrap();
-        assert_eq!(deleted(&rig.fake.calls()), [1], "{chosen:?}");
-        assert!(rig.fake.remaining().is_empty(), "{chosen:?}");
-        assert!(ledger(&rig).is_empty(), "{chosen:?}");
+        for chosen in [
+            Pop3Retention::Keep,
+            Pop3Retention::DeleteAfterDays(30),
+            Pop3Retention::DeleteWhenDeletedLocally,
+        ] {
+            let mut rig = Rig::new(chosen, 10);
+            rig.fake.0.lock().unwrap().expire = expire;
+            rig.fake.deliver("a", "a");
+            rig.sync().unwrap();
+            rig.sync().unwrap();
+            assert!(
+                deleted(&rig.fake.calls()).is_empty(),
+                "{expire:?} {chosen:?}"
+            );
+            assert_eq!(rig.fake.remaining(), ["a"], "{expire:?} {chosen:?}");
+        }
     }
 }
 
 #[test]
-fn other_expire_announcements_leave_the_policy_alone() {
-    for expire in [None, Some(PopExpire::Never), Some(PopExpire::Days(30))] {
-        let mut rig = Rig::new(Pop3Retention::Keep, 10);
-        rig.fake.0.lock().unwrap().expire = expire;
-        rig.fake.deliver("a", "a");
-        rig.sync().unwrap();
-        assert!(deleted(&rig.fake.calls()).is_empty(), "{expire:?}");
-        assert_eq!(rig.fake.remaining(), ["a"], "{expire:?}");
+fn a_message_that_drops_the_connection_is_passed_over_and_tried_again_later() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    rig.sync().unwrap();
+    let events = rig.shared.subscribe();
+    for uid in ["a", "b", "c"] {
+        rig.fake.deliver(uid, uid);
     }
+    rig.fake
+        .0
+        .lock()
+        .unwrap()
+        .retr_dropped
+        .insert("a".to_owned());
+    for _ in 0..3 {
+        assert!(!rig.driver.take_incomplete());
+        rig.sync().unwrap_err();
+        assert!(rig.downloaded().is_empty());
+    }
+    assert!(rig.driver.take_incomplete());
+    rig.fake.calls();
+
+    // The others come in without it.
+    rig.sync().unwrap();
+    assert_eq!(rig.downloaded().len(), 2);
+    assert!(!rig.fake.calls().contains(&Call::Retr(1)));
+    assert!(!rig.driver.take_incomplete());
+
+    // Its next try ends the connection again: the round still counts.
+    rig.clock.set(rig.clock.now() + 3600);
+    rig.fake.deliver("d", "d");
+    rig.sync().unwrap();
+    let calls = rig.fake.calls();
     assert_eq!(
-        effective_retention(Pop3Retention::DeleteAfterDays(7), Some(PopExpire::Days(1))),
-        Pop3Retention::DeleteAfterDays(7)
+        calls.iter().filter(|call| **call == Call::Retr(1)).count(),
+        1
     );
+    assert_eq!(rig.downloaded().len(), 3);
+
+    rig.fake.0.lock().unwrap().retr_dropped.clear();
+    rig.sync().unwrap();
+    assert!(!rig.fake.calls().contains(&Call::Retr(1)));
+    rig.clock.set(rig.clock.now() + 3600);
+    rig.sync().unwrap();
+    assert_eq!(rig.downloaded().len(), 4);
+    let announced: usize = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::NewMail { messages, .. } => Some(messages.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(announced, 4);
+}
+
+#[test]
+fn messages_that_drop_the_connection_do_not_keep_others_on_the_server() {
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 10);
+    rig.sync().unwrap();
+    for uid in ["a", "b"] {
+        rig.fake.deliver(uid, uid);
+        rig.fake
+            .0
+            .lock()
+            .unwrap()
+            .retr_dropped
+            .insert(uid.to_owned());
+    }
+    for _ in 0..6 {
+        rig.sync().unwrap_err();
+    }
+    rig.fake.deliver("c", "c");
+    // One of the two is due for another try in every round.
+    for _ in 0..2 {
+        rig.clock.set(rig.clock.now() + 3600);
+        rig.sync().unwrap();
+    }
+    assert_eq!(rig.fake.remaining(), ["a", "b"]);
+    rig.fake.calls();
+    rig.clock.set(rig.clock.now() + 3600);
+    rig.sync().unwrap();
+    assert!(
+        rig.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Retr(_)))
+    );
+}
+
+#[test]
+fn a_first_page_that_drops_the_connection_does_not_end_the_backlog() {
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 1);
+    for uid in ["old", "mid", "new"] {
+        rig.fake.deliver(uid, uid);
+    }
+    rig.fake
+        .0
+        .lock()
+        .unwrap()
+        .retr_dropped
+        .insert("new".to_owned());
+    for _ in 0..3 {
+        rig.sync().unwrap_err();
+    }
+    rig.sync().unwrap();
+    assert_eq!(rig.fake.remaining(), ["old", "new"]);
+    rig.sync().unwrap();
+    assert_eq!(rig.fake.remaining(), ["new"]);
+}
+
+#[test]
+fn a_message_the_listing_leaves_out_is_neither_forgotten_nor_news_again() {
+    let mut rig = Rig::new(Pop3Retention::Keep, 1);
+    rig.fake.deliver("old", "old");
+    rig.fake.deliver("new", "new");
+    rig.sync().unwrap();
+    let ledger_before = ledger(&rig);
+    let events = rig.shared.subscribe();
+
+    // Neither the downloaded message nor the deferred one is listed.
+    rig.fake.0.lock().unwrap().unlisted = HashSet::from(["old".to_owned(), "new".to_owned()]);
+    rig.sync().unwrap();
+    assert_eq!(ledger(&rig), ledger_before);
+
+    rig.fake.0.lock().unwrap().unlisted.clear();
+    rig.fake.calls();
+    rig.sync().unwrap();
+    assert!(
+        !rig.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Retr(_) | Call::Dele(_)))
+    );
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::NewMail { .. }))
+    );
+}
+
+#[test]
+fn a_refusal_that_may_be_about_timing_is_waited_out_by_an_account_that_has_synced() {
+    let wait = Duration::from_secs(15 * 60);
+    let throttled = RemoteError::new(RemoteErrorKind::Rejected, "login frequency limited")
+        .with_retry_after(wait);
+    let kind = |result: Result<(), Error>| match result {
+        Err(Error::Remote(error)) => (error.kind, error.retry_after),
+        other => panic!("expected a refused sign-in, got {other:?}"),
+    };
+    let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    let refuse = |rig: &Rig, refusal: Option<&RemoteError>| {
+        rig.fake.0.lock().unwrap().sign_in_refused = refusal.cloned();
+    };
+
+    // A new account is told that its login was refused.
+    refuse(&rig, Some(&throttled));
+    assert_eq!(kind(rig.sync()).0, RemoteErrorKind::Rejected);
+
+    refuse(&rig, None);
+    rig.sync().unwrap();
+    refuse(&rig, Some(&throttled));
+    let start = rig.clock.now();
+    assert_eq!(kind(rig.sync()), (RemoteErrorKind::Unreachable, Some(wait)));
+    // A sign-in the server takes starts the doubt over.
+    refuse(&rig, None);
+    rig.clock.set(start + 3600);
+    rig.sync().unwrap();
+    refuse(&rig, Some(&throttled));
+    rig.clock.set(start + 3 * 3600);
+    assert_eq!(kind(rig.sync()).0, RemoteErrorKind::Unreachable);
+    // Nothing was tried for a night: that is no long stretch of refusals.
+    let start = start + 12 * 3600;
+    for half_hours in 0..4 {
+        rig.clock.set(start + half_hours * 1800);
+        assert_eq!(kind(rig.sync()).0, RemoteErrorKind::Unreachable);
+    }
+    // Refused for hours on end, the password is the likelier cause.
+    rig.clock.set(start + 4 * 1800);
+    assert_eq!(kind(rig.sync()).0, RemoteErrorKind::Rejected);
+
+    // Credentials the server took since then are given the same time.
+    refuse(&rig, None);
+    super::verify(
+        &rig.shared,
+        rig.account,
+        &settings(Pop3Retention::Keep),
+        None,
+    )
+    .unwrap();
+    refuse(&rig, Some(&throttled));
+    assert_eq!(kind(rig.sync()).0, RemoteErrorKind::Unreachable);
 }
 
 #[test]
 fn the_login_delay_the_server_announces_is_the_least_poll_interval() {
     let mut rig = Rig::new(Pop3Retention::Keep, 10);
+    let full = rig.shared.options.poll_interval;
     assert_eq!(rig.driver.min_poll_interval(), None);
     rig.fake.0.lock().unwrap().login_delay = Some(Duration::from_secs(900));
     rig.fake.deliver("a", "a");
@@ -1734,8 +1946,16 @@ fn the_login_delay_the_server_announces_is_the_least_poll_interval() {
         rig.driver.min_poll_interval(),
         Some(Duration::from_secs(900))
     );
-    // A server that stops announcing it stops asking.
+    // A server that stops announcing it stops asking. Then only full rounds
+    // sign in, unless the person chose how often to look.
     rig.fake.0.lock().unwrap().login_delay = None;
+    rig.sync().unwrap();
+    assert_eq!(rig.driver.min_poll_interval(), Some(full));
+    rig.shared
+        .lock()
+        .unwrap()
+        .set_account_sync_interval(rig.account, Some(30))
+        .unwrap();
     rig.sync().unwrap();
     assert_eq!(rig.driver.min_poll_interval(), None);
 }

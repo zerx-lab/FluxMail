@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use fluxmail_engine::{RemoteError, parse_retry_after};
+use fluxmail_engine::{RemoteError, RemoteErrorKind, parse_retry_after};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -166,6 +166,10 @@ pub(crate) struct Answer {
     /// Why there is no answer: the batch carrying the request could not be
     /// sent or read.
     cause: Option<RemoteError>,
+    /// Whether the answer came, but among others that made it unreadable:
+    /// Graph can pass on a failing server's text or HTML as a `body`, and the
+    /// whole batch is no JSON then.
+    garbled: bool,
 }
 
 impl Answer {
@@ -175,6 +179,7 @@ impl Answer {
             retry_after: None,
             body: None,
             cause: Some(cause),
+            garbled: false,
         }
     }
 
@@ -186,6 +191,7 @@ impl Answer {
             retry_after: None,
             body: None,
             cause: None,
+            garbled: false,
         }
     }
 
@@ -196,8 +202,14 @@ impl Answer {
     /// Whether the session cannot go on with this: no answer at all, a
     /// refused token, a timeout, throttling or a failing server. Other
     /// failures are the request's own.
-    fn is_transient(&self) -> bool {
+    pub(crate) fn is_transient(&self) -> bool {
         matches!(self.status, 0 | 401 | 408 | 429 | 500..=599)
+    }
+
+    /// Whether what failed at every try can be the one message asked for:
+    /// Graph answers 500 for some broken ones, or with what is no JSON.
+    pub(crate) fn may_be_its_own(&self) -> bool {
+        self.status == 500 || self.garbled
     }
 
     /// Whether the request may have run though it failed: no answer at all, a
@@ -235,6 +247,7 @@ impl Answer {
     fn repeatable(&self, call: &Call) -> bool {
         match self.status {
             401 | 429 => true,
+            0 => self.garbled && call.idempotent,
             408 | 500..=599 => call.idempotent,
             _ => false,
         }
@@ -280,13 +293,22 @@ impl Http {
     /// all. A request that is not idempotent is repeated only where Graph says
     /// it did not run. A request that succeeded is never sent again, so its
     /// answer stands whatever happens to the rest. A batch that could not be
-    /// sent or read leaves its requests unanswered, with its error as the
-    /// cause, and they are not repeated: what ran is unknown.
+    /// sent leaves its requests unanswered, with its error as the cause, and
+    /// they are not repeated: what ran is unknown. Of one whose answer cannot
+    /// be read the idempotent requests are repeated, at last each in a batch
+    /// of its own, so that one of them does not spoil the others' answers.
     pub(crate) fn batch_settled(&self, calls: &[Call]) -> Result<Vec<Answer>, RemoteError> {
         let mut answers: Vec<Option<Answer>> = calls.iter().map(|_| None).collect();
         let mut pending: Vec<usize> = (0..calls.len()).collect();
         for attempt in 1..=ATTEMPTS {
-            for chunk in pending.chunks(BATCH_LIMIT) {
+            let apart = attempt == ATTEMPTS
+                && pending.iter().any(|&index| {
+                    answers
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|answer| answer.garbled)
+                });
+            for chunk in pending.chunks(if apart { 1 } else { BATCH_LIMIT }) {
                 send_chunk(self, calls, chunk, &mut answers);
             }
             if attempt == ATTEMPTS {
@@ -351,8 +373,12 @@ fn send_chunk(http: &Http, calls: &[Call], chunk: &[usize], answers: &mut [Optio
         )
         .and_then(Reply::ok);
     let mut found: HashMap<usize, Answer> = HashMap::new();
+    let mut garbled = false;
     let outcome = reply.and_then(|reply| {
-        let Envelope { responses } = reply.json()?;
+        let Envelope { responses } = reply.json().map_err(|error| {
+            garbled = true;
+            RemoteError::new(RemoteErrorKind::Unreachable, error.message).as_answer()
+        })?;
         for response in responses {
             let place = response
                 .id
@@ -376,6 +402,7 @@ fn send_chunk(http: &Http, calls: &[Call], chunk: &[usize], answers: &mut [Optio
                         .and_then(|(_, value)| parse_retry_after(value, reply.date())),
                     body: response.body,
                     cause: None,
+                    garbled: false,
                 },
             );
         }
@@ -389,11 +416,10 @@ fn send_chunk(http: &Http, calls: &[Call], chunk: &[usize], answers: &mut [Optio
         let Some(slot) = chunk.get(place).and_then(|&index| answers.get_mut(index)) else {
             continue;
         };
-        *slot = Some(
-            found
-                .remove(&place)
-                .unwrap_or_else(|| Answer::unanswered(cause.clone())),
-        );
+        *slot = Some(found.remove(&place).unwrap_or_else(|| Answer {
+            garbled,
+            ..Answer::unanswered(cause.clone())
+        }));
     }
 }
 
@@ -578,6 +604,46 @@ mod tests {
             [Duration::from_millis(250), Duration::from_millis(500)]
         );
         assert!(!fake.state().message_ref(&id).read);
+    }
+
+    #[test]
+    fn a_batch_that_cannot_be_read_is_sent_again_and_at_last_one_by_one() {
+        let fake = FakeGraph::start();
+        let ids: Vec<String> = (0..3)
+            .map(|n| fake.state().message(INBOX, &format!("m{n}"), T0 + n))
+            .collect();
+        fake.state().garbling = Some((format!("/messages/{}", ids[1]), usize::MAX));
+        let http = http(&fake);
+
+        let calls: Vec<Call> = ids.iter().map(|id| read(&http, id)).collect();
+        let answers = http.batch_settled(&calls).unwrap();
+
+        assert_eq!(
+            answers.iter().map(Answer::is_success).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert!(answers[1].outcome_unknown() && answers[1].may_be_its_own());
+        assert_eq!(answers[1].error().kind, RemoteErrorKind::Unreachable);
+        let sizes: Vec<usize> = requests(&fake).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [3, 3, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_post_in_a_batch_that_cannot_be_read_is_not_sent_again() {
+        let fake = FakeGraph::start();
+        let id = fake.state().message(INBOX, "a", T0);
+        fake.state().garbling = Some(("/copy".to_owned(), 1));
+        let http = http(&fake);
+        let copy = Call::post(
+            http.under(&format!("/messages/{id}/copy")),
+            Some(json!({ "destinationId": INBOX })),
+        );
+
+        let answers = http.batch_settled(&[copy]).unwrap();
+
+        assert!(answers[0].outcome_unknown());
+        assert_eq!(requests(&fake).len(), 1);
+        assert_eq!(fake.state().messages.len(), 2, "it ran");
     }
 
     #[test]

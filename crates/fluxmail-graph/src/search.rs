@@ -238,6 +238,7 @@ mod tests {
     #[test]
     fn results_are_checked_for_what_kql_cannot_say() {
         let item = |seen: bool, date: i64| RemoteItem {
+            received: Some(date),
             id: "m".into(),
             folders: vec![],
             thread: None,

@@ -75,7 +75,7 @@ impl StoreConnector for JmapConnector {
 
     fn accounts(&self, endpoint: &str, login: &Login<'_>) -> Result<Vec<JmapAccount>, RemoteError> {
         let (http, url) = self.http(endpoint, login)?;
-        session::accounts(&http.get_json(&url)?)
+        session::accounts(&http.get_json(&url)?.0)
     }
 
     /// The account's contacts (RFC 9610), on the same server and sign-in.

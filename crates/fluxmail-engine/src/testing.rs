@@ -475,6 +475,8 @@ struct ServerData {
     /// Mailboxes whose next `UID FETCH from:*` answers empty even when newer
     /// messages exist.
     empty_fetch_from: Vec<String>,
+    /// `LSUB` is refused: listings do not tell what is subscribed.
+    lsub_refused: bool,
     /// The next command that adds a message or a mailbox, or renames one, is
     /// carried out, and the connection is lost before its answer arrives.
     lose_reply: bool,
@@ -534,6 +536,11 @@ struct FakeMailbox {
     /// The uids every `FETCH` of envelopes or flags leaves out, as when the
     /// client cannot read the server's answer for them.
     withheld: Vec<Uid>,
+    /// Messages the server leaves out of everything it says for a while (see
+    /// [`FakeServer::hide`]).
+    hidden: Vec<FakeMessage>,
+    /// The messages whose structure the server cannot describe.
+    unreadable: Vec<Uid>,
     role: Option<MailboxRole>,
     selectable: bool,
     subscribed: bool,
@@ -665,6 +672,8 @@ impl FakeMailbox {
             remote: remote.to_owned(),
             holds_once: false,
             withheld: Vec::new(),
+            hidden: Vec::new(),
+            unreadable: Vec::new(),
             role,
             selectable: true,
             subscribed: true,
@@ -817,6 +826,7 @@ impl FakeServer {
                 stale_selects: Vec::new(),
                 stale_statuses: Vec::new(),
                 empty_fetch_from: Vec::new(),
+                lsub_refused: false,
                 lose_reply: false,
                 room: None,
                 keep_messages: false,
@@ -911,6 +921,12 @@ impl FakeServer {
     /// the others.
     pub(crate) fn refuse_store(&self, which: Option<fn(&FlagUpdate) -> Option<RemoteErrorKind>>) {
         self.update(|data| data.refuse_store = which);
+    }
+
+    /// The server refuses `LSUB` from here on, and still takes `SUBSCRIBE`
+    /// and `UNSUBSCRIBE`.
+    pub(crate) fn refuse_lsub(&self) {
+        self.update(|data| data.lsub_refused = true);
     }
 
     /// The server answers LIST with each mailbox's status (LIST-STATUS).
@@ -1071,6 +1087,34 @@ impl FakeServer {
     /// [`withhold`](Self::withhold) named included.
     pub(crate) fn answer_for_all(&self, remote: &str) {
         self.with_mailbox(remote, |mailbox, _| mailbox.withheld.clear());
+    }
+
+    /// Leaves the messages out of the count, `SEARCH` and `FETCH`, as QQ Mail
+    /// does for a while, until [`show_hidden`](Self::show_hidden).
+    pub(crate) fn hide(&self, remote: &str, uids: &[Uid]) {
+        self.with_mailbox(remote, |mailbox, _| {
+            let (hidden, shown) = std::mem::take(&mut mailbox.messages)
+                .into_iter()
+                .partition::<Vec<_>, _>(|message| uids.contains(&message.uid));
+            mailbox.hidden.extend(hidden);
+            mailbox.messages = shown;
+            mailbox.activity += 1;
+        });
+    }
+
+    /// Lists the hidden messages again, under their old uids.
+    pub(crate) fn show_hidden(&self, remote: &str) {
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox.messages.append(&mut mailbox.hidden);
+            mailbox.messages.sort_by_key(|message| message.uid);
+            mailbox.activity += 1;
+        });
+    }
+
+    /// Answers no structure for the message, as for a `BODYSTRUCTURE` that
+    /// cannot be read.
+    pub(crate) fn garble_structure(&self, remote: &str, uid: Uid) {
+        self.with_mailbox(remote, |mailbox, _| mailbox.unreadable.push(uid));
     }
 
     /// `COPY` and `MOVE` take this many more messages, and refuse the rest
@@ -2063,7 +2107,7 @@ impl MailSession for FakeSession {
                     delimiter: Some('/'),
                     role: mailbox.role,
                     selectable: mailbox.selectable,
-                    subscribed: mailbox.subscribed,
+                    subscribed: (!data.lsub_refused).then_some(mailbox.subscribed),
                     shared: mailbox.shared,
                     rights: mailbox.rights,
                     color: features.metadata.then(|| mailbox.color.clone()).flatten(),
@@ -2418,7 +2462,7 @@ impl MailSession for FakeSession {
             Ok(mailbox
                 .messages
                 .iter()
-                .find(|message| message.uid == uid)
+                .find(|message| message.uid == uid && !mailbox.unreadable.contains(&uid))
                 .map(|message| message.structure.clone()))
         })
     }
@@ -3990,7 +4034,11 @@ mod fake_server_tests {
             .collect();
         assert_eq!(
             subscribed,
-            [("INBOX", true), ("Projects", false), ("Projects/Old", true)]
+            [
+                ("INBOX", Some(true)),
+                ("Projects", Some(false)),
+                ("Projects/Old", Some(true))
+            ]
         );
         assert_eq!(listing[2].path, ["Projects", "Old"]);
         assert_eq!(listing[2].delimiter, Some('/'));

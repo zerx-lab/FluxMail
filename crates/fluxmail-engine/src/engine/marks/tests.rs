@@ -263,6 +263,14 @@ fn undoing_an_archive_the_server_has_not_heard_of_keeps_the_marks() {
     let (rig, id) = gmail(true);
     let (inbox, all) = (rig.mailbox("INBOX").id, rig.mailbox("All").id);
     rig.fx.server.set_unreachable(true);
+    // With a session still open the worker may have the move in hand, which
+    // then cannot be taken back.
+    rig.engine
+        .execute(Command::Sync {
+            account: Some(rig.account),
+        })
+        .unwrap();
+    rig.until_failed();
     rig.engine
         .execute(Command::MoveMessages {
             messages: vec![id],

@@ -267,6 +267,60 @@ fn folders_are_named_as_sieve_names_them_and_read_back_as_mailboxes() {
     assert_eq!(harness.rules().rules, rules);
 }
 
+/// A server's Sieve may name folders in modified UTF-7 (Cyrus) without
+/// saying so: the script asks which name is there.
+#[test]
+fn a_folder_with_two_names_is_filed_in_by_the_one_the_server_has() {
+    let offered = [EXTENSIONS, &["mailbox"]].concat();
+    let sieve = Server::offering(&offered);
+    let harness = start_sieve(&sieve);
+    let apple = harness.mailbox("&AOQ-pfel");
+    let rules = vec![rule("Apples", vec![RuleAction::MoveTo(apple)])];
+
+    harness.set_rules(rules.clone()).unwrap();
+
+    let content = sieve.script("fluxmail").unwrap().content;
+    let choice = "if allof (not mailboxexists \"äpfel\", mailboxexists \"&AOQ-pfel\") {\r\n        fileinto \"&AOQ-pfel\";\r\n    } else {\r\n        fileinto :create \"äpfel\";\r\n    }";
+    assert!(content.contains(choice), "{content}");
+    assert_eq!(harness.rules().rules, rules);
+
+    // What an earlier version wrote is still FluxMail's, and the same rules.
+    let earlier = content.replace(choice, "fileinto :create \"äpfel\";");
+    let sieve = Server::offering(&offered);
+    sieve.add("fluxmail", true, &earlier);
+    let harness = start_sieve(&sieve);
+    let apple = harness.mailbox("&AOQ-pfel");
+    assert_eq!(
+        harness.rules(),
+        RuleSet {
+            host: RuleHost::Sieve,
+            rules: vec![rule("Apples", vec![RuleAction::MoveTo(apple)])],
+            editable: true,
+        }
+    );
+
+    // Cyrus 3.0 tests for another name than it files in.
+    for (name, asks) in [
+        ("Cyrus timsieved v3.0.18-Debian-3.0.18", false),
+        ("Cyrus timsieved (Murder) 3.0.8", false),
+        ("Cyrus timsieved 3.8.4", true),
+    ] {
+        let sieve = Server::offering(&offered);
+        sieve.implementation(name);
+        let harness = start_sieve(&sieve);
+        let apple = harness.mailbox("&AOQ-pfel");
+        harness
+            .set_rules(vec![rule("Apples", vec![RuleAction::MoveTo(apple)])])
+            .unwrap();
+        let content = sieve.script("fluxmail").unwrap().content;
+        assert_eq!(content.contains("mailboxexists"), asks, "{name}: {content}");
+        assert!(
+            content.contains("fileinto :create \"äpfel\";"),
+            "{name}: {content}"
+        );
+    }
+}
+
 #[test]
 fn a_rule_naming_a_folder_the_account_lacks_is_invalid_and_changes_nothing() {
     let sieve = Server::offering(EXTENSIONS);
@@ -1163,12 +1217,8 @@ impl StoreSession for Store {
 
     fn changes(&mut self, _: &str, _: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
         Ok(Delta {
-            arrived: Vec::new(),
-            upserted: Vec::new(),
-            removed: Vec::new(),
             state: "unchanged".into(),
-            more: false,
-            reset: false,
+            ..Delta::default()
         })
     }
 

@@ -40,11 +40,18 @@ pub(crate) struct Claims {
     /// Whether the account's worker asked for a sync meanwhile.
     busy: Mutex<HashMap<AccountId, bool>>,
     freed: Condvar,
+    /// The contacts whose upload the server failed at in the account's last
+    /// sync, in the order to try them again.
+    put_off: Mutex<HashMap<AccountId, Vec<ContactId>>>,
 }
 
 impl Claims {
     fn busy(&self) -> MutexGuard<'_, HashMap<AccountId, bool>> {
         self.busy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn put_off(&self) -> MutexGuard<'_, HashMap<AccountId, Vec<ContactId>>> {
+        self.put_off.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -215,7 +222,13 @@ fn sync_claimed(ctx: &Ctx<'_>, server: &Server) -> Result<Outcome, Error> {
         },
     };
     let mut outcome = Outcome::default();
-    let result = sync_books(ctx, server, &mut *session, &mut outcome);
+    let mut uploads = Uploads::after(shared.contact_sync.put_off().remove(&account));
+    let result = sync_books(ctx, server, &mut *session, &mut outcome, &mut uploads);
+    outcome.put_off = uploads.failure.take();
+    let again = uploads.again(result.is_ok());
+    if !again.is_empty() {
+        shared.contact_sync.put_off().insert(account, again);
+    }
     if outcome.changed {
         // Also after a stop: the next sync finds these stored already and
         // would not announce them.
@@ -303,6 +316,9 @@ fn open(
 pub(crate) struct Outcome {
     changed: bool,
     pub(super) conflicted: bool,
+    /// Why uploads the server failed at wait for the next sync, which is all
+    /// that is wrong with this one.
+    pub(super) put_off: Option<RemoteError>,
 }
 
 fn sync_books(
@@ -310,6 +326,7 @@ fn sync_books(
     server: &Server,
     session: &mut dyn AddressBookSession,
     outcome: &mut Outcome,
+    uploads: &mut Uploads,
 ) -> Result<(), Error> {
     let (shared, account) = (ctx.shared, ctx.account);
     let books = session.address_books()?;
@@ -355,6 +372,7 @@ fn sync_books(
             account,
             book,
             outcome: &mut *outcome,
+            uploads: &mut *uploads,
             refused: Vec::new(),
             unread_conflicts: Vec::new(),
         };
@@ -374,6 +392,87 @@ fn sync_books(
     failure
 }
 
+/// The uploads the server may fail at, one after the other, before the rest
+/// wait for the next sync: by then it is likely the server, not the cards.
+const FAILED_UPLOADS: u32 = 5;
+
+/// The uploads of a sync that the server failed at. Their changes keep
+/// waiting, and the sync says so at its end. Those it failed at last time
+/// already go after the others and are counted apart, or a few cards that
+/// always fail would keep every other from being uploaded.
+#[derive(Default)]
+struct Uploads {
+    failure: Option<RemoteError>,
+    /// How many failed since the server last answered one.
+    failed: u32,
+    /// The same of those that failed last time, in the uploads of one kind
+    /// to one book: each has its own order of turns.
+    failed_again: u32,
+    /// Those that failed last time, and their turn.
+    before: HashMap<ContactId, usize>,
+    /// Those of them not tried yet, by turn.
+    untried: Vec<ContactId>,
+    /// Those of them left out this time.
+    skipped: Vec<ContactId>,
+    failing: Vec<ContactId>,
+}
+
+impl Uploads {
+    /// The uploads after a sync in which those of `before` failed.
+    fn after(before: Option<Vec<ContactId>>) -> Self {
+        let untried = before.unwrap_or_default();
+        Self {
+            before: untried
+                .iter()
+                .enumerate()
+                .map(|(turn, id)| (*id, turn))
+                .collect(),
+            untried,
+            ..Self::default()
+        }
+    }
+
+    /// Whether to try the upload of `id` in this sync.
+    fn takes(&mut self, id: ContactId) -> bool {
+        if !self.before.contains_key(&id) {
+            return self.failed < FAILED_UPLOADS;
+        }
+        let takes = self.failed_again < FAILED_UPLOADS;
+        if takes {
+            self.untried.retain(|untried| *untried != id);
+        } else {
+            self.skipped.push(id);
+        }
+        takes
+    }
+
+    /// The server took an upload or refused it.
+    fn answered(&mut self) {
+        self.failed = 0;
+        self.failed_again = 0;
+    }
+
+    /// The server failed at the upload of `id`.
+    fn fail(&mut self, id: ContactId, error: RemoteError) {
+        let count = if self.before.contains_key(&id) {
+            &mut self.failed_again
+        } else {
+            &mut self.failed
+        };
+        *count = count.saturating_add(1);
+        self.failing.push(id);
+        self.failure.get_or_insert(error);
+    }
+
+    /// What the next sync tries last, those this one did not get to first.
+    /// One that did not come to its end leaves all it had not tried.
+    fn again(self, finished: bool) -> Vec<ContactId> {
+        let mut again = if finished { self.skipped } else { self.untried };
+        again.extend(self.failing);
+        again
+    }
+}
+
 /// What came of reading the cards wanted from a book.
 #[derive(PartialEq)]
 enum Reading {
@@ -382,6 +481,28 @@ enum Reading {
     /// Several were asked for and the server gave none of them, nor one that
     /// it gave before: it is not single cards that fail.
     Nothing,
+}
+
+/// The contacts made here that wait for their upload. A card of theirs on
+/// the server is from an upload it took and then failed: the next upload
+/// finds it and takes it over, and reading it as another card would make a
+/// second contact.
+#[derive(Default)]
+struct Waiting {
+    /// Where they go on a server that lets the client name the cards.
+    hrefs: HashSet<String>,
+    /// Their UIDs as [`member_key`] has them: all that tells a card whose
+    /// name the server chose.
+    uids: HashSet<String>,
+}
+
+impl Waiting {
+    fn is_of(&self, card: &RemoteCard) -> bool {
+        !self.uids.is_empty()
+            && parse_card(&card.vcard)
+                .and_then(|parsed| parsed.uid())
+                .is_some_and(|uid| self.uids.contains(&member_key(&uid)))
+    }
 }
 
 /// One address book's sync.
@@ -393,6 +514,7 @@ struct Pass<'a> {
     account: AccountId,
     book: &'a RemoteAddressBook,
     outcome: &'a mut Outcome,
+    uploads: &'a mut Uploads,
     /// The contacts made here that the server refused to take.
     refused: Vec<ContactId>,
     /// The contacts whose upload found a card the server then did not give.
@@ -536,8 +658,13 @@ impl<'a> Pass<'a> {
         stored.state == ContactState::Created && stored.link.is_none() && self.of_account(stored)
     }
 
-    fn push_each(&mut self, pending: Vec<ContactId>) -> Result<(), Error> {
+    fn push_each(&mut self, mut pending: Vec<ContactId>) -> Result<(), Error> {
+        pending.sort_by_key(|id| self.uploads.before.get(id).copied());
+        self.uploads.failed_again = 0;
         for id in pending {
+            if !self.uploads.takes(id) {
+                continue;
+            }
             // Group memberships and pending edits may have changed since the
             // start of the pass, including as a result of an earlier upload.
             let current = self.lock()?.contact(id)?;
@@ -565,8 +692,13 @@ impl<'a> Pass<'a> {
                     return self.server_wins(stored.contact.id, &link.href);
                 };
                 match self.session.delete(&link.href, etag) {
-                    Ok(Removed::Removed | Removed::Missing) => self.forget(stored.contact.id),
-                    Ok(Removed::Conflict) => self.server_wins(stored.contact.id, &link.href),
+                    Ok(removed) => {
+                        self.uploads.answered();
+                        match removed {
+                            Removed::Removed | Removed::Missing => self.forget(stored.contact.id),
+                            Removed::Conflict => self.server_wins(stored.contact.id, &link.href),
+                        }
+                    }
                     Err(error) => self.refused(&stored, error),
                 }
             }
@@ -603,7 +735,11 @@ impl<'a> Pass<'a> {
             },
         };
         let text = card_text(stored, self.shared.clock.now());
-        match self.session.put(&href, &text, &condition) {
+        let sent = self.session.put(&href, &text, &condition);
+        if sent.is_ok() {
+            self.uploads.answered();
+        }
+        match sent {
             Ok(Stored::Saved { href: placed, etag }) => {
                 self.saved(stored, &text, &placed.unwrap_or(href), etag, true)
             }
@@ -614,7 +750,7 @@ impl<'a> Pass<'a> {
             }) => {
                 self.saved(stored, &text, &placed.unwrap_or(href), etag, false)?;
                 if !error.is_refusal() {
-                    return Err(error.into());
+                    return self.put_off(id, error);
                 }
                 // The next sync uploads the rest alone. Refused again, it
                 // ends in `refused`.
@@ -636,10 +772,11 @@ impl<'a> Pass<'a> {
     /// this card alone, and sending it again would not help: the server's
     /// version comes back and an edit made here is kept beside it.
     fn refused(&mut self, stored: &StoredContact, error: RemoteError) -> Result<(), Error> {
-        if !error.is_refusal() {
-            return Err(error.into());
-        }
         let id = stored.contact.id;
+        if !error.is_refusal() {
+            return self.put_off(id, error);
+        }
+        self.uploads.answered();
         log::warn!(
             "account {}: the server refused the change to contact {id}: {error}",
             self.account
@@ -651,6 +788,20 @@ impl<'a> Pass<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Goes on with the sync when the server failed at this one upload, whose
+    /// change keeps waiting; any other `error` ends it.
+    fn put_off(&mut self, id: ContactId, error: RemoteError) -> Result<(), Error> {
+        if !error.is_put_off() {
+            return Err(error.into());
+        }
+        log::warn!(
+            "account {}: the change to contact {id} waits: {error}",
+            self.account
+        );
+        self.uploads.fail(id, error);
+        Ok(())
     }
 
     /// Keeps the contacts the server refused to take as recovery copies on
@@ -869,6 +1020,13 @@ impl<'a> Pass<'a> {
                 }
             }
         }
+        let waiting = if changed.iter().any(|entry| !held.contains_key(&entry.href)) {
+            self.waiting()?
+        } else {
+            Waiting::default()
+        };
+        // Whether a card listed is left unread for an upload to settle.
+        let mut left = false;
         let wanted: Vec<String> = changed
             .iter()
             .filter(|entry| match held.get(&entry.href) {
@@ -877,7 +1035,11 @@ impl<'a> Pass<'a> {
                     *state == ContactState::Clean
                         && (entry.etag.is_empty() || etag.as_deref() != Some(entry.etag.as_str()))
                 }
-                None => true,
+                None => {
+                    let new = !waiting.hrefs.contains(&entry.href);
+                    left |= !new;
+                    new
+                }
             })
             .map(|entry| entry.href.clone())
             .collect();
@@ -928,16 +1090,37 @@ impl<'a> Pass<'a> {
                         }
                         Some(current)
                     }
+                    None if waiting.is_of(&card) => {
+                        left = true;
+                        continue;
+                    }
                     None => None,
                 };
                 self.apply(&mut *storage, existing, card)?;
             }
         }
-        Ok(if unread == 0 {
+        Ok(if unread == 0 && !left {
             Reading::All
         } else {
             Reading::Some
         })
+    }
+
+    /// The contacts made here that are not uploaded yet.
+    fn waiting(&self) -> Result<Waiting, Error> {
+        let storage = self.lock()?;
+        let mut waiting = Waiting::default();
+        for stored in storage
+            .contacts(&[])?
+            .iter()
+            .chain(&storage.contact_groups()?)
+            .filter(|stored| self.made_here(stored))
+        {
+            let uid = &stored.contact.uid;
+            waiting.hrefs.insert(card_href(&self.book.href, uid));
+            waiting.uids.insert(member_key(uid));
+        }
+        Ok(waiting)
     }
 
     /// Keeps the server's card and saves any conflicting local edit.

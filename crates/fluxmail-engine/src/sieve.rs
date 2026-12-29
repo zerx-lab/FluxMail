@@ -155,6 +155,19 @@ impl SieveCapabilities {
             .any(|extension| extension.eq_ignore_ascii_case(name))
     }
 
+    /// Whether `mailboxexists` takes a folder's name in the form `fileinto`
+    /// does. Cyrus 3.0 converts it for `fileinto` alone, so that what the
+    /// test finds is not where the action files.
+    pub(crate) fn tests_mailbox_names(&self) -> bool {
+        self.supports("mailbox")
+            && !self.implementation.as_deref().is_some_and(|name| {
+                name.contains("Cyrus")
+                    && name
+                        .split_ascii_whitespace()
+                        .any(|word| word.trim_start_matches('v').starts_with("3.0."))
+            })
+    }
+
     /// Whether a script can notify through `method` (a URI scheme such as
     /// `mailto`): the server runs the `enotify` extension and, when it
     /// announces the methods it takes, lists this one.

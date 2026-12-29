@@ -5,6 +5,9 @@
 //! history boundary. Graph builds the query options of the first delta
 //! request into those links.
 //!
+//! A delta cannot expand extended properties, so the size, the reply state
+//! and the threading headers of the messages it names are read in batches.
+//!
 //! A first sync cannot ask a delta for "the newest N": a delta walks the
 //! whole folder, which for a large one is thousands of pages. Instead the
 //! newest N are found by a plain listing of their timestamps, and the delta
@@ -34,14 +37,14 @@ use fluxmail_engine::{
 use fluxmail_proto::{MessageBody, MessageId, SearchCriteria};
 use serde::{Deserialize, Serialize};
 
-use crate::batch::Call;
+use crate::batch::{Answer, Call};
 use crate::http::{Reply, protocol, segment, value};
 use crate::search::{self, Plan};
 use crate::session::GraphSession;
 use crate::stamp;
 use crate::wire::{
     Id, Page, WireAttachment, WireMessage, WireMessageBody, attachments_options, body_options,
-    message_options,
+    delta_options, detail_options, message_options,
 };
 
 /// Messages per page of a listing: full items are large, and Graph answers
@@ -194,6 +197,14 @@ struct DeltaPage {
     more: bool,
 }
 
+/// The messages of a delta that could not be read in full: [`Delta::bare`]
+/// and [`Delta::recheck`].
+#[derive(Default)]
+struct Unread {
+    bare: Vec<String>,
+    recheck: Vec<String>,
+}
+
 impl GraphSession {
     pub(crate) fn changes(
         &self,
@@ -289,7 +300,7 @@ impl GraphSession {
         let mut target = self.http.under(&format!(
             "/mailFolders/{}/messages/delta?{}&$orderby={}",
             segment(folder),
-            message_options(),
+            delta_options(),
             value("receivedDateTime desc"),
         ));
         if let Some(cutoff) = cutoff {
@@ -434,8 +445,13 @@ impl GraphSession {
         }
         upserted.reverse();
         removed.reverse();
-        self.complete(&mut upserted, &mut removed)?;
-        upserted.retain(|message| history.is_none_or(|history| history.has_loaded(message)));
+        let loaded =
+            |message: &WireMessage| history.is_none_or(|history| history.has_loaded(message));
+        // Before, to read nothing in vain; after, for the messages whose
+        // receive time only that reading tells.
+        upserted.retain(loaded);
+        let Unread { bare, recheck } = self.complete(&mut upserted, &mut removed)?;
+        upserted.retain(loaded);
         Ok(Delta {
             arrived: upserted
                 .iter()
@@ -447,25 +463,36 @@ impl GraphSession {
                 .map(|message| message.into_item(folder))
                 .collect(),
             removed,
+            bare,
+            recheck,
             state: page.state,
             more: page.more,
             reset: false,
         })
     }
 
-    /// Reads the messages a delta names with only the properties that
-    /// changed: what is missing there is unchanged, not empty. One that is
-    /// gone by now moves to `removed`.
+    /// Reads what a delta leaves out of `messages`: the details of each, and
+    /// all of one it names with only the properties that changed, as what is
+    /// missing there is unchanged, not empty.
+    ///
+    /// One that Graph fails to give does not hold up its folder: it is kept
+    /// as the delta tells it, or left out when that is only what changed, and
+    /// the engine asks for it again. A partial one that is gone moves to
+    /// `removed`. A whole one Graph says it does not know was named by the
+    /// delta all the same (a new one can be unknown for a moment); a later
+    /// delta tells when it is gone, so it is not asked for by id, which would
+    /// take that answer for a removal.
     fn complete(
         &self,
         messages: &mut Vec<WireMessage>,
         removed: &mut Vec<String>,
-    ) -> Result<(), RemoteError> {
-        let options = message_options();
+    ) -> Result<Unread, RemoteError> {
+        let mut unread = Unread::default();
+        let (all, details) = (message_options(), detail_options());
         let calls: Vec<Call> = messages
             .iter()
-            .filter(|message| message.is_partial())
             .map(|message| {
+                let options = if message.is_partial() { &all } else { &details };
                 Call::get(
                     self.http
                         .under(&format!("/messages/{}?{options}", segment(&message.id))),
@@ -473,24 +500,41 @@ impl GraphSession {
             })
             .collect();
         if calls.is_empty() {
-            return Ok(());
+            return Ok(unread);
         }
-        let mut answers = self.http.batch(&calls)?.into_iter();
-        for message in std::mem::take(messages) {
-            if !message.is_partial() {
-                messages.push(message);
-                continue;
-            }
-            let answer = answers
-                .next()
-                .ok_or_else(|| protocol("Graph left a batch request unanswered"))?;
-            if answer.status == 404 {
-                removed.push(message.id);
-            } else {
-                messages.push(answer.ok()?.json()?);
+        let answers = self.http.batch_settled(&calls)?;
+        // One broken message can fail at every try. When all of them do, the
+        // server is what fails.
+        let outage = answers.len() > 1 && answers.iter().all(Answer::may_be_its_own);
+        if let Some(failed) = answers
+            .iter()
+            .find(|answer| answer.is_transient() && (outage || !answer.may_be_its_own()))
+        {
+            return Err(failed.error());
+        }
+        for (mut message, answer) in std::mem::take(messages).into_iter().zip(answers) {
+            let partial = message.is_partial();
+            let gone = answer.status == 404;
+            match answer.ok().and_then(|answer| answer.json::<WireMessage>()) {
+                Ok(read) if partial => messages.push(read),
+                Ok(read) => {
+                    message.add_details(read);
+                    messages.push(message);
+                }
+                Err(_) if partial && gone => removed.push(message.id),
+                Err(error) => {
+                    log::warn!("a message of a Graph delta could not be read in full: {error}");
+                    if !gone {
+                        unread.recheck.push(message.id.clone());
+                    }
+                    if !partial {
+                        unread.bare.push(message.id.clone());
+                        messages.push(message);
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(unread)
     }
 
     pub(crate) fn older(
@@ -567,11 +611,19 @@ impl GraphSession {
         history: &mut History,
         count: u32,
     ) -> Result<(Vec<RemoteItem>, bool), RemoteError> {
-        let op = if history.seen.is_empty() { "lt" } else { "le" };
+        // Graph compares the fractions of a second it leaves out of the times
+        // it gives, so `le` would pass over the rest of the boundary's second.
+        let before = if history.seen.is_empty() {
+            history.before.clone()
+        } else {
+            let at = stamp::parse(&history.before)
+                .ok_or_else(|| protocol("Graph gave an unknown form of receive time"))?;
+            stamp::format(at.saturating_add(1))
+        };
         let target = self.http.under(&format!(
             "/mailFolders/{}/messages?$filter={}&$orderby={}&{}&$top={}",
             segment(folder),
-            value(&format!("receivedDateTime {op} {}", history.before)),
+            value(&format!("receivedDateTime lt {before}")),
             value("receivedDateTime desc"),
             message_options(),
             count.min(ITEM_PAGE),
@@ -713,6 +765,7 @@ impl GraphSession {
         let more = u32::try_from(items.len()).is_ok_and(|read| read >= wanted);
         let skip = usize::try_from(skip).unwrap_or(usize::MAX).min(items.len());
         items.drain(..skip);
+        let oldest = ArchivePage::oldest_of(items.iter().filter_map(|item| item.received));
         let calls: Vec<Call> = items
             .iter()
             .map(|item| {
@@ -723,12 +776,15 @@ impl GraphSession {
                 )))
             })
             .collect();
-        let messages = self
-            .http
-            .batch_settled(&calls)?
+        let answers = self.http.batch_settled(&calls)?;
+        // As in a delta: one broken message can fail at every try, unlike a
+        // server that fails at all of them.
+        let outage = answers.len() > 1 && answers.iter().all(Answer::may_be_its_own);
+        let messages = answers
             .into_iter()
             .zip(items)
             .map(|(answer, item)| {
+                let own = !outage && answer.may_be_its_own();
                 let listed = answer
                     .ok()
                     .and_then(|answer| answer.json::<Page<WireAttachment>>());
@@ -742,13 +798,14 @@ impl GraphSession {
                     ))),
                     // The whole page would fail the same way.
                     Err(error)
-                        if matches!(
-                            error.kind,
-                            RemoteErrorKind::RateLimited
-                                | RemoteErrorKind::Paced
-                                | RemoteErrorKind::Unreachable
-                                | RemoteErrorKind::Rejected
-                        ) =>
+                        if !own
+                            && matches!(
+                                error.kind,
+                                RemoteErrorKind::RateLimited
+                                    | RemoteErrorKind::Paced
+                                    | RemoteErrorKind::Unreachable
+                                    | RemoteErrorKind::Rejected
+                            ) =>
                     {
                         Err(error)
                     }
@@ -757,7 +814,11 @@ impl GraphSession {
                 }
             })
             .collect::<Result<_, _>>()?;
-        Ok(ArchivePage { messages, more })
+        Ok(ArchivePage {
+            messages,
+            more,
+            oldest,
+        })
     }
 
     /// The ids of the unread messages of `folder` received before `before`

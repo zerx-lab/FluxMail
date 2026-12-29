@@ -234,6 +234,51 @@ fn a_card_that_fails_in_a_report_is_asked_for_alone() {
     assert_eq!(fetched.cards.first().map(|card| &card.vcard), Some(&ada));
 }
 
+/// sabre/dav answers a whole report with 500 for one card it cannot convert,
+/// and that card's `GET` too: only that card goes unread. A gateway's error is
+/// the server being away.
+#[test]
+fn a_card_that_fails_the_whole_report_costs_only_itself() {
+    let dav = Dav::start();
+    let grace = vcard("grace", "Grace");
+    dav.write("ada.vcf", &vcard("ada", "Ada"));
+    dav.write("grace.vcf", &grace);
+    dav.fail_card("ada.vcf", 500);
+    let mut session = open(&dav.url);
+    let hrefs = [dav.card_url("ada.vcf"), dav.card_url("grace.vcf")];
+
+    let fetched = session.fetch(&dav.book(), &hrefs).unwrap();
+    assert_eq!(fetched.unread, hrefs[..1]);
+    assert_eq!(fetched.cards.len(), 1, "{fetched:?}");
+    assert_eq!(fetched.cards.first().map(|card| &card.vcard), Some(&grace));
+
+    for status in [502, 503, 504] {
+        dav.fail_card("ada.vcf", status);
+        let error = session.fetch(&dav.book(), &hrefs).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+    }
+}
+
+/// A 500 to one card's upload or removal is the server failing at that card,
+/// which the engine holds back alone; a gateway's error is an outage.
+#[test]
+fn a_500_to_a_write_is_told_from_a_server_that_is_away() {
+    let dav = Dav::start();
+    let mut session = open(&dav.url);
+    let href = dav.card_url("ada.vcf");
+    for (status, alone) in [(500, true), (502, false), (503, false), (504, false)] {
+        dav.fail_card("ada.vcf", status);
+        let put = session
+            .put(&href, &vcard("ada", "Ada"), &Condition::Create)
+            .unwrap_err();
+        let delete = session.delete(&href, "\"1\"").unwrap_err();
+        for error in [put, delete] {
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+            assert_eq!(error.is_put_off(), alone, "{status}");
+        }
+    }
+}
+
 #[test]
 fn cards_after_any_number_that_fail_are_still_read() {
     let dav = Dav::start();
@@ -283,24 +328,30 @@ fn a_card_that_spoils_a_report_does_not_hold_back_the_others() {
 
 #[test]
 fn a_token_the_server_does_not_know_starts_over() {
-    let dav = Dav::start();
-    dav.write("ada.vcf", &vcard("ada", "Ada"));
-    let mut session = open(&dav.url);
-    let state = BookState {
-        ctag: None,
-        sync_token: Some("stale".to_owned()),
-    };
-    let changes = session.changes(&dav.book(), &state).unwrap();
-    let BookChanges::Full { state, entries } = &changes else {
-        panic!("{changes:?}");
-    };
-    assert_eq!(entries.len(), 1);
-    assert!(
-        state
-            .sync_token
-            .as_deref()
-            .is_some_and(|token| token != "stale")
-    );
+    // Refused with 403, and with 412 by Xandikos.
+    for xandikos in [false, true] {
+        let dav = Dav::start();
+        if xandikos {
+            dav.like_xandikos();
+        }
+        dav.write("ada.vcf", &vcard("ada", "Ada"));
+        let mut session = open(&dav.url);
+        let state = BookState {
+            ctag: None,
+            sync_token: Some("stale".to_owned()),
+        };
+        let changes = session.changes(&dav.book(), &state).unwrap();
+        let BookChanges::Full { state, entries } = &changes else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(entries.len(), 1);
+        assert!(
+            state
+                .sync_token
+                .as_deref()
+                .is_some_and(|token| token != "stale")
+        );
+    }
 }
 
 #[test]

@@ -2771,3 +2771,114 @@ fn manual_refresh_fetches_new_arrivals_even_when_status_and_select_counters_lag(
     assert_eq!(rig.subjects("INBOX"), ["new", "old"]);
     assert_eq!(rig.mailbox("INBOX").unread, 1);
 }
+
+#[test]
+fn messages_the_server_hid_for_a_while_come_back_without_being_news() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["a", "b", "c", "d"]);
+    rig.sync().unwrap();
+    rig.fx.server.hide("INBOX", &[2, 3]);
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["d", "a"]);
+    rig.events();
+
+    rig.fx.server.show_hidden("INBOX");
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["d", "c", "b", "a"]);
+    assert!(rig.news().is_empty());
+    assert_eq!(rig.status_of("INBOX").exists, 4);
+    // With nothing left to find, nothing more is searched for.
+    let searched = rig.fx.server.calls().len();
+    rig.sync().unwrap();
+    assert!(
+        !rig.fx.server.calls()[searched..]
+            .iter()
+            .any(|call| matches!(call, Call::SearchUids(_)))
+    );
+}
+
+#[test]
+fn old_mail_shown_again_beside_new_mail_ends_the_deferral() {
+    let mut rig = Rig::new(2);
+    inbox_with(&rig, &["a", "b", "c", "d", "e", "f"]);
+    rig.fx.server.hide("INBOX", &[1, 2]);
+    rig.sync().unwrap();
+    // The first window: what comes back lies below where history starts.
+    assert_eq!(rig.stored_mailbox("INBOX").history_from, Some(5));
+    rig.events();
+
+    rig.fx.server.show_hidden("INBOX");
+    rig.fx.server.deliver("INBOX", "g", unseen());
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["g", "f", "e"]);
+    assert_eq!(rig.news(), ["g"]);
+    let status = rig.status_of("INBOX");
+    assert_eq!((status.exists, status.uid_next), (7, Some(8)));
+}
+
+#[test]
+fn a_listing_that_cannot_tell_what_is_subscribed_keeps_what_is_stored() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["a"]);
+    rig.fx.server.add_mailbox("Lists", None);
+    rig.session.unsubscribe("Lists").unwrap();
+    rig.sync().unwrap();
+    assert!(!rig.mailbox("Lists").subscribed);
+
+    rig.fx.server.refuse_lsub();
+    rig.fx.server.add_mailbox("Work", None);
+    rig.sync().unwrap();
+
+    assert!(!rig.mailbox("Lists").subscribed);
+    assert!(rig.mailbox("Work").subscribed);
+}
+
+#[test]
+fn a_refused_search_keeps_the_new_mail_the_round_fetched() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["a", "b"]);
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+    rig.events();
+    rig.fx.server.expunge("INBOX", 1);
+    rig.fx.server.deliver("INBOX", "c", unseen());
+    rig.fx
+        .server
+        .refuse(|call| matches!(call, Call::SearchUids(_)));
+
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["c", "b", "a"]);
+    assert_eq!(rig.news(), ["c"]);
+    assert!(rig.progress.refusal.is_some());
+    assert_eq!(rig.status_of("INBOX"), before);
+
+    rig.fx.server.refuse(|_| false);
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["c", "b"]);
+    assert!(rig.news().is_empty());
+}
+
+#[test]
+fn a_heavy_message_with_an_unreadable_structure_is_downloaded_whole() {
+    let mut rig = Rig::with(EngineOptions {
+        whole_message_bytes: 8,
+        ..manual_sync(10)
+    });
+    inbox_with(&rig, &["heavy"]);
+    rig.fx.server.garble_structure("INBOX", 1);
+    rig.sync().unwrap();
+    let id = rig.message("INBOX", "heavy").id;
+    let location = rig.fx.storage.message_location(id).unwrap().unwrap();
+
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    serve::answer(rig.session.as_mut(), &ctx, &Request::Body { id, location }).unwrap();
+
+    assert_eq!(downloaded(&rig), [1]);
+}

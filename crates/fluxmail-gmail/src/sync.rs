@@ -447,6 +447,7 @@ fn apply_page(
         more: checkpoint.history_page.is_some() || checkpoint.retry.is_some(),
         state: checkpoint.encode()?,
         reset,
+        ..Delta::default()
     })
 }
 
@@ -790,6 +791,8 @@ pub(crate) fn archive_page(
         messages.extend(message::archived_files(http, ids)?);
     }
     Ok(ArchivePage {
+        // Gmail's date is the time it received the message.
+        oldest: ArchivePage::oldest_of(messages.iter().flatten().map(|found| found.date)),
         messages,
         more: page.next_page_token.is_some(),
     })

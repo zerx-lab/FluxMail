@@ -809,6 +809,19 @@ pub trait Storage: Send {
         changes: Vec<(MessageId, bool)>,
     ) -> Result<Vec<MessageId>, StorageError>;
 
+    /// Gives each message what it was stored without, taken from the message
+    /// next to it, which is the same one read again: its size, the ids its
+    /// In-Reply-To and References headers name, its List-Id and its
+    /// unsubscribe hint. Only what a stored message lacks is taken over, and
+    /// nothing else. One that now names others is filed with them as a new
+    /// message is, and one stored [`bare`](NewMessage::bare) that names none
+    /// by its subject. Returns the messages that changed, those that changed
+    /// thread included, as stored.
+    fn fill_details(
+        &mut self,
+        read: &[(MessageId, NewMessage)],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
     /// Sets each message's follow-up dates and returns the messages that
     /// exist as stored, in the order given. The dates are the server's:
     /// nothing is marked dirty.
@@ -2240,6 +2253,10 @@ pub struct NewMessage {
     /// placeholder uid and no `remote_id`, like a copy made with `pending`,
     /// and waits for [`relocate_messages`](Storage::relocate_messages).
     pub pending: bool,
+    /// The server did not give the message's details: whether it names others
+    /// is not known, so it is not filed by its subject before
+    /// [`fill_details`](Storage::fill_details) tells.
+    pub bare: bool,
 }
 
 /// What [`Storage::insert_messages`] did.
@@ -2260,6 +2277,8 @@ pub struct MessageRef {
     pub remote_id: Option<String>,
     pub flags: MessageFlags,
     pub keywords: Vec<String>,
+    /// Its size; 0 when it was stored without its details.
+    pub size: u32,
     /// Whether attachments are already known.
     pub has_attachments: Option<bool>,
     /// Outlook's Focused Inbox classification as stored.

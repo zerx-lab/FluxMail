@@ -43,6 +43,9 @@ pub(crate) struct JmapSession {
     /// The server's session state changed: fetch the resource again before
     /// the next call.
     stale: bool,
+    /// The server refused the `anchor` of an `Email/query`: listings go on
+    /// by date instead.
+    pub(crate) anchor_refused: bool,
     /// Blob ids of the emails listed, so that a download needs no lookup.
     blobs: HashMap<String, String>,
     pub(crate) submit: Option<SubmitContext>,
@@ -72,6 +75,7 @@ impl JmapSession {
             session,
             gates,
             stale: false,
+            anchor_refused: false,
             blobs: HashMap::new(),
             submit: None,
             push: None,

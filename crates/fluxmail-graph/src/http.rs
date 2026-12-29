@@ -191,16 +191,22 @@ pub(crate) fn failure(
             } else {
                 (RemoteErrorKind::Unreachable, "is unavailable")
             };
-            RemoteError::new(
+            let error = RemoteError::new(
                 kind,
                 format!("Graph {what} (HTTP {status}); {wait}{detail}"),
-            )
+            );
+            if status == 503 {
+                error.as_answer()
+            } else {
+                error
+            }
         }
         // A request that timed out may have reached Exchange all the same.
         408 | 500..=599 => RemoteError::new(
             RemoteErrorKind::Unreachable,
             format!("Graph failed (HTTP {status}){detail}"),
-        ),
+        )
+        .as_answer(),
         _ => protocol(format!("Graph answered HTTP {status}{detail}")),
     };
     match retry_after {

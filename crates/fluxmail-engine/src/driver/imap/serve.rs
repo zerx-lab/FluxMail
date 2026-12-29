@@ -255,6 +255,11 @@ fn body(
         return whole(session, ctx, id, location, generation);
     }
     let (root, generation) = structure_of(session, ctx, id, location)?;
+    // One the server cannot describe is read whole; a message that is gone
+    // then says so.
+    let Some(root) = root else {
+        return whole(session, ctx, id, location, generation);
+    };
     if let Some((media, subtype)) = root.mime_type.split_once('/')
         && parse::protected_type(
             media,
@@ -292,9 +297,9 @@ pub(super) fn prefetch_body(
         return Ok(());
     }
     let (root, generation) = structure_of(session, ctx, id, location)?;
-    if root.parts.is_empty() {
+    let Some(root) = root.filter(|root| !root.parts.is_empty()) else {
         return Ok(());
-    }
+    };
     if let Some((media, subtype)) = root.mime_type.split_once('/')
         && parse::protected_type(
             media,
@@ -438,12 +443,14 @@ fn text_only(
 
 /// Select the message and return its structure and matching generation.
 /// Take the snapshot before SELECT, which can itself race a replacement.
+/// No structure when the server gives none: the message is gone, or the
+/// server cannot describe it.
 fn structure_of(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
-) -> Result<(BodyPart, u64), Error> {
+) -> Result<(Option<BodyPart>, u64), Error> {
     let (cached, generation) = {
         let storage = ctx.lock()?;
         (
@@ -455,7 +462,7 @@ fn structure_of(
     };
     enter_message(session, ctx, id, location)?;
     if let Some(root) = cached.as_deref().and_then(structure::decode) {
-        return Ok((root, generation));
+        return Ok((Some(root), generation));
     }
     fetch_structure(session, ctx, id, location, generation)
 }
@@ -468,21 +475,21 @@ fn fetch_structure(
     id: MessageId,
     location: &MessageLocation,
     generation: u64,
-) -> Result<(BodyPart, u64), Error> {
-    let root = session
-        .fetch_structure(location.uid)?
-        .ok_or(Error::MessageGone(id))?;
+) -> Result<(Option<BodyPart>, u64), Error> {
+    let Some(root) = session.fetch_structure(location.uid)? else {
+        return Ok((None, generation));
+    };
     let bytes = structure::encode(&root);
     let mut storage = ctx.lock()?;
     if storage.attachment_generation(id)? != Some(generation) {
-        return Ok((root, generation));
+        return Ok((Some(root), generation));
     }
     if let Some(bytes) = bytes {
         storage.set_message_structure(id, bytes)?;
     }
     // Replacing a cached structure that could not be read changes it.
     let generation = storage.attachment_generation(id)?.unwrap_or(generation);
-    Ok((root, generation))
+    Ok((Some(root), generation))
 }
 
 /// Cache a decoded part only if requested and its source is still current.
@@ -495,6 +502,7 @@ fn fetch_part(
     cache: bool,
 ) -> Result<Vec<u8>, Error> {
     let (root, generation) = structure_of(session, ctx, id, location)?;
+    let root = root.ok_or(Error::MessageGone(id))?;
     let found = structure::find(&root, &part.0)
         .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
     let data = session
@@ -524,6 +532,7 @@ fn fetch_part_range(
     length: u64,
 ) -> Result<Vec<u8>, Error> {
     let (root, _) = structure_of(session, ctx, id, location)?;
+    let root = root.ok_or(Error::MessageGone(id))?;
     let found = structure::find(&root, &part.0)
         .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
     session

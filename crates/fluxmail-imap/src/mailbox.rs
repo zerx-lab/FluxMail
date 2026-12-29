@@ -100,7 +100,9 @@ pub(crate) fn parse_list(answers: &[&Answer], utf8: bool) -> Vec<RemoteMailbox> 
         .iter()
         .map(|entry| {
             let mut mailbox = describe(entry, utf8);
-            mailbox.subscribed = mailbox.subscribed || subscribed.contains(key(&entry.name));
+            if subscribed.contains(key(&entry.name)) {
+                mailbox.subscribed = Some(true);
+            }
             mailbox.status = statuses.get(key(&entry.name)).copied();
             mailbox
         })
@@ -284,7 +286,7 @@ pub(crate) fn describe(entry: &ListEntry, utf8: bool) -> RemoteMailbox {
         delimiter: entry.delimiter,
         role: role(&entry.name, entry),
         selectable: !(entry.has("\\Noselect") || entry.has("\\NonExistent")),
-        subscribed: entry.has("\\Subscribed"),
+        subscribed: Some(entry.has("\\Subscribed")),
         shared: false,
         rights: None,
         status: None,

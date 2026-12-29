@@ -37,6 +37,12 @@ pub(crate) struct Folder {
     pub(crate) hidden: bool,
 }
 
+impl Msg {
+    fn received_millis(&self) -> i64 {
+        self.received * 1000 + self.millis
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Msg {
     pub(crate) id: String,
@@ -46,6 +52,9 @@ pub(crate) struct Msg {
     pub(crate) to: Vec<String>,
     pub(crate) cc: Vec<String>,
     pub(crate) received: i64,
+    /// What Exchange keeps of the receive time below a second: it filters
+    /// and sorts by it, and Graph does not show it.
+    pub(crate) millis: i64,
     pub(crate) sent: i64,
     pub(crate) created: i64,
     /// The fake has no clock: a `PATCH` moves this on by a second, an
@@ -224,6 +233,9 @@ pub(crate) struct State {
     pub(crate) batches: Vec<Vec<BatchItem>>,
     /// Apply the next copy normally, then omit its subresponse.
     pub(crate) omit_copy_answer: bool,
+    /// Answer batches with a request whose URL contains this with what is no
+    /// JSON, so many times: a request's `body` is a proxy's HTML.
+    pub(crate) garbling: Option<(String, usize)>,
     /// Somebody files the next message that is deleted from its folder in
     /// this one, just before Graph gets to the deletion.
     pub(crate) moved_meanwhile: Option<String>,
@@ -280,6 +292,7 @@ impl State {
             send_lags: false,
             batches: Vec::new(),
             omit_copy_answer: false,
+            garbling: None,
             moved_meanwhile: None,
             renumber_on_move: false,
             hold: None,
@@ -351,6 +364,7 @@ impl State {
             to: vec!["me@example.com".to_owned()],
             cc: Vec::new(),
             received,
+            millis: 0,
             sent: received - 5,
             created: received,
             modified: received,
@@ -847,7 +861,18 @@ fn batch(state: &mut State, body: &[u8]) -> Response {
         let body = serde_json::from_slice::<Value>(&response.body).unwrap_or(Value::Null);
         responses.push(json!({"id": id, "status": status, "body": body}));
     }
-    Response::json(200, &json!({ "responses": responses }))
+    let mut answer = Response::json(200, &json!({ "responses": responses }));
+    if let Some((needle, times)) = &mut state.garbling
+        && *times > 0
+        && requests
+            .iter()
+            .any(|request| request["url"].as_str().unwrap().contains(needle.as_str()))
+    {
+        *times -= 1;
+        answer.body =
+            br#"{"responses":[{"id":"0","status":503,"body":<html>Unavailable</html>}]}"#.to_vec();
+    }
+    answer
 }
 
 /// The answer of a request that `fault` fails.
@@ -986,6 +1011,17 @@ fn route(
                 "permanentDelete",
             ],
         ) => delete_from_folder(state, folder, id),
+        ("GET", ["me", "messages", _, "attachments"])
+            if query
+                .get("$select")
+                .is_some_and(|select| select.split(',').any(|name| name == "contentId")) =>
+        {
+            Response::error(
+                400,
+                "BadRequest",
+                "Parsing OData Select and Expand failed: Could not find a property named 'contentId' on type 'microsoft.graph.attachment'.",
+            )
+        }
         ("GET", ["me", "messages", id, "attachments"]) => {
             match state.messages.iter().find(|m| m.id == *id) {
                 Some(message) => {
@@ -1262,9 +1298,7 @@ fn passes(m: &Msg, filter: &str) -> bool {
         if let Some(time) = clause.strip_prefix("receivedDateTime ge ") {
             m.received >= stamp::parse(time).unwrap()
         } else if let Some(time) = clause.strip_prefix("receivedDateTime lt ") {
-            m.received < stamp::parse(time).unwrap()
-        } else if let Some(time) = clause.strip_prefix("receivedDateTime le ") {
-            m.received <= stamp::parse(time).unwrap()
+            m.received_millis() < stamp::parse(time).unwrap() * 1000
         } else if let Some(value) = clause.strip_prefix("isRead eq ") {
             m.read == (value == "true")
         } else if let Some(value) = clause.strip_prefix("hasAttachments eq ") {
@@ -1365,7 +1399,7 @@ fn message_list(
             "$search cannot be combined with $filter or $orderby",
         );
     }
-    messages.sort_by_key(|m| std::cmp::Reverse(m.received));
+    messages.sort_by_key(|m| std::cmp::Reverse(m.received_millis()));
     let items = messages
         .into_iter()
         .map(|m| message_json(m, query))
@@ -1919,18 +1953,17 @@ fn folder_delta(state: &mut State, query: &HashMap<String, String>, prefer: &str
     Response::json(200, &out)
 }
 
-/// Delta tokens: `{mode}.{epoch}.{seq}.{offset}.{cutoff}.{expand}.{hex select}`.
+/// Delta tokens: `{mode}.{epoch}.{seq}.{offset}.{cutoff}.{hex select}`.
 /// `mode` is `i` while the first round pages, `d` for later rounds; `seq` is
 /// how much of the change log the round starts from; `cutoff` is the
-/// `receivedDateTime ge` filter (0: none); the select and expand of the
-/// first request ride along, as they do in Graph's links.
+/// `receivedDateTime ge` filter (0: none); the select of the first request
+/// rides along, as it does in Graph's links.
 struct Token {
     mode: char,
     epoch: u32,
     seq: usize,
     offset: usize,
     cutoff: i64,
-    expand: bool,
     select: String,
 }
 
@@ -1938,14 +1971,8 @@ impl Token {
     fn encode(&self) -> String {
         let select: String = self.select.bytes().map(|b| format!("{b:02x}")).collect();
         format!(
-            "{}.{}.{}.{}.{}.{}.{}",
-            self.mode,
-            self.epoch,
-            self.seq,
-            self.offset,
-            self.cutoff,
-            u8::from(self.expand),
-            select
+            "{}.{}.{}.{}.{}.{}",
+            self.mode, self.epoch, self.seq, self.offset, self.cutoff, select
         )
     }
 
@@ -1956,7 +1983,6 @@ impl Token {
         let seq = parts.next()?.parse().ok()?;
         let offset = parts.next()?.parse().ok()?;
         let cutoff = parts.next()?.parse().ok()?;
-        let expand = parts.next()? == "1";
         let hex = parts.next()?;
         let bytes: Vec<u8> = hex
             .as_bytes()
@@ -1969,7 +1995,6 @@ impl Token {
             seq,
             offset,
             cutoff,
-            expand,
             select: String::from_utf8(bytes).unwrap(),
         })
     }
@@ -1984,6 +2009,16 @@ fn delta(
     let Some(folder) = state.resolve_folder(folder).map(|f| f.id.clone()) else {
         return Response::not_found();
     };
+    if query
+        .get("$expand")
+        .is_some_and(|expand| expand.contains("singleValueExtendedProperties"))
+    {
+        return Response::error(
+            400,
+            "BadRequest",
+            "Parsing OData Select and Expand failed: Value cannot be null. (Parameter 'initialState')",
+        );
+    }
     let page: usize = prefer
         .split(',')
         .find_map(|part| part.trim().strip_prefix("odata.maxpagesize="))
@@ -2013,21 +2048,11 @@ fn delta(
                     stamp::parse(time).unwrap()
                 })
                 .unwrap_or(0),
-            expand: query
-                .get("$expand")
-                .is_some_and(|e| e.contains("singleValueExtendedProperties")),
             select: query.get("$select").cloned().unwrap_or_default(),
         },
     };
     // The first request's options live in the token, not in later requests.
-    let mut options = HashMap::new();
-    options.insert("$select".to_owned(), token.select.clone());
-    if token.expand {
-        options.insert(
-            "$expand".to_owned(),
-            "singleValueExtendedProperties".to_owned(),
-        );
-    }
+    let options = HashMap::from([("$select".to_owned(), token.select.clone())]);
 
     // (message id, upsert?) in the order they are reported.
     let mut entries: Vec<(String, bool)> = Vec::new();
@@ -2037,7 +2062,7 @@ fn delta(
             .iter()
             .filter(|m| m.folder == folder && m.received >= token.cutoff)
             .collect();
-        present.sort_by_key(|m| std::cmp::Reverse(m.received));
+        present.sort_by_key(|m| std::cmp::Reverse(m.received_millis()));
         if query.contains_key("$filter") || token.cutoff != 0 {
             present.truncate(5_000);
         }

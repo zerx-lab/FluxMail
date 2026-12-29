@@ -24,8 +24,8 @@ pub(crate) struct Capabilities {
     pub(crate) user: bool,
     /// `SASL` (RFC 5034): the mechanisms, in upper case.
     pub(crate) sasl: Vec<String>,
-    /// `UTF8` (RFC 6856): the `UTF8` command, which lets `USER`, `PASS` and
-    /// `APOP` carry more than ASCII.
+    /// `UTF8` (RFC 6856): the `UTF8` command, after which the server sends
+    /// messages with UTF-8 headers as they are.
     pub(crate) utf8: bool,
     /// `LOGIN-DELAY seconds [USER]` (RFC 2449)
     pub(crate) login_delay: Option<Duration>,
@@ -196,6 +196,25 @@ pub(crate) fn choose(
             })
         }
     }
+}
+
+/// What to try once after the server refused the sign-in by `refused`: the
+/// password itself, when the refusal
+/// [leaves that open](sasl::Mechanism::password_may_still_be_right).
+pub(crate) fn fallback(
+    capabilities: &Capabilities,
+    refused: Method,
+    protection: sasl::Protection,
+) -> Option<Method> {
+    let Method::Password(mechanism) = refused else {
+        return None;
+    };
+    if !mechanism.password_may_still_be_right(protection) {
+        return None;
+    }
+    sasl::plain_password_mechanism(|name| capabilities.offers(name))
+        .map(Method::Password)
+        .or_else(|| capabilities.user.then_some(Method::UserPass))
 }
 
 #[cfg(test)]

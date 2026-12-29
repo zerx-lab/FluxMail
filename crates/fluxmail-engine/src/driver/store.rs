@@ -1,11 +1,14 @@
 //! Shared driver for stores that address messages by opaque server id.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::mem;
 use std::ops::ControlFlow;
 
 use fluxmail_proto::{Event, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary};
 
-use super::{Between, Driver, Listen, Placement, Reply, Request, Scope, Serve, folders_are_labels};
+use super::{
+    Between, Driver, Listen, Placement, Reply, Request, Scope, Serve, Unsynced, folders_are_labels,
+};
 use crate::ops::{self, Op};
 use crate::shared::{Ctx, Locked, Signals};
 use crate::{Error, OpId, RemoteError, RemoteErrorKind, Storage, StoreSession, StoredMailbox};
@@ -18,12 +21,29 @@ mod sync;
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// After how many folders that the server failed at, with none that went
+/// well, a full round ends: it is not the folders, but the server.
+const FAILED_FOLDERS: u32 = 3;
+
 pub(super) struct StoreDriver {
     session: Box<dyn StoreSession>,
     placement: Placement,
     listen: Option<Listen>,
     /// Folders still due in a full round interrupted by the server's quota.
     remaining: Option<HashSet<MailboxId>>,
+    /// Folders whose last sync failed or was put off; they come after the
+    /// others.
+    failing: HashSet<MailboxId>,
+    /// Whether the last listing of the folders or identities failed, was put
+    /// off or was left out.
+    listing_failed: bool,
+    /// Whether the last round failed at one of those two.
+    missed: bool,
+    /// How many rounds waited for what an operation may have made, and the
+    /// message it was at.
+    holds: HashMap<OpId, (Option<MessageId>, u32)>,
+    /// Messages whose flag change the server failed at; they are sent last.
+    stuck: HashSet<MessageId>,
     /// The listing of a folder to empty, interrupted likewise.
     emptying: Option<Emptying>,
     /// What [`Driver::take_refusal`] returns.
@@ -57,6 +77,11 @@ impl StoreDriver {
             placement,
             listen,
             remaining: None,
+            failing: HashSet::new(),
+            listing_failed: false,
+            missed: false,
+            holds: HashMap::new(),
+            stuck: HashSet::new(),
             emptying: None,
             deferred: None,
         }
@@ -87,17 +112,22 @@ impl Driver for StoreDriver {
         let _active = Active(ctx.signals);
         self.session.begin_sync_round();
         self.deferred = None;
+        self.missed = false;
         let mut round = Round {
             driver: self,
             ctx,
             between,
             refusal: None,
             deferred: None,
+            failure: None,
             copy_conflict: None,
             marking: HashSet::new(),
             repair: HashSet::new(),
             relist: false,
             stop_asking: false,
+            unadopted_folders: Vec::new(),
+            unadopted: HashMap::new(),
+            put_aside: false,
         };
         if round.replay()?.is_break() || round.push_flags()?.is_break() {
             return Ok(());
@@ -107,11 +137,19 @@ impl Driver for StoreDriver {
             round.driver.remaining = None;
         }
         let discovery = full && round.driver.remaining.is_none();
-        if discovery || round.relist {
+        let unadopted = mem::take(&mut round.unadopted_folders);
+        if (discovery || round.relist) && !unadopted.is_empty() {
+            // The listing is made up for.
+            round.held(&unadopted);
+            round.driver.listing_failed = true;
+            round.driver.missed = true;
+        } else if discovery || round.relist {
             if round.pause() {
                 return Ok(());
             }
             let listed = round.driver.session.folders();
+            round.driver.listing_failed = listed.as_ref().is_err_and(RemoteError::is_put_off);
+            round.driver.missed |= round.driver.listing_failed;
             if let Some(folders) = round.accept(listed)? {
                 round.store_folders(folders)?;
             }
@@ -121,6 +159,9 @@ impl Driver for StoreDriver {
                 return Ok(());
             }
             let identities = round.driver.session.server_identities();
+            let put_off = identities.as_ref().is_err_and(RemoteError::is_put_off);
+            round.driver.listing_failed |= put_off;
+            round.driver.missed |= put_off;
             // A server without identities has nothing to mirror, and is no
             // reason to fail the round.
             if !matches!(&identities, Err(error) if error.kind == RemoteErrorKind::Unsupported)
@@ -130,9 +171,29 @@ impl Driver for StoreDriver {
             }
         }
         let pending = full.then(|| round.driver.remaining.take()).flatten();
-        let mut mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?.into_iter();
+        let mut mailboxes = ctx.lock()?.mailboxes(Some(ctx.account))?;
+        // A folder that is gone is not to be tried again.
+        if !round.driver.failing.is_empty() {
+            round.driver.failing.retain(|id| {
+                mailboxes
+                    .iter()
+                    .any(|stored| stored.mailbox.id == *id && usable(stored))
+            });
+        }
+        // One that failed last time does not hold back the others again.
+        mailboxes.sort_by_key(|stored| {
+            (
+                round.driver.failing.contains(&stored.mailbox.id),
+                stored.mailbox.role != MailboxRole::Inbox,
+            )
+        });
+        let mut mailboxes = mailboxes.into_iter();
         let mut last_scope = None;
         let mut synced = Vec::new();
+        let mut failed = 0_u32;
+        let mut failure = None;
+        round.failure = None;
+        round.put_aside = false;
         loop {
             let preferred = ctx.shared.preferred_scope();
             if preferred != last_scope {
@@ -161,6 +222,13 @@ impl Driver for StoreDriver {
             if !(selected || round.repair.contains(&id)) || !usable(&stored) {
                 continue;
             }
+            if let Some(unadopted) = round.unadopted.remove(&id) {
+                // Its sync is made up for.
+                round.held(&unadopted);
+                round.driver.failing.insert(id);
+                round.driver.missed = true;
+                continue;
+            }
             match round.sync_folder(stored) {
                 Err(Error::Remote(error)) if full && throttled(&error) => {
                     let mut remaining: HashSet<_> = mailboxes
@@ -175,9 +243,34 @@ impl Driver for StoreDriver {
                     return Err(error.into());
                 }
                 Ok(ControlFlow::Break(())) => return Ok(()),
-                Ok(ControlFlow::Continue(())) => synced.push(id),
-                Err(error) => return Err(error),
+                Ok(ControlFlow::Continue(())) => {
+                    if mem::take(&mut round.put_aside) {
+                        round.driver.failing.insert(id);
+                        round.driver.missed = true;
+                    } else {
+                        round.driver.failing.remove(&id);
+                    }
+                    let Some(error) = round.failure.take() else {
+                        synced.push(id);
+                        continue;
+                    };
+                    failed = failed.saturating_add(1);
+                    if full && synced.is_empty() && failed >= FAILED_FOLDERS {
+                        return Err(error.into());
+                    }
+                    failure = Some(error);
+                }
+                Err(error) => {
+                    round.driver.failing.insert(id);
+                    return Err(error);
+                }
             }
+        }
+        if full
+            && synced.is_empty()
+            && let Some(error) = failure
+        {
+            return Err(error.into());
         }
         // Once the new mail of every folder is in.
         if full && round.check_followed(&synced)?.is_break() {
@@ -200,6 +293,14 @@ impl Driver for StoreDriver {
 
     fn take_refusal(&mut self) -> Option<RemoteError> {
         self.deferred.take()
+    }
+
+    fn unsynced(&self) -> Option<Unsynced> {
+        (self.listing_failed || !self.failing.is_empty()).then(|| Unsynced {
+            listing: self.listing_failed,
+            mailboxes: self.failing.iter().copied().collect(),
+            tried: self.missed,
+        })
     }
 
     fn listener(&self) -> Option<Listen> {
@@ -227,7 +328,19 @@ struct Round<'a, 'ctx, 'between> {
     /// The first request the server put off. What it was for waits for a
     /// later round, and the rest of this one goes on.
     deferred: Option<RemoteError>,
+    /// The last answer that the server failed, until the folder it was about
+    /// is seen to.
+    failure: Option<RemoteError>,
     copy_conflict: Option<MessageId>,
+    /// The operations whose folder made here may be on the server under an
+    /// id nothing here has: listing the folders would store it a second time.
+    unadopted_folders: Vec<OpId>,
+    /// The folders such a message may be in, likewise, with the operations
+    /// that put it there: their sync waits.
+    unadopted: HashMap<MailboxId, Vec<OpId>>,
+    /// Whether the server put off a request of the listing or folder being
+    /// synced.
+    put_aside: bool,
     /// The folders still to be marked read, which the server put off.
     marking: HashSet<MailboxId>,
     repair: HashSet<MailboxId>,
@@ -341,7 +454,11 @@ impl Round<'_, '_, '_> {
                 self.refusal.get_or_insert(error);
                 Ok(None)
             }
-            Err(error) if error.kind == RemoteErrorKind::Deferred => {
+            Err(error) if error.is_put_off() => {
+                self.put_aside = true;
+                if error.answered {
+                    self.failure = Some(error.clone());
+                }
                 self.put_off(error);
                 Ok(None)
             }
@@ -356,7 +473,10 @@ impl Round<'_, '_, '_> {
             "account {}: the server put off a request: {error}",
             self.ctx.account
         );
-        self.deferred.get_or_insert(error);
+        self.deferred.get_or_insert(RemoteError {
+            kind: RemoteErrorKind::Deferred,
+            ..error
+        });
     }
 }
 

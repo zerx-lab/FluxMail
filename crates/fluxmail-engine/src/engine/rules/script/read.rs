@@ -29,7 +29,9 @@
 //! Actions are `fileinto`, `addflag`, `redirect`, `reject`, `ereject`,
 //! `discard`, `addheader`, `deleteheader` and `notify` by `mailto:`, and a
 //! last `stop`. An `addflag` after a `fileinto` has no reading: written
-//! back, it would come before and change what the `fileinto` files.
+//! back, it would come before and change what the `fileinto` files. The one
+//! `if` with an `else` read inside a block is the choice between the two
+//! names of a folder, as one `fileinto` of its UTF-8 name.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -203,7 +205,11 @@ impl Reader<'_> {
         let mut stop = false;
         // A flag set after a `fileinto` does not reach the message filed.
         let mut filed = false;
-        for action in block {
+        let mut block = block.into_iter();
+        while let Some(mut action) = block.next() {
+            if action.name == "if" {
+                action = either_name(action, block.next()?)?;
+            }
             if stop || action.test.is_some() || action.block.is_some() {
                 return None;
             }
@@ -500,6 +506,68 @@ impl Reader<'_> {
 
 fn is_stop(command: &Command) -> bool {
     command.name == "stop" && command.args.is_empty()
+}
+
+/// The `fileinto` that stands for an `if` and its `else` filing in one folder
+/// by whichever of its two names the server knows: the one with the UTF-8
+/// name. `None` for any other choice.
+fn either_name(choice: Command, otherwise: Command) -> Option<Command> {
+    let bare_else =
+        otherwise.name == "else" && otherwise.args.is_empty() && otherwise.test.is_none();
+    if !choice.args.is_empty() || !bare_else {
+        return None;
+    }
+    let test = choice.test?;
+    let [by_utf7] = <[Command; 1]>::try_from(choice.block?).ok()?;
+    let [by_name] = <[Command; 1]>::try_from(otherwise.block?).ok()?;
+    let (copy, name) = filing(&by_name)?;
+    let (utf7_copy, utf7) = filing(&by_utf7)?;
+    if copy != utf7_copy
+        || super::super::utf7_name(name).as_deref() != Some(utf7)
+        || test.name != "allof"
+        || !test.args.is_empty()
+    {
+        return None;
+    }
+    let [missing, present] = test.tests.as_slice() else {
+        return None;
+    };
+    if missing.name != "not" || !missing.args.is_empty() {
+        return None;
+    }
+    let [missing] = missing.tests.as_slice() else {
+        return None;
+    };
+    (asks_for(missing, name) && asks_for(present, utf7)).then_some(by_name)
+}
+
+/// Whether a `fileinto` by name keeps the message too, and the folder.
+fn filing(command: &Command) -> Option<(bool, &str)> {
+    if command.name != "fileinto" || command.test.is_some() || command.block.is_some() {
+        return None;
+    }
+    let (Arg::Strings(folders), tags) = command.args.split_last()? else {
+        return None;
+    };
+    let [folder] = folders.as_slice() else {
+        return None;
+    };
+    let mut copy = false;
+    for tag in tags {
+        match tag {
+            Arg::Tag(tag) if tag == "copy" => copy = true,
+            Arg::Tag(tag) if tag == "create" => {}
+            _ => return None,
+        }
+    }
+    Some((copy, folder))
+}
+
+/// Whether `test` is `mailboxexists` of `folder`.
+fn asks_for(test: &Test, folder: &str) -> bool {
+    test.name == "mailboxexists"
+        && test.tests.is_empty()
+        && matches!(test.args.as_slice(), [Arg::Strings(names)] if *names == [folder])
 }
 
 /// Conditions that hold together (`all`) or one of which holds.

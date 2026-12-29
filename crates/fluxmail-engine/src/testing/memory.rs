@@ -251,6 +251,8 @@ struct StoredMessage {
     bcc: Vec<Correspondent>,
     edits: FlagEdits,
     pending: bool,
+    /// See `NewMessage::bare`.
+    bare: bool,
     /// When the message reached its mailbox (`NewMessage::saved`).
     saved: Option<i64>,
     /// When the server received it (`NewMessage::arrived`).
@@ -275,6 +277,11 @@ struct StoredMessage {
 }
 
 impl StoredMessage {
+    /// What the subject rule files the message by.
+    fn filed_subject(&self) -> Option<SubjectKey> {
+        subject_key(&self.summary.subject, &self.links).filter(|_| !self.bare)
+    }
+
     fn name(&self) -> Option<MessageName> {
         Some(MessageName {
             account: self.summary.account,
@@ -770,6 +777,7 @@ impl StorageData {
                 email_id: message.email_id.clone(),
                 flags: message.summary.flags,
                 keywords: message.summary.keywords.clone(),
+                size: message.summary.size,
                 has_attachments: message.summary.has_attachments,
                 focused: message.summary.focused,
                 follow_up: message.summary.follow_up,
@@ -833,6 +841,49 @@ impl StorageData {
             })
     }
 
+    /// Files the stored message `id` in its conversation: it joins the lowest
+    /// thread among its own and those it is linked to, and the others merge
+    /// into that one. The messages that change thread and are not in `batch`
+    /// are added to `rethreaded`.
+    fn join_thread(
+        &mut self,
+        id: MessageId,
+        batch: &[MessageId],
+        rethreaded: &mut BTreeSet<MessageId>,
+    ) {
+        let Some(message) = self
+            .messages
+            .iter()
+            .find(|message| message.summary.id == id)
+        else {
+            return;
+        };
+        let subject = message.filed_subject();
+        let mut linked = self.linked_threads(
+            message.summary.account,
+            &message.links,
+            subject.as_ref().map(|key| (key, message.summary.date)),
+            Some(id),
+        );
+        linked.insert(message.summary.thread);
+        let Some(target) = linked.pop_first() else {
+            return;
+        };
+        for message in &mut self.messages {
+            if linked.contains(&message.summary.thread) {
+                message.summary.thread = target;
+                if !batch.contains(&message.summary.id) {
+                    rethreaded.insert(message.summary.id);
+                }
+            }
+        }
+        for kept in &mut self.kept_marks {
+            if linked.contains(&kept.thread) {
+                kept.thread = target;
+            }
+        }
+    }
+
     /// The threads of the account's stored messages that are linked to a
     /// message with `links`, other than `except`; with `subject` (the key
     /// and date of a message that names no other), also those the subject
@@ -881,7 +932,8 @@ impl StorageData {
                 .filter(|message| message.summary.account == account)
                 .filter(|message| Some(message.summary.id) != except)
                 .filter_map(|message| {
-                    subject_key(&message.summary.subject, &message.links)
+                    message
+                        .filed_subject()
                         .filter(|other| other.base == key.base)
                         .map(|other| (other.reply, message))
                 })
@@ -2432,6 +2484,7 @@ impl Storage for MemoryStorage {
                 bcc: new.bcc,
                 edits: FlagEdits::default(),
                 pending: new.pending,
+                bare: new.bare,
                 saved: new.saved,
                 arrived: new.arrived,
                 raw: new.raw,
@@ -2475,38 +2528,7 @@ impl Storage for MemoryStorage {
         // Linked once the whole batch is stored, as SQLite does it: the
         // subject rule goes by the dates, not by the order in the batch.
         for &id in &batch {
-            let Some(message) = data
-                .messages
-                .iter()
-                .find(|message| message.summary.id == id)
-            else {
-                continue;
-            };
-            let subject = subject_key(&message.summary.subject, &message.links);
-            let mut linked = data.linked_threads(
-                account,
-                &message.links,
-                subject.as_ref().map(|key| (key, message.summary.date)),
-                Some(id),
-            );
-            linked.insert(message.summary.thread);
-            // Join the lowest linked thread, merging the others into it.
-            let Some(target) = linked.pop_first() else {
-                continue;
-            };
-            for message in &mut data.messages {
-                if linked.contains(&message.summary.thread) {
-                    message.summary.thread = target;
-                    if !batch.contains(&message.summary.id) {
-                        rethreaded.insert(message.summary.id);
-                    }
-                }
-            }
-            for kept in &mut data.kept_marks {
-                if linked.contains(&kept.thread) {
-                    kept.thread = target;
-                }
-            }
+            data.join_thread(id, &batch, &mut rethreaded);
         }
         // What is kept of a conversation follows it to its new name.
         for (thread, id) in back {
@@ -3206,6 +3228,60 @@ impl Storage for MemoryStorage {
         Ok(changed)
     }
 
+    fn fill_details(
+        &mut self,
+        read: &[(MessageId, NewMessage)],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let mut data = locked(&self.0);
+        let mut changed = BTreeSet::new();
+        let mut naming = Vec::new();
+        for (id, new) in read {
+            let Some((message, clock)) = data.message_and_clock(*id) else {
+                continue;
+            };
+            let mut wrote = false;
+            if message.summary.size == 0 && new.size != 0 {
+                message.summary.size = new.size;
+                wrote = true;
+            }
+            if message.summary.list_id.is_none() && new.list_id.is_some() {
+                message.summary.list_id.clone_from(&new.list_id);
+                wrote = true;
+            }
+            if message.summary.unsubscribe_hint.is_none() && new.unsubscribe_hint.is_some() {
+                message.summary.unsubscribe_hint = new.unsubscribe_hint;
+                wrote = true;
+            }
+            let was_bare = std::mem::take(&mut message.bare);
+            let names = !(new.links.in_reply_to.is_empty() && new.links.references.is_empty());
+            let links = &mut message.links;
+            if links.in_reply_to.is_empty() && links.references.is_empty() && (names || was_bare) {
+                links.in_reply_to.clone_from(&new.links.in_reply_to);
+                links.references.clone_from(&new.links.references);
+                naming.push(*id);
+                wrote = true;
+            }
+            if wrote {
+                clock.changed();
+                changed.insert(*id);
+            }
+        }
+        for &id in &naming {
+            data.join_thread(id, &naming, &mut changed);
+        }
+        data.mute_joined(&naming, &mut changed);
+        if !changed.is_empty() {
+            data.writes += 1;
+        }
+        Ok(changed
+            .into_iter()
+            .filter_map(|id| {
+                data.location(id)
+                    .map(|(message, _)| message.summary.clone())
+            })
+            .collect())
+    }
+
     fn set_follow_ups(
         &mut self,
         changes: &[(MessageId, Option<fluxmail_proto::FollowUp>)],
@@ -3434,6 +3510,7 @@ impl Storage for MemoryStorage {
                 bcc: source.bcc.clone(),
                 edits: FlagEdits::default(),
                 pending,
+                bare: source.bare,
                 saved: source.saved,
                 arrived: source.arrived,
                 raw: source.raw.clone(),

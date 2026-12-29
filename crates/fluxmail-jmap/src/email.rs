@@ -178,11 +178,12 @@ impl EmailDoc {
 
     pub(crate) fn into_item(self) -> RemoteItem {
         let (flags, keywords) = split_keywords(&self.keywords);
+        let received = self.received();
         let date = self
             .sent_at
             .as_deref()
             .and_then(parse_date)
-            .or_else(|| self.received())
+            .or(received)
             .unwrap_or(0);
         let listing = if self.list_unsubscribe.is_some()
             || self.list_unsubscribe_post.is_some()
@@ -220,6 +221,7 @@ impl EmailDoc {
             to: correspondents(self.to),
             cc: correspondents(self.cc),
             date,
+            received,
             size: u32::try_from(self.size.unwrap_or(0)).unwrap_or(u32::MAX),
             flags,
             keywords,

@@ -8855,6 +8855,115 @@ fn subjected(message_id: &str, subject: &str, date: i64, references: &[&str]) ->
 }
 
 #[test]
+fn details_read_later_fill_what_a_message_lacks_and_file_it() {
+    let (mut storage, _, inbox) = with_inbox();
+    let add = |storage: &mut SqliteStorage, new: NewMessage| {
+        storage
+            .insert_messages(inbox, vec![new])
+            .unwrap()
+            .added
+            .remove(0)
+    };
+    let root = add(&mut storage, subjected("root@x", "Plans", 10, &[]));
+    let bare = add(
+        &mut storage,
+        NewMessage {
+            size: 0,
+            ..subjected("bare@x", "Re: Unrelated", 20, &[])
+        },
+    );
+    let child = add(&mut storage, subjected("child@x", "Child", 30, &["bare@x"]));
+    assert_eq!(child.thread, bare.thread);
+    assert_ne!(bare.thread, root.thread);
+
+    let read = NewMessage {
+        size: 42,
+        list_id: Some("list.example.com".to_owned()),
+        unsubscribe_hint: Some(fluxmail_proto::UnsubscribeHint::Web),
+        links: ThreadLinks {
+            in_reply_to: strings(&["root@x"]),
+            references: strings(&["root@x"]),
+            ..ThreadLinks::default()
+        },
+        ..NewMessage::default()
+    };
+    let changed = storage.fill_details(&[(bare.id, read.clone())]).unwrap();
+
+    // The one that was filled, and the one that moved with it.
+    assert_eq!(ids(&changed), [bare.id, child.id]);
+    assert!(changed.iter().all(|row| row.thread == root.thread));
+    assert_eq!(changed[0].size, 42);
+    assert_eq!(changed[0].list_id.as_deref(), Some("list.example.com"));
+    assert_eq!(
+        changed[0].unsubscribe_hint,
+        Some(fluxmail_proto::UnsubscribeHint::Web)
+    );
+    assert_eq!(changed[0].subject, "Re: Unrelated");
+    let links = storage.message_links(bare.id).unwrap().unwrap();
+    assert_eq!(links.message_id.as_deref(), Some("bare@x"));
+    assert_eq!(links.in_reply_to, strings(&["root@x"]));
+    assert_eq!(links.references, strings(&["root@x"]));
+
+    // What a message has stays.
+    let other = NewMessage {
+        size: 7,
+        list_id: Some("other.example.com".to_owned()),
+        links: ThreadLinks {
+            in_reply_to: strings(&["child@x"]),
+            ..ThreadLinks::default()
+        },
+        ..read
+    };
+    assert!(
+        storage
+            .fill_details(&[(bare.id, other)])
+            .unwrap()
+            .is_empty()
+    );
+    let links = storage.message_links(bare.id).unwrap().unwrap();
+    assert_eq!(links.in_reply_to, strings(&["root@x"]));
+}
+
+#[test]
+fn a_message_stored_bare_is_filed_by_its_subject_once_its_details_are_read() {
+    let (mut storage, _, inbox) = with_inbox();
+    let add = |storage: &mut SqliteStorage, new: NewMessage| {
+        storage
+            .insert_messages(inbox, vec![new])
+            .unwrap()
+            .added
+            .remove(0)
+    };
+    let bare = |id: &str, date: i64| NewMessage {
+        size: 0,
+        bare: true,
+        ..subjected(id, "Re: Plans", date, &[])
+    };
+    let real = add(&mut storage, subjected("real@x", "Order", 5, &[]));
+    let plans = add(&mut storage, subjected("plans@x", "Plans", 10, &[]));
+    let naming = add(&mut storage, bare("naming@x", 20));
+    let lost = add(&mut storage, bare("lost@x", 30));
+    assert_eq!(naming.thread.get(), naming.id.get());
+    assert_eq!(lost.thread.get(), lost.id.get());
+
+    let details = |named: &[&str]| NewMessage {
+        size: 42,
+        links: ThreadLinks {
+            in_reply_to: strings(named),
+            ..ThreadLinks::default()
+        },
+        ..NewMessage::default()
+    };
+    let read = [(naming.id, details(&["real@x"])), (lost.id, details(&[]))];
+    let changed = storage.fill_details(&read).unwrap();
+
+    assert_eq!(ids(&changed), [naming.id, lost.id]);
+    assert_eq!(changed[0].thread, real.thread);
+    assert_eq!(changed[1].thread, plans.thread);
+    assert!(storage.fill_details(&read).unwrap().is_empty());
+}
+
+#[test]
 fn a_reply_that_lost_its_headers_joins_the_conversation_of_its_subject() {
     let (mut storage, _, inbox) = with_inbox();
     let first = storage

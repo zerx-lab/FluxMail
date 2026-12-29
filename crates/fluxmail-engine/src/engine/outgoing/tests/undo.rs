@@ -183,12 +183,8 @@ impl StoreSession for Jmap {
             }
         }
         Ok(Delta {
-            arrived: Vec::new(),
-            upserted: Vec::new(),
-            removed: Vec::new(),
             state: "unchanged".into(),
-            more: false,
-            reset: false,
+            ..Delta::default()
         })
     }
 

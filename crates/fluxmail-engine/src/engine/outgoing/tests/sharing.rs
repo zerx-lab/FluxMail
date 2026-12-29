@@ -97,6 +97,7 @@ fn item(subject: &str) -> crate::RemoteItem {
         to: vec![],
         cc: vec![],
         date: 1,
+        received: Some(1),
         size: 1,
         flags: fluxmail_proto::MessageFlags::default(),
         keywords: vec![],

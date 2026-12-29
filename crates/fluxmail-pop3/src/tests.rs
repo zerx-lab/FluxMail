@@ -1,6 +1,7 @@
 //! The connector and its sessions against scripted servers on loopback.
 
-use std::net::TcpStream;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -641,16 +642,20 @@ fn utf8_is_switched_on_before_a_non_ascii_user_and_pass() {
 }
 
 #[test]
-fn utf8_is_left_alone_for_ascii_credentials() {
+fn utf8_is_switched_on_before_a_sasl_sign_in_too() {
+    // Without it, the server wraps messages with UTF-8 headers, or refuses
+    // them.
     let steps = join(vec![
         vec![send(READY)],
-        capa("USER\r\nUTF8\r\n"),
-        user_pass(),
+        capa("SASL PLAIN\r\nUTF8\r\n"),
+        talk("UTF8", "+OK\r\n"),
+        talk("AUTH PLAIN", "+ \r\n"),
+        talk(&b64(&sasl::plain("", USER, PASSWORD)), "+OK\r\n"),
         capa(FULL),
     ]);
     let (server, result) = connect_with(|_| steps, &password_login());
     drop(result.unwrap());
-    assert!(!server.finish().iter().any(|line| line == "UTF8"));
+    server.finish();
 }
 
 #[test]
@@ -809,9 +814,9 @@ fn login_delay_refusal_waits_as_long_as_the_server_announced() {
 fn response_codes_are_read_in_any_case_and_after_any_command() {
     // A busy server can refuse a command in the transaction state too.
     let mut steps = ready(FULL);
-    steps.extend(talk("RETR 1", "-ERR [sys/temp] disk busy\r\n"));
+    steps.extend(talk("TOP 1 0", "-ERR [sys/temp] disk busy\r\n"));
     let (server, mut session) = session_with(steps);
-    let error = session.retrieve(1).unwrap_err();
+    let error = session.headers(&[1]).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Unreachable);
     assert_eq!(error.retry_after, Some(Duration::from_secs(300)));
     // Unreachable ends the session.
@@ -901,20 +906,141 @@ fn list_merges_uidl_and_list_after_one_pipelined_write() {
 }
 
 #[test]
-fn list_skips_what_follows_the_size_but_a_uidl_line_has_nothing_more() {
+fn list_takes_long_ids_and_ids_with_spaces_and_leaves_out_only_what_has_no_id() {
+    let long = "x".repeat(100);
     let mut steps = ready(FULL);
     steps.extend([
         expect("UIDL"),
         expect("LIST"),
-        send("+OK\r\n1 aaa\r\n.\r\n+OK\r\n1 120 extra words\r\n.\r\n"),
+        send(format!(
+            "+OK\r\n1 {long}\r\n2 bbb  extra words\r\n.\r\n\
+             +OK\r\n1 120 extra words\r\n2 130\r\n.\r\n"
+        )),
+        // An id that is not printable ASCII, a message `UIDL` leaves out and
+        // one `LIST` leaves out.
         expect("UIDL"),
         expect("LIST"),
-        send("+OK\r\n1 aaa extra\r\n.\r\n+OK\r\n1 120\r\n.\r\n"),
+        send(
+            "+OK\r\n1 é\r\n2 bbb\r\n4 ddd\r\n.\r\n\
+             +OK\r\n1 10\r\n2 20\r\n3 30\r\n.\r\n",
+        ),
+        // The first word of an id is not what tells it from another.
+        expect("UIDL"),
+        expect("LIST"),
+        send(
+            "+OK\r\n1 < 1@x>\r\n2 bbb\r\n3 < 2@x>\r\n.\r\n\
+             +OK\r\n1 10\r\n2 20\r\n3 30\r\n.\r\n",
+        ),
     ]);
     let (server, mut session) = session_with(steps);
-    assert_eq!(session.list().unwrap(), [entry(1, "aaa", 120)]);
-    assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
+    assert_eq!(
+        session.list().unwrap(),
+        [entry(1, &long, 120), entry(2, "bbb\textra\twords", 130)]
+    );
+    assert!(!session.listing_is_partial());
+    assert_eq!(
+        session.list().unwrap(),
+        [entry(2, "bbb", 20), entry(4, "ddd", 0)]
+    );
+    assert!(session.listing_is_partial());
+    assert_eq!(
+        session.list().unwrap(),
+        [
+            entry(1, "<\t1@x>", 10),
+            entry(2, "bbb", 20),
+            entry(3, "<\t2@x>", 30)
+        ]
+    );
+    assert!(!session.listing_is_partial());
     drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_large_maildrop_is_given_longer_to_list_than_other_answers() {
+    let mut steps = ready("UIDL\r\n");
+    steps.extend([
+        expect("UIDL"),
+        Step::Pause(Duration::from_secs(3)),
+        send("+OK\r\n1 aaa\r\n.\r\n"),
+    ]);
+    steps.extend(talk("LIST", "+OK\r\n1 7\r\n.\r\n"));
+    let server = FakeServer::start(Transport::Plain, |_| steps);
+    let mut session = Pop3Connector::new(Network::new())
+        .with_timeouts(Duration::from_secs(10), Duration::from_secs(1))
+        .connect(&endpoint(server.port(), Security::Plain), &password_login())
+        .unwrap();
+    assert_eq!(session.list().unwrap(), [entry(1, "aaa", 7)]);
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_refused_retr_is_about_that_message_whatever_its_code() {
+    let mut steps = ready(FULL);
+    steps.extend(talk("RETR 1", "-ERR [SYS/TEMP] not now\r\n"));
+    steps.extend(talk("RETR 2", "+OK\r\nSubject: two\r\n.\r\n"));
+    let (server, mut session) = session_with(steps);
+    let error = session.retrieve(1).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    assert!(error.message.contains("SYS/TEMP"), "{error}");
+    assert_eq!(session.retrieve(2).unwrap(), b"Subject: two\r\n");
+    drop(session);
+    server.finish();
+}
+
+#[test]
+fn a_server_with_tls_too_old_to_share_is_named_as_such() {
+    // It answers the `ClientHello` with the fatal alert `handshake_failure`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).unwrap();
+        let length = u16::from_be_bytes([header[3], header[4]]);
+        stream
+            .read_exact(&mut vec![0u8; usize::from(length)])
+            .unwrap();
+        stream.write_all(&[21, 3, 3, 0, 2, 2, 40]).unwrap();
+    });
+    let error = failure(
+        Pop3Connector::new(Network::new())
+            .connect(&endpoint(port, Security::Tls), &password_login()),
+    );
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert!(error.message.contains("no TLS version"), "{error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_that_cannot_check_scram_takes_the_password_once_under_tls() {
+    // A server that hands passwords to `saslauthd` refuses the client's
+    // first message of a mechanism it advertises.
+    let attempts = |answer: &str| {
+        join(vec![
+            vec![send(READY)],
+            capa("USER\r\nSASL PLAIN SCRAM-SHA-256\r\n"),
+            talk("AUTH SCRAM-SHA-256", "+ \r\n"),
+            talk(
+                &b64(b"n,,n=user,r=rOprNGfwEbeRWgbNEkqO"),
+                "-ERR [AUTH] authentication failure\r\n",
+            ),
+            talk("AUTH PLAIN", "+ \r\n"),
+            talk(&b64(&sasl::plain("", "user", "pencil")), answer),
+        ])
+    };
+    let mut steps = attempts("+OK\r\n");
+    steps.extend(capa(FULL));
+    let (server, result) = open_scram(steps);
+    drop(result.unwrap());
+    server.finish();
+
+    // A wrong password is still one, and gets no third try.
+    let (server, result) = open_scram(attempts("-ERR [AUTH] bad credentials\r\n"));
+    let error = failure(result);
+    assert_eq!(error.kind, RemoteErrorKind::Rejected);
+    assert!(error.message.contains("bad credentials"), "{error}");
     server.finish();
 }
 
@@ -958,24 +1084,6 @@ fn list_rejects_repeated_message_numbers_even_if_both_answers_agree() {
 }
 
 #[test]
-fn list_rejects_uidls_that_are_not_one_to_seventy_printable_ascii_octets() {
-    let long = "x".repeat(71);
-    for uid in ["é", long.as_str()] {
-        let mut steps = ready(FULL);
-        steps.extend([
-            expect("UIDL"),
-            expect("LIST"),
-            send(format!("+OK\r\n1 {uid}\r\n.\r\n+OK\r\n1 10\r\n.\r\n")),
-        ]);
-        steps.extend(talk("QUIT", "+OK\r\n"));
-        let (server, mut session) = session_with(steps);
-        assert_eq!(session.list().unwrap_err().kind, RemoteErrorKind::Protocol);
-        session.quit().unwrap();
-        server.finish();
-    }
-}
-
-#[test]
 fn list_without_pipelining_asks_one_command_at_a_time() {
     let mut steps = ready("UIDL\r\n");
     steps.extend(talk("UIDL", "+OK\r\n1 aaa\r\n.\r\n"));
@@ -1001,12 +1109,12 @@ fn an_empty_inbox_lists_nothing() {
 }
 
 #[test]
-fn answers_that_disagree_are_a_protocol_error_and_the_session_lives_on() {
+fn a_listing_with_no_usable_id_at_all_is_a_protocol_error_and_the_session_lives_on() {
     let mut steps = ready(FULL);
     steps.extend([
         expect("UIDL"),
         expect("LIST"),
-        send("+OK\r\n1 aaa\r\n2 bbb\r\n.\r\n+OK\r\n1 100\r\n.\r\n"),
+        send("+OK\r\n1 é\r\n.\r\n+OK\r\n1 100\r\n.\r\n"),
     ]);
     steps.extend(talk("QUIT", "+OK\r\n"));
     let (server, mut session) = session_with(steps);
@@ -1342,10 +1450,10 @@ fn a_garbled_answer_ends_the_session() {
     steps.extend(talk("RETR 1", "this is not a status line\r\n"));
     steps.push(Step::Drain);
     let (server, mut session) = session_with(steps);
-    assert_eq!(
-        session.retrieve(1).unwrap_err().kind,
-        RemoteErrorKind::Protocol
-    );
+    // The message took the connection with it, as one that drops it does.
+    let error = session.retrieve(1).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert!(error.message.contains("unexpected line"), "{error}");
     // Replies can no longer be matched with commands: nothing more is sent.
     let error = session.retrieve(1).unwrap_err();
     assert_eq!(error.kind, RemoteErrorKind::Unreachable);
