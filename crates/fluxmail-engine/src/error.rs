@@ -18,6 +18,8 @@ pub enum Error {
     AccountNotFound(AccountId),
     #[error("the consequences of removing this account have changed")]
     AccountRemovalChanged,
+    #[error("review the mail that could be sent or saved through the new server settings")]
+    OutgoingServerChanged,
     #[error(
         "Switching to or from the Gmail API requires a new account. Remove this account before adding it again with the same address."
     )]
@@ -306,6 +308,7 @@ impl From<Error> for Failure {
             Error::CopyOutcomeUnknown(_)
             | Error::AccountExists(_)
             | Error::AccountRemovalChanged
+            | Error::OutgoingServerChanged
             | Error::GmailProtocolChange
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)

@@ -34,6 +34,7 @@ use crate::{
 
 use deliver::wake_at;
 pub(crate) use deliver::{drain, drain_ahead};
+pub(super) use relay::smtp_username;
 
 const MDN_SENT: &str = "$MDNSent";
 
@@ -562,7 +563,7 @@ impl Engine {
             .shared
             .submissions
             .smtp_features(draft.account, self.shared.clock.now());
-        let (identity, reply, can_reuse) = {
+        let (identity, reply, can_reuse, original_settings) = {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
             check_available_draft(&*storage, draft.account, replaces)?;
@@ -606,6 +607,7 @@ impl Engine {
                     && draft.protection.is_none()
                     && matches!(account.settings, Some(ServerSettings::Imap(_)))
                     && known.is_none_or(|features| features.burl_imap),
+                account.settings,
             )
         };
 
@@ -861,6 +863,15 @@ impl Engine {
             copies,
             &sources,
             |storage| {
+                if let Some(previous) = &original_settings
+                    && super::accounts::destination_changed(
+                        previous,
+                        &configured(&**storage, draft.account)?,
+                        kind,
+                    )
+                {
+                    return Err(Error::OutgoingServerChanged);
+                }
                 // Loading files and signing can outlive a change of
                 // identity. Check under the lock that covers insertion.
                 if sending

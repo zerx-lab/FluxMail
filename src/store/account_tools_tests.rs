@@ -321,6 +321,12 @@ impl Server {
         }
     }
 
+    fn queued_ids(&self) -> Vec<OutboxId> {
+        (1..=self.queued.get())
+            .map(|id| OutboxId::new(i64::from(id)))
+            .collect()
+    }
+
     fn query(&self, query: Query) -> Result<Response, Failure> {
         let lacks = || Err(Failure::new(FailureKind::Unsupported, "not offered"));
         let is_jmap = matches!(
@@ -336,6 +342,9 @@ impl Server {
             Query::AccountRemovalImpact(id) => {
                 Response::AccountRemovalImpact(self.removal_impact(id))
             }
+            Query::OutgoingServerChange {
+                account: ACCOUNT, ..
+            } => Response::OutgoingServerChange(self.queued_ids()),
             Query::Mailboxes => Response::Mailboxes(self.mailboxes()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
             Query::Outbox => Response::Outbox(Vec::new()),
@@ -497,6 +506,26 @@ impl Server {
                     settings,
                     secret,
                 });
+            }
+            Command::ConfigureAccountChecked {
+                id: ACCOUNT,
+                previous,
+                settings,
+                expected,
+                ..
+            } => {
+                if expected != self.queued_ids()
+                    || self
+                        .accounts
+                        .borrow()
+                        .first()
+                        .and_then(|a| a.settings.as_ref())
+                        != Some(previous.as_ref())
+                {
+                    return Err(Failure::new(FailureKind::Conflict, "different queue"));
+                }
+                log(format!("reviewed {} items", expected.len()));
+                self.update(|account| account.settings = Some(settings));
             }
             Command::ConfigureAccount {
                 settings, secret, ..
@@ -1816,6 +1845,55 @@ fn asked(app: &mut Headless) -> Result<String, String> {
         waited += TICK;
     }
     Err("nothing was asked".to_owned())
+}
+
+#[test]
+fn changing_the_sending_server_checks_the_queue_again_after_confirmation() -> Outcome {
+    const OPEN: &str = "role:button[Server settings]";
+    const SAVE: &str = "role:button[Save settings]";
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<FullServer>(), desktop);
+        app.wait_for(OPEN)?;
+        app.press(OPEN)?;
+        app.wait_for("label:Outgoing host")?;
+        retype(&mut app, "label:Outgoing host", "new.example.net")?;
+        retype(&mut app, "label:Username", "private-login")?;
+        app.type_text("label:Password", "private-password")?;
+        app.send_host_event("queue", JsonValue::from(2))?;
+        app.answer_dialogs_myself();
+        app.press(SAVE)?;
+        let prompt = asked(&mut app)?;
+        if !prompt.contains("new.example.net") || !prompt.contains("(2)") {
+            return Err("the review must name the new host and both affected items".into());
+        }
+        for private in ["private-login", "private-password", "ann@example.net"] {
+            if prompt.contains(private) {
+                return Err("the review exposed a private account detail".into());
+            }
+        }
+        app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
+        app.wait_for(SAVE)?;
+        send(&mut app, "log")?;
+        absent(&mut app, "text:/^reviewed /")?;
+        same(
+            app.screen().input_text("label:Outgoing host")?,
+            Some("new.example.net"),
+        )?;
+
+        app.press(SAVE)?;
+        asked(&mut app)?;
+        app.send_host_event("queue", JsonValue::from(3))?;
+        app.answer_dialog(DialogAnswer::Press("Use new settings".to_owned()))?;
+        let prompt = asked(&mut app)?;
+        if !prompt.contains("Outbox changed") || !prompt.contains("(3)") {
+            return Err("the updated review must cover all three items".into());
+        }
+        app.answer_dialog(DialogAnswer::Press("Use new settings".to_owned()))?;
+        app.wait_for_gone(SAVE, GONE)?;
+        logged(&mut app, "reviewed 3 items")?;
+        absent(&mut app, "reviewed 2 items")?;
+    }
+    Ok(())
 }
 
 #[test]

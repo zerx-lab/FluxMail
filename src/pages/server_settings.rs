@@ -532,6 +532,99 @@ pub(super) fn server_settings_dialog(
     )
 }
 
+/// Only host names from the validated form appear in the prompt. Never
+/// display the username, password, message subjects or recipients.
+fn changed_destinations(previous: &ServerSettings, settings: &ServerSettings) -> Option<String> {
+    let old = editable(previous)?;
+    let new = editable(settings)?;
+    let login = old.username != new.username;
+    let mut lines = Vec::new();
+    if login || !new.outgoing.host.eq_ignore_ascii_case(&old.outgoing.host) {
+        lines.push(nsh_core::t!(
+            "accounts.server.outgoing_submit",
+            host = &new.outgoing.host
+        ));
+    }
+    if new.protocol == Protocol::Imap
+        && (login
+            || new.protocol != old.protocol
+            || !new.incoming.host.eq_ignore_ascii_case(&old.incoming.host))
+    {
+        lines.push(nsh_core::t!(
+            "accounts.server.outgoing_store",
+            host = &new.incoming.host
+        ));
+    }
+    if login {
+        lines.push(nsh_core::t!("accounts.server.outgoing_login"));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Repeat a review when a different set of messages would be affected.
+/// The engine also checks under the lock that commits the new settings.
+async fn save_reviewed(
+    store: Store,
+    original: &Account,
+    settings: ServerSettings,
+    secret: String,
+    still_current: impl Fn() -> bool,
+) -> Result<bool, Message> {
+    let change = original
+        .settings
+        .as_ref()
+        .and_then(|previous| Some((previous, changed_destinations(previous, &settings)?)));
+    let Some((previous, destinations)) = change else {
+        store
+            .configure_mail_servers(original.id, settings, secret, None)
+            .await?;
+        return Ok(true);
+    };
+    let mut stale = None;
+    loop {
+        let ids = store.outgoing_server_change(original.id, &settings).await?;
+        if !still_current() || stale.as_ref() == Some(&ids) {
+            return Err(Message::Label("accounts.server.changed"));
+        }
+        if !ids.is_empty() {
+            let title = if stale.is_some() {
+                nsh_core::t!("accounts.server.outgoing_changed")
+            } else {
+                nsh_core::t!("accounts.server.outgoing_title")
+            };
+            if !ui::confirm_text(
+                title,
+                nsh_core::t!(
+                    "accounts.server.outgoing_detail",
+                    count = ids.len(),
+                    destinations = &destinations
+                ),
+                "accounts.server.outgoing_confirm",
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+            if !still_current() {
+                return Err(Message::Label("accounts.server.changed"));
+            }
+        }
+        match store
+            .configure_mail_servers(
+                original.id,
+                settings.clone(),
+                secret.clone(),
+                Some((previous, &ids)),
+            )
+            .await
+        {
+            Ok(()) => return Ok(true),
+            Err(Message::Conflict) => stale = Some(ids),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Saves what `read` returns to the account and closes the dialog; a draft
 /// that is not ready stays with its feedback.
 fn save_action(
@@ -571,13 +664,18 @@ fn save_action(
         });
         let owner = Owner::current();
         let auth = settings.auth();
+        let original = original.clone();
         store.run_operation(async move {
-            match store
-                .configure_mail_servers(original.id, settings, secret)
-                .await
-            {
-                Ok(()) if owner.is_live() => close(),
-                Ok(()) => {}
+            let current = || {
+                owner.is_live()
+                    && account.with_untracked(|current| current.settings == original.settings)
+            };
+            match save_reviewed(store, &original, settings, secret, current).await {
+                Ok(true) if owner.is_live() => close(),
+                Ok(true) => {}
+                Ok(false) => {
+                    work.try_set(Work::Idle);
+                }
                 Err(error) => {
                     work.try_set(Work::Idle);
                     store.report("notifications.save_servers", error.refused(&auth));

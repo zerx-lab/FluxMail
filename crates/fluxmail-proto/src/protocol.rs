@@ -34,6 +34,12 @@ pub enum Query {
     Accounts,
     /// A local review for [`Command::RemoveAccountChecked`].
     AccountRemovalImpact(AccountId),
+    /// Local outbox entries that would send or upload mail to a different
+    /// host or login. This inspection does not sign in or take a password.
+    OutgoingServerChange {
+        account: AccountId,
+        settings: Box<ServerSettings>,
+    },
     /// The servers an address most likely uses, best first: a known
     /// provider's, else what the domain publishes (Mozilla autoconfig, DNS
     /// SRV, Exchange and Microsoft autodiscover, JMAP well-known). Several
@@ -741,6 +747,7 @@ pub enum Query {
 pub enum Response {
     Accounts(Vec<Account>),
     AccountRemovalImpact(crate::AccountRemovalImpact),
+    OutgoingServerChange(Vec<OutboxId>),
     ServerSettings(Vec<ServerSettings>),
     NetworkSettings(NetworkSettings),
     ServerCertificate(Vec<CertificateInfo>),
@@ -902,6 +909,15 @@ pub enum Command {
         id: AccountId,
         settings: ServerSettings,
         secret: Option<String>,
+    },
+    /// Apply a reviewed change of servers. A different account configuration
+    /// or set of affected outbox entries returns [`FailureKind::Conflict`](crate::FailureKind).
+    ConfigureAccountChecked {
+        id: AccountId,
+        previous: Box<ServerSettings>,
+        settings: ServerSettings,
+        secret: Option<String>,
+        expected: Vec<OutboxId>,
     },
     /// As [`Command::ConfigureAccount`], for settings that open another
     /// mailbox of the same login. `abandon` names the messages of
@@ -3020,6 +3036,24 @@ mod tests {
             scope,
             before: Some(ThreadId::new(4)),
             limit: 20,
+        });
+    }
+
+    #[test]
+    fn changing_servers_with_queued_mail_survives_json() {
+        let account = AccountId::new(8);
+        let expected = vec![OutboxId::new(3), OutboxId::new(7)];
+        round_trip(&Query::OutgoingServerChange {
+            account,
+            settings: Box::new(settings()),
+        });
+        round_trip(&Response::OutgoingServerChange(expected.clone()));
+        round_trip(&Command::ConfigureAccountChecked {
+            id: account,
+            previous: Box::new(settings()),
+            settings: settings(),
+            secret: Some("password".into()),
+            expected,
         });
     }
 

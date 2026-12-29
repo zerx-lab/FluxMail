@@ -128,6 +128,9 @@ impl Engine {
             Query::AccountRemovalImpact(id) => self
                 .account_removal_impact(id)
                 .map(Response::AccountRemovalImpact),
+            Query::OutgoingServerChange { account, settings } => self
+                .outgoing_server_change(account, &settings)
+                .map(Response::OutgoingServerChange),
             Query::ServerSettings { address } => self
                 .discovered_settings(&address)
                 .map(Response::ServerSettings),
@@ -555,13 +558,26 @@ impl Engine {
                 id,
                 settings,
                 secret,
-            } => self.configure_account(id, &settings, secret.as_deref(), &[]),
+            } => self.configure_account(id, &settings, secret.as_deref(), &[], None),
+            Command::ConfigureAccountChecked {
+                id,
+                previous,
+                settings,
+                secret,
+                expected,
+            } => self.configure_account(
+                id,
+                &settings,
+                secret.as_deref(),
+                &[],
+                Some((&previous, &expected)),
+            ),
             Command::OpenMailbox {
                 id,
                 settings,
                 secret,
                 abandon,
-            } => self.configure_account(id, &settings, secret.as_deref(), &abandon),
+            } => self.configure_account(id, &settings, secret.as_deref(), &abandon, None),
             Command::RemoveAccount { id } => self.remove_account(id, None),
             Command::RemoveAccountChecked { id, expected } => {
                 self.remove_account(id, Some(&expected))

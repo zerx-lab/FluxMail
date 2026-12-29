@@ -2,7 +2,7 @@
 //! what goes with a removed account.
 
 use fluxmail_proto::{
-    Account, AccountId, AccountRemovalImpact, Command, EmailAddress, Query, Response,
+    Account, AccountId, AccountRemovalImpact, Command, EmailAddress, OutboxId, Query, Response,
     ServerSettings,
 };
 
@@ -81,20 +81,49 @@ impl Store {
         })
     }
 
+    pub(crate) async fn outgoing_server_change(
+        self,
+        account: AccountId,
+        settings: &ServerSettings,
+    ) -> Result<Vec<OutboxId>, Message> {
+        match self
+            .request(Query::OutgoingServerChange {
+                account,
+                settings: Box::new(settings.clone()),
+            })
+            .await?
+        {
+            Response::OutgoingServerChange(ids) => Ok(ids),
+            _ => Err(Message::Internal(
+                "unexpected outgoing server change response".into(),
+            )),
+        }
+    }
+
     pub(crate) async fn configure_mail_servers(
         self,
         id: AccountId,
         settings: ServerSettings,
         password: String,
+        review: Option<(&ServerSettings, &[OutboxId])>,
     ) -> Result<(), Message> {
         let servers = settings.clone();
-        self.send(Command::ConfigureAccount {
-            id,
-            settings,
-            secret: Some(password),
-        })
-        .await
-        .map_err(|message| match message {
+        let command = match review {
+            Some((previous, expected)) => Command::ConfigureAccountChecked {
+                id,
+                previous: Box::new(previous.clone()),
+                settings,
+                secret: Some(password),
+                expected: expected.to_vec(),
+            },
+            None => Command::ConfigureAccount {
+                id,
+                settings,
+                secret: Some(password),
+            },
+        };
+        self.send(command).await.map_err(|message| match message {
+            Message::Conflict if review.is_some() => Message::Conflict,
             // The account is known already: what conflicts is a message its
             // outgoing server has not answered for yet.
             Message::Conflict => Message::Label("accounts.server.submission_pending"),

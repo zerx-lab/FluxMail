@@ -1,5 +1,6 @@
 //! Commands on accounts: add, configure, remove and sync.
 
+mod outgoing_change;
 mod removal;
 
 use std::borrow::Cow;
@@ -14,6 +15,7 @@ use crate::shared::{Ctx, Locked};
 use crate::{
     AuthError, AuthErrorKind, DiscoveryError, Error, SecretSlot, StorageError, driver, ops,
 };
+pub(super) use outgoing_change::destination_changed;
 
 impl Engine {
     pub(super) fn add_account(&self, account: NewAccount) -> Result<(), Error> {
@@ -113,6 +115,7 @@ impl Engine {
         settings: &ServerSettings,
         secret: Option<&str>,
         abandon: &[OutboxId],
+        review: outgoing_change::Review<'_>,
     ) -> Result<(), Error> {
         if settings.auth() == Auth::Token && !matches!(settings, ServerSettings::Jmap(_)) {
             return Err(AuthError::new(
@@ -125,11 +128,12 @@ impl Engine {
         // One configuration at a time: the password and the settings of
         // concurrent calls must not interleave.
         let _serial = self.shared.serialize_configure();
-        let account = self
-            .shared
-            .lock()?
-            .account(id)?
-            .ok_or(Error::AccountNotFound(id))?;
+        let account = {
+            let storage = self.shared.lock()?;
+            let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+            outgoing_change::check(&*storage, &account, settings, review)?;
+            account
+        };
         // Operations and the cache still address mail on the old server.
         if account.settings.is_some_and(|previous| {
             matches!(previous, ServerSettings::Gmail(_))
@@ -142,15 +146,19 @@ impl Engine {
         // free while the server answers.
         driver::verify(&self.shared, id, settings, secret)?;
         let Some(password) = kept else {
-            return self.keep_settings(id, settings, abandon);
+            return self.keep_settings(id, settings, abandon, review);
         };
-        if self.shared.lock()?.account(id)?.is_none() {
-            return Err(Error::AccountNotFound(id));
+        {
+            // Verification may take long enough for more mail to arrive.
+            // Do not replace the password on an already stale review.
+            let storage = self.shared.lock()?;
+            let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+            outgoing_change::check(&*storage, &account, settings, review)?;
         }
         let slot = SecretSlot::Password(id);
         let previous = self.shared.secrets.get(slot)?;
         self.shared.secrets.set(slot, password)?;
-        match self.store_settings(id, settings, abandon) {
+        match self.store_reviewed_settings(id, settings, abandon, review) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 // The account was removed while the server was answering.
@@ -180,8 +188,9 @@ impl Engine {
         id: AccountId,
         settings: &ServerSettings,
         abandon: &[OutboxId],
+        review: outgoing_change::Review<'_>,
     ) -> Result<(), Error> {
-        if self.store_settings(id, settings, abandon)? {
+        if self.store_reviewed_settings(id, settings, abandon, review)? {
             Ok(())
         } else {
             Err(Error::AccountNotFound(id))
@@ -196,12 +205,27 @@ impl Engine {
         settings: &ServerSettings,
         abandon: &[OutboxId],
     ) -> Result<bool, Error> {
+        self.store_reviewed_settings(id, settings, abandon, None)
+    }
+
+    fn store_reviewed_settings(
+        &self,
+        id: AccountId,
+        settings: &ServerSettings,
+        abandon: &[OutboxId],
+        review: outgoing_change::Review<'_>,
+    ) -> Result<bool, Error> {
         // A custom OAuth client's secret belongs to its grant in the secret
         // store, never to the settings the app and the database hold.
         let settings = without_oauth_secret(settings);
         let settings = settings.as_ref();
         let mut storage = self.shared.lock()?;
-        let previous = storage.account(id)?.and_then(|account| account.settings);
+        let Some(account) = storage.account(id)? else {
+            return Ok(false);
+        };
+        // One lock covers this final check and publishing the new settings.
+        outgoing_change::check(&*storage, &account, settings, review)?;
+        let previous = account.settings;
         if let Some(previous) = &previous
             && opens_other_mailbox(previous, settings)
         {
