@@ -718,28 +718,28 @@ impl StorageData {
         }
     }
 
-    /// Gives `holder` the times the message `id` reached the mailbox and came
-    /// back from a snooze, where they are the later ones.
+    /// Gives `holder` the later time the message reached the mailbox.
     fn arrived(&mut self, holder: MessageId, id: MessageId) {
-        let Some((saved, returned)) = self
-            .location(id)
-            .map(|(message, _)| (message.saved, message.summary.returned_at))
-        else {
-            return;
-        };
-        for message in &mut self.messages {
-            if message.summary.id != holder {
-                continue;
-            }
-            if saved > Some(message.saved.unwrap_or(message.summary.date)) {
-                message.saved = saved;
-            }
-            message.summary.returned_at = message.summary.returned_at.max(returned);
+        if let Some(saved) = self.location(id).and_then(|(message, _)| message.saved)
+            && let Some(message) = self.message_mut(holder)
+            && saved > message.saved.unwrap_or(message.summary.date)
+        {
+            message.saved = Some(saved);
         }
     }
 
     /// Deletes a message whose place `holder` has, and which gets its marks.
     fn yield_to(&mut self, id: MessageId, holder: MessageId, marked: &mut BTreeSet<MessageId>) {
+        self.hand_over_local(id, holder, marked);
+        self.drop_messages(&[id]);
+    }
+
+    fn hand_over_local(
+        &mut self,
+        id: MessageId,
+        holder: MessageId,
+        marked: &mut BTreeSet<MessageId>,
+    ) {
         let marks = self.location(id).map(|(message, _)| message.marks());
         if let Some(marks) = marks
             && self.add_marks(holder, marks)
@@ -747,26 +747,41 @@ impl StorageData {
             marked.insert(holder);
             self.mute_joined(&[holder], marked);
         }
-        if self.hand_over_local(id, holder) {
-            marked.insert(holder);
-        }
-        self.drop_messages(&[id]);
-    }
-
-    fn hand_over_local(&mut self, id: MessageId, holder: MessageId) -> bool {
-        if let Some((record, requested)) = self
-            .location(id)
-            .map(|(m, _)| (m.record.clone(), m.unsubscribe_requested_at))
+        if let Some((record, requested, snoozed, returned, tags)) =
+            self.location(id).map(|(m, _)| {
+                (
+                    m.record.clone(),
+                    m.unsubscribe_requested_at,
+                    m.summary.snoozed_until,
+                    m.summary.returned_at,
+                    m.summary.tags.clone(),
+                )
+            })
             && let Some(destination) = self.message_mut(holder)
         {
             destination.record.merge_copies(&record);
             destination.unsubscribe_requested_at =
                 destination.unsubscribe_requested_at.max(requested);
+            let kept = &mut destination.summary;
+            if kept.snoozed_until.is_none() && snoozed > kept.returned_at {
+                kept.snoozed_until = snoozed;
+                marked.insert(holder);
+            }
+            if returned > kept.returned_at {
+                kept.returned_at = returned;
+                marked.insert(holder);
+            }
+            if !tags.is_empty() && tags != kept.tags {
+                kept.tags.extend(tags);
+                kept.tags.sort_unstable();
+                kept.tags.dedup();
+                marked.insert(holder);
+            }
         }
         self.hand_over_files(id, holder);
         self.relink_local_events(id, Some(holder));
         let Some(source) = self.reminders.iter().find(|r| r.message == id).copied() else {
-            return false;
+            return;
         };
         let reminder = ReplyReminder {
             message: holder,
@@ -774,7 +789,7 @@ impl StorageData {
         };
         if let Some(current) = self.reminders.iter_mut().find(|r| r.message == holder) {
             if (current.fired, current.due) <= (source.fired, source.due) {
-                return false;
+                return;
             }
             *current = reminder;
         } else {
@@ -785,8 +800,8 @@ impl StorageData {
                 due: Some(reminder.due),
                 completed: None,
             });
+            marked.insert(holder);
         }
-        true
     }
 
     /// The summaries of those of `ids` that are stored.
@@ -3224,8 +3239,16 @@ impl Storage for MemoryStorage {
             };
             if home.local
                 || source.pending
-                || (source.remote_id.is_none() && source.email_id.is_none())
-                || (!organizer::linked(&data, source)
+                || source
+                    .remote_id
+                    .as_deref()
+                    .or(source.email_id.as_deref())
+                    .is_none_or(str::is_empty)
+                || (source.marks() == Marks::default()
+                    && source.summary.snoozed_until.is_none()
+                    && source.summary.returned_at.is_none()
+                    && source.summary.tags.is_empty()
+                    && !organizer::linked(&data, source)
                     && source.unsubscribe_requested_at.is_none()
                     && !data.reminders.iter().any(|r| r.message == id))
             {
@@ -3251,7 +3274,7 @@ impl Storage for MemoryStorage {
                 })
                 .min();
             if let Some((_, _, holder)) = holder {
-                data.hand_over_local(id, holder);
+                data.hand_over_local(id, holder, &mut changed);
                 changed.insert(holder);
             }
         }

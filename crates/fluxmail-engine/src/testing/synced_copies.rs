@@ -2,8 +2,8 @@
 
 use super::*;
 use fluxmail_proto::{
-    Expense, ExpenseStatus, MailTask, MessageRecord, OrganizerQuery, OrganizerView, ReplyReminder,
-    SearchScope, TaskStatus,
+    Expense, ExpenseStatus, KeywordHue, MailTask, MessageRecord, OrganizerQuery, OrganizerView,
+    ReplyReminder, SearchScope, TaskStatus,
 };
 
 fn letter(uid: Uid, remote: Option<&str>, email_id: Option<&str>) -> NewMessage {
@@ -235,4 +235,104 @@ fn no_transfer_on_manual_deletion_or_to_unrelated_pending_draft_or_local_rows() 
     db.set_message_record(source, &saved).unwrap();
     db.delete_messages(&[source]).unwrap();
     assert_eq!(db.message_record(copy).unwrap(), Some(Default::default()));
+}
+
+#[test]
+fn snooze_and_return_time_follow_one_visible_label_without_any_other_local_work() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    let mail = letter(1, Some("server"), None);
+    let source = insert(&mut db, inbox, mail.clone());
+    let other = insert(&mut db, all, mail.clone());
+    let kept = insert(&mut db, archive, mail);
+    db.set_snoozed(&[source], Some(5000)).unwrap();
+    let changed = db.remove_synced_copies(&[source]).unwrap();
+    assert_eq!(ids(&changed), [kept]);
+    assert_eq!(changed[0].snoozed_until, Some(5000));
+    assert_eq!(db.snoozed_until(5000).unwrap(), [kept]);
+    assert_eq!(row(&db, other).snoozed_until, None);
+    db.end_snoozes(&[kept], 5010).unwrap();
+    let changed = db.remove_synced_copies(&[kept]).unwrap();
+    assert_eq!(ids(&changed), [other]);
+    assert_eq!(changed[0].returned_at, Some(5010));
+    assert_eq!(db.next_snooze().unwrap(), None);
+}
+
+#[test]
+fn an_earlier_snooze_cannot_rearm_a_completed_one_or_replace_an_active_one() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let mail = letter(1, Some("server"), None);
+    let source = insert(&mut db, inbox, mail.clone());
+    let kept = insert(&mut db, all, mail.clone());
+    db.set_snoozed(&[source, kept], Some(2500)).unwrap();
+    db.end_snoozes(&[kept], 2510).unwrap();
+    db.remove_synced_copies(&[source]).unwrap();
+    assert_eq!(db.next_snooze().unwrap(), None);
+    assert_eq!(row(&db, kept).returned_at, Some(2510));
+
+    let source = insert(&mut db, inbox, mail);
+    db.set_snoozed(&[source], Some(3000)).unwrap();
+    db.end_snoozes(&[source], 3010).unwrap();
+    db.set_snoozed(&[source], Some(4000)).unwrap();
+    db.set_snoozed(&[kept], Some(5500)).unwrap();
+    let changed = db.move_messages(&[source], all, false).unwrap();
+    assert_eq!(ids(&changed.marked), [kept]);
+    assert_eq!(changed.marked[0].returned_at, Some(3010));
+    assert_eq!(db.next_snooze().unwrap(), Some(5500));
+}
+
+#[test]
+fn tags_and_marks_from_a_batch_of_labels_reach_the_survivor_once() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let archive = folder(&mut db, who, MailboxRole::Archive);
+    let other = folder(&mut db, who, MailboxRole::Other);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let mail = letter(1, Some("server"), None);
+    let tagged = insert(&mut db, archive, mail.clone());
+    let marked = insert(&mut db, other, mail.clone());
+    let kept = insert(&mut db, inbox, mail);
+    let a = db.insert_tag("Alpha", KeywordHue::Red).unwrap().id;
+    let b = db.insert_tag("Beta", KeywordHue::Blue).unwrap().id;
+    let c = db.insert_tag("Gamma", KeywordHue::Green).unwrap().id;
+    db.set_message_tags(&[(tagged, vec![c, a]), (kept, vec![b, c])])
+        .unwrap();
+    db.set_pinned(&[marked], true).unwrap();
+    db.set_aside(&[marked], true).unwrap();
+    db.set_screening(&[marked], Screening::Held).unwrap();
+    // The other label disappears only in a later SQL deletion chunk.
+    let mut batch = vec![tagged; 401];
+    batch.push(marked);
+    let changed = db.remove_synced_copies(&batch).unwrap();
+    assert_eq!(ids(&changed), [kept]);
+    let result = row(&db, kept);
+    assert_eq!(result.tags, [a, b, c]);
+    assert!(result.pinned && result.set_aside);
+    assert_eq!(result.screening, Screening::Held);
+    assert_eq!(db.held_messages().unwrap(), [kept]);
+}
+
+#[test]
+fn shared_headers_without_a_server_identity_never_transfer_a_snooze_or_tag() {
+    for (remote, object) in [(None, None), (Some(""), None), (None, Some(""))] {
+        let mut db = empty_storage();
+        let who = account(&mut db);
+        let inbox = folder(&mut db, who, MailboxRole::Inbox);
+        let all = folder(&mut db, who, MailboxRole::All);
+        let mail = letter(1, remote, object);
+        let source = insert(&mut db, inbox, mail.clone());
+        let other = insert(&mut db, all, mail);
+        let tag = db.insert_tag("Private", KeywordHue::Blue).unwrap().id;
+        db.set_message_tags(&[(source, vec![tag])]).unwrap();
+        db.set_snoozed(&[source], Some(2500)).unwrap();
+        assert!(db.remove_synced_copies(&[source]).unwrap().is_empty());
+        assert!(row(&db, other).tags.is_empty());
+        assert_eq!(db.next_snooze().unwrap(), None);
+    }
 }

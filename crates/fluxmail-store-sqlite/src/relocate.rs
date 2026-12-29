@@ -100,10 +100,7 @@ fn yield_to(
     holder: i64,
     marked: &mut BTreeSet<i64>,
 ) -> Result<(), StorageError> {
-    marks::hand_over(db, id.get(), holder, marked)?;
-    if hand_over_local(db, id, holder)? {
-        marked.insert(holder);
-    }
+    hand_over_local(db, id, holder, marked)?;
     delete(db, id)
 }
 
@@ -111,7 +108,30 @@ fn hand_over_local(
     db: &impl ConnectionTrait,
     id: MessageId,
     holder: i64,
-) -> Result<bool, StorageError> {
+    marked: &mut BTreeSet<i64>,
+) -> Result<(), StorageError> {
+    marks::hand_over(db, id.get(), holder, marked)?;
+    // A later label can lack the tags and snooze the person set here.
+    // Leave its own active snooze alone and never re-arm one already ended.
+    let visible = exec(
+        db,
+        "UPDATE messages AS kept SET
+             snoozed_until = coalesce(kept.snoozed_until, CASE
+                WHEN kept.returned_at IS NULL OR old.snoozed_until > kept.returned_at
+                THEN old.snoozed_until END),
+             returned_at = CASE WHEN kept.returned_at IS NULL OR old.returned_at > kept.returned_at
+                                THEN old.returned_at ELSE kept.returned_at END,
+             tags = (SELECT json_group_array(value) FROM (
+                 SELECT value FROM json_each(old.tags)
+                 UNION SELECT value FROM json_each(kept.tags) ORDER BY value))
+         FROM messages AS old WHERE old.id = ? AND kept.id = ?
+           AND ((old.snoozed_until IS NOT NULL AND kept.snoozed_until IS NULL
+                 AND (kept.returned_at IS NULL OR old.snoozed_until > kept.returned_at))
+             OR (old.returned_at IS NOT NULL
+                 AND (kept.returned_at IS NULL OR old.returned_at > kept.returned_at))
+             OR (old.tags <> '[]' AND old.tags <> kept.tags))",
+        vec![id.get().into(), holder.into()],
+    )? > 0;
     crate::organizer::hand_over(db, id, MessageId::new(holder))?;
     exec(
         db,
@@ -139,7 +159,10 @@ fn hand_over_local(
             vec![holder.into()],
         )?;
     }
-    Ok(changed)
+    if visible || changed {
+        marked.insert(holder);
+    }
+    Ok(())
 }
 
 /// Remote clients can remove one label while the same server message is
@@ -168,8 +191,10 @@ pub(crate) fn remove_synced_copies(
          FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
          WHERE m.id IN (SELECT id FROM gone)
            AND b.local = 0 AND m.pending = 0
-           AND (m.remote_id IS NOT NULL OR m.email_id IS NOT NULL)
-           AND (EXISTS (SELECT 1 FROM message_records WHERE message_id = m.id)
+           AND length(coalesce(m.remote_id, m.email_id)) > 0
+           AND (m.snoozed_until IS NOT NULL OR m.returned_at IS NOT NULL OR m.tags <> '[]'
+             OR m.pinned = 1 OR m.set_aside = 1 OR m.muted = 1 OR m.screening <> 0
+             OR EXISTS (SELECT 1 FROM message_records WHERE message_id = m.id)
              OR EXISTS (SELECT 1 FROM unsubscribe_requests WHERE message_id = m.id)
              OR EXISTS (SELECT 1 FROM reply_reminders WHERE message_id = m.id)
              OR EXISTS (SELECT 1 FROM attachment_pins WHERE message_id = m.id)
@@ -181,7 +206,12 @@ pub(crate) fn remove_synced_copies(
         let mut changed = BTreeSet::new();
         for row in query(txn, &sql, vec![crate::convert::encode(&gone)?.into()])? {
             if let Some(holder) = column::<Option<i64>>(&row, "holder")? {
-                hand_over_local(txn, MessageId::new(column(&row, "id")?), holder)?;
+                hand_over_local(
+                    txn,
+                    MessageId::new(column(&row, "id")?),
+                    holder,
+                    &mut changed,
+                )?;
                 changed.insert(holder);
             }
         }
@@ -409,14 +439,6 @@ pub(crate) fn relocate(
                      FROM (SELECT saved_at FROM messages WHERE id = ?) AS moved
                      WHERE messages.id = ?
                        AND moved.saved_at > COALESCE(messages.saved_at, messages.date)",
-                    vec![id.get().into(), holder.into()],
-                )?;
-                exec(
-                    txn,
-                    "UPDATE messages SET returned_at = moved.returned_at
-                     FROM (SELECT returned_at FROM messages WHERE id = ?) AS moved
-                     WHERE messages.id = ?
-                       AND moved.returned_at > COALESCE(messages.returned_at, 0)",
                     vec![id.get().into(), holder.into()],
                 )?;
                 yield_to(txn, id, holder, &mut marked)?;
