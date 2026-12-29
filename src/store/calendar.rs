@@ -291,6 +291,34 @@ impl Store {
         }
     }
 
+    /// An independent copy of exactly one reviewed meeting. Do not attach
+    /// a full export, which also contains private notes and the roster.
+    pub(crate) async fn calendar_share(
+        self,
+        occurrence: CalendarOccurrence,
+        zone: Option<String>,
+        include_location: bool,
+    ) -> Result<Bytes, Message> {
+        match self
+            .request(Query::CalendarShare {
+                occurrence: Box::new(occurrence),
+                zone,
+                include_location,
+            })
+            .await
+        {
+            Ok(Response::CalendarShare(data)) => Ok(data),
+            Ok(_) => Err(Message::Internal(
+                "expected a shared iCalendar event".to_owned(),
+            )),
+            Err(Message::Conflict | Message::NotFound) => {
+                Err(Message::Label("calendar.team.changed"))
+            }
+            Err(Message::Invalid(_)) => Err(Message::Label("calendar.team.share.invalid")),
+            Err(issue) => Err(issue),
+        }
+    }
+
     /// Announces a calendar reminder in the app and, when permitted, as a
     /// system notification. `start` is when the occurrence starts here; a
     /// reminder missed while the app was closed comes after it.

@@ -186,6 +186,7 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         ))
         .child(reuse_item(planner, event))
         .child(super::team::menu_item(planner, event))
+        .child(super::team::share_item(planner, event))
         .child(event.message.map(|message| {
             ui::menu_item(Some(Icon::MailOpen), tr("calendar.open_mail"), move || {
                 moves::open_mail(planner, message, &linked)
@@ -228,6 +229,7 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         return view()
             .child(reuse_item(planner, event))
             .child(super::team::menu_item(planner, event))
+            .child(super::team::share_item(planner, event))
             .child(ui::menu_separator())
             .child(delete);
     };
@@ -239,7 +241,8 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
             move || moves::open_mail(planner, message, &opened),
         ))
         .child(reuse_item(planner, event))
-        .child(super::team::menu_item(planner, event));
+        .child(super::team::menu_item(planner, event))
+        .child(super::team::share_item(planner, event));
     let Some(given) = planner.answer(event) else {
         return items.child(ui::menu_separator()).child(delete);
     };

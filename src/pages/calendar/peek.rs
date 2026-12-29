@@ -770,13 +770,22 @@ pub(super) fn facts(
     let calendar = occurrence.calendar;
     view()
         .gap_2p5()
-        .child(ui::card_row(
-            Icon::Clock,
+        .child(
             view()
-                .child(ui::card_text(move || when.date_text()))
-                .child((!hours.is_empty()).then(|| ui::card_detail(hours)))
-                .child(elsewhere),
-        ))
+                .flex_row()
+                .items_start()
+                .gap_1()
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(ui::card_row(
+                        Icon::Clock,
+                        view()
+                            .child(ui::card_text(move || when.date_text()))
+                            .child((!hours.is_empty()).then(|| ui::card_detail(hours)))
+                            .child(elsewhere),
+                    )),
+                )
+                .child(super::team::share_button(planner, occurrence)),
+        )
         .child(recurring.then(|| ui::card_row(Icon::Repeat, ui::card_text(repeats))))
         .child(place.map(|place| place_row(store, place)))
         .child(super::team::action(planner, occurrence))

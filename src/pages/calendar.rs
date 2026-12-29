@@ -108,7 +108,7 @@ pub(crate) struct Planner {
     awaiting: Stored<Option<Creation>>,
     editor: Signal<Option<Rc<Edit>>>,
     reminder: Signal<Option<Rc<reminder::Reminder>>>,
-    meeting_mail: Signal<Option<Rc<CalendarOccurrence>>>,
+    meeting_mail: Signal<Option<team::Request>>,
     calendar_editor: Signal<Option<Rc<EditCalendar>>>,
     searching: Signal<bool>,
     /// New events a save refused while a dialog was open: their forms open

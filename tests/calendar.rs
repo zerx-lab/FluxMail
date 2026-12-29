@@ -3257,6 +3257,104 @@ fn meeting_mail_on_a_phone_reviews_the_actual_invitation_and_can_be_cancelled() 
     assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }
 
+#[test]
+fn sharing_a_local_meeting_keeps_a_reopenable_attachment_and_adds_the_link_only_if_chosen() {
+    use fluxmail_proto::{GmailSettings, OutboxKind, ServerSettings};
+
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut db = database(dir.path());
+        let (account, _) = db
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Ada".into(),
+                address: EmailAddress::parse("ada@example.org").unwrap(),
+            })
+            .unwrap();
+        db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        let calendar = personal(&mut db);
+        let place = "https://meeting.example.org/join";
+        let original = db
+            .insert_calendar_event(&CalendarEvent {
+                location: Some(place.into()),
+                description: Some("Budget limits".into()),
+                reminders: vec![EventReminder { minutes_before: 20 }],
+                ..hour_long(calendar, "Demo", 9)
+            })
+            .unwrap();
+        drop(db);
+        let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+        if phone {
+            cfg.viewport = Size::new(px(360.0), px(640.0));
+            cfg.environment.os = Os::Android;
+            cfg.environment.idiom = Idiom::Phone;
+        }
+        let mut app = Headless::start(cfg).unwrap();
+        app.wait_for("role:tab[Calendar]").unwrap();
+        app.press("role:tab[Calendar]").unwrap();
+        app.wait_for("role:button[/, Demo, /]").unwrap();
+        app.press("role:button[/, Demo, /]").unwrap();
+        app.wait_for("role:button[Share time]").unwrap();
+        app.press("role:button[Share time]").unwrap();
+        let toggle = "role:switch[Include location or meeting link]";
+        app.wait_for(toggle).unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(toggle).unwrap().checked,
+            Some(nsh_core::Checked::False)
+        );
+        if phone {
+            app.press(toggle).unwrap();
+        }
+        app.press("role:button[Open draft]").unwrap();
+        app.wait_for("role:button[Remove meeting.ics]").unwrap();
+        assert_eq!(
+            app.screen().input_text("label:Subject").unwrap(),
+            Some("Time for Demo")
+        );
+        assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+        if phone {
+            app.press("role:button[More message actions]").unwrap();
+            app.press("role:menuitem[Save draft]").unwrap();
+        } else {
+            app.press("role:button[Save draft]").unwrap();
+        }
+        app.wait_for("Draft saved").unwrap();
+        drop(app);
+        let db = database(dir.path());
+        let outbox = db.outbox(None).unwrap();
+        assert_eq!(outbox.len(), 1);
+        let draft = outbox.first().unwrap();
+        assert_eq!(draft.item.kind, OutboxKind::SaveDraft);
+        assert!(draft.item.to.is_empty());
+        let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
+        drop(db);
+        let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let text = message.body_text(0).unwrap();
+        assert_eq!(text.contains(place), phone);
+        assert!(!text.contains("Budget limits"));
+        let file = message.attachments().next().unwrap();
+        assert_eq!(file.attachment_name(), Some("meeting.ics"));
+        let bytes = file.decoded();
+        let ics = std::str::from_utf8(&bytes).unwrap();
+        assert!(ics.contains("DTSTART:20300101T090000Z"));
+        assert_eq!(ics.contains(place), phone);
+        assert!(!ics.contains(&original.uid) && !ics.contains("Budget limits"));
+        assert!(!ics.contains("METHOD:") && !ics.contains("VALARM"));
+        let mut reopened = start(dir.path(), 1200.0, 800.0);
+        reopened.wait_for("role:button[Outbox]").unwrap();
+        reopened.press("role:button[Outbox]").unwrap();
+        reopened.wait_for("role:button[Edit]").unwrap();
+        reopened.press("role:button[Edit]").unwrap();
+        reopened
+            .wait_for("role:button[Remove meeting.ics]")
+            .unwrap();
+        assert_eq!(
+            reopened.screen().input_text("label:Subject").unwrap(),
+            Some("Time for Demo")
+        );
+    }
+}
+
 fn choose_reply(app: &mut Headless, control: &str, title: &str, detail: &str, choice: &str) {
     let before = app.screen().dialogs().len();
     app.press(control).unwrap();

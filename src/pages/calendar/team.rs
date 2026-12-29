@@ -7,7 +7,7 @@ mod tests;
 
 use std::{collections::HashSet, rc::Rc};
 
-use fluxmail_proto::CalendarOccurrence;
+use fluxmail_proto::{AttachmentContent, CalendarOccurrence, NewAttachment};
 use jiff::Timestamp;
 use nsh_core::prelude::*;
 
@@ -27,11 +27,20 @@ fn available(event: &CalendarOccurrence) -> bool {
     event.organizer.is_some() || !event.attendees.is_empty()
 }
 
-fn open(planner: Planner, event: &Rc<CalendarOccurrence>) {
+#[derive(Clone, PartialEq)]
+pub(super) struct Request {
+    event: Rc<CalendarOccurrence>,
+    share: bool,
+}
+
+fn open(planner: Planner, event: &Rc<CalendarOccurrence>, share: bool) {
     batch(|| {
         planner.put_away();
         planner.reminder.set(None);
-        planner.meeting_mail.set(Some(Rc::clone(event)));
+        planner.meeting_mail.set(Some(Request {
+            event: Rc::clone(event),
+            share,
+        }));
     });
 }
 
@@ -44,8 +53,14 @@ pub(super) fn action(planner: Planner, event: &Rc<CalendarOccurrence>) -> Option
             Icon::Mail,
             tr("calendar.team.action"),
         )
-        .on_press(move || open(planner, &event))
+        .on_press(move || open(planner, &event, false))
     })
+}
+
+pub(super) fn share_button(planner: Planner, event: &Rc<CalendarOccurrence>) -> impl IntoElement {
+    let event = Rc::clone(event);
+    ui::card_action(Icon::ForwardMail, "calendar.team.share.action", None)
+        .on_press(move || open(planner, &event, true))
 }
 
 pub(super) fn menu_item(
@@ -55,15 +70,24 @@ pub(super) fn menu_item(
     available(event).then(|| {
         let event = Rc::clone(event);
         ui::menu_item(Some(Icon::Mail), tr("calendar.team.action"), move || {
-            open(planner, &event)
+            open(planner, &event, false)
         })
     })
 }
 
+pub(super) fn share_item(planner: Planner, event: &Rc<CalendarOccurrence>) -> impl IntoElement {
+    let event = Rc::clone(event);
+    ui::menu_item(
+        Some(Icon::ForwardMail),
+        tr("calendar.team.share.action"),
+        move || open(planner, &event, true),
+    )
+}
+
 pub(super) fn overlay(planner: Planner) -> impl IntoElement {
     dynamic(move || {
-        let event = planner.meeting_mail.get()?;
-        Some(untracked(|| dialog(planner, event)))
+        let request = planner.meeting_mail.get()?;
+        Some(untracked(|| dialog(planner, request)))
     })
 }
 
@@ -177,7 +201,13 @@ async fn review(store: Store, event: &CalendarOccurrence) -> Result<Review, Mess
     })
 }
 
-fn dialog(planner: Planner, event: Rc<CalendarOccurrence>) -> impl IntoElement {
+fn dialog(planner: Planner, request: Request) -> impl IntoElement {
+    let Request { event, share } = request;
+    let title = if share {
+        "calendar.team.share.action"
+    } else {
+        "calendar.team.action"
+    };
     // The desktop panel can also overlap the sync notice while offline.
     // Keep its actions in reach. The notice returns when the panel closes.
     planner.store.notifications().defer_sync();
@@ -194,9 +224,13 @@ fn dialog(planner: Planner, event: Rc<CalendarOccurrence>) -> impl IntoElement {
         .style_when(ui::is_compact, |style| style.flex_1())
         .style_when(
             || !ui::is_compact(),
-            |style| style.h(move || px((window().height.0 - 48.0).clamp(0.0, 590.0))),
+            move |style| {
+                style.h(move || {
+                    px((window().height.0 - 48.0).clamp(0.0, if share { 420.0 } else { 590.0 }))
+                })
+            },
         )
-        .child(ui::dialog_header(tr("calendar.team.action"), close))
+        .child(ui::dialog_header(tr(title), close))
         .child(dynamic(move || {
             if source.loading() {
                 return Some(ui::loading_state("mail.loading").into_element());
@@ -219,11 +253,11 @@ fn dialog(planner: Planner, event: Rc<CalendarOccurrence>) -> impl IntoElement {
                 );
             }
             Some(untracked(|| {
-                form(planner, Rc::clone(&event), current).into_element()
+                form(planner, Rc::clone(&event), current, share).into_element()
             }))
         }));
     ui::modal(
-        tr("calendar.team.action"),
+        tr(title),
         px(530.0),
         ui::ModalPlacement::Adaptive,
         close,
@@ -235,6 +269,7 @@ fn dialog(planner: Planner, event: Rc<CalendarOccurrence>) -> impl IntoElement {
 enum Purpose {
     Prepare,
     Notes,
+    Share,
 }
 
 impl Purpose {
@@ -245,6 +280,7 @@ impl Purpose {
                 "calendar.team.prepare_text",
             ),
             Self::Notes => ("calendar.team.notes_subject", "calendar.team.notes_text"),
+            Self::Share => ("calendar.team.share.subject", "calendar.team.share.text"),
         };
         (
             nsh_core::t!(subject, title = title),
@@ -302,6 +338,7 @@ fn form(
     planner: Planner,
     event: Rc<CalendarOccurrence>,
     review_data: Rc<Review>,
+    share: bool,
 ) -> impl IntoElement {
     let store = planner.store;
     let nav = ensure_nav();
@@ -309,7 +346,10 @@ fn form(
     let title = moves::titled(&clean(&event.summary));
     let busy = signal(false);
     let error = signal(None::<Message>);
-    let purpose = signal(if planner.is_over(When::of(&event)) {
+    let location = signal(false);
+    let purpose = signal(if share {
+        Purpose::Share
+    } else if planner.is_over(When::of(&event)) {
         Purpose::Notes
     } else {
         Purpose::Prepare
@@ -321,7 +361,7 @@ fn form(
             .people
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| row.suggested().then_some(index))
+            .filter_map(|(index, row)| (!share && row.suggested()).then_some(index))
             .collect::<HashSet<_>>(),
     );
     let selected = signal(defaults.with(|initial| initial.clone()));
@@ -331,7 +371,7 @@ fn form(
         .gap_2p5()
         .child(ui::caption(title.clone()))
         .child(ui::note(review_data.time.clone()))
-        .child(
+        .child((!share).then(|| {
             ui::choice(
                 "calendar.team.purpose",
                 vec![
@@ -342,64 +382,98 @@ fn form(
                 move |next| purpose.set(next),
             )
             .disabled(move || busy.get())
-            .auto_focus(),
-        )
-        .child(sender_field(&review_data, sender, busy))
-        .child(ui::note(tr("calendar.team.scope")))
-        .child(
-            (invalid > 0).then(|| ui::note(nsh_core::t!("calendar.team.invalid", count = invalid))),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(ui::caption(tr("compose.to")))
-                .child(
-                    ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
-                        nsh_core::t!(if count() == 0 {
-                            "calendar.team.reset"
-                        } else {
-                            "calendar.team.clear"
+            .auto_focus()
+        }))
+        .child(sender_field(&review_data, sender, busy));
+    let rows = if share {
+        scroll()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                header
+                    .child(ui::note(tr("calendar.team.share.scope")))
+                    .child(
+                        event
+                            .location
+                            .as_deref()
+                            .filter(|place| !place.trim().is_empty())
+                            .map(|place| {
+                                view()
+                                    .gap_1()
+                                    .child(
+                                        ui::switch_row(
+                                            "calendar.team.share.location",
+                                            None,
+                                            move || location.get(),
+                                            move |next| location.set(next),
+                                        )
+                                        .disabled(move || busy.get()),
+                                    )
+                                    .child(ui::note(place.to_owned()))
+                            }),
+                    ),
+            )
+            .into_element()
+    } else {
+        let header = header
+            .child(ui::note(tr("calendar.team.scope")))
+            .child(
+                (invalid > 0)
+                    .then(|| ui::note(nsh_core::t!("calendar.team.invalid", count = invalid))),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(ui::caption(tr("compose.to")))
+                    .child(
+                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
+                            nsh_core::t!(if count() == 0 {
+                                "calendar.team.reset"
+                            } else {
+                                "calendar.team.clear"
+                            })
                         })
-                    })
-                    .disabled(move || {
-                        busy.get() || count() == 0 && defaults.with(|rows| rows.is_empty())
-                    })
-                    .on_press(move || {
-                        if untracked(count) == 0 {
-                            selected.set(defaults.with(|rows| rows.clone()));
-                        } else {
-                            selected.set(HashSet::new());
+                        .disabled(move || {
+                            busy.get() || count() == 0 && defaults.with(|rows| rows.is_empty())
+                        })
+                        .on_press(move || {
+                            if untracked(count) == 0 {
+                                selected.set(defaults.with(|rows| rows.clone()));
+                            } else {
+                                selected.set(HashSet::new());
+                            }
+                        }),
+                    ),
+            );
+        let roster = Rc::clone(&review_data);
+        nsh_core::element::list(roster.roster.people.len(), move |at| {
+            let list = Rc::clone(&roster);
+            let row = computed(move || list.roster.people.get(at.index()).cloned());
+            view().px_3().child(recipient_choice_row(
+                move || row.get().map(|p| p.mail.address).unwrap_or_default(),
+                move || row.get().map(|p| p.detail()).unwrap_or_default(),
+                move || selected.with(|picked| picked.contains(&at.index())),
+                move || busy.get(),
+                move || {
+                    let index = untracked(|| at.index());
+                    selected.update(|picked| {
+                        if !picked.remove(&index) {
+                            picked.insert(index);
                         }
-                    }),
-                ),
-        );
-    let roster = Rc::clone(&review_data);
-    let rows = nsh_core::element::list(roster.roster.people.len(), move |at| {
-        let list = Rc::clone(&roster);
-        let row = computed(move || list.roster.people.get(at.index()).cloned());
-        view().px_3().child(recipient_choice_row(
-            move || row.get().map(|p| p.mail.address).unwrap_or_default(),
-            move || row.get().map(|p| p.detail()).unwrap_or_default(),
-            move || selected.with(|picked| picked.contains(&at.index())),
-            move || busy.get(),
-            move || {
-                let index = untracked(|| at.index());
-                selected.update(|picked| {
-                    if !picked.remove(&index) {
-                        picked.insert(index);
-                    }
-                });
-            },
-        ))
-    })
-    .header(header)
-    .estimated_item_size(px(52.0))
-    .flex_1()
-    .min_h(px(0.0));
-    let disabled = move || busy.get() || sender.get().is_none() || count() == 0;
+                    });
+                },
+            ))
+        })
+        .header(header)
+        .estimated_item_size(px(52.0))
+        .flex_1()
+        .min_h(px(0.0))
+        .into_element()
+    };
+    let disabled = move || busy.get() || sender.get().is_none() || !share && count() == 0;
     let write = move || {
         if untracked(disabled) {
             return;
@@ -421,23 +495,46 @@ fn form(
                 .map(|(_, person)| person.mail.clone())
                 .collect::<Vec<_>>()
         });
-        let (subject, text) = purpose.get_untracked().message(&title, &review_data.time);
+        let (subject, mut text) = purpose.get_untracked().message(&title, &review_data.time);
+        let include_location = share && location.get_untracked();
+        if include_location && let Some(place) = &event.location {
+            text.push('\n');
+            text.push_str(&clean(place));
+        }
         let event = Rc::clone(&event);
         let snapshot = Rc::clone(&review_data);
         error.set(None);
         busy.set(true);
         store.run_operation(async move {
-            let current = review(store, &event).await;
+            let prepared = async {
+                if review(store, &event).await? != *snapshot {
+                    return Err(CHANGED);
+                }
+                let mut files = Vec::new();
+                if share {
+                    let zone = ui::local_zone().iana_name().map(str::to_owned);
+                    let bytes = store
+                        .calendar_share((*event).clone(), zone, include_location)
+                        .await?;
+                    files.push(NewAttachment {
+                        name: nsh_core::t!("calendar.team.share.file"),
+                        mime_type: "text/calendar".into(),
+                        content_id: None,
+                        content: AttachmentContent::Bytes(bytes),
+                    });
+                }
+                Ok(files)
+            }
+            .await;
             if !owner.is_live() {
                 return;
             }
             busy.set(false);
-            match current {
-                Ok(current) if current == *snapshot => batch(|| {
+            match prepared {
+                Ok(files) => batch(|| {
                     planner.meeting_mail.set(None);
-                    nav.open_work_draft(from, to, subject, text, Vec::new());
+                    nav.open_work_draft(from, to, subject, text, files);
                 }),
-                Ok(_) => error.set(Some(CHANGED)),
                 Err(issue) => error.set(Some(issue)),
             }
         });
@@ -459,8 +556,14 @@ fn form(
                 .justify_between()
                 .gap_2()
                 .child(
-                    ui::caption(move || nsh_core::t!("calendar.team.count", count = count()))
-                        .flex_1(),
+                    ui::caption(move || {
+                        if share {
+                            nsh_core::t!("calendar.team.share.file")
+                        } else {
+                            nsh_core::t!("calendar.team.count", count = count())
+                        }
+                    })
+                    .flex_1(),
                 )
                 .child(
                     ui::button(Variant::Primary, tr("calendar.team.write"))
