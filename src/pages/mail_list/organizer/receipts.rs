@@ -193,7 +193,7 @@ impl Review {
         }
     }
 
-    fn numbers(&self) -> String {
+    pub(super) fn numbers(&self) -> String {
         let mut fields = Vec::new();
         if self.repeats > 0 {
             fields.push(nsh_core::t!("organizer.duplicate", count = self.repeats));
@@ -207,7 +207,7 @@ impl Review {
         fields.join(" · ")
     }
 
-    fn amounts(&self) -> String {
+    pub(super) fn amounts(&self) -> String {
         let mut fields = self
             .totals
             .iter()

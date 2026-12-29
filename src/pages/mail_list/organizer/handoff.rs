@@ -1,12 +1,14 @@
 //! A handoff is an editable message or a clipboard copy of the exact
 //! reviewed checklist. A local person label is never a recipient.
 
+mod expense;
+
 use std::rc::Rc;
 
 use fluxmail_proto::{AccountId, OrganizerItem, TaskStatus};
 use nsh_core::prelude::*;
 
-use super::{Center, Kind, model, team};
+use super::{Center, Kind, Section, model, team};
 use crate::{
     i18n::tr,
     mail_security::clean_invisible_text,
@@ -15,33 +17,62 @@ use crate::{
     ui::{self, ButtonSize, Variant},
 };
 
+#[derive(Clone, PartialEq)]
+pub(super) struct Selection {
+    kind: Kind,
+    rows: Rc<Vec<OrganizerItem>>,
+}
+
+fn subject(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Task => "organizer.team.handoff_subject",
+        Kind::Expense => "office.claim.subject",
+    }
+}
+
 pub(super) fn button(
     state: Center,
     disabled: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
-    ui::sized_button(
-        Variant::Outline,
-        ButtonSize::Sm,
-        tr("organizer.team.handoff"),
-    )
-    .disabled(disabled)
-    .on_press(move || {
+    let open = move || {
         if untracked(disabled) {
             return;
         }
         let rows = untracked(|| state.selected());
-        match team::account(&rows) {
-            Ok(_) => state.handoff.set(Some(Rc::new(rows))),
+        let (kind, checked) = match state.section.get_untracked() {
+            Section::Tasks => (Kind::Task, team::account(&rows)),
+            Section::Expenses => (Kind::Expense, expense::validate(&rows)),
+            _ => return,
+        };
+        match checked {
+            Ok(_) => state.handoff.set(Some(Selection {
+                kind,
+                rows: Rc::new(rows),
+            })),
             Err(issue) => state.issue.set(Some(issue)),
         }
+    };
+    dynamic(move || {
+        let expense = state.section.get() == Section::Expenses;
+        let label = tr(if expense {
+            "office.claim.button"
+        } else {
+            "organizer.team.handoff"
+        });
+        let button = if expense && ui::is_cramped() {
+            ui::sized_icon_button(ButtonSize::Md, ui::Icon::FileText, label)
+        } else {
+            ui::sized_button(Variant::Outline, ButtonSize::Sm, label)
+        };
+        button.disabled(disabled).on_press(open)
     })
 }
 
 pub(super) fn dialog(state: Center) -> impl IntoElement {
     dynamic(move || {
-        let rows = state.handoff.get()?;
+        let Selection { kind, rows } = state.handoff.get()?;
         let id = team::account(&rows).ok()?;
-        Some(untracked(|| form(state, id, rows).into_element()))
+        Some(untracked(|| form(state, id, kind, rows).into_element()))
     })
 }
 
@@ -123,36 +154,67 @@ enum Action {
 
 async fn prepare(
     state: Center,
+    kind: Kind,
     rows: &[OrganizerItem],
     action: &Action,
     notes: bool,
     text: &str,
 ) -> Result<bool, Message> {
     let id = team::account(rows)?;
+    let expense = kind == Kind::Expense;
+    let warning = if expense {
+        expense::warning(rows)
+    } else {
+        None
+    };
     match action {
         Action::Copy => {
-            let detail = if notes {
-                "organizer.team.handoff_private"
-            } else {
-                "organizer.team.handoff_clipboard"
+            let detail = match (expense, notes) {
+                (true, true) => "office.claim.private",
+                (true, false) => "office.claim.clipboard",
+                (false, true) => "organizer.team.handoff_private",
+                (false, false) => "organizer.team.handoff_clipboard",
             };
-            if !ui::confirm_text(
-                nsh_core::t!("organizer.team.handoff_confirm"),
-                nsh_core::t!(detail),
-                "organizer.team.handoff_copy",
-            )
-            .await?
+            let title = if expense {
+                "office.claim.confirm"
+            } else {
+                "organizer.team.handoff_confirm"
+            };
+            let mut detail = nsh_core::t!(detail);
+            if let Some(warning) = warning {
+                detail.push_str(&format!("\n\n{warning}"));
+            }
+            if !ui::confirm_text(nsh_core::t!(title), detail, "organizer.team.handoff_copy").await?
             {
                 return Ok(false);
             }
         }
         Action::Draft(sender) => {
+            if let Some(warning) = warning
+                && !ui::confirm_text(
+                    nsh_core::t!("office.claim.duplicates"),
+                    warning,
+                    "organizer.team.handoff_draft",
+                )
+                .await?
+            {
+                return Ok(false);
+            }
             if !senders(state.store, id).await?.contains(sender) {
-                return Err(Message::Label("organizer.team.handoff_sender_changed"));
+                return Err(Message::Label(if expense {
+                    "office.claim.sender_changed"
+                } else {
+                    "organizer.team.handoff_sender_changed"
+                }));
             }
         }
     }
-    if !state.current(Kind::Task, rows).await? {
+    if !state.current(kind, rows).await?
+        || state.handoff.with_untracked(|held| {
+            held.as_ref()
+                .is_none_or(|selected| selected.kind != kind || selected.rows.as_slice() != rows)
+        })
+    {
         return Ok(false);
     }
     if matches!(action, Action::Copy)
@@ -163,7 +225,12 @@ async fn prepare(
     Ok(true)
 }
 
-fn form(state: Center, id: AccountId, rows: Rc<Vec<OrganizerItem>>) -> impl IntoElement {
+fn form(
+    state: Center,
+    id: AccountId,
+    kind: Kind,
+    rows: Rc<Vec<OrganizerItem>>,
+) -> impl IntoElement {
     let store = state.store;
     store.notifications().defer_sync();
     let options = resource(|| Some(()), move |(), _| senders(store, id));
@@ -176,15 +243,33 @@ fn form(state: Center, id: AccountId, rows: Rc<Vec<OrganizerItem>>) -> impl Into
             senders.into_iter().next()
         }
     });
-    let has_notes = rows.iter().any(|row| {
-        row.record
+    let expense = kind == Kind::Expense;
+    let warning = if expense {
+        expense::warning(&rows)
+    } else {
+        None
+    };
+    let has_notes = rows.iter().any(|row| match kind {
+        Kind::Task => row
+            .record
             .task
             .as_ref()
-            .is_some_and(|task| !task.note.trim().is_empty())
+            .is_some_and(|task| !task.note.trim().is_empty()),
+        Kind::Expense => row
+            .record
+            .expense
+            .as_ref()
+            .is_some_and(|r| !r.note.trim().is_empty()),
     });
     let notes = signal(false);
+    let attach = signal(false);
     let rows = stored(rows);
-    let body = computed(move || rows.with(|rows| checklist(rows, notes.get())));
+    let body = computed(move || {
+        rows.with(|rows| match kind {
+            Kind::Task => checklist(rows, notes.get()),
+            Kind::Expense => expense::statement(rows, notes.get()),
+        })
+    });
     let close = move || {
         if state.busy.get_untracked() {
             state.stop.set(true);
@@ -199,10 +284,11 @@ fn form(state: Center, id: AccountId, rows: Rc<Vec<OrganizerItem>>) -> impl Into
         let rows = rows.get();
         let include = notes.get_untracked();
         let text = body.get_untracked();
-        let subject = nsh_core::t!("organizer.team.handoff_subject");
+        let subject = nsh_core::t!(subject(kind));
+        let csv = expense && attach.get_untracked() && matches!(action, Action::Draft(_));
         state.start();
         store.run_operation(async move {
-            let result = prepare(state, &rows, &action, include, &text).await;
+            let result = prepare(state, kind, &rows, &action, include, &text).await;
             if state.stopped() || matches!(result, Ok(false)) {
                 state.finish(Ok(false));
                 return;
@@ -219,10 +305,21 @@ fn form(state: Center, id: AccountId, rows: Rc<Vec<OrganizerItem>>) -> impl Into
                         .summary
                         .set(nsh_core::t!("organizer.team.handoff_copied")),
                     Action::Draft(sender) => {
+                        let files = if csv {
+                            match expense::spreadsheet(&rows, include) {
+                                Ok(file) => vec![file],
+                                Err(error) => {
+                                    state.issue.set(Some(error));
+                                    return;
+                                }
+                            }
+                        } else {
+                            Vec::new()
+                        };
                         state.open.set(None);
                         state
                             .nav
-                            .open_work_draft(sender, Vec::new(), subject, text, Vec::new());
+                            .open_work_draft(sender, Vec::new(), subject, text, files);
                     }
                 }
             });
@@ -274,6 +371,7 @@ fn form(state: Center, id: AccountId, rows: Rc<Vec<OrganizerItem>>) -> impl Into
             )
             .into_element()
     });
+    let title = tr(subject(kind));
     let content = view()
         .min_h(px(0.0))
         .style_when(ui::is_compact, |style| style.flex_1())
@@ -281,25 +379,40 @@ fn form(state: Center, id: AccountId, rows: Rc<Vec<OrganizerItem>>) -> impl Into
             || !ui::is_compact(),
             |style| style.h(move || px((window().height.0 - 48.0).clamp(0.0, 600.0))),
         )
-        .child(ui::dialog_header(
-            tr("organizer.team.handoff_subject"),
-            close,
-        ))
+        .child(ui::dialog_header(title, close))
         .child(
             scroll().flex_1().min_h(px(0.0)).child(
                 ui::dialog_body()
                     .gap_3()
                     .child(ui::caption(move || store.folder_account_address(id)).truncate())
-                    .child(ui::note(tr("organizer.team.handoff_hint")))
+                    .child(ui::note(tr(if expense {
+                        "office.claim.hint"
+                    } else {
+                        "organizer.team.handoff_hint"
+                    })))
+                    .child(warning.map(ui::caution))
                     .child(choices)
                     .child(has_notes.then(|| {
                         ui::switch_row(
-                            "organizer.team.handoff_notes",
+                            if expense {
+                                "office.claim.notes"
+                            } else {
+                                "organizer.team.handoff_notes"
+                            },
                             None,
                             move || notes.get(),
                             move |value| notes.set(value),
                         )
                         .disabled(disabled)
+                    }))
+                    .child(expense.then(|| {
+                        ui::switch_row(
+                            "office.claim.attach",
+                            Some("office.claim.attach_hint"),
+                            move || attach.get(),
+                            move |value| attach.set(value),
+                        )
+                        .disabled(move || disabled() || from.get().is_none())
                     }))
                     .child(ui::caption(move || body.get())),
             ),
@@ -328,7 +441,7 @@ fn form(state: Center, id: AccountId, rows: Rc<Vec<OrganizerItem>>) -> impl Into
                 ),
         ));
     ui::modal(
-        tr("organizer.team.handoff_subject"),
+        title,
         px(540.0),
         ui::ModalPlacement::Adaptive,
         close,

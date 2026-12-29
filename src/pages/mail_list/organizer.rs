@@ -69,7 +69,7 @@ struct Center {
     editing_team: Signal<Option<team::Mode>>,
     views_open: Signal<bool>,
     view_source: Signal<Option<crate::store::task_views::MailboxKey>>,
-    handoff: Signal<Option<Rc<Vec<OrganizerItem>>>>,
+    handoff: Signal<Option<handoff::Selection>>,
     customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
     cache: Signal<Option<(Option<AccountId>, AttachmentCache)>>,
@@ -1067,7 +1067,9 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
             move || team::batch_button(state, disabled),
         ))
         .child(when(
-            move || state.section.get() == Section::Tasks && count() > 0,
+            move || {
+                matches!(state.section.get(), Section::Tasks | Section::Expenses) && count() > 0
+            },
             move || handoff::button(state, disabled),
         ))
         .child(when(

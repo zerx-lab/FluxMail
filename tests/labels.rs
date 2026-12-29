@@ -718,3 +718,6 @@ fn smart_folders_explain_missing_history_and_body_text_in_their_own_scope() {
 
 #[path = "labels/organizer.rs"]
 mod organizer;
+
+#[path = "labels/claims.rs"]
+mod claims;

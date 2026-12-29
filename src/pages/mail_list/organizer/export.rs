@@ -11,7 +11,7 @@ use crate::{
     ui,
 };
 
-fn cell(value: String) -> String {
+pub(super) fn cell(value: String) -> String {
     let first = value
         .trim_start_matches(|ch: char| {
             ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{feff}' | '\u{200b}')
