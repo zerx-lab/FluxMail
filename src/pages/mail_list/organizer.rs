@@ -30,6 +30,17 @@ use std::{
 
 const PAGE: u32 = 50;
 
+/// Detail has its own query. Back returns to the exact list, including
+/// a submitted search, unsent text, and the page being reviewed.
+#[derive(Clone, PartialEq)]
+struct ListDetail {
+    view: OrganizerView,
+    draft: String,
+    term: String,
+    cursors: Vec<OrganizerCursor>,
+    chosen: HashSet<MessageId>,
+}
+
 #[derive(Clone, Copy)]
 struct Center {
     store: Store,
@@ -42,7 +53,7 @@ struct Center {
     section: Signal<Section>,
     filter: Signal<Filter>,
     account: Signal<Option<AccountId>>,
-    group: Signal<Option<OrganizerView>>,
+    group: Signal<Option<ListDetail>>,
     draft: Signal<String>,
     term: Signal<String>,
     month: Signal<Option<receipts::Month>>,
@@ -101,12 +112,12 @@ impl Center {
     }
 
     fn query(self) -> OrganizerQuery {
-        let section = self.section.get();
-        let view = if section == Section::Subscriptions {
-            self.group.get().unwrap_or(OrganizerView::Subscriptions)
-        } else {
-            self.filter.get().view(self.now.get())
-        };
+        let view = self.group.with(|group| {
+            group.as_ref().map_or_else(
+                || self.filter.get().view(self.now.get()),
+                |detail| detail.view.clone(),
+            )
+        });
         OrganizerQuery {
             view,
             account: self.account.get(),
@@ -184,8 +195,16 @@ impl Center {
     fn leave(self) {
         if self.busy.get_untracked() {
             self.stop.set(true);
-        } else if self.group.get_untracked().is_some() {
-            self.show(Section::Subscriptions);
+        } else if let Some(detail) = self.group.get_untracked() {
+            batch(|| {
+                self.reset_rows();
+                self.group.set(None);
+                self.draft.set(detail.draft);
+                self.term.set(detail.term);
+                self.cursors.set(detail.cursors);
+                self.chosen.set(detail.chosen);
+                self.refresh();
+            });
         } else {
             self.open.set(None);
         }
@@ -209,7 +228,13 @@ impl Center {
             Section::Tasks => self.records.open(Kind::Task, &item.message),
             Section::Expenses => self.records.open(Kind::Expense, &item.message),
             Section::Subscriptions if self.group.get_untracked().is_none() => batch(|| {
-                self.group.set(Some(model::list_key(item)));
+                self.group.set(Some(ListDetail {
+                    view: model::list_key(item),
+                    draft: self.draft.get_untracked(),
+                    term: self.term.get_untracked(),
+                    cursors: self.cursors.get_untracked(),
+                    chosen: self.chosen.get_untracked(),
+                }));
                 self.clear_filter();
             }),
             _ => self.original(item.message.id),
@@ -285,7 +310,7 @@ fn panel(state: Center) -> impl IntoElement {
         },
         move |(query, _, _, _), _| async move {
             let storage = matches!(query.view, OrganizerView::Cleanup(_));
-            let grouped = matches!(query.view, OrganizerView::Subscriptions);
+            let grouped = query.view.groups_subscriptions();
             let page = store.organizer_page(query).await?;
             let cache = if storage {
                 Some(store.attachment_cache().await?)
@@ -385,7 +410,23 @@ fn panel(state: Center) -> impl IntoElement {
                             && (state.chosen.with(HashSet::is_empty)
                                 || (!ui::is_cramped() && state.section.get() != Section::Expenses))
                     },
-                    move || ui::caption(move || nsh_core::t!(state.section.get().hint())),
+                    move || {
+                        ui::caption(move || {
+                            let key = match state.filter.get() {
+                                Filter::Subscriptions(Some(
+                                    fluxmail_proto::SubscriptionFilter::LaterMail,
+                                )) => "organizer.lists.later_hint",
+                                Filter::Subscriptions(Some(
+                                    fluxmail_proto::SubscriptionFilter::Checkable,
+                                )) => "organizer.lists.check_hint",
+                                Filter::Subscriptions(Some(
+                                    fluxmail_proto::SubscriptionFilter::Manual,
+                                )) => "organizer.lists.manual_hint",
+                                _ => state.section.get().hint(),
+                            };
+                            nsh_core::t!(key)
+                        })
+                    },
                 ))
                 .child(when(
                     move || {
@@ -544,7 +585,7 @@ fn controls(state: Center) -> impl IntoElement {
     }));
     let filter = dynamic(move || {
         let section = state.section.get();
-        if section == Section::Subscriptions {
+        if state.group.with(Option::is_some) {
             return None;
         }
         Some(

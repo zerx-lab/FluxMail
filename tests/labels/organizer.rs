@@ -1452,3 +1452,139 @@ fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked(
     assert!(csv.contains("Hotel receipt") && csv.contains("USD,10.50"));
     assert!(!csv.contains("Train receipt") && !csv.contains("22.50"));
 }
+
+fn lists_by_status(data: &Path) {
+    use fluxmail_proto::UnsubscribeHint;
+    let mut db = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+    let owner = account(&mut db, "ada@example.org", false);
+    let inbox = mailbox(&mut db, owner, "INBOX", MailboxRole::Inbox);
+    for (id, title, list, method) in [
+        (
+            1,
+            "Past issue",
+            "travel.example.org",
+            UnsubscribeHint::OneClick,
+        ),
+        (
+            2,
+            "Last bulletin",
+            "maps.example.org",
+            UnsubscribeHint::OneClick,
+        ),
+        (
+            3,
+            "New issue",
+            "travel.example.org",
+            UnsubscribeHint::OneClick,
+        ),
+        (4, "Camping", "hiking.example.org", UnsubscribeHint::Web),
+        (
+            5,
+            "Daily highlights",
+            "news.example.org",
+            UnsubscribeHint::OneClick,
+        ),
+    ] {
+        let saved = db
+            .insert_messages(
+                inbox,
+                vec![NewMessage {
+                    list_id: Some(list.to_owned()),
+                    unsubscribe_hint: Some(method),
+                    ..message(id, title)
+                }],
+            )
+            .unwrap();
+        if id <= 2 {
+            db.record_unsubscribe(saved.added.first().unwrap().id, 1_700_000_002)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn subscription_filters_preserve_the_reviewed_selection_and_query_across_details() {
+    let dir = tempdir().unwrap();
+    lists_by_status(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Subscriptions]").unwrap();
+    let filter = "role:button[Filter messages]";
+    let travel = "id:organizer-rows >> text:travel.example.org";
+    let news = "id:organizer-rows >> text:news.example.org";
+    app.wait_for(news).unwrap();
+    app.press(filter).unwrap();
+    app.press("role:menuitemradio[Check one-click]").unwrap();
+    app.wait_for_gone(travel, GONE).unwrap();
+    app.wait_for(news).unwrap();
+    let term = "label:Search this list";
+    app.type_text(term, "news").unwrap();
+    app.submit(term).unwrap();
+    app.wait_for(news).unwrap();
+    app.press("label:Select news.example.org").unwrap();
+    app.wait_for("1 selected on page").unwrap();
+    app.press(news).unwrap();
+    app.wait_for("id:organizer-rows >> text:Daily highlights")
+        .unwrap();
+    assert!(!app.screen().matches(filter).unwrap());
+    app.press_key("escape").unwrap();
+    app.wait_for(news).unwrap();
+    app.wait_for("1 selected on page").unwrap();
+    assert_eq!(app.screen().input_text(term).unwrap(), Some("news"));
+    app.clear(term).unwrap();
+    app.submit(term).unwrap();
+    app.press(filter).unwrap();
+    app.press("role:menuitemradio[Mail after request]").unwrap();
+    app.wait_for(travel).unwrap();
+    app.wait_for_gone(news, GONE).unwrap();
+    assert!(
+        !app.screen()
+            .enabled("label:Select travel.example.org")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("label:Select maps.example.org")
+            .unwrap()
+    );
+    assert!(app.screen().dialogs().is_empty());
+}
+
+#[test]
+fn a_phone_can_review_manual_lists_without_sending_a_request() {
+    let dir = tempdir().unwrap();
+    lists_by_status(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Subscriptions]").unwrap();
+    let filter = "role:button[Filter messages]";
+    let manual = "id:organizer-rows >> text:hiking.example.org";
+    app.wait_for(manual).unwrap();
+    app.press(filter).unwrap();
+    app.press("role:menuitemradio[Review manually]").unwrap();
+    app.wait_for_gone("label:Select news.example.org", GONE)
+        .unwrap();
+    app.wait_for(manual).unwrap();
+    for id in [filter, manual] {
+        let layout = app.screen().layout(id).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped);
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+    }
+    app.press(manual).unwrap();
+    app.wait_for("id:organizer-rows >> text:Camping").unwrap();
+    app.back().unwrap();
+    app.wait_for(manual).unwrap();
+    assert!(
+        !app.screen()
+            .matches("label:Select news.example.org")
+            .unwrap()
+    );
+    assert!(app.screen().dialogs().is_empty());
+}

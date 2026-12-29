@@ -1,8 +1,8 @@
 //! Filter vocabulary and row presentation for the local organizer.
 
 use fluxmail_proto::{
-    CleanupFilter, ExpenseFilter, ExpenseStatus, OrganizerItem, OrganizerView, TaskFilter,
-    TaskStatus, UnsubscribeHint, sender_key,
+    CleanupFilter, ExpenseFilter, ExpenseStatus, OrganizerItem, OrganizerView, SubscriptionFilter,
+    TaskFilter, TaskStatus, UnsubscribeHint, sender_key,
 };
 
 use crate::{mail_security::format_file_size, pages::records, ui};
@@ -57,7 +57,14 @@ impl Section {
                 Filter::Reimbursed,
                 Filter::Ignored,
             ],
-            Self::Subscriptions => vec![],
+            Self::Subscriptions => vec![
+                Filter::Subscriptions(None),
+                Filter::Subscriptions(Some(SubscriptionFilter::Unread)),
+                Filter::Subscriptions(Some(SubscriptionFilter::Checkable)),
+                Filter::Subscriptions(Some(SubscriptionFilter::Manual)),
+                Filter::Subscriptions(Some(SubscriptionFilter::Requested)),
+                Filter::Subscriptions(Some(SubscriptionFilter::LaterMail)),
+            ],
         }
     }
 
@@ -66,7 +73,7 @@ impl Section {
             Self::Tasks => Filter::Active,
             Self::Storage => Filter::Largest,
             Self::Expenses => Filter::Receipts,
-            Self::Subscriptions => Filter::Lists,
+            Self::Subscriptions => Filter::Subscriptions(None),
         }
     }
 }
@@ -87,6 +94,7 @@ pub(super) enum Filter {
     Old,
     Files,
     Lists,
+    Subscriptions(Option<SubscriptionFilter>),
     Receipts,
     Review,
     Duplicates,
@@ -113,6 +121,12 @@ impl Filter {
             Self::Old => "organizer.old",
             Self::Files => "mail.smart.attachments",
             Self::Lists => "organizer.subscriptions",
+            Self::Subscriptions(None) => "organizer.lists.all",
+            Self::Subscriptions(Some(SubscriptionFilter::Unread)) => "organizer.lists.unread",
+            Self::Subscriptions(Some(SubscriptionFilter::Checkable)) => "organizer.lists.checkable",
+            Self::Subscriptions(Some(SubscriptionFilter::Manual)) => "organizer.lists.manual",
+            Self::Subscriptions(Some(SubscriptionFilter::Requested)) => "organizer.lists.requested",
+            Self::Subscriptions(Some(SubscriptionFilter::LaterMail)) => "organizer.lists.later",
             Self::Receipts => "organizer.receipts",
             Self::Review => "organizer.review",
             Self::Duplicates => "organizer.matches.filter",
@@ -150,6 +164,8 @@ impl Filter {
             }
             Self::Files => OrganizerView::Cleanup(CleanupFilter::WithFiles),
             Self::Lists => OrganizerView::Cleanup(CleanupFilter::Subscriptions),
+            Self::Subscriptions(None) => OrganizerView::Subscriptions,
+            Self::Subscriptions(Some(filter)) => OrganizerView::FilteredSubscriptions(filter),
             Self::Receipts => OrganizerView::Expenses(ExpenseFilter::All),
             Self::Review => OrganizerView::Expenses(ExpenseFilter::Unreviewed),
             Self::Duplicates => OrganizerView::Expenses(ExpenseFilter::Duplicates),
