@@ -614,7 +614,7 @@ impl Engine {
         // place while the editor checks recipients or waits on a draft.
         let check_sender = |expected: Option<&str>| {
             if expected.is_some_and(|address| address != identity.address.as_str()) {
-                return Err(invalid("the confirmed sender has changed"));
+                return Err(sender_changed());
             }
             Ok(())
         };
@@ -758,7 +758,7 @@ impl Engine {
                 _ => None,
             },
         };
-        let mut envelope = match identity.remote_id {
+        let mut envelope = match identity.remote_id.as_deref() {
             Some(remote) => compose::envelope(&outgoing).with_identity(remote),
             None => compose::envelope(&outgoing),
         };
@@ -860,7 +860,21 @@ impl Engine {
             },
             copies,
             &sources,
-            |_| Ok(None),
+            |storage| {
+                // Loading files and signing can outlive a change of
+                // identity. Check under the lock that covers insertion.
+                if sending
+                    && storage.identity(identity.id)?.is_none_or(|current| {
+                        current.account != draft.account
+                            || current.address != identity.address
+                            || identity.remote_id.is_some()
+                                && current.remote_id != identity.remote_id
+                    })
+                {
+                    return Err(sender_changed());
+                }
+                Ok(None)
+            },
         )
         .map(|_| ())
     }
@@ -1043,7 +1057,7 @@ impl Engine {
     pub(super) fn retry_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-        invitation::dispatch::verify(&storage, &entry)?;
+        deliver::verify_submission(&storage, &entry)?;
         // The retry gives up the checkpoint that tells so.
         let unanswered = unanswered(&entry);
         let phase = match retry_plan(
@@ -1789,6 +1803,10 @@ fn sign_html(
 
 fn invalid(message: &str) -> Error {
     Error::OutgoingInvalid(message.to_owned())
+}
+
+fn sender_changed() -> Error {
+    invalid("the confirmed sender has changed. Edit the message and choose a sender before sending")
 }
 
 /// Refuses a draft, before anything is queued, that asks for what its

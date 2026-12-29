@@ -9,6 +9,8 @@ use crate::{
     StoreFeatures, StoreSession, SubmissionStatus,
 };
 
+mod sender;
+
 const SUBMISSION: &str = "submission-1";
 const SECOND: &str = "submission-2";
 const START: i64 = 100;

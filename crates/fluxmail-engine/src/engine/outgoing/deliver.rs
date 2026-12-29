@@ -151,6 +151,50 @@ fn is_due(entry: &OutboxEntry, now: i64) -> bool {
     !limited && !failed
 }
 
+/// Only a fresh submission needs a current sender. Never lose track of a
+/// server hold, a partial delivery or a filing by treating it as unsent.
+pub(super) fn verify_submission(storage: &Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+    dispatch::verify(storage, entry)?;
+    if entry.item.kind != OutboxKind::Send
+        || super::made_by_engine(entry)
+        || entry.item.accepted
+        || entry.delivered
+        || !matches!(
+            entry.phase,
+            OutboxPhase::Ready
+                | OutboxPhase::UndoWindow { .. }
+                | OutboxPhase::LocalHold { .. }
+                | OutboxPhase::Staged {
+                    submitting: false,
+                    ..
+                }
+        )
+    {
+        return Ok(());
+    }
+    // Compare the actual envelope, including any selected server identity.
+    // Changing the default must neither redirect nor invalidate queued mail.
+    let account = entry.item.account;
+    let identities = storage.identities(Some(account))?;
+    let matches_sender =
+        |address: &EmailAddress| compose::wire_address(address.as_str()) == entry.envelope.from;
+    let remote = entry.envelope.identity.as_deref();
+    let valid = if identities.is_empty() && remote.is_none() {
+        // The account address is the implicit identity until the first
+        // identity has been created.
+        matches_sender(&configured(&**storage, account)?.address)
+    } else {
+        identities.iter().any(|identity| {
+            matches_sender(&identity.address)
+                && remote.is_none_or(|id| identity.remote_id.as_deref() == Some(id))
+        })
+    };
+    if !valid {
+        return Err(super::sender_changed());
+    }
+    Ok(())
+}
+
 /// Claims work under one lock, against cancellation or explicit retry.
 fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     let mut storage = ctx.lock()?;
@@ -170,12 +214,12 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     if !is_due(&entry, now) {
         return Ok(None);
     }
-    // Never let a stale invitation block unrelated messages. An uncertain
+    // Never let a stale sender or invitation block other mail. An uncertain
     // delivery keeps its original checkpoint and must be reconciled first.
     if !answer_lost(&entry)
-        && let Err(error) = dispatch::verify(&storage, &entry)
+        && let Err(error) = verify_submission(&storage, &entry)
     {
-        if !matches!(error, Error::CalendarChanged) {
+        if !matches!(error, Error::CalendarChanged | Error::OutgoingInvalid(_)) {
             return Err(error);
         }
         storage.set_outbox_state(id, &OutboxState::Failed(Failure::from(error)))?;
@@ -539,6 +583,11 @@ fn send_copy(
     envelope.stored_parts.clear();
     let record = |state: CopyState| -> Result<(), Error> {
         let mut storage = ctx.lock()?;
+        if state == CopyState::Submitting && only_copies(entry) && !entry.item.accepted {
+            // A preceding blind copy may already have gone out.
+            let current = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+            verify_submission(&storage, &current)?;
+        }
         let current = storage.set_outbox_copy(id, recipient, &state)?;
         // A Bcc-only send has no main submission. Record its first actual
         // delivery before the separate phase checkpoint.
@@ -731,6 +780,7 @@ fn start_hold(
         } else {
             hold_submitting(until)
         };
+        verify_submission(&storage, entry)?;
         checkpoint(&mut storage, id, &phase)?;
         (raw, seconds)
     };
@@ -860,7 +910,7 @@ fn hand_to_smtp(
         return Ok(Handoff::Canceled);
     };
     within_limit(&raw, features.max_size)?;
-    set_phase(ctx, id, &OutboxPhase::Submitting)?;
+    submitting_entry(ctx, entry, &OutboxPhase::Submitting)?;
     let sent = match relay.send(route, id, envelope, &raw) {
         Ok(()) => Ok(()),
         // The refusal showed that the server takes fewer recipients at once
@@ -922,7 +972,7 @@ fn hand_to_store(
     } else {
         None
     };
-    set_phase(ctx, id, &hold_submitting(until))?;
+    submitting_entry(ctx, entry, &hold_submitting(until))?;
     let sent = session.submit(&raw, envelope, filed_in.as_deref());
     session.close();
     Ok(match handed(ctx, id, until, sent)? {
@@ -2372,7 +2422,7 @@ fn set_phase(ctx: &Ctx<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Err
 
 fn submitting_entry(ctx: &Ctx<'_>, entry: &OutboxEntry, phase: &OutboxPhase) -> Result<(), Error> {
     let mut storage = ctx.lock()?;
-    dispatch::verify(&storage, entry)?;
+    verify_submission(&storage, entry)?;
     checkpoint(&mut storage, entry.item.id, phase)
 }
 
