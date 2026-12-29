@@ -71,11 +71,16 @@ fn table(store: Store, kind: Kind, rows: &[OrganizerItem]) -> Result<Vec<u8>, Me
         "mail.smart.from",
         "mail.smart.subject",
     ];
+    let labels = (kind == Kind::Task)
+        .then_some(["organizer.team.project", "organizer.team.person"])
+        .into_iter()
+        .flatten();
     writer
         .write_record(
             common
                 .into_iter()
                 .chain(fields)
+                .chain(labels)
                 .map(|key| nsh_core::t!(key)),
         )
         .map_err(failed)?;
@@ -121,8 +126,18 @@ fn table(store: Store, kind: Kind, rows: &[OrganizerItem]) -> Result<Vec<u8>, Me
                 ]
             }
         };
+        let labels = (kind == Kind::Task)
+            .then(|| {
+                let task = row.record.task.as_ref();
+                [
+                    task.map(|t| t.project.clone()).unwrap_or_default(),
+                    task.map(|t| t.person.clone()).unwrap_or_default(),
+                ]
+            })
+            .into_iter()
+            .flatten();
         writer
-            .write_record(common.into_iter().chain(fields).map(cell))
+            .write_record(common.into_iter().chain(fields).chain(labels).map(cell))
             .map_err(failed)?;
     }
     writer
@@ -178,7 +193,11 @@ pub(super) async fn selected(
                 } else {
                     nsh_core::t!("organizer.task.copy_title", count = rows.len())
                 },
-                nsh_core::t!("organizer.task.copy_hint"),
+                format!(
+                    "{} {}",
+                    nsh_core::t!("organizer.task.copy_hint"),
+                    nsh_core::t!("organizer.team.csv_hint")
+                ),
                 "organizer.task.copy_failed",
             )
         };

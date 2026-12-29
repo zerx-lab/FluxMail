@@ -281,6 +281,9 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
         Section::Tasks => {
             let (status, due) = task(row);
             parts.push(nsh_core::t!(records::task_label(status)));
+            if let Some(task) = &row.record.task {
+                parts.extend(records::team::person(task));
+            }
             if row.reminder.as_ref().is_some_and(|r| r.fired) {
                 parts.push(nsh_core::t!("organizer.unanswered"));
             }

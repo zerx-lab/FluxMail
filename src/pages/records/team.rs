@@ -1,0 +1,132 @@
+//! An account's project and follow-up labels stay local. The same fields
+//! support new values, reuse, and exact filtering without a contact lookup.
+
+use std::time::Duration;
+
+use fluxmail_proto::{AccountId, MailTask, TaskLabelField, TaskStatus};
+use nsh_core::prelude::*;
+
+use crate::{
+    i18n::tr,
+    store::{Message, Store},
+    ui::{self, ButtonSize},
+};
+
+pub(in crate::pages) fn project(task: &MailTask) -> Option<String> {
+    (!task.project.is_empty())
+        .then(|| nsh_core::t!("organizer.team.project_line", project = &task.project))
+}
+
+pub(in crate::pages) fn person(task: &MailTask) -> Option<String> {
+    let key = if task.status == TaskStatus::Waiting {
+        "organizer.team.waiting_line"
+    } else {
+        "organizer.team.owner_line"
+    };
+    (!task.person.is_empty()).then(|| nsh_core::t!(key, person = &task.person))
+}
+
+pub(in crate::pages) fn read(value: Signal<String>) -> Result<String, Message> {
+    let name = value.get_untracked().trim().to_owned();
+    if !MailTask::valid_label(&name) {
+        return Err(Message::Label("organizer.team.invalid"));
+    }
+    Ok(name)
+}
+
+pub(in crate::pages) fn field(
+    store: Store,
+    account: AccountId,
+    field: TaskLabelField,
+    value: Signal<String>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    let (name, choose) = match field {
+        TaskLabelField::Project => ("organizer.team.project", "organizer.team.pick_project"),
+        TaskLabelField::Person => ("organizer.team.person", "organizer.team.pick_person"),
+    };
+    // An existing or promoted value should not hide all other choices.
+    // Only text entered directly into this field narrows the menu.
+    let edited = signal(None::<String>);
+    let fragment = computed(move || {
+        edited.with(|last| {
+            value.with(|value| {
+                if last.as_ref() == Some(value) {
+                    value.trim().to_owned()
+                } else {
+                    String::new()
+                }
+            })
+        })
+    });
+    let labels = resource(
+        move || Some(fragment.get()),
+        move |text, _| async move {
+            if !text.is_empty() {
+                timer(Duration::from_millis(160)).await;
+            }
+            if !MailTask::valid_label(&text) {
+                return Ok::<_, Message>((text, Vec::new()));
+            }
+            let options = store.task_labels(account, field, text.clone()).await?;
+            Ok((text, options))
+        },
+    );
+    let input = ui::text_field(name, value)
+        .optional()
+        .disabled(disabled)
+        .on_edit(move || edited.set(Some(value.get_untracked())));
+    let choices = dynamic(move || {
+        let current = fragment.get();
+        let options = labels
+            .get()
+            .filter(|(text, _)| *text == current && labels.error().is_none())
+            .map(|(_, values)| values)
+            .unwrap_or_default();
+        let empty = options.is_empty();
+        let failed = labels.error().is_some();
+        let expected = current.clone();
+        ui::trailing_menu(
+            ui::menu_button(ButtonSize::Md, tr("organizer.team.pick"), tr(choose))
+                .disabled(move || disabled() || labels.loading()),
+        )
+        .children(options.into_iter().map(move |option| {
+            let label = option.clone();
+            let expected = expected.clone();
+            ui::menu_item(
+                None,
+                move || label.clone(),
+                move || {
+                    if !untracked(disabled)
+                        && fragment.get_untracked() == expected
+                        && !untracked(|| store.folder_account_address(account)).is_empty()
+                    {
+                        batch(|| {
+                            edited.set(None);
+                            value.set(option.clone());
+                        });
+                    }
+                },
+            )
+            .disabled(disabled)
+        }))
+        .child(
+            (empty && !failed)
+                .then(|| ui::menu_item(None, tr("organizer.team.no_labels"), || {}).disabled(true)),
+        )
+        .child(failed.then(|| {
+            ui::menu_item(None, tr("common.retry"), move || labels.refetch()).disabled(disabled)
+        }))
+        .child((!current.is_empty()).then(|| {
+            ui::menu_item(None, tr("organizer.team.recent"), move || edited.set(None))
+                .disabled(disabled)
+        }))
+        .into_element()
+    });
+    view()
+        .flex_row()
+        .items_end()
+        .gap_2()
+        .child(view().min_w(px(0.0)).flex_1().child(input))
+        .child(choices)
+}

@@ -769,7 +769,20 @@ fn rows(state: Center) -> impl IntoElement {
                         let account = state.store.folder_account_address(item.message.account);
                         let from = model::sender(&item);
                         let day = crate::pages::records::date_text(item.message.date);
-                        format!("{account} · {from} · {day}")
+                        let context = format!("{account} · {from} · {day}");
+                        if state.section.get() == Section::Tasks
+                            && let Some(project) = item
+                                .record
+                                .task
+                                .as_ref()
+                                .and_then(crate::pages::records::team::project)
+                        {
+                            if state.account.get().is_none() {
+                                return format!("{account} · {project} · {from} · {day}");
+                            }
+                            return format!("{project} · {context}");
+                        }
+                        context
                     })
                     .unwrap_or_default()
             };

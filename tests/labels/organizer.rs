@@ -897,10 +897,122 @@ fn phone_receipt_copy_asks_before_sharing_and_fits_the_screen() {
     assert!(!csv.contains("Check the booking"));
 }
 
+fn seed_project(data: &Path) {
+    seed_receipt(data);
+    let mut db = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+    let mut hotel = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let task = hotel.record.task.as_mut().unwrap();
+    task.project = "Travel %_2026".to_owned();
+    task.person = "@Tanya".to_owned();
+    db.set_message_record(hotel.message.id, &hotel.record)
+        .unwrap();
+}
+
+#[test]
+fn reuse_an_existing_project_and_contact_without_replacing_private_notes_or_receipts() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("id:organizer-rows >> text:/Project · Travel %_2026/")
+        .unwrap();
+    app.wait_for("id:organizer-rows >> text:/Waiting on @Tanya/")
+        .unwrap();
+    app.press("id:organizer-rows >> text:Train receipt")
+        .unwrap();
+    app.wait_for(SAVE).unwrap();
+    app.type_text("label:Project", "%_").unwrap();
+    for (field, value) in [
+        ("Choose an existing project", "Travel %_2026"),
+        ("Choose an existing person", "@Tanya"),
+    ] {
+        let pick = format!("role:button[{field}]");
+        app.wait_until("load existing labels", GONE, |screen| {
+            screen.enabled(&pick) == Ok(true)
+        })
+        .unwrap();
+        app.press(&pick).unwrap();
+        app.press(&format!("role:menuitem[{value}]")).unwrap();
+    }
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some("Travel %_2026")
+    );
+    app.clear("label:Owner or contact").unwrap();
+    app.type_text("label:Owner or contact", &"P".repeat(121))
+        .unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("Use one line of up to 120 characters for each project or person.")
+        .unwrap();
+    app.clear("label:Owner or contact").unwrap();
+    app.type_text("label:Owner or contact", "  Leo  ").unwrap();
+    save(&mut app).unwrap();
+    app.wait_for("id:organizer-rows >> text:/Waiting on Leo/")
+        .unwrap();
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let train = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Train receipt")
+        .unwrap();
+    let record = train.record;
+    let task = record.task.unwrap();
+    assert_eq!(task.project, "Travel %_2026");
+    assert_eq!(task.person, "Leo");
+    assert_eq!(task.note, "=Check the booking");
+    assert_eq!(record.expense.unwrap().number, "TX-12");
+}
+
+#[test]
+fn phone_follow_up_editor_preserves_the_project_and_contact_after_reopening() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press(OPEN).unwrap();
+    let row = "id:organizer-rows >> text:Hotel receipt";
+    app.wait_for(row).unwrap();
+    app.press(row).unwrap();
+    app.wait_for(SAVE).unwrap();
+    for control in [
+        "role:button[Choose an existing project]",
+        "role:button[Choose an existing person]",
+        SAVE,
+    ] {
+        let layout = app.screen().layout(control).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped, "clipped {control}");
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+    }
+    app.clear("label:Project").unwrap();
+    app.type_text("label:Project", "Expo").unwrap();
+    save(&mut app).unwrap();
+    app.wait_for("id:organizer-rows >> text:/Project · Expo/")
+        .unwrap();
+    app.press(row).unwrap();
+    app.wait_for(SAVE).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some("Expo")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Owner or contact").unwrap(),
+        Some("@Tanya")
+    );
+}
+
 #[test]
 fn export_selected_follow_ups_with_times_without_expenses_or_status_changes() {
     let dir = tempdir().unwrap();
-    seed_receipt(dir.path());
+    seed_project(dir.path());
     let mut app = desktop(dir.path());
     app.wait_for(OPEN).unwrap();
     app.press(OPEN).unwrap();
@@ -929,6 +1041,8 @@ fn export_selected_follow_ups_with_times_without_expenses_or_status_changes() {
         assert_eq!(at.as_second(), seconds);
     }
     assert_eq!(row.get(9), Some("'=Check the booking"));
+    assert_eq!(row.get(10), Some("Travel %_2026"));
+    assert_eq!(row.get(11), Some("'@Tanya"));
     assert!(!content.contains("TX-12") && !content.contains("Trip"));
     app.wait_for(select).unwrap();
     app.wait_for("id:organizer-rows >> label:Select Train receipt")
@@ -1195,7 +1309,8 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
                 due: Some(1_900_015_200),
                 remind_at: Some(1000),
                 note: "Confirm lunch".to_owned(),
-                ..Default::default()
+                project: "Venue".to_owned(),
+                person: "Hana".to_owned(),
             },
             MailTask {
                 remind_at: Some(2_000_000_000),
@@ -1247,6 +1362,9 @@ fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() {
     review_versions(&mut app).unwrap();
     app.wait_for("text:/has passed. Using this version clears it/")
         .unwrap();
+    app.wait_for("text:/Project · Venue/").unwrap();
+    app.wait_for("text:/Waiting on Hana/").unwrap();
+    app.type_text("label:Project", "Materials").unwrap();
     app.clear("label:Note").unwrap();
     app.type_text("label:Note", "Call Anna").unwrap();
     app.press("role:button[Next version]").unwrap();
@@ -1260,6 +1378,14 @@ fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() {
     app.wait_for("Other version 1 of 2").unwrap();
     app.press(USE_VERSION).unwrap();
     app.wait_for("text:/Call Anna/").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some("Venue")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Owner or contact").unwrap(),
+        Some("Hana")
+    );
     assert_eq!(
         app.screen().input_text("label:Note").unwrap(),
         Some("Confirm lunch")
@@ -1275,6 +1401,7 @@ fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() {
     let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     let primary = expected.task.as_mut().unwrap();
     primary.note = "Call Anna".to_owned();
+    primary.project = "Materials".to_owned();
     std::mem::swap(primary, expected.other_tasks.first_mut().unwrap());
     primary.remind_at = None;
     assert_eq!(db.message_record(id).unwrap(), Some(expected));

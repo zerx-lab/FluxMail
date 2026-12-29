@@ -3,7 +3,7 @@
 use super::{Message, Store};
 use fluxmail_proto::{
     AccountId, AttachmentCache, Command, LocalMailCoverage, MessageId, MessageRecord,
-    OrganizerPage, OrganizerQuery, Query, Response, SearchScope,
+    OrganizerPage, OrganizerQuery, Query, Response, SearchScope, TaskLabelField,
 };
 
 impl Store {
@@ -43,6 +43,25 @@ impl Store {
     ) -> Result<OrganizerPage, Message> {
         match self.request(Query::Organizer(query)).await? {
             Response::Organizer(page) => Ok(page),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn task_labels(
+        self,
+        account: AccountId,
+        field: TaskLabelField,
+        text: String,
+    ) -> Result<Vec<String>, Message> {
+        match self
+            .request(Query::TaskLabels {
+                account,
+                field,
+                text,
+            })
+            .await?
+        {
+            Response::TaskLabels(labels) => Ok(labels),
             _ => Err(Message::MailOperation),
         }
     }

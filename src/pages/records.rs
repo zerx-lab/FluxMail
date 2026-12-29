@@ -3,12 +3,13 @@
 
 mod copies;
 mod matches;
+pub(super) mod team;
 
 use std::rc::Rc;
 
 use fluxmail_proto::{
     AccountId, Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary,
-    TaskStatus,
+    TaskLabelField, TaskStatus,
 };
 use jiff::{Timestamp, civil::Date};
 use nsh_core::prelude::*;
@@ -262,6 +263,8 @@ fn due_date(text: &str, original: Option<i64>) -> Result<Option<i64>, Message> {
 #[derive(Clone, Copy)]
 struct Fields {
     task: Signal<TaskStatus>,
+    project: Signal<String>,
+    person: Signal<String>,
     due: Signal<String>,
     alarm: Signal<Option<i64>>,
     expense: Signal<ExpenseStatus>,
@@ -275,6 +278,8 @@ impl Fields {
     fn new(kind: Kind, base: &MessageRecord) -> Self {
         let fields = Self {
             task: signal(TaskStatus::Open),
+            project: signal(String::new()),
+            person: signal(String::new()),
             due: signal(String::new()),
             alarm: signal(None),
             expense: signal(ExpenseStatus::Pending),
@@ -292,6 +297,8 @@ impl Fields {
             Kind::Task => {
                 if let Some(task) = &base.task {
                     self.task.set(task.status);
+                    self.project.set(task.project.clone());
+                    self.person.set(task.person.clone());
                     self.due.set(task.due.map(date_text).unwrap_or_default());
                     self.alarm.set(task.remind_at);
                     self.note.set(task.note.clone());
@@ -352,7 +359,8 @@ impl Fields {
                     remind_at,
                     due,
                     note,
-                    ..record.task.clone().unwrap_or_default()
+                    project: team::read(self.project)?,
+                    person: team::read(self.person)?,
                 });
             }
             (Kind::Expense, false) => {
@@ -462,6 +470,21 @@ fn form(
                 task_label,
                 busy,
             ))
+            .child(team::field(
+                store,
+                request.account,
+                TaskLabelField::Project,
+                fields.project,
+                locked,
+            ))
+            .child(team::field(
+                store,
+                request.account,
+                TaskLabelField::Person,
+                fields.person,
+                locked,
+            ))
+            .child(ui::caption(tr("organizer.team.local")))
             .child(
                 ui::text_field("organizer.task.due", fields.due)
                     .optional()
