@@ -21,6 +21,10 @@ fn at_hour(day: Date, hour: i8, zone: TimeZone) -> Option<i64> {
     (at.date() == day).then(|| at.timestamp().as_second())
 }
 
+pub(super) fn local_midnight(written: i64, zone: TimeZone) -> Option<i64> {
+    at_hour(date(written, TimeZone::UTC)?, 0, zone)
+}
+
 pub(super) fn suggested() -> Option<i64> {
     let now = ui::now(ui::local_zone())?;
     // Keep at least 30 minutes to finish writing, including near midnight.

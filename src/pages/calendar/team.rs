@@ -627,7 +627,12 @@ fn form(
                     if invite {
                         let invitation =
                             invitation(&event, &snapshot.roster, &picked, include_location);
-                        nav.open_meeting_draft(from, subject, invitation);
+                        nav.open_meeting_draft(
+                            from,
+                            subject,
+                            invitation,
+                            (event.event, event.instance),
+                        );
                     } else {
                         let to = snapshot
                             .roster

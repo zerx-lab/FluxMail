@@ -9,6 +9,7 @@ const EXPOSED_RECIPIENTS: usize = 10;
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct Review {
     meeting: Option<String>,
+    pub(super) conflict: Option<String>,
     empty_subject: bool,
     missing_file: bool,
     other_account: bool,
@@ -27,6 +28,7 @@ impl Review {
             .chain(&draft.cc)
             .find_map(|person| suspect_domain(&person.address));
         Self {
+            conflict: None,
             meeting: draft
                 .invitation
                 .as_ref()
@@ -66,6 +68,9 @@ impl Review {
         let invitation = self.meeting.is_some();
         if let Some(meeting) = self.meeting {
             items.push(meeting);
+        }
+        if let Some(warning) = self.conflict {
+            items.push(warning);
         }
         if self.other_account {
             items.push(nsh_core::t!("compose.review.account"));

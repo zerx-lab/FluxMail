@@ -4356,6 +4356,10 @@ fn a_new_invitation_reviews_a_moved_local_meeting_without_sending_or_changing_th
             &format!("role:button[Remove {excluded}@example.org]")
         ));
     }
+    app.press("role:button[Edit meeting]").unwrap();
+    app.wait_for("text:/^No other overlaps on your visible calendars/")
+        .unwrap();
+    app.press("role:button[Cancel]").unwrap();
     drop(app);
     assert!(database(dir.path()).outbox(None).unwrap().is_empty());
     assert_eq!(stored(dir.path()), [original]);

@@ -307,3 +307,103 @@ fn undo_reopens_an_editable_invitation_and_resend_uses_the_new_organizer_and_gue
     assert!(invitation.contains("LOCATION:Room 7"));
     assert!(!invitation.contains("LOCATION:Room 5"));
 }
+
+#[test]
+fn overlap_counts_only_visible_non_declined_events_and_never_quotes_them_in_the_invite() {
+    use fluxmail_proto::{
+        CalendarEvent, CalendarEventId, CalendarKind, EventStatus, EventTime, EventZone,
+        KeywordHue, Participant, ParticipantRole, ParticipationStatus,
+    };
+    let (dir, account) = seeded();
+    let mut db = storage(dir.path());
+    let local = db
+        .insert_calendar("Work", KeywordHue::Blue, CalendarKind::Local, None, true)
+        .unwrap()
+        .id;
+    let hidden = db
+        .insert_calendar("Away", KeywordHue::Blue, CalendarKind::Local, None, false)
+        .unwrap()
+        .id;
+    let mail = db
+        .insert_calendar(
+            "Office",
+            KeywordHue::Blue,
+            CalendarKind::Invitations,
+            Some(account),
+            true,
+        )
+        .unwrap()
+        .id;
+    let now = i64::try_from(NOW).unwrap();
+    let person = |address: &str, status| Participant {
+        address: address.to_owned(),
+        name: None,
+        role: ParticipantRole::Required,
+        status,
+        rsvp: true,
+    };
+    for (calendar, label, hour) in [
+        (local, "Board review", 1),
+        (local, "Breakfast meeting", 0),
+        (hidden, "Hidden plans", 1),
+        (mail, "Declined plans", 1),
+    ] {
+        let at = |h| EventTime {
+            seconds: now + h * 3600_i64,
+            zone: EventZone::Utc,
+            all_day: false,
+        };
+        let mut event = CalendarEvent {
+            id: CalendarEventId::new(0),
+            calendar,
+            uid: format!("id-{label}"),
+            summary: label.to_owned(),
+            description: Some("Private calendar description".into()),
+            location: Some("Top secret".into()),
+            start: at(hour),
+            end: at(hour + 1),
+            recurrence: None,
+            exdates: Vec::new(),
+            overrides: Vec::new(),
+            status: EventStatus::Confirmed,
+            organizer: None,
+            attendees: Vec::new(),
+            reminders: Vec::new(),
+            message: None,
+            created: now,
+            updated: now,
+        };
+        if calendar == mail {
+            event.organizer = Some(person(GRACE, ParticipationStatus::Accepted));
+            event
+                .attendees
+                .push(person(ADA, ParticipationStatus::Declined));
+        }
+        db.insert_calendar_event(&event).unwrap();
+    }
+    drop(db);
+    let mut app = start(dir.path());
+    app.type_text(SUBJECT, "Staff meeting").unwrap();
+    app.type_text(TO, LINUS).unwrap();
+    app.press(ADD).unwrap();
+    let overlap = "Other events at this time on your visible calendars · 1";
+    app.wait_for(overlap).unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for(EDIT).unwrap();
+    app.answer_dialogs_myself();
+    let review = alert(&mut app, SEND);
+    assert!(review.contains(overlap), "{review}");
+    answer(&mut app, "Send invitation");
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let data = calendar(dir.path()).unwrap();
+    for secret in [
+        "Board review",
+        "Hidden plans",
+        "Private calendar description",
+        "Top secret",
+        GRACE,
+    ] {
+        assert!(!review.contains(secret));
+        assert!(!data.contains(secret));
+    }
+}

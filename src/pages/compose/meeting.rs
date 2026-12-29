@@ -2,6 +2,7 @@
 //! from the final envelope every time. Never publish a blind copy or a
 //! discarded calendar attendee, even when editing a reopened draft.
 
+mod conflicts;
 mod editor;
 #[cfg(test)]
 mod tests;
@@ -111,6 +112,7 @@ pub(super) fn review(draft: &Draft, invitation: &NewInvitation) -> String {
 
 #[derive(Clone, Copy)]
 pub(super) struct Control {
+    source: Option<(fluxmail_proto::CalendarEventId, i64)>,
     invite: Signal<Option<NewInvitation>>,
     open: Signal<bool>,
     busy: Signal<bool>,
@@ -122,8 +124,10 @@ impl Control {
         invite: Signal<Option<NewInvitation>>,
         busy: Signal<bool>,
         available: bool,
+        source: Option<(fluxmail_proto::CalendarEventId, i64)>,
     ) -> Self {
         Self {
+            source,
             invite,
             open: signal(false),
             busy,
@@ -133,6 +137,10 @@ impl Control {
 
     pub(super) fn active(self) -> bool {
         self.invite.with(Option::is_some)
+    }
+
+    pub(super) async fn conflict(self, store: Store, invite: &NewInvitation) -> Option<String> {
+        conflicts::warning(store, self.source, invite).await
     }
 
     pub(super) fn editing(self) -> bool {

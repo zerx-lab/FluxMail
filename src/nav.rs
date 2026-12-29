@@ -72,6 +72,9 @@ pub(crate) struct EditedDraft {
     pub(crate) replaces: Option<MessageId>,
     /// It is kept nowhere else.
     pub(crate) unsaved: bool,
+    /// The exact local occurrence that opened this new invitation. Used
+    /// only to avoid flagging the original time as a conflict.
+    pub(crate) meeting_source: Option<(fluxmail_proto::CalendarEventId, i64)>,
 }
 
 /// The entry points for a new composition tab or modal.
@@ -1414,6 +1417,7 @@ impl Nav {
         sender: ComposeSender,
         subject: String,
         mut invitation: fluxmail_proto::NewInvitation,
+        source: (fluxmail_proto::CalendarEventId, i64),
     ) {
         let mut draft = authored_draft(sender);
         for person in &invitation.attendees {
@@ -1434,12 +1438,21 @@ impl Nav {
         invitation.recurrence = None;
         draft.subject = subject;
         draft.invitation = Some(invitation);
-        self.review_draft(draft, String::new());
+        self.open_review(draft, String::new(), Some(source));
     }
 
     /// Preserve the reviewed recipients, selected identity, quote and the
     /// writer's unsaved text when moving into the full editor.
-    pub(crate) fn review_draft(self, mut draft: Draft, text: String) {
+    pub(crate) fn review_draft(self, draft: Draft, text: String) {
+        self.open_review(draft, text, None);
+    }
+
+    fn open_review(
+        self,
+        mut draft: Draft,
+        text: String,
+        meeting_source: Option<(fluxmail_proto::CalendarEventId, i64)>,
+    ) {
         let files = std::mem::take(&mut draft.attachments);
         self.open_compose_as(
             draft.compose,
@@ -1451,6 +1464,7 @@ impl Nav {
                 html: None,
                 replaces: None,
                 unsaved: true,
+                meeting_source,
             })),
         );
     }

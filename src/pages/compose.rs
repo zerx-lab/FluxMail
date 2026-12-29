@@ -1647,6 +1647,10 @@ fn compose_editor_body(
                 .as_ref()
                 .is_none_or(|draft| draft.reply_of.is_none() && draft.forward_of.is_none())
         }),
+        match &*session.request.borrow() {
+            ComposeRequest::Edit(edited) => edited.meeting_source,
+            _ => None,
+        },
     );
     let fields_for_submit = fields.clone();
     let session_for_submit = session.clone();
@@ -1840,6 +1844,12 @@ fn compose_editor_body(
                 }
             }
             if !review.is_empty() {
+                if let Some(invitation) = &draft.invitation {
+                    review.conflict = meeting.conflict(store, invitation).await;
+                    if called_off.get() {
+                        return;
+                    }
+                }
                 waiting.try_set(None);
                 if !review.confirm(store, &sender, action).await {
                     end_submission();

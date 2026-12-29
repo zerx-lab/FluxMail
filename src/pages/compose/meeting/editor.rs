@@ -215,6 +215,13 @@ pub(super) fn dialog(
                 nsh_core::t!("office.meeting.zone", zone = time::zone())
             }
         }))
+        .child(super::conflicts::notice(
+            store,
+            control.source,
+            start,
+            end,
+            all_day,
+        ))
         .child(
             ui::text_field("mail.reader.invitation.location", location)
                 .placeholder("calendar.field.location_placeholder")
