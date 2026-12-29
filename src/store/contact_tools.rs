@@ -2,7 +2,8 @@
 
 use fluxmail_proto::{
     AccountId, Bytes, Command, ContactGroup, ContactId, ContactImport, ContactImportReview,
-    ContactPageRequest, ContactScope, ContactSort, ContactSummary, Query, Response, ServerSettings,
+    ContactPageRequest, ContactRosterReview, ContactRosterRow, ContactScope, ContactSort,
+    ContactSummary, Query, Response, ServerSettings,
 };
 use nsh_core::prelude::SharedString;
 
@@ -232,6 +233,37 @@ impl Store {
                 Message::Conflict => Message::Label("contacts.tools.sync_conflict"),
                 other => other,
             })
+    }
+
+    pub(crate) async fn review_contact_roster(
+        self,
+        rows: Vec<ContactRosterRow>,
+    ) -> Result<ContactRosterReview, Message> {
+        let count = rows.len();
+        match self.request(Query::ContactRosterReview { rows }).await? {
+            Response::ContactRosterReview(report)
+                if report.outcomes.len() == count && !report.version.0.is_empty() =>
+            {
+                Ok(report)
+            }
+            _ => Err(Message::Internal(
+                "expected a complete roster review".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn import_contact_roster(
+        self,
+        rows: Vec<ContactRosterRow>,
+        expected: Bytes,
+        fill_empty: bool,
+    ) -> Result<(), Message> {
+        self.send(Command::ImportContactRoster {
+            rows,
+            expected,
+            fill_empty,
+        })
+        .await
     }
 
     pub(crate) async fn review_contact_vcard(

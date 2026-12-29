@@ -1,6 +1,7 @@
 //! Secondary actions for the contacts workspace.
 
 mod groups;
+mod roster;
 mod vcard;
 
 pub(super) use groups::{SelectedAddresses, group_from_selection, selected_addresses};
@@ -25,6 +26,7 @@ enum Tool {
     RemoveMember(ContactId, ContactId),
     WriteGroup(ContactId),
     Import,
+    Roster,
     Export(Option<ContactId>),
     Sync(Option<AccountId>),
     Forgotten,
@@ -242,6 +244,11 @@ pub(super) fn tools(
         "contacts.tools.import_menu",
         Tool::Import,
     ))
+    .child(entry(
+        Icon::Table,
+        "contacts.team.roster_menu",
+        Tool::Roster,
+    ))
     .child(dynamic(move || {
         selected.get().map(|id| {
             let label = if vcard::native_save_dialog() {
@@ -317,6 +324,7 @@ pub(super) fn tools(
             )
             .into_element(),
             Some(Tool::Import) => vcard::import(store, operation, close).into_element(),
+            Some(Tool::Roster) => roster::dialog(store, close).into_element(),
             Some(Tool::Sync(account)) => sync(store, operation, account, close).into_element(),
             Some(Tool::Forgotten) => forgotten(store, operation, close).into_element(),
             _ => view().into_element(),

@@ -1,6 +1,9 @@
 #![cfg(test)]
 
 //! Real workbench, temporary local database, no real mail accounts or network.
+#[path = "contacts/roster.rs"]
+mod roster;
+
 use fluxmail_engine::{ContactState, Storage, StoredContact};
 use fluxmail_proto::{Contact, ContactAddress, ContactEmail, ContactFields, ContactId};
 use fluxmail_store_sqlite::SqliteStorage;
