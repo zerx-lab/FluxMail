@@ -359,6 +359,49 @@ fn a_backup_is_saved_shown_and_restored_after_a_preview() {
 }
 
 #[test]
+fn a_backup_missing_mail_rules_is_saved_separately_and_explains_the_omission() {
+    use fluxmail_proto::{Rule, RuleAction};
+
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    seed(dir.path());
+    {
+        let mut db = storage(dir.path());
+        let owner = db.accounts().unwrap().first().unwrap().id;
+        let mut filters = db.local_rules(owner).unwrap();
+        filters.rules.push(Rule {
+            id: None,
+            name: "File expenses".into(),
+            enabled: true,
+            all: true,
+            conditions: Vec::new(),
+            actions: vec![RuleAction::MoveTo(MailboxId::new(123456))],
+            stop: true,
+        });
+        db.set_local_rules(owner, &filters).unwrap();
+    }
+    let original = write(files.path(), "settings.json", "old settings");
+    let mut app = open(dir.path());
+    app.on_save_dialog(Some(original.clone())).unwrap();
+    app.press(BACK_UP).unwrap();
+    let title =
+        "Partial settings backup saved as “settings 2.json”. Your previous file is unchanged.";
+    wait_for(&mut app, title);
+    app.wait_for("text:/^All rules for this account were left out/")
+        .unwrap();
+    assert_eq!(fs::read_to_string(original).unwrap(), "old settings");
+    let written = files.path().join("settings 2.json");
+    let backup = fs::read_to_string(&written).unwrap();
+    assert!(backup.contains(ADA));
+    assert!(!backup.contains("File expenses"));
+    assert_eq!(entries(files.path()).len(), 2);
+    app.press("role:button[Show in Finder]").unwrap();
+    assert_eq!(
+        app.screen().file_requests().last(),
+        Some(&FileRequest::RevealPath(written))
+    );
+}
+
+#[test]
 fn secret_keys_need_a_repeated_passphrase() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     seed(dir.path());
@@ -672,6 +715,47 @@ fn offline_exports_report_missing_originals_and_keep_existing_backups_when_none_
     assert_eq!(fs::read_to_string(&target).unwrap(), original);
     assert_eq!(fs::read_to_string(previous).unwrap(), "Another export");
     assert_eq!(entries(files.path()).len(), 2);
+}
+
+#[test]
+fn a_partial_offline_export_never_replaces_an_older_complete_mbox() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    storage(dir.path())
+        .insert_messages(
+            folders.inbox,
+            vec![
+                NewMessage {
+                    uid: 1,
+                    ..message("Ready", true)
+                },
+                NewMessage {
+                    uid: 2,
+                    raw: None,
+                    ..message("Missing", true)
+                },
+            ],
+        )
+        .unwrap();
+    let old = write(files.path(), "mail.mbox", "older complete backup");
+    let newer = write(files.path(), "mail 2.mbox", "newer complete backup");
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Inbox");
+    app.press("role:switch[Export local originals only]")
+        .unwrap();
+    app.on_save_dialog(Some(old.clone())).unwrap();
+    app.press(EXPORT).unwrap();
+    let title = "Saved 1 to “mail 3.mbox” and left out 1. Your previous file is unchanged.";
+    wait_for(&mut app, title);
+    assert!(announced(&app, title).contains("Originals missing on this device (1)"));
+    assert_eq!(fs::read_to_string(old).unwrap(), "older complete backup");
+    assert_eq!(fs::read_to_string(newer).unwrap(), "newer complete backup");
+    assert!(
+        fs::read_to_string(files.path().join("mail 3.mbox"))
+            .unwrap()
+            .contains("Subject: Ready")
+    );
+    assert_eq!(entries(files.path()).len(), 3);
 }
 
 #[test]

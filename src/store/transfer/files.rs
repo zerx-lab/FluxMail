@@ -81,6 +81,62 @@ pub(super) fn commit(staged: &Path, target: &Path) -> Result<(), Message> {
     })
 }
 
+/// A partial export can never replace a previous backup. Even if another
+/// export picked the same unused name, one of them gets the next suffix.
+pub(super) fn commit_archive(
+    staged: &Path,
+    target: &Path,
+    partial: bool,
+) -> Result<PathBuf, Message> {
+    if !partial {
+        commit(staged, target)?;
+        return Ok(target.to_owned());
+    }
+    let published = publish_new(staged, target);
+    discard(staged);
+    published.map_err(failed)
+}
+
+fn publish_new(staged: &Path, target: &Path) -> io::Result<PathBuf> {
+    let stem = target.file_stem().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut candidate = target.to_owned();
+    for index in 2_u32.. {
+        // Linking the completed file makes it visible in one step, only
+        // when no file (including a broken link) occupies the destination.
+        let result = match fs::hard_link(staged, &candidate) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                // Some removable drives do not support hard links.
+                copy_new(staged, &candidate)
+            }
+            result => result,
+        };
+        match result {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let mut name = stem.to_os_string();
+        name.push(format!(" {index}"));
+        if let Some(extension) = target.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        candidate = target.with_file_name(name);
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+fn copy_new(staged: &Path, target: &Path) -> io::Result<()> {
+    let mut input = fs::File::open(staged)?;
+    let mut output = private_options().create_new(true).open(target)?;
+    let result = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    drop(output);
+    if result.is_err() {
+        discard(target);
+    }
+    result
+}
+
 /// Removes what an unfinished export left.
 pub(super) fn discard(path: &Path) {
     let removed = if path.is_dir() {
@@ -98,13 +154,33 @@ pub(super) fn discard(path: &Path) {
 /// Writes `data` to `target`, readable by its owner only: a backup or an
 /// exported key may hold secrets.
 pub(crate) fn write_private(target: &Path, data: &[u8]) -> Result<(), Message> {
+    write_staged(&stage(target)?, target, data, &private_options(), None)
+}
+
+fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
+    options.write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    write_staged(&stage(target)?, target, data, &options, None)
+    options
+}
+
+/// Never save a settings backup that this app cannot open again.
+pub(super) fn write_backup(target: &Path, data: &[u8], partial: bool) -> Result<PathBuf, Message> {
+    check_backup_size(u64::try_from(data.len()).unwrap_or(u64::MAX))?;
+    let staged = stage(target)?;
+    fill_staged(&staged, data, &private_options(), None)?;
+    commit_archive(&staged, target, partial)
+}
+
+fn check_backup_size(size: u64) -> Result<(), Message> {
+    if size > MAX_BACKUP {
+        return Err(Message::Label("data.backup.safety.too_large"));
+    }
+    Ok(())
 }
 
 /// Where writing to `path` ends up: links are followed, also one to a file
@@ -153,6 +229,16 @@ fn write_staged(
     options: &OpenOptions,
     permissions: Option<Permissions>,
 ) -> Result<(), Message> {
+    fill_staged(staged, data, options, permissions)?;
+    commit(staged, target)
+}
+
+fn fill_staged(
+    staged: &Path,
+    data: &[u8],
+    options: &OpenOptions,
+    permissions: Option<Permissions>,
+) -> Result<(), Message> {
     // A file that is already there is not this call's to remove.
     let mut file = options
         .clone()
@@ -173,7 +259,7 @@ fn write_staged(
         discard(staged);
         return Err(failed(error));
     }
-    commit(staged, target)
+    Ok(())
 }
 
 /// Makes a folder of its own for an export below `parent`: `name`, or the
@@ -443,7 +529,7 @@ struct KeyEntry {
 }
 
 pub(super) fn read_backup(path: &Path) -> Result<BackupFile, Message> {
-    let data = read(path, MAX_BACKUP, "data.restore.not_backup")?;
+    let data = read(path, MAX_BACKUP, "data.restore.safety.too_large")?;
     let not_backup = |_| Message::Label("data.restore.not_backup");
     let version: Version = serde_json::from_slice(&data).map_err(not_backup)?;
     if version.format > BACKUP_FORMAT {
@@ -472,6 +558,80 @@ pub(super) fn read_backup(path: &Path) -> Result<BackupFile, Message> {
             .map(|account| account.address)
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_backups_and_concurrent_saves_keep_the_previous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let other = dir.path().join("settings 2.json");
+        fs::write(&target, b"previous").unwrap();
+        fs::write(&other, b"another backup").unwrap();
+        let start = std::sync::Barrier::new(2);
+        let save = |data: &[u8]| {
+            start.wait();
+            write_backup(&target, data, true).unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| save(b"a"));
+            let b = save(b"b");
+            (a.join().unwrap(), b)
+        });
+        assert_ne!(first, second);
+        assert_eq!(fs::read(first).unwrap(), b"a");
+        assert_eq!(fs::read(second).unwrap(), b"b");
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        assert_eq!(fs::read(&other).unwrap(), b"another backup");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+        assert_eq!(write_backup(&target, b"complete", false).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn saving_to_a_drive_without_hard_links_uses_a_private_exclusive_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("source");
+        let target = dir.path().join("result");
+        fs::write(&staged, b"first").unwrap();
+        copy_new(&staged, &target).unwrap();
+        fs::write(&staged, b"second").unwrap();
+        assert_eq!(
+            copy_new(&staged, &target).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn the_settings_backup_size_limit_applies_in_both_directions() {
+        check_backup_size(MAX_BACKUP).unwrap();
+        assert_eq!(
+            check_backup_size(MAX_BACKUP + 1),
+            Err(Message::Label("data.backup.safety.too_large"))
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.json");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_BACKUP + 1)
+            .unwrap();
+        assert!(matches!(
+            read_backup(&path),
+            Err(Message::Label("data.restore.safety.too_large"))
+        ));
+    }
 }
 
 #[cfg(all(test, unix))]

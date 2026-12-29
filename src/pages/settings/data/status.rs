@@ -390,7 +390,7 @@ fn details(outcome: &TransferOutcome) -> View {
             "data.backup.left_out",
             issues
                 .iter()
-                .map(|issue| issue_line(issue, not_backed_up(issue.reason)))
+                .map(|issue| issue_line(issue, not_backed_up(issue)))
                 .collect(),
         )),
         TransferOutcome::Restored(report) => restored(groups, report),
@@ -409,7 +409,7 @@ fn restored(groups: View, report: &RestoreReport) -> View {
     let lines = |issues: Vec<&BackupIssue>| {
         issues
             .into_iter()
-            .map(|issue| issue_line(issue, not_restored(issue.reason)))
+            .map(|issue| issue_line(issue, not_restored(issue)))
             .collect::<Vec<_>>()
     };
     let sign_ins = report
@@ -493,8 +493,14 @@ fn needs_person(reason: BackupReason) -> bool {
 }
 
 /// Why a restore left the item out, and what to do about it.
-fn not_restored(reason: BackupReason) -> &'static str {
-    match reason {
+fn not_restored(issue: &BackupIssue) -> &'static str {
+    match issue.reason {
+        BackupReason::FolderMissing if issue.item == BackupItem::Rules => {
+            "data.restore.safety.rules"
+        }
+        BackupReason::Incomplete if issue.item == BackupItem::AutomaticReply => {
+            "data.restore.safety.reply"
+        }
         BackupReason::PassphraseNeeded => "data.restore.why.passphrase",
         BackupReason::PasswordNeeded => "data.restore.why.password",
         BackupReason::SecretsUnavailable => "data.restore.why.secrets",
@@ -508,8 +514,14 @@ fn not_restored(reason: BackupReason) -> &'static str {
 }
 
 /// Why a backup lacks the item, and what to do about it.
-fn not_backed_up(reason: BackupReason) -> &'static str {
-    match reason {
+fn not_backed_up(issue: &BackupIssue) -> &'static str {
+    match issue.reason {
+        BackupReason::FolderMissing if issue.item == BackupItem::Rules => {
+            "data.backup.safety.rules"
+        }
+        BackupReason::Incomplete if issue.item == BackupItem::AutomaticReply => {
+            "data.backup.safety.reply"
+        }
         BackupReason::KeyLocked => "data.backup.why.locked",
         BackupReason::ServerManaged => "data.backup.why.server",
         BackupReason::AccountMissing => "data.backup.why.account",

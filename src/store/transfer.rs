@@ -16,10 +16,10 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue, Bytes,
-    Command, EmailAddress, ExportReport, FailureKind, ImportCheck, ImportReport, MailImportSource,
-    Mailbox, MailboxId, MailboxRole, MessageId, Query, RecordArchive, RecordImport, Response,
-    RestoreReport, RetentionAction, RetentionPolicy, ServerSettings,
+    AccountId, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue, BackupReason,
+    Bytes, Command, EmailAddress, ExportReport, FailureKind, ImportCheck, ImportReport,
+    MailImportSource, Mailbox, MailboxId, MailboxRole, MessageId, Query, RecordArchive,
+    RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy, ServerSettings,
 };
 use nsh_core::{platform::Os, prelude::*};
 
@@ -81,6 +81,7 @@ pub(crate) struct ImportFailure {
 pub(crate) enum TransferOutcome {
     BackedUp {
         path: PathBuf,
+        preserved: bool,
         /// What the backup lacks.
         issues: Vec<BackupIssue>,
     },
@@ -99,6 +100,7 @@ pub(crate) enum TransferOutcome {
     },
     Exported {
         path: PathBuf,
+        preserved: bool,
         report: ExportReport,
         source: ArchiveSource,
         selection: bool,
@@ -120,6 +122,16 @@ impl TransferOutcome {
     /// One sentence for the screen and the notification.
     pub(crate) fn summary(&self) -> String {
         match self {
+            Self::BackedUp {
+                path,
+                preserved: true,
+                ..
+            } => {
+                nsh_core::t!("data.backup.safety.copy", file = file_name(path).as_ref())
+            }
+            Self::BackedUp { issues, .. } if incomplete_backup(issues) => {
+                nsh_core::t!("data.backup.safety.partial")
+            }
             Self::BackedUp { .. } => nsh_core::t!("data.backup.done"),
             Self::RecordsSaved { written, .. } => {
                 nsh_core::t!("data.records.saved", written = *written)
@@ -141,6 +153,19 @@ impl TransferOutcome {
             }
             Self::Restored(report) => {
                 nsh_core::t!("data.restore.done", accounts = report.accounts.len())
+            }
+            Self::Exported {
+                path,
+                preserved: true,
+                report,
+                ..
+            } => {
+                nsh_core::t!(
+                    "data.export.archive.copy",
+                    file = file_name(path).as_ref(),
+                    messages = report.messages,
+                    missing = report.unreadable.saturating_add(report.skipped)
+                )
             }
             Self::Exported { report, .. } if report.unreadable > 0 || report.skipped > 0 => {
                 nsh_core::t!(
@@ -345,6 +370,13 @@ fn file_name(path: &Path) -> SharedString {
 
 fn unexpected() -> Message {
     Message::Internal("the engine gave another answer than asked for".to_owned())
+}
+
+/// Settings the server manages can be read back from it after signing in.
+fn incomplete_backup(issues: &[BackupIssue]) -> bool {
+    issues
+        .iter()
+        .any(|issue| issue.reason != BackupReason::ServerManaged)
 }
 
 /// Never replace a backup with an empty mbox or offer an empty tree as a
@@ -567,8 +599,13 @@ impl Store {
                     return Err(unexpected());
                 };
                 let target = path.clone();
-                disk(move || files::write_private(&target, &data.0)).await?;
-                Ok(Some(TransferOutcome::BackedUp { path, issues }))
+                let partial = incomplete_backup(&issues);
+                let written = disk(move || files::write_backup(&target, &data.0, partial)).await?;
+                Ok(Some(TransferOutcome::BackedUp {
+                    preserved: written != path,
+                    path: written,
+                    issues,
+                }))
             },
         );
     }
@@ -656,14 +693,17 @@ impl Store {
                 source,
                 path,
             };
-            let (path, report) = if directory {
-                self.export_folder(id, &name, to, query, source).await?
+            let (path, report, preserved) = if directory {
+                let (path, report) = self.export_folder(id, &name, to, query, source).await?;
+                (path, report, false)
             } else {
-                let report = self.export_file(id, &to, query, source).await?;
-                (to, report)
+                let (path, report) = self.export_file(id, &to, query, source).await?;
+                let preserved = path != to;
+                (path, report, preserved)
             };
             Ok(Some(TransferOutcome::Exported {
                 path,
+                preserved,
                 report,
                 source,
                 selection,
@@ -677,7 +717,7 @@ impl Store {
         to: &Path,
         query: impl FnOnce(String) -> Query,
         source: ArchiveSource,
-    ) -> Result<ExportReport, Message> {
+    ) -> Result<(PathBuf, ExportReport), Message> {
         let target = to.to_owned();
         let staged = disk({
             let target = target.clone();
@@ -693,7 +733,8 @@ impl Store {
                 files::discard(&staged);
                 return Err(reason);
             }
-            files::commit(&staged, &target).map(|()| report)
+            let partial = report.skipped > 0 || report.unreadable > 0;
+            files::commit_archive(&staged, &target, partial).map(|path| (path, report))
         })
         .await
     }
