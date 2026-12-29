@@ -15,6 +15,9 @@
 //! name, so a `VTIMEZONE` under any other name is matched by its rules to the
 //! IANA zone that keeps the same time.
 
+mod file;
+pub(crate) use file::{FileSeries, read_file};
+
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;

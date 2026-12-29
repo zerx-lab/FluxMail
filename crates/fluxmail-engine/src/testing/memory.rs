@@ -5864,6 +5864,29 @@ impl Storage for MemoryStorage {
         Ok(events)
     }
 
+    fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut held: HashSet<_> = data
+            .calendar_events
+            .iter()
+            .map(|e| (e.calendar, e.uid.as_str()))
+            .collect();
+        if events
+            .iter()
+            .any(|e| !held.insert((e.calendar, e.uid.as_str())))
+        {
+            return Err(StorageError::Duplicate);
+        }
+        for event in events {
+            data.last_calendar_event += 1;
+            let mut stored = event.clone();
+            stored.id = CalendarEventId::new(data.last_calendar_event);
+            data.calendar_events.push(stored);
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
     fn insert_calendar_event(
         &mut self,
         event: &CalendarEvent,

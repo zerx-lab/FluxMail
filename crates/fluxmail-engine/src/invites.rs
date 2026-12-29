@@ -7,6 +7,9 @@
 //!
 //! The parser is [`crate::parse::ical`].
 
+mod file;
+pub(crate) use file::write_file;
+
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::{

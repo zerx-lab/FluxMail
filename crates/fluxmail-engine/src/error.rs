@@ -222,6 +222,8 @@ pub enum Error {
     /// cursor no search gave, or a name that is empty or too long.
     #[error("{0}")]
     InvalidSearch(String),
+    #[error("the destination calendar changed after preview")]
+    CalendarChanged,
     /// A keyserver or key publication that cannot be done as given.
     #[error("{0}")]
     InvalidKeyserver(String),
@@ -294,6 +296,7 @@ impl From<Error> for Failure {
             | Error::TagExists(_)
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)
+            | Error::CalendarChanged
             | Error::ContactSyncConflict
             | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::MailboxInUse { waiting } => FailureKind::MailboxInUse {

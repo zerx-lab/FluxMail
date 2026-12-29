@@ -500,6 +500,16 @@ pub enum Query {
     /// Every calendar: the local ones and each account's invitation calendar,
     /// oldest first.
     Calendars,
+    /// Read an iCalendar file without changing a calendar or sending invitations.
+    CalendarImportPreview {
+        calendar: CalendarId,
+        data: Bytes,
+    },
+    /// A calendar, or one series in it, as an iCalendar file.
+    CalendarExport {
+        calendar: CalendarId,
+        event: Option<CalendarEventId>,
+    },
     /// Instances of the events of enabled calendars between `from` and `to`
     /// (seconds since the Unix epoch), with recurring events expanded.
     /// `zone` is the IANA zone floating times are read in; `None` reads them
@@ -754,6 +764,8 @@ pub enum Response {
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
     Calendars(Vec<Calendar>),
+    CalendarImportPreview(crate::CalendarImport),
+    CalendarExport(Bytes),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
     QuotedDraft(Draft),
@@ -1568,6 +1580,13 @@ pub enum Command {
     /// invitation calendars stay; refusing the rest.
     DeleteCalendar {
         id: CalendarId,
+    },
+    /// Adds new UIDs to a writable local calendar in one transaction.
+    /// A changed preview refuses the write. Existing events are never replaced.
+    ImportCalendar {
+        calendar: CalendarId,
+        data: Bytes,
+        expected: crate::CalendarImport,
     },
     /// Creates an event (`id` is `None`) or replaces the one `id` names.
     /// Answered with [`Event::CalendarEventsChanged`].

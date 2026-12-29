@@ -272,21 +272,31 @@ fn event_values(event: &CalendarEvent) -> Result<Vec<Value>, StorageError> {
     ])
 }
 
+const INSERT_EVENT: &str = "INSERT INTO calendar_events (calendar_id, uid, summary, description, location, \
+             start_json, end_json, start_seconds, end_seconds, recurrence, exdates, overrides, \
+             status, organizer, attendees, reminders, message_id, created, updated) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+pub(crate) fn import_events(
+    db: &DatabaseConnection,
+    events: &[CalendarEvent],
+) -> Result<(), StorageError> {
+    write(db, |txn| {
+        for event in events {
+            exec(txn, INSERT_EVENT, event_values(event)?)?;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn insert_calendar_event(
     db: &DatabaseConnection,
     event: &CalendarEvent,
 ) -> Result<CalendarEvent, StorageError> {
     let values = event_values(event)?;
     write(db, |txn| {
-        let mut sql = String::from(
-            "INSERT INTO calendar_events (calendar_id, uid, summary, description, location, \
-             start_json, end_json, start_seconds, end_seconds, recurrence, exdates, overrides, \
-             status, organizer, attendees, reminders, message_id, created, updated) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        );
-        debug_assert_eq!(sql.matches('?').count(), values.len());
-        exec(txn, &sql, values.clone())?;
-        sql.clear();
+        debug_assert_eq!(INSERT_EVENT.matches('?').count(), values.len());
+        exec(txn, INSERT_EVENT, values.clone())?;
         let rows = query(txn, "SELECT last_insert_rowid() AS id", Vec::new())?;
         let row = rows
             .first()

@@ -310,6 +310,12 @@ impl Engine {
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
             Query::Calendars => self.calendars().map(Response::Calendars),
+            Query::CalendarImportPreview { calendar, data } => self
+                .calendar_import(calendar, &data.0, None)
+                .map(Response::CalendarImportPreview),
+            Query::CalendarExport { calendar, event } => self
+                .calendar_export(calendar, event)
+                .map(Response::CalendarExport),
             Query::CalendarEvents { from, to, zone } => self
                 .calendar_events(from, to, zone)
                 .map(Response::CalendarEvents),
@@ -575,6 +581,13 @@ impl Engine {
                 enabled,
             } => self.save_calendar(id, name, color, enabled),
             Command::DeleteCalendar { id } => self.delete_calendar(id),
+            Command::ImportCalendar {
+                calendar,
+                data,
+                expected,
+            } => self
+                .calendar_import(calendar, &data.0, Some(expected))
+                .map(drop),
             Command::SaveCalendarEvent { draft } => self.save_calendar_event(draft),
             Command::DeleteCalendarEvent { id, recurrence_id } => {
                 self.delete_calendar_event(id, recurrence_id)

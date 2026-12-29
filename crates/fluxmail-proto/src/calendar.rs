@@ -411,3 +411,15 @@ pub struct NewInvitation {
     /// status starts as not answered.
     pub attendees: Vec<Participant>,
 }
+
+/// A local import uses the same bytes for review and commit. Counts refer to
+/// series or standalone events, never the individual dates of a recurrence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarImport {
+    pub add: u32,
+    pub duplicates: u32,
+    pub skipped: u32,
+}
+
+/// Keep the in-process iCalendar preview and transfer bounded.
+pub const MAX_CALENDAR_BYTES: usize = 8 * 1024 * 1024;

@@ -1,0 +1,193 @@
+//! Import is append-only. Resolve times and validate entire series before
+//! taking the store lock, then check the current UIDs in the same critical
+//! section as the single insert transaction.
+
+use super::*;
+use crate::parse::ical::{FileSeries, read_file};
+use fluxmail_proto::{Bytes, CalendarImport, MAX_CALENDAR_BYTES};
+
+fn valid_time(at: &EventTime) -> bool {
+    validate_time(at).is_ok() && invites::time_value(at).is_some()
+}
+
+fn valid_range(start: &EventTime, end: &EventTime) -> bool {
+    valid_time(start)
+        && valid_time(end)
+        && end.seconds > start.seconds
+        && end.all_day == start.all_day
+}
+
+fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<CalendarEvent> {
+    let (base, reminders, changes) = series;
+    let summary = base.summary?.trim().to_owned();
+    let start = base.start?;
+    let end = base.end.unwrap_or_else(|| default_end(&start));
+    let status = base.status.unwrap_or(EventStatus::Confirmed);
+    if base.uid.trim().is_empty()
+        || base.uid.chars().any(char::is_control)
+        || summary.is_empty()
+        || summary.chars().count() > MAX_NAME_CHARS
+        || status == EventStatus::Cancelled
+        || !valid_range(&start, &end)
+        || base
+            .recurrence
+            .as_ref()
+            .is_some_and(|rule| rule.chars().any(char::is_control) || !recurrence::valid_rule(rule))
+        || (base.recurrence.is_none() && (!base.exdates.is_empty() || !changes.is_empty()))
+        || base
+            .exdates
+            .iter()
+            .any(|at| at.all_day != start.all_day || !valid_time(at))
+    {
+        return None;
+    }
+    let mut overrides = Vec::with_capacity(changes.len());
+    for (change, alarms) in changes {
+        let instance = change.recurrence_id?;
+        if change.recurrence.is_some()
+            || !change.exdates.is_empty()
+            || instance.all_day != start.all_day
+            || !valid_time(&instance)
+            || change.start.as_ref().is_some_and(|at| !valid_time(at))
+            || change
+                .end
+                .as_ref()
+                .is_some_and(|end| !valid_range(change.start.as_ref().unwrap_or(&instance), end))
+            || change
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.chars().count() > MAX_NAME_CHARS)
+            || overrides
+                .iter()
+                .any(|other: &EventOverride| same_instance(&other.recurrence_id, &instance))
+        {
+            return None;
+        }
+        overrides.push(EventOverride {
+            recurrence_id: instance,
+            start: change.start,
+            end: change.end,
+            summary: change.summary,
+            location: change.location,
+            description: change.description,
+            reminders: alarms,
+            cancelled: change.status == Some(EventStatus::Cancelled),
+            attendees: normalize_attendees(change.attendees),
+            message: None,
+        });
+    }
+    Some(CalendarEvent {
+        id: CalendarEventId::new(0),
+        calendar,
+        uid: base.uid,
+        summary,
+        description: base.description,
+        location: base.location,
+        start,
+        end,
+        recurrence: base.recurrence,
+        exdates: base.exdates,
+        overrides,
+        status,
+        organizer: base.organizer,
+        attendees: normalize_attendees(base.attendees),
+        reminders,
+        message: None,
+        created: now,
+        updated: now,
+    })
+}
+
+impl Engine {
+    pub(in crate::engine) fn calendar_import(
+        &self,
+        calendar: CalendarId,
+        raw: &[u8],
+        expected: Option<CalendarImport>,
+    ) -> Result<CalendarImport, Error> {
+        let (series, skipped) =
+            read_file(raw).ok_or_else(|| invalid("cannot read this iCalendar file"))?;
+        let now = self.shared.clock.now();
+        let mut report = CalendarImport {
+            skipped,
+            ..CalendarImport::default()
+        };
+        let mut events = Vec::with_capacity(series.len());
+        for entry in series {
+            if let Some(event) = local_event(calendar, entry, now) {
+                events.push(event);
+            } else {
+                report.skipped += 1;
+            }
+        }
+        let mut storage = self.shared.lock()?;
+        let destination = storage
+            .calendars()?
+            .into_iter()
+            .find(|c| c.id == calendar)
+            .ok_or(Error::CalendarNotFound(calendar))?;
+        if destination.kind != CalendarKind::Local || destination.read_only {
+            return Err(invalid("only a local calendar can import events"));
+        }
+        let mut known = storage
+            .calendar_events(i64::MIN, i64::MAX)?
+            .into_iter()
+            .filter(|event| event.calendar == calendar)
+            .map(|event| event.uid)
+            .collect::<HashSet<_>>();
+        events.retain(|event| {
+            if known.insert(event.uid.clone()) {
+                report.add += 1;
+                true
+            } else {
+                report.duplicates += 1;
+                false
+            }
+        });
+        if let Some(expected) = expected {
+            if expected != report {
+                return Err(Error::CalendarChanged);
+            }
+            if !events.is_empty() {
+                storage.import_calendar_events(&events)?;
+                storage.publish(Event::CalendarEventsChanged);
+                drop(storage);
+                self.shared.wake_snooze_timer();
+            }
+        }
+        Ok(report)
+    }
+
+    pub(in crate::engine) fn calendar_export(
+        &self,
+        calendar: CalendarId,
+        event: Option<CalendarEventId>,
+    ) -> Result<Bytes, Error> {
+        let storage = self.shared.lock()?;
+        let name = storage
+            .calendars()?
+            .into_iter()
+            .find(|c| c.id == calendar)
+            .ok_or(Error::CalendarNotFound(calendar))?
+            .name;
+        let events = if let Some(id) = event {
+            vec![
+                storage
+                    .calendar_event(id)?
+                    .filter(|e| e.calendar == calendar)
+                    .ok_or(Error::CalendarEventNotFound(id))?,
+            ]
+        } else {
+            storage
+                .calendar_events(i64::MIN, i64::MAX)?
+                .into_iter()
+                .filter(|e| e.calendar == calendar)
+                .collect()
+        };
+        drop(storage);
+        invites::write_file(&name, &events)
+            .filter(|bytes| bytes.len() <= MAX_CALENDAR_BYTES)
+            .map(Bytes)
+            .ok_or_else(|| invalid("cannot export this calendar within the file size limit"))
+    }
+}

@@ -1675,6 +1675,10 @@ pub trait Storage: Send {
     /// start.
     fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>, StorageError>;
 
+    /// Adds the entire batch atomically. Every event must have a new UID
+    /// within its calendar. No invitations are sent.
+    fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError>;
+
     /// Adds an event and returns it with its new id.
     fn insert_calendar_event(
         &mut self,

@@ -1,6 +1,8 @@
 //! Calendars: local events, the invitation calendar of each account, and
 //! expanding and reminding what is in them.
 
+mod files;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -258,9 +260,21 @@ impl Engine {
             return Ok(());
         }
 
-        let (id, uid, created) = match existing {
-            Some(existing) => (Some(existing.id), existing.uid, existing.created),
-            None => (None, next_uid(&*storage, calendar.id, now)?, now),
+        let (id, uid, created, status, organizer) = match existing {
+            Some(existing) => (
+                Some(existing.id),
+                existing.uid,
+                existing.created,
+                existing.status,
+                existing.organizer,
+            ),
+            None => (
+                None,
+                next_uid(&*storage, calendar.id, now)?,
+                now,
+                EventStatus::Confirmed,
+                None,
+            ),
         };
         let event = CalendarEvent {
             id: id.unwrap_or(CalendarEventId::new(0)),
@@ -274,8 +288,8 @@ impl Engine {
             recurrence: recurrence.map(str::to_owned),
             exdates: draft.exdates,
             overrides: draft.overrides,
-            status: EventStatus::Confirmed,
-            organizer: None,
+            status,
+            organizer,
             attendees,
             reminders,
             message: draft.message,
@@ -1071,6 +1085,7 @@ pub(crate) fn check_reminders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod files;
     use crate::Clock;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{
