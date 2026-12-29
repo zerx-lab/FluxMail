@@ -9,7 +9,7 @@ use super::{
     sync::{Reset, store_items},
     throttled, unsupported, usable,
 };
-use crate::driver::{keep_body, text_of};
+use crate::driver::{SearchApproval, keep_body, text_of};
 use crate::shared::Ctx;
 use crate::{
     AttachmentListing, BodyState, Error, MessageLocation, RemoteItem, StoreSession, ThreadLinks,
@@ -60,7 +60,8 @@ pub(super) fn answer(
             mailboxes,
             criteria,
             limit,
-        } => search(session, ctx, mailboxes, criteria, *limit)
+            approval,
+        } => search(session, ctx, mailboxes, criteria, *limit, approval.as_ref())
             .map(|(found, snippets)| Reply::Hits { found, snippets }),
         Request::Quota if session.features().quota => Ok(Reply::Quotas(session.quota()?)),
         Request::Quota => Err(unsupported("the server does not report mail quotas")),
@@ -396,6 +397,7 @@ fn search(
     mailboxes: &[MailboxId],
     criteria: &SearchCriteria,
     limit: u32,
+    approval: Option<&SearchApproval>,
 ) -> Result<(Vec<MessageSummary>, Vec<SearchSnippet>), Error> {
     let mut found = Vec::new();
     let mut snippets = Vec::new();
@@ -409,6 +411,9 @@ fn search(
         };
         if !usable(&stored) || stored.mailbox.account != ctx.account {
             continue;
+        }
+        if let Some(approval) = approval {
+            approval.check(ctx)?;
         }
         let hits = match session.search_hits(Some(&stored.remote), criteria, limit) {
             Ok(hits) => hits,

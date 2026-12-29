@@ -477,6 +477,7 @@ fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
     rig.sync().unwrap();
     let inbox = rig.inbox();
     rig.serve(&Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria: SearchCriteria {
             subject: Some("a".to_owned()),
@@ -966,6 +967,7 @@ fn a_search_by_date_finds_older_mail_without_a_date() {
         let since = rig.clock.now() - 60;
         let found = rig
             .serve(&Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria: SearchCriteria {
                     since: Some(since),
@@ -997,6 +999,7 @@ fn a_search_goes_on_past_a_message_the_server_does_not_hand_out() {
         .insert("a".to_owned());
     let inbox = rig.inbox();
     let request = Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria: SearchCriteria {
             body: Some("Body for".to_owned()),
@@ -1095,6 +1098,7 @@ fn remote_search_uses_top_or_retr_and_keeps_only_whole_hits() {
         let inbox = rig.inbox();
         let found = rig
             .serve(&Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria: SearchCriteria {
                     subject: Some("SEARCH".to_owned()),
@@ -1130,6 +1134,7 @@ fn search_keeps_even_nonmatching_messages_if_the_server_expires_retrieved_mail()
     let inbox = rig.inbox();
     let found = rig
         .serve(&Request::Search {
+            approval: None,
             mailboxes: vec![inbox],
             criteria: SearchCriteria {
                 subject: Some("search".to_owned()),

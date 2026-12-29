@@ -13,7 +13,7 @@ use fluxmail_proto::{
 
 use super::authentication::{arrival, receiving_hosts};
 use super::{Engine, keys, outgoing};
-use crate::driver::{self, Capability, Reply, Request, SearchTarget};
+use crate::driver::{self, Capability, Reply, Request, SearchApproval, SearchTarget};
 use crate::ops;
 use crate::parse;
 use crate::threading;
@@ -705,12 +705,10 @@ impl Engine {
             let request = Request::Search {
                 mailboxes: mailboxes.to_vec(),
                 criteria: narrowed.clone(),
+                approval: target.cloned().map(SearchApproval::new),
                 limit,
             };
-            let (mut hits, snippets) = self
-                .shared
-                .ask_with_target(account, request, target.cloned())
-                .and_then(Reply::hits)?;
+            let (mut hits, snippets) = self.shared.ask(account, request).and_then(Reply::hits)?;
             // A server that filled its page may hold more.
             let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
             let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();

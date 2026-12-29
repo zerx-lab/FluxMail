@@ -14,7 +14,7 @@ use fluxmail_proto::{
 use super::{from_bob, message, subjects};
 use crate::{
     Abandon, Engine, EngineOptions, Error, Storage,
-    driver::{Job, Request, SearchTarget},
+    driver::{Job, Request, SearchApproval, SearchTarget},
     engine::rig::{Rig, is_idle, server},
     shared::{Control, Signals},
     testing::{Call, imap_settings, manual_sync, settings, unseen},
@@ -149,6 +149,64 @@ fn a_checked_search_that_times_out_behind_sync_never_sends_its_terms() {
         RemoteSearch::Complete
     );
     assert!(rig.fx.server.calls().iter().any(searched));
+}
+
+#[test]
+fn a_checked_search_that_times_out_in_one_folder_does_not_query_the_next() {
+    let rig = timed_search();
+    let (release, wait) = mpsc::channel();
+    let mut first = Some(wait);
+    rig.fx.server.drop_on(move |call| {
+        if searched(call)
+            && let Some(wait) = first.take()
+        {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        false
+    });
+    let result = checked(&rig, request(&rig), address(), settings());
+    release.send(()).unwrap();
+    rig.sync();
+    assert_eq!(subjects(&result), ["stored"]);
+    assert!(matches!(
+        result.remote,
+        RemoteSearch::Failed(Failure {
+            kind: FailureKind::Unavailable,
+            ..
+        })
+    ));
+    assert_eq!(
+        rig.fx
+            .server
+            .calls()
+            .iter()
+            .filter(|call| searched(call))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_checked_search_rechecks_the_account_after_selecting_a_folder() {
+    let rig = seeded();
+    let mut storage = rig.fx.storage.clone();
+    let owner = rig.account;
+    rig.fx.server.drop_on(move |call| {
+        if matches!(call, Call::Select(_) | Call::SelectQresync { .. }) {
+            storage.set_account_settings(owner, &changed()).unwrap();
+        }
+        false
+    });
+    let result = checked(&rig, request(&rig), address(), settings());
+    assert_eq!(subjects(&result), ["stored 2", "stored 1", "stored 0"]);
+    assert!(matches!(
+        result.remote,
+        RemoteSearch::Failed(Failure {
+            kind: FailureKind::Conflict,
+            ..
+        })
+    ));
+    assert!(!rig.fx.server.calls().iter().any(searched));
 }
 
 #[test]
@@ -327,14 +385,14 @@ fn a_checked_search_queued_during_sync_rechecks_the_account_before_using_the_liv
             mailboxes: vec![rig.mailbox("INBOX").id],
             criteria: request(&rig).criteria,
             limit: 10,
+            approval: Some(SearchApproval::new(Arc::new(SearchTarget {
+                account: rig.account,
+                address: address(),
+                settings: settings(),
+            }))),
         },
         reply,
         abandon: Abandon::default(),
-        search_target: Some(Arc::new(SearchTarget {
-            account: rig.account,
-            address: address(),
-            settings: settings(),
-        })),
     };
     assert!(
         rig.engine

@@ -360,6 +360,7 @@ impl Transaction<'_> {
                 mailboxes,
                 criteria,
                 limit,
+                ..
             } => Ok(Reply::Found(self.search(ctx, mailboxes, criteria, *limit)?)),
             Request::Quota => Err(unsupported("POP3 does not report account quotas")),
             // The engine refuses these before they reach POP3 (`driver::lacks`,

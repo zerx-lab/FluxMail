@@ -20,7 +20,7 @@ use fluxmail_proto::{
 };
 
 use crate::category::classify;
-use crate::driver::{Job, Reply, Request, SearchTarget};
+use crate::driver::{Job, Reply, Request};
 use crate::engine::calendar::CalendarDeletion;
 use crate::engine::snooze::{self, Tick};
 use crate::idle::IdleStop;
@@ -478,19 +478,11 @@ impl Shared {
     /// still runs could load a second page. Wait for its actual result or
     /// worker shutdown. Individual network reads retain their own timeouts.
     pub(crate) fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
-        self.ask_with_target(account, request, None)
-    }
-
-    pub(crate) fn ask_with_target(
-        &self,
-        account: AccountId,
-        request: Request,
-        search_target: Option<Arc<SearchTarget>>,
-    ) -> Result<Reply, Error> {
         let history = matches!(request, Request::Older { .. });
-        let abandon = Abandon::default();
-        let expire = search_target.is_some().then(|| abandon.clone());
-        let pending = self.hand_over(account, request, abandon, search_target)?;
+        let expire = request
+            .search_approval()
+            .map(|approval| approval.expired.clone());
+        let pending = self.hand_over(account, request, expire.clone().unwrap_or_default())?;
         let wait = if history {
             // Check stop even if the connection has not yet unwound.
             Duration::from_millis(250)
@@ -532,7 +524,7 @@ impl Shared {
         request: Request,
         abandon: &Abandon,
     ) -> Result<Reply, Error> {
-        self.hand_over(account, request, abandon.clone(), None)?
+        self.hand_over(account, request, abandon.clone())?
             .answer
             .recv()
             .unwrap_or(Err(Error::SyncUnavailable(account)))
@@ -545,14 +537,12 @@ impl Shared {
         account: AccountId,
         request: Request,
         abandon: Abandon,
-        search_target: Option<Arc<SearchTarget>>,
     ) -> Result<PendingReply, Error> {
         let (reply, answer) = mpsc::channel();
         let job = Job {
             request,
             reply,
             abandon,
-            search_target,
         };
         let workers = self.workers();
         let worker = workers

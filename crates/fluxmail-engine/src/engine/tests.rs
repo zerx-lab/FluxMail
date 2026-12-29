@@ -1602,7 +1602,6 @@ fn a_body_asked_for_during_a_round_is_served_before_the_round_ends() {
         },
         reply,
         abandon: crate::Abandon::default(),
-        search_target: None,
     };
     assert!(engine.shared.send(id, Control::Request(Box::new(job))));
     release.send(()).unwrap();

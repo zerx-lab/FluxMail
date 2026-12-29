@@ -34,6 +34,7 @@ pub(crate) enum Action {
     Older(&'static str, &'static str, Vec<RemoteItem>),
     Backfill(&'static str, &'static str, Vec<RemoteItem>, &'static str),
     Search(&'static str, SearchCriteria, Vec<RemoteItem>),
+    DuringSearch(Box<dyn FnOnce() + Send>),
     /// A search answered with the excerpts the server marked: `(item id, excerpt)`.
     Hits(
         &'static str,
@@ -784,6 +785,11 @@ impl StoreSession for Script {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<SearchHits, RemoteError> {
+        if let Some(Action::DuringSearch(happens)) =
+            self.next_if(|action| matches!(action, Action::DuringSearch(_)))
+        {
+            happens();
+        }
         let Some(Action::Hits(expected_folder, expected_criteria, items, snippets)) =
             self.next_if(|action| matches!(action, Action::Hits(..)))
         else {
@@ -1961,6 +1967,7 @@ fn checkpoint_backfill_ignores_search_and_survives_reconnect_and_history() {
             .serve(
                 &ctx,
                 &Request::Search {
+                    approval: None,
                     mailboxes: vec![inbox],
                     criteria,
                     limit: 1,
@@ -2045,6 +2052,7 @@ fn search_older_and_mime_parts_are_available_through_store_requests() {
         .serve(
             &ctx,
             &Request::Search {
+                approval: None,
                 mailboxes: vec![inbox.id],
                 criteria,
                 limit: 3,
@@ -4765,6 +4773,7 @@ fn a_search_hit_no_delta_tells_of_is_asked_for_until_a_listing_names_it() {
         .serve(
             &rig.ctx(),
             &Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria,
                 limit: 3,
@@ -4940,6 +4949,54 @@ fn a_flag_changed_back_during_an_upload_is_sent_once_the_message_is_there() {
 }
 
 #[test]
+fn a_checked_store_search_stops_before_the_next_folder_when_the_first_times_out() {
+    use crate::driver::{SearchApproval, SearchTarget};
+
+    let rig = Rig::new(Placement::Direct);
+    let settings = ServerSettings::Graph(GraphSettings::default());
+    rig.fixture
+        .storage
+        .clone()
+        .set_account_settings(rig.account, &settings)
+        .unwrap();
+    let approval = SearchApproval::new(Arc::new(SearchTarget {
+        account: rig.account,
+        address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+        settings,
+    }));
+    let expires = approval.expired.clone();
+    let criteria = SearchCriteria {
+        subject: Some("report".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 0),
+            folder("other", "Other", None, 0),
+        ]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::Delta("other", None, delta(vec![], "o", false, false)),
+        Action::DuringSearch(Box::new(move || expires.abandon())),
+        Action::Search("in", criteria.clone(), vec![]),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let request = Request::Search {
+        approval: Some(approval),
+        mailboxes: vec![
+            rig.mailbox("in").mailbox.id,
+            rig.mailbox("other").mailbox.id,
+        ],
+        criteria,
+        limit: 10,
+    };
+    assert!(matches!(
+        rig.driver(&script).serve(&rig.ctx(), &request),
+        Err(Error::FetchTimedOut)
+    ));
+    script.assert_done();
+}
+
+#[test]
 fn a_throttled_search_answers_with_what_it_found() {
     let rig = Rig::new(Placement::Direct);
     let quota = || RemoteError::new(RemoteErrorKind::RateLimited, "quota");
@@ -4961,6 +5018,7 @@ fn a_throttled_search_answers_with_what_it_found() {
     rig.run(&script, &FULL).unwrap();
     let inbox = rig.mailbox("in").mailbox.id;
     let request = Request::Search {
+        approval: None,
         mailboxes: vec![inbox, rig.mailbox("other").mailbox.id],
         criteria,
         limit: 10,
@@ -6083,6 +6141,7 @@ fn a_servers_excerpts_follow_their_messages_and_unknown_ones_are_dropped() {
         .serve(
             &rig.ctx(),
             &Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria,
                 limit: 10,

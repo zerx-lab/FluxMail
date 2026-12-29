@@ -21,8 +21,7 @@ use fluxmail_proto::{
 };
 
 use crate::driver::{
-    self, Connected, Driver, Job, Reply, Request, Scope, SearchApproval, SearchTarget, Serve,
-    Structures,
+    self, Connected, Driver, Job, Reply, Request, Scope, SearchTarget, Serve, Structures,
 };
 use crate::engine::{
     accounts, authentication, authorize, contacts, outgoing, reminders, rules, senders, site_icons,
@@ -778,8 +777,7 @@ impl Worker<'_> {
         }
         let reconnected = self.reopen_oauth();
         if let Some(job) = request {
-            let result =
-                reconnected.and_then(|()| self.dispatch(&job.request, job.search_approval()));
+            let result = reconnected.and_then(|()| self.dispatch(&job.request));
             reply(&self.ctx, job, result);
         } else {
             reconnected?;
@@ -918,7 +916,7 @@ impl Worker<'_> {
         if job.is_abandoned() {
             return;
         }
-        let mut result = self.answer_checked(&job.request, job.search_approval());
+        let mut result = self.answer(&job.request);
         // `answer` logs in again when the connection it found was lost, and
         // a failed login leaves none: one still here was lost over this
         // request, not to an outage that was there before it.
@@ -944,26 +942,18 @@ impl Worker<'_> {
     /// What the request asks for: kept already, or fetched. A connection
     /// left over from earlier work may be lost: asking logs in again once.
     fn answer(&mut self, request: &Request) -> Result<Reply, Error> {
-        self.answer_checked(request, None)
-    }
-
-    fn answer_checked(
-        &mut self,
-        request: &Request,
-        approved: Option<SearchApproval<'_>>,
-    ) -> Result<Reply, Error> {
         if let Some(reply) = stored(&self.ctx, request)? {
             return Ok(reply);
         }
         let reused = self.driver.is_some();
-        let result = self.dispatch(request, approved);
+        let result = self.dispatch(request);
         if self.driver.is_some()
             && is_rejected(&result)
             && !self.signals.is_stopped()
             && authorize::forget_access(&self.ctx)?
         {
             self.reopen_oauth()?;
-            return self.dispatch(request, approved);
+            return self.dispatch(request);
         }
         if reused && is_unreachable(&result) && !self.signals.is_stopped() {
             log::info!(
@@ -971,51 +961,23 @@ impl Worker<'_> {
                 self.ctx.account
             );
             self.hang_up();
-            return self.dispatch(request, approved);
+            return self.dispatch(request);
         }
         result
     }
 
-    fn dispatch(
-        &mut self,
-        request: &Request,
-        approved: Option<SearchApproval<'_>>,
-    ) -> Result<Reply, Error> {
+    fn dispatch(&mut self, request: &Request) -> Result<Reply, Error> {
         // Don't start a new login for an already obsolete request. Check
         // again after connecting, as a login can span a configuration change.
         if self.driver.is_none() {
-            check_target(&self.ctx, None, approved)?;
+            request.check_target(&self.ctx, None)?;
         }
         let Connected { live, target } = connected(&self.ctx, &mut self.driver)?;
-        check_target(&self.ctx, Some(target), approved)?;
+        request.check_target(&self.ctx, Some(target))?;
         let result = live.serve(&self.ctx, request);
         announce_alerts(&self.ctx, live.as_mut());
         result
     }
-}
-
-/// A reused connection may still point at the old server after storage
-/// changed. Conversely, a deferred request may predate this connection.
-/// Check both identities, releasing storage before any network operation.
-fn check_target(
-    ctx: &Ctx<'_>,
-    live: Option<&SearchTarget>,
-    approved: Option<SearchApproval<'_>>,
-) -> Result<(), Error> {
-    let Some(SearchApproval { target, expired }) = approved else {
-        return Ok(());
-    };
-    if target.account != ctx.account
-        || live.is_some_and(|live| live != target)
-        || !target.current(ctx.shared, &*ctx.lock()?)?
-    {
-        return Err(Error::SearchTargetChanged);
-    }
-    // Check last: even acquiring the storage lock can outlive the caller.
-    if expired.is_abandoned() {
-        return Err(Error::FetchTimedOut);
-    }
-    Ok(())
 }
 
 /// When a pass over the outbox runs.
@@ -1155,7 +1117,9 @@ fn answer_between(
     }
     let result = match stored(ctx, &job.request) {
         Ok(Some(reply)) => Ok(reply),
-        Ok(None) => check_target(ctx, Some(target), job.search_approval())
+        Ok(None) => job
+            .request
+            .check_target(ctx, Some(target))
             .and_then(|()| serve.serve(ctx, &job.request)),
         Err(error) => Err(error),
     };
