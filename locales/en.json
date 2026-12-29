@@ -156,7 +156,7 @@
   "organizer.review_original": "See original message",
   "organizer.tasks.hint": "Select a row to edit or use the envelope to read. Add a follow-up from any message menu.",
   "organizer.subscriptions.hint": "Grouped by account, sender and list. Open a group to review mail or select groups to unsubscribe.",
-  "organizer.storage.hint": "Shows read mail, excluding starred, pinned, tracked, deferred and offline-kept items. Message sizes are estimates.",
+  "organizer.storage.hint": "Excludes unread, important, starred, pinned, tracked, deferred and offline-kept mail across labels. Sizes are estimates.",
   "organizer.expenses.hint": "Matches subjects and indexed file names, plus receipts recorded here. Check each original before filing.",
   "organizer.totals": "%{count} messages · %{size} · Page %{page}",
   "organizer.previous": "Previous page",

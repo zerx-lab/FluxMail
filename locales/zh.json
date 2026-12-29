@@ -156,7 +156,7 @@
   "organizer.review_original": "查看原邮件",
   "organizer.tasks.hint": "点邮件编辑待办，点信封查看原文。可通过邮件菜单添加待办。",
   "organizer.subscriptions.hint": "按账户、发件人和列表分组。点列表查看来信，勾选后可验证并退订。",
-  "organizer.storage.hint": "列出可清理的已读邮件，排除星标、置顶、跟进、暂存和离线保留等项目。大小为邮件估算值。",
+  "organizer.storage.hint": "跨标签保护未读、重要、星标、置顶、跟进、暂存和离线保留的邮件。大小为估算值。",
   "organizer.expenses.hint": "按主题和已索引的附件名查找。本机登记的票据也会显示。请核对原文。",
   "organizer.totals": "%{count} 封 · %{size} · 第 %{page} 页",
   "organizer.previous": "上一页",

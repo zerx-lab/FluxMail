@@ -13,7 +13,7 @@ use crate::{
     convert::{decode, encode, role_text},
     db::{column, exec, query, write},
     marks::key_sql,
-    messages::summaries_in_order,
+    messages::{same_server_message_sql, summaries_in_order},
     views,
 };
 
@@ -189,10 +189,10 @@ fn receipt(field: &str) -> String {
     format!("({terms})")
 }
 
-fn matching_file() -> String {
+fn matching_file(alias: &str) -> String {
     format!(
         "(SELECT f.name FROM attachment_files f
-        WHERE f.message_id = m.id AND f.inline = 0 AND {} ORDER BY f.ordinal LIMIT 1)",
+        WHERE f.message_id = {alias}.id AND f.inline = 0 AND {} ORDER BY f.ordinal LIMIT 1)",
         receipt("f.name")
     )
 }
@@ -211,20 +211,52 @@ fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
     }
 }
 
+/// Match only server identities in this account. A shared subject, sender,
+/// RFC Message-ID or conversation alone is never a reason to merge mail.
+fn no_other_copy(condition: &str) -> String {
+    let same = same_server_message_sql("c", "m");
+    format!(
+        "(m.remote_id IS NULL AND m.email_id IS NULL OR NOT EXISTS (
+            SELECT 1 FROM messages c
+            JOIN mailboxes cb ON cb.id = +c.mailbox_id
+            LEFT JOIN message_records cr ON cr.message_id = c.id
+            LEFT JOIN reply_reminders crem ON crem.message_id = c.id
+            WHERE cb.account_id = b.account_id AND c.id <> m.id
+              AND {same} AND ({condition})
+        ))"
+    )
+}
+
+fn candidate(alias: &str) -> String {
+    let subject = receipt(&format!("{alias}.subject"));
+    let file = matching_file(alias);
+    format!("({subject} OR {file} IS NOT NULL)")
+}
+
 fn expense_filter(filter: ExpenseFilter) -> String {
     match filter {
         ExpenseFilter::All | ExpenseFilter::Unreviewed => {
-            let found = format!(
-                "({} OR {} IS NOT NULL)",
-                receipt("m.subject"),
-                matching_file()
+            // An indexed file can exist on only one label. Choose among
+            // copies that actually qualify. A decision on any visible copy
+            // wins over the suggestion, including a decision to ignore it.
+            let preferred = views::listed_matching_copy_sql(
+                "m",
+                &format!(
+                    "twin_box.role NOT IN ('junk','trash','drafts') AND {}",
+                    candidate("twin")
+                ),
             );
+            let unreviewed = no_other_copy(
+                "cb.role NOT IN ('junk','trash','drafts') AND c.draft = 0
+                 AND json_extract(cr.record, '$.expense') IS NOT NULL",
+            );
+            let found = candidate("m");
+            let suggestion =
+                format!("({EXPENSE} IS NULL AND {found} AND {preferred} AND {unreviewed})");
             if filter == ExpenseFilter::Unreviewed {
-                format!("{EXPENSE} IS NULL AND {found}")
+                suggestion
             } else {
-                format!(
-                    "({EXPENSE} IN ('pending','submitted','reimbursed') OR ({EXPENSE} IS NULL AND {found}))"
-                )
+                format!("({EXPENSE} IN ('pending','submitted','reimbursed') OR {suggestion})")
             }
         }
         ExpenseFilter::Status(status) => {
@@ -237,6 +269,19 @@ fn expense_filter(filter: ExpenseFilter) -> String {
             format!("{EXPENSE} = '{status}'")
         }
     }
+}
+
+fn safe_to_clean(m: &str, folder: &str, record: &str, reminder: &str) -> String {
+    format!(
+        "{m}.seen = 1 AND {m}.flagged = 0 AND {m}.pinned = 0 AND {m}.set_aside = 0
+         AND {m}.draft = 0 AND {m}.pending = 0 AND {m}.snoozed_until IS NULL AND {m}.screening = 0
+         AND {m}.tags = '[]' AND {record}.message_id IS NULL AND {reminder}.message_id IS NULL
+         AND {m}.follow_up_due IS NULL AND {m}.follow_up_done IS NULL AND {m}.priority IS NOT 1
+         AND {folder}.role NOT IN ('sent','important','junk','trash','drafts')
+         AND NOT EXISTS (SELECT 1 FROM json_each({m}.keywords) k WHERE lower(k.value) IN ('important','$important'))
+         AND NOT EXISTS (SELECT 1 FROM attachment_pins p WHERE p.message_id = {m}.id)
+         AND NOT EXISTS (SELECT 1 FROM calendar_events ev WHERE ev.message_id = {m}.id)"
+    )
 }
 
 fn cleanup_filter(filter: CleanupFilter, values: &mut Vec<Value>) -> String {
@@ -253,15 +298,12 @@ fn cleanup_filter(filter: CleanupFilter, values: &mut Vec<Value>) -> String {
         CleanupFilter::Subscriptions => SUBSCRIPTION,
         CleanupFilter::Largest => "1",
     };
-    format!(
-        "m.seen = 1 AND m.flagged = 0 AND m.pinned = 0 AND m.set_aside = 0
-        AND m.pending = 0 AND m.snoozed_until IS NULL AND m.screening = 0
-        AND m.tags = '[]' AND r.message_id IS NULL AND rem.message_id IS NULL
-        AND m.follow_up_due IS NULL AND b.role NOT IN ('sent','all')
-        AND NOT EXISTS (SELECT 1 FROM attachment_pins p WHERE p.message_id = m.id)
-        AND NOT EXISTS (SELECT 1 FROM calendar_events c WHERE c.message_id = m.id)
-        AND {extra}"
-    )
+    // Moving one label to Trash can trash the entire remote message.
+    // All Mail may veto that move but is never itself a cleanup target.
+    let safe = safe_to_clean("m", "b", "r", "rem");
+    let sibling = safe_to_clean("c", "cb", "cr", "crem");
+    let no_protected_copy = no_other_copy(&format!("NOT ({sibling})"));
+    format!("b.role <> 'all' AND {safe} AND {extra} AND {no_protected_copy}")
 }
 
 fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
@@ -321,7 +363,6 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             tests.push(cleanup_filter(*filter, &mut values));
         }
         OrganizerView::Expenses(filter) => {
-            tests.push(format!("({EXPENSE} IS NOT NULL OR {preferred})"));
             tests.push(expense_filter(*filter));
         }
     }
@@ -386,7 +427,7 @@ pub(crate) fn page(
         ""
     };
     let file = if matches!(request.view, OrganizerView::Expenses(_)) {
-        matching_file()
+        matching_file("m")
     } else {
         "NULL".to_owned()
     };

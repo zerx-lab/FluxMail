@@ -1,6 +1,6 @@
 //! The organizer's test storage scans summaries instead of using SQL.
 
-use super::{StorageData, StoredMessage};
+use super::{StorageData, StoredMessage, same_server_message};
 use fluxmail_proto::{
     CleanupFilter, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord, OrganizerCursor,
     OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, Screening,
@@ -11,6 +11,59 @@ use std::collections::HashMap;
 fn has_term(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     RECEIPT_TERMS.iter().any(|term| text.contains(term))
+}
+
+fn receipt_name(stored: &StoredMessage) -> Option<&str> {
+    stored
+        .indexed
+        .iter()
+        .flat_map(|listing| &listing.files)
+        .filter(|file| !file.inline)
+        .filter_map(|file| file.name.as_deref())
+        .find(|name| has_term(name))
+}
+
+fn candidate(stored: &StoredMessage) -> bool {
+    has_term(&stored.summary.subject) || receipt_name(stored).is_some()
+}
+
+fn safe_to_clean(data: &StorageData, stored: &StoredMessage) -> bool {
+    let m = &stored.summary;
+    m.flags.seen
+        && !m.flags.flagged
+        && !m.flags.draft
+        && !m.pinned
+        && !m.set_aside
+        && !stored.pending
+        && m.snoozed_until.is_none()
+        && m.screening == Screening::Clear
+        && m.tags.is_empty()
+        && stored.record == MessageRecord::default()
+        && !data
+            .reminders
+            .iter()
+            .any(|reminder| reminder.message == m.id)
+        && !data
+            .calendar_events
+            .iter()
+            .any(|event| event.message == Some(m.id))
+        && m.follow_up.is_none()
+        && !matches!(
+            data.role_of(stored),
+            Some(
+                MailboxRole::Sent
+                    | MailboxRole::Important
+                    | MailboxRole::Junk
+                    | MailboxRole::Trash
+                    | MailboxRole::Drafts
+            )
+        )
+        && m.priority != Some(fluxmail_proto::Priority::High)
+        && !m
+            .keywords
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("important") || k.eq_ignore_ascii_case("$important"))
+        && !stored.parts.iter().any(|p| p.retained)
 }
 
 fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
@@ -106,7 +159,12 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
         {
             continue;
         }
-        let preferred = data.listed_matching_copy(stored, eligible);
+        let siblings = || {
+            data.messages
+                .iter()
+                .filter(|other| other.summary.id != m.id && same_server_message(stored, other))
+        };
+        let preferred = || data.listed_matching_copy(stored, eligible);
         let mut row = OrganizerItem {
             message: m.clone(),
             record: stored.record.clone(),
@@ -119,7 +177,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
         };
         let key = match &request.view {
             OrganizerView::Subscriptions | OrganizerView::Subscription { .. } => {
-                if !preferred
+                if !preferred()
                     || !subscription
                     || sender.is_empty()
                     || role == Some(MailboxRole::Sent)
@@ -153,24 +211,10 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 m.date
             }
             OrganizerView::Cleanup(filter) => {
-                if !preferred
-                    || !m.flags.seen
-                    || m.flags.flagged
-                    || m.pinned
-                    || m.set_aside
-                    || stored.pending
-                    || m.snoozed_until.is_some()
-                    || m.screening != Screening::Clear
-                    || !m.tags.is_empty()
-                    || stored.record != MessageRecord::default()
-                    || row.reminder.is_some()
-                    || data
-                        .calendar_events
-                        .iter()
-                        .any(|event| event.message == Some(m.id))
-                    || m.follow_up.as_ref().and_then(|f| f.due).is_some()
-                    || matches!(role, Some(MailboxRole::Sent | MailboxRole::All))
-                    || stored.parts.iter().any(|p| p.retained)
+                if !preferred()
+                    || role == Some(MailboxRole::All)
+                    || !safe_to_clean(data, stored)
+                    || siblings().any(|other| !safe_to_clean(data, other))
                 {
                     continue;
                 }
@@ -187,9 +231,12 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 i64::from(m.size)
             }
             OrganizerView::Expenses(filter) => {
-                row.file = files().find(|f| has_term(f)).map(ToOwned::to_owned);
+                row.file = receipt_name(stored).map(ToOwned::to_owned);
                 let status = row.record.expense.as_ref().map(|e| e.status);
-                let candidate = preferred && (has_term(&m.subject) || row.file.is_some());
+                let candidate = candidate(stored)
+                    && data
+                        .listed_matching_copy(stored, |other| eligible(other) && candidate(other))
+                    && !siblings().any(|other| eligible(other) && other.record.expense.is_some());
                 let matches = match filter {
                     ExpenseFilter::All => status.map_or(candidate, |s| s != ExpenseStatus::Ignored),
                     ExpenseFilter::Unreviewed => status.is_none() && candidate,

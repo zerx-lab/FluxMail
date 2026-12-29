@@ -308,3 +308,157 @@ fn organizer_coverage_distinguishes_copies_text_raw_and_local_records_by_scope()
         LocalMailCoverage::default()
     );
 }
+
+fn indexed_file(db: &mut impl Storage, id: MessageId) -> fluxmail_proto::AttachmentRef {
+    use super::super::engine::AttachmentListing;
+    use fluxmail_proto::{Attachment, AttachmentRef};
+    let source = AttachmentRef {
+        message: id,
+        part: PartId("1".into()),
+        generation: db.attachment_generation(id).unwrap().unwrap(),
+    };
+    assert!(
+        db.index_attachments(
+            id,
+            None,
+            AttachmentListing {
+                files: vec![Attachment {
+                    part: source.part.clone(),
+                    name: Some("Invoice.pdf".into()),
+                    mime_type: "application/pdf".into(),
+                    size: 4,
+                    content_id: None,
+                    inline: false,
+                    location: Default::default(),
+                }],
+                incomplete: false,
+                refused: false,
+            }
+        )
+        .unwrap()
+    );
+    source
+}
+
+#[test]
+fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let other = db
+        .insert_account(&NewAccount {
+            display_name: "Eve".to_owned(),
+            address: EmailAddress::parse(EVE).unwrap(),
+        })
+        .unwrap()
+        .id;
+    let elsewhere = folder(&mut db, other, MailboxRole::Inbox);
+    let cleanup = query(OrganizerView::Cleanup(CleanupFilter::Largest));
+    let pending = query(OrganizerView::Expenses(ExpenseFilter::Unreviewed));
+    let receipts = query(OrganizerView::Expenses(ExpenseFilter::All));
+    let mut letter = mail(1, "Train receipt", &[]);
+    letter.flags.seen = true;
+    letter.remote_id = Some("train".to_owned());
+    let primary = insert(&mut db, inbox, letter.clone());
+    let copy = insert(&mut db, all, letter.clone());
+    let independent = insert(&mut db, elsewhere, letter);
+    assert_eq!(db.organizer(&cleanup).unwrap().rows, 2);
+    assert_eq!(db.organizer(&pending).unwrap().rows, 2);
+    db.set_message_record(
+        copy,
+        &MessageRecord {
+            task: Some(task(TaskStatus::Waiting)),
+            expense: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(db.organizer(&pending).unwrap().rows, 2);
+    for status in [ExpenseStatus::Pending, ExpenseStatus::Ignored] {
+        let page = db.organizer(&cleanup).unwrap();
+        assert_eq!(page.rows, 1);
+        assert_eq!(page.items[0].message.id, independent);
+        db.set_message_record(
+            copy,
+            &MessageRecord {
+                task: None,
+                expense: Some(expense(status)),
+            },
+        )
+        .unwrap();
+        let page = db.organizer(&pending).unwrap();
+        assert_eq!(page.rows, 1);
+        assert_eq!(page.items[0].message.id, independent);
+        let shown = db.organizer(&receipts).unwrap();
+        assert_eq!(
+            shown.rows,
+            if status == ExpenseStatus::Ignored {
+                1
+            } else {
+                2
+            }
+        );
+        assert!(!shown.items.iter().any(|item| item.message.id == primary));
+    }
+    db.set_message_record(copy, &MessageRecord::default())
+        .unwrap();
+    assert_eq!(db.organizer(&cleanup).unwrap().rows, 2);
+}
+
+#[test]
+fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let all = folder(&mut db, who, MailboxRole::All);
+    let mut letter = mail(1, "Travel", &[]);
+    letter.flags.seen = true;
+    letter.email_id = Some("travel".to_owned());
+    letter.has_attachments = Some(true);
+    // All Mail arrived first. The user kept a file before another sync
+    // discovered the Inbox label, which now represents it in lists.
+    let copy = insert(&mut db, all, letter.clone());
+    let source = indexed_file(&mut db, copy);
+    assert!(db.retain_attachment(&source, Some(b"file")).unwrap());
+    let original = insert(&mut db, inbox, letter);
+    let expenses = query(OrganizerView::Expenses(ExpenseFilter::Unreviewed));
+    let page = db.organizer(&expenses).unwrap();
+    assert_eq!(page.rows, 1);
+    assert_eq!(page.items[0].message.id, copy);
+    let cleanup = query(OrganizerView::Cleanup(CleanupFilter::WithFiles));
+    assert_eq!(db.organizer(&cleanup).unwrap().rows, 0);
+    indexed_file(&mut db, original);
+    assert_eq!(db.organizer(&expenses).unwrap().rows, 1);
+    assert!(db.retain_attachment(&source, None).unwrap());
+    let shown = db.organizer(&cleanup).unwrap();
+    assert_eq!(shown.rows, 1);
+    assert_eq!(shown.items[0].message.id, original);
+}
+
+#[test]
+fn organizer_protects_priority_keywords_and_important_folders() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let important = folder(&mut db, who, MailboxRole::Important);
+    let mut letter = mail(1, "Read", &[]);
+    letter.flags.seen = true;
+    let control = insert(&mut db, inbox, letter.clone());
+    letter.uid = 2;
+    letter.keywords.push("$Important".to_owned());
+    insert(&mut db, inbox, letter.clone());
+    letter.uid = 3;
+    letter.keywords.clear();
+    letter.priority = Some(fluxmail_proto::Priority::High);
+    insert(&mut db, inbox, letter.clone());
+    letter.uid = 4;
+    letter.priority = None;
+    letter.email_id = Some("tracked".to_owned());
+    insert(&mut db, inbox, letter.clone());
+    insert(&mut db, important, letter);
+    let clean = db
+        .organizer(&query(OrganizerView::Cleanup(CleanupFilter::Largest)))
+        .unwrap();
+    assert_eq!(clean.rows, 1);
+    assert_eq!(clean.items[0].message.id, control);
+}
