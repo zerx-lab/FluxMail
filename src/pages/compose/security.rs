@@ -93,6 +93,36 @@ pub(super) struct Check {
 }
 
 impl Check {
+    /// Before asking someone to approve an optional warning, surface any
+    /// known reason their explicit protection choice cannot be met. The
+    /// engine still makes its own decision on the final draft.
+    pub(super) async fn blocker(self, option: Protection) -> Option<String> {
+        let assessment = match self.known {
+            Some(current) => current,
+            None => assess(self.store, &self.subject).await.ok()?,
+        };
+        let coverage = assessment.coverage(option.scheme);
+        if (option.sign || option.encrypt) && !coverage.own {
+            return Some(
+                Status::NoOwnKey {
+                    scheme: option.scheme,
+                    from: self.subject.from,
+                }
+                .text(),
+            );
+        }
+        if option.encrypt && !coverage.missing.is_empty() {
+            return Some(
+                Status::Blocked {
+                    scheme: option.scheme,
+                    missing: coverage.missing.clone(),
+                }
+                .text(),
+            );
+        }
+        None
+    }
+
     /// The protection the message is to have. Fails only when that cannot be
     /// told of an answer to an encrypted message: any other is sent as it is.
     pub(super) async fn run(self) -> Result<Option<Protection>, Message> {
@@ -321,10 +351,14 @@ impl<E: Fn() + Copy + 'static> Security<E> {
     /// What is still to be found out before the message as it stands may be
     /// sent; `None` when its protection is settled.
     pub(super) fn check(self) -> Option<Check> {
+        if self.parts.chosen.get_untracked() || self.parts.protection.get_untracked().is_some() {
+            return None;
+        }
+        Some(self.snapshot())
+    }
+
+    pub(super) fn snapshot(self) -> Check {
         untracked(|| {
-            if self.parts.chosen.get() || self.parts.protection.get().is_some() {
-                return None;
-            }
             let subject = self.parts.subject();
             let current = self.assessed_revision.with(|known| *known) == self.keys_revision.get();
             let known = self.assessed.with(|assessed| match assessed {
@@ -333,11 +367,11 @@ impl<E: Fn() + Copy + 'static> Security<E> {
                 }
                 _ => None,
             });
-            Some(Check {
+            Check {
                 store: self.parts.store,
                 subject,
                 known,
-            })
+            }
         })
     }
 

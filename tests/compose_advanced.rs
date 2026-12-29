@@ -157,6 +157,14 @@ fn pick_gated_import(app: &mut Headless, dir: &Path, name: &str) {
 }
 
 fn finish_import(app: &mut Headless) {
+    // Loading begins before the file worker asks for approval.
+    app.wait_until("attachment risk question", GONE, |screen| {
+        screen
+            .dialogs()
+            .iter()
+            .any(|dialog| dialog.title.as_deref() == Some("Potentially unsafe attachment"))
+    })
+    .unwrap();
     app.answer_dialog(DialogAnswer::Press("Continue".to_owned()))
         .unwrap();
 }
@@ -164,6 +172,31 @@ fn finish_import(app: &mut Headless) {
 fn replace(app: &mut Headless, selector: &str, text: &str) {
     app.clear(selector).unwrap();
     app.type_text(selector, text).unwrap();
+}
+
+#[test]
+fn cancelling_a_mail_review_keeps_the_draft_and_resubmission_rechecks_it() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.press("Markdown").unwrap();
+    app.type_text(BODY, "Please see the attached report.")
+        .unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press(SEND).unwrap();
+    app.run_for(Duration::from_millis(150)).unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    assert_eq!(
+        app.screen().input_text(BODY).unwrap(),
+        Some("Please see the attached report.")
+    );
+    app.type_text(SUBJECT, "Report").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Send anyway".to_owned()));
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let outbox = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox.first().unwrap().item.subject, "Report");
 }
 
 #[test]

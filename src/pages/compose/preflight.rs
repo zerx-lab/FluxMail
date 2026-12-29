@@ -1,0 +1,234 @@
+//! Local checks on the exact draft being submitted. Never rewrite an address,
+//! include blind recipient addresses in the dialog, or read attachment bytes.
+
+use super::{Action, ComposeSender, Draft, Store, ui};
+
+const EXPOSED_RECIPIENTS: usize = 10;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct Review {
+    empty_subject: bool,
+    missing_file: bool,
+    other_account: bool,
+    exposed: Option<usize>,
+    domain: Option<(String, &'static str)>,
+}
+
+impl Review {
+    pub(super) fn for_message(draft: &Draft, entered: &str, original: Option<&Draft>) -> Self {
+        let visible = draft.to.len().saturating_add(draft.cc.len());
+        let domain = draft
+            .to
+            .iter()
+            .chain(&draft.cc)
+            .chain(&draft.bcc)
+            .find_map(|person| suspect_domain(&person.address));
+        Self {
+            empty_subject: draft.subject.trim().is_empty(),
+            missing_file: !draft
+                .attachments
+                .iter()
+                .any(|file| file.content_id.is_none())
+                && mentions_file(entered),
+            other_account: original.is_some_and(|source| {
+                (source.reply_of.is_some() || source.forward_of.is_some())
+                    && source.account != draft.account
+            }),
+            exposed: (visible >= EXPOSED_RECIPIENTS).then_some(visible),
+            domain,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub(super) async fn confirm(
+        self,
+        store: Store,
+        sender: &ComposeSender,
+        action: Action,
+    ) -> bool {
+        let mut items = Vec::new();
+        if self.other_account {
+            items.push(nsh_core::t!("compose.review.account"));
+        }
+        if let Some((typed, suggested)) = self.domain {
+            items.push(nsh_core::t!(
+                "compose.review.domain",
+                typed = typed,
+                suggested = suggested
+            ));
+        }
+        if let Some(count) = self.exposed {
+            items.push(nsh_core::t!("compose.review.exposed", count = count));
+        }
+        if self.missing_file {
+            items.push(nsh_core::t!("compose.review.file"));
+        }
+        if self.empty_subject {
+            items.push(nsh_core::t!("compose.review.subject"));
+        }
+        let submit = if matches!(action, Action::Schedule { .. }) {
+            "compose.review.schedule"
+        } else {
+            "compose.review.send"
+        };
+        match ui::confirm_text(
+            nsh_core::t!("compose.review.title", address = sender.address.clone()),
+            items.join("\n\n"),
+            submit,
+        )
+        .await
+        {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                store.report("compose.review.failed", error);
+                false
+            }
+        }
+    }
+}
+
+fn suspect_domain(address: &str) -> Option<(String, &'static str)> {
+    let domain = address.rsplit_once('@')?.1.to_ascii_lowercase();
+    let suggestion = match domain.as_str() {
+        "gamil.com" | "gmial.com" | "gmaill.com" | "gmail.con" | "gmail.coim" | "gmail.cmo" => {
+            "gmail.com"
+        }
+        "outlok.com" | "outllook.com" | "outlook.con" | "outloook.com" => "outlook.com",
+        "hotmial.com" | "hotmai.com" | "hotmail.con" => "hotmail.com",
+        "yaho.com" | "yahho.com" | "yahoo.con" => "yahoo.com",
+        "iclod.com" | "icoud.com" | "icloud.con" => "icloud.com",
+        "qq.con" | "qq.cmo" => "qq.com",
+        "163.con" | "163.cmo" => "163.com",
+        "126.con" | "126.cmo" => "126.com",
+        _ => return None,
+    };
+    Some((domain, suggestion))
+}
+
+// The composer supplies just the new text. A pasted thread may also have
+// quoted lines, or a signature delimiter after the writer's own words.
+fn mentions_file(entered: &str) -> bool {
+    for line in entered.lines().map(str::trim) {
+        if matches!(
+            line,
+            "--" | "-----Original Message-----" | "---------- Forwarded message ---------"
+        ) {
+            break;
+        }
+        if line.starts_with('>') {
+            continue;
+        }
+        let line = line.to_ascii_lowercase();
+        if [
+            "没有附件",
+            "无需附件",
+            "无附件",
+            "不含附件",
+            "未附",
+            "no attachment",
+            "without attachment",
+            "not attached",
+        ]
+        .iter()
+        .any(|phrase| line.contains(phrase))
+        {
+            continue;
+        }
+        if [
+            "见附件",
+            "查收附件",
+            "附上",
+            "随信附",
+            "附件中",
+            "附件里",
+            "附件为",
+            "附件是",
+            "随附",
+            "请看附件",
+            "附件请查收",
+        ]
+        .iter()
+        .any(|phrase| line.contains(phrase))
+            || line
+                .split(|ch: char| !ch.is_ascii_alphabetic())
+                .any(|word| {
+                    matches!(
+                        word,
+                        "attached" | "attachment" | "attachments" | "attaching" | "enclosed"
+                    )
+                })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxmail_proto::{
+        AccountId, AttachmentContent, ComposeId, Correspondent, MessageId, NewAttachment,
+    };
+
+    #[test]
+    fn file_promises_ignore_quotes_signatures_and_negation() {
+        for text in [
+            "详见附件。",
+            "随信附上行程单",
+            "I've ATTACHED my CV.",
+            "See the attachments.",
+        ] {
+            assert!(mentions_file(text));
+        }
+        for text in [
+            "There is no attachment.",
+            "这次没有附件。",
+            "Reattached",
+            "谢谢\n > 见附件",
+            "Regards\n-- \nAttached",
+        ] {
+            assert!(!mentions_file(text));
+        }
+    }
+
+    #[test]
+    fn checks_only_exposed_addresses_and_ordinary_files() {
+        let mut draft = super::super::new_draft(ComposeId(1), AccountId::new(7));
+        draft.subject = "Plans".to_owned();
+        draft.bcc = (0..20)
+            .map(|n| Correspondent {
+                address: format!("member{n}@example.org"),
+                name: None,
+            })
+            .collect();
+        assert!(Review::for_message(&draft, "", None).is_empty());
+        draft.to = draft.bcc.split_off(10);
+        draft.attachments.push(NewAttachment {
+            name: "logo.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            content_id: Some("logo".to_owned()),
+            content: AttachmentContent::Bytes(fluxmail_proto::Bytes(Vec::new())),
+        });
+        let review = Review::for_message(&draft, "见附件", None);
+        assert_eq!(review.exposed, Some(10));
+        assert!(review.missing_file);
+        draft.attachments.first_mut().unwrap().content_id = None;
+        assert!(!Review::for_message(&draft, "见附件", None).missing_file);
+    }
+
+    #[test]
+    fn checks_the_sending_account_and_only_exact_suspicious_domains() {
+        let mut draft = super::super::new_draft(ComposeId(2), AccountId::new(3));
+        draft.reply_of = Some(MessageId::new(8));
+        let original = draft.clone();
+        draft.account = AccountId::new(5);
+        let review = Review::for_message(&draft, "", Some(&original));
+        assert!(review.other_account && review.empty_subject);
+        assert!(suspect_domain("foo@gmial.com.example").is_none());
+        assert_eq!(suspect_domain("foo@GMIAL.COM").unwrap().1, "gmail.com");
+    }
+}

@@ -9,6 +9,7 @@ mod files;
 mod key_lookup;
 mod merge;
 mod options;
+mod preflight;
 mod recipients;
 mod security;
 mod templates;
@@ -1321,7 +1322,7 @@ impl ComposeFields {
         quote: Option<&Draft>,
         mode: EditorMode,
         action: Action,
-    ) -> Result<Draft, Issue> {
+    ) -> Result<(Draft, preflight::Review), Issue> {
         let RecipientLists { to, cc, bcc } = self.recipients().for_draft(quote)?;
         if action.sends() && to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(Issue::NoRecipient);
@@ -1349,8 +1350,13 @@ impl ComposeFields {
             .with_untracked(|files| files.iter().map(|f| f.attachment.clone()).collect());
 
         let (entered_html, entered_text) = self.entered_body(mode);
+        let review = if action.sends() {
+            preflight::Review::for_message(&draft, &entered_text, quote)
+        } else {
+            preflight::Review::default()
+        };
         apply_body_to_draft(&mut draft, &entered_text, &entered_html);
-        Ok(draft)
+        Ok((draft, review))
     }
 
     fn entered_body(&self, mode: EditorMode) -> (String, String) {
@@ -1603,7 +1609,7 @@ fn compose_editor_body(
             return;
         }
         let mode = editor_mode.get_untracked();
-        let mut draft = match quote.with_untracked(|quote| {
+        let (mut draft, review) = match quote.with_untracked(|quote| {
             fields_for_submit.build_draft(compose, quote.as_deref(), mode, action)
         }) {
             Ok(draft) => draft,
@@ -1628,6 +1634,10 @@ fn compose_editor_body(
         } else {
             None
         };
+        let review_keys = draft
+            .protection
+            .filter(|_| !review.is_empty())
+            .map(|option| (security.snapshot(), option));
         let protection = fields_for_submit.protection;
         let sender = fields_for_submit.sender.get_untracked();
         let leases = fields_for_submit.attachments.with_untracked(|files| {
@@ -1751,6 +1761,28 @@ fn compose_editor_body(
                     stop(Issue::SenderMissing);
                     return;
                 }
+            }
+            if let Some((keys, option)) = review_keys {
+                wait_for(Wait::Keys);
+                let blocked = keys.blocker(option).await;
+                if called_off.get() {
+                    return;
+                }
+                if let Some(reason) = blocked {
+                    stop(Issue::Protection(reason.into()));
+                    return;
+                }
+            }
+            if !review.is_empty() {
+                waiting.try_set(None);
+                if !review.confirm(store, &sender, action).await {
+                    end_submission();
+                    return;
+                }
+            }
+            if past() {
+                stop(Issue::SchedulePast);
+                return;
             }
             // One still being saved would arrive after the message is gone.
             wait_for(Wait::Draft);
