@@ -1,6 +1,6 @@
 //! Explicit selection and revalidation for batch operations.
 
-use super::{Center, Filter, Section, export, model};
+use super::{Center, Filter, Kind, Section, export, model};
 use crate::{
     mail_security::format_file_size,
     pages::mail_list::batch::{self as operations, Action},
@@ -95,14 +95,29 @@ pub(super) fn run(state: Center) {
                 state.finish(update_tasks(state, rows, filter).await);
             });
         }
-        Section::Expenses => state.store.run_operation(async move {
-            let result = export::expenses(state.store, &rows).await;
-            if matches!(result, Ok(true)) && state.owner.is_live() {
-                state.summary.set(export::success(rows.len()));
-            }
-            state.finish(result);
-        }),
+        Section::Expenses => export_rows(state, Kind::Expense, rows),
     }
+}
+
+pub(super) fn export_tasks(state: Center) {
+    if state.busy.get_untracked() || state.section.get_untracked() != Section::Tasks {
+        return;
+    }
+    let rows = untracked(|| state.selected());
+    if !rows.is_empty() {
+        state.start();
+        export_rows(state, Kind::Task, rows);
+    }
+}
+
+fn export_rows(state: Center, kind: Kind, rows: Vec<OrganizerItem>) {
+    state.store.run_operation(async move {
+        let result = export::selected(state.store, kind, &rows).await;
+        if matches!(result, Ok(true)) && state.owner.is_live() {
+            state.summary.set(export::success(kind, rows.len()));
+        }
+        state.finish(result);
+    });
 }
 
 fn apply(state: Center, rows: Vec<OrganizerItem>, action: Action) {

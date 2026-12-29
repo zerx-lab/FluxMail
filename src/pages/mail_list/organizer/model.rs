@@ -241,7 +241,9 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
             if let Some(until) = m.snoozed_until {
                 parts.push(nsh_core::t!(
                     "organizer.snoozed",
-                    date = ui::day_time(until)
+                    date = ui::short_message_date(until)
+                        .unwrap_or_default()
+                        .to_string()
                 ));
             }
             if m.set_aside {
@@ -251,7 +253,7 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
                 if let Some(at) = t.remind_at {
                     parts.push(nsh_core::t!(
                         "organizer.task.alarm_at",
-                        time = ui::day_time(at)
+                        time = ui::short_message_date(at).unwrap_or_default().to_string()
                     ));
                 }
                 parts.push(t.note.clone());

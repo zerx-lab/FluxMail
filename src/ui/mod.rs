@@ -136,8 +136,8 @@ pub(crate) use composer::{
 };
 pub(crate) use date::{
     brief_range, brief_time, clock_time, day_time, full_date, local_zone, message_date,
-    minute_of_day, now, now_seconds, relative_day, reminder_due, snooze_later_today,
-    snooze_next_week, snooze_tomorrow_morning, wall_time,
+    minute_of_day, now, now_seconds, relative_day, reminder_due, short_message_date,
+    snooze_later_today, snooze_next_week, snooze_tomorrow_morning, wall_time,
 };
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{

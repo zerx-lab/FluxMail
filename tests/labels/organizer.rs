@@ -387,7 +387,7 @@ fn removing_an_account_names_only_its_private_records_and_cancel_preserves_them(
 }
 
 fn seed_receipt(dir: &Path) {
-    use fluxmail_proto::{Expense, ExpenseStatus, MessageRecord};
+    use fluxmail_proto::{Expense, ExpenseStatus, MailTask, MessageRecord, TaskStatus};
     let mut db = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
     let who = account(&mut db, "ada@example.org", false);
     let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
@@ -403,7 +403,12 @@ fn seed_receipt(dir: &Path) {
         db.set_message_record(
             id.id,
             &MessageRecord {
-                task: None,
+                task: Some(MailTask {
+                    status: TaskStatus::Waiting,
+                    due: Some(1_900_000_000),
+                    remind_at: Some(1_899_990_000),
+                    note: "=Check the booking".to_owned(),
+                }),
                 expense: Some(Expense {
                     status: ExpenseStatus::Pending,
                     hundredths: Some(2250),
@@ -425,9 +430,12 @@ fn month_and_totals_are_scoped_to_the_selection_and_repeated_numbers_prompt_befo
     app.wait_for(INBOX).unwrap();
     app.press(OPEN).unwrap();
     app.press("role:button[Receipts]").unwrap();
-    app.wait_for("label:Select Hotel receipt").unwrap();
-    app.press("label:Select Hotel receipt").unwrap();
-    app.press("label:Select Train receipt").unwrap();
+    app.wait_for("id:organizer-rows >> label:Select Hotel receipt")
+        .unwrap();
+    app.press("id:organizer-rows >> label:Select Hotel receipt")
+        .unwrap();
+    app.press("id:organizer-rows >> label:Select Train receipt")
+        .unwrap();
     app.wait_for("text:/Repeated numbers: 1 included in totals/")
         .unwrap();
     app.wait_for("text:/USD 45.00/").unwrap();
@@ -445,10 +453,12 @@ fn month_and_totals_are_scoped_to_the_selection_and_repeated_numbers_prompt_befo
         .unwrap();
     app.press("label:Filter by message month").unwrap();
     app.press("text:January 2027").unwrap();
-    app.wait_for_gone("label:Select Train receipt", GONE)
+    app.wait_for_gone("id:organizer-rows >> label:Select Train receipt", GONE)
         .unwrap();
-    app.wait_for("label:Select Hotel receipt").unwrap();
-    app.press("label:Select Hotel receipt").unwrap();
+    app.wait_for("id:organizer-rows >> label:Select Hotel receipt")
+        .unwrap();
+    app.press("id:organizer-rows >> label:Select Hotel receipt")
+        .unwrap();
     app.press("label:Update selected receipt status").unwrap();
     app.press("role:menuitem[Submitted]").unwrap();
     app.wait_until("review update", GONE, |s| s.dialogs().len() == 2)
@@ -476,7 +486,7 @@ fn phone_receipt_copy_asks_before_sharing_and_fits_the_screen() {
     app.wait_for("label:Search mail").unwrap();
     app.press(OPEN).unwrap();
     app.press("role:button[Receipts]").unwrap();
-    let select = "label:Select Hotel receipt";
+    let select = "id:organizer-rows >> label:Select Hotel receipt";
     let copy = "role:button[Copy CSV…]";
     app.wait_for(select).unwrap();
     app.press(select).unwrap();
@@ -514,4 +524,93 @@ fn phone_receipt_copy_asks_before_sharing_and_fits_the_screen() {
     let csv = app.screen().clipboard().unwrap();
     assert!(csv.contains("Hotel receipt") && csv.contains("TX-12"));
     assert!(!csv.contains("Train receipt"));
+    assert!(!csv.contains("Check the booking"));
+}
+
+#[test]
+fn export_selected_follow_ups_with_times_without_expenses_or_status_changes() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    let select = "id:organizer-rows >> label:Select Hotel receipt";
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    let path = dir.path().join("tasks.csv");
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    let export = "role:button[Export CSV…]";
+    app.wait_until("follow-up page ready", GONE, |screen| {
+        screen.enabled(export) == Ok(true)
+    })
+    .unwrap();
+    app.press(export).unwrap();
+    app.wait_for("Follow-ups exported: 1.").unwrap();
+    let content = std::fs::read_to_string(path).unwrap();
+    let mut table = csv::Reader::from_reader(content.as_bytes());
+    assert_eq!(table.headers().unwrap().get(5), Some("Due at"));
+    let mut records = table.records();
+    let row = records.next().unwrap().unwrap();
+    assert!(records.next().is_none());
+    assert_eq!(row.get(3), Some("Hotel receipt"));
+    assert_eq!(row.get(4), Some("Waiting for reply"));
+    for (column, seconds) in [(5, 1_900_000_000), (6, 1_899_990_000)] {
+        let at = row.get(column).unwrap().parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(at.as_second(), seconds);
+    }
+    assert_eq!(row.get(9), Some("'=Check the booking"));
+    assert!(!content.contains("TX-12") && !content.contains("Trip"));
+    app.wait_for(select).unwrap();
+    app.wait_for("id:organizer-rows >> label:Select Train receipt")
+        .unwrap();
+}
+
+#[test]
+fn phone_follow_up_copy_warns_before_exposing_private_notes() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    let select = "id:organizer-rows >> label:Select Train receipt";
+    let copy = "role:button[Copy CSV…]";
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    app.wait_until("follow-up page ready", GONE, |screen| {
+        screen.enabled(copy) == Ok(true)
+    })
+    .unwrap();
+    for target in [select, copy, "role:button[Mark complete]"] {
+        let layout = app.screen().layout(target).unwrap().unwrap();
+        assert!(
+            !layout.hidden && !layout.clipped,
+            "clipped {target} {:?} within {:?}",
+            layout.bounds,
+            app.screen().layout(ROWS).unwrap().unwrap().bounds
+        );
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+    }
+    app.answer_dialogs_myself();
+    app.press(copy).unwrap();
+    app.wait_until("clipboard warning", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
+    let question = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    assert!(question.contains("follow-up status") && question.contains("Other apps may read"));
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+    app.press(copy).unwrap();
+    app.wait_until("copy follow-ups", GONE, |s| s.dialogs().len() == 2)
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Copy CSV".to_owned()))
+        .unwrap();
+    app.wait_for("Follow-ups copied: 1.").unwrap();
+    let csv = app.screen().clipboard().unwrap();
+    assert!(csv.contains("Train receipt") && csv.contains("'=Check the booking"));
+    assert!(!csv.contains("Hotel receipt") && !csv.contains("TX-12"));
 }

@@ -1,10 +1,10 @@
-//! Receipt register for a spreadsheet. The only data written are the
+//! Follow-ups and receipts for a spreadsheet. The only data written are the
 //! selected rows. User-supplied cells and mail headers are untrusted text.
 
 use fluxmail_proto::OrganizerItem;
 use nsh_core::{element::blocking, prelude::*};
 
-use super::{model, receipts};
+use super::{Kind, model, receipts};
 use crate::{
     pages::records,
     store::{Message, Store, write_private},
@@ -29,39 +29,71 @@ fn cell(value: String) -> String {
     }
 }
 
-fn table(store: Store, rows: &[OrganizerItem]) -> Result<Vec<u8>, Message> {
+// Keep the offset for reminders crossing a time-zone or daylight-saving
+// boundary when the spreadsheet is opened on a different device.
+fn date_time(at: Option<i64>) -> String {
+    at.and_then(|v| jiff::Timestamp::from_second(v).ok())
+        .map(|stamp| {
+            stamp
+                .to_zoned_datetime(ui::local_zone())
+                .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn table(store: Store, kind: Kind, rows: &[OrganizerItem]) -> Result<Vec<u8>, Message> {
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
         .from_writer(vec![0xef, 0xbb, 0xbf]);
     let failed = |error: csv::Error| Message::Internal(error.to_string());
+    let fields = match kind {
+        Kind::Expense => [
+            "mail.advanced.filename",
+            "organizer.expense.number",
+            "organizer.expense.currency",
+            "organizer.expense.amount",
+            "organizer.status",
+            "organizer.note",
+        ],
+        Kind::Task => [
+            "organizer.status",
+            "organizer.csv.due",
+            "organizer.task.alarm",
+            "organizer.csv.snoozed",
+            "organizer.aside",
+            "organizer.note",
+        ],
+    };
+    let common = [
+        "organizer.csv.date",
+        "mail.smart.account",
+        "mail.smart.from",
+        "mail.smart.subject",
+    ];
     writer
         .write_record(
-            [
-                "organizer.csv.date",
-                "mail.smart.account",
-                "mail.smart.from",
-                "mail.smart.subject",
-                "mail.advanced.filename",
-                "organizer.expense.number",
-                "organizer.expense.currency",
-                "organizer.expense.amount",
-                "organizer.status",
-                "organizer.note",
-            ]
-            .map(|key| nsh_core::t!(key)),
+            common
+                .into_iter()
+                .chain(fields)
+                .map(|key| nsh_core::t!(key)),
         )
         .map_err(failed)?;
     for row in rows {
         let m = &row.message;
-        let data = row.record.expense.as_ref();
-        let status = data.map_or("organizer.review", |e| records::expense_label(e.status));
-        writer
-            .write_record(
+        let common = [
+            records::date_text(m.date),
+            store.folder_account_address(m.account),
+            model::sender(row),
+            m.subject.clone(),
+        ];
+        // A single message can have both records. Don't disclose the other
+        // record's note or financial details when exporting a selection.
+        let fields = match kind {
+            Kind::Expense => {
+                let data = row.record.expense.as_ref();
+                let status = data.map_or("organizer.review", |e| records::expense_label(e.status));
                 [
-                    records::date_text(m.date),
-                    store.folder_account_address(m.account),
-                    model::sender(row),
-                    m.subject.clone(),
                     row.file.clone().unwrap_or_default(),
                     data.map(|e| e.number.clone()).unwrap_or_default(),
                     data.map(|e| e.currency.clone()).unwrap_or_default(),
@@ -71,8 +103,26 @@ fn table(store: Store, rows: &[OrganizerItem]) -> Result<Vec<u8>, Message> {
                     nsh_core::t!(status),
                     data.map(|e| e.note.clone()).unwrap_or_default(),
                 ]
-                .map(cell),
-            )
+            }
+            Kind::Task => {
+                let task = row.record.task.as_ref();
+                let (status, due) = model::task(row);
+                [
+                    nsh_core::t!(records::task_label(status)),
+                    date_time(due),
+                    date_time(task.and_then(|t| t.remind_at)),
+                    date_time(m.snoozed_until),
+                    if m.set_aside {
+                        nsh_core::t!("organizer.aside")
+                    } else {
+                        String::new()
+                    },
+                    task.map(|t| t.note.clone()).unwrap_or_default(),
+                ]
+            }
+        };
+        writer
+            .write_record(common.into_iter().chain(fields).map(cell))
             .map_err(failed)?;
     }
     writer
@@ -88,36 +138,54 @@ pub(super) fn label() -> &'static str {
     }
 }
 
-pub(super) fn success(count: usize) -> String {
-    if is_desktop() {
-        nsh_core::t!("organizer.export.done", count = count)
-    } else {
-        nsh_core::t!("organizer.copy_done", count = count)
-    }
+pub(super) fn success(kind: Kind, count: usize) -> String {
+    let key = match (kind, is_desktop()) {
+        (Kind::Task, true) => "organizer.task.exported",
+        (Kind::Task, false) => "organizer.task.copied",
+        (Kind::Expense, true) => "organizer.export.done",
+        (Kind::Expense, false) => "organizer.copy_done",
+    };
+    nsh_core::t!(key, count = count)
 }
 
-pub(super) async fn expenses(store: Store, rows: &[OrganizerItem]) -> Result<bool, Message> {
-    let review = receipts::Review::of(rows);
+pub(super) async fn selected(
+    store: Store,
+    kind: Kind,
+    rows: &[OrganizerItem],
+) -> Result<bool, Message> {
+    let review = (kind == Kind::Expense).then(|| receipts::Review::of(rows));
     if !is_desktop() {
-        let title = nsh_core::t!("organizer.copy_title", count = rows.len());
-        let detail = format!(
-            "{}\n\n{}",
-            review.text(),
-            nsh_core::t!("organizer.copy_hint")
-        );
+        let (title, detail, failed) = if let Some(review) = review {
+            (
+                nsh_core::t!("organizer.copy_title", count = rows.len()),
+                format!(
+                    "{}\n\n{}",
+                    review.text(),
+                    nsh_core::t!("organizer.copy_hint")
+                ),
+                "organizer.copy_failed",
+            )
+        } else {
+            (
+                nsh_core::t!("organizer.task.copy_title", count = rows.len()),
+                nsh_core::t!("organizer.task.copy_hint"),
+                "organizer.task.copy_failed",
+            )
+        };
         if !ui::confirm_text(title, detail, "organizer.copy_confirm").await? {
             return Ok(false);
         }
-        let data = String::from_utf8(table(store, rows)?)
+        let data = String::from_utf8(table(store, kind, rows)?)
             .map_err(|error| Message::Internal(error.to_string()))?;
         if set_clipboard_text(data.trim_start_matches('\u{feff}').to_owned()).await
             == ClipboardWrite::Failed
         {
-            return Err(Message::Label("organizer.copy_failed"));
+            return Err(Message::Label(failed));
         }
         return Ok(true);
     }
-    if review.repeated()
+    if let Some(review) = review
+        && review.repeated()
         && !ui::confirm_text(
             nsh_core::t!("organizer.duplicate.title"),
             review.text(),
@@ -127,10 +195,13 @@ pub(super) async fn expenses(store: Store, rows: &[OrganizerItem]) -> Result<boo
     {
         return Ok(false);
     }
-    let data = table(store, rows)?;
+    let data = table(store, kind, rows)?;
     let path = file_dialog()
         .title(nsh_core::t!("organizer.export"))
-        .file_name("expenses.csv")
+        .file_name(match kind {
+            Kind::Expense => "expenses.csv",
+            Kind::Task => "follow-ups.csv",
+        })
         .save_file()
         .await
         .map_err(Message::Unavailable)?;

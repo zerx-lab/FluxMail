@@ -258,6 +258,12 @@ fn panel(state: Center) -> impl IntoElement {
         },
     );
     let disabled = move || busy.get() || reader.loading() || reader.error().is_some();
+    // Keep the list mounted across a refresh. Rebuilding it on every
+    // indexing update can steal a press, focus or the scroll position
+    // even when the message ids are unchanged.
+    let has_rows = computed(move || {
+        reader.error().is_none() && !state.page.with(|page| page.items.is_empty())
+    });
     let previous = move || {
         if disabled() {
             return;
@@ -325,8 +331,8 @@ fn panel(state: Center) -> impl IntoElement {
                 .child(when(
                     move || {
                         state.group.with(Option::is_none)
-                            && !(state.section.get() == Section::Expenses
-                                && !state.chosen.with(HashSet::is_empty))
+                            && (state.chosen.with(HashSet::is_empty)
+                                || (!ui::is_cramped() && state.section.get() != Section::Expenses))
                     },
                     move || ui::caption(move || nsh_core::t!(state.section.get().hint())),
                 ))
@@ -379,7 +385,11 @@ fn panel(state: Center) -> impl IntoElement {
                         ),
                 ),
         )
+        .child(when(move || has_rows.get(), move || rows(state)))
         .child(dynamic(move || {
+            if has_rows.get() {
+                return None;
+            }
             if let Some(error) = reader.error() {
                 return Some(
                     view()
@@ -394,20 +404,17 @@ fn panel(state: Center) -> impl IntoElement {
                         .into_element(),
                 );
             }
-            if state.page.with(|p| p.items.is_empty()) {
-                return Some(if reader.loading() {
-                    ui::loading_state("mail.loading").into_element()
-                } else {
-                    view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .justify_center()
-                        .px_5()
-                        .child(ui::note(tr("organizer.empty")))
-                        .into_element()
-                });
-            }
-            Some(untracked(|| rows(state).into_element()))
+            Some(if reader.loading() {
+                ui::loading_state("mail.loading").into_element()
+            } else {
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .justify_center()
+                    .px_5()
+                    .child(ui::note(tr("organizer.empty")))
+                    .into_element()
+            })
         }))
         .child(dynamic(move || {
             state.issue.get().map(|issue| {
@@ -749,9 +756,21 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
         .gap_1()
         .child(select)
         .child(ui::caption(move || {
-            nsh_core::t!("organizer.selected", count = count())
+            if ui::is_cramped() {
+                nsh_core::t!("organizer.selected_short", count = count())
+            } else {
+                nsh_core::t!("organizer.selected", count = count())
+            }
         }))
         .child(view().flex_1())
+        .child(when(
+            move || state.section.get() == Section::Tasks && count() > 0,
+            move || {
+                ui::sized_button(Variant::Outline, ButtonSize::Sm, tr(export::label()))
+                    .disabled(disabled)
+                    .on_press(move || actions::export_tasks(state))
+            },
+        ))
         .child(when(
             move || state.section.get() == Section::Expenses && count() > 0,
             move || receipts::status_menu(state, disabled),
