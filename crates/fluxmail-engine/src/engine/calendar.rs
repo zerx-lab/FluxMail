@@ -7,10 +7,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fluxmail_proto::{
-    AccountId, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
-    CalendarKind, CalendarOccurrence, Event, EventOverride, EventStatus, EventTime, EventZone,
-    Invitation, InvitationMethod, InvitationResponse, KeywordHue, MessageId, Participant,
-    ParticipationStatus,
+    AccountId, CALENDAR_UNDO_SECONDS, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId,
+    CalendarId, CalendarKind, CalendarOccurrence, Event, EventOverride, EventStatus, EventTime,
+    EventZone, Invitation, InvitationMethod, InvitationResponse, KeywordHue, MessageId,
+    Participant, ParticipationStatus,
 };
 use jiff::tz::TimeZone;
 
@@ -27,6 +27,26 @@ static UID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_NAME_CHARS: usize = 200;
 /// The longest reminder before an event that is kept: four weeks.
 const MAX_REMINDER_MINUTES: u32 = 4 * 7 * 24 * 60;
+
+/// Kept in memory only, for the most recent deletion of a local event.
+pub(crate) struct CalendarDeletion {
+    at: i64,
+    event: CalendarEvent,
+}
+
+/// Called both by the timer and by Undo, so a delayed timer or a backwards
+/// clock adjustment cannot make an expired snapshot usable.
+fn undo_deadline(storage: &mut Locked<'_>, now: i64) -> Option<i64> {
+    let slot = storage.calendar_undo();
+    let at = slot.as_ref()?.at;
+    let until = at.saturating_add(i64::from(CALENDAR_UNDO_SECONDS));
+    if (at..until).contains(&now) {
+        Some(until)
+    } else {
+        *slot = None;
+        None
+    }
+}
 
 fn invalid(message: &str) -> Error {
     Error::InvalidCalendar(message.to_owned())
@@ -140,6 +160,10 @@ impl Engine {
             return Err(invalid("the last local calendar cannot be removed"));
         }
         storage.delete_calendar(id)?;
+        // A replacement calendar can have the same numeric id.
+        storage
+            .calendar_undo()
+            .take_if(|old| old.event.calendar == id);
         storage.publish(Event::CalendarsChanged);
         storage.publish(Event::CalendarEventsChanged);
         Ok(())
@@ -363,12 +387,70 @@ impl Engine {
                 }
             }
             None => {
-                storage.delete_calendar_event(id)?;
+                if !storage.delete_calendar_event(id)? {
+                    return Err(Error::CalendarEventNotFound(id));
+                }
+                if calendar.kind == CalendarKind::Local {
+                    *storage.calendar_undo() = Some(Box::new(CalendarDeletion {
+                        at: self.shared.clock.now(),
+                        event,
+                    }));
+                }
             }
         }
         storage.publish(Event::CalendarEventsChanged);
         drop(storage);
         self.shared.wake_snooze_timer();
+        Ok(())
+    }
+
+    pub(super) fn undo_calendar_deletion(
+        &self,
+        calendar: CalendarId,
+        id: CalendarEventId,
+        uid: &str,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        undo_deadline(&mut storage, self.shared.clock.now()).ok_or(Error::CalendarChanged)?;
+        let deleted = storage
+            .calendar_undo()
+            .take_if(|old| {
+                old.event.id == id && old.event.calendar == calendar && old.event.uid == uid
+            })
+            .ok_or(Error::CalendarChanged)?;
+        if !storage
+            .calendars()?
+            .iter()
+            .any(|c| c.id == calendar && c.kind == CalendarKind::Local && !c.read_only)
+            || storage.calendar_event_by_uid(calendar, uid)?.is_some()
+        {
+            return Err(Error::CalendarChanged);
+        }
+        let mut event = deleted.event;
+        // A message (or its entire account) can disappear during the Undo
+        // window. The normal permanent-delete trigger cannot see a snapshot.
+        let ids = event
+            .message
+            .into_iter()
+            .chain(event.overrides.iter().filter_map(|change| change.message))
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            let live = storage
+                .summaries(&ids)?
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<HashSet<_>>();
+            event.message = event.message.filter(|id| live.contains(id));
+            for change in &mut event.overrides {
+                change.message = change.message.filter(|id| live.contains(id));
+            }
+        }
+        // The previous row id may now belong to an unrelated event. Insert
+        // with the original UID, organizer, status and creation timestamps.
+        event.id = CalendarEventId::new(0);
+        storage.insert_calendar_event(&event)?;
+        storage.publish(Event::CalendarEventsChanged);
+        storage.wake_snooze();
         Ok(())
     }
 }
@@ -992,7 +1074,7 @@ pub(crate) fn check_reminders(
     let from = now.saturating_sub(2 * 86_400);
     let calendars = storage.calendars()?;
     let events = storage.calendar_events(from, window_end)?;
-    let mut next: Option<i64> = None;
+    let mut next = undo_deadline(storage, now);
     let mut fired = shared
         .calendar_reminders
         .lock()
@@ -1085,6 +1167,7 @@ pub(crate) fn check_reminders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod deletion;
     mod files;
     use crate::Clock;
     use crate::testing::{Fixture, manual_sync};

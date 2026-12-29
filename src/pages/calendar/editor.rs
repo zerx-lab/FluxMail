@@ -449,11 +449,10 @@ fn carried_start(
     model::days_later(start, days, zone)
 }
 
-/// What brings `event` back as it was, over the one it is now, or, once it
-/// is deleted, as a new one.
-pub(super) fn restored(event: &CalendarEvent, deleted: bool) -> CalendarEventDraft {
+/// Returns a move or a change to one occurrence to its previous state.
+pub(super) fn restored(event: &CalendarEvent) -> CalendarEventDraft {
     CalendarEventDraft {
-        id: (!deleted).then_some(event.id),
+        id: Some(event.id),
         recurrence_id: None,
         calendar: event.calendar,
         summary: event.summary.clone(),

@@ -2532,6 +2532,14 @@ fn calendar_file_preview_can_be_cancelled_and_a_second_import_keeps_the_original
             .unwrap();
     }
     app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for("role:button[Delete]").unwrap();
+    app.press("role:button[Delete]").unwrap();
+    app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
+    app.wait_for(UNDO).unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for(REVIEW).unwrap();
+    // Undo keeps the original UID, so importing the same file still skips it.
     import(&mut app);
     app.wait_for("No events added. 1 already present, 0 invalid or unsupported.")
         .unwrap();

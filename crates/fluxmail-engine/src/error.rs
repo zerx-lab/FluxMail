@@ -226,7 +226,7 @@ pub enum Error {
     InvalidRecord(String),
     #[error("the local message record changed while it was being edited")]
     RecordChanged,
-    #[error("the destination calendar changed after preview")]
+    #[error("the destination calendar changed")]
     CalendarChanged,
     /// A keyserver or key publication that cannot be done as given.
     #[error("{0}")]

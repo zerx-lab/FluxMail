@@ -20,6 +20,7 @@ use fluxmail_proto::{
 
 use crate::category::classify;
 use crate::driver::{Job, Reply, Request};
+use crate::engine::calendar::CalendarDeletion;
 use crate::engine::snooze::{self, Tick};
 use crate::idle::IdleStop;
 use crate::{
@@ -29,6 +30,9 @@ use crate::{
 
 struct StorageState {
     store: Box<dyn Storage>,
+    /// At most one Undo offer. The same lock serializes deletion, expiry,
+    /// import and restoration of this event.
+    calendar_undo: Option<Box<CalendarDeletion>>,
     /// Last observed source revision, initialized on first mutable access.
     attachment_revision: Option<u64>,
 }
@@ -402,6 +406,7 @@ impl Shared {
             withheld: Mutex::new(withheld),
             storage: Mutex::new(StorageState {
                 store: services.storage,
+                calendar_undo: None,
                 attachment_revision: None,
             }),
             subscribers: Mutex::new(Vec::new()),
@@ -845,6 +850,10 @@ pub(crate) struct Locked<'a> {
 }
 
 impl Locked<'_> {
+    pub(crate) fn calendar_undo(&mut self) -> &mut Option<Box<CalendarDeletion>> {
+        &mut self.storage.calendar_undo
+    }
+
     /// Announce the committed write even if pruning fails or the caller
     /// abandons its reply. The same lock covers eviction across all accounts.
     pub(crate) fn cache_part(

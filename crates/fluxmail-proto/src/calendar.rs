@@ -423,3 +423,6 @@ pub struct CalendarImport {
 
 /// Keep the in-process iCalendar preview and transfer bounded.
 pub const MAX_CALENDAR_BYTES: usize = 8 * 1024 * 1024;
+
+/// The local deletion snapshot lives at most as long as the Undo notice.
+pub const CALENDAR_UNDO_SECONDS: u32 = 8;

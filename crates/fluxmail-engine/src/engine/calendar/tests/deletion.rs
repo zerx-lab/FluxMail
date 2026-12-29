@@ -1,0 +1,166 @@
+use super::*;
+use crate::{NewMessage, Storage};
+use fluxmail_proto::{CalendarImport, MailboxRole};
+
+fn imported(engine: &Engine, calendar: CalendarId, title: &str) -> CalendarEvent {
+    let data = format!(
+        "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:weekly@example.org\nSUMMARY:{title}\n\
+         DTSTART:20260301T090000Z\nRRULE:FREQ=WEEKLY;COUNT=3\nSTATUS:TENTATIVE\n\
+         ORGANIZER:mailto:planner@example.org\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:weekly@example.org\nRECURRENCE-ID:20260308T090000Z\n\
+         SUMMARY:Moved\nDTSTART:20260308T110000Z\nEND:VEVENT\nEND:VCALENDAR\n"
+    );
+    let add = CalendarImport {
+        add: 1,
+        ..CalendarImport::default()
+    };
+    engine
+        .calendar_import(calendar, data.as_bytes(), Some(add))
+        .unwrap();
+    find(engine, calendar)
+}
+
+fn find(engine: &Engine, calendar: CalendarId) -> CalendarEvent {
+    engine
+        .shared
+        .lock()
+        .unwrap()
+        .calendar_event_by_uid(calendar, "weekly@example.org")
+        .unwrap()
+        .unwrap()
+}
+
+fn delete(engine: &Engine, event: &CalendarEvent) -> Command {
+    engine
+        .execute(Command::DeleteCalendarEvent {
+            id: event.id,
+            recurrence_id: None,
+        })
+        .unwrap();
+    Command::UndoCalendarDeletion {
+        calendar: event.calendar,
+        id: event.id,
+        uid: event.uid.clone(),
+    }
+}
+
+#[test]
+fn undo_restores_the_imported_series_once_with_its_uid_and_organizer() {
+    let (fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let mut event = imported(&engine, calendar, "Weekly");
+    assert!(event.organizer.is_some());
+    assert_eq!(event.status, EventStatus::Tentative);
+    let data = engine.calendar_export(calendar, None).unwrap();
+    let undo = delete(&engine, &event);
+    fx.clock.set(fx.clock.now() + 3);
+    let events = engine.subscribe();
+    engine.execute(undo.clone()).unwrap();
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, Event::CalendarEventsChanged))
+    );
+    let restored = find(&engine, calendar);
+    event.id = restored.id;
+    assert_eq!(restored, event);
+    let preview = engine.calendar_import(calendar, &data.0, None).unwrap();
+    assert_eq!((preview.add, preview.duplicates), (0, 1));
+    assert!(matches!(engine.execute(undo), Err(Error::CalendarChanged)));
+}
+
+#[test]
+fn undo_never_replaces_a_newer_copy_or_resurrects_a_removed_calendar() {
+    let (mut fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let undo = delete(&engine, &imported(&engine, calendar, "Original"));
+    let replacement = imported(&engine, calendar, "Newer");
+    assert!(matches!(engine.execute(undo), Err(Error::CalendarChanged)));
+    assert_eq!(find(&engine, calendar), replacement);
+
+    let second = fx
+        .storage
+        .insert_calendar(
+            "Temporary",
+            KeywordHue::Blue,
+            CalendarKind::Local,
+            None,
+            true,
+        )
+        .unwrap();
+    let undo = delete(&engine, &imported(&engine, second.id, "A separate copy"));
+    engine.delete_calendar(second.id).unwrap();
+    assert!(engine.shared.lock().unwrap().calendar_undo().is_none());
+    assert!(matches!(engine.execute(undo), Err(Error::CalendarChanged)));
+    assert_eq!(find(&engine, calendar), replacement);
+}
+
+#[test]
+fn undo_expires_with_the_offer_even_when_the_timer_wakes_late() {
+    let (fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let undo = delete(&engine, &imported(&engine, calendar, "Weekly"));
+    let deadline = fx.clock.now() + i64::from(CALENDAR_UNDO_SECONDS);
+    {
+        let mut storage = engine.shared.lock().unwrap();
+        assert_eq!(
+            check_reminders(&engine.shared, &mut storage).unwrap(),
+            Some(deadline)
+        );
+    }
+    fx.clock.set(deadline);
+    assert!(matches!(engine.execute(undo), Err(Error::CalendarChanged)));
+    assert!(engine.shared.lock().unwrap().calendar_undo().is_none());
+
+    let undo = delete(&engine, &imported(&engine, calendar, "Updated"));
+    fx.clock.set(deadline + i64::from(CALENDAR_UNDO_SECONDS));
+    {
+        let mut storage = engine.shared.lock().unwrap();
+        assert_eq!(check_reminders(&engine.shared, &mut storage).unwrap(), None);
+        assert!(storage.calendar_undo().is_none());
+    }
+    assert!(matches!(engine.execute(undo), Err(Error::CalendarChanged)));
+}
+
+#[test]
+fn undo_keeps_live_mail_and_detaches_deleted_mail_and_removed_accounts() {
+    let (mut fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let account = fx.account("ada@example.org");
+    let folder = fx
+        .storage
+        .create_local_mailbox(account.id, vec!["Inbox".to_owned()], MailboxRole::Inbox)
+        .unwrap();
+    let mail = fx
+        .storage
+        .insert_messages(
+            folder.mailbox.id,
+            vec![
+                NewMessage {
+                    uid: 1,
+                    ..NewMessage::default()
+                },
+                NewMessage {
+                    uid: 2,
+                    ..NewMessage::default()
+                },
+            ],
+        )
+        .unwrap();
+    let first = mail.added.first().unwrap().id;
+    let second = mail.added.last().unwrap().id;
+    let mut event = imported(&engine, calendar, "Weekly");
+    event.message = Some(first);
+    event.overrides.first_mut().unwrap().message = Some(second);
+    fx.storage.update_calendar_event(&event).unwrap();
+    let undo = delete(&engine, &event);
+    fx.storage.delete_messages(&[second]).unwrap();
+    engine.execute(undo).unwrap();
+    let restored = find(&engine, calendar);
+    assert_eq!(restored.message, Some(first));
+    assert_eq!(restored.overrides.first().unwrap().message, None);
+
+    let undo = delete(&engine, &restored);
+    fx.storage.delete_account(account.id).unwrap();
+    engine.execute(undo).unwrap();
+    assert_eq!(find(&engine, calendar).message, None);
+}

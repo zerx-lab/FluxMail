@@ -2,11 +2,13 @@
 //! deleting one, answering an invitation. Moves and deletions happen at once
 //! and offer to take themselves back.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use fluxmail_proto::{
-    CalendarEvent, CalendarOccurrence, InvitationResponse, MessageId, ParticipationStatus,
+    CALENDAR_UNDO_SECONDS, CalendarEvent, CalendarOccurrence, InvitationResponse, MessageId,
+    ParticipationStatus,
 };
+use nsh_core::prelude::timer;
 
 use super::{
     Planner,
@@ -232,16 +234,32 @@ async fn discard_agreed(store: Store, occurrence: &CalendarOccurrence) -> Result
 fn offer_back(planner: Planner, text: String, event: CalendarEvent, gone: bool) {
     let store = planner.store;
     let id = event.id;
+    let calendar = event.calendar;
+    let draft = (!gone).then(|| editor::restored(&event));
+    let uid = event.uid;
     let notifications = store.notifications();
     notifications.offer_undo(text, move || {
-        let draft = editor::restored(&event, gone);
+        let draft = draft.clone();
+        let uid = uid.clone();
         store.run_operation(async move {
-            if let Err(error) = store.save_calendar_event(draft).await {
+            let saved = match draft {
+                Some(draft) => store.save_calendar_event(draft).await,
+                None => store.undo_calendar_deletion(calendar, id, uid).await,
+            };
+            if let Err(error) = saved {
                 store.report("calendar.save_failed", error);
             }
         });
     });
     let offer = notifications.latest_offer().map(|offer| (id, offer));
+    if gone && let Some((_, key)) = offer {
+        // Hovering or opening a dialog can pause a normal toast. Never
+        // offer to bring an event back once its deletion snapshot expires.
+        store.run_operation(async move {
+            timer(Duration::from_secs(u64::from(CALENDAR_UNDO_SECONDS))).await;
+            notifications.consume_offer(key);
+        });
+    }
     let _ = planner.undoes.try_with(|undoes| *undoes = offer);
 }
 

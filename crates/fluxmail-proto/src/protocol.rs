@@ -1632,6 +1632,13 @@ pub enum Command {
         #[serde(default)]
         recurrence_id: Option<EventTime>,
     },
+    /// Restores the latest whole local event deleted in this engine during
+    /// the short Undo window. A replacement with the same UID wins.
+    UndoCalendarDeletion {
+        calendar: CalendarId,
+        id: CalendarEventId,
+        uid: String,
+    },
     /// Sets the limits of a quota root of an IMAP account (`SETQUOTA`,
     /// RFC 9208): each resource in `limits` gets its limit, and a resource
     /// the list leaves out loses the one it had. A limit on a resource
@@ -4867,6 +4874,11 @@ mod tests {
             Command::DeleteCalendarEvent {
                 id: event.id,
                 recurrence_id: Some(time.clone()),
+            },
+            Command::UndoCalendarDeletion {
+                calendar: calendar.id,
+                id: event.id,
+                uid: event.uid.clone(),
             },
         ] {
             round_trip(&command);

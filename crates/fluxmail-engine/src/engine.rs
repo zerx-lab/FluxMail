@@ -611,6 +611,9 @@ impl Engine {
             Command::DeleteCalendarEvent { id, recurrence_id } => {
                 self.delete_calendar_event(id, recurrence_id)
             }
+            Command::UndoCalendarDeletion { calendar, id, uid } => {
+                self.undo_calendar_deletion(calendar, id, &uid)
+            }
             Command::RemoveDirectory { id } => self.remove_directory(id),
             Command::ImportDiscoveredCertificate {
                 address,

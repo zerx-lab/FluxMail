@@ -74,6 +74,16 @@ impl Store {
             .await
     }
 
+    pub(crate) async fn undo_calendar_deletion(
+        self,
+        calendar: CalendarId,
+        id: CalendarEventId,
+        uid: String,
+    ) -> Result<(), Message> {
+        self.send(Command::UndoCalendarDeletion { calendar, id, uid })
+            .await
+    }
+
     pub(crate) async fn save_calendar(
         self,
         id: Option<CalendarId>,
