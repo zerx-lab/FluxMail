@@ -1,17 +1,18 @@
 //! Organizer pages use narrow rows for counting and ranking. Only the page
 //! that is returned is hydrated into summaries. No MIME body is read.
 
-use fluxmail_engine::StorageError;
+use fluxmail_engine::{RecordSource, StorageError};
 use fluxmail_proto::{
-    AttachmentCache, CleanupFilter, ExpenseFilter, ExpenseStatus, LocalMailCoverage, MessageId,
-    MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView,
-    ReplyReminder, SearchScope, TaskFilter,
+    AccountId, AttachmentCache, CleanupFilter, ExpenseFilter, ExpenseStatus, LocalMailCoverage,
+    MailboxId, MessageId, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
+    OrganizerQuery, OrganizerView, ReplyReminder, SearchScope, TaskFilter, sender_key,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value};
 
 use crate::{
     convert::{decode, encode, role_text},
     db::{column, exec, query, write},
+    entity::message_link,
     marks::key_sql,
     messages::{same_server_message_sql, summaries_in_order},
     views,
@@ -101,6 +102,69 @@ pub(crate) fn record_unsubscribe(
          ON CONFLICT(message_id) DO UPDATE SET requested_at = max(requested_at, excluded.requested_at)",
         vec![at.into(), message.get().into()],
     )? != 0)
+}
+
+pub(crate) fn sources(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    links: Option<&[String]>,
+    limit: u32,
+) -> Result<Vec<RecordSource>, StorageError> {
+    // Start from the sparse records on export and the account/link index
+    // on restore. No mailbox scan, MIME body or per-message round trip.
+    let mut values = vec![message_link::OWN.into(), account.get().into()];
+    let source = if let Some(links) = links {
+        values.push(encode(&links)?.into());
+        "FROM message_links l
+         JOIN messages m ON m.id = l.message_id
+         LEFT JOIN message_records r ON r.message_id = m.id
+         WHERE l.kind = ? AND l.account_id = ?
+           AND l.link IN (SELECT value FROM json_each(?))"
+    } else {
+        "FROM message_records r
+         CROSS JOIN messages m ON m.id = r.message_id
+         JOIN mailboxes b ON b.id = m.mailbox_id
+         LEFT JOIN message_links l ON l.message_id = m.id AND l.kind = ?
+         WHERE b.account_id = ? ORDER BY r.message_id"
+    };
+    values.push(i64::from(limit).into());
+    let sql = format!(
+        "SELECT m.id, m.mailbox_id, l.link, m.sender_address, m.date, m.draft, r.record
+         {source} LIMIT ?"
+    );
+    query(db, &sql, values)?
+        .iter()
+        .map(|row| {
+            Ok(RecordSource {
+                message: MessageId::new(column(row, "id")?),
+                mailbox: MailboxId::new(column(row, "mailbox_id")?),
+                rfc_id: column(row, "link")?,
+                sender: sender_key(
+                    &column::<Option<String>>(row, "sender_address")?.unwrap_or_default(),
+                ),
+                date: column(row, "date")?,
+                draft: column(row, "draft")?,
+                record: read_record(row)?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn add_records(
+    db: &DatabaseConnection,
+    additions: &[(MessageId, MessageRecord)],
+) -> Result<(), StorageError> {
+    write(db, |txn| {
+        for (id, extra) in additions {
+            let combined = record(txn, *id)?
+                .and_then(|previous| previous.with_additions(extra))
+                .ok_or(StorageError::Duplicate)?;
+            if !put(txn, *id, &combined)? {
+                return Err(StorageError::Duplicate);
+            }
+        }
+        Ok(())
+    })
 }
 
 fn size(row: &QueryResult, name: &str) -> Result<u64, StorageError> {

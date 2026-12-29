@@ -1087,6 +1087,22 @@ pub trait Storage: Send {
     /// duplicating sender details. Returns false if the source is gone.
     fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError>;
 
+    /// Fetch only the metadata used to transfer records. Without a filter,
+    /// return the account's recorded messages. With a filter, include mail
+    /// without records if its own RFC Message-ID is in the supplied set.
+    fn record_sources(
+        &self,
+        account: AccountId,
+        links: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<RecordSource>, StorageError>;
+
+    /// Add missing fields atomically. Reject the entire set on collision.
+    fn add_message_records(
+        &mut self,
+        additions: &[(MessageId, fluxmail_proto::MessageRecord)],
+    ) -> Result<(), StorageError>;
+
     fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError>;
 
     /// Every saved search, by name regardless of case (ASCII letters), then
@@ -2193,6 +2209,18 @@ pub struct ThreadLinks {
     /// The server's own conversation id (Gmail's `X-GM-THRID`, JMAP's
     /// `threadId`, Graph's `conversationId`).
     pub server_thread: Option<String>,
+}
+
+/// Minimal cross-device matching data. Never includes raw mail or its subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordSource {
+    pub message: MessageId,
+    pub mailbox: MailboxId,
+    pub rfc_id: Option<String>,
+    pub sender: String,
+    pub date: i64,
+    pub draft: bool,
+    pub record: fluxmail_proto::MessageRecord,
 }
 
 /// A message as listed by its server, to store.

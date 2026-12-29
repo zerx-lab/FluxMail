@@ -569,3 +569,71 @@ fn organizer_search_checks_the_current_record_fields_and_not_the_serialization()
     assert_eq!(count(tasks, "visit"), 1);
     assert_eq!(count(receipts, EVE), 1);
 }
+
+#[test]
+fn organizer_record_transfer_reads_only_own_ids_and_rolls_back_on_any_conflict() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let original = insert(&mut db, inbox, mail(1, "Receipt", &[]));
+    let reply = insert(&mut db, inbox, mail(2, "Other", &["Receipt"]));
+    let other = db
+        .insert_account(&NewAccount {
+            display_name: String::new(),
+            address: EmailAddress::parse("work@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let work = folder(&mut db, other, MailboxRole::Inbox);
+    let sibling = insert(&mut db, work, mail(1, "Receipt", &[]));
+    let follow = MessageRecord {
+        task: Some(MailTask {
+            remind_at: Some(1201),
+            ..task(TaskStatus::Open)
+        }),
+        expense: None,
+    };
+    let receipt = MessageRecord {
+        task: None,
+        expense: Some(expense(ExpenseStatus::Submitted)),
+    };
+    db.set_message_record(original, &receipt).unwrap();
+    db.set_message_record(sibling, &follow).unwrap();
+    let recorded = db.record_sources(who, None, 10).unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].message, original);
+    assert_eq!(recorded[0].sender, EVE);
+    assert_eq!(recorded[0].mailbox, inbox);
+    assert_eq!(recorded[0].record, receipt);
+    assert_eq!(recorded[0].rfc_id.as_deref(), Some("Receipt@x"));
+    assert_eq!(
+        db.record_sources(who, Some(&["Receipt@x".to_owned()]), 10)
+            .unwrap(),
+        recorded
+    );
+    assert_eq!(
+        db.record_sources(who, Some(&["Other@x".to_owned()]), 10)
+            .unwrap()[0]
+            .message,
+        reply
+    );
+    assert!(db.record_sources(who, Some(&[]), 10).unwrap().is_empty());
+    assert!(
+        db.add_message_records(&[(reply, follow.clone()), (original, receipt.clone())])
+            .is_err()
+    );
+    assert_eq!(
+        db.message_record(reply).unwrap(),
+        Some(MessageRecord::default())
+    );
+    assert_eq!(db.message_record(original).unwrap(), Some(receipt.clone()));
+    db.add_message_records(&[(original, follow.clone()), (reply, receipt.clone())])
+        .unwrap();
+    assert_eq!(db.next_task_reminder().unwrap(), Some((original, 1201)));
+    assert_eq!(
+        db.message_record(original).unwrap(),
+        receipt.clone().with_additions(&follow)
+    );
+    assert_eq!(db.message_record(reply).unwrap(), Some(receipt));
+    assert_eq!(db.message_record(sibling).unwrap(), Some(follow));
+}

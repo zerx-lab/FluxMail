@@ -108,6 +108,8 @@ pub enum Query {
     /// Local mail, grouped or filtered for a specific inbox task.
     Organizer(crate::OrganizerQuery),
     MessageRecord(MessageId),
+    RecordArchive(AccountId),
+    RecordImportPreview(Bytes),
     /// Counts local copies only. Never starts a sync or remote search.
     LocalMailCoverage(crate::SearchScope),
     AttachmentCache,
@@ -798,6 +800,8 @@ pub enum Response {
     ScopePage(crate::ScopePage),
     Organizer(crate::OrganizerPage),
     MessageRecord(crate::MessageRecord),
+    RecordArchive(crate::RecordArchive),
+    RecordImportPreview(crate::RecordImport),
     LocalMailCoverage(crate::LocalMailCoverage),
     AttachmentCache(crate::AttachmentCache),
     SenderCopies(crate::CorrespondencePage),
@@ -1037,6 +1041,10 @@ pub enum Command {
         message: MessageId,
         expected: Box<crate::MessageRecord>,
         record: Box<crate::MessageRecord>,
+    },
+    ImportRecords {
+        data: Bytes,
+        expected: crate::RecordImport,
     },
     /// Evict unpinned decoded parts. Raw messages and saved files are unchanged.
     ClearAttachmentCache,
@@ -2215,6 +2223,9 @@ pub enum Event {
     SavedSearchesChanged(Vec<SavedSearch>),
     MessageRecordChanged {
         message: MessageId,
+    },
+    MessageRecordsImported {
+        account: AccountId,
     },
     /// A one-click request was accepted and its local timestamp saved.
     UnsubscribeRequested {

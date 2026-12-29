@@ -464,6 +464,12 @@ impl Engine {
             )),
             Query::Organizer(request) => self.organizer(request).map(Response::Organizer),
             Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
+            Query::RecordArchive(account) => {
+                self.record_archive(account).map(Response::RecordArchive)
+            }
+            Query::RecordImportPreview(data) => self
+                .record_import_preview(data)
+                .map(Response::RecordImportPreview),
             Query::LocalMailCoverage(scope) => Ok(Response::LocalMailCoverage(
                 self.shared.lock()?.local_mail_coverage(scope)?,
             )),
@@ -647,6 +653,7 @@ impl Engine {
                 expected,
                 record,
             } => self.set_message_record(message, &expected, &record),
+            Command::ImportRecords { data, expected } => self.import_records(data, expected),
             Command::ClearAttachmentCache => self.clear_attachment_cache(),
             Command::SetPinned { messages, pinned } => self.set_pinned(messages, pinned),
             Command::SetAside { messages, aside } => self.set_aside(messages, aside),

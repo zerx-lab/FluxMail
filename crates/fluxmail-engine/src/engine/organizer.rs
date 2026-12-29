@@ -1,6 +1,8 @@
 //! Message-linked, private organization. All writes and their notifications
 //! are ordered under the same storage guard as message removal and moves.
 
+mod archive;
+
 use fluxmail_proto::{
     Event, MailboxRole, MessageId, MessageRecord, OrganizerPage, OrganizerQuery, TaskStatus,
 };

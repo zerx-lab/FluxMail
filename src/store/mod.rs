@@ -932,6 +932,7 @@ impl Store {
             }),
             Event::FollowUpNeeded { .. }
             | Event::MessageRecordChanged { .. }
+            | Event::MessageRecordsImported { .. }
             | Event::UnsubscribeRequested { .. } => self.mail_changed(),
             Event::TaskReminder {
                 message,

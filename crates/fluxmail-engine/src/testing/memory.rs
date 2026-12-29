@@ -4167,6 +4167,67 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn record_sources(
+        &self,
+        account: AccountId,
+        links: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<crate::RecordSource>, StorageError> {
+        let links = links.map(|list| list.iter().collect::<HashSet<_>>());
+        let data = locked(&self.0);
+        Ok(data
+            .messages
+            .iter()
+            .filter(|m| {
+                m.summary.account == account
+                    && match &links {
+                        Some(wanted) => m
+                            .links
+                            .message_id
+                            .as_ref()
+                            .is_some_and(|s| wanted.contains(s)),
+                        None => m.record != fluxmail_proto::MessageRecord::default(),
+                    }
+            })
+            .take(usize::try_from(limit).map_err(StorageError::backend)?)
+            .map(|m| crate::RecordSource {
+                message: m.summary.id,
+                mailbox: m.summary.mailbox,
+                rfc_id: m.links.message_id.clone(),
+                sender: sender_of(&m.summary),
+                date: m.summary.date,
+                draft: m.summary.flags.draft,
+                record: m.record.clone(),
+            })
+            .collect())
+    }
+
+    fn add_message_records(
+        &mut self,
+        additions: &[(MessageId, fluxmail_proto::MessageRecord)],
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        let mut staged = HashMap::new();
+        for (id, extra) in additions {
+            let previous = staged
+                .remove(id)
+                .or_else(|| data.location(*id).map(|(m, _)| m.record.clone()))
+                .ok_or(StorageError::Duplicate)?;
+            staged.insert(
+                *id,
+                previous
+                    .with_additions(extra)
+                    .ok_or(StorageError::Duplicate)?,
+            );
+        }
+        for row in &mut data.messages {
+            if let Some(record) = staged.remove(&row.summary.id) {
+                row.record = record;
+            }
+        }
+        Ok(())
+    }
+
     fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
         let data = locked(&self.0);
         let mut cache = fluxmail_proto::AttachmentCache::default();

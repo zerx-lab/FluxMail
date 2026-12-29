@@ -1,7 +1,7 @@
 //! Local work linked to a message. These fields never become server flags,
 //! message headers or part of a reply.
 
-use crate::{AccountId, MessageId, MessageSummary, ReplyReminder};
+use crate::{AccountId, Bytes, EmailAddress, MessageId, MessageSummary, ReplyReminder};
 use serde::{Deserialize, Serialize};
 
 /// A snapshot of the local copies in a folder scope. A message filed in
@@ -69,6 +69,54 @@ pub struct Expense {
 pub struct MessageRecord {
     pub task: Option<MailTask>,
     pub expense: Option<Expense>,
+}
+
+impl MessageRecord {
+    /// A restore never replaces an existing task or expense, even if only
+    /// a single field in it would change.
+    pub fn with_additions(mut self, extra: &Self) -> Option<Self> {
+        if (self.task.is_some() && extra.task.is_some())
+            || (self.expense.is_some() && extra.expense.is_some())
+        {
+            return None;
+        }
+        self.task = self.task.or_else(|| extra.task.clone());
+        self.expense = self.expense.or_else(|| extra.expense.clone());
+        Some(self)
+    }
+}
+
+/// A separate, opt-in transfer file. Never bundled into the settings backup.
+pub const RECORD_ARCHIVE_LIMIT: u32 = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordArchive {
+    pub data: Bytes,
+    pub written: u32,
+    pub skipped: u32,
+}
+
+/// Links are local to this preview. The engine resolves them again before
+/// import so a concurrent move, sync or edit cannot change the reviewed set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordAddition {
+    pub index: u32,
+    pub message: MessageId,
+    pub task: bool,
+    pub expense: bool,
+    pub reminder: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordImport {
+    pub address: EmailAddress,
+    pub account: Option<AccountId>,
+    pub additions: Vec<RecordAddition>,
+    /// Individual tasks or expenses already present locally.
+    pub kept: u32,
+    /// Unmatched or ambiguous messages.
+    pub unmatched: u32,
+    pub expired_reminders: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

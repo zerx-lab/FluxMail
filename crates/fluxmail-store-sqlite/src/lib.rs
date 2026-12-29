@@ -1230,6 +1230,26 @@ impl Storage for SqliteStorage {
             .run(move |db| organizer::record_unsubscribe(db, message, at))
     }
 
+    fn record_sources(
+        &self,
+        account: AccountId,
+        links: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<fluxmail_engine::RecordSource>, StorageError> {
+        let links = links.map(<[String]>::to_vec);
+        self.worker
+            .run(move |db| organizer::sources(db, account, links.as_deref(), limit))
+    }
+
+    fn add_message_records(
+        &mut self,
+        additions: &[(MessageId, fluxmail_proto::MessageRecord)],
+    ) -> Result<(), StorageError> {
+        let additions = additions.to_vec();
+        self.worker
+            .run(move |db| organizer::add_records(db, &additions))
+    }
+
     fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
         self.worker.run(organizer::cache)
     }
