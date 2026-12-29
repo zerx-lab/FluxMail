@@ -456,7 +456,11 @@ fn browse_contacts(
                         used.with(|used| used.contains(mailbox_key(&person.address).as_ref()))
                     }
                     Some(Choice::Group { .. }) => false,
-                    Some(Choice::Colleague(card)) => usable_addresses(card).is_empty(),
+                    Some(Choice::Colleague(card)) => selected.with(|selection| {
+                        !selection.colleagues.contains_key(&card.id)
+                            && (selection.colleagues.len() >= teams::MAX_COLLEAGUES
+                                || usable_addresses(card).is_empty())
+                    }),
                     Some(Choice::NoAddress(_)) | None => true,
                 })
             };
@@ -518,7 +522,7 @@ fn browse_contacts(
             }),
         )))
         .child(when(choosing, move || directory.panel(store, state)))
-        .child(when(move || browse.get() == Browse::Colleagues && !choosing(), move || directory.heading(state)))
+        .child(when(move || browse.get() == Browse::Colleagues && !choosing(), move || directory.heading(store, state, request, current, move || page.refetch())))
         .child(view().flex_1().min_h(px(0.0)).px_5().style_when(choosing, |s| s.hidden())
             .child(when(move || current.with(Option::is_none), || ui::loading_state("contacts.loading")))
             .child(when(move || current.with(|result| matches!(result, Some(Err(_)))), move || {
@@ -876,6 +880,14 @@ fn review_list(
         let review = Rc::clone(&review);
         computed(move || {
             decisions.with(|decisions| {
+                if team {
+                    let count = used.with(|used| review.recipients(decisions, used).len());
+                    return review
+                        .people
+                        .len()
+                        .saturating_add(review.members.len())
+                        .saturating_sub(count);
+                }
                 review
                     .members
                     .iter()
@@ -1014,6 +1026,9 @@ impl ReviewRow {
         if let Some(person) = self.person(review) {
             if used.with(|used| used.contains(mailbox_key(&person.address).as_ref())) {
                 return nsh_core::t!("compose.picker_registered", address = person.address);
+            }
+            if matches!(self, ReviewRow::Choice { .. }) {
+                return person.address.clone();
             }
             return person
                 .name
