@@ -65,6 +65,8 @@
   "attachments.compare.summary": "已比较 %{checked} 个文件，找到 %{groups} 组相同内容，多余副本 %{copies} 个，未比对 %{skipped} 个。",
   "attachments.compare.hint": "每组点选一份要保留的文件。确认只会取消勾选同组其他副本，所有原件保持不变。",
   "attachments.compare.none": "已比对的文件内容各不相同。",
+  "attachments.compare.insufficient": "所选 %{count} 个文件中，本机可读取 %{readable} 个。至少需要两个可读取的文件才能判断是否重复。",
+  "attachments.compare.readable": "本机可读取 · 保留勾选",
   "attachments.compare.offline": "仅比对本机内容。远端、已变化或超出读取上限的文件保持勾选。",
   "attachments.compare.keep": "第 %{group} 组 · 已选保留",
   "attachments.compare.other": "第 %{group} 组 · 改选此份",

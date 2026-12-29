@@ -573,6 +573,81 @@ fn comparison_only_deselects_the_extra_copy_confirmed_by_the_person() {
 }
 
 #[test]
+fn comparison_never_claims_files_are_distinct_without_two_readable_files() {
+    use fluxmail_engine::AttachmentListing;
+    use fluxmail_proto::{Attachment, AttachmentLocation, PartId};
+
+    for cached in [false, true] {
+        let dir = tempdir().unwrap();
+        seed(dir.path(), "ada@example.org", false, &[]);
+        {
+            let mut db = storage(dir.path());
+            let inbox = db.mailboxes(None).unwrap().remove(0).mailbox.id;
+            let id = db
+                .insert_messages(
+                    inbox,
+                    vec![NewMessage {
+                        uid: 2,
+                        date: 1_700_000_001,
+                        subject: "Offline check".into(),
+                        has_attachments: Some(true),
+                        ..NewMessage::default()
+                    }],
+                )
+                .unwrap()
+                .added
+                .remove(0)
+                .id;
+            let files = ["1", "2"]
+                .into_iter()
+                .map(|part| Attachment {
+                    part: PartId(part.into()),
+                    name: Some(format!("report-{part}.txt")),
+                    mime_type: "text/plain".into(),
+                    size: 4,
+                    content_id: None,
+                    inline: false,
+                    location: AttachmentLocation::Remote,
+                })
+                .collect();
+            let listing = AttachmentListing {
+                files,
+                incomplete: false,
+                refused: false,
+            };
+            assert!(db.index_attachments(id, None, listing).unwrap());
+            if cached {
+                db.set_message_part(id, &PartId("1".into()), b"data".to_vec())
+                    .unwrap();
+            }
+        }
+        let mut app = start(dir.path(), false);
+        click(&mut app, CENTER);
+        app.wait_for("report-2.txt").unwrap();
+        click(&mut app, "id:attachment-select-all");
+        app.wait_for("2 selected").unwrap();
+        click(&mut app, "role:button[Organize selected files]");
+        click(&mut app, "role:menuitem[Compare file contents]");
+        app.wait_for("id:attachment-comparison").unwrap();
+        let readable = usize::from(cached);
+        app.wait_for(&format!(
+            "This device could read {readable} of 2 files. At least two are needed to check for duplicates."
+        ))
+        .unwrap();
+        if cached {
+            app.wait_for("Readable on this device · Stays selected")
+                .unwrap();
+        }
+        assert!(!app.shows("No duplicates among the checked files."));
+        assert!(!app.shows("Distinct contents · Stays selected"));
+        assert!(!app.shows("Select one per group"));
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:attachment-comparison", GONE).unwrap();
+        app.wait_for("2 selected").unwrap();
+    }
+}
+
+#[test]
 fn a_receipt_is_recorded_directly_from_a_selected_attachment() {
     let dir = tempdir().unwrap();
     seed(

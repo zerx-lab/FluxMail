@@ -65,6 +65,8 @@
   "attachments.compare.summary": "Checked %{checked} files · %{groups} matching groups · %{copies} extra copies · %{skipped} unchecked",
   "attachments.compare.hint": "Choose one file per group. Applying only deselects other copies. All originals stay in place.",
   "attachments.compare.none": "No duplicates among the checked files.",
+  "attachments.compare.insufficient": "This device could read %{readable} of %{count} files. At least two are needed to check for duplicates.",
+  "attachments.compare.readable": "Readable on this device · Stays selected",
   "attachments.compare.offline": "Only local bytes are compared. Remote, changed or over-limit files stay selected.",
   "attachments.compare.keep": "Group %{group} · Keep selected",
   "attachments.compare.other": "Group %{group} · Select this copy",

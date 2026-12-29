@@ -192,6 +192,7 @@ fn results(center: Center, report: Rc<Review>) -> impl IntoElement {
             let status = move || {
                 row.with(|row| match row {
                     Some(file) if file.skipped => nsh_core::t!("attachments.compare.skipped"),
+                    _ if checked < 2 => nsh_core::t!("attachments.compare.readable"),
                     Some(File {
                         group: Some(index), ..
                     }) => nsh_core::t!(
@@ -259,6 +260,13 @@ fn results(center: Center, report: Rc<Review>) -> impl IntoElement {
                 .py_2()
                 .gap_1()
                 .child(ui::note(move || {
+                    if checked < 2 {
+                        return nsh_core::t!(
+                            "attachments.compare.insufficient",
+                            readable = checked,
+                            count = count
+                        );
+                    }
                     nsh_core::t!(
                         "attachments.compare.summary",
                         checked = checked,
@@ -267,11 +275,13 @@ fn results(center: Center, report: Rc<Review>) -> impl IntoElement {
                         skipped = unchecked
                     )
                 }))
-                .child(ui::caption(tr(if copies > 0 {
-                    "attachments.compare.hint"
-                } else {
-                    "attachments.compare.none"
-                })))
+                .child((checked >= 2).then(|| {
+                    ui::caption(tr(if copies > 0 {
+                        "attachments.compare.hint"
+                    } else {
+                        "attachments.compare.none"
+                    }))
+                }))
                 .child((unchecked > 0).then(|| ui::caption(tr("attachments.compare.offline")))),
         )
         .child(list)
