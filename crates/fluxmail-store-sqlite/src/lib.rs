@@ -40,6 +40,7 @@ mod receipts;
 mod relocate;
 mod reminders;
 mod remote_content;
+mod removal;
 mod retention;
 mod saved_searches;
 mod search;
@@ -281,8 +282,21 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| parked::restore(db, account))
     }
 
+    fn account_removal_data(
+        &self,
+        account: &Account,
+    ) -> Result<(fluxmail_proto::AccountRemovalData, Option<MessageId>), StorageError> {
+        let id = account.id;
+        let pop3 = matches!(
+            account.settings,
+            Some(fluxmail_proto::ServerSettings::Pop3(_))
+        );
+        self.worker.run(move |db| removal::data(db, id, pop3))
+    }
+
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
-        self.worker.run(move |db| accounts::delete(db, id))
+        self.worker
+            .run(move |db| crate::db::write(db, |txn| accounts::delete(txn, id)))
     }
 
     fn set_account_display_name(

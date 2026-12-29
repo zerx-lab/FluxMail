@@ -32,6 +32,8 @@ use crate::{
 pub enum Query {
     /// Every account, in the order they were added.
     Accounts,
+    /// A local review for [`Command::RemoveAccountChecked`].
+    AccountRemovalImpact(AccountId),
     /// The servers an address most likely uses, best first: a known
     /// provider's, else what the domain publishes (Mozilla autoconfig, DNS
     /// SRV, Exchange and Microsoft autodiscover, JMAP well-known). Several
@@ -726,6 +728,7 @@ pub enum Query {
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Response {
     Accounts(Vec<Account>),
+    AccountRemovalImpact(crate::AccountRemovalImpact),
     ServerSettings(Vec<ServerSettings>),
     NetworkSettings(NetworkSettings),
     ServerCertificate(Vec<CertificateInfo>),
@@ -899,6 +902,12 @@ pub enum Command {
     },
     RemoveAccount {
         id: AccountId,
+    },
+    /// Recheck the reviewed impact under the removal lock. A change returns
+    /// [`FailureKind::Conflict`](crate::FailureKind) and leaves the account intact.
+    RemoveAccountChecked {
+        id: AccountId,
+        expected: crate::AccountRemovalImpact,
     },
     /// Changes the account's display name, validated like the one of
     /// [`Command::AddAccount`]; the address stays. Answered with
@@ -2939,6 +2948,35 @@ mod tests {
             scope,
             before: Some(ThreadId::new(4)),
             limit: 20,
+        });
+    }
+
+    #[test]
+    fn account_removal_review_survives_json() {
+        let account = AccountId::new(8);
+        let expected = crate::AccountRemovalImpact {
+            account,
+            local: crate::AccountRemovalData {
+                pop3_originals: 29,
+                contact_changes: 2,
+                invitations: 1,
+                ..Default::default()
+            },
+            unsent: 1,
+            server_held: 2,
+            unconfirmed: 3,
+            unfinished: 4,
+            operations: 5,
+            private_keys: 6,
+            signing_keys: 7,
+            local_rules: true,
+            version: crate::Bytes(vec![1, 2]),
+        };
+        round_trip(&Query::AccountRemovalImpact(account));
+        round_trip(&Response::AccountRemovalImpact(expected.clone()));
+        round_trip(&Command::RemoveAccountChecked {
+            id: account,
+            expected,
         });
     }
 

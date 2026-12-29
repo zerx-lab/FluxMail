@@ -70,7 +70,9 @@ mod transfer;
 mod translate;
 mod trust;
 
-pub use account::{Account, AccountId, JmapAccount, NewAccount};
+pub use account::{
+    Account, AccountId, AccountRemovalData, AccountRemovalImpact, JmapAccount, NewAccount,
+};
 pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
 pub use attachment_catalog::{

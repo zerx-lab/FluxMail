@@ -66,6 +66,61 @@ pub struct NewAccount {
     pub address: EmailAddress,
 }
 
+/// What removing an account takes away. No addresses, notes, credentials,
+/// message data or contact cards are needed to review the consequences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRemovalImpact {
+    pub account: AccountId,
+    pub local: AccountRemovalData,
+    /// Unsent messages and drafts held only by this device.
+    pub unsent: u64,
+    /// A server holds the send. Removing the account does not cancel it.
+    pub server_held: u64,
+    /// Submissions or draft saves whose outcome has not been confirmed.
+    pub unconfirmed: u64,
+    /// At least one recipient got the message. Filing or other deliveries
+    /// are still unfinished.
+    pub unfinished: u64,
+    /// Queued server actions, including moves from here to another account.
+    pub operations: u64,
+    pub private_keys: u64,
+    pub signing_keys: u64,
+    pub local_rules: bool,
+    /// Opaque check for replaced messages, outgoing mail, keys and rules,
+    /// in addition to comparing the displayed counts on confirmation.
+    pub version: crate::Bytes,
+}
+
+/// Counts of account-scoped data, including work parked for other JMAP
+/// mailboxes. One message may have several kinds of local data.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRemovalData {
+    /// Folders with no remote counterpart, even after a protocol change.
+    pub folders: u64,
+    pub folder_messages: u64,
+    /// Downloaded POP3 inbox originals. No assumption about server retention.
+    pub pop3_originals: u64,
+    /// Local copies awaiting confirmation of a move, copy or upload.
+    pub pending_messages: u64,
+    /// Settled messages with flags or keywords still pending.
+    pub edited_messages: u64,
+    /// Counts include distinct versions retained for review.
+    pub tasks: u64,
+    pub expenses: u64,
+    pub offline_files: u64,
+    /// Snoozes and reply reminders.
+    pub reminders: u64,
+    /// Tags, marks, returned snoozes or unsubscribe history on this device.
+    pub has_annotations: bool,
+    /// Visible account-linked contact and group cards. Device-only cards stay.
+    pub contacts: u64,
+    /// Includes pending removals, which are no longer visible.
+    pub contact_changes: u64,
+    pub invitation_calendars: u64,
+    /// Stored invitations, counting each recurring series once.
+    pub invitations: u64,
+}
+
 /// A mail account of a JMAP server's session resource (RFC 8620 §2): the
 /// signed-in person's own, or one another person shares with them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

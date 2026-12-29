@@ -122,6 +122,9 @@ impl Engine {
     pub fn query_unless(&self, query: Query, abandon: &Abandon) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
+            Query::AccountRemovalImpact(id) => self
+                .account_removal_impact(id)
+                .map(Response::AccountRemovalImpact),
             Query::ServerSettings { address } => self
                 .discovered_settings(&address)
                 .map(Response::ServerSettings),
@@ -547,7 +550,10 @@ impl Engine {
                 secret,
                 abandon,
             } => self.configure_account(id, &settings, secret.as_deref(), &abandon),
-            Command::RemoveAccount { id } => self.remove_account(id),
+            Command::RemoveAccount { id } => self.remove_account(id, None),
+            Command::RemoveAccountChecked { id, expected } => {
+                self.remove_account(id, Some(&expected))
+            }
             Command::UpdateAccount { id, display_name } => self.update_account(id, &display_name),
             Command::SetAccountSyncInterval { id, interval_secs } => {
                 self.set_account_sync_interval(id, interval_secs)

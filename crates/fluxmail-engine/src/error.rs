@@ -16,6 +16,8 @@ pub enum Error {
     AccountExists(EmailAddress),
     #[error("no account has id {0}")]
     AccountNotFound(AccountId),
+    #[error("the consequences of removing this account have changed")]
+    AccountRemovalChanged,
     #[error(
         "Switching to or from the Gmail API requires a new account. Remove this account before adding it again with the same address."
     )]
@@ -295,6 +297,7 @@ impl From<Error> for Failure {
         let kind = match &error {
             Error::CopyOutcomeUnknown(_)
             | Error::AccountExists(_)
+            | Error::AccountRemovalChanged
             | Error::GmailProtocolChange
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)

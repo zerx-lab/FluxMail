@@ -151,6 +151,14 @@ pub trait Storage: Send {
     /// by id.
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// Count the account's local data without reading originals or cards.
+    /// Return the newest at-risk copy's id as well, so replacing it without
+    /// changing the count still invalidates a removal review.
+    fn account_removal_data(
+        &self,
+        account: &Account,
+    ) -> Result<(fluxmail_proto::AccountRemovalData, Option<MessageId>), StorageError>;
+
     /// Deletes the account with everything it holds; `Ok(false)` when no
     /// account has `id`.
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError>;

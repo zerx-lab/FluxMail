@@ -3,6 +3,7 @@
 
 mod attachments;
 mod organizer;
+mod removal;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
@@ -1505,6 +1506,13 @@ impl Storage for MemoryStorage {
         .then(|| data.insert_default_identity(&account));
         data.writes += 1;
         Ok(Some((account, identity)))
+    }
+
+    fn account_removal_data(
+        &self,
+        account: &Account,
+    ) -> Result<(fluxmail_proto::AccountRemovalData, Option<MessageId>), StorageError> {
+        removal::data(&locked(&self.0), account)
     }
 
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {

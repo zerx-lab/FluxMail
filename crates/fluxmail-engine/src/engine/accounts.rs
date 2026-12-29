@@ -1,5 +1,7 @@
 //! Commands on accounts: add, configure, remove and sync.
 
+mod removal;
+
 use std::borrow::Cow;
 
 use fluxmail_proto::{
@@ -323,24 +325,38 @@ impl Engine {
         Ok(true)
     }
 
-    pub(super) fn remove_account(&self, id: AccountId) -> Result<(), Error> {
+    pub(super) fn account_removal_impact(
+        &self,
+        id: AccountId,
+    ) -> Result<fluxmail_proto::AccountRemovalImpact, Error> {
+        let storage = self.shared.lock()?;
+        removal::Assets::read(&*storage, id)?.impact(&*storage)
+    }
+
+    pub(super) fn remove_account(
+        &self,
+        id: AccountId,
+        expected: Option<&fluxmail_proto::AccountRemovalImpact>,
+    ) -> Result<(), Error> {
         let shared = &self.shared;
         let key_changes = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
         authorize::remove_with_grant(shared, id, move |unsaved| {
             let mut storage = shared.lock()?;
-            let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
-            let private: Vec<_> = storage
-                .keys()?
-                .into_iter()
-                .filter(|key| key.account == Some(id) && key.secret)
-                .map(|key| key.id)
-                .collect();
-            let signing: Vec<_> = storage
-                .dkim_setups(id)?
-                .into_iter()
-                .map(|setup| SecretSlot::DkimKey(setup.identity))
-                .collect();
-            let had_outbox = !storage.outbox(Some(id))?.is_empty();
+            let assets = removal::Assets::read(&*storage, id)?;
+            // No worker can write between this check and delete_account.
+            // On a conflict no events, revocations or key changes have run.
+            if let Some(expected) = expected
+                && assets.impact(&*storage)? != *expected
+            {
+                return Err(Error::AccountRemovalChanged);
+            }
+            let had_outbox = !assets.outbox.is_empty();
+            let removal::Assets {
+                account,
+                private,
+                signing,
+                ..
+            } = assets;
             let had_proxy = storage
                 .network()?
                 .account_proxies
@@ -370,11 +386,11 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|key, _| !private.contains(key));
-            for slot in private
-                .into_iter()
-                .map(SecretSlot::PrivateKey)
-                .chain(signing)
-            {
+            for slot in private.into_iter().map(SecretSlot::PrivateKey).chain(
+                signing
+                    .into_iter()
+                    .map(|setup| SecretSlot::DkimKey(setup.identity)),
+            ) {
                 keys::forget_secret(shared, slot);
             }
             // Its own proxy's password goes with it; the proxy row went with the account.
