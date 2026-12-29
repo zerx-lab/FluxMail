@@ -3261,6 +3261,7 @@
   "book.batch.delete_title_one": "Delete 1 contact?",
   "book.batch.delete_hint": "Saved contacts are deleted, and synced ones are also deleted from their server at the next sync. Collected addresses are no longer collected from mail. Messages are not affected.",
   "book.batch.delete_failure": "Couldn’t delete the contacts",
+  "book.batch.removal.changed": "A selected contact changed or disappeared. Nothing was deleted. Review your selection and try again.",
   "book.batch.done": "Done",
   "book.forget_hint": "Messages are not affected. Mail will not add this address back; you can restore it from Removed addresses in the More menu.",
   "book.copy": "Copy",

@@ -491,6 +491,12 @@ pub enum Query {
     Contact {
         id: ContactId,
     },
+    /// Checks the selected list rows against their current cards and
+    /// returns opaque versions for a batch deletion confirmation. The
+    /// versions are in contact ID order, independent of selection order.
+    ContactRemovalReview {
+        people: Vec<crate::ContactSummary>,
+    },
     /// The contacts and contact groups as one vCard file (RFC 6350), in the
     /// order of `ids`; an id that does not exist is refused. An empty `ids`
     /// exports every contact the person saved (not the collected ones) and
@@ -796,6 +802,7 @@ pub enum Response {
     RememberRecipients(bool),
     ForgottenAddresses(Vec<String>),
     Contact(Contact),
+    ContactRemovalReview(Vec<Bytes>),
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
@@ -1579,6 +1586,13 @@ pub enum Command {
     /// [`Event::ContactsChanged`] when any was removed.
     RemoveContacts {
         ids: Vec<ContactId>,
+    },
+    /// Checks every original before removing any. Changed or missing cards
+    /// are a conflict. Usage statistics alone do not invalidate the review.
+    RemoveContactsChecked {
+        people: Vec<crate::ContactSummary>,
+        /// From [`Query::ContactRemovalReview`] for this same set of contacts.
+        expected: Vec<Bytes>,
     },
     /// Enable or disable collecting contacts from mail history. Retains existing records.
     SetRememberRecipients {
@@ -4565,6 +4579,15 @@ mod tests {
                 offset: 1,
                 limit: 1,
             },
+        });
+        round_trip(&Query::ContactRemovalReview {
+            people: page.items.clone(),
+        });
+        let expected = vec![Bytes(vec![1; 32])];
+        round_trip(&Response::ContactRemovalReview(expected.clone()));
+        round_trip(&Command::RemoveContactsChecked {
+            people: page.items.clone(),
+            expected,
         });
         round_trip(&Response::ContactPage(page));
         round_trip(&Query::ContactsByEmail {

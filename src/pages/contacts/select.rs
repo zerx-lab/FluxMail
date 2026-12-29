@@ -356,14 +356,11 @@ pub(super) fn controls(
             });
         };
     let delete = move || {
-        let ids = selection
-            .ids
-            .get_untracked()
-            .into_iter()
-            .collect::<Vec<_>>();
-        if ids.is_empty() {
+        let ids = selection.ids.get_untracked();
+        if ids.is_empty() || selection.held() {
             return;
         }
+        let people = untracked(|| selection.chosen());
         let title = if ids.len() == 1 {
             nsh_core::t!("book.batch.delete_title_one")
         } else {
@@ -372,12 +369,21 @@ pub(super) fn controls(
         run(
             "book.batch.delete_failure",
             Box::pin(async move {
+                if people.len() != ids.len() {
+                    return Err(Message::Label("book.batch.removal.changed"));
+                }
+                let expected = store.review_contact_removal(&people).await?;
+                if !outcome.is_live() || selection.ids.with_untracked(|current| *current != ids) {
+                    return Ok(false);
+                }
                 if !ui::confirm_destructive(title, "book.batch.delete_hint", "book.batch.delete")
                     .await?
+                    || !outcome.is_live()
+                    || selection.ids.with_untracked(|current| *current != ids)
                 {
                     return Ok(false);
                 }
-                store.remove_contacts(ids).await?;
+                store.remove_contacts(people, expected).await?;
                 Ok(true)
             }),
         );
@@ -591,6 +597,7 @@ pub(super) fn controls(
                     )
                     .child(
                         ui::header_button(Icon::Trash, "book.batch.delete", || false)
+                            .disabled(move || selection.stale.get())
                             .on_press(delete),
                     )
                     .child(more)

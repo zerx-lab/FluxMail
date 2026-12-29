@@ -9,8 +9,8 @@ use std::sync::Arc;
 use fluxmail_proto::{
     AccountId, Bytes, CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail,
     ContactFields, ContactGroup, ContactId, ContactImport, ContactPhone, ContactPhoto,
-    ContactSource, ContactUrl, EmailAddress, Event, MailboxRole, MessageId, MessageSummary,
-    ServerSettings,
+    ContactSource, ContactSummary, ContactUrl, EmailAddress, Event, MailboxRole, MessageId,
+    MessageSummary, ServerSettings,
 };
 use sha2::{Digest, Sha256};
 
@@ -270,20 +270,58 @@ impl Engine {
     /// of it once.
     pub(super) fn remove_contacts(&self, ids: &[ContactId]) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
+        if self.remove_batch(&mut *storage, ids.iter().copied())? {
+            storage.publish(Event::ContactsChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) fn contact_removal_review(
+        &self,
+        mut people: Vec<ContactSummary>,
+    ) -> Result<Vec<Bytes>, Error> {
+        removal_versions(&*self.shared.lock()?, &mut people)
+    }
+
+    pub(super) fn remove_contacts_checked(
+        &self,
+        mut people: Vec<ContactSummary>,
+        expected: Vec<Bytes>,
+    ) -> Result<(), Error> {
+        if expected.len() != people.len() {
+            return Err(Error::InvalidContact("missing contact versions".to_owned()));
+        }
+        // Keep the same lock until removal. A conflict on even the last
+        // card must not remove the first card or alter its memberships.
+        let mut storage = self.shared.lock()?;
+        let current = removal_versions(&*storage, &mut people)?;
+        for ((row, version), reviewed) in people.iter().zip(current).zip(expected) {
+            if version != reviewed {
+                return Err(Error::ContactChanged(row.id));
+            }
+        }
+        if self.remove_batch(&mut *storage, people.into_iter().map(|row| row.id))? {
+            storage.publish(Event::ContactsChanged);
+        }
+        Ok(())
+    }
+
+    fn remove_batch(
+        &self,
+        storage: &mut dyn Storage,
+        ids: impl IntoIterator<Item = ContactId>,
+    ) -> Result<bool, Error> {
         let mut removed = false;
-        for &id in ids {
-            let stored = match visible(&*storage, id) {
+        for id in ids {
+            let stored = match visible(storage, id) {
                 Ok(stored) => stored,
                 Err(Error::ContactNotFound(_)) => continue,
                 Err(error) => return Err(error),
             };
-            self.remove_held(&mut *storage, stored)?;
+            self.remove_held(storage, stored)?;
             removed = true;
         }
-        if removed {
-            storage.publish(Event::ContactsChanged);
-        }
-        Ok(())
+        Ok(removed)
     }
 
     fn remove_held(&self, storage: &mut dyn Storage, stored: StoredContact) -> Result<(), Error> {
@@ -967,9 +1005,63 @@ fn visible(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error>
     }
 }
 
-/// Reads and compares the original under the same lock as the mutation.
 /// A UID that is the server's name for the card is no change: the first
 /// upload puts it there while the person edits, and they never see it.
+fn same_uid(stored: &StoredContact, uid: &str) -> bool {
+    stored.contact.uid == uid
+        || stored
+            .link
+            .as_ref()
+            .is_some_and(|link| link.href == stored.contact.uid)
+}
+
+/// Check the visible selection first, then bind each version to the
+/// complete editable fields. Hash one structured value per card to keep
+/// photos and notes out of the response, even for a large address book.
+fn removal_versions(
+    storage: &dyn Storage,
+    people: &mut [ContactSummary],
+) -> Result<Vec<Bytes>, Error> {
+    people.sort_unstable_by_key(|row| row.id);
+    let mut previous = None;
+    let mut versions = Vec::with_capacity(people.len());
+    for row in people {
+        if previous.replace(row.id) == Some(row.id) {
+            return Err(Error::InvalidContact(
+                "duplicate contact selection".to_owned(),
+            ));
+        }
+        let stored = match visible(storage, row.id) {
+            Ok(stored) => stored,
+            Err(Error::ContactNotFound(_)) => return Err(Error::ContactChanged(row.id)),
+            Err(error) => return Err(error),
+        };
+        let card = &stored.contact;
+        if !same_uid(&stored, &row.uid)
+            || card.source != row.source
+            || card.collected != row.collected
+            || card.fields.name != row.name
+            || card.fields.organization != row.organization
+            || card.fields.emails != row.emails
+        {
+            return Err(Error::ContactChanged(row.id));
+        }
+        // Use the reviewed UID, as a single checked removal does. Usage
+        // counters can change as mail arrives while the dialog is open.
+        let data = serde_json::to_vec(&(
+            card.id,
+            &row.uid,
+            &card.source,
+            card.collected,
+            &card.fields,
+        ))
+        .map_err(|error| Error::InvalidContact(error.to_string()))?;
+        versions.push(Bytes(Sha256::digest(data).to_vec()));
+    }
+    Ok(versions)
+}
+
+/// Reads and compares the original under the same lock as the mutation.
 fn contact_for_mutation(
     storage: &dyn Storage,
     id: ContactId,
@@ -981,11 +1073,7 @@ fn contact_for_mutation(
     match visible(storage, id) {
         Ok(stored)
             if stored.contact.fields == original.fields
-                && (stored.contact.uid == original.uid
-                    || stored
-                        .link
-                        .as_ref()
-                        .is_some_and(|link| link.href == stored.contact.uid))
+                && same_uid(&stored, &original.uid)
                 && stored.contact.source == original.source
                 && stored.contact.collected == original.collected =>
         {

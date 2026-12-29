@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use fluxmail_proto::{
-    AccountId, Command, Contact, ContactFields, ContactGroup, ContactId, ContactPage,
+    AccountId, Bytes, Command, Contact, ContactFields, ContactGroup, ContactId, ContactPage,
     ContactPageRequest, ContactScope, ContactSort, ContactSummary, Query, Response,
 };
 use nsh_core::storage::Storage;
@@ -50,6 +50,13 @@ pub(crate) struct ContactSuggestion {
 fn contact_error(e: Message) -> Message {
     match e {
         Message::Conflict | Message::NotFound => Message::Label("book.changed"),
+        other => other,
+    }
+}
+
+fn removal_error(error: Message) -> Message {
+    match error {
+        Message::Conflict | Message::NotFound => Message::Label("book.batch.removal.changed"),
         other => other,
     }
 }
@@ -159,11 +166,33 @@ impl Store {
         Ok(())
     }
 
-    /// Removes `ids` in one command; one already gone is skipped.
-    pub(crate) async fn remove_contacts(self, ids: Vec<ContactId>) -> Result<(), Message> {
-        self.send(Command::RemoveContacts { ids: ids.clone() })
+    pub(crate) async fn review_contact_removal(
+        self,
+        people: &[ContactSummary],
+    ) -> Result<Vec<Bytes>, Message> {
+        match self
+            .request(Query::ContactRemovalReview {
+                people: people.to_vec(),
+            })
             .await
-            .map_err(contact_error)?;
+            .map_err(removal_error)?
+        {
+            Response::ContactRemovalReview(versions) => Ok(versions),
+            _ => Err(Message::Internal(
+                "expected contact removal review".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn remove_contacts(
+        self,
+        people: Vec<ContactSummary>,
+        expected: Vec<Bytes>,
+    ) -> Result<(), Message> {
+        let ids: Vec<_> = people.iter().map(|person| person.id).collect();
+        self.send(Command::RemoveContactsChecked { people, expected })
+            .await
+            .map_err(removal_error)?;
         self.change_contact_prefs(|prefs| {
             for id in &ids {
                 prefs.favorites.remove(id);

@@ -3261,6 +3261,7 @@
   "book.batch.delete_title_one": "删除 1 位联系人？",
   "book.batch.delete_hint": "已保存的联系人将被删除，同步的联系人会在下次同步时从服务器删除；自动收集的地址之后不再从邮件中收集。邮件不会被删除。",
   "book.batch.delete_failure": "无法删除联系人",
+  "book.batch.removal.changed": "有选中的联系人已更改或被移除。本次没有删除任何联系人，请核对所选项后再试。",
   "book.batch.done": "完成",
   "book.forget_hint": "邮件不会被删除。之后的往来邮件也不会再把它加回联系人，可在“更多”菜单的“已移除的地址”中恢复。",
   "book.copy": "复制",

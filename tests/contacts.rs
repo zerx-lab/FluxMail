@@ -219,12 +219,47 @@ fn modifier_clicks_and_a_drag_select_contacts_that_delete_together() -> Result<(
         return Err("choosing rows replaced the open card".into());
     }
 
-    app.on_dialog(|_| DialogAnswer::Press("Delete".to_owned()));
+    // The confirmation opens only after the asynchronous card review.
+    app.answer_dialogs_myself();
     app.press("id:pane-mailbox >> role:button[Delete]")?;
+    app.wait_until("review batch deletion", GONE, |s| !s.dialogs().is_empty())?;
+    app.answer_dialog(DialogAnswer::Press("Delete".to_owned()))?;
     app.wait_for_gone(&row(4), Duration::from_secs(5))?;
     app.wait_for_gone(&row(3), Duration::from_secs(5))?;
     app.wait_for("role:button[Select contacts]")?;
     app.wait_for(&row(2))
+}
+
+#[test]
+fn batch_delete_keeps_all_contacts_and_the_selection_if_one_note_changed() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:3 selected")?;
+    app.answer_dialogs_myself();
+    app.press("id:pane-mailbox >> role:button[Delete]")?;
+    app.wait_until("review batch deletion", GONE, |s| !s.dialogs().is_empty())?;
+
+    let mut db = database(dir.path());
+    let mut changed = db
+        .contacts(&[])
+        .unwrap()
+        .into_iter()
+        .find(|card| card.contact.fields.name == "Friend 001")
+        .unwrap();
+    changed.contact.fields.notes = "Changed while reviewing".to_owned();
+    assert!(db.update_contact(&changed).unwrap());
+    app.answer_dialog(DialogAnswer::Press("Delete".to_owned()))?;
+    app.wait_for("text:/Nothing was deleted/")?;
+    app.wait_for("text:3 selected")?;
+    let all = db.contacts(&[]).unwrap();
+    assert_eq!(all.len(), 3);
+    assert!(all.contains(&changed));
+    assert!(db.forgotten_addresses().unwrap().is_empty());
+    Ok(())
 }
 
 #[test]

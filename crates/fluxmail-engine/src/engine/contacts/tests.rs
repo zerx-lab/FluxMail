@@ -571,6 +571,101 @@ fn removing_several_contacts_skips_the_gone_and_tells_once() {
 }
 
 #[test]
+fn checked_bulk_removal_checks_every_card_before_mutating_memberships() -> Result<(), String> {
+    let rig = rig();
+    let ada = add(&rig, "Ada", "ada@example.org");
+    let grace = add(&rig, "Grace", "grace@example.org");
+    rig.engine
+        .execute(Command::AddContactGroup {
+            name: "Team".to_owned(),
+            members: vec![ada.id, grace.id],
+            account: None,
+        })
+        .unwrap();
+    let people = page(&rig, Default::default()).items;
+    let review = || {
+        rig.engine.query(Query::ContactRemovalReview {
+            people: people.clone(),
+        })
+    };
+    let Response::ContactRemovalReview(expected) = review().unwrap() else {
+        return Err("missing removal review".to_owned());
+    };
+    assert_eq!(expected.len(), 2);
+    let delete = || {
+        rig.engine.execute(Command::RemoveContactsChecked {
+            people: people.clone(),
+            expected: expected.clone(),
+        })
+    };
+    let mut changed = state_of(&rig, grace.id).unwrap();
+    changed.contact.fields.notes = "Added during the confirmation".to_owned();
+    rig.fx.storage.clone().update_contact(&changed).unwrap();
+    rig.drain();
+    assert!(matches!(delete(), Err(Error::ContactChanged(id)) if id == grace.id));
+    assert_eq!(named(&rig, "Ada"), ada);
+    assert_eq!(state_of(&rig, grace.id), Some(changed.clone()));
+    assert_eq!(groups(&rig).remove(0).members, [ada.id, grace.id]);
+    assert!(!rig.drain().contains(&Event::ContactsChanged));
+
+    changed.contact.fields = grace.fields;
+    changed.contact.collected = true;
+    rig.fx.storage.clone().update_contact(&changed).unwrap();
+    assert!(matches!(review(), Err(Error::ContactChanged(id)) if id == grace.id));
+    assert!(matches!(delete(), Err(Error::ContactChanged(id)) if id == grace.id));
+    rig.engine
+        .execute(Command::RemoveContact { id: grace.id })
+        .unwrap();
+    assert!(matches!(delete(), Err(Error::ContactChanged(id)) if id == grace.id));
+    assert_eq!(named(&rig, "Ada"), ada);
+    Ok(())
+}
+
+#[test]
+fn checked_bulk_removal_is_order_independent_and_ignores_usage_changes() -> Result<(), String> {
+    let rig = rig();
+    let ada = add(&rig, "Ada", "ada@example.org");
+    add(&rig, "Grace", "grace@example.org");
+    let mut people = page(&rig, Default::default()).items;
+    let Response::ContactRemovalReview(expected) = rig
+        .engine
+        .query(Query::ContactRemovalReview {
+            people: people.clone(),
+        })
+        .unwrap()
+    else {
+        return Err("missing removal review".to_owned());
+    };
+    let mut updated = state_of(&rig, ada.id).unwrap();
+    updated.contact.uses += 1;
+    updated.contact.last_used = Some(NOW);
+    rig.fx.storage.clone().update_contact(&updated).unwrap();
+    people.reverse();
+    assert!(
+        rig.engine
+            .execute(Command::RemoveContactsChecked {
+                people: people.clone(),
+                expected: Vec::new(),
+            })
+            .is_err()
+    );
+    assert_eq!(contacts(&rig).len(), 2);
+    rig.drain();
+    rig.engine
+        .execute(Command::RemoveContactsChecked { people, expected })
+        .unwrap();
+    assert!(contacts(&rig).is_empty());
+    assert_eq!(
+        rig.drain()
+            .into_iter()
+            .filter(|event| *event == Event::ContactsChanged)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn checked_edits_and_removals_refuse_changed_snapshots() {
     let rig = rig();
     let original = add(&rig, "Ada", "ada@example.org");

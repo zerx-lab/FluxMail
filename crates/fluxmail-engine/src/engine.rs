@@ -316,6 +316,9 @@ impl Engine {
                 self.forgotten_addresses().map(Response::ForgottenAddresses)
             }
             Query::Contact { id } => self.contact(id).map(Response::Contact),
+            Query::ContactRemovalReview { people } => self
+                .contact_removal_review(people)
+                .map(Response::ContactRemovalReview),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
             Query::Calendars => self.calendars().map(Response::Calendars),
@@ -585,6 +588,9 @@ impl Engine {
             }
             Command::RemoveContact { id } => self.remove_contact(id, None),
             Command::RemoveContacts { ids } => self.remove_contacts(&ids),
+            Command::RemoveContactsChecked { people, expected } => {
+                self.remove_contacts_checked(people, expected)
+            }
             Command::RemoveContactChecked { original } => {
                 self.remove_contact(original.id, Some(&original))
             }
