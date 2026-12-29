@@ -344,22 +344,10 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
         };
         rows.push(((key, m.id), row));
     }
-    if !grouped.is_empty() {
-        for stored in &data.messages {
-            let (Some(at), Some(from)) = (stored.unsubscribe_requested_at, &stored.summary.from)
-            else {
-                continue;
-            };
-            let m = &stored.summary;
-            let key = (
-                m.account,
-                sender_key(&from.address),
-                sender_key(m.list_id.as_deref().unwrap_or_default()),
-            );
-            if let Some(group) = grouped.get_mut(&key) {
-                group.unsubscribe_requested_at = group.unsubscribe_requested_at.max(Some(at));
-            }
-        }
+    for group in grouped.values_mut() {
+        let key = fluxmail_proto::SubscriptionKey::of(&group.message);
+        let opened = data.opened.get(&key.account).cloned().unwrap_or_default();
+        group.unsubscribe_requested_at = data.subscription_requests.get(&(key, opened)).copied();
     }
     rows.extend(
         grouped

@@ -140,15 +140,130 @@ fn a_verified_post_requires_the_confirmed_method() {
     assert!(smtp.0.lock().unwrap().sends.is_empty());
 }
 
+fn issue(title: &str, day: u8) -> String {
+    format!(
+        "From: News <News@example.org>\r\nSubject: {title}\r\nDate: {day} Dec 2023 12:00:00 +0000\r\nList-Id: <Weekly.Example.org>\r\nList-Unsubscribe: <https://lists.example.org/{title}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nRead me."
+    )
+}
+
+#[test]
+fn a_successful_post_survives_cleanup_while_waiting_for_the_response() {
+    use crate::{Storage, UnsubscribeHttp};
+    use fluxmail_proto::UnsubscribeError;
+    use std::sync::mpsc;
+
+    struct Delayed {
+        http: Http,
+        posted: mpsc::Sender<()>,
+        resume: async_channel::Receiver<()>,
+    }
+    impl UnsubscribeHttp for Delayed {
+        fn allows_url(&self, url: &str) -> bool {
+            self.http.allows_url(url)
+        }
+
+        fn post_one_click(&self, url: &str) -> Result<(), UnsubscribeError> {
+            self.http.post_one_click(url)?;
+            if url.ends_with("/current") {
+                self.posted.send(()).unwrap();
+                self.resume.recv_blocking().unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let (fixture, _, smtp) = setup();
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("previous", 1).as_bytes(), unseen());
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("current", 2).as_bytes(), unseen());
+    let http = Http::default();
+    let (posted, reached) = mpsc::channel();
+    let (release, resume) = async_channel::bounded(1);
+    let delayed = Delayed {
+        http: http.clone(),
+        posted,
+        resume,
+    };
+    let (engine, events) = start_with_verifier(&fixture, &smtp, delayed, true);
+    let previous = by_subject(&engine, "previous");
+    let current = by_subject(&engine, "current");
+    let (key, _) = fixture
+        .storage
+        .subscription_target(current)
+        .unwrap()
+        .unwrap();
+    let batch = |message| {
+        engine.execute(Command::UnsubscribeListOnce {
+            message,
+            expected: key.clone(),
+        })
+    };
+    std::thread::scope(|scope| {
+        let post = scope.spawn(|| batch(current));
+        let arrived = reached.recv_timeout(std::time::Duration::from_secs(5));
+        if arrived.is_ok() {
+            engine
+                .shared
+                .lock()
+                .unwrap()
+                .delete_messages(&[current])
+                .unwrap();
+        }
+        release.send_blocking(()).unwrap();
+        arrived.unwrap();
+        post.join().unwrap().unwrap();
+    });
+    assert!(fixture.storage.subscription_requested(&key).unwrap());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(
+            |e| matches!(e, Event::UnsubscribeRequested { message, .. } if message == current)
+        )
+    );
+    assert!(matches!(
+        batch(previous),
+        Err(crate::Error::Unsubscribe(UnsubscribeError::Changed))
+    ));
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        ["https://lists.example.org/current"]
+    );
+    engine
+        .execute(Command::UnsubscribeConfirmed {
+            id: previous,
+            method: UnsubscribeMethod::OneClick,
+        })
+        .unwrap();
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        [
+            "https://lists.example.org/current",
+            "https://lists.example.org/previous"
+        ]
+    );
+}
+
+#[test]
+fn account_removal_revokes_an_in_flight_unsubscribe_even_if_its_id_is_reused() {
+    let (fixture, id, smtp) = setup();
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("current", 2).as_bytes(), unseen());
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let claim = engine
+        .claim_subscription(by_subject(&engine, "current"), None)
+        .unwrap();
+    assert!(claim.live());
+    engine.execute(Command::RemoveAccount { id }).unwrap();
+    assert!(!claim.live());
+}
+
 #[test]
 fn batch_unsubscribe_skips_replaced_issues_and_other_windows_without_sending_twice() {
     use fluxmail_proto::{SubscriptionKey, UnsubscribeError};
     let (fixture, account, smtp) = setup();
-    let issue = |title: &str, day: u8| {
-        format!(
-            "From: News <News@example.org>\r\nSubject: {title}\r\nDate: {day} Dec 2023 12:00:00 +0000\r\nList-Id: <Weekly.Example.org>\r\nList-Unsubscribe: <https://lists.example.org/{title}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nRead me."
-        )
-    };
     fixture
         .server
         .deliver_raw("INBOX", issue("previous", 1).as_bytes(), unseen());

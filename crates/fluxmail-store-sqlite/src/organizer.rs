@@ -6,7 +6,7 @@ use fluxmail_proto::{
     AccountId, AttachmentCache, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
     LocalMailCoverage, MailboxId, MessageId, MessageRecord, OrganizerCursor, OrganizerItem,
     OrganizerPage, OrganizerQuery, OrganizerView, ReplyReminder, RetentionPolicy, SearchScope,
-    TaskFilter, sender_key,
+    SubscriptionKey, TaskFilter, sender_key,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value};
 
@@ -91,20 +91,47 @@ pub(crate) fn save(
     })
 }
 
-pub(crate) fn subscription_requested(
+pub(crate) fn subscription_target(
     db: &impl ConnectionTrait,
-    key: fluxmail_proto::SubscriptionKey,
-) -> Result<bool, StorageError> {
-    let rows = query(
+    message: MessageId,
+) -> Result<Option<(SubscriptionKey, String)>, StorageError> {
+    query(
         db,
         &format!(
-            "SELECT 1 FROM unsubscribe_requests log
-             CROSS JOIN messages m ON m.id = log.message_id
+            "SELECT a.id, coalesce(a.opened_mailbox, '') AS opened,
+                    {} AS sender, {} AS list_key
+             FROM messages m
              JOIN mailboxes b ON b.id = m.mailbox_id
-             WHERE b.account_id = ? AND {} = ? AND {} = ? LIMIT 1",
+             JOIN accounts a ON a.id = b.account_id
+             WHERE m.id = ?",
             key_sql("m.sender_address"),
             key_sql("m.list_id")
         ),
+        vec![message.get().into()],
+    )?
+    .first()
+    .map(|row| {
+        Ok((
+            SubscriptionKey {
+                account: AccountId::new(column(row, "id")?),
+                sender: column(row, "sender")?,
+                list: column(row, "list_key")?,
+            },
+            column(row, "opened")?,
+        ))
+    })
+    .transpose()
+}
+
+pub(crate) fn subscription_requested(
+    db: &impl ConnectionTrait,
+    key: SubscriptionKey,
+) -> Result<bool, StorageError> {
+    let rows = query(
+        db,
+        "SELECT 1 FROM subscription_requests r JOIN accounts a ON a.id = r.account_id
+         WHERE r.account_id = ? AND r.opened = coalesce(a.opened_mailbox, '')
+           AND r.sender = ? AND r.list_id = ?",
         vec![key.account.get().into(), key.sender.into(), key.list.into()],
     )?;
     Ok(!rows.is_empty())
@@ -115,13 +142,51 @@ pub(crate) fn record_unsubscribe(
     message: MessageId,
     at: i64,
 ) -> Result<bool, StorageError> {
-    Ok(exec(
+    let Some((key, opened)) = subscription_target(db, message)? else {
+        return Ok(false);
+    };
+    record_subscription_request(db, message, &key, &opened, at)
+}
+
+/// Called in the same transaction as the issue detail, including when
+/// restoring the first identifiable issue of an older parked mailbox.
+pub(crate) fn record_subscription_request(
+    db: &impl ConnectionTrait,
+    message: MessageId,
+    key: &SubscriptionKey,
+    opened: &str,
+    at: i64,
+) -> Result<bool, StorageError> {
+    // An anonymous issue may be explicitly submitted from its reader, but
+    // there is no group for which to retain a list-level request.
+    let saved = !key.sender.is_empty()
+        && exec(
+            db,
+            "INSERT INTO subscription_requests (account_id, opened, sender, list_id, requested_at)
+         SELECT id, ?, ?, ?, ? FROM accounts WHERE id = ?
+         ON CONFLICT(account_id, opened, sender, list_id)
+         DO UPDATE SET requested_at = max(requested_at, excluded.requested_at)",
+            vec![
+                opened.into(),
+                key.sender.as_str().into(),
+                key.list.as_str().into(),
+                at.into(),
+                key.account.get().into(),
+            ],
+        )? != 0;
+    if !subscription_target(db, message)?
+        .is_some_and(|(current, active)| current == *key && active == opened)
+    {
+        return Ok(saved);
+    }
+    exec(
         db,
         "INSERT INTO unsubscribe_requests (message_id, requested_at)
-         SELECT id, ? FROM messages WHERE id = ?
+         VALUES (?, ?)
          ON CONFLICT(message_id) DO UPDATE SET requested_at = max(requested_at, excluded.requested_at)",
-        vec![at.into(), message.get().into()],
-    )? != 0)
+        vec![message.get().into(), at.into()],
+    )?;
+    Ok(true)
 }
 
 pub(crate) fn sources(
@@ -690,23 +755,16 @@ pub(crate) fn page(
         "NULL".to_owned()
     };
     // A newer issue, a different preferred label or a date filter must not
-    // make a submitted request disappear. Start at the sparse log and join
-    // after paging unless the filter itself needs the request history.
+    // make a submitted request disappear. Look up the list after paging
+    // unless the filter itself needs the request history.
     let (history, requested_at) = match request.view {
         OrganizerView::Subscriptions | OrganizerView::FilteredSubscriptions(_) => (
             format!(
                 "JOIN mailboxes b ON b.id = m.mailbox_id
-                 LEFT JOIN (
-                     SELECT owner.account_id, {} AS sender_key, {} AS list_key,
-                            max(log.requested_at) AS requested_at
-                     FROM unsubscribe_requests log
-                     CROSS JOIN messages s ON s.id = log.message_id
-                     JOIN mailboxes owner ON owner.id = s.mailbox_id
-                     GROUP BY 1, 2, 3
-                 ) prev ON prev.account_id = b.account_id AND prev.sender_key = {}
-                        AND prev.list_key = {}",
-                key_sql("s.sender_address"),
-                key_sql("s.list_id"),
+                 JOIN accounts a ON a.id = b.account_id
+                 LEFT JOIN subscription_requests prev ON prev.account_id = a.id
+                     AND prev.opened = coalesce(a.opened_mailbox, '')
+                     AND prev.sender = {} AND prev.list_id = {}",
                 key_sql("m.sender_address"),
                 key_sql("m.list_id")
             ),

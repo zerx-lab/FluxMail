@@ -1260,6 +1260,14 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| organizer::save(db, id, &record))
     }
 
+    fn subscription_target(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<(fluxmail_proto::SubscriptionKey, String)>, StorageError> {
+        self.worker
+            .run(move |db| organizer::subscription_target(db, message))
+    }
+
     fn subscription_requested(
         &self,
         key: &fluxmail_proto::SubscriptionKey,
@@ -1269,9 +1277,20 @@ impl Storage for SqliteStorage {
             .run(move |db| organizer::subscription_requested(db, key))
     }
 
-    fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError> {
-        self.worker
-            .run(move |db| organizer::record_unsubscribe(db, message, at))
+    fn record_subscription_request(
+        &mut self,
+        message: MessageId,
+        key: &fluxmail_proto::SubscriptionKey,
+        opened: &str,
+        at: i64,
+    ) -> Result<bool, StorageError> {
+        let key = key.clone();
+        let opened = opened.to_owned();
+        self.worker.run(move |db| {
+            crate::db::write(db, |txn| {
+                organizer::record_subscription_request(txn, message, &key, &opened, at)
+            })
+        })
     }
 
     fn protected_from_cleanup(

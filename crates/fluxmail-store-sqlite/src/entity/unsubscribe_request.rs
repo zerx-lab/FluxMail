@@ -1,4 +1,5 @@
-//! Successful one-click requests are kept only while the source mail exists.
+//! The issue that was submitted, for the individual message detail view.
+//! The list's history lives independently in subscription_requests.
 
 use sea_orm::entity::prelude::*;
 

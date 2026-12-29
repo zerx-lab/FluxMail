@@ -71,6 +71,7 @@ pub mod sender_screening;
 pub mod site_icon;
 pub mod smime_authority;
 pub mod smime_trust;
+pub mod subscription_request;
 pub mod tag;
 pub mod template;
 pub mod trusted_authority;

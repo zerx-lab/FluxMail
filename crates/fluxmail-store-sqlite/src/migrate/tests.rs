@@ -121,6 +121,72 @@ fn imap_settings() -> ServerSettings {
 }
 
 #[test]
+fn one_click_migration_keeps_latest_success_per_list_until_account_removal() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("CREATE TABLE subscription_requests"))
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
+               VALUES (1, 'Ada', 'ada@example.org', 'shared'), (2, 'Bob', 'bob@example.org', NULL);
+           INSERT INTO mailboxes (id, account_id, remote, path, role)
+               VALUES (1, 1, 'Inbox', '["Inbox"]', 'inbox'), (2, 2, 'Inbox', '["Inbox"]', 'inbox');
+           INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen, flagged,
+                                 answered, draft, size, has_attachments, sender, list_id)
+               VALUES (1, 1, 1, '', '[]', 1, 0, 0, 0, 0, 1, 0, '{"address":" News@EXAMPLE.ORG "}', ' Daily '),
+                      (2, 1, 2, '', '[]', 2, 0, 0, 0, 0, 1, 0, '{"address":"news@example.org"}', 'daily'),
+                      (3, 1, 3, '', '[]', 3, 0, 0, 0, 0, 1, 0, NULL, 'daily'),
+                      (4, 2, 1, '', '[]', 4, 0, 0, 0, 0, 1, 0, '{"address":"news@example.org"}', NULL);
+           INSERT INTO unsubscribe_requests (message_id, requested_at)
+               VALUES (1, 52), (2, 46), (3, 90), (4, 74);"#,
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    db.execute_batch("DELETE FROM messages").unwrap();
+    let rows = db
+        .prepare("SELECT account_id, opened, sender, list_id, requested_at FROM subscription_requests ORDER BY account_id")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                1,
+                "shared".into(),
+                "news@example.org".into(),
+                "daily".into(),
+                52
+            ),
+            (
+                2,
+                String::new(),
+                "news@example.org".into(),
+                String::new(),
+                74
+            ),
+        ]
+    );
+    db.execute_batch("DELETE FROM accounts").unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM subscription_requests", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn full_database_rolls_back_the_pin_together_with_its_bytes() {
     let mut storage = SqliteStorage::open_in_memory_with(SchemaMode::Migrate).unwrap();
     storage.worker.run(|db| {

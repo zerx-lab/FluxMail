@@ -695,6 +695,27 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // both build modes while retaining legacy fires which have no token.
     "DROP INDEX IF EXISTS calendar_reminders_by_notice;
     CREATE UNIQUE INDEX calendar_reminders_by_notice ON calendar_reminder_fires(notice_token);",
+    // Preserve the last accepted list request across deletion of its issue.
+    // Old parked issues have no List-Id until they are restored.
+    "CREATE TABLE subscription_requests (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        opened TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        list_id TEXT NOT NULL,
+        requested_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, opened, sender, list_id)
+    ) STRICT;
+    INSERT INTO subscription_requests (account_id, opened, sender, list_id, requested_at)
+        SELECT a.id, coalesce(a.opened_mailbox, ''),
+           lower(trim(coalesce(m.sender_address, ''), ' ' || char(9, 10, 13))),
+           lower(trim(coalesce(m.list_id, ''), ' ' || char(9, 10, 13))),
+           max(u.requested_at)
+        FROM unsubscribe_requests u
+        JOIN messages m ON m.id = u.message_id
+        JOIN mailboxes b ON b.id = m.mailbox_id
+        JOIN accounts a ON a.id = b.account_id
+        WHERE trim(coalesce(m.sender_address, ''), ' ' || char(9, 10, 13)) <> ''
+        GROUP BY 1, 2, 3, 4;",
 ];
 
 /// [`copy_logos`] is all of this step.

@@ -51,6 +51,8 @@ pub(crate) fn data(
              coalesce(sum(reminders), 0) AS reminders,
              (coalesce(max(annotated), 0) OR EXISTS(
                  SELECT 1 FROM kept_marks WHERE account_id = ?1
+             ) OR EXISTS(
+                 SELECT 1 FROM subscription_requests WHERE account_id = ?1
              )) AS has_annotations,
              (SELECT count(*) FROM attachment_pins p JOIN messages m ON m.id = p.message_id
               WHERE m.mailbox_id IN (SELECT id FROM folders)) AS offline_files,

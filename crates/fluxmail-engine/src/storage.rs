@@ -1118,16 +1118,38 @@ pub trait Storage: Send {
         record: &fluxmail_proto::MessageRecord,
     ) -> Result<bool, StorageError>;
 
-    /// Prior request on any issue of this account's list, including
-    /// messages that no longer pass the current folder or search filter.
+    /// Capture the list and the open mailbox together before making a
+    /// request. Either the message or the open mailbox can change in flight.
+    fn subscription_target(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<(fluxmail_proto::SubscriptionKey, String)>, StorageError>;
+
+    /// Prior request on this list of the open mailbox, including issues
+    /// that have since been deleted.
     fn subscription_requested(
         &self,
         key: &fluxmail_proto::SubscriptionKey,
     ) -> Result<bool, StorageError>;
 
-    /// Record an accepted one-click request, without storing the URL or
-    /// duplicating sender details. Returns false if the source is gone.
-    fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError>;
+    /// Save the accepted request under its original list, without the URL.
+    /// Mark the issue too if it still belongs to that list. Never recreate
+    /// data after account deletion. Returns whether any timestamp was saved.
+    fn record_subscription_request(
+        &mut self,
+        message: MessageId,
+        key: &fluxmail_proto::SubscriptionKey,
+        opened: &str,
+        at: i64,
+    ) -> Result<bool, StorageError>;
+
+    /// Record an already accepted request from a known issue.
+    fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError> {
+        let Some((key, opened)) = self.subscription_target(message)? else {
+            return Ok(false);
+        };
+        self.record_subscription_request(message, &key, &opened, at)
+    }
 
     /// The supplied messages held back by a mark, pending reminder, local
     /// work or the policy's read/star options on any label in this account.

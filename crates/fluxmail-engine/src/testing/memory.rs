@@ -115,6 +115,7 @@ struct StorageData {
     kept_marks: Vec<KeptMarks>,
     /// The mailbox each account has open, as `set_opened_mailbox` named it.
     opened: HashMap<AccountId, String>,
+    subscription_requests: HashMap<(fluxmail_proto::SubscriptionKey, String), i64>,
     parked: Vec<Parked>,
     forgotten: std::collections::BTreeSet<String>,
     sender_logos: HashMap<String, SenderLogoRecord>,
@@ -1529,6 +1530,8 @@ impl Storage for MemoryStorage {
         data.delete_mailboxes(&gone);
         data.kept_marks.retain(|kept| kept.name.account != id);
         data.opened.remove(&id);
+        data.subscription_requests
+            .retain(|(key, _), _| key.account != id);
         data.parked.retain(|parked| parked.account != id);
         let signing: Vec<IdentityId> = data
             .identities
@@ -4336,20 +4339,59 @@ impl Storage for MemoryStorage {
         Ok(true)
     }
 
+    fn subscription_target(
+        &self,
+        id: MessageId,
+    ) -> Result<Option<(fluxmail_proto::SubscriptionKey, String)>, StorageError> {
+        let data = locked(&self.0);
+        Ok(data.messages.iter().find(|m| m.summary.id == id).map(|m| {
+            let key = fluxmail_proto::SubscriptionKey::of(&m.summary);
+            let opened = data.opened.get(&key.account).cloned().unwrap_or_default();
+            (key, opened)
+        }))
+    }
+
     fn subscription_requested(
         &self,
         key: &fluxmail_proto::SubscriptionKey,
     ) -> Result<bool, StorageError> {
-        Ok(locked(&self.0).messages.iter().any(|m| {
-            m.unsubscribe_requested_at.is_some()
-                && fluxmail_proto::SubscriptionKey::of(&m.summary) == *key
-        }))
+        let data = locked(&self.0);
+        let opened = data.opened.get(&key.account).cloned().unwrap_or_default();
+        Ok(data
+            .subscription_requests
+            .contains_key(&(key.clone(), opened)))
     }
 
-    fn record_unsubscribe(&mut self, id: MessageId, at: i64) -> Result<bool, StorageError> {
+    fn record_subscription_request(
+        &mut self,
+        id: MessageId,
+        key: &fluxmail_proto::SubscriptionKey,
+        opened: &str,
+        at: i64,
+    ) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
-        let Some(row) = data.message_mut(id) else {
+        if !data
+            .accounts
+            .iter()
+            .any(|account| account.id == key.account)
+        {
             return Ok(false);
+        }
+        let saved = !key.sender.is_empty();
+        if saved {
+            data.subscription_requests
+                .entry((key.clone(), opened.to_owned()))
+                .and_modify(|time| *time = (*time).max(at))
+                .or_insert(at);
+        }
+        if data.opened.get(&key.account).map_or("", String::as_str) != opened {
+            return Ok(saved);
+        }
+        let Some(row) = data
+            .message_mut(id)
+            .filter(|m| fluxmail_proto::SubscriptionKey::of(&m.summary) == *key)
+        else {
+            return Ok(saved);
         };
         row.unsubscribe_requested_at = row.unsubscribe_requested_at.max(Some(at));
         Ok(true)
@@ -4965,6 +5007,15 @@ impl Storage for MemoryStorage {
             message.unsubscribe_requested_at = message
                 .unsubscribe_requested_at
                 .max(parked.unsubscribe_requested_at);
+            if let Some(at) = parked.unsubscribe_requested_at {
+                let key = fluxmail_proto::SubscriptionKey::of(&message.summary);
+                if !key.sender.is_empty() {
+                    data.subscription_requests
+                        .entry((key, opened.clone()))
+                        .and_modify(|time| *time = (*time).max(at))
+                        .or_insert(at);
+                }
+            }
             let summary = &mut message.summary;
             changed.insert(summary.id);
             summary.snoozed_until = summary.snoozed_until.or(parked.snoozed_until);

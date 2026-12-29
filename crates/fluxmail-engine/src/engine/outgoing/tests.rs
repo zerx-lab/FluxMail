@@ -192,7 +192,7 @@ fn start(fixture: &Fixture, smtp: &Smtp, http: Http) -> (Engine, Receiver<Event>
 fn start_with_verifier(
     fixture: &Fixture,
     smtp: &Smtp,
-    http: Http,
+    http: impl UnsubscribeHttp + 'static,
     verified: bool,
 ) -> (Engine, Receiver<Event>) {
     let mut services = fixture.services();

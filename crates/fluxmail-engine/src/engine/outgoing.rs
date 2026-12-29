@@ -1078,7 +1078,7 @@ impl Engine {
         // An explicit mail confirmation selects that route, not an implicit
         // fallback: re-read its exact fields without depending on DKIM DNS.
         let mail_only = matches!(approved, Some(UnsubscribeMethod::Mailto { .. }));
-        let _claim = self.claim_subscription(message, expected.as_ref())?;
+        let claim = self.claim_subscription(message, expected.as_ref())?;
         let _scope = self.unsubscribe_scope(message)?;
         let way = self.way_out(message, &self.message_source(message)?.raw, mail_only)?;
         if let Some(method) = approved {
@@ -1109,10 +1109,13 @@ impl Engine {
                 if let Some(group) = expected {
                     self.recheck_subscription(message, group)?;
                 }
+                if !claim.live() {
+                    return Err(UnsubscribeError::Changed.into());
+                }
                 self.shared.unsubscribe_http.post_one_click(&url)?;
                 // A local write failure cannot undo the POST. Reporting a
                 // failed request here would invite an accidental resend.
-                if let Err(error) = self.record_unsubscribe(message) {
+                if let Err(error) = self.record_unsubscribe(message, &claim) {
                     log::warn!("could not save one-click request time: {error}");
                 }
                 Ok(())
@@ -1128,10 +1131,16 @@ impl Engine {
         }
     }
 
-    fn record_unsubscribe(&self, message: MessageId) -> Result<(), Error> {
+    fn record_unsubscribe(
+        &self,
+        message: MessageId,
+        claim: &super::subscriptions::Claim<'_>,
+    ) -> Result<(), Error> {
         let at = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
-        if storage.record_unsubscribe(message, at)? {
+        if claim.live()
+            && storage.record_subscription_request(message, &claim.key, &claim.opened, at)?
+        {
             storage.publish(Event::UnsubscribeRequested { message, at });
         }
         Ok(())

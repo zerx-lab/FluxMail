@@ -128,7 +128,7 @@ fn organizer_subscriptions_keep_accounts_and_lists_separate_and_page_with_ties()
 }
 
 #[test]
-fn organizer_keeps_one_click_history_until_the_source_is_permanently_removed() {
+fn organizer_keeps_list_history_after_permanent_removal_without_marking_another_issue() {
     let mut db = empty_storage();
     let who = account(&mut db);
     let inbox = folder(&mut db, who, MailboxRole::Inbox);
@@ -172,9 +172,61 @@ fn organizer_keeps_one_click_history_until_the_source_is_permanently_removed() {
     db.delete_messages(&[held]).unwrap();
     assert_eq!(
         db.organizer(&request).unwrap().items[1].unsubscribe_requested_at,
-        None
+        Some(11)
     );
     assert!(!db.record_unsubscribe(held, 22).unwrap());
+    let (key, _) = db.subscription_target(new).unwrap().unwrap();
+    assert!(db.subscription_requested(&key).unwrap());
+    let detail = db.organizer(&query(key.view())).unwrap();
+    assert_eq!(detail.rows, 1);
+    assert_eq!(detail.items[0].message.id, new);
+    assert_eq!(detail.items[0].unsubscribe_requested_at, None);
+}
+
+#[test]
+fn delayed_one_click_receipts_belong_only_to_the_original_open_mailbox_and_account() {
+    use fluxmail_proto::{SubscriptionFilter, SubscriptionKey};
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let issue = |uid| {
+        let mut letter = mail(uid, "Weekly", &[]);
+        letter.list_id = Some(" News ".into());
+        letter
+    };
+    db.set_opened_mailbox(who, "first").unwrap();
+    let old = insert(&mut db, inbox, issue(1));
+    let (key, opened) = db.subscription_target(old).unwrap().unwrap();
+    db.delete_messages(&[old]).unwrap();
+    db.set_opened_mailbox(who, "second").unwrap();
+    let second = insert(&mut db, inbox, issue(2));
+    assert!(
+        db.record_subscription_request(old, &key, &opened, 42)
+            .unwrap()
+    );
+    assert!(!db.subscription_requested(&key).unwrap());
+    let requested = query(OrganizerView::FilteredSubscriptions(
+        SubscriptionFilter::Requested,
+    ));
+    assert_eq!(db.organizer(&requested).unwrap().rows, 0);
+    db.delete_messages(&[second]).unwrap();
+    db.set_opened_mailbox(who, "first").unwrap();
+    assert!(db.subscription_requested(&key).unwrap());
+    let later = insert(&mut db, inbox, issue(3));
+    let page = db.organizer(&requested).unwrap();
+    assert_eq!(page.rows, 1);
+    assert_eq!(page.items[0].message.id, later);
+    assert_eq!(page.items[0].unsubscribe_requested_at, Some(42));
+    assert_eq!(SubscriptionKey::of(&page.items[0].message), key);
+    db.delete_messages(&[later]).unwrap();
+    let owner = db.account(who).unwrap().unwrap();
+    assert!(db.account_removal_data(&owner).unwrap().0.has_annotations);
+    assert!(db.delete_account(who).unwrap());
+    assert!(
+        !db.record_subscription_request(old, &key, &opened, 43)
+            .unwrap()
+    );
+    assert!(!db.subscription_requested(&key).unwrap());
 }
 
 #[test]

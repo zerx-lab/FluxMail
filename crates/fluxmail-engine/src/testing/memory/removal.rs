@@ -56,6 +56,10 @@ pub(super) fn data(
             || row.unsubscribe_requested_at.is_some();
     }
     data.has_annotations |= db.kept_marks.iter().any(|mark| mark.name.account == id);
+    data.has_annotations |= db
+        .subscription_requests
+        .keys()
+        .any(|(key, _)| key.account == id);
     for row in db.parked.iter().filter(|row| row.account == id) {
         add_record(&mut data, &row.record)?;
         data.reminders +=
