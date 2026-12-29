@@ -13,11 +13,11 @@ use fluxmail_proto::{
 
 use super::{from_bob, message, subjects};
 use crate::{
-    Abandon, Error, Storage,
+    Abandon, Engine, EngineOptions, Error, Storage,
     driver::{Job, Request, SearchTarget},
-    engine::rig::{Rig, server},
+    engine::rig::{Rig, is_idle, server},
     shared::{Control, Signals},
-    testing::{Call, imap_settings, settings, unseen},
+    testing::{Call, imap_settings, manual_sync, settings, unseen},
 };
 
 fn seeded() -> Rig {
@@ -84,6 +84,105 @@ fn searched(call: &Call) -> bool {
 fn assert_local(result: &SearchResult) {
     assert_eq!(subjects(result), ["stored 2", "stored 1", "stored 0"]);
     assert_eq!(result.remote, RemoteSearch::NotRequested);
+}
+
+fn timed_search() -> Rig {
+    let fx = server();
+    fx.server.deliver_raw(
+        "INBOX",
+        &message("stored", "Tue, 05 Mar 2024 09:00:00 +0000"),
+        unseen(),
+    );
+    let account = fx.configured_account("ada@example.com").id;
+    let release = fx.server.hold_next_connect();
+    let engine = Engine::new(
+        fx.services(),
+        EngineOptions {
+            fetch_timeout: Duration::from_millis(150),
+            ..manual_sync(50)
+        },
+    );
+    let events = engine.subscribe();
+    release.send(()).unwrap();
+    let rig = Rig {
+        fx,
+        engine,
+        events,
+        account,
+    };
+    rig.until(is_idle);
+    rig.fx.server.clear_calls();
+    rig
+}
+
+#[test]
+fn a_checked_search_that_times_out_behind_sync_never_sends_its_terms() {
+    let rig = timed_search();
+    let release = rig.fx.server.hold_next_list();
+    rig.engine
+        .execute(Command::Sync {
+            account: Some(rig.account),
+        })
+        .unwrap();
+    rig.fx
+        .server
+        .wait_for_calls("a delayed mailbox list", |calls| {
+            calls.contains(&Call::List)
+        });
+    let result = checked(&rig, request(&rig), address(), settings());
+    release.send(()).unwrap();
+    rig.until(is_idle);
+    // A second sync is a barrier for jobs still queued behind the first.
+    rig.sync();
+    assert_eq!(subjects(&result), ["stored"]);
+    assert!(matches!(
+        result.remote,
+        RemoteSearch::Failed(Failure {
+            kind: FailureKind::Unavailable,
+            ..
+        })
+    ));
+    assert!(!rig.fx.server.calls().iter().any(searched));
+    // A new explicit request may use this connection.
+    assert_eq!(
+        checked(&rig, request(&rig), address(), settings()).remote,
+        RemoteSearch::Complete
+    );
+    assert!(rig.fx.server.calls().iter().any(searched));
+}
+
+#[test]
+fn a_checked_search_that_times_out_reconnecting_does_not_replay_its_terms() {
+    let rig = timed_search();
+    let release = rig.fx.server.hold_next_connect();
+    let mut lost = false;
+    rig.fx.server.drop_on(move |call| {
+        if lost || !searched(call) {
+            return false;
+        }
+        lost = true;
+        true
+    });
+    let result = checked(&rig, request(&rig), address(), settings());
+    release.send(()).unwrap();
+    rig.sync();
+    assert_eq!(subjects(&result), ["stored"]);
+    assert!(matches!(
+        result.remote,
+        RemoteSearch::Failed(Failure {
+            kind: FailureKind::Unavailable,
+            ..
+        })
+    ));
+    assert_eq!(
+        rig.fx
+            .server
+            .calls()
+            .iter()
+            .filter(|call| searched(call))
+            .count(),
+        1
+    );
 }
 
 #[test]

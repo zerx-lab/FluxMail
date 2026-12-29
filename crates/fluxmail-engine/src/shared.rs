@@ -488,7 +488,9 @@ impl Shared {
         search_target: Option<Arc<SearchTarget>>,
     ) -> Result<Reply, Error> {
         let history = matches!(request, Request::Older { .. });
-        let pending = self.hand_over(account, request, Abandon::default(), search_target)?;
+        let abandon = Abandon::default();
+        let expire = search_target.is_some().then(|| abandon.clone());
+        let pending = self.hand_over(account, request, abandon, search_target)?;
         let wait = if history {
             // Check stop even if the connection has not yet unwound.
             Duration::from_millis(250)
@@ -502,6 +504,12 @@ impl Shared {
                     return Err(Error::SyncUnavailable(account));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if !history => {
+                    // A one-off search may still be queued behind a sync or
+                    // login. Do not send its terms after returning local hits.
+                    // A fetch already in flight can still fill the cache.
+                    if let Some(expire) = expire {
+                        expire.abandon();
+                    }
                     return Err(Error::FetchTimedOut);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {

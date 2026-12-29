@@ -417,14 +417,30 @@ pub(crate) struct Job {
     pub(crate) search_target: Option<Arc<SearchTarget>>,
 }
 
+/// Rechecked immediately before dispatch, including after a slow login.
+#[derive(Clone, Copy)]
+pub(crate) struct SearchApproval<'a> {
+    pub(crate) target: &'a SearchTarget,
+    pub(crate) expired: &'a Abandon,
+}
+
 impl Job {
-    /// Whether the answer is not worth getting any more. A file nobody waits
-    /// for is not; anything else is kept for later all the same.
+    pub(crate) fn search_approval(&self) -> Option<SearchApproval<'_>> {
+        self.search_target.as_deref().map(|target| SearchApproval {
+            target,
+            expired: &self.abandon,
+        })
+    }
+
+    /// Skip abandoned file reads and expired one-off searches. Other
+    /// requests can still populate the cache after the caller has left.
     pub(crate) fn is_abandoned(&self) -> bool {
-        matches!(
-            self.request,
-            Request::Part { .. } | Request::PartRange { .. }
-        ) && self.abandon.is_abandoned()
+        (self.search_target.is_some()
+            || matches!(
+                self.request,
+                Request::Part { .. } | Request::PartRange { .. }
+            ))
+            && self.abandon.is_abandoned()
     }
 }
 
