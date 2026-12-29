@@ -22,6 +22,8 @@ const CHANGED: &str = "The account or server changed. Open advanced search to ch
 
 thread_local! {
     static PROBE: Cell<Option<Store>> = const { Cell::new(None) };
+    static PHONE_PROBE: Cell<bool> = const { Cell::new(false) };
+    static CONFLICT: Cell<Option<bool>> = const { Cell::new(None) };
     static LOCAL_RESULT: Cell<bool> = const { Cell::new(false) };
     static SWITCH_DURING_SEARCH: Cell<bool> = const { Cell::new(false) };
 }
@@ -29,6 +31,8 @@ thread_local! {
 // Only server_search_requires_an_explicit_run_and_never_repeats_on_arrival
 // installs the probe. Other fixtures cannot contribute to its request log.
 static CALLS: Mutex<Vec<Search>> = Mutex::new(Vec::new());
+static PHONE_CALLS: AtomicU32 = AtomicU32::new(0);
+static CONFLICT_CALLS: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSettings)>) -> bool {
     assert_eq!(
@@ -45,6 +49,20 @@ pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSett
                 && entry.settings.as_ref() == Some(settings)
         }));
     }
+    if CONFLICT.get().is_some() {
+        CONFLICT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    if PHONE_PROBE.get() {
+        assert_eq!(search.scope, SearchScope::Account(ACCOUNT));
+        assert_eq!(search.criteria.subject.as_deref(), Some("Dome"));
+        assert!(
+            matches!(target, Some((address, ServerSettings::Graph(graph)))
+            if address.as_str() == "ada@example.org" && graph.mailbox.as_ref()
+                .is_some_and(|mailbox| mailbox.as_str() == "team@example.org"))
+        );
+        PHONE_CALLS.fetch_add(1, Ordering::SeqCst);
+        return false;
+    }
     if PROBE.get().is_none() {
         return false;
     }
@@ -58,6 +76,10 @@ pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSett
 
 pub(super) fn no_folder() -> bool {
     LOCAL_RESULT.get()
+}
+
+pub(super) fn conflict() -> bool {
+    CONFLICT.get() == Some(true)
 }
 
 pub(super) fn publish(page: &mut SearchResult, later: bool) {
@@ -82,8 +104,12 @@ pub(super) fn publish(page: &mut SearchResult, later: bool) {
 }
 
 pub(super) fn fixture(store: Store) {
-    on_host_event("search-probe", move |_| {
-        PROBE.set(Some(store));
+    on_host_event("search-probe", move |event| {
+        if event.as_str() == Some("phone") {
+            PHONE_PROBE.set(true);
+        } else {
+            PROBE.set(Some(store));
+        }
         let mut folder = store
             .mailboxes()
             .into_iter()
@@ -98,6 +124,9 @@ pub(super) fn fixture(store: Store) {
     });
     on_host_event("search-local", |event| {
         LOCAL_RESULT.set(event.as_bool().unwrap())
+    });
+    on_host_event("search-conflict", |event| {
+        CONFLICT.set(Some(event.as_bool().unwrap()))
     });
     on_host_event("search-provider", move |event| {
         provider(store, event.as_str().unwrap());
@@ -324,6 +353,122 @@ fn server_search_requires_an_explicit_run_and_never_repeats_on_arrival() {
     app.wait_for("On this device · ada@example.org").unwrap();
     app.wait_for_gone(REPEAT, GONE).unwrap();
     calls(&mut app, 10);
+}
+
+#[test]
+fn a_worker_target_conflict_keeps_paging_local_until_the_user_chooses_again() {
+    let dir = tempdir().unwrap();
+    let messages = (1..=135)
+        .map(|uid| NewMessage {
+            uid,
+            subject: format!("Dome {uid:03}"),
+            date: 1_700_000_000 - i64::from(uid),
+            ..NewMessage::default()
+        })
+        .collect();
+    let mut app = start_messages(dir.path(), messages, Idiom::Desktop);
+    app.wait_for("id:pane-mailbox >> text:Dome 001").unwrap();
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    app.send_host_event("search-online", json!(true)).unwrap();
+    app.send_host_event("search-conflict", json!(false))
+        .unwrap();
+    open(&mut app);
+    account(&mut app, "Ada");
+    app.type_text(SUBJECT_FIELD, "Dome").unwrap();
+    app.press(INCLUDE).unwrap();
+    app.press(SERVER).unwrap();
+    app.wait_for(REPEAT).unwrap();
+    app.wait_for(MORE).unwrap();
+    assert_eq!(CONFLICT_CALLS.load(Ordering::SeqCst), 1);
+
+    // A provider change reaches the worker before the UI. Its old settings
+    // still appear eligible, even after the worker reconnects.
+    app.send_host_event("search-conflict", json!(true)).unwrap();
+    app.press(MORE).unwrap();
+    app.wait_for(CHANGED).unwrap();
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome 001").unwrap();
+    app.send_host_event("search-conflict", json!(false))
+        .unwrap();
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.wait(SETTLED).unwrap();
+    assert!(!app.screen().matches(TRY).unwrap());
+    assert!(!app.screen().matches(REPEAT).unwrap());
+    app.press(MORE).unwrap();
+    app.wait_for_gone(MORE, GONE).unwrap();
+    app.wait_for(CHANGED).unwrap();
+    assert_eq!(CONFLICT_CALLS.load(Ordering::SeqCst), 2);
+
+    // The same terms need a fresh explicit choice. Recheck the target
+    // even on the first page of a later run.
+    open(&mut app);
+    app.press(INCLUDE).unwrap();
+    app.press(SERVER).unwrap();
+    app.wait_for(REPEAT).unwrap();
+    app.wait_for(MORE).unwrap();
+    assert_eq!(CONFLICT_CALLS.load(Ordering::SeqCst), 3);
+    app.send_host_event("search-conflict", json!(true)).unwrap();
+    app.press(REPEAT).unwrap();
+    app.wait_for(CHANGED).unwrap();
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait(SETTLED).unwrap();
+    assert!(!app.screen().matches(TRY).unwrap());
+    assert_eq!(CONFLICT_CALLS.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn phone_server_search_retries_only_the_shared_mailbox_chosen_among_namesakes() {
+    let dir = tempdir().unwrap();
+    let mut app = start_for(
+        dir.path(),
+        Some(NewMessage {
+            uid: 1,
+            subject: SUBJECT.to_owned(),
+            ..NewMessage::default()
+        }),
+        Idiom::Phone,
+    );
+    app.wait_for("label:Search mail").unwrap();
+    app.send_host_event("two-accounts", json!(true)).unwrap();
+    app.send_host_event("search-probe", json!("phone")).unwrap();
+    app.send_host_event("search-provider", json!("graph"))
+        .unwrap();
+    app.send_host_event("search-online", json!(false)).unwrap();
+    open(&mut app);
+    account(&mut app, "Ada · ben@example.org");
+    app.wait_for("text:/mail server for ben@example.org/")
+        .unwrap();
+    app.type_text(SUBJECT_FIELD, "Dome").unwrap();
+    app.press(INCLUDE).unwrap();
+    app.wait_for(SERVER).unwrap();
+    account(&mut app, "Ada · ada@example.org");
+    app.wait_for(LOCAL).unwrap();
+    app.wait_for("text:/mail server for team@example.org/")
+        .unwrap();
+    app.press(INCLUDE).unwrap();
+    app.wait_for(SERVER).unwrap();
+    assert_eq!(PHONE_CALLS.load(Ordering::SeqCst), 0);
+    app.press(SERVER).unwrap();
+    app.wait_for(TRY).unwrap();
+    app.wait_for("Device and servers · team@example.org")
+        .unwrap();
+    app.wait_for("text:Dome schedule").unwrap();
+    app.send_host_event("search-online", json!(true)).unwrap();
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.wait(SETTLED).unwrap();
+    assert_eq!(PHONE_CALLS.load(Ordering::SeqCst), 1);
+    app.press(TRY).unwrap();
+    app.wait_for(REPEAT).unwrap();
+    app.wait_for("Device and servers · team@example.org")
+        .unwrap();
+    app.press("role:button[Clear search]").unwrap();
+    app.wait_for_gone(REPEAT, GONE).unwrap();
+    app.wait_for("text:Dome schedule").unwrap();
+    open(&mut app);
+    assert!(!app.screen().enabled(INCLUDE).unwrap());
+    app.press("role:button[Cancel]").unwrap();
+    app.wait(SETTLED).unwrap();
+    assert_eq!(PHONE_CALLS.load(Ordering::SeqCst), 2);
 }
 
 #[test]

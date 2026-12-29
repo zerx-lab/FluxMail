@@ -91,7 +91,9 @@ impl Backend for HoldingBackend {
             return Box::pin(async move {
                 let response = local.await?;
                 if let Response::Search(mut page) = response {
-                    page.remote = if server::no_folder() {
+                    page.remote = if server::conflict() {
+                        RemoteSearch::Failed(Failure::new(FailureKind::Conflict, "stale target"))
+                    } else if server::no_folder() {
                         RemoteSearch::NotRequested
                     } else if online {
                         if recording {
@@ -336,6 +338,10 @@ fn start_with(data: &Path, message: Option<NewMessage>) -> Headless {
 }
 
 fn start_for(data: &Path, message: Option<NewMessage>, idiom: Idiom) -> Headless {
+    start_messages(data, message.into_iter().collect(), idiom)
+}
+
+fn start_messages(data: &Path, messages: Vec<NewMessage>, idiom: Idiom) -> Headless {
     let mut storage = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
     // Without server settings no worker tells sync states of its own.
     let (account, _) = storage
@@ -360,9 +366,9 @@ fn start_for(data: &Path, message: Option<NewMessage>, idiom: Idiom) -> Headless
         .unwrap()
         .mailbox
         .id;
-    if let Some(message) = message {
-        let stored = storage.insert_messages(inbox, vec![message]).unwrap();
-        assert_eq!(stored.added[0].id, MESSAGE);
+    if !messages.is_empty() {
+        let stored = storage.insert_messages(inbox, messages).unwrap();
+        assert_eq!(stored.added.first().unwrap().id, MESSAGE);
     }
     drop(storage);
 

@@ -26,9 +26,9 @@ pub(super) use split::{reader_handle, reader_in_front, split_options, split_read
 pub(super) use swipes::action_label as swipe_label;
 
 use fluxmail_proto::{
-    AccountId, Correspondent, Event, GmailView, JunkState, MailView, Mailbox as Folder, MailboxId,
-    MailboxRole, MessageId, MessageScope, MessageSummary, RemoteSearch, SavedSearchId, Screening,
-    Search, SearchCriteria, SearchCursor, SearchScope,
+    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
+    Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
+    RemoteSearch, SavedSearchId, Screening, Search, SearchCriteria, SearchCursor, SearchScope,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::{element::StyleRefinement, prelude::*};
@@ -295,7 +295,10 @@ impl Source {
         self.query().is_some_and(|query| query.remote)
     }
 
-    fn blocked(&self, store: Store) -> Option<&'static str> {
+    fn blocked(&self, store: Store, revoked: Signal<Option<Source>>) -> Option<&'static str> {
+        if revoked.with(|held| held.as_ref() == Some(self)) {
+            return Some("search.server.changed");
+        }
         self.run().and_then(|run| run.blocked(store))
     }
 
@@ -483,6 +486,7 @@ pub(super) struct MailList {
     sync: Memo<Report>,
     coverage: super::search_editor::Coverage,
     search: Signal<Option<Rc<Run>>>,
+    revoked: Signal<Option<Source>>,
     blocked: Memo<Option<&'static str>>,
     filter: Signal<Filter>,
     limit: Signal<u32>,
@@ -567,6 +571,7 @@ impl MailList {
         let folder_id = computed(move || nav.folder(store));
         let folder = computed(move || store.managed_folder(folder_id.get()?));
         let search = signal(None::<Rc<Run>>);
+        let revoked = signal(None::<Source>);
         let draft = signal(String::new());
         let filter = signal(Filter::All);
         let mailbox_scope = computed(move || {
@@ -646,6 +651,7 @@ impl MailList {
             batch(|| {
                 draft.set(String::new());
                 search.set(None);
+                revoked.set(None);
                 filter.set(Filter::All);
                 selection_batch.clear();
                 selection.set(None);
@@ -811,7 +817,15 @@ impl MailList {
                 });
                 started.replace(Some(revision));
                 missed.replace(Some(Missed::default()));
-                let loaded = load(store, source.clone(), limit, previous.as_deref(), local).await;
+                let loaded = load(
+                    store,
+                    source.clone(),
+                    limit,
+                    previous.as_deref(),
+                    local,
+                    revoked,
+                )
+                .await;
                 let since = missed.replace(None).unwrap_or_default();
                 let page = match loaded {
                     Ok(page) => {
@@ -902,7 +916,7 @@ impl MailList {
                     })
             })
         });
-        let blocked = computed(move || source.with(|source| source.blocked(store)));
+        let blocked = computed(move || source.with(|source| source.blocked(store, revoked)));
         // A changed or unavailable server invalidates the displayed snapshot.
         // Keep the replacement local even if the worker recovers before the
         // resource actually runs. Recovery alone must not send another query.
@@ -1056,6 +1070,7 @@ impl MailList {
                 })
             }),
             search,
+            revoked,
             blocked,
             filter,
             limit,
@@ -1367,6 +1382,7 @@ impl MailList {
             self.set_selection(None);
             self.batch.clear();
             self.limit.set(PAGE_SIZE);
+            self.revoked.set(None);
             self.search.set(term);
             if repeat {
                 // Resetting the limit alone can look like pagination when
@@ -1470,9 +1486,10 @@ async fn load(
     limit: u32,
     previous: Option<&Page>,
     local: bool,
+    revoked: Signal<Option<Source>>,
 ) -> Result<Page, Message> {
     let previous = previous.filter(|page| {
-        page.remote == RemoteSearch::NotRequested || source.blocked(store).is_none()
+        page.remote == RemoteSearch::NotRequested || source.blocked(store, revoked).is_none()
     });
     let mut rows = previous.map_or_else(Vec::new, |page| page.rows.clone());
     let prefix = rows.len();
@@ -1511,7 +1528,7 @@ async fn load(
             // the whole search is the only way back to the server.
             if local
                 || previous.is_some_and(|page| page.remote == RemoteSearch::NotRequested)
-                || source.blocked(store).is_some()
+                || source.blocked(store, revoked).is_some()
             {
                 search.remote = false;
             }
@@ -1529,13 +1546,25 @@ async fn load(
             search.cursor = cursor;
             let next = loop {
                 let response = run.page(store, search.clone()).await;
+                // The worker can observe a new destination while reconnecting
+                // before the account event reaches this view. Retrying or
+                // paging must stay local until the user chooses again.
+                if search.remote
+                    && matches!(search.scope, SearchScope::Account(_))
+                    && response.as_ref().is_ok_and(|page| {
+                        matches!(&page.remote, RemoteSearch::Failed(error)
+                            if error.kind == FailureKind::Conflict)
+                    })
+                {
+                    revoked.set(Some(source.clone()));
+                }
                 // Settings can change while the server is answering. Do
                 // not mix a previous provider's page with the new mailbox.
                 let declined = previous.is_some()
                     && response
                         .as_ref()
                         .is_ok_and(|page| page.remote == RemoteSearch::NotRequested);
-                if search.remote && (source.blocked(store).is_some() || declined) {
+                if search.remote && (source.blocked(store, revoked).is_some() || declined) {
                     search.remote = false;
                     search.limit = u32::try_from(limit).unwrap_or(u32::MAX);
                     search.cursor = None;
