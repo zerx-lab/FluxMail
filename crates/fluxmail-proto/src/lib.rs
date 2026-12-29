@@ -111,7 +111,7 @@ pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
     ContactGroup, ContactId, ContactImport, ContactImportReview, ContactPage, ContactPageRequest,
     ContactPhone, ContactPhoto, ContactScope, ContactSort, ContactSource, ContactSummary,
-    ContactUrl,
+    ContactTeam, ContactUrl,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, DiscoveredCertificate,

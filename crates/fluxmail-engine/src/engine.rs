@@ -324,6 +324,7 @@ impl Engine {
                 self.contacts(&search, limit).map(Response::Contacts)
             }
             Query::ContactPage { request } => self.contact_page(request).map(Response::ContactPage),
+            Query::ContactTeams => self.contact_teams().map(Response::ContactTeams),
             Query::ContactsByEmail { address } => self
                 .contacts_by_email(&address)
                 .map(Response::ContactsByEmail),

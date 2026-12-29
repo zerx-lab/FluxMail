@@ -717,7 +717,18 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         WHERE trim(coalesce(m.sender_address, ''), ' ' || char(9, 10, 13)) <> ''
         GROUP BY 1, 2, 3, 4;",
     CONTACT_DEPARTMENT_STEP,
+    CONTACT_DIRECTORY_STEP,
 ];
+
+/// Make directory queries independent of the size of photos and notes.
+const CONTACT_DIRECTORY_STEP: &str = "ALTER TABLE contacts ADD COLUMN department TEXT;
+     ALTER TABLE contacts ADD COLUMN title TEXT NOT NULL DEFAULT '';
+     UPDATE contacts SET
+         department = CASE WHEN json_type(details, '$.department') = 'text'
+                           THEN json_extract(details, '$.department') END,
+         title = CASE WHEN json_type(details, '$.title') = 'text'
+                      THEN json_extract(details, '$.title') ELSE '' END
+     WHERE json_valid(details);";
 
 const CONTACT_DEPARTMENT_STEP: &str = "-- Recover departments from saved contact cards.";
 

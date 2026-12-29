@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fluxmail_proto::{
     AccountId, Contact, ContactId, ContactPage, ContactPageRequest, ContactScope, ContactSort,
-    ContactSummary, EmailAddress,
+    ContactSummary, ContactTeam, EmailAddress,
 };
 use pinyin::ToPinyin;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -12,17 +12,52 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use super::{Engine, Error, MemberIndex, frecency, new_source, visible_group};
 
 impl Engine {
+    pub(in crate::engine) fn contact_teams(&self) -> Result<Vec<ContactTeam>, Error> {
+        let candidates = self.shared.lock()?.contact_candidates(false)?;
+        let mut teams = BTreeMap::new();
+        for candidate in candidates {
+            let person = candidate.summary;
+            let Some(book) = person.book else {
+                continue;
+            };
+            if person.collected {
+                continue;
+            }
+            let key = (
+                book.clone(),
+                person.organization.clone(),
+                person.department.clone(),
+            );
+            let team = teams.entry(key).or_insert_with(|| ContactTeam {
+                book,
+                source: person.source,
+                organization: person.organization,
+                department: person.department,
+                count: 0,
+                example: String::new(),
+            });
+            team.count = team.count.saturating_add(1);
+            if team.example.is_empty() || !person.name.is_empty() && person.name < team.example {
+                team.example = person.name;
+            }
+        }
+        Ok(teams.into_values().collect())
+    }
+
     pub(in crate::engine) fn contact_page(
         &self,
         request: ContactPageRequest,
     ) -> Result<ContactPage, Error> {
         let ContactPageRequest {
             search,
-            scope,
+            mut scope,
             sort,
             offset,
             limit,
         } = request;
+        if let ContactScope::Team { title, .. } = &mut scope {
+            *title = fold(title.trim()).into_owned();
+        }
         let terms: Vec<_> = search
             .split_whitespace()
             .map(fold)
@@ -205,6 +240,25 @@ impl Members {
                     .source
                     .as_ref()
                     .is_some_and(|source| source.account == *id),
+                ContactScope::Team {
+                    book,
+                    organization,
+                    department,
+                    title,
+                } => {
+                    !contact.collected
+                        && contact.book.as_ref() == Some(book)
+                        && organization
+                            .as_ref()
+                            .is_none_or(|org| org == &contact.organization)
+                        && department
+                            .as_ref()
+                            .is_none_or(|unit| unit == &contact.department)
+                        && (title.is_empty() || {
+                            let held = fold(&contact.title);
+                            title.split_whitespace().all(|term| held.contains(term))
+                        })
+                }
                 ContactScope::Frequent => contact.uses > 0,
                 ContactScope::Group(_)
                 | ContactScope::Ids(_)
@@ -230,10 +284,8 @@ fn duplicate_addresses(
         if contact.collected {
             continue;
         }
-        let book = match (&contact.source, candidate.book_href.as_deref()) {
-            (None, None) => None,
-            (Some(source), Some(href)) if !href.trim().is_empty() => Some((source.account, href)),
-            _ => continue,
+        let Some(book) = contact.book.as_deref() else {
+            continue;
         };
         for email in &contact.emails {
             let address = email.address.trim();

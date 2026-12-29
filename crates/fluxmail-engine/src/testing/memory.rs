@@ -6623,18 +6623,24 @@ impl Storage for MemoryStorage {
             .map(|stored| {
                 let contact = &stored.contact;
                 let fields = &contact.fields;
+                let source = data.resolved_source(stored);
                 ContactCandidate {
-                    book_href: stored.link.as_ref().map(|link| link.book.clone()),
                     summary: ContactSummary {
                         id: contact.id,
                         uid: contact.uid.clone(),
                         name: fields.name.clone(),
                         organization: fields.organization.clone(),
+                        department: fields.department.clone().unwrap_or_default(),
+                        title: fields.title.clone(),
+                        book: ContactCandidate::book_key(
+                            source.as_ref(),
+                            stored.link.as_ref().map(|link| link.book.as_str()),
+                        ),
                         emails: fields.emails.clone(),
                         collected: contact.collected,
                         uses: contact.uses,
                         last_used: contact.last_used,
-                        source: data.resolved_source(stored),
+                        source,
                     },
                     search: if searchable {
                         contact_search_text(fields)

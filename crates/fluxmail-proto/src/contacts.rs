@@ -219,6 +219,20 @@ pub struct Contact {
     pub source: Option<ContactSource>,
 }
 
+/// Saved contacts sharing one organization and department in one physical
+/// address book. Empty labels mean the corresponding field is blank.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactTeam {
+    /// Opaque collection identity. Distinct books can share a display name.
+    pub book: String,
+    pub source: Option<ContactSource>,
+    pub organization: String,
+    pub department: String,
+    pub count: u32,
+    /// A contact name to help distinguish books with the same label.
+    pub example: String,
+}
+
 /// Which part of the address book to browse.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -233,6 +247,14 @@ pub enum ContactScope {
     /// Saved contacts kept only on this device.
     Local,
     Account(AccountId),
+    /// Restrict to a physical book from `ContactTeams`. Match exact labels
+    /// (including blanks) when supplied, and words within the job title.
+    Team {
+        book: String,
+        organization: Option<String>,
+        department: Option<String>,
+        title: String,
+    },
     Group(ContactId),
     /// Contacts the person exchanges mail with.
     Frequent,
@@ -282,6 +304,13 @@ pub struct ContactSummary {
     pub uid: String,
     pub name: String,
     pub organization: String,
+    #[serde(default)]
+    pub department: String,
+    #[serde(default)]
+    pub title: String,
+    /// Matches `ContactTeam::book`. None until a remote book is established.
+    #[serde(default)]
+    pub book: Option<String>,
     pub emails: Vec<ContactEmail>,
     pub collected: bool,
     pub uses: u32,

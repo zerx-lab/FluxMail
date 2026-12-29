@@ -950,9 +950,15 @@ fn removal_versions(
         let card = &stored.contact;
         if !same_uid(&stored, &row.uid)
             || card.source != row.source
+            || crate::ContactCandidate::book_key(
+                card.source.as_ref(),
+                stored.link.as_ref().map(|link| link.book.as_str()),
+            ) != row.book
             || card.collected != row.collected
             || card.fields.name != row.name
             || card.fields.organization != row.organization
+            || card.fields.department.as_deref().unwrap_or_default() != row.department
+            || card.fields.title != row.title
             || card.fields.emails != row.emails
         {
             return Err(Error::ContactChanged(row.id));
@@ -963,6 +969,7 @@ fn removal_versions(
             card.id,
             &row.uid,
             &card.source,
+            &row.book,
             card.collected,
             &card.fields,
         ))

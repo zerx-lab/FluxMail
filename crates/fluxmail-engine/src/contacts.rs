@@ -9,7 +9,8 @@
 //! card is named by the URL of its resource (`href`) and versioned by its
 //! entity tag (`etag`), both opaque to the engine.
 
-use fluxmail_proto::{Contact, ContactFields, ContactSummary};
+use fluxmail_proto::{Contact, ContactFields, ContactSource, ContactSummary};
+use sha2::{Digest, Sha256};
 
 use crate::{Login, RemoteError};
 
@@ -43,9 +44,24 @@ pub fn contact_search_text(fields: &ContactFields) -> String {
 pub struct ContactCandidate {
     pub summary: ContactSummary,
     pub search: String,
-    /// Server collection identity for local grouping only. Display names
-    /// need not be unique, even within a single account.
-    pub book_href: Option<String>,
+}
+
+impl ContactCandidate {
+    /// A stable opaque collection identity. A pending upload without a
+    /// collection must never be mistaken for a local or same-named book.
+    pub fn book_key(source: Option<&ContactSource>, href: Option<&str>) -> Option<String> {
+        match (source, href) {
+            (None, None) => Some("local".to_owned()),
+            (Some(source), Some(href)) if !href.trim().is_empty() => {
+                let digest = Sha256::new()
+                    .chain_update(source.account.get().to_be_bytes())
+                    .chain_update(href.as_bytes())
+                    .finalize();
+                Some(format!("{digest:x}"))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Recovers contact details and group membership from a saved vCard for

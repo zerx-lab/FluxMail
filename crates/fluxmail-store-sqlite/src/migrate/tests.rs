@@ -503,7 +503,8 @@ fn department_migration_indexes_saved_units_without_overwriting_local_edits() {
     let matches: i64 = db
         .query_row(
             "SELECT count(*) FROM contacts WHERE
-         (uid = 'ada' AND json_extract(details, '$.department') = 'R&D; Labs'
+         (uid = 'ada' AND department = 'R&D; Labs' AND title = 'Lead'
+          AND json_extract(details, '$.department') = 'R&D; Labs'
           AND json_extract(details, '$.title') = 'Lead' AND json_extract(details, '$.extra') = 3
           AND state = 'modified' AND search = 'ada' || char(10) || 'r&d; labs' AND vcard = ?1)
          OR (uid = 'edited' AND json_extract(details, '$.department') = 'Local' AND search = 'ada')
@@ -513,6 +514,47 @@ fn department_migration_indexes_saved_units_without_overwriting_local_edits() {
         )
         .unwrap();
     assert_eq!(matches, 3);
+}
+
+#[test]
+fn directory_migration_projects_only_text_fields_and_keeps_unknown_details() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CONTACT_DIRECTORY_STEP)
+        .unwrap();
+    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    for (uid, details) in [
+        (
+            "valid",
+            r#"{"title":"Engineer","department":"Lab","extra":"kept"}"#,
+        ),
+        ("empty", r#"{"department":""}"#),
+        ("old", r#"{"title":"Designer"}"#),
+        ("wrong", r#"{"department":[],"title":123}"#),
+        ("broken", "broken"),
+    ] {
+        db.execute(
+            "INSERT INTO contacts (uid, name, emails, phones, organization, notes, search,
+                 collected, uses, addressbook, state, details)
+             VALUES (?1, 'Ada', '[]', '[]', 'Acme', '', 'ada', 0, 0, '', 'clean', ?2)",
+            [uid, details],
+        )
+        .unwrap();
+    }
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let projected: i64 = db
+        .query_row(
+            "SELECT count(*) FROM contacts WHERE
+         (uid = 'valid' AND department = 'Lab' AND title = 'Engineer' AND details LIKE '%kept%')
+         OR (uid = 'empty' AND department = '' AND title = '')
+         OR (uid = 'old' AND department IS NULL AND title = 'Designer')
+         OR (uid IN ('wrong', 'broken') AND department IS NULL AND title = '')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(projected, 5);
 }
 
 #[test]

@@ -516,6 +516,8 @@ pub enum Query {
     ContactPage {
         request: ContactPageRequest,
     },
+    /// Saved contacts grouped by physical book, organization and department.
+    ContactTeams,
     /// Every visible card holding this exact address, ignoring ASCII case.
     /// Saved cards precede collected cards, then by id.
     ContactsByEmail {
@@ -860,6 +862,7 @@ pub enum Response {
     DiscoverOAuth(CustomOAuth),
     Contacts(Vec<Contact>),
     ContactPage(ContactPage),
+    ContactTeams(Vec<crate::ContactTeam>),
     ContactsByEmail(Vec<Contact>),
     ContactAccounts(Vec<AccountId>),
     RememberRecipients(bool),
@@ -5000,6 +5003,9 @@ mod tests {
                 uid: "uid-8".to_owned(),
                 name: "张小明".to_owned(),
                 organization: "Example".to_owned(),
+                department: "Engineering".to_owned(),
+                title: "Designer".to_owned(),
+                book: Some("local".to_owned()),
                 emails: Vec::new(),
                 collected: false,
                 uses: 3,
@@ -5010,7 +5016,22 @@ mod tests {
             initials: vec!['Z'],
             duplicate_addresses: vec![vec!["ada@example.org".to_owned()]],
         };
+        round_trip(&Query::ContactTeams);
+        round_trip(&Response::ContactTeams(vec![crate::ContactTeam {
+            book: "local".to_owned(),
+            source: None,
+            organization: "Example".to_owned(),
+            department: "Engineering".to_owned(),
+            count: 1,
+            example: "张小明".to_owned(),
+        }]));
         for scope in [
+            ContactScope::Team {
+                book: "local".to_owned(),
+                organization: Some("Example".to_owned()),
+                department: None,
+                title: "Designer".to_owned(),
+            },
             ContactScope::Duplicates,
             ContactScope::SharedAddress {
                 contact: ContactId::new(8),

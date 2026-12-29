@@ -785,6 +785,9 @@ mod tests {
             uid: id.to_string(),
             name: name.to_owned(),
             organization: String::new(),
+            department: String::new(),
+            title: String::new(),
+            book: Some("local".to_owned()),
             emails: addresses
                 .iter()
                 .map(|address| ContactEmail {

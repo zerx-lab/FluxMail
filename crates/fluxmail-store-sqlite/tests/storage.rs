@@ -8538,6 +8538,8 @@ fn contact_projection_and_exact_address_lookup_preserve_visible_duplicates() {
         .unwrap();
     let mut saved = synced_contact(account, "Ada", "ada@example.org", "/dav/book/ada.vcf");
     saved.contact.fields.nickname = "Countess".to_owned();
+    saved.contact.fields.department = Some("Research".to_owned());
+    saved.contact.fields.title = "Analyst".to_owned();
     saved.contact.fields.photo = Some(fluxmail_proto::ContactPhoto {
         media_type: "image/png".to_owned(),
         data: fluxmail_proto::Bytes(vec![1, 2, 3]),
@@ -8567,6 +8569,15 @@ fn contact_projection_and_exact_address_lookup_preserve_visible_duplicates() {
         "Current name"
     );
     assert!(row.search.contains("countess"));
+    assert!(row.search.contains("research"));
+    assert_eq!(row.summary.department, "Research");
+    assert_eq!(row.summary.title, "Analyst");
+    assert!(
+        row.summary
+            .book
+            .as_ref()
+            .is_some_and(|book| !book.contains("/dav/"))
+    );
     let mut exact = storage.contacts_by_email("ADA@Example.Org").unwrap();
     exact.sort_by_key(|row| row.contact.id);
     assert_eq!(

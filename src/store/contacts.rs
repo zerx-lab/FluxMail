@@ -389,6 +389,9 @@ mod tests {
             uid: id.to_string(),
             name: format!("Alex {id}"),
             organization: String::new(),
+            department: String::new(),
+            title: String::new(),
+            book: Some(format!("book-{id}")),
             emails: emails
                 .iter()
                 .map(|s| ContactEmail {

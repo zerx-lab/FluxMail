@@ -456,6 +456,129 @@ fn duplicate_pages_match_entire_saved_addresses_before_search_and_pagination() {
 }
 
 #[test]
+fn team_pages_distinguish_physical_books_and_filter_titles_before_paging() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let mut insert = |number,
+                      name,
+                      organization: &str,
+                      unit: &str,
+                      title: &str,
+                      source: Option<(AccountId, &str)>| {
+        let mut person = stored(number, name, "shared@example.org", false, 0, None);
+        person.contact.fields.organization = organization.to_owned();
+        person.contact.fields.department = Some(unit.to_owned());
+        person.contact.fields.title = title.to_owned();
+        if let Some((account, book)) = source {
+            person.contact.source = Some(ContactSource {
+                account,
+                addressbook: "People".to_owned(),
+            });
+            person.link = (!book.is_empty()).then(|| crate::ContactLink {
+                book: book.to_owned(),
+                href: format!("{book}{number}.vcf"),
+                etag: None,
+            });
+        }
+        storage.insert_contact(&person).unwrap()
+    };
+    let book = Some((rig.account, "/private/one/"));
+    let ada = insert(1, "Ada", "Acme", "Lab", "Sénior Scientist", book);
+    let vera = insert(2, "Vera", "Acme", "Lab", "Senior Research Scientist", book);
+    insert(3, "Senior Scientist", "Acme", "Lab", "Designer", book);
+    insert(4, "Alan", "Acme", "Field", "Senior Scientist", book);
+    insert(5, "Nancy", "Other", "Lab", "Senior Scientist", book);
+    insert(6, "Local", "Acme", "Lab", "Senior Scientist", None);
+    insert(
+        7,
+        "Elsewhere",
+        "Acme",
+        "Lab",
+        "Senior Scientist",
+        Some((rig.account, "/private/two/")),
+    );
+    insert(
+        8,
+        "Other account",
+        "Acme",
+        "Lab",
+        "Senior Scientist",
+        Some((AccountId::new(999), "/private/one/")),
+    );
+    insert(
+        9,
+        "Pending",
+        "Acme",
+        "Lab",
+        "Senior Scientist",
+        Some((rig.account, "")),
+    );
+    storage
+        .insert_contact(&stored(10, "Collected", "ada@example.org", true, 0, None))
+        .unwrap();
+    let Response::ContactTeams(teams) = rig.engine.query(Query::ContactTeams).unwrap() else {
+        panic!("missing team list")
+    };
+    assert_eq!(teams.len(), 6);
+    assert!(!serde_json::to_string(&teams).unwrap().contains("/private/"));
+    let team = teams.iter().find(|team| team.example == "Ada").unwrap();
+    assert_eq!(team.count, 3);
+    let scope = |book: &str, title: &str| ContactScope::Team {
+        book: book.to_owned(),
+        organization: Some("Acme".into()),
+        department: Some("Lab".into()),
+        title: title.to_owned(),
+    };
+    let request = ContactPageRequest {
+        scope: scope(&team.book, "  Scientist SENIOR "),
+        limit: 1,
+        ..Default::default()
+    };
+    let first = page(&rig, request.clone());
+    assert_eq!(first.total, 2);
+    assert_eq!(first.items.first().unwrap().id, ada);
+    let second = page(
+        &rig,
+        ContactPageRequest {
+            offset: 1,
+            ..request.clone()
+        },
+    );
+    assert_eq!(second.items.first().unwrap().id, vera);
+    assert_eq!(
+        page(
+            &rig,
+            ContactPageRequest {
+                search: "vera".into(),
+                ..request
+            }
+        )
+        .total,
+        1
+    );
+    assert_eq!(
+        page(
+            &rig,
+            ContactPageRequest {
+                scope: scope("unknown", ""),
+                ..Default::default()
+            }
+        )
+        .total,
+        0
+    );
+    let mut moved = state_of(&rig, ada).unwrap();
+    moved.link.as_mut().unwrap().book = "/private/two/".to_owned();
+    storage.update_contact(&moved).unwrap();
+    assert!(matches!(
+        rig.engine.query(Query::ContactRemovalReview { people: first.items }),
+        Err(Error::ContactChanged(id)) if id == ada
+    ));
+}
+
+#[test]
 fn duplicate_addresses_never_cross_accounts_or_same_named_collections() {
     use fluxmail_proto::{ContactPageRequest, ContactScope};
 
