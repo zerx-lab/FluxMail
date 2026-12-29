@@ -911,6 +911,157 @@ fn seed_project(data: &Path) {
         .unwrap();
 }
 
+const TEAM_FILTER: &str = "role:button[Project and person]";
+const EDIT_TEAM: &str = "role:button[Edit project and person]";
+const APPLY_FILTER: &str = "role:button[Apply filters]";
+const HOTEL: &str = "id:organizer-rows >> text:Hotel receipt";
+const TRAIN: &str = "id:organizer-rows >> text:Train receipt";
+
+#[test]
+fn team_filters_match_both_labels_or_find_unassigned_follow_ups_on_a_phone() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.wait_for(APPLY_FILTER).unwrap();
+    assert!(!app.screen().enabled(APPLY_FILTER).unwrap());
+    app.type_text("label:Project", "travel %_2026").unwrap();
+    app.type_text("label:Owner or contact", "@TANYA").unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for_gone(TRAIN, GONE).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.wait_for(APPLY_FILTER).unwrap();
+    app.press("role:switch[No project]").unwrap();
+    app.press("role:switch[No owner or contact]").unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for_gone(HOTEL, GONE).unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.press("role:button[Clear filters]").unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press("id:organizer-page").unwrap();
+    app.wait_for(EDIT_TEAM).unwrap();
+    app.press(EDIT_TEAM).unwrap();
+    app.wait_for(APPLY_DATES).unwrap();
+    app.type_text("label:Project", "Cancelled change").unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone(APPLY_DATES, GONE).unwrap();
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    assert!(waiting_tasks(&db).iter().all(|row| {
+        row.record
+            .task
+            .as_ref()
+            .is_some_and(|task| task.project != "Cancelled change")
+    }));
+}
+
+fn seed_another_team(data: &Path) {
+    seed_project(data);
+    let mut db = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+    let record = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap()
+        .record;
+    let other = account(&mut db, "ben@example.org", false);
+    let inbox = mailbox(&mut db, other, "INBOX", MailboxRole::Inbox);
+    let id = db
+        .insert_messages(inbox, vec![message(1, "Other follow-up")])
+        .unwrap()
+        .added
+        .first()
+        .unwrap()
+        .id;
+    db.set_message_record(id, &record).unwrap();
+}
+
+#[test]
+fn switching_team_filter_accounts_resets_labels_and_blocks_mixed_batch_edits() {
+    const ACCOUNT: &str = "role:button[Choose an account]";
+    const OTHER: &str = "id:organizer-rows >> text:Other follow-up";
+    let dir = tempdir().unwrap();
+    seed_another_team(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(TEAM_FILTER).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.press(ACCOUNT).unwrap();
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    app.type_text("label:Project", "Private project").unwrap();
+    app.press(ACCOUNT).unwrap();
+    app.press("role:menuitemradio[ben@example.org]").unwrap();
+    assert_eq!(app.screen().input_text("label:Project").unwrap(), Some(""));
+    assert!(!app.screen().enabled(APPLY_FILTER).unwrap());
+    app.type_text("label:Project", "Travel %_2026").unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for(OTHER).unwrap();
+    app.wait_for_gone(HOTEL, GONE).unwrap();
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[All accounts]").unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.wait_for(OTHER).unwrap();
+    app.press("id:organizer-page").unwrap();
+    app.press(EDIT_TEAM).unwrap();
+    app.wait_for("Select follow-ups from one account at a time.")
+        .unwrap();
+}
+
+#[test]
+fn bulk_team_changes_preserve_private_data_and_only_undo_unmodified_rows() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.press("id:organizer-page").unwrap();
+    app.press(EDIT_TEAM).unwrap();
+    app.wait_for(APPLY_DATES).unwrap();
+    assert!(!app.screen().enabled(APPLY_DATES).unwrap());
+    app.type_text("label:Project", "Launch").unwrap();
+    app.press("role:switch[Clear the owner or contact]")
+        .unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut original = waiting_tasks(&db);
+    assert_eq!(original.len(), 2);
+    app.press(APPLY_DATES).unwrap();
+    let undo = "role:button[Undo changes (2)]";
+    app.wait_for(undo).unwrap();
+    for row in &mut original {
+        let mut edited = row.record.clone();
+        let task = edited.task.as_mut().unwrap();
+        task.project = "Launch".to_owned();
+        task.person.clear();
+        assert_eq!(
+            db.message_record(row.message.id).unwrap(),
+            Some(edited.clone())
+        );
+        if row.message.subject == "Hotel receipt" {
+            edited.task.as_mut().unwrap().person = "Someone else".to_owned();
+            db.set_message_record(row.message.id, &edited).unwrap();
+            row.record = edited;
+        }
+    }
+    app.press(undo).unwrap();
+    app.wait_for("text:/Follow-ups restored · 1.*Skipped · 1/")
+        .unwrap();
+    for row in original {
+        assert_eq!(db.message_record(row.message.id).unwrap(), Some(row.record));
+    }
+}
+
 #[test]
 fn reuse_an_existing_project_and_contact_without_replacing_private_notes_or_receipts() {
     let dir = tempdir().unwrap();

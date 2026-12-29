@@ -7,6 +7,7 @@ mod export;
 mod model;
 mod receipts;
 mod schedule;
+mod team;
 
 use super::MailList;
 use crate::{
@@ -62,6 +63,8 @@ struct Center {
     page: Signal<Rc<OrganizerPage>>,
     chosen: Signal<HashSet<MessageId>>,
     scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
+    team: Signal<team::Values>,
+    editing_team: Signal<Option<team::Mode>>,
     customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
     cache: Signal<Option<(Option<AccountId>, AttachmentCache)>>,
@@ -101,6 +104,8 @@ impl Center {
             page: signal(Rc::new(OrganizerPage::default())),
             chosen: signal(HashSet::new()),
             scheduling: signal(None),
+            team: signal(team::Values::default()),
+            editing_team: signal(None),
             customizing: signal(false),
             task_undo: signal(Rc::new(Vec::new())),
             cache: signal(None),
@@ -122,7 +127,7 @@ impl Center {
             )
         });
         OrganizerQuery {
-            view,
+            view: self.team.with(|values| values.filter(view)),
             account: self.account.get(),
             text: self.term.get(),
             dated: self.month.get().map(|month| month.range),
@@ -151,6 +156,7 @@ impl Center {
     }
 
     fn clear_filter(self) {
+        self.team.set(team::Values::default());
         self.month.set(None);
         self.draft.set(String::new());
         self.term.set(String::new());
@@ -279,6 +285,7 @@ fn panel(state: Center) -> impl IntoElement {
         if state.section.get() != Section::Tasks
             || busy.get()
             || state.scheduling.with(Option::is_some)
+            || state.editing_team.with(Option::is_some)
         {
             return;
         }
@@ -421,23 +428,29 @@ fn panel(state: Center) -> impl IntoElement {
                                 || (!ui::is_cramped() && state.section.get() != Section::Expenses))
                     },
                     move || {
-                        ui::caption(move || {
-                            if let Filter::Custom(limits) = state.filter.get() {
-                                return limits.summary();
+                        dynamic(move || {
+                            if let Some(summary) = state.team.with(team::Values::summary) {
+                                return ui::caption(summary).truncate().into_element();
                             }
-                            let key = match state.filter.get() {
-                                Filter::Subscriptions(Some(
-                                    fluxmail_proto::SubscriptionFilter::LaterMail,
-                                )) => "organizer.lists.later_hint",
-                                Filter::Subscriptions(Some(
-                                    fluxmail_proto::SubscriptionFilter::Checkable,
-                                )) => "organizer.lists.check_hint",
-                                Filter::Subscriptions(Some(
-                                    fluxmail_proto::SubscriptionFilter::Manual,
-                                )) => "organizer.lists.manual_hint",
-                                _ => state.section.get().hint(),
-                            };
-                            nsh_core::t!(key)
+                            ui::caption(move || {
+                                if let Filter::Custom(limits) = state.filter.get() {
+                                    return limits.summary();
+                                }
+                                let key = match state.filter.get() {
+                                    Filter::Subscriptions(Some(
+                                        fluxmail_proto::SubscriptionFilter::LaterMail,
+                                    )) => "organizer.lists.later_hint",
+                                    Filter::Subscriptions(Some(
+                                        fluxmail_proto::SubscriptionFilter::Checkable,
+                                    )) => "organizer.lists.check_hint",
+                                    Filter::Subscriptions(Some(
+                                        fluxmail_proto::SubscriptionFilter::Manual,
+                                    )) => "organizer.lists.manual_hint",
+                                    _ => state.section.get().hint(),
+                                };
+                                nsh_core::t!(key)
+                            })
+                            .into_element()
                         })
                     },
                 ))
@@ -557,6 +570,7 @@ fn panel(state: Center) -> impl IntoElement {
             },
         ))
         .child(schedule::dialog(state))
+        .child(team::dialog(state))
         .child(cleanup::dialog(state))
         // A changed filter, account or page clears the rows synchronously.
         // A background refresh of the same page keeps its checkboxes and
@@ -695,7 +709,17 @@ fn controls(state: Center) -> impl IntoElement {
                 )
                 .child(filter),
         )
-        .child(search)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(view().flex_1().min_w(px(0.0)).child(search))
+                .child(when(
+                    move || state.section.get() == Section::Tasks,
+                    move || team::filter_button(state),
+                )),
+        )
 }
 
 fn set_account(state: Center, id: Option<AccountId>) {
@@ -705,6 +729,7 @@ fn set_account(state: Center, id: Option<AccountId>) {
     batch(|| {
         if state.account.get_untracked() != id {
             state.task_undo.set(Rc::new(Vec::new()));
+            state.team.set(team::Values::default());
         }
         state.account.set(id);
         state.search();
@@ -977,6 +1002,10 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
                     && count() > 0
             },
             move || schedule::button(state, disabled),
+        ))
+        .child(when(
+            move || state.section.get() == Section::Tasks && count() > 0,
+            move || team::batch_button(state, disabled),
         ))
         .child(when(
             move || state.section.get() == Section::Tasks && count() > 0,

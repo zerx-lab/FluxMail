@@ -10,7 +10,7 @@ use crate::{
     store::Message,
     ui::{self, ButtonSize, Variant},
 };
-use fluxmail_proto::{MailTask, MessageId, MessageRecord, OrganizerItem, TaskStatus};
+use fluxmail_proto::{AccountId, MailTask, MessageId, MessageRecord, OrganizerItem, TaskStatus};
 use jiff::{Span, Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
 use std::rc::Rc;
@@ -110,6 +110,7 @@ impl Plan {
 #[derive(Clone, PartialEq)]
 pub(super) struct Edit {
     id: MessageId,
+    account: AccountId,
     before: MessageRecord,
     after: MessageRecord,
     effective: (TaskStatus, Option<i64>),
@@ -134,6 +135,7 @@ impl Edit {
         after.task = Some(task);
         Self {
             id: row.message.id,
+            account: row.message.account,
             before: row.record.clone(),
             after,
             effective: model::task(row),
@@ -141,7 +143,10 @@ impl Edit {
     }
 
     fn matches(&self, row: &OrganizerItem) -> bool {
-        self.id == row.message.id && self.before == row.record && self.effective == model::task(row)
+        self.id == row.message.id
+            && self.account == row.message.account
+            && self.before == row.record
+            && self.effective == model::task(row)
     }
 
     fn restore(&self, now: i64) -> (MessageRecord, bool) {
@@ -203,7 +208,25 @@ pub(super) async fn set_status(
     save(state, edits).await
 }
 
-async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Message> {
+pub(super) fn label_edits(rows: &[OrganizerItem], values: &super::team::Values) -> Vec<Edit> {
+    rows.iter()
+        .filter_map(|row| {
+            let mut task = Edit::task(row);
+            let before = task.clone();
+            if let Some(project) = &values.project {
+                task.project.clone_from(project);
+            }
+            if let Some(person) = &values.person {
+                task.person.clone_from(person);
+            }
+            // Clearing an absent value must not create a follow-up on an
+            // otherwise untracked starred message or reply reminder.
+            (task != before).then(|| Edit::new(row, task))
+        })
+        .collect()
+}
+
+pub(super) async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Message> {
     if state.stopped() {
         return Ok(false);
     }
@@ -411,6 +434,7 @@ mod tests {
     fn restoring_a_changed_task_does_not_reschedule_an_expired_alarm() {
         let edit = Edit {
             id: MessageId::new(1),
+            account: AccountId::new(1),
             before: MessageRecord {
                 task: Some(follow_up(Some(150), Some(110))),
                 ..Default::default()
