@@ -258,7 +258,7 @@ struct Fields {
 }
 
 /// The instant of an event's time here; a floating one is this zone's.
-fn instant(time: &EventTime) -> Option<i64> {
+pub(super) fn instant(time: &EventTime) -> Option<i64> {
     match time.zone {
         EventZone::Floating => Timestamp::from_second(time.seconds)
             .ok()?

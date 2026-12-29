@@ -2306,6 +2306,88 @@ fn series(calendar: CalendarId, summary: &str, hour: i64, rule: &str) -> Calenda
 }
 
 #[test]
+fn event_zone_in_the_card_follows_a_moved_occurrence_and_names_both_dates() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    personal(&mut db);
+    let calendar = invitations(&mut db, "Shared", None);
+    let new_york = |hour| EventTime {
+        zone: EventZone::Named("America/New_York".to_owned()),
+        ..at(hour)
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        start: new_york(4),
+        end: new_york(5),
+        overrides: vec![EventOverride {
+            recurrence_id: new_york(28),
+            start: Some(EventTime {
+                zone: EventZone::Named("Asia/Tokyo".to_owned()),
+                ..at(24 + 9)
+            }),
+            end: None,
+            summary: Some("Tokyo call".to_owned()),
+            location: None,
+            description: None,
+            reminders: None,
+            cancelled: false,
+            attendees: Vec::new(),
+            message: None,
+        }],
+        ..series(calendar, "New York call", 4, "FREQ=DAILY;COUNT=2")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    let first = "role:button[/^4:00 AM – 5:00 AM, New York call, Shared, /]";
+    app.wait_for(first).unwrap();
+    app.press(first).unwrap();
+    app.wait_for(
+        "America/New_York · Monday, Dec 31, 2029, 11:00 PM – Tuesday, Jan 1, 2030, 12:00 AM",
+    )
+    .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:button[Use as template]", TIMEOUT)
+        .unwrap();
+    app.press("role:button[/^9:00 AM – 10:00 AM, Tokyo call, Shared, /]")
+        .unwrap();
+    app.wait_for("Asia/Tokyo · Wednesday, Jan 2, 2030, 6:00 PM – 7:00 PM")
+        .unwrap();
+    assert!(!says(&app, "America/New_York ·"));
+}
+
+#[test]
+fn event_zone_in_the_card_distinguishes_the_two_occurrences_of_a_repeated_hour() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    let day = 306 * DAY;
+    let time = |hour| EventTime {
+        seconds: NEW_YEAR + day + hour * HOUR + 1800,
+        zone: EventZone::Named("America/New_York".to_owned()),
+        all_day: false,
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        start: time(5),
+        end: time(6),
+        ..hour_long(calendar, "Overnight shift", 0)
+    })
+    .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs((NEW_YEAR + day).unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/^5:30 AM – 6:30 AM, Overnight shift, Personal, /]";
+    app.wait_for(event).unwrap();
+    app.press(event).unwrap();
+    app.wait_for(
+        "America/New_York · Sunday, Nov 3, 2030, 1:30 AM (UTC-04:00) – 1:30 AM (UTC-05:00)",
+    )
+    .unwrap();
+}
+
+#[test]
 fn a_series_dragged_to_whole_days_takes_its_changed_ones_along() {
     let dir = tempdir().unwrap();
     let mut db = database(dir.path());

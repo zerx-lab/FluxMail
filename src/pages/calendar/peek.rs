@@ -1,6 +1,8 @@
 //! What opens at an event or a day without leaving the calendar: an event's
 //! card, the list of a day's events, and the small form of a new event.
 
+mod zone;
+
 use std::rc::Rc;
 
 use fluxmail_proto::{
@@ -734,13 +736,19 @@ pub(super) fn facts(
     let store = planner.store;
     let id = occurrence.event;
     let recurring = occurrence.recurring;
-    // Only the event itself says how it repeats.
-    let rule = resource(
-        move || recurring.then_some(id),
-        move |id, _| async move { store.calendar_event(id).await },
+    // The full event has both the repeat rule and the zones the invitation
+    // or imported file used. A moved occurrence can use a different zone.
+    let original = resource(
+        move || (recurring || !when.all_day).then(|| (id, store.calendar_revision())),
+        move |(id, _), _| async move { store.calendar_event(id).await },
     );
+    let shown = Rc::clone(occurrence);
+    let elsewhere = dynamic(move || {
+        let event = original.get().flatten()?;
+        zone::other_clock(&event, &shown).map(ui::card_detail)
+    });
     let repeats = move || {
-        rule.get().flatten().map_or_else(
+        original.get().flatten().map_or_else(
             || nsh_core::t!("calendar.repeats"),
             |event| editor::repeat_text(&event),
         )
@@ -768,7 +776,8 @@ pub(super) fn facts(
             Icon::Clock,
             view()
                 .child(ui::card_text(move || when.date_text()))
-                .child((!hours.is_empty()).then(|| ui::card_detail(hours))),
+                .child((!hours.is_empty()).then(|| ui::card_detail(hours)))
+                .child(elsewhere),
         ))
         .child(recurring.then(|| ui::card_row(Icon::Repeat, ui::card_text(repeats))))
         .child(place.map(|place| place_row(store, place)))
