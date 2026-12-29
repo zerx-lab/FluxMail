@@ -1,18 +1,73 @@
 //! Calendars and their events: queries, commands, and reminders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use fluxmail_proto::{
     AccountId, Bytes, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
-    CalendarImport, CalendarOccurrence, CalendarReplyScope, Command, EventTime, FailureKind,
-    InvitationReply, InvitationResponse, KeywordHue, MessageId, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, Query, Response,
+    CalendarImport, CalendarOccurrence, CalendarReplyScope, Command, ComposeId, EventTime,
+    FailureKind, InvitationReply, InvitationResponse, KeywordHue, MessageId, OutboxId, OutboxItem,
+    OutboxKind, OutboxState, Query, Response,
 };
 use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
 
 use super::{Message, Store};
 use crate::recipient::mailbox_key;
+
+/// A recent draft is a reason to review existing work, not evidence of a
+/// delivery. Keep just enough to find the same writer during this session.
+#[derive(PartialEq)]
+struct CheckInTarget {
+    account: AccountId,
+    uid: String,
+    instance: i64,
+    organizer: String,
+    guest: String,
+}
+
+impl CheckInTarget {
+    fn new(account: AccountId, event: &CalendarOccurrence, guest: &str) -> Option<Self> {
+        Some(Self {
+            account,
+            uid: event.uid.clone(),
+            instance: event.instance,
+            organizer: mailbox_key(&event.organizer.as_ref()?.address)?,
+            guest: mailbox_key(guest)?,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CheckInDrafts(VecDeque<(CheckInTarget, i64, ComposeId)>);
+
+impl CheckInDrafts {
+    const LIMIT: usize = 64;
+    const LIFETIME: i64 = 15 * 60;
+
+    pub(super) fn remove_account(&mut self, account: AccountId) {
+        self.0.retain(|(target, _, _)| target.account != account);
+    }
+
+    fn expire(&mut self, now: i64) {
+        self.0
+            .retain(|(_, at, _)| (0..Self::LIFETIME).contains(&now.saturating_sub(*at)));
+    }
+
+    fn latest(&mut self, key: &CheckInTarget, now: i64) -> Option<ComposeId> {
+        self.expire(now);
+        self.0
+            .iter()
+            .find(|(target, _, _)| target == key)
+            .map(|(_, _, id)| *id)
+    }
+
+    fn record(&mut self, key: CheckInTarget, now: i64, compose: ComposeId) {
+        self.expire(now);
+        self.0.retain(|(target, _, _)| *target != key);
+        self.0.push_front((key, now, compose));
+        self.0.truncate(Self::LIMIT);
+    }
+}
 
 /// As in the engine, prefer an invitation to the default identity. Other
 /// aliases and the account itself may answer for the same person.
@@ -141,6 +196,31 @@ impl Message {
 }
 
 impl Store {
+    pub(crate) fn recent_check_in(
+        self,
+        account: AccountId,
+        event: &CalendarOccurrence,
+        guest: &str,
+        now: i64,
+    ) -> Option<ComposeId> {
+        let key = CheckInTarget::new(account, event, guest)?;
+        self.check_in_drafts.with(|drafts| drafts.latest(&key, now))
+    }
+
+    pub(crate) fn remember_check_in(
+        self,
+        account: AccountId,
+        event: &CalendarOccurrence,
+        guest: &str,
+        now: i64,
+        compose: ComposeId,
+    ) {
+        if let Some(key) = CheckInTarget::new(account, event, guest) {
+            self.check_in_drafts
+                .with(|drafts| drafts.record(key, now, compose));
+        }
+    }
+
     pub(crate) fn with_invitation_replies<T>(
         self,
         account: AccountId,
@@ -411,9 +491,36 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use fluxmail_proto::{ComposeId, Failure};
+    use fluxmail_proto::Failure;
 
     use super::*;
+
+    #[test]
+    fn recent_check_ins_expire_and_do_not_follow_other_guests_dates_or_accounts() {
+        let target = |account, instance, address: &str| CheckInTarget {
+            account: AccountId::new(account),
+            uid: "weekly".to_owned(),
+            instance,
+            organizer: "ada@example.org".to_owned(),
+            guest: mailbox_key(address).unwrap(),
+        };
+        let first = || target(1, 90, "Lee@bücher.de");
+        let mut history = CheckInDrafts::default();
+        history.record(first(), 60, ComposeId(1));
+        assert_eq!(
+            history.latest(&target(1, 90, "lee@xn--bcher-kva.de"), 61),
+            Some(ComposeId(1))
+        );
+        assert_eq!(history.latest(&target(2, 90, "Lee@bücher.de"), 61), None);
+        assert_eq!(history.latest(&target(1, 99, "Lee@bücher.de"), 61), None);
+        assert_eq!(history.latest(&target(1, 90, "Guest@bücher.de"), 61), None);
+        history.record(first(), 90, ComposeId(2));
+        assert_eq!(history.latest(&first(), 989), Some(ComposeId(2)));
+        assert_eq!(history.latest(&first(), 990), None);
+        history.record(first(), 1000, ComposeId(3));
+        history.remove_account(AccountId::new(1));
+        assert_eq!(history.latest(&first(), 1001), None);
+    }
 
     #[test]
     fn queued_replies_stay_with_their_account_and_stop_at_acceptance() {

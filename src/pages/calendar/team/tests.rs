@@ -165,6 +165,78 @@ fn time_suggestions_require_an_active_invited_identity_and_an_external_organizer
 }
 
 #[test]
+fn attendance_check_ins_only_offer_unanswered_rsvps_for_the_organizers_account() {
+    let account = AccountId::new(1);
+    let own = HashSet::from(["chair@example.org".into(), "ada@example.org".into()]);
+    let awaiting = |address: &str| Participant {
+        status: ParticipationStatus::NeedsAction,
+        ..person(address)
+    };
+    let mut event = meeting();
+    event.attendees = vec![
+        awaiting("ada@example.org"),
+        awaiting("chair@example.org"),
+        awaiting("guest@example.org"),
+        awaiting("GUEST@example.org"),
+        awaiting("replied@bücher.de"),
+        person("replied@xn--bcher-kva.de"),
+        Participant {
+            role: ParticipantRole::Optional,
+            ..awaiting("optional@example.org")
+        },
+        Participant {
+            role: ParticipantRole::NonParticipant,
+            ..awaiting("observer@example.org")
+        },
+        Participant {
+            rsvp: false,
+            ..awaiting("no-rsvp@example.org")
+        },
+        Participant {
+            status: ParticipationStatus::Declined,
+            ..person("declined@example.org")
+        },
+        Participant {
+            status: ParticipationStatus::Delegated,
+            ..person("delegated@example.org")
+        },
+        Participant {
+            status: ParticipationStatus::Tentative,
+            ..person("tentative@example.org")
+        },
+        awaiting("malformed"),
+    ];
+    let offer = |event: &CalendarOccurrence, target: Option<AccountId>, now: i64| {
+        let review = Review {
+            time: String::new(),
+            invitation_account: target,
+            roster: people::roster(event, &own),
+            senders: vec![ComposeSender {
+                account,
+                identity: IdentityId::new(2),
+                address: "Chair@example.org".into(),
+            }],
+            labels: Vec::new(),
+            suggested: None,
+        };
+        checkin::CheckIn::offer(&review, event, now)
+    };
+    let guests = offer(&event, Some(account), 49).unwrap().guests;
+    let addresses: Vec<_> = guests.iter().map(|guest| guest.address.as_str()).collect();
+    assert_eq!(addresses, ["guest@example.org", "optional@example.org"]);
+    assert!(offer(&event, Some(account), 50).is_none());
+    assert!(offer(&event, None, 49).is_none());
+    assert!(offer(&event, Some(AccountId::new(2)), 49).is_none());
+    event.organizer = Some(person("retired@example.org"));
+    assert!(offer(&event, Some(account), 49).is_none());
+    event.organizer = Some(person("chair@example.org"));
+    for who in &mut event.attendees {
+        who.status = ParticipationStatus::Accepted;
+    }
+    assert!(offer(&event, Some(account), 49).is_none());
+}
+
+#[test]
 fn meeting_mail_needs_a_choice_for_a_retired_alias_or_multiple_matching_identities() {
     let own = HashSet::from(["my.alias@example.org".into(), "ada@example.org".into()]);
     let mut event = meeting();

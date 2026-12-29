@@ -21,11 +21,16 @@ pub(super) struct Person {
     observer: bool,
     optional: bool,
     own: bool,
+    awaiting: bool,
 }
 
 impl Person {
     pub(super) fn external_organizer(&self) -> bool {
         self.organizer && !self.own
+    }
+
+    pub(super) fn can_check_in(&self) -> bool {
+        self.awaiting && !self.own
     }
 
     pub(super) fn can_propose(&self) -> bool {
@@ -138,6 +143,13 @@ pub(super) fn roster(event: &CalendarOccurrence, own: &HashSet<String>) -> Roste
         };
         let observer = !organizer && person.role == ParticipantRole::NonParticipant;
         let optional = observer || person.role == ParticipantRole::Optional;
+        let awaiting = !organizer
+            && person.rsvp
+            && person.status == ParticipationStatus::NeedsAction
+            && matches!(
+                person.role,
+                ParticipantRole::Required | ParticipantRole::Optional
+            );
         if let Some(existing) = by_address.get(&key).and_then(|i| people.get_mut(*i)) {
             // The organizer may also be listed as an attendee. When copies
             // disagree about a decline, do not opt that person back in.
@@ -146,6 +158,8 @@ pub(super) fn roster(event: &CalendarOccurrence, own: &HashSet<String>) -> Roste
             }
             existing.observer |= observer;
             existing.optional |= optional;
+            // A conflicting duplicate must never erase evidence of a reply.
+            existing.awaiting &= awaiting;
             continue;
         }
         let mine = own.contains(&key);
@@ -164,6 +178,7 @@ pub(super) fn roster(event: &CalendarOccurrence, own: &HashSet<String>) -> Roste
             observer,
             optional,
             own: mine,
+            awaiting,
         });
     }
     Roster { people, invalid }

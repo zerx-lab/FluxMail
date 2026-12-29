@@ -4751,3 +4751,168 @@ fn find_a_time_leaves_room_before_and_after_invitations_but_only_saves_meeting_t
         assert!(database(dir.path()).outbox(None).unwrap().is_empty());
     }
 }
+
+fn check_in_meeting(dir: &Path) -> CalendarEvent {
+    use fluxmail_proto::{GmailSettings, ServerSettings};
+
+    let mut db = database(dir);
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".into(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    db.insert_identity(
+        account.id,
+        &IdentityFields {
+            name: "Support".into(),
+            address: EmailAddress::parse("support@example.org").unwrap(),
+            reply_to: None,
+            signature: String::new(),
+            signature_html: None,
+            is_default: false,
+            signature_position: Default::default(),
+        },
+    )
+    .unwrap();
+    let calendar = invitations(&mut db, "Invites", Some(account.id));
+    let attendee = |address: &str| person(address, ParticipationStatus::NeedsAction);
+    let guests = vec![
+        attendee("lee@example.org"),
+        attendee("sam@example.org"),
+        person("accepted@example.org", ParticipationStatus::Accepted),
+        person("declined@example.org", ParticipationStatus::Declined),
+        attendee("ada@example.org"),
+    ];
+    db.insert_calendar_event(&CalendarEvent {
+        description: Some("Confidential".into()),
+        organizer: Some(person("support@example.org", ParticipationStatus::Accepted)),
+        attendees: vec![attendee("series-only@example.org")],
+        overrides: vec![EventOverride {
+            recurrence_id: at(9),
+            start: Some(at(14)),
+            end: Some(at(15)),
+            summary: Some("Launch review".into()),
+            location: None,
+            description: None,
+            reminders: None,
+            replace_attendees: false,
+            invited_addresses: guests.iter().map(|guest| guest.address.clone()).collect(),
+            attendees: guests,
+            message: None,
+            cancelled: false,
+        }],
+        ..series(calendar, "Weekly", 9, "FREQ=WEEKLY;COUNT=3")
+    })
+    .unwrap()
+}
+
+fn start_check_in(app: &mut Headless) {
+    app.wait_for("role:tab[Calendar]").unwrap();
+    // A desktop with an open draft also has a Calendar workspace tab.
+    let rail = "role:tablist[Places] >> role:tab[Calendar]";
+    app.press(if has(app, rail) {
+        rail
+    } else {
+        "role:tab[Calendar]"
+    })
+    .unwrap();
+    let meeting = "role:button[/, Launch review, /]";
+    app.wait_for(meeting).unwrap();
+    app.press(meeting).unwrap();
+    app.wait_for("role:button[Email participants]").unwrap();
+    app.press("role:button[Email participants]").unwrap();
+    app.wait_for("role:button[Ask about attendance]").unwrap();
+    app.press("role:button[Ask about attendance]").unwrap();
+    app.wait_for("Choose one guest").unwrap();
+    app.wait_for("role:button[lee@example.org, No reply recorded]")
+        .unwrap();
+    assert!(!app.screen().enabled("role:button[Draft email]").unwrap());
+}
+
+#[test]
+fn attendance_check_ins_address_one_guest_and_reuse_the_open_draft() {
+    let dir = tempdir().unwrap();
+    let original = check_in_meeting(dir.path());
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    start_check_in(&mut app);
+    app.press("role:button[lee@example.org, No reply recorded]")
+        .unwrap();
+    app.wait_for("To · lee@example.org").unwrap();
+    app.press("role:button[sam@example.org, No reply recorded]")
+        .unwrap();
+    app.wait_for("To · sam@example.org").unwrap();
+    app.press("role:button[Draft email]").unwrap();
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Can you attend Launch review?")
+    );
+    assert!(!has(&app, "role:button[Edit meeting]"));
+    app.type_text("label:Message", "Keep my edits. ").unwrap();
+    start_check_in(&mut app);
+    app.press("role:button[lee@example.org, No reply recorded]")
+        .unwrap();
+    assert!(app.screen().enabled("role:button[Draft email]").unwrap());
+    app.press("role:button[sam@example.org, No reply recorded]")
+        .unwrap();
+    app.wait_for("role:button[Review recent draft]").unwrap();
+    app.press("role:button[Review recent draft]").unwrap();
+    app.wait_for("label:Subject").unwrap();
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    drop(app);
+    assert_eq!(stored(dir.path()), [original]);
+    let db = database(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    let draft = outbox.first().unwrap();
+    assert_eq!(draft.item.kind, fluxmail_proto::OutboxKind::SaveDraft);
+    assert_eq!(draft.envelope.from, "support@example.org");
+    assert_eq!(draft.envelope.recipients, ["sam@example.org"]);
+    assert!(draft.item.invitation_reply.is_none());
+    let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("text/calendar"));
+    let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let text = message.body_text(0).unwrap();
+    for expected in ["Keep my edits.", "2:00 PM", "3:00 PM", "UTC+00:00"] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("Confidential") && !text.contains("@example.org"));
+}
+
+#[test]
+fn phone_attendance_check_ins_require_an_explicit_choice_and_allow_backing_out() {
+    let dir = tempdir().unwrap();
+    let original = check_in_meeting(dir.path());
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    start_check_in(&mut app);
+    let guest = "role:button[lee@example.org, No reply recorded]";
+    let layout = app.screen().layout(guest).unwrap().unwrap();
+    if layout.hidden || layout.clipped {
+        app.scroll(guest, layout.bounds.origin.y - px(230.0))
+            .unwrap();
+    }
+    app.press(guest).unwrap();
+    app.wait_for("To · lee@example.org").unwrap();
+    let write = "role:button[Draft email]";
+    let layout = app.screen().layout(write).unwrap().unwrap();
+    assert!(
+        !layout.hidden && !layout.clipped && layout.bounds.right() <= px(360.0),
+        "{layout:?}"
+    );
+    assert!(app.screen().enabled(write).unwrap());
+    app.press(guest).unwrap();
+    assert!(!app.screen().enabled(write).unwrap());
+    app.press("role:button[Back]").unwrap();
+    app.wait_for("role:button[Ask about attendance]").unwrap();
+    app.press("role:button[Close]").unwrap();
+    drop(app);
+    assert_eq!(stored(dir.path()), [original]);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}

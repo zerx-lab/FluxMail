@@ -1,6 +1,7 @@
 //! Mail and new meeting drafts based on one occurrence. The composer owns
 //! the draft once open. Nothing here submits mail or changes an invitation.
 
+mod checkin;
 mod people;
 mod proposal;
 #[cfg(test)]
@@ -421,6 +422,39 @@ fn sender_field(
         )
 }
 
+enum FollowUp {
+    Proposal(proposal::Proposal),
+    CheckIn(checkin::CheckIn),
+}
+
+impl FollowUp {
+    fn offer(review: &Review, event: &CalendarOccurrence, now: i64) -> Option<Self> {
+        proposal::Proposal::offer(review, event, now)
+            .map(Self::Proposal)
+            .or_else(|| checkin::CheckIn::offer(review, event, now).map(Self::CheckIn))
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Proposal(_) => "calendar.team.proposal.open",
+            Self::CheckIn(_) => "calendar.team.checkin.open",
+        }
+    }
+
+    fn form(
+        &self,
+        planner: Planner,
+        event: Rc<CalendarOccurrence>,
+        snapshot: Rc<Review>,
+        opened: Signal<bool>,
+    ) -> AnyElement {
+        match self {
+            Self::Proposal(plan) => plan.form(planner, event, snapshot, opened).into_element(),
+            Self::CheckIn(plan) => plan.form(planner, event, snapshot, opened).into_element(),
+        }
+    }
+}
+
 fn form(
     planner: Planner,
     event: Rc<CalendarOccurrence>,
@@ -438,22 +472,27 @@ fn form(
     let invite = initial == Purpose::Invite;
     let share = initial == Purpose::Share;
     let mail = !invite && !share;
-    let proposing = signal(false);
-    let alternative = ui::now_seconds()
+    let following_up = signal(false);
+    let action = ui::now_seconds()
         .filter(|_| mail)
-        .and_then(|now| proposal::Proposal::offer(&review_data, &event, now))
-        .map(|plan| {
-            let snapshot = Rc::clone(&review_data);
-            let event = Rc::clone(&event);
-            dynamic(move || {
-                proposing.get().then(|| {
-                    untracked(|| {
-                        plan.form(planner, Rc::clone(&event), Rc::clone(&snapshot), proposing)
-                            .into_element()
-                    })
+        .and_then(|now| FollowUp::offer(&review_data, &event, now));
+    let follow_up_label = action.as_ref().map(FollowUp::label);
+    let alternative = action.map(|plan| {
+        let snapshot = Rc::clone(&review_data);
+        let event = Rc::clone(&event);
+        dynamic(move || {
+            following_up.get().then(|| {
+                untracked(|| {
+                    plan.form(
+                        planner,
+                        Rc::clone(&event),
+                        Rc::clone(&snapshot),
+                        following_up,
+                    )
                 })
             })
-        });
+        })
+    });
     let sender = signal(review_data.suggested);
     let defaults = stored(
         review_data
@@ -486,14 +525,10 @@ fn form(
             .disabled(move || busy.get())
             .auto_focus()
         }))
-        .child(alternative.is_some().then(|| {
-            ui::sized_button(
-                Variant::Outline,
-                ButtonSize::Sm,
-                tr("calendar.team.proposal.open"),
-            )
-            .disabled(move || busy.get())
-            .on_press(move || proposing.set(true))
+        .child(follow_up_label.map(|label| {
+            ui::sized_button(Variant::Outline, ButtonSize::Sm, tr(label))
+                .disabled(move || busy.get())
+                .on_press(move || following_up.set(true))
         }))
         .child(sender_field(&review_data, sender, busy, invite, None))
         .child((share || invite).then(|| {
@@ -603,7 +638,7 @@ fn form(
         .into_element()
     };
     let disabled =
-        move || busy.get() || proposing.get() || sender.get().is_none() || mail && count() == 0;
+        move || busy.get() || following_up.get() || sender.get().is_none() || mail && count() == 0;
     let write = move || {
         if untracked(disabled) {
             return;
@@ -685,7 +720,7 @@ fn form(
     let regular = view()
         .flex_1()
         .min_h(px(0.0))
-        .style_when(move || proposing.get(), |style| style.hidden())
+        .style_when(move || following_up.get(), |style| style.hidden())
         .child(rows)
         .child(dynamic(move || {
             error

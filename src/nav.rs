@@ -1383,14 +1383,16 @@ impl Nav {
         subject: String,
         text: String,
         files: Vec<NewAttachment>,
-    ) {
+    ) -> ComposeId {
         let draft = Draft {
             to,
             subject,
             attachments: files,
             ..authored_draft(sender)
         };
+        let compose = draft.compose;
         self.review_draft(draft, text);
+        compose
     }
 
     /// A reviewed directory selection goes to exactly one address field.

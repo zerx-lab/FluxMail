@@ -274,6 +274,7 @@ pub(crate) struct Store {
     attachment_saves: attachments::AttachmentSaves,
     contacts_revision: Signal<u64>,
     calendar_revision: Signal<u64>,
+    check_in_drafts: Stored<calendar::CheckInDrafts>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
     task_views: Signal<task_views::Book>,
@@ -373,6 +374,7 @@ impl Store {
             attachment_saves: attachments::AttachmentSaves::new(),
             contacts_revision: signal(0),
             calendar_revision: signal(0),
+            check_in_drafts: stored(calendar::CheckInDrafts::default()),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
             task_views: signal(task_views::Book::load()),
@@ -843,6 +845,8 @@ impl Store {
                 self.sync_failures.with(|known| known.remove(&id));
                 self.awaiting_sync.with(|waiting| waiting.remove(&id));
                 self.notifications.clear_sync(id);
+                self.check_in_drafts
+                    .with(|drafts| drafts.remove_account(id));
                 // The account's invitation calendar disappeared with it.
                 self.calendar_revision
                     .update(|rev| *rev = rev.wrapping_add(1));
