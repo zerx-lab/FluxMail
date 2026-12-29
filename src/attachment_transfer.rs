@@ -31,10 +31,15 @@ pub(crate) struct Imported {
     pub source_address: SharedString,
 }
 
+pub(crate) type SourceCheck =
+    Rc<dyn Fn(MessageId) -> std::pin::Pin<Box<dyn Future<Output = bool>>>>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ImportTarget {
     pub sender: Stored<ComposeSender>,
     pub existing: Stored<Vec<(MessageId, PartId)>>,
+    /// Recheck local workflow constraints before reading and committing.
+    pub check: Option<Stored<SourceCheck>>,
     pub accept: Stored<Rc<dyn Fn(Vec<Imported>) -> bool>>,
     pub close: Stored<Rc<dyn Fn()>>,
 }
@@ -300,12 +305,34 @@ impl Transfer {
 
     async fn validate(self, files: Vec<AttachmentRef>) -> Result<Vec<bool>, Problem> {
         let count = files.len();
+        let mut rejected = HashSet::new();
+        if let Some(check) = self.target.and_then(|target| target.check) {
+            let check = check.get();
+            let mut seen = HashSet::new();
+            for file in &files {
+                if seen.insert(file.message) && !check(file.message).await {
+                    rejected.insert(file.message);
+                }
+            }
+        }
+        let changed: Vec<_> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, file)| rejected.contains(&file.message).then_some(i))
+            .collect();
         match self
             .store
             .query_raw(Query::ValidateAttachments { files })
             .await
         {
-            Ok(Response::ValidateAttachments(valid)) if valid.len() == count => Ok(valid),
+            Ok(Response::ValidateAttachments(mut valid)) if valid.len() == count => {
+                for index in changed {
+                    if let Some(allowed) = valid.get_mut(index) {
+                        *allowed = false;
+                    }
+                }
+                Ok(valid)
+            }
             _ => Err(Problem::Lookup),
         }
     }

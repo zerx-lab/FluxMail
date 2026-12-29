@@ -317,9 +317,19 @@ fn form(
                             Vec::new()
                         };
                         state.open.set(None);
-                        state
-                            .nav
-                            .open_work_draft(sender, Vec::new(), subject, text, files);
+                        if expense {
+                            state.nav.open_claim_draft(
+                                sender,
+                                subject,
+                                text,
+                                files,
+                                expense::sources(&rows, include),
+                            );
+                        } else {
+                            state
+                                .nav
+                                .open_work_draft(sender, Vec::new(), subject, text, files);
+                        }
                     }
                 }
             });

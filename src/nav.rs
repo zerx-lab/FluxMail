@@ -56,6 +56,23 @@ fn authored_draft(sender: ComposeSender) -> Draft {
     }
 }
 
+/// Local provenance never travels in the draft, saved MIME or outbox.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ReviewSource {
+    Letter,
+    /// Exclude the original occurrence from conflict warnings.
+    Meeting(fluxmail_proto::CalendarEventId, i64),
+    Receipts(Rc<[ReceiptSource]>),
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ReceiptSource {
+    pub(crate) message: MessageId,
+    pub(crate) date: i64,
+    pub(crate) receipt: fluxmail_proto::Expense,
+    pub(crate) notes_included: bool,
+}
+
 /// A message to resume in the full editor, including a local handoff.
 #[derive(PartialEq, Eq)]
 pub(crate) struct EditedDraft {
@@ -72,9 +89,7 @@ pub(crate) struct EditedDraft {
     pub(crate) replaces: Option<MessageId>,
     /// It is kept nowhere else.
     pub(crate) unsaved: bool,
-    /// The exact local occurrence that opened this new invitation. Used
-    /// only to avoid flagging the original time as a conflict.
-    pub(crate) meeting_source: Option<(fluxmail_proto::CalendarEventId, i64)>,
+    pub(crate) source: ReviewSource,
 }
 
 /// The entry points for a new composition tab or modal.
@@ -1395,6 +1410,23 @@ impl Nav {
         compose
     }
 
+    /// No addresses or original files are inferred from a claim.
+    pub(crate) fn open_claim_draft(
+        self,
+        sender: ComposeSender,
+        subject: String,
+        text: String,
+        files: Vec<NewAttachment>,
+        sources: Rc<[ReceiptSource]>,
+    ) {
+        let draft = Draft {
+            subject,
+            attachments: files,
+            ..authored_draft(sender)
+        };
+        self.open_review(draft, text, ReviewSource::Receipts(sources));
+    }
+
     /// A reviewed directory selection goes to exactly one address field.
     /// The blind case must never pass through a visible recipient list.
     pub(crate) fn open_addressed_draft(
@@ -1440,21 +1472,20 @@ impl Nav {
         invitation.recurrence = None;
         draft.subject = subject;
         draft.invitation = Some(invitation);
-        self.open_review(draft, String::new(), Some(source));
+        self.open_review(
+            draft,
+            String::new(),
+            ReviewSource::Meeting(source.0, source.1),
+        );
     }
 
     /// Preserve the reviewed recipients, selected identity, quote and the
     /// writer's unsaved text when moving into the full editor.
     pub(crate) fn review_draft(self, draft: Draft, text: String) {
-        self.open_review(draft, text, None);
+        self.open_review(draft, text, ReviewSource::Letter);
     }
 
-    fn open_review(
-        self,
-        mut draft: Draft,
-        text: String,
-        meeting_source: Option<(fluxmail_proto::CalendarEventId, i64)>,
-    ) {
+    fn open_review(self, mut draft: Draft, text: String, source: ReviewSource) {
         let files = std::mem::take(&mut draft.attachments);
         self.open_compose_as(
             draft.compose,
@@ -1466,7 +1497,7 @@ impl Nav {
                 html: None,
                 replaces: None,
                 unsaved: true,
-                meeting_source,
+                source,
             })),
         );
     }

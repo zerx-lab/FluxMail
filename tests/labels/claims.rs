@@ -102,6 +102,151 @@ fn save(app: &mut Headless) {
     app.wait_for("Draft saved").unwrap();
 }
 
+const SOURCE_MENU: &str = "id:compose-attachment-source";
+const ORIGINALS: &str = "id:compose-claim-files";
+const FILES: &str = "id:receipt-files";
+const CHOOSE: &str = "label:Select file 1 for receipt 1 · receipt.txt";
+const ADD: &str = "id:receipt-files-add";
+const REMOVE: &str = "role:button[Remove receipt.txt]";
+
+fn originals(dir: &Path) -> MessageId {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let (hotel, taxi) = fixture(dir, false);
+    let mut db = db(dir);
+    for (id, text, other) in [
+        (hotel, "Hotel proof", "contract.txt"),
+        (taxi, "Unselected taxi proof", "taxi-private.txt"),
+    ] {
+        let source = format!(
+            "From: Observatory <observatory@example.org>\r\n\
+             To: Ada <ada@example.org>\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=x\r\n\r\n\
+             --x\r\nContent-Type: text/plain\r\n\r\nPrivate body\r\n\
+             --x\r\nContent-Type: text/plain; name=receipt.txt\r\n\
+             Content-Disposition: attachment; filename=receipt.txt\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n\
+             --x\r\nContent-Type: text/plain; name={other}\r\n\
+             Content-Disposition: attachment; filename={other}\r\n\r\nPrivate contract\r\n\
+             --x--\r\n",
+            STANDARD.encode(text)
+        );
+        db.set_message_body(id, source.into_bytes(), String::new())
+            .unwrap();
+    }
+    hotel
+}
+
+fn start_claim(app: &mut Headless) {
+    open(app);
+    app.press(CLAIM).unwrap();
+    app.wait_for(FROM).unwrap();
+    app.press(DRAFT).unwrap();
+    app.wait_for(SOURCE_MENU).unwrap();
+    assert!(!app.screen().matches(REMOVE).unwrap());
+}
+
+fn original_picker(app: &mut Headless) {
+    app.press(SOURCE_MENU).unwrap();
+    app.wait_for(ORIGINALS).unwrap();
+    app.press(ORIGINALS).unwrap();
+    app.wait_for(CHOOSE).unwrap();
+    app.wait_for("id:receipt-files >> text:contract.txt")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:receipt-files >> text:taxi-private.txt")
+            .unwrap()
+    );
+    assert!(!app.screen().enabled(ADD).unwrap());
+}
+
+#[test]
+fn a_claim_only_adds_the_chosen_original_from_the_reviewed_message() {
+    let dir = tempdir().unwrap();
+    originals(dir.path());
+    let mut app = desktop(dir.path());
+    start_claim(&mut app);
+    original_picker(&mut app);
+    app.press(CHOOSE).unwrap();
+    app.press(ADD).unwrap();
+    app.wait_for_gone(FILES, GONE).unwrap();
+    app.wait_for(REMOVE).unwrap();
+    original_picker(&mut app);
+    assert!(!app.screen().enabled(CHOOSE).unwrap());
+    app.press("id:receipt-files >> role:button[Close]").unwrap();
+    app.wait_for_gone(FILES, GONE).unwrap();
+    save(&mut app);
+    let db = db(dir.path());
+    let entries = db.outbox(None).unwrap();
+    let entry = &entries.first().unwrap().item;
+    assert_eq!(entry.kind, OutboxKind::SaveDraft);
+    let raw = db.outbox_raw(entry.id).unwrap().unwrap();
+    let mail = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    assert_eq!(mail.attachments().count(), 1);
+    assert_eq!(
+        &*mail.attachments().next().unwrap().decoded(),
+        b"Hotel proof"
+    );
+    assert!(!mail.body_text(0).unwrap().contains("Private"));
+}
+
+#[test]
+fn a_claim_does_not_add_an_original_after_the_record_changes() {
+    let dir = tempdir().unwrap();
+    let hotel = originals(dir.path());
+    let mut app = desktop(dir.path());
+    start_claim(&mut app);
+    original_picker(&mut app);
+    app.press(CHOOSE).unwrap();
+    {
+        let mut db = db(dir.path());
+        let mut record = db.message_record(hotel).unwrap().unwrap();
+        record.expense.as_mut().unwrap().status = ExpenseStatus::Reimbursed;
+        db.set_message_record(hotel, &record).unwrap();
+    }
+    app.press(ADD).unwrap();
+    app.wait_for("text:/The source changed or was removed/")
+        .unwrap();
+    app.press("id:attachment-import-cancel").unwrap();
+    app.wait_for_gone("id:attachment-import", GONE).unwrap();
+    app.press("id:receipt-files >> role:button[Try again]")
+        .unwrap();
+    app.wait_for("text:/A receipt or source message changed/")
+        .unwrap();
+    assert!(!app.screen().enabled(ADD).unwrap());
+    assert!(!app.screen().matches(REMOVE).unwrap());
+    assert!(db(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn phone_claim_originals_are_opt_in_and_cancel_leaves_the_draft_intact() {
+    let dir = tempdir().unwrap();
+    originals(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    start_claim(&mut app);
+    original_picker(&mut app);
+    app.press(CHOOSE).unwrap();
+    for selector in [CHOOSE, ADD] {
+        let bounds = app.screen().layout(selector).unwrap().unwrap();
+        assert!(!bounds.clipped && !bounds.hidden, "{selector} {bounds:?}");
+    }
+    app.press("id:receipt-files >> role:button[Close]").unwrap();
+    app.wait_for_gone(FILES, GONE).unwrap();
+    assert!(!app.screen().matches(REMOVE).unwrap());
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Reimbursement request")
+    );
+    assert!(db(dir.path()).outbox(None).unwrap().is_empty());
+}
+
 #[test]
 fn claim_review_keeps_the_statement_and_its_spreadsheet_separate_from_the_private_export() {
     let dir = tempdir().unwrap();

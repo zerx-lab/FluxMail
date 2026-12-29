@@ -1579,9 +1579,9 @@ fn compose_editor_body(
     };
     let busy = session.busy;
     let requoting = signal(false);
-    let catalog_open = signal(false);
+    let catalog_open = signal(None);
     let editing_busy = signal(busy.get_untracked() || requoting.get_untracked());
-    effect(move || editing_busy.set(busy.get() || requoting.get() || catalog_open.get()));
+    effect(move || editing_busy.set(busy.get() || requoting.get() || catalog_open.get().is_some()));
     let dirty = session.dirty;
     let pending = session.pending;
     let issue = session.issue;
@@ -1639,6 +1639,16 @@ fn compose_editor_body(
     let picker = signal(None);
     let schedule_open = signal(false);
     let templates_open = signal(false);
+    let (meeting_source, receipts) = match &*session.request.borrow() {
+        ComposeRequest::Edit(edited) => match &edited.source {
+            crate::nav::ReviewSource::Meeting(id, start) => (Some((*id, *start)), None),
+            crate::nav::ReviewSource::Receipts(rows) => {
+                (None, Some((edited.draft.account, stored(Rc::clone(rows)))))
+            }
+            crate::nav::ReviewSource::Letter => (None, None),
+        },
+        _ => (None, None),
+    };
     let meeting = meeting::Control::new(
         fields.meeting,
         editing_busy,
@@ -1647,10 +1657,7 @@ fn compose_editor_body(
                 .as_ref()
                 .is_none_or(|draft| draft.reply_of.is_none() && draft.forward_of.is_none())
         }),
-        match &*session.request.borrow() {
-            ComposeRequest::Edit(edited) => edited.meeting_source,
-            _ => None,
-        },
+        meeting_source,
     );
     let fields_for_submit = fields.clone();
     let session_for_submit = session.clone();
@@ -1949,15 +1956,15 @@ fn compose_editor_body(
             );
         });
     }
-    let open_catalog = move || {
+    let open_catalog = move |source| {
         if !untracked(unavailable) {
             batch(|| {
                 importing.set(true);
-                catalog_open.set(true);
+                catalog_open.set(Some(source));
             });
         }
     };
-    let catalog = files::picker(catalog_open, &session, &fields, send_uninspected);
+    let catalog = files::picker(catalog_open, &session, &fields, send_uninspected, receipts);
     let attach_files = move || {
         if busy.get_untracked() || requoting.get_untracked() || importing.get_untracked() {
             return;
@@ -2128,6 +2135,15 @@ fn compose_editor_body(
             }))
             .child(
                 ui::menu(trigger.test_id("compose-attachment-source"), false)
+                    .children(receipts.map(|_| {
+                        ui::menu_item(
+                            Some(Icon::FileText),
+                            tr("office.originals.action"),
+                            move || open_catalog(files::Catalog::Receipts),
+                        )
+                        .test_id("compose-claim-files")
+                        .disabled(unavailable)
+                    }))
                     .child(
                         ui::menu_item(
                             Some(Icon::Paperclip),
@@ -2140,7 +2156,7 @@ fn compose_editor_body(
                         ui::menu_item(
                             Some(Icon::FileText),
                             tr("compose.files.center"),
-                            open_catalog,
+                            move || open_catalog(files::Catalog::All),
                         )
                         .test_id("compose-attachment-center")
                         .disabled(unavailable),

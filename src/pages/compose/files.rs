@@ -1,5 +1,7 @@
 //! Attachments belong to one editor session. A catalog transfer commits as
 //! one edit; local file reads can finish while their desktop tab is hidden.
+mod receipts;
+
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -92,12 +94,19 @@ pub(super) fn receive_handoff(session: &ComposeSession, fields: &ComposeFields) 
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Catalog {
+    All,
+    Receipts,
+}
+
 pub(super) fn picker(
-    open: Signal<bool>,
+    open: Signal<Option<Catalog>>,
     session: &ComposeSession,
     fields: &ComposeFields,
     // The leave to send unchecked files, which was not about these.
     send_uninspected: Signal<bool>,
+    receipts: Option<receipts::Sources>,
 ) -> impl IntoElement + use<> {
     let (cache, id) = (session.cache, session.compose.0);
     let (importing, busy) = (session.importing, session.busy);
@@ -108,12 +117,13 @@ pub(super) fn picker(
     // Its busy flag belongs to the longer-lived session, so release it too.
     effect(move || {
         cleanup(move || {
-            if open.try_get() == Some(true) {
+            if open.try_get().flatten().is_some() {
                 importing.try_set(false);
             }
         });
     });
-    when(open, move || {
+    dynamic(move || {
+        let source = open.get()?;
         let expected = stored(sender.get_untracked());
         let existing = stored(attachments.with_untracked(|list| {
             list.iter()
@@ -123,7 +133,7 @@ pub(super) fn picker(
         let accepted = stored(false);
         let accept: Rc<dyn Fn(Vec<Imported>) -> bool> = Rc::new(move |files| {
             if files.is_empty()
-                || open.try_get() != Some(true)
+                || open.try_get().flatten() != Some(source)
                 || !importing.get_untracked()
                 || busy.get_untracked()
                 || expected
@@ -160,16 +170,21 @@ pub(super) fn picker(
             // picker (or clear its import lock) in the same editor.
             if expected.try_with(|_| ()).is_some() {
                 batch(|| {
-                    open.try_set(false);
+                    open.try_set(None);
                     importing.try_set(false);
                 });
             }
         });
-        super::super::attachment_picker(ImportTarget {
+        let target = ImportTarget {
             sender: expected,
             existing,
+            check: None,
             accept: stored(accept),
             close: stored(close),
+        };
+        Some(match source {
+            Catalog::All => super::super::attachment_picker(target).into_element(),
+            Catalog::Receipts => receipts::picker(target, receipts?).into_element(),
         })
     })
 }

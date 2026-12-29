@@ -110,7 +110,7 @@ async fn taken_apart(
     });
     Ok(Rc::new(EditedDraft {
         draft: Rc::new(draft),
-        meeting_source: None,
+        source: crate::nav::ReviewSource::Letter,
         unsigned,
         files,
         text,

@@ -30,6 +30,28 @@ pub(super) fn warning(rows: &[OrganizerItem]) -> Option<String> {
     review.warning().map(|_| review.numbers())
 }
 
+/// Only the reviewed fields are carried to the current editor. The original
+/// message, its sender, other records and omitted notes stay behind.
+pub(super) fn sources(
+    rows: &[OrganizerItem],
+    notes_included: bool,
+) -> std::rc::Rc<[crate::nav::ReceiptSource]> {
+    rows.iter()
+        .filter_map(|row| {
+            let mut receipt = row.record.expense.clone()?;
+            if !notes_included {
+                receipt.note.clear();
+            }
+            Some(crate::nav::ReceiptSource {
+                message: row.message.id,
+                date: row.message.date,
+                receipt,
+                notes_included,
+            })
+        })
+        .collect()
+}
+
 struct Row {
     date: String,
     number: String,
