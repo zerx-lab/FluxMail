@@ -51,20 +51,23 @@ pub(super) fn status_key(status: ParticipationStatus) -> &'static str {
 /// Keep the meeting visible when the person chose an answer: its time or
 /// invitation may change while the scope question is open.
 pub(super) async fn answer(
-    store: Store,
+    planner: Planner,
     occurrence: Rc<CalendarOccurrence>,
     response: InvitationResponse,
 ) {
-    if let Err(error) = answer_selected(store, &occurrence, response).await {
-        store.report("mail.reader.invitation.reply_failed", error);
+    if let Err(error) = answer_selected(planner, &occurrence, response).await {
+        planner
+            .store
+            .report("mail.reader.invitation.reply_failed", error);
     }
 }
 
 async fn answer_selected(
-    store: Store,
+    planner: Planner,
     occurrence: &CalendarOccurrence,
     response: InvitationResponse,
 ) -> Result<(), Message> {
+    let store = planner.store;
     let zone = ui::local_zone().iana_name().map(str::to_owned);
     let mut scope = CalendarReplyScope::Occurrence;
     if occurrence.recurring {
@@ -105,9 +108,22 @@ async fn answer_selected(
             };
         }
     }
-    store
+    if let Some(original) = store
         .respond_to_calendar_invitation(occurrence.clone(), zone, scope, response)
-        .await?;
+        .await?
+    {
+        if ui::confirm_text(
+            nsh_core::t!("calendar.reply.unsupported"),
+            nsh_core::t!("calendar.reply.original_hint"),
+            "calendar.reply.open_original",
+        )
+        .await?
+            && planner.anchor.try_get().is_some()
+        {
+            open_mail(planner, original, occurrence);
+        }
+        return Ok(());
+    }
     if occurrence.recurring {
         store.notifications().done(match scope {
             CalendarReplyScope::Occurrence => nsh_core::t!("calendar.reply.queued_one"),

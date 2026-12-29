@@ -3463,6 +3463,7 @@ mod tests {
                     superseded: true,
                     response: Some(InvitationResponse::Tentative),
                     refused: true,
+                    unexpanded_recurrence: true,
                 },
             })),
             safe_html: Some("<p>Hello</p>".to_owned()),

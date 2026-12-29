@@ -36,6 +36,56 @@ fn next_reply(inbox: &Inbox) -> Invitation {
 }
 
 #[test]
+fn an_unexpanded_series_cannot_be_answered_as_if_it_were_a_single_meeting() {
+    for recurrence in [
+        "RRULE:FREQ=HOURLY;COUNT=3\r\n",
+        "RDATE:20261223T090000Z,20261230T090000Z\r\n",
+        "RRULE:FREQ=WEEKLY;BYHOUR=9,14;COUNT=3\r\n",
+        "RRULE:FREQ=WEEKLY;COUNT=3\r\nRDATE:20261217T090000Z\r\n",
+        "RRULE:FREQ=WEEKLY;COUNT=3\r\nRRULE:FREQ=MONTHLY;COUNT=3\r\n",
+    ] {
+        let inbox = Inbox::open();
+        let request = event(0, 1, "20261216T09", recurrence);
+        let mail = inbox.deliver(GRACE, &ics("REQUEST", &[request]));
+        assert!(
+            invitation_of(&inbox.engine, mail)
+                .state
+                .unexpanded_recurrence
+        );
+        let first = inbox.shown().first().unwrap().clone();
+        let failure = inbox
+            .engine
+            .execute(answer_at(
+                &first,
+                Occurrence,
+                InvitationResponse::Declined,
+                None,
+            ))
+            .unwrap_err();
+        assert_eq!(
+            Failure::from(failure).kind,
+            FailureKind::Unsupported,
+            "{recurrence}"
+        );
+        assert_eq!(inbox.record().response, None);
+        assert!(outbox(&inbox.engine).is_empty());
+        assert!(inbox.smtp.0.lock().unwrap().sends.is_empty());
+        assert_eq!(inbox.shown().first(), Some(&first));
+
+        // The person may still choose to answer the original invitation.
+        respond(
+            &inbox.engine,
+            inbox.account,
+            mail,
+            InvitationResponse::Accepted,
+            None,
+        )
+        .unwrap();
+        assert!(next_reply(&inbox).recurrence_id.is_none());
+    }
+}
+
+#[test]
 fn a_calendar_decline_applies_only_to_the_selected_week_and_its_reminder() {
     use ParticipationStatus::{Accepted, Declined, NeedsAction};
     let inbox = Inbox::open();

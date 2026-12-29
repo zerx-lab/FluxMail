@@ -102,6 +102,22 @@ impl Target {
         {
             return Err(Error::CalendarChanged);
         }
+        // An unrecognized rule can leave one visible date. Omitting the
+        // instance identifier would silently answer the entire series.
+        if self.scope == CalendarReplyScope::Occurrence
+            && (invitation.state.unexpanded_recurrence
+                || self
+                    .event
+                    .recurrence
+                    .as_deref()
+                    .is_some_and(|rule| !recurrence::valid_file_rule(rule))
+                || (!item.recurring
+                    && (self.event.recurrence.is_some()
+                        || invitation.recurrence.is_some()
+                        || !invitation.exceptions.is_empty())))
+        {
+            return Err(Error::CalendarReplyUnsupported);
+        }
         if self.scope != CalendarReplyScope::Occurrence || !item.recurring {
             if invitation.recurrence_id.is_some() {
                 return Err(Error::CalendarChanged);
@@ -142,6 +158,15 @@ impl Target {
                     &self.event.start.zone,
                 )?,
             });
+        }
+        // An unwritable date is otherwise omitted by the iCalendar writer.
+        if invitation
+            .recurrence_id
+            .as_ref()
+            .and_then(invites::time_value)
+            .is_none()
+        {
+            return Err(Error::CalendarReplyUnsupported);
         }
         let start = change.and_then(|change| change.start.as_ref());
         let end = change.and_then(|change| change.end.as_ref());

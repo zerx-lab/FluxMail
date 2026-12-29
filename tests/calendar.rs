@@ -3019,7 +3019,7 @@ fn a_right_click_offers_what_the_card_does() {
 
 /// Open the original mail so the calendar gets a real invitation record.
 /// The account has no credentials, so replies stay in the local outbox.
-fn open_weekly_invitation(dir: &Path) -> Headless {
+fn open_repeating_invitation(dir: &Path, recurrence: &str) -> Headless {
     use fluxmail_engine::{MailboxRecord, NewMessage};
     use fluxmail_proto::{Correspondent, GmailSettings, MailboxRole, ServerSettings};
 
@@ -3046,16 +3046,18 @@ fn open_weekly_invitation(dir: &Path) -> Headless {
         )
         .unwrap()
         .mailbox;
-    let raw = b"From: grace@example.org\r\nTo: ada@example.org\r\nSubject: Project invitation\r\n\
+    let raw = format!(
+        "From: grace@example.org\r\nTo: ada@example.org\r\nSubject: Project invitation\r\n\
         Message-ID: <planning@example.org>\r\nMIME-Version: 1.0\r\n\
         Content-Type: multipart/alternative; boundary=meeting\r\n\r\n\
         --meeting\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlease join us.\r\n\
         --meeting\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n\
         BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
         BEGIN:VEVENT\r\nUID:planning@example.org\r\nSEQUENCE:1\r\nDTSTAMP:20291210T120000Z\r\n\
-        DTSTART:20300101T090000Z\r\nDTEND:20300101T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n\
+        DTSTART:20300101T090000Z\r\nDTEND:20300101T100000Z\r\n{recurrence}\r\n\
         SUMMARY:Planning session\r\nORGANIZER:mailto:grace@example.org\r\n\
-        ATTENDEE;RSVP=TRUE:mailto:ada@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--meeting--\r\n";
+        ATTENDEE;RSVP=TRUE:mailto:ada@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--meeting--\r\n"
+    );
     let correspondent = |address: &str| Correspondent {
         name: None,
         address: address.to_owned(),
@@ -3068,7 +3070,7 @@ fn open_weekly_invitation(dir: &Path) -> Headless {
             date: NEW_YEAR - HOUR,
             from: Some(correspondent("grace@example.org")),
             to: vec![correspondent("ada@example.org")],
-            raw: Some(raw.to_vec()),
+            raw: Some(raw.into_bytes()),
             ..NewMessage::default()
         }],
     )
@@ -3079,7 +3081,11 @@ fn open_weekly_invitation(dir: &Path) -> Headless {
     app
 }
 
-fn choose_reply(app: &mut Headless, control: &str, title: &str, date: &str, choice: &str) {
+fn open_weekly_invitation(dir: &Path) -> Headless {
+    open_repeating_invitation(dir, "RRULE:FREQ=WEEKLY;COUNT=3")
+}
+
+fn choose_reply(app: &mut Headless, control: &str, title: &str, detail: &str, choice: &str) {
     let before = app.screen().dialogs().len();
     app.press(control).unwrap();
     app.wait_until("which meetings to answer", TIMEOUT, |screen| {
@@ -3090,9 +3096,57 @@ fn choose_reply(app: &mut Headless, control: &str, title: &str, date: &str, choi
     let question = screen.dialogs().last().unwrap();
     assert_eq!(question.title.as_deref(), Some(title));
     let description = question.message.as_deref().unwrap();
-    assert!(description.contains(date), "{description}");
+    assert!(description.contains(detail), "{description}");
     app.answer_dialog(DialogAnswer::Press(choice.to_owned()))
         .unwrap();
+}
+
+#[test]
+fn an_incomplete_series_offers_the_original_without_sending_a_series_reply() {
+    let dir = tempdir().unwrap();
+    let mut app = open_repeating_invitation(dir.path(), "RDATE:20300108T090000Z,20300115T090000Z");
+    app.press("role:tab[Calendar]").unwrap();
+    let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
+    app.wait_for(first).unwrap();
+    app.press(first).unwrap();
+    let decline = "role:button[Decline]";
+    app.wait_for(decline).unwrap();
+    app.answer_dialogs_myself();
+    for choice in ["Cancel", "Open original invitation"] {
+        app.wait_until("the meeting can be answered", TIMEOUT, |screen| {
+            screen.enabled(decline) == Ok(true)
+        })
+        .unwrap();
+        choose_reply(
+            &mut app,
+            decline,
+            "Can’t reply to this meeting separately",
+            "No reply was sent.",
+            choice,
+        );
+    }
+    app.wait_for("Replies from this invitation apply to the entire series.")
+        .unwrap();
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    let meetings = stored(dir.path());
+    let meeting = meetings.first().unwrap();
+    assert!(meeting.overrides.is_empty());
+    assert_eq!(
+        meeting.attendees.first().unwrap().status,
+        ParticipationStatus::NeedsAction
+    );
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("Accepted").unwrap();
+    drop(app);
+    let db = database(dir.path());
+    let sent = db.outbox(None).unwrap();
+    assert_eq!(sent.len(), 1);
+    let raw = db
+        .outbox_raw(sent.first().unwrap().item.id)
+        .unwrap()
+        .unwrap();
+    let body = fluxmail_engine::parse::body(fluxmail_proto::MessageId::new(0), &raw);
+    assert!(body.invitation.unwrap().recurrence_id.is_none());
 }
 
 #[test]

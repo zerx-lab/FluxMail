@@ -2,8 +2,8 @@
 
 use fluxmail_proto::{
     Bytes, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
-    CalendarImport, CalendarOccurrence, CalendarReplyScope, Command, EventTime, InvitationResponse,
-    KeywordHue, Query, Response,
+    CalendarImport, CalendarOccurrence, CalendarReplyScope, Command, EventTime, FailureKind,
+    InvitationResponse, KeywordHue, MessageId, Query, Response,
 };
 use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
@@ -22,24 +22,36 @@ fn reminder_text(since_start: i64, all_day: bool) -> &'static str {
 }
 
 impl Store {
+    /// None when queued. If the calendar cannot safely identify a single
+    /// meeting, offer the original invitation instead of broadening scope.
     pub(crate) async fn respond_to_calendar_invitation(
         self,
         occurrence: CalendarOccurrence,
         zone: Option<String>,
         scope: CalendarReplyScope,
         response: InvitationResponse,
-    ) -> Result<(), Message> {
-        self.send(Command::RespondToCalendarInvitation {
-            occurrence: Box::new(occurrence),
-            zone,
-            scope,
-            response,
-        })
-        .await
-        .map_err(|error| match error {
-            Message::Conflict | Message::NotFound => Message::Label("calendar.reply.changed"),
-            other => other,
-        })
+    ) -> Result<Option<MessageId>, Message> {
+        let original = occurrence.message;
+        match self
+            .send_raw(Command::RespondToCalendarInvitation {
+                occurrence: Box::new(occurrence),
+                zone,
+                scope,
+                response,
+            })
+            .await
+        {
+            Ok(()) => Ok(None),
+            Err(error) => match error.kind {
+                FailureKind::Unsupported if scope == CalendarReplyScope::Occurrence => original
+                    .map(Some)
+                    .ok_or(Message::Label("calendar.reply.changed")),
+                FailureKind::Conflict | FailureKind::NotFound => {
+                    Err(Message::Label("calendar.reply.changed"))
+                }
+                _ => Err(super::describe(&error)),
+            },
+        }
     }
 
     pub(crate) async fn calendar_reminder_target(

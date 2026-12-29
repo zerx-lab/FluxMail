@@ -912,7 +912,7 @@ fn answers(planner: Planner, entry: Memo<Rc<Entry>>) -> impl IntoElement {
         let occurrence = Rc::clone(&entry.get_untracked().event);
         sending.set(Some(response));
         store.run_operation(async move {
-            moves::answer(store, occurrence, response).await;
+            moves::answer(planner, occurrence, response).await;
             if owner.is_live() {
                 sending.set(None);
             }

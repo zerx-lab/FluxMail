@@ -244,7 +244,7 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
                     if !chosen {
                         let occurrence = Rc::clone(&offered);
                         store.run_operation(async move {
-                            moves::answer(store, occurrence, response).await;
+                            moves::answer(planner, occurrence, response).await;
                         });
                     }
                 },

@@ -1286,6 +1286,15 @@ pub(crate) fn read(raw: &[u8], method_hint: Option<&str>) -> Option<Invitation> 
 /// What one `VEVENT` says, without exceptions; `None` without a `UID`.
 fn read_event(event: &Component, method: InvitationMethod, zones: &Zones) -> Option<Invitation> {
     let uid = event.text("UID")?;
+    // A calendar can still show the first date of an unsupported series.
+    // Keep that distinction when replying, including when RDATE is the
+    // only indication that the invitation covers more than one meeting.
+    let mut rules = event.lines.iter().filter(|line| line.name == "RRULE");
+    let rule = rules.next().map(|line| line.value.trim());
+    let unexpanded_recurrence = event.line("RDATE").is_some()
+        || event.line("EXRULE").is_some()
+        || rules.next().is_some()
+        || rule.is_some_and(|rule| !crate::recurrence::valid_file_rule(rule));
     let start = event
         .line("DTSTART")
         .and_then(|line| event_time(line, zones));
@@ -1332,10 +1341,7 @@ fn read_event(event: &Component, method: InvitationMethod, zones: &Zones) -> Opt
         description: event.text("DESCRIPTION"),
         start,
         end,
-        recurrence: event
-            .line("RRULE")
-            .map(|line| line.value.trim().to_owned())
-            .filter(|rule| !rule.is_empty()),
+        recurrence: rule.filter(|rule| !rule.is_empty()).map(str::to_owned),
         exdates,
         status: event.line("STATUS").and_then(|line| {
             match line.value.trim().to_ascii_uppercase().as_str() {
@@ -1362,7 +1368,10 @@ fn read_event(event: &Component, method: InvitationMethod, zones: &Zones) -> Opt
             .filter_map(|line| participant(line, false))
             .collect(),
         exceptions: Vec::new(),
-        state: InvitationState::default(),
+        state: InvitationState {
+            unexpanded_recurrence,
+            ..InvitationState::default()
+        },
     })
 }
 

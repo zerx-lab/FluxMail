@@ -165,6 +165,10 @@ pub struct InvitationState {
     /// that: the calendar was not changed.
     #[serde(default)]
     pub refused: bool,
+    /// The message specifies a series the calendar cannot fully expand.
+    /// Its first visible event is not necessarily a standalone meeting.
+    #[serde(default)]
+    pub unexpanded_recurrence: bool,
 }
 
 /// The event of an iTIP message: the first `VEVENT` of its `text/calendar`

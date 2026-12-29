@@ -447,8 +447,15 @@ fn invitation_card(
             )
             .child(organizer)
             .child(
-                (invite.recurrence_id.is_none() && invite.recurrence.is_some())
-                    .then(|| ui::note(tr("mail.reader.invitation.repeating"))),
+                (invite.recurrence_id.is_none()
+                    && (invite.recurrence.is_some() || invite.state.unexpanded_recurrence))
+                    .then(|| {
+                        ui::note(tr(if can_respond && invite.state.unexpanded_recurrence {
+                            "calendar.reply.original_series"
+                        } else {
+                            "mail.reader.invitation.repeating"
+                        }))
+                    }),
             )
             .child(can_respond.then(|| {
                 view().flex_row().flex_wrap().gap_2().children(

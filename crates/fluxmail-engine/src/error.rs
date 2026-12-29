@@ -234,6 +234,8 @@ pub enum Error {
     AttachmentCacheChanged,
     #[error("the destination calendar changed")]
     CalendarChanged,
+    #[error("the calendar cannot safely answer one occurrence of this invitation")]
+    CalendarReplyUnsupported,
     /// A keyserver or key publication that cannot be done as given.
     #[error("{0}")]
     InvalidKeyserver(String),
@@ -451,7 +453,9 @@ impl From<Error> for Failure {
                 crate::FileErrorKind::Denied => FailureKind::PermissionDenied,
                 crate::FileErrorKind::Io => FailureKind::Unavailable,
             },
-            Error::BackupTooNew { .. } => FailureKind::Unsupported,
+            Error::BackupTooNew { .. } | Error::CalendarReplyUnsupported => {
+                FailureKind::Unsupported
+            }
             Error::BackupPassphrase => FailureKind::WrongPassphrase,
         };
         let failure = Failure::new(kind, error.to_string());
