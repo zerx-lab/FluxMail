@@ -29,6 +29,7 @@ export const en: Copy = {
     skip: "Skip to content",
     product: "Product",
     addMailbox: "Add a mailbox",
+    policy: "Privacy policy",
     trademarks: "Mail service names and logos belong to their owners.",
   },
   motion: { pause: "Pause motion", play: "Play motion" },
@@ -48,7 +49,7 @@ export const en: Copy = {
       mobileValue: "In development",
     },
     chapters: "Page sections",
-    lead: "Gmail, Outlook, iCloud, QQ Mail and work accounts in a single inbox.",
+    lead: "FluxMail is a desktop mail app that brings Gmail, Outlook, iCloud, QQ Mail and work accounts into a single inbox.",
     get: "Get FluxMail",
     explore: "See features",
     mailboxes: "Supported mailboxes",
@@ -224,6 +225,8 @@ export const en: Copy = {
     title: "Privacy & security",
     lead: "Your mail stays on your device. FluxMail connects directly to your mail service.",
     more: "Learn more",
+    google:
+      "When you sign in with Google, FluxMail accesses your Gmail messages, mailbox settings and contacts only so that you can read, send and organize mail and manage contacts in the app.",
     points: [
       {
         title: "Passwords in the system keychain",
@@ -270,6 +273,96 @@ export const en: Copy = {
           leaves: "Sent to Google Translate only when translating",
         },
       ],
+    },
+  },
+  policy: {
+    meta: {
+      title: "Privacy policy | FluxMail",
+      description:
+        "How FluxMail accesses, uses, stores and shares your data, including Gmail and Google Contacts data, and how to delete it.",
+    },
+    title: "Privacy policy",
+    lead: "FluxMail is a mail app made by zerx-lab. This policy explains how the FluxMail app and the FluxMail account service handle your data.",
+    updated: "Last updated: December 29, 2026",
+    sections: [
+      {
+        id: "access",
+        title: "Google data we access",
+        items: [
+          "FluxMail accesses your Google data only after you sign in with Google and give consent.",
+          "Gmail messages: read, search, compose, send, organize and permanently delete mail, to provide the features of a mail app.",
+          "Gmail settings: read and change mailbox settings such as filters, so that you can manage them in the app.",
+          "Google Contacts: read and change contacts, to show, edit and sync your address book.",
+          "Email address: to confirm which account you signed in to.",
+        ],
+      },
+      {
+        id: "device",
+        title: "Stored on your device",
+        items: [
+          "Mail, attachments and contacts synced from Google are stored on your device. The app talks to Google directly, not through FluxMail’s servers.",
+          "Mailbox passwords and sign-in credentials are kept in your operating system’s keychain.",
+        ],
+      },
+      {
+        id: "account",
+        title: "Handled by or stored on FluxMail’s servers",
+        items: [
+          "A FluxMail account is optional. If you create one, we store your email address, a hash of your password, the platform and app version of your signed-in devices, when you last used it, and a record of account activity.",
+          "When you create an account or change its email address or password, we send a verification code or a notice to your email address. Alibaba Cloud Direct Mail delivers them.",
+          "When you sign in with Google or Microsoft, our server completes the authorization and later token renewals for the app. A mailbox you do not sync needs no FluxMail account: its refresh token is stored only on your device, and is neither stored nor logged when it passes through our server.",
+          "When you are signed in to a FluxMail account and sync a Gmail or Outlook mailbox, its authorization (a refresh token) is stored encrypted on our server, so that your other devices need no new sign-in. The app only receives short-lived access tokens. The server does not use this authorization to read your mail or contacts.",
+          "Settings you choose to sync are stored encrypted. They include mailbox addresses, server settings, signatures, tags and contacts you created in FluxMail. They do not include mail, passwords, private keys or contacts synced from Google.",
+          "Administrators view synced settings only to handle support or security issues, and every view is recorded. The admin console does not show them your authorizations.",
+          "Server request logs contain IP address, time and request path. We use them to fix faults and prevent abuse.",
+        ],
+      },
+      {
+        id: "usage",
+        title: "Anonymous usage statistics",
+        items: [
+          "Once a day the app reports a random install number, the operating system platform, the processor architecture and the app version. The statistics are not linked to an account and contain no email address or mail content.",
+          "You can turn them off under Settings, About.",
+        ],
+      },
+      {
+        id: "protection",
+        title: "How we protect data",
+        items: [
+          "Connections between the app and Google, and between the app and FluxMail’s servers, are encrypted with TLS.",
+          "Authorizations and synced settings on our server are encrypted with AES-256-GCM. The keys are not stored in the database.",
+          "For FluxMail account passwords we store only an Argon2 hash, so we cannot know the original password.",
+        ],
+      },
+      {
+        id: "sharing",
+        title: "Sharing with third parties",
+        items: [
+          "We do not sell your data, use it for advertising, or use it to train general-purpose AI models.",
+          "When you use translation, the text to translate is sent to Google Translate.",
+          "The app connects directly to your mail service. To show sender logos, verify where mail comes from and check for updates, it also contacts the websites of sender domains, DNS services and the update download server.",
+          "Otherwise we disclose data held on our servers only when the law requires it.",
+        ],
+      },
+      {
+        id: "delete",
+        title: "Retention and deletion",
+        items: [
+          "Removing a mailbox in the app deletes its data from that device. It does not delete the synced copy on our server.",
+          "Turning off sync for a mailbox, or deleting the cloud settings, under FluxMail account in Settings deletes the matching settings and authorizations from our server and asks Google to revoke the authorization. If another FluxMail account still uses the same mailbox, the authorization is deleted but not revoked.",
+          "To delete your whole FluxMail account, email us from the address you registered with. The account, synced settings, authorizations and activity record are deleted together.",
+          "You can also revoke FluxMail’s access at any time in your Google Account, under third-party apps and services.",
+        ],
+      },
+    ],
+    google: {
+      title: "Limited Use of Google data",
+      text: "FluxMail’s use and transfer to any other app of information received from Google APIs will adhere to the Google API Services User Data Policy, including the Limited Use requirements.",
+      link: "Read the Google API Services User Data Policy",
+    },
+    contact: {
+      title: "Contact",
+      text: "For privacy questions, or to access or delete your data, email",
     },
   },
   download: {

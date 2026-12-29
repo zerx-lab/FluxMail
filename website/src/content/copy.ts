@@ -43,6 +43,7 @@ export interface Copy {
     skip: string;
     product: string;
     addMailbox: string;
+    policy: string;
     trademarks: string;
   };
   motion: { pause: string; play: string };
@@ -98,6 +99,8 @@ export interface Copy {
     title: string;
     lead: string;
     more: string;
+    /** Why the app asks for access to Google data. Google wants it told on the home page. */
+    google: string;
     /** Told on the home page too, beside the lock, the shield and the envelope. */
     points: readonly [TextItem, TextItem, TextItem];
     details: readonly TextItem[];
@@ -107,6 +110,15 @@ export interface Copy {
       columns: readonly [string, string, string];
       rows: readonly { what: string; where: string; leaves: string }[];
     };
+  };
+  /** What the app and its service do with data. Google reviews it: keep it true to the code. */
+  policy: PageCopy & {
+    title: string;
+    lead: string;
+    updated: string;
+    sections: readonly { id: string; title: string; items: readonly string[] }[];
+    google: { title: string; text: string; link: string };
+    contact: TextItem;
   };
   download: PageCopy & {
     /** Android and iOS, still being built. */

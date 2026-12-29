@@ -9,7 +9,7 @@ const shapes = ["lock", "shield", "envelope"] as const;
 
 /** Particles that regroup into the point being read. */
 export function Privacy() {
-  const { security } = useCopy();
+  const { security, nav } = useCopy();
   const steps = useRef<HTMLOListElement>(null);
   const [active, setActive] = useState(0);
 
@@ -62,9 +62,15 @@ export function Privacy() {
             ))}
           </ol>
           <div className="pb-8 lg:pb-24">
-            <ButtonLink to="/security" look="quiet">
-              {security.more}
-            </ButtonLink>
+            <p className="max-w-md text-muted">{security.google}</p>
+            <div className="mt-6 flex flex-wrap gap-3">
+              <ButtonLink to="/security" look="quiet">
+                {security.more}
+              </ButtonLink>
+              <ButtonLink to="/privacy" look="quiet">
+                {nav.policy}
+              </ButtonLink>
+            </div>
           </div>
         </div>
         <div className="sticky top-16 z-10 h-[36svh] lg:top-28 lg:order-2 lg:h-[calc(100svh-8rem)]">
