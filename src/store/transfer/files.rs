@@ -48,17 +48,28 @@ pub(super) fn failed(error: io::Error) -> Message {
     Message::Unavailable(error.to_string())
 }
 
-/// The hidden file beside `target` that is filled before it takes the
-/// target's place, so a failure leaves an existing file as it was.
+/// Choose a fresh, short name beside the target. No existing partial file
+/// belongs to this export. The writer must still use `create_new` and only
+/// clean up a file it successfully created.
 pub(super) fn stage(target: &Path) -> Result<PathBuf, Message> {
-    let name = target
-        .file_name()
-        .and_then(OsStr::to_str)
-        .ok_or(Message::Label("data.path_unsupported"))?;
-    let staged = target.with_file_name(format!(".{name}.partial"));
-    match fs::remove_file(&staged) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(failed(error)),
-        _ => Ok(staged),
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if target.file_name().is_none() {
+        return Err(Message::Label("data.path_unsupported"));
+    }
+    loop {
+        let staged = target.with_file_name(format!(
+            ".fluxmail-{}-{}.partial",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if staged == target {
+            continue;
+        }
+        match fs::symlink_metadata(&staged) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(staged),
+            Err(error) => return Err(failed(error)),
+        }
     }
 }
 
@@ -113,7 +124,6 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 /// its permission bits on, though not its group or access lists. One the
 /// person may not write to stays as it is.
 pub(crate) fn write_file(target: &Path, data: &[u8]) -> Result<(), Message> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     let target = &resolve(target).map_err(failed)?;
     // Opening a pipe would wait for a reader.
     if fs::metadata(target).is_ok_and(|meta| !meta.is_file()) {
@@ -133,19 +143,7 @@ pub(crate) fn write_file(target: &Path, data: &[u8]) -> Result<(), Message> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    loop {
-        // Several saves can run at once, and a name as long as the disk
-        // allows leaves no room for a suffix.
-        let staged = target.with_file_name(format!(
-            ".fluxmail-{}-{}.partial",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        // What an interrupted save or another computer left has that name.
-        if fs::symlink_metadata(&staged).is_err() {
-            return write_staged(&staged, target, data, &options, permissions);
-        }
-    }
+    write_staged(&stage(target)?, target, data, &options, permissions)
 }
 
 fn write_staged(
@@ -181,9 +179,15 @@ fn write_staged(
 /// Makes a folder of its own for an export below `parent`: `name`, or the
 /// first free `name 2`, `name 3`.
 pub(super) fn new_folder(parent: &Path, name: &str) -> Result<PathBuf, Message> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     let mut path = parent.join(name);
     for index in 2_u32.. {
-        match fs::create_dir(&path) {
+        match builder.create(&path) {
             Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 path = parent.join(format!("{name} {index}"));
@@ -416,6 +420,22 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[test]
+    fn a_staging_collision_never_deletes_a_file_written_by_someone_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("inbox.mbox");
+        let previous = dir.path().join(".inbox.mbox.partial");
+        fs::write(&target, "old").unwrap();
+        fs::write(&previous, "interrupted").unwrap();
+        let staged = stage(&target).unwrap();
+        assert_ne!(stage(&target).unwrap(), staged);
+        fs::write(&staged, "other").unwrap();
+        assert!(write_staged(&staged, &target, b"new", &OpenOptions::new(), None).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(&staged).unwrap(), b"other");
+        assert_eq!(fs::read(&previous).unwrap(), b"interrupted");
+    }
 
     #[test]
     fn a_private_file_replaces_a_shared_one_and_is_the_owners_alone() {

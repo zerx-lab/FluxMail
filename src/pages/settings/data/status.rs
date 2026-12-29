@@ -3,7 +3,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use fluxmail_proto::{
-    BackupIssue, BackupItem, BackupReason, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    ArchiveSource, BackupIssue, BackupItem, BackupReason, RestoreReport, RestoredAccount,
+    RestoredAccountOutcome,
 };
 use nsh_base::theme;
 use nsh_core::{RevealOptions, element::reveal_path, platform::Os, prelude::*};
@@ -226,7 +227,7 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
                 lines.push(Rc::new(|| nsh_core::t!("data.records.retry")));
             }
         }
-        TransferOutcome::Exported { report, .. } => {
+        TransferOutcome::Exported { report, source, .. } => {
             let skipped = report.skipped;
             if skipped > 0 {
                 lines.push(Rc::new(move || {
@@ -235,9 +236,11 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             }
             let unreadable = report.unreadable;
             if unreadable > 0 {
-                lines.push(Rc::new(move || {
-                    nsh_core::t!("data.export.unreadable", messages = unreadable)
-                }));
+                let key = match source {
+                    ArchiveSource::LocalOnly => "data.export.archive.missing",
+                    ArchiveSource::FetchMissing => "data.export.unreadable",
+                };
+                lines.push(Rc::new(move || nsh_core::t!(key, messages = unreadable)));
             }
         }
         TransferOutcome::Imported {

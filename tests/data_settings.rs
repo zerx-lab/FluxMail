@@ -607,6 +607,58 @@ fn a_failed_export_leaves_no_file_behind_and_a_cancelled_one_starts_nothing() {
 }
 
 #[test]
+fn offline_exports_report_missing_originals_and_keep_existing_backups_when_none_match() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    storage(dir.path())
+        .insert_messages(
+            folders.inbox,
+            vec![
+                NewMessage {
+                    uid: 1,
+                    ..message("Here", true)
+                },
+                NewMessage {
+                    uid: 2,
+                    raw: None,
+                    ..message("Elsewhere", false)
+                },
+            ],
+        )
+        .unwrap();
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Inbox");
+    app.press("role:switch[Export local originals only]")
+        .unwrap();
+    let target = files.path().join("inbox.mbox");
+    let previous = write(files.path(), ".inbox.mbox.partial", "Another export");
+    app.on_save_dialog(Some(target.clone())).unwrap();
+    app.press(EXPORT).unwrap();
+    let title = "Partial export · Saved 1 · Left out 1";
+    wait_for(&mut app, title);
+    assert!(announced(&app, title).contains("Originals missing on this device (1)"));
+    let original = fs::read_to_string(&target).unwrap();
+    assert!(original.contains("Subject: Here"));
+    assert!(!original.contains("Elsewhere"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    app.press("role:radio[Unread]").unwrap();
+    app.on_save_dialog(Some(target.clone())).unwrap();
+    app.press(EXPORT).unwrap();
+    wait_for(&mut app, "Couldn’t export mail");
+    assert!(announced(&app, "Couldn’t export mail").contains("None of the matching originals"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), original);
+    assert_eq!(fs::read_to_string(previous).unwrap(), "Another export");
+    assert_eq!(entries(files.path()).len(), 2);
+}
+
+#[test]
 fn an_account_is_exported_and_its_maildirs_come_back() {
     let (dir, parent) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());
@@ -620,6 +672,14 @@ fn an_account_is_exported_and_its_maildirs_come_back() {
     let [exported] = written.as_slice() else {
         panic!("expected one new folder, got {written:?}");
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(exported).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 
     app.on_open_dialog(vec![exported.clone()]).unwrap();
     app.press(IMPORT_MAILDIR).unwrap();

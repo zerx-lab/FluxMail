@@ -14,10 +14,10 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, BackupExport, BackupIssue, Bytes, Command, ExportReport, FailureKind,
-    ImportReport, MailboxId, MailboxRole, MessageFormat, MessageId, Query, RecordArchive,
-    RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy, Search,
-    SearchCriteria, SearchScope, ServerSettings,
+    AccountId, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue, Bytes,
+    Command, ExportReport, FailureKind, ImportReport, MailboxId, MailboxRole, MessageId, Query,
+    RecordArchive, RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy,
+    ServerSettings,
 };
 use nsh_core::prelude::*;
 
@@ -25,12 +25,10 @@ use super::{Message, Store, describe, message};
 use crate::{mail_security::sanitize_filename, picked_file::PickedFile};
 
 pub(crate) use files::{BackupFile, write_file, write_private};
+pub(crate) use fluxmail_proto::ArchiveFilter as ExportFilter;
 
 /// How often the size of a running export is read.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
-
-/// How many matches one search page asks for.
-const MATCH_PAGE: u32 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferJob {
@@ -99,6 +97,8 @@ pub(crate) enum TransferOutcome {
     Exported {
         path: PathBuf,
         report: ExportReport,
+        source: ArchiveSource,
+        selection: bool,
     },
     Imported {
         messages: u32,
@@ -137,6 +137,20 @@ impl TransferOutcome {
             }
             Self::Restored(report) => {
                 nsh_core::t!("data.restore.done", accounts = report.accounts.len())
+            }
+            Self::Exported { report, .. } if report.unreadable > 0 || report.skipped > 0 => {
+                nsh_core::t!(
+                    "data.export.archive.partial",
+                    messages = report.messages,
+                    missing = report.unreadable.saturating_add(report.skipped)
+                )
+            }
+            Self::Exported {
+                report,
+                selection: true,
+                ..
+            } => {
+                nsh_core::t!("data.export.archive.selected", messages = report.messages)
             }
             Self::Exported { report, .. } => nsh_core::t!(
                 "data.export.done",
@@ -192,18 +206,11 @@ pub(crate) struct TransferResult {
     pub(crate) result: Result<TransferOutcome, Message>,
 }
 
-/// Which messages of a folder an export takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExportFilter {
-    All,
-    Unread,
-    Starred,
-}
-
 /// What an export writes. The `to` of [`Store::export_mail`] is the file for
-/// `FolderFile`, and the folder that gets a new one for the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// `FolderFile` and `Messages`, and a parent folder for the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ExportSource {
+    Messages(Vec<MessageId>),
     FolderFile {
         mailbox: MailboxId,
         filter: ExportFilter,
@@ -288,6 +295,23 @@ fn file_name(path: &Path) -> SharedString {
 
 fn unexpected() -> Message {
     Message::Internal("the engine gave another answer than asked for".to_owned())
+}
+
+/// Never replace a backup with an empty mbox or offer an empty tree as a
+/// successful export, even if every message disappeared after selection.
+fn ensure_written(report: &ExportReport, source: ArchiveSource) -> Result<(), Message> {
+    if report.messages > 0 {
+        return Ok(());
+    }
+    Err(Message::Label(
+        if source == ArchiveSource::LocalOnly && report.unreadable > 0 {
+            "data.export.archive.no_originals"
+        } else if report.unreadable > 0 || report.skipped > 0 {
+            "data.export.archive.gone"
+        } else {
+            "data.export.none"
+        },
+    ))
 }
 
 impl Store {
@@ -545,120 +569,101 @@ impl Store {
         self.settle_transfer(TransferJob::Restore, Ok(TransferOutcome::Restored(report)));
     }
 
-    /// Exports mail; `name` is the folder's or account's, for the screen and
-    /// for a new folder's name.
-    pub(crate) fn export_mail(self, source: ExportSource, name: SharedString, to: PathBuf) {
+    /// Write a selection or filtered folder to one staged mbox, or a whole
+    /// account or Maildir to its own new directory. Progress and completion
+    /// outlive the page that chose the destination.
+    pub(crate) fn export_mail(
+        self,
+        from: ExportSource,
+        source: ArchiveSource,
+        name: SharedString,
+        to: PathBuf,
+    ) {
         self.run_transfer(TransferJob::Export, name.clone(), move |id| async move {
-            let (path, report) = match source {
-                ExportSource::FolderFile { mailbox, filter } => {
-                    let report = self.export_file(id, mailbox, filter, &to).await?;
-                    (to, report)
-                }
-                ExportSource::FolderMaildir(mailbox) => {
-                    self.export_folder(id, &name, to, |path| Query::ExportMailbox {
+            let (scope, format) = match from {
+                ExportSource::Messages(ids) => (ArchiveScope::Messages(ids), ArchiveFormat::Mbox),
+                ExportSource::FolderFile { mailbox, filter } => (
+                    ArchiveScope::Mailbox { mailbox, filter },
+                    ArchiveFormat::Mbox,
+                ),
+                ExportSource::FolderMaildir(mailbox) => (
+                    ArchiveScope::Mailbox {
                         mailbox,
-                        format: ArchiveFormat::Maildir,
-                        path,
-                    })
-                    .await?
-                }
+                        filter: ExportFilter::All,
+                    },
+                    ArchiveFormat::Maildir,
+                ),
                 ExportSource::Account { account, format } => {
-                    self.export_folder(id, &name, to, |path| Query::ExportAccount {
-                        account,
-                        format,
-                        path,
-                    })
-                    .await?
+                    (ArchiveScope::Account(account), format)
                 }
             };
-            Ok(Some(TransferOutcome::Exported { path, report }))
+            let selection = matches!(scope, ArchiveScope::Messages(_));
+            let directory =
+                matches!(scope, ArchiveScope::Account(_)) || format == ArchiveFormat::Maildir;
+            let query = |path| Query::ExportArchive {
+                scope,
+                format,
+                source,
+                path,
+            };
+            let (path, report) = if directory {
+                self.export_folder(id, &name, to, query, source).await?
+            } else {
+                let report = self.export_file(id, &to, query, source).await?;
+                (to, report)
+            };
+            Ok(Some(TransferOutcome::Exported {
+                path,
+                report,
+                source,
+                selection,
+            }))
         });
     }
 
     async fn export_file(
         self,
         id: u64,
-        mailbox: MailboxId,
-        filter: ExportFilter,
         to: &Path,
+        query: impl FnOnce(String) -> Query,
+        source: ArchiveSource,
     ) -> Result<ExportReport, Message> {
         let target = to.to_owned();
-        let criteria = match filter {
-            ExportFilter::All => {
-                let staged = disk({
-                    let target = target.clone();
-                    move || files::stage(&target)
-                })
-                .await?;
-                self.follow_size(id, staged.clone());
-                let exported = match path_text(&staged) {
-                    Ok(path) => {
-                        self.export_report(Query::ExportMailbox {
-                            mailbox,
-                            format: ArchiveFormat::Mbox,
-                            path,
-                        })
-                        .await
-                    }
-                    Err(message) => Err(message),
-                };
-                return disk(move || match exported {
-                    Ok(report) => files::commit(&staged, &target).map(|()| report),
-                    Err(message) => {
-                        files::discard(&staged);
-                        Err(message)
-                    }
-                })
-                .await;
-            }
-            ExportFilter::Unread => SearchCriteria {
-                unread: Some(true),
-                ..SearchCriteria::default()
-            },
-            ExportFilter::Starred => SearchCriteria {
-                flagged: Some(true),
-                ..SearchCriteria::default()
-            },
-        };
-        let messages = self.matching(mailbox, criteria).await?;
-        if messages.is_empty() {
-            return Err(Message::Label("data.export.none"));
-        }
-        let count = u32::try_from(messages.len()).unwrap_or(u32::MAX);
-        let Response::ExportMessages(data) = self
-            .request(Query::ExportMessages {
-                messages,
-                format: MessageFormat::Mbox,
-            })
-            .await?
-        else {
-            return Err(unexpected());
-        };
-        let bytes = u64::try_from(data.0.len()).unwrap_or(u64::MAX);
-        disk(move || files::write_private(&target, &data.0)).await?;
-        Ok(ExportReport {
-            folders: 1,
-            messages: count,
-            skipped: 0,
-            unreadable: 0,
-            bytes,
+        let staged = disk({
+            let target = target.clone();
+            move || files::stage(&target)
         })
+        .await?;
+        self.follow_size(id, staged.clone());
+        // The engine drops its own unfinished file on failure. Removing the
+        // path here on error could delete someone else's file after a race.
+        let report = self.export_report(query(path_text(&staged)?)).await?;
+        disk(move || {
+            if let Err(reason) = ensure_written(&report, source) {
+                files::discard(&staged);
+                return Err(reason);
+            }
+            files::commit(&staged, &target).map(|()| report)
+        })
+        .await
     }
 
-    /// Exports into a new folder below `parent`, which goes when the export
-    /// fails.
     async fn export_folder(
         self,
         id: u64,
         name: &str,
         parent: PathBuf,
         query: impl FnOnce(String) -> Query,
+        source: ArchiveSource,
     ) -> Result<(PathBuf, ExportReport), Message> {
         let name = sanitize_filename(Some(name), "mail").name;
         let path = disk(move || files::new_folder(&parent, &name)).await?;
         self.follow_size(id, path.clone());
         let exported = match path_text(&path) {
-            Ok(text) => self.export_report(query(text)).await,
+            Ok(text) => self.export_report(query(text)).await.and_then(|report| {
+                ensure_written(&report, source)?;
+                Ok(report)
+            }),
             Err(message) => Err(message),
         };
         match exported {
@@ -676,7 +681,7 @@ impl Store {
 
     async fn export_report(self, query: Query) -> Result<ExportReport, Message> {
         match self.request(query).await? {
-            Response::ExportMailbox(report) | Response::ExportAccount(report) => Ok(report),
+            Response::ExportArchive(report) => Ok(report),
             _ => Err(unexpected()),
         }
     }
@@ -807,32 +812,6 @@ impl Store {
                 .and_then(|known| known.settings.as_ref())
                 .is_some_and(|settings| !matches!(settings, ServerSettings::Pop3(_)))
         })
-    }
-
-    /// The messages that match a filtered folder export.
-    async fn matching(
-        self,
-        mailbox: MailboxId,
-        criteria: SearchCriteria,
-    ) -> Result<Vec<MessageId>, Message> {
-        let mut found = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = self
-                .search_page(Search {
-                    scope: SearchScope::Mailbox(mailbox),
-                    criteria: criteria.clone(),
-                    remote: false,
-                    limit: MATCH_PAGE,
-                    cursor,
-                })
-                .await?;
-            found.extend(page.messages.iter().map(|message| message.id));
-            cursor = page.next;
-            if cursor.is_none() {
-                return Ok(found);
-            }
-        }
     }
 
     /// The cleanup rules; `None` until they are loaded (tracked).

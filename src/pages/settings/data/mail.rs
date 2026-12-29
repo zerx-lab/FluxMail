@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use fluxmail_proto::{AccountId, ArchiveFormat, MailboxId, SearchScope};
+use fluxmail_proto::{AccountId, ArchiveFormat, ArchiveSource, MailboxId, SearchScope};
 use nsh_core::prelude::*;
 
 use super::{Picker, folder_label, status};
@@ -183,12 +183,18 @@ fn forms(store: Store, target: Memo<Option<Target>>) -> impl IntoElement {
 fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> impl IntoElement {
     let format = signal(ArchiveFormat::Mbox);
     let filter = signal(ExportFilter::All);
+    let local_only = signal(false);
     let whole = move || target.with(|target| matches!(target, Some(Target::Account { .. })));
     let export = move || {
         let Some(target) = target.get_untracked() else {
             return;
         };
         let (format, filter) = (format.get_untracked(), filter.get_untracked());
+        let originals = if local_only.get_untracked() {
+            ArchiveSource::LocalOnly
+        } else {
+            ArchiveSource::FetchMissing
+        };
         picker.run(async move {
             let (source, name) = match target {
                 Target::Folder { id, name } if format == ArchiveFormat::Mbox => {
@@ -205,7 +211,7 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                             mailbox: id,
                             filter,
                         };
-                        store.export_mail(source, name, path);
+                        store.export_mail(source, originals, name, path);
                     }
                     return Ok(());
                 }
@@ -219,7 +225,7 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                 ),
             };
             if let Some(parent) = pick_folder("data.export.title", "data.export.submit").await? {
-                store.export_mail(source, name, parent);
+                store.export_mail(source, originals, name, parent);
             }
             Ok(())
         });
@@ -275,6 +281,12 @@ fn export_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
         .child(export_coverage(store, target, move || {
             !whole() && format.get() == ArchiveFormat::Mbox && filter.get() != ExportFilter::All
         }))
+        .child(ui::switch_row(
+            "data.export.archive.local_only",
+            Some("data.export.archive.local_hint"),
+            move || local_only.get(),
+            move |next| local_only.set(next),
+        ))
         .child(
             ui::button(Variant::Outline, tr("data.export.open"))
                 .self_start()
