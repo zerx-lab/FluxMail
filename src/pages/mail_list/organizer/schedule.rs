@@ -46,7 +46,7 @@ fn local(at: i64, zone: &TimeZone) -> Result<jiff::ZonedDateTime, Message> {
         .to_zoned_datetime(zone.clone()))
 }
 
-fn end_of_day(at: i64, zone: &TimeZone) -> Result<i64, Message> {
+pub(super) fn end_of_day(at: i64, zone: &TimeZone) -> Result<i64, Message> {
     let date = local(at, zone)?.date();
     let end = date
         .at(23, 59, 59, 0)

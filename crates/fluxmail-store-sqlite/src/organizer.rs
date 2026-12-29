@@ -293,6 +293,15 @@ fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
             values.push(at.into());
             format!("{TASK} IN ('open','waiting') AND {DUE} <= ?")
         }
+        TaskFilter::DueWithin { after, through } => {
+            values.extend([Value::from(after), Value::from(through)]);
+            format!("{TASK} IN ('open','waiting') AND {DUE} > ? AND {DUE} <= ?")
+        }
+        TaskFilter::DueAfter(at) => {
+            values.push(at.into());
+            format!("{TASK} IN ('open','waiting') AND {DUE} > ?")
+        }
+        TaskFilter::Undated => format!("{TASK} IN ('open','waiting') AND {DUE} IS NULL"),
         TaskFilter::Waiting => format!("{TASK} = 'waiting'"),
         TaskFilter::Deferred => "(m.set_aside = 1 OR m.snoozed_until IS NOT NULL)".to_owned(),
         TaskFilter::Starred => "m.flagged = 1".to_owned(),
@@ -522,7 +531,13 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
         OrganizerView::Tasks(TaskFilter::Deferred) => {
             "coalesce(-m.snoozed_until,-9223372036854775807)".to_owned()
         }
-        OrganizerView::Tasks(TaskFilter::Active | TaskFilter::DueBy(_) | TaskFilter::Waiting) => {
+        OrganizerView::Tasks(
+            TaskFilter::Active
+            | TaskFilter::DueBy(_)
+            | TaskFilter::DueWithin { .. }
+            | TaskFilter::DueAfter(_)
+            | TaskFilter::Waiting,
+        ) => {
             format!("coalesce(-({DUE}),-9223372036854775807)")
         }
         _ => "m.date".to_owned(),

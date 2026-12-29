@@ -33,6 +33,9 @@ impl Section {
             Self::Tasks => vec![
                 Filter::Active,
                 Filter::Overdue,
+                Filter::Today,
+                Filter::Future,
+                Filter::Undated,
                 Filter::Waiting,
                 Filter::Deferred,
                 Filter::Starred,
@@ -71,6 +74,9 @@ impl Section {
 pub(super) enum Filter {
     Active,
     Overdue,
+    Today,
+    Future,
+    Undated,
     Waiting,
     Deferred,
     Starred,
@@ -93,6 +99,9 @@ impl Filter {
         match self {
             Self::Active => "organizer.active",
             Self::Overdue => "organizer.overdue",
+            Self::Today => "organizer.deadline.today",
+            Self::Future => "organizer.deadline.future",
+            Self::Undated => "organizer.deadline.undated",
             Self::Waiting => "organizer.task.waiting",
             Self::Deferred => "organizer.deferred",
             Self::Starred => "mail.smart.starred",
@@ -115,6 +124,18 @@ impl Filter {
         match self {
             Self::Active => OrganizerView::Tasks(TaskFilter::Active),
             Self::Overdue => OrganizerView::Tasks(TaskFilter::DueBy(now)),
+            Self::Today | Self::Future => {
+                let through = super::schedule::end_of_day(now, &ui::local_zone()).unwrap_or(now);
+                OrganizerView::Tasks(if self == Self::Today {
+                    TaskFilter::DueWithin {
+                        after: now,
+                        through,
+                    }
+                } else {
+                    TaskFilter::DueAfter(through)
+                })
+            }
+            Self::Undated => OrganizerView::Tasks(TaskFilter::Undated),
             Self::Waiting => OrganizerView::Tasks(TaskFilter::Waiting),
             Self::Deferred => OrganizerView::Tasks(TaskFilter::Deferred),
             Self::Starred => OrganizerView::Tasks(TaskFilter::Starred),

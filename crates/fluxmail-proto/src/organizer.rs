@@ -176,7 +176,18 @@ pub struct RecordImport {
 #[serde(rename_all = "snake_case")]
 pub enum TaskFilter {
     Active,
+    /// Open or waiting, due at or before the supplied second.
     DueBy(i64),
+    /// Open or waiting, due in (after, through]. Both times use Unix
+    /// seconds so a caller can choose the local end of a short or long day.
+    DueWithin {
+        after: i64,
+        through: i64,
+    },
+    /// Open or waiting, due strictly after the supplied second.
+    DueAfter(i64),
+    /// Open or waiting without a local, reply or server deadline.
+    Undated,
     Waiting,
     Deferred,
     Starred,

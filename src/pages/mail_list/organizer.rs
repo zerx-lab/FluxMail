@@ -25,6 +25,7 @@ use nsh_core::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
+    time::Duration,
 };
 
 const PAGE: u32 = 50;
@@ -236,6 +237,37 @@ fn panel(state: Center) -> impl IntoElement {
     ui::defer_form_sync();
     let store = state.store;
     let busy = state.busy;
+    // A long-open review must follow the local day, including a device
+    // that slept through midnight. Hold the selection stable while editing.
+    effect(move || {
+        if state.section.get() != Section::Tasks
+            || busy.get()
+            || state.scheduling.with(Option::is_some)
+        {
+            return;
+        }
+        let _awake = (lifecycle(), wake_count());
+        let zone = ui::local_zone();
+        spawn(async move {
+            while let Some(now) = ui::now_seconds() {
+                let previous = state.now.get_untracked();
+                if previous != now {
+                    batch(|| {
+                        if matches!(state.filter.get_untracked(), Filter::Today | Filter::Future)
+                            && schedule::end_of_day(previous, &zone)
+                                != schedule::end_of_day(now, &zone)
+                        {
+                            state.cursors.set(Vec::new());
+                            state.reset_rows();
+                        }
+                        state.now.set(now);
+                    });
+                }
+                let rest = 60 - now.rem_euclid(60);
+                timer(Duration::from_secs(rest.unsigned_abs())).await;
+            }
+        });
+    });
     let reader = resource(
         move || {
             let query = state.query();

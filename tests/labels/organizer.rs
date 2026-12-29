@@ -1150,3 +1150,75 @@ fn phone_can_clear_local_dates_without_altering_receipts() -> Result<(), String>
     }
     Ok(())
 }
+
+fn deadline_filter(app: &mut Headless, option: &str, subject: &str) -> Result<(), String> {
+    app.press("role:button[Filter messages]")?;
+    app.press(&format!("role:menuitemradio[{option}]"))?;
+    app.wait_for(&format!("id:organizer-rows >> text:{subject}"))
+}
+
+#[test]
+fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() -> Result<(), String> {
+    use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        for (uid, name, due) in [
+            (1, "Unplanned trip", None),
+            (2, "Late reply", Some(1_800_000_000)),
+            (3, "End of today", Some(1_800_057_599)),
+            (4, "Tomorrow lunch", Some(1_800_100_800)),
+        ] {
+            let id = db
+                .insert_messages(inbox, vec![message(uid, name)])
+                .unwrap()
+                .added
+                .remove(0)
+                .id;
+            db.set_message_record(
+                id,
+                &MessageRecord {
+                    task: Some(MailTask {
+                        status: TaskStatus::Waiting,
+                        due,
+                        remind_at: None,
+                        note: String::new(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    app.wait_for(ROWS)?;
+    deadline_filter(&mut app, "Overdue", "Late reply")?;
+    deadline_filter(&mut app, "Tomorrow and later", "Tomorrow lunch")?;
+    assert!(
+        !app.screen()
+            .matches("id:organizer-rows >> text:End of today")?
+    );
+    deadline_filter(&mut app, "Due later today", "End of today")?;
+    assert!(
+        !app.screen()
+            .matches("id:organizer-rows >> text:Late reply")?
+    );
+    app.fast_forward(Duration::from_secs(17 * 3600))?;
+    app.wait_for("id:organizer-rows >> text:Tomorrow lunch")?;
+    assert!(
+        !app.screen()
+            .matches("id:organizer-rows >> text:End of today")?
+    );
+    deadline_filter(&mut app, "No due date", "Unplanned trip")?;
+    schedule_page(&mut app)?;
+    app.press("role:button[+1 day]")?;
+    app.press(APPLY_DATES)?;
+    app.wait_for_gone(ROWS, GONE)?;
+    app.press("role:button[Undo changes (1)]")?;
+    app.wait_for("id:organizer-rows >> text:Unplanned trip")?;
+    Ok(())
+}

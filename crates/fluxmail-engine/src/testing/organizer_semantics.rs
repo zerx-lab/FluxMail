@@ -234,6 +234,80 @@ fn organizer_cleanup_keeps_unread_starred_pinned_deferred_and_tracked_messages()
 }
 
 #[test]
+fn organizer_deadlines_include_effective_dates_once_and_page_by_due_time() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let mut save = |uid, name, due, status| {
+        let id = insert(&mut db, inbox, mail(uid, name, &[]));
+        let record = MessageRecord {
+            task: Some(MailTask {
+                due,
+                ..task(status)
+            }),
+            // Historical dates and statuses must never affect the bucket.
+            other_tasks: vec![task(TaskStatus::Waiting)],
+            ..Default::default()
+        };
+        db.set_message_record(id, &record).unwrap();
+        id
+    };
+    let overdue = save(1, "Exact now", Some(1200), TaskStatus::Open);
+    let later = save(2, "Later today", Some(1201), TaskStatus::Waiting);
+    let last = save(3, "Last second", Some(1300), TaskStatus::Open);
+    let tomorrow = save(4, "Midnight", Some(1301), TaskStatus::Open);
+    let undated = save(5, "Unscheduled", None, TaskStatus::Waiting);
+    save(6, "Completed", None, TaskStatus::Done);
+    save(7, "Future completed", Some(1500), TaskStatus::Done);
+    let inherited = save(8, "Uses reply", None, TaskStatus::Waiting);
+    insert(&mut db, inbox, mail(9, "Ordinary message", &[]));
+    let flagged = insert(&mut db, inbox, mail(10, "Server deadline", &[]));
+    for (id, due) in [(inherited, 1400), (flagged, 1301), (last, 1500)] {
+        db.set_follow_ups(&[(
+            id,
+            Some(fluxmail_proto::FollowUp {
+                due: Some(due),
+                completed: None,
+            }),
+        )])
+        .unwrap();
+    }
+    db.put_reply_reminder(&ReplyReminder {
+        message: inherited,
+        account: who,
+        due: 1250,
+        fired: false,
+    })
+    .unwrap();
+    let find = |filter| {
+        db.organizer(&query(OrganizerView::Tasks(filter)))
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|row| row.message.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(find(TaskFilter::DueBy(1200)), [overdue]);
+    assert_eq!(
+        find(TaskFilter::DueWithin {
+            after: 1200,
+            through: 1300
+        }),
+        [later, inherited, last]
+    );
+    assert_eq!(find(TaskFilter::DueAfter(1300)), [flagged, tomorrow]);
+    assert_eq!(find(TaskFilter::Undated), [undated]);
+    let mut request = query(OrganizerView::Tasks(TaskFilter::DueAfter(1300)));
+    request.limit = 1;
+    let first = db.organizer(&request).unwrap();
+    assert_eq!(first.items.first().unwrap().message.id, flagged);
+    request.after = first.next;
+    let tail = db.organizer(&request).unwrap();
+    assert_eq!(tail.items.first().unwrap().message.id, tomorrow);
+    assert!(tail.next.is_none());
+}
+
+#[test]
 fn organizer_records_follow_moves_merge_on_collision_and_leave_with_the_message() {
     let mut db = empty_storage();
     let who = account(&mut db);

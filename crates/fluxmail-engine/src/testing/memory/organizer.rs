@@ -128,6 +128,11 @@ fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
     match filter {
         TaskFilter::Active => active.then(|| order(due)),
         TaskFilter::DueBy(end) => (active && due? <= end).then(|| order(due)),
+        TaskFilter::DueWithin { after, through } => {
+            (active && due? > after && due? <= through).then(|| order(due))
+        }
+        TaskFilter::DueAfter(at) => (active && due? > at).then(|| order(due)),
+        TaskFilter::Undated => (active && due.is_none()).then_some(m.date),
         TaskFilter::Waiting => (status == Some(TaskStatus::Waiting)).then(|| order(due)),
         TaskFilter::Deferred => {
             (m.set_aside || m.snoozed_until.is_some()).then(|| order(m.snoozed_until))
