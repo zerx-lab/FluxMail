@@ -102,6 +102,7 @@ fn catalog_page() -> Response {
 }
 
 struct ScriptedBackend {
+    failed_at_start: bool,
     events: Receiver<Event>,
     sender: Sender<Event>,
     operation: std::cell::Cell<u64>,
@@ -209,9 +210,16 @@ impl Backend for ScriptedBackend {
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
             Query::SyncStates => Response::SyncStates(vec![AccountSync {
                 account: ACCOUNT,
-                state: SyncState::Syncing,
+                state: if self.failed_at_start {
+                    SyncState::Failed(Failure::new(FailureKind::Unauthenticated, "invalid_grant"))
+                } else {
+                    SyncState::Syncing
+                },
                 retry_at: None,
             }]),
+            Query::Outbox if self.failed_at_start => {
+                Response::Outbox(vec![failed_send("no route")])
+            }
             Query::Outbox => Response::Outbox(Vec::new()),
             Query::SenderLogos => Response::SenderLogos(Vec::new()),
             Query::SiteIcons => Response::SiteIcons(Vec::new()),
@@ -366,11 +374,37 @@ impl Backend for ScriptedBackend {
     }
 }
 
+fn failed_send(reason: &str) -> OutboxItem {
+    OutboxItem {
+        id: OutboxId::new(9),
+        compose: fluxmail_proto::ComposeId(9),
+        account: ACCOUNT,
+        kind: OutboxKind::Send,
+        subject: "From before".to_owned(),
+        to: Vec::new(),
+        queued_at: 0,
+        state: OutboxState::Failed(Failure::new(FailureKind::Unavailable, reason)),
+        undo: None,
+        scheduled: None,
+        accepted: false,
+        partial: false,
+        undelivered: Vec::new(),
+    }
+}
+
 fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedBackend, Failure>> {
+    scripted(inbox, false)
+}
+
+fn scripted(
+    inbox: Option<RefCell<Vec<MessageSummary>>>,
+    failed_at_start: bool,
+) -> BoxFuture<Result<SharedBackend, Failure>> {
     CATALOG_OFFLINE.set(false);
     REFUSE_CANCEL.set(false);
     let (sender, events) = async_channel::unbounded();
     let backend: SharedBackend = Rc::new(ScriptedBackend {
+        failed_at_start,
         events,
         sender,
         inbox,
@@ -383,6 +417,11 @@ fn open(inbox: Option<RefCell<Vec<MessageSummary>>>) -> BoxFuture<Result<SharedB
 #[component]
 fn Fixture() -> impl IntoElement {
     workbench(Store::start(|| open(None)))
+}
+
+#[component]
+fn FailedAtStart() -> impl IntoElement {
+    workbench(Store::start(|| scripted(None, true)))
 }
 
 #[component]
@@ -546,21 +585,7 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     });
     // One message is in the outbox and failed for this reason, or none is.
     on_host_event("outbox-failure", move |reason| {
-        let failed = reason.as_str().map(|reason| OutboxItem {
-            id: OutboxId::new(9),
-            compose: fluxmail_proto::ComposeId(9),
-            account: ACCOUNT,
-            kind: OutboxKind::Send,
-            subject: "From before".to_owned(),
-            to: Vec::new(),
-            queued_at: 0,
-            state: OutboxState::Failed(Failure::new(FailureKind::Unavailable, reason)),
-            undo: None,
-            scheduled: None,
-            accepted: false,
-            partial: false,
-            undelivered: Vec::new(),
-        });
+        let failed = reason.as_str().map(failed_send);
         store.apply(Event::OutboxChanged(failed.into_iter().collect()));
     });
     on_host_event("refuse-cancel", move |_| REFUSE_CANCEL.set(true));
@@ -1225,6 +1250,17 @@ fn a_command_failure_survives_navigation_and_comes_before_a_background_one() -> 
     app.press(DISMISS)?;
     app.wait_for(BATCH_DETAIL)?;
     app.set_viewport(Size::new(px(340.0), px(720.0)))?;
+    app.press(DISMISS)?;
+    app.wait_for_gone(DISMISS, WINDOW_GONE)
+}
+
+#[test]
+fn a_send_failure_present_at_launch_is_visible_before_the_sync_error() -> Result<(), String> {
+    let mut app = Headless::start(fixture_config(Root::of::<FailedAtStart>())).unwrap();
+    app.wait_for("Send failed")?;
+    app.wait_for("From before")?;
+    app.press(DISMISS)?;
+    app.wait_for("Couldn’t sync mail")?;
     app.press(DISMISS)?;
     app.wait_for_gone(DISMISS, WINDOW_GONE)
 }

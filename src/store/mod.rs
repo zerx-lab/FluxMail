@@ -691,6 +691,10 @@ impl Store {
             self.reset_icons(&icons);
             self.refresh_photos();
             self.mailboxes.set(mailboxes);
+            // A send that already failed is older than the first background
+            // sync. Show it first whether that sync fails before or after
+            // the startup snapshot. Keep the later event queue in order.
+            self.update_outbox(outbox);
             self.sync_failures.with(|known| {
                 known.retain(|account, _| sync.iter().any(|state| state.account == *account))
             });
@@ -705,7 +709,6 @@ impl Store {
                 );
             });
             self.sync.set(sync);
-            self.update_outbox(outbox);
             self.tags.set(tags);
             self.saved_searches.set(saved_searches);
             self.reply_reminders.set(reply_reminders);
