@@ -243,10 +243,21 @@ fn an_event_is_created_shown_edited_hidden_and_deleted() {
     let edited = "role:button[/^9:00 AM – 10:00 AM, Retrospective, Room 4, Personal, /]";
     app.wait_for(edited).unwrap();
 
-    app.press("role:switch[Personal]").unwrap();
-    app.wait_for("Nothing planned").unwrap();
-    app.press("role:switch[Personal]").unwrap();
-    app.wait_for(edited).unwrap();
+    let personal = "role:switch[Personal]";
+    for _ in 0..3 {
+        app.press(personal).unwrap();
+        app.wait_for("Nothing planned").unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(personal).unwrap().checked,
+            Some(nsh_core::Checked::False)
+        );
+        app.press(personal).unwrap();
+        app.wait_for(edited).unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(personal).unwrap().checked,
+            Some(nsh_core::Checked::True)
+        );
+    }
 
     // Deleting is done at once, from the form as from the card, and undone.
     app.press("role:tab[Week]").unwrap();

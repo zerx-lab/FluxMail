@@ -713,13 +713,15 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
         let _ = planner.awaiting.try_with(|awaiting| *awaiting = None);
     });
 
+    let calendars_shown = signal(None);
     let calendars = resource(
         move || ready().then(|| store.calendar_revision()),
-        move |_, _| async move { store.calendars().await },
+        move |revision, _| async move { store.calendars().await.map(|rows| (revision, rows)) },
     );
     effect(move || {
-        if let Some(calendars) = calendars.get() {
+        if let Some((revision, calendars)) = calendars.get() {
             planner.calendars.set(Rc::new(calendars));
+            calendars_shown.set(Some(revision));
             if let Some(creation) = planner.awaiting.replace(None) {
                 untracked(|| planner.begin(creation));
             }
@@ -754,20 +756,24 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
                 (range.get(), zone, store.calendar_revision())
             })
         },
-        move |(range, zone, _), _| async move {
+        move |(range, zone, revision), _| async move {
             let occurrences = match range.instants() {
                 Some((from, to)) => store.calendar_events(from, to, zone).await?,
                 None => Vec::new(),
             };
-            Ok::<_, Message>(Rc::new(Schedule::new(range, occurrences)))
+            Ok::<_, Message>((revision, Rc::new(Schedule::new(range, occurrences))))
         },
     );
     // The last answer shows while the next one is on its way, as long as it
     // has the days that show. Events wait for their calendars, which say
-    // their color and whether they can change.
+    // their color and whether they can change. In particular, never show
+    // an empty agenda for a hidden calendar while its switch still says
+    // "on": a second press would then hide it again.
     let latest = signal(None::<Shown>);
     effect(move || {
-        if let Some(schedule) = events.get() {
+        if let Some((revision, schedule)) = events.get()
+            && calendars_shown.get() == Some(revision)
+        {
             latest.set(Some(Shown(schedule)));
         }
     });
