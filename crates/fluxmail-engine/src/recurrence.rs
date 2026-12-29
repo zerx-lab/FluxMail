@@ -899,6 +899,15 @@ fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
         item.message = change.message;
     }
     apply_attendees(&mut item.attendees, &change.attendees);
+    if !change.invited_addresses.is_empty() {
+        let invited: HashSet<_> = change
+            .invited_addresses
+            .iter()
+            .map(|address| address.trim().to_ascii_lowercase())
+            .collect();
+        item.attendees
+            .retain(|person| invited.contains(&person.address.trim().to_ascii_lowercase()));
+    }
 }
 
 /// Puts the attendees an instance has of its own in the place of the event's
@@ -1068,6 +1077,7 @@ mod tests {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            invited_addresses: Vec::new(),
             message: None,
         });
         event.overrides.push(EventOverride {
@@ -1080,6 +1090,7 @@ mod tests {
             reminders: None,
             cancelled: true,
             attendees: Vec::new(),
+            invited_addresses: Vec::new(),
             message: None,
         });
         let occurrences = expand(&event, start - 86_400, start + 10 * 86_400, &utc_zone);
@@ -1365,6 +1376,7 @@ mod tests {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            invited_addresses: Vec::new(),
             message: None,
         });
         let occurrences = expand(&event, start - 86_400, start + 9 * 86_400, &utc_zone);
@@ -1389,6 +1401,7 @@ mod tests {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            invited_addresses: Vec::new(),
             message: None,
         });
         let occurrences = expand(&event, start - 3600, start + 2 * 86_400, &utc_zone);
@@ -1466,6 +1479,7 @@ mod tests {
                 reminders: None,
                 cancelled: n % 2 == 0,
                 attendees: Vec::new(),
+                invited_addresses: Vec::new(),
                 message: None,
             })
             .collect();

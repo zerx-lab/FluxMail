@@ -199,30 +199,34 @@ fn replying_to_a_moved_week_keeps_the_original_id_and_the_new_time() {
     }
 }
 
-#[test]
-fn a_moved_meeting_replies_from_its_invited_alias_or_inherits_a_missing_list() {
+fn add_project_alias(inbox: &Inbox) {
     use fluxmail_proto::{EmailAddress, IdentityFields};
 
+    inbox
+        .engine
+        .execute(Command::AddIdentity {
+            account: inbox.account,
+            fields: IdentityFields {
+                name: "Project alias".to_owned(),
+                address: EmailAddress::parse(BOB).unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: Default::default(),
+            },
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_moved_meeting_replies_from_its_invited_alias_or_inherits_a_missing_list() {
     let attendee =
         |address: &str| format!("ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{address}\r\n");
     for bundled in [false, true] {
         for recipient in [Some(BOB), Some(EVE), None] {
             let inbox = Inbox::open();
-            inbox
-                .engine
-                .execute(Command::AddIdentity {
-                    account: inbox.account,
-                    fields: IdentityFields {
-                        name: "Project alias".to_owned(),
-                        address: EmailAddress::parse(BOB).unwrap(),
-                        reply_to: None,
-                        signature: String::new(),
-                        signature_html: None,
-                        is_default: false,
-                        signature_position: Default::default(),
-                    },
-                })
-                .unwrap();
+            add_project_alias(&inbox);
             let series = event(2, 1, "20261216T09", WEEKLY).replace(&attendee(BOB), "");
             let moved = event(3, 5, "20261223T14", SECOND_WEEK)
                 .replace(&attendee(ADA), "")
@@ -236,6 +240,9 @@ fn a_moved_meeting_replies_from_its_invited_alias_or_inherits_a_missing_list() {
             let shown = inbox.shown();
             let week = second_week(&shown);
             assert_eq!(week.start, FIRST + WEEK + 5 * HOUR);
+            let expected = recipient.unwrap_or(ADA);
+            assert_eq!(week.attendees.len(), 1);
+            assert_eq!(week.attendees.first().unwrap().address, expected);
             let sent = inbox.engine.execute(answer_at(
                 week,
                 Occurrence,
@@ -252,16 +259,82 @@ fn a_moved_meeting_replies_from_its_invited_alias_or_inherits_a_missing_list() {
             }
             sent.unwrap();
             let reply = next_reply(&inbox);
-            let expected = recipient.unwrap_or(ADA);
             assert_eq!(reply.attendees.first().unwrap().address, expected);
             assert_eq!(reply.recurrence_id.unwrap().seconds, FIRST + WEEK);
             assert_eq!(reply.sequence, 3);
+            let after = inbox.shown();
+            let invited = second_week(&after).attendees.first().unwrap();
+            assert_eq!(invited.address, expected);
+            assert_eq!(invited.status, ParticipationStatus::Accepted);
             let state = inbox.smtp.0.lock().unwrap();
             let (envelope, raw) = state.sends.last().unwrap();
             assert_eq!(envelope.from, expected);
             assert_eq!(parse::listing(raw).from.unwrap().address, expected);
         }
     }
+}
+
+#[test]
+fn an_explicit_meeting_list_selects_the_right_alias_for_reminders() {
+    use InvitationResponse::{Accepted, Declined};
+
+    for bundled in [false, true] {
+        for (series_answer, status, expected) in [
+            (Accepted, "DECLINED", 0),
+            (Declined, "ACCEPTED", 1),
+            (Declined, "NEEDS-ACTION", 1),
+        ] {
+            let inbox = Inbox::open();
+            add_project_alias(&inbox);
+            let series = event(2, 1, "20261216T09", WEEKLY).replace(BOB, EVE);
+            let moved = with_status(
+                &event(3, 5, "20261223T14", SECOND_WEEK).replace(ADA, EVE),
+                BOB,
+                status,
+            );
+            let mail = if bundled {
+                inbox.deliver(GRACE, &ics("REQUEST", &[series, moved]))
+            } else {
+                let mail = inbox.deliver(GRACE, &ics("REQUEST", &[series]));
+                invitation_of(&inbox.engine, mail);
+                inbox.read(GRACE, &ics("REQUEST", &[moved]));
+                mail
+            };
+            respond(&inbox.engine, inbox.account, mail, series_answer, None).unwrap();
+            next_reply(&inbox);
+            let shown = inbox.shown();
+            let week = second_week(&shown);
+            let listed: Vec<_> = week
+                .attendees
+                .iter()
+                .map(|person| person.address.as_str())
+                .collect();
+            assert_eq!(listed, [EVE, BOB]);
+            assert_eq!(
+                alarms_at(&inbox, week.start - 300).len(),
+                expected,
+                "{bundled} {status}"
+            );
+        }
+    }
+}
+
+#[test]
+fn another_attendees_reply_never_replaces_the_meeting_list() {
+    use ParticipationStatus::{Declined, NeedsAction};
+
+    let inbox = Inbox::open();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]),
+    );
+    inbox.read(
+        BOB,
+        &ics("REPLY", &[answer(2, &[(BOB, "DECLINED")], SECOND_WEEK)]),
+    );
+    assert_eq!(inbox.standing(ADA), [NeedsAction; 3]);
+    assert_eq!(inbox.standing(BOB), [NeedsAction, Declined, NeedsAction]);
+    assert_eq!(alarms_at(&inbox, FIRST + WEEK - 300).len(), 1);
 }
 
 #[test]

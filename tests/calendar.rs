@@ -461,6 +461,7 @@ fn find_a_time_ignores_only_the_edited_instance_and_honours_moved_and_skipped_da
             location: None,
             reminders: None,
             attendees: Vec::new(),
+            invited_addresses: Vec::new(),
             message: None,
             cancelled: false,
         }],
@@ -1099,6 +1100,7 @@ fn reuse_event_copies_the_overnight_exception_and_its_reminders_without_the_seri
                 description: Some(String::new()),
                 reminders: Some(alarms.clone()),
                 attendees: Vec::new(),
+                invited_addresses: Vec::new(),
                 message: None,
                 cancelled: false,
             }],
@@ -2332,6 +2334,7 @@ fn event_zone_in_the_card_follows_a_moved_occurrence_and_names_both_dates() {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            invited_addresses: Vec::new(),
             message: None,
         }],
         ..series(calendar, "New York call", 4, "FREQ=DAILY;COUNT=2")
@@ -2405,6 +2408,7 @@ fn a_series_dragged_to_whole_days_takes_its_changed_ones_along() {
             reminders: None,
             cancelled: false,
             attendees: Vec::new(),
+            invited_addresses: Vec::new(),
             message: None,
         }],
         ..series(own, "Standup", 9, "FREQ=WEEKLY;BYDAY=TU")
@@ -2646,6 +2650,7 @@ fn whole_days_of_one_event_give_all_of_them_their_own_hours() {
                 reminders: None,
                 cancelled: false,
                 attendees: Vec::new(),
+                invited_addresses: Vec::new(),
                 message: None,
             }],
             ..series(own, "Standup", usual, "FREQ=WEEKLY;BYDAY=TU")
@@ -3295,6 +3300,28 @@ fn an_invitation_says_whether_the_person_goes() {
         })
         .unwrap();
     }
+    // The organizer invited only the support alias to this week's meeting.
+    // Its decline should free the hour even though the primary is going to
+    // the rest of the series.
+    db.insert_calendar_event(&CalendarEvent {
+        organizer: Some(person("ada@example.org", ParticipationStatus::Accepted)),
+        attendees: vec![person("bo@example.org", ParticipationStatus::Accepted)],
+        overrides: vec![EventOverride {
+            recurrence_id: at(11),
+            start: None,
+            end: None,
+            summary: None,
+            location: None,
+            description: None,
+            reminders: None,
+            cancelled: false,
+            attendees: vec![person("SUPPORT@example.org", ParticipationStatus::Declined)],
+            invited_addresses: vec!["support@example.org".to_owned()],
+            message: None,
+        }],
+        ..series(calendar, "Triage", 11, "FREQ=WEEKLY;COUNT=3")
+    })
+    .unwrap();
     drop(db);
 
     let mut app = start(dir.path(), 1200.0, 800.0);
@@ -3306,6 +3333,7 @@ fn an_invitation_says_whether_the_person_goes() {
         "9:00 AM – 10:00 AM, Kickoff, Invites, No reply yet",
         "9:00 AM – 10:00 AM, Party, Invites, Declined",
         "10:00 AM – 11:00 AM, Retro, Invites, Tentatively accepted",
+        "11:00 AM – 12:00 PM, Triage, Invites, Declined",
         "12:00 PM – 1:00 PM, Sync, Invites",
     ] {
         app.wait_for(&format!("role:button[{event}, Tuesday, Jan 1, 2030]"))
@@ -3320,6 +3348,14 @@ fn an_invitation_says_whether_the_person_goes() {
     app.wait_for_gone(SAVE, TIMEOUT).unwrap();
     app.press("role:button[/, Party, /]").unwrap();
     app.wait_for("BO@example.org: Declined").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("BO@example.org: Declined", TIMEOUT)
+        .unwrap();
+    app.press(NEW).unwrap();
+    app.wait_for("role:button[Find a time]").unwrap();
+    app.press("role:button[Find a time]").unwrap();
+    app.wait_for("role:button[Use Tuesday, Jan 1, 2030, 11:00 AM – 12:00 PM]")
+        .unwrap();
 }
 
 #[test]

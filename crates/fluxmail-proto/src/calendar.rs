@@ -281,6 +281,11 @@ pub struct EventOverride {
     /// invited to it alone; everybody else is as the event has them.
     #[serde(default)]
     pub attendees: Vec<Participant>,
+    /// The addresses explicitly invited by the organizer's request for this
+    /// instance. Empty on a status-only change or an older record, which
+    /// inherits the series list. Individual replies never replace the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invited_addresses: Vec<String>,
     /// The mail message this change came from, when it came from mail.
     #[serde(default)]
     pub message: Option<MessageId>,

@@ -544,6 +544,7 @@ fn unchanged(recurrence_id: EventTime) -> EventOverride {
         reminders: None,
         cancelled: false,
         attendees: Vec::new(),
+        invited_addresses: Vec::new(),
         message: None,
     }
 }
@@ -747,7 +748,7 @@ pub(in crate::engine) fn mirror_invitation(
                 (event, true)
             }
         };
-        put_override(&mut event, instance, invitation, cancelled, message);
+        put_override(&mut event, instance, invitation, cancelled, message, None);
         if lone {
             if !cancelled {
                 event.status = invitation.status.unwrap_or(EventStatus::Confirmed);
@@ -848,14 +849,14 @@ pub(in crate::engine) fn mirror_invitation(
             let Some(instance) = exception.recurrence_id.clone() else {
                 continue;
             };
-            let mut exception = exception.clone();
-            // Who has not answered for this instance alone stands as in the
-            // series, whose answer covers it.
-            exception.attendees.retain(|person| {
-                person.status != ParticipationStatus::NeedsAction
-                    || !invited.contains(&person.address.trim().to_ascii_lowercase())
-            });
-            put_override(&mut event, instance, &exception, *cancelled, message);
+            put_override(
+                &mut event,
+                instance,
+                exception,
+                *cancelled,
+                message,
+                Some(&invited),
+            );
         }
     }
     save_mirrored(storage, &event)
@@ -884,6 +885,7 @@ fn put_override(
     invitation: &Invitation,
     cancelled: bool,
     message: Option<MessageId>,
+    inherited: Option<&HashSet<String>>,
 ) {
     let held = event
         .overrides
@@ -892,6 +894,22 @@ fn put_override(
     if cancelled && let Some(change) = held {
         change.cancelled = true;
         return;
+    }
+    // The organizer's explicit list and the individual status changes are
+    // independent. A bundled attendee without an answer inherits the series
+    // status but is still on this meeting's list.
+    let mut invited_addresses = Vec::new();
+    let mut attendees = Vec::new();
+    for person in &invitation.attendees {
+        let address = person.address.trim().to_ascii_lowercase();
+        if person.status != ParticipationStatus::NeedsAction
+            || inherited.is_none_or(|series| !series.contains(&address))
+        {
+            attendees.push(person.clone());
+        }
+        if invitation.method == InvitationMethod::Request {
+            invited_addresses.push(address);
+        }
     }
     let change = EventOverride {
         recurrence_id: instance,
@@ -902,7 +920,8 @@ fn put_override(
         description: invitation.description.clone(),
         reminders: None,
         cancelled,
-        attendees: invitation.attendees.clone(),
+        attendees,
+        invited_addresses,
         message,
     };
     match event
@@ -1109,7 +1128,8 @@ fn declined(
         .invitation(account, &event.uid, "")?
         .and_then(|record| record.response);
     let series_declined = series == Some(InvitationResponse::Declined);
-    let specific = change.filter(|item| !item.attendees.is_empty());
+    let specific =
+        change.filter(|item| !item.attendees.is_empty() || !item.invited_addresses.is_empty());
     if occurrence.organizer.is_none() || (series.is_some() && specific.is_none()) {
         return Ok(series_declined);
     }
@@ -1125,12 +1145,15 @@ fn declined(
     let Some(person) = invited_person(storage, account, &occurrence.attendees)? else {
         return Ok(series_declined);
     };
-    let answered_separately = specific.is_some_and(|change| {
-        change.attendees.iter().any(|other| {
-            is_person(person, other) && other.status != ParticipationStatus::NeedsAction
-        })
+    // A different alias may have declined the series. An organizer-supplied
+    // list already resolved the series status for each included address.
+    let use_occurrence = specific.is_some_and(|change| {
+        !change.invited_addresses.is_empty()
+            || change.attendees.iter().any(|other| {
+                is_person(person, other) && other.status != ParticipationStatus::NeedsAction
+            })
     });
-    if series.is_none() || answered_separately {
+    if series.is_none() || use_occurrence {
         return Ok(person.status == ParticipationStatus::Declined);
     }
     Ok(series_declined)
