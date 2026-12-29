@@ -66,6 +66,23 @@ pub struct Expense {
     pub note: String,
 }
 
+impl Expense {
+    /// Unicode White_Space, also used by SQL for numbers copied from PDFs.
+    pub const NUMBER_SPACING: &str = concat!(
+        "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}",
+        "\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+    );
+
+    /// Compare whole numbers, ignoring spacing and ASCII case. Keep
+    /// punctuation and leading zeros. An empty key never matches.
+    pub fn number_key(text: &str) -> String {
+        text.chars()
+            .filter(|ch| !Self::NUMBER_SPACING.contains(*ch))
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect()
+    }
+}
+
 /// Updated as a pair with an expected previous value. Empty records are removed.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageRecord {
@@ -200,6 +217,13 @@ pub enum ExpenseFilter {
     /// File names and subjects that look like receipts, plus recorded expenses.
     All,
     Unreviewed,
+    /// Saved receipts with a number repeated within the same account.
+    Duplicates,
+    /// Other current receipts with this exact number in one account.
+    /// Used when editing a receipt, including a number not yet saved.
+    SameNumber {
+        except: MessageId,
+    },
     Status(ExpenseStatus),
 }
 
@@ -239,6 +263,8 @@ pub struct OrganizerQuery {
     pub view: OrganizerView,
     pub account: Option<AccountId>,
     /// Literal substring in the sender, subject, list, file name or local record.
+    /// For SameNumber this is instead the entire receipt number. Missing
+    /// account scope or an empty number yields no matches in that view.
     pub text: String,
     /// Message date, inclusive start and exclusive end, in Unix seconds.
     #[serde(default)]
@@ -252,6 +278,10 @@ pub struct OrganizerItem {
     /// For a subscription this is the latest message in that group.
     pub message: MessageSummary,
     pub record: MessageRecord,
+    /// Other current, non-ignored receipts with the same nonempty number
+    /// in this account, including other months, statuses and pages.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub expense_matches: u32,
     pub reminder: Option<ReplyReminder>,
     /// Last successful one-click POST for this list (or this individual
     /// message in the detail view). The list may still send more mail.
@@ -263,6 +293,10 @@ pub struct OrganizerItem {
     pub unknown_sizes: u32,
     /// A matching attachment name, when the local index found one.
     pub file: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

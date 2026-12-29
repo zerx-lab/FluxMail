@@ -573,6 +573,14 @@ fn phone_receipt_copy_asks_before_sharing_and_fits_the_screen() {
             .message
             .as_deref()
             .unwrap()
+            .contains("Same number outside selection")
+    );
+    assert!(
+        app.pending_dialog()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap()
             .contains("Other apps may read")
     );
     app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
@@ -1220,5 +1228,139 @@ fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() -> R
     app.wait_for_gone(ROWS, GONE)?;
     app.press("role:button[Undo changes (1)]")?;
     app.wait_for("id:organizer-rows >> text:Unplanned trip")?;
+    Ok(())
+}
+
+#[test]
+fn compare_receipt_numbers_across_months_without_losing_the_draft() -> Result<(), String> {
+    use fluxmail_proto::{ExpenseStatus, MessageRecord};
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let current = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let mut letter = message(3, "Business lunch");
+    letter.date = 1_750_000_000;
+    let lunch = db
+        .insert_messages(current.message.mailbox, vec![letter])
+        .unwrap()
+        .added
+        .remove(0)
+        .id;
+    let mut receipt = current.record.expense.clone().unwrap();
+    receipt.status = ExpenseStatus::Submitted;
+    receipt.note = "Team lunch".to_owned();
+    receipt.hundredths = Some(4750);
+    receipt.number = "tX-\u{3000}12".to_owned();
+    db.set_message_record(
+        lunch,
+        &MessageRecord {
+            expense: Some(receipt),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    drop(db);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    app.press("role:button[Receipts]")?;
+    app.wait_for("id:organizer-rows >> text:/Same number on 2 others/")?;
+    app.press("role:button[Filter messages]")?;
+    app.press("role:menuitemradio[Repeated numbers]")?;
+    app.press("label:Filter by message month")?;
+    app.press("text:January 2027")?;
+    let hotel = "id:organizer-rows >> text:Hotel receipt";
+    app.wait_for(hotel)?;
+    assert!(
+        !app.screen()
+            .matches("id:organizer-rows >> text:Business lunch")?
+    );
+    app.press(hotel)?;
+    app.wait_for(SAVE)?;
+    let review = "role:button[Review matching receipts (2)]";
+    app.wait_for(review)?;
+    app.clear("label:Note")?;
+    app.type_text("label:Note", "Pending approval")?;
+    app.press(review)?;
+    app.wait_for("id:matching-receipts >> text:/Business lunch/")?;
+    app.wait_for("id:matching-receipts >> text:/Submitted · USD 47.50/")?;
+    app.wait_for("id:matching-receipts >> text:/Team lunch/")?;
+    app.press("role:button[Next matching receipt]")?;
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")?;
+    app.clear("label:Receipt number")?;
+    app.type_text("label:Receipt number", "TX-123")?;
+    app.wait_for_gone("id:matching-receipts", GONE)?;
+    app.clear("label:Receipt number")?;
+    app.type_text("label:Receipt number", "tx -12")?;
+    app.wait_for(review)?;
+    assert_eq!(
+        app.screen().input_text("label:Note")?,
+        Some("Pending approval")
+    );
+    app.press_key("escape")?;
+    app.wait_for_gone(SAVE, GONE)?;
+    let db = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        db.message_record(current.message.id).unwrap(),
+        Some(current.record)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    app.press("role:button[Receipts]")?;
+    let select = "id:organizer-rows >> label:Select Hotel receipt";
+    app.wait_for(select)?;
+    app.press(select)?;
+    app.wait_for("text:/Same number outside selection · 1 excluded/")?;
+    let report = dir.path().join("selected.csv");
+    app.answer_dialogs_myself();
+    app.on_save_dialog(Some(report.clone()))?;
+    app.press("role:button[Export CSV…]")?;
+    app.wait_until("review other months", GONE, |s| s.dialogs().len() == 1)?;
+    let warning = app.pending_dialog().unwrap();
+    assert_eq!(
+        warning.title.as_deref(),
+        Some("Other receipts use these numbers. Export only the selection?")
+    );
+    assert!(warning.message.as_deref().unwrap().contains("USD 22.50"));
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut row = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    row.record.expense.as_mut().unwrap().hundredths = Some(1050);
+    db.set_message_record(row.message.id, &row.record).unwrap();
+    app.answer_dialog(DialogAnswer::Press("Export anyway".to_owned()))?;
+    app.wait_for("text:/Receipts or matching numbers changed/")?;
+    assert!(!report.exists());
+    app.wait_for("id:organizer-rows >> text:/USD 10.50/")?;
+    app.on_save_dialog(Some(report.clone()))?;
+    app.press("role:button[Export CSV…]")?;
+    app.wait_until("confirm refreshed amount", GONE, |s| s.dialogs().len() == 2)?;
+    assert!(
+        app.pending_dialog()
+            .unwrap()
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("USD 10.50")
+    );
+    app.answer_dialog(DialogAnswer::Press("Export anyway".to_owned()))?;
+    app.wait_for("Exported 1 receipt rows.")?;
+    let csv = std::fs::read_to_string(report).unwrap();
+    assert!(csv.contains("Hotel receipt") && csv.contains("USD,10.50"));
+    assert!(!csv.contains("Train receipt") && !csv.contains("22.50"));
     Ok(())
 }

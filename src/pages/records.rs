@@ -2,11 +2,13 @@
 //! Editors hold a snapshot, never a live list row that could be recycled.
 
 mod copies;
+mod matches;
 
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary, TaskStatus,
+    AccountId, Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary,
+    TaskStatus,
 };
 use jiff::{Timestamp, civil::Date};
 use nsh_core::prelude::*;
@@ -36,6 +38,7 @@ impl Kind {
 #[derive(Clone, PartialEq)]
 struct Request {
     message: MessageId,
+    account: AccountId,
     subject: String,
     kind: Kind,
 }
@@ -55,6 +58,7 @@ impl Records {
     pub(super) fn open(self, kind: Kind, message: &MessageSummary) {
         self.0.set(Some(Request {
             message: message.id,
+            account: message.account,
             subject: message.subject.clone(),
             kind,
         }));
@@ -495,6 +499,7 @@ fn form(
                     .optional()
                     .disabled(locked),
             )
+            .child(matches::review(store, request.account, id, fields, busy))
             .child(
                 view()
                     .flex_row()

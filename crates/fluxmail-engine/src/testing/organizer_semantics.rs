@@ -308,6 +308,105 @@ fn organizer_deadlines_include_effective_dates_once_and_page_by_due_time() {
 }
 
 #[test]
+fn organizer_matches_whole_receipt_numbers_by_account_before_filtering_or_paging() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let other = db
+        .insert_account(&NewAccount {
+            display_name: "Other".to_owned(),
+            address: EmailAddress::parse("other@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let second = folder(&mut db, other, MailboxRole::Inbox);
+    let trash = folder(&mut db, who, MailboxRole::Trash);
+    let mut add = |mailbox, uid, name, status, number: &str| {
+        let mut item = mail(uid, name, &[]);
+        item.date = i64::from(uid) * 100;
+        let id = insert(&mut db, mailbox, item);
+        let record = MessageRecord {
+            expense: Some(Expense {
+                number: number.to_owned(),
+                note: "AB-002".to_owned(),
+                ..expense(status)
+            }),
+            other_expenses: vec![expense(ExpenseStatus::Submitted)],
+            ..Default::default()
+        };
+        db.set_message_record(id, &record).unwrap();
+        id
+    };
+    let old = add(
+        inbox,
+        1,
+        "Previous",
+        ExpenseStatus::Reimbursed,
+        "\tA\u{3000}B-0\u{a0}02 ",
+    );
+    let filed = add(inbox, 2, "Filed", ExpenseStatus::Submitted, "AB-002");
+    let latest = add(inbox, 3, "New", ExpenseStatus::Pending, "ab-0 02");
+    add(inbox, 4, "AB-002", ExpenseStatus::Pending, "AB-0020");
+    add(inbox, 5, "No number", ExpenseStatus::Pending, " \u{2009} ");
+    add(inbox, 6, "Blank", ExpenseStatus::Pending, "");
+    add(inbox, 7, "Ignored", ExpenseStatus::Ignored, "ab-002");
+    add(trash, 8, "Discarded", ExpenseStatus::Submitted, "ab-002");
+    add(second, 9, "Private", ExpenseStatus::Submitted, "AB-002");
+
+    let mut request = query(OrganizerView::Expenses(ExpenseFilter::Duplicates));
+    request.limit = 1;
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 3);
+    assert_eq!(page.items.first().unwrap().message.id, latest);
+    assert_eq!(page.items.first().unwrap().expense_matches, 2);
+    request.after = page.next;
+    assert_eq!(
+        db.organizer(&request)
+            .unwrap()
+            .items
+            .first()
+            .unwrap()
+            .message
+            .id,
+        filed
+    );
+    request.after = None;
+    request.account = Some(who);
+    request.text = "New".to_owned();
+    request.dated = Some((300, 400));
+    for filter in [
+        ExpenseFilter::All,
+        ExpenseFilter::Duplicates,
+        ExpenseFilter::Status(ExpenseStatus::Pending),
+    ] {
+        request.view = OrganizerView::Expenses(filter);
+        let page = db.organizer(&request).unwrap();
+        assert_eq!(page.rows, 1);
+        assert_eq!(page.items.first().unwrap().expense_matches, 2);
+    }
+    request.dated = None;
+    request.limit = 50;
+    request.view = OrganizerView::Expenses(ExpenseFilter::SameNumber { except: latest });
+    request.text = " A b-002\t".to_owned();
+    let matches = db.organizer(&request).unwrap();
+    assert_eq!(
+        matches
+            .items
+            .iter()
+            .map(|item| item.message.id)
+            .collect::<Vec<_>>(),
+        [filed, old]
+    );
+    request.account = None;
+    assert!(db.organizer(&request).unwrap().items.is_empty());
+    request.account = Some(who);
+    for blank in ["", "\u{2009}", "\t", "AB-02", "AB002", "AB-00"] {
+        request.text = blank.to_owned();
+        assert!(db.organizer(&request).unwrap().items.is_empty());
+    }
+}
+
+#[test]
 fn organizer_records_follow_moves_merge_on_collision_and_leave_with_the_message() {
     let mut db = empty_storage();
     let who = account(&mut db);

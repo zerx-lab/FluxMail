@@ -2,9 +2,9 @@
 
 use super::{StorageData, StoredMessage, same_server_message};
 use fluxmail_proto::{
-    CleanupFilter, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord, OrganizerCursor,
-    OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RetentionPolicy,
-    Screening, TaskFilter, TaskStatus, sender_key,
+    CleanupFilter, Expense, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord,
+    OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS,
+    RetentionPolicy, Screening, TaskFilter, TaskStatus, sender_key,
 };
 use std::collections::HashMap;
 
@@ -152,7 +152,36 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 Some(MailboxRole::Junk | MailboxRole::Trash | MailboxRole::Drafts)
             )
     };
-    let term = request.text.to_ascii_lowercase();
+    let exact = matches!(
+        request.view,
+        OrganizerView::Expenses(ExpenseFilter::SameNumber { .. })
+    );
+    let term = if exact {
+        Expense::number_key(&request.text)
+    } else {
+        request.text.to_ascii_lowercase()
+    };
+    if exact && (request.account.is_none() || term.is_empty()) {
+        return OrganizerPage::default();
+    }
+    let number = |row: &StoredMessage| {
+        row.record
+            .expense
+            .as_ref()
+            .filter(|value| value.status != ExpenseStatus::Ignored)
+            .map(|value| Expense::number_key(&value.number))
+            .filter(|key| !key.is_empty())
+    };
+    let mut counts = HashMap::new();
+    if matches!(request.view, OrganizerView::Expenses(_)) {
+        for row in data.messages.iter().filter(|row| eligible(row)) {
+            if request.account.is_none_or(|id| row.summary.account == id)
+                && let Some(key) = number(row)
+            {
+                *counts.entry((row.summary.account, key)).or_insert(0_u32) += 1;
+            }
+        }
+    }
     for stored in data.messages.iter().filter(|m| eligible(m)) {
         let m = &stored.summary;
         if request.account.is_some_and(|account| account != m.account) {
@@ -192,7 +221,8 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 }),
                 _ => false,
             };
-        if !(term.is_empty()
+        if !(exact
+            || term.is_empty()
             || sender.contains(&term)
             || list.contains(&term)
             || (!matches!(request.view, OrganizerView::Subscriptions)
@@ -209,6 +239,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
         let mut row = OrganizerItem {
             message: m.clone(),
             record: stored.record.clone(),
+            expense_matches: 0,
             reminder: data.reminders.iter().find(|r| r.message == m.id).cloned(),
             unsubscribe_requested_at: None,
             count: 1,
@@ -275,6 +306,14 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             }
             OrganizerView::Expenses(filter) => {
                 row.file = receipt_name(stored).map(ToOwned::to_owned);
+                let key = number(stored);
+                if let Some(key) = &key {
+                    row.expense_matches = counts
+                        .get(&(m.account, key.clone()))
+                        .copied()
+                        .unwrap_or_default()
+                        .saturating_sub(1);
+                }
                 let status = row.record.expense.as_ref().map(|e| e.status);
                 let candidate = candidate(stored)
                     && data
@@ -283,6 +322,10 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 let matches = match filter {
                     ExpenseFilter::All => status.map_or(candidate, |s| s != ExpenseStatus::Ignored),
                     ExpenseFilter::Unreviewed => status.is_none() && candidate,
+                    ExpenseFilter::Duplicates => row.expense_matches > 0,
+                    ExpenseFilter::SameNumber { except } => {
+                        m.id != *except && key.as_ref() == Some(&term)
+                    }
                     ExpenseFilter::Status(wanted) => status == Some(*wanted),
                 };
                 if !matches {

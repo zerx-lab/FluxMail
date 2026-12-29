@@ -112,7 +112,7 @@ pub(super) fn export_tasks(state: Center) {
 
 fn export_rows(state: Center, kind: Kind, rows: Vec<OrganizerItem>) {
     state.store.run_operation(async move {
-        let result = export::selected(state.store, kind, &rows).await;
+        let result = export::selected(state, kind, &rows).await;
         if matches!(result, Ok(true)) && state.owner.is_live() {
             state.summary.set(export::success(kind, rows.len()));
         }

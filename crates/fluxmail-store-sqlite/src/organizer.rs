@@ -3,10 +3,10 @@
 
 use fluxmail_engine::{RecordSource, StorageError};
 use fluxmail_proto::{
-    AccountId, AttachmentCache, CleanupFilter, ExpenseFilter, ExpenseStatus, LocalMailCoverage,
-    MailboxId, MessageId, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
-    OrganizerQuery, OrganizerView, ReplyReminder, RetentionPolicy, SearchScope, TaskFilter,
-    sender_key,
+    AccountId, AttachmentCache, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
+    LocalMailCoverage, MailboxId, MessageId, MessageRecord, OrganizerCursor, OrganizerItem,
+    OrganizerPage, OrganizerQuery, OrganizerView, ReplyReminder, RetentionPolicy, SearchScope,
+    TaskFilter, sender_key,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value};
 
@@ -331,7 +331,11 @@ fn candidate(alias: &str) -> String {
     format!("({subject} OR {file} IS NOT NULL)")
 }
 
-fn expense_filter(filter: ExpenseFilter) -> String {
+fn expense_filter(
+    filter: ExpenseFilter,
+    request: &OrganizerQuery,
+    values: &mut Vec<Value>,
+) -> String {
     match filter {
         ExpenseFilter::All | ExpenseFilter::Unreviewed => {
             // An indexed file can exist on only one label. Choose among
@@ -357,6 +361,17 @@ fn expense_filter(filter: ExpenseFilter) -> String {
                 format!("({EXPENSE} IN ('pending','submitted','reimbursed') OR {suggestion})")
             }
         }
+        ExpenseFilter::Duplicates => "refs.others > 0".to_owned(),
+        ExpenseFilter::SameNumber { except } => {
+            if request.account.is_none() {
+                return "0".to_owned();
+            }
+            values.extend([
+                Value::from(Expense::number_key(&request.text)),
+                except.get().into(),
+            ]);
+            "refs.number = ? AND m.id <> ?".to_owned()
+        }
         ExpenseFilter::Status(status) => {
             let status = match status {
                 ExpenseStatus::Pending => "pending",
@@ -367,6 +382,56 @@ fn expense_filter(filter: ExpenseFilter) -> String {
             format!("{EXPENSE} = '{status}'")
         }
     }
+}
+
+/// Count in the sparse record table before applying the organizer's
+/// month, search, status and cursor. Exclude alternate versions and
+/// ignored receipts. The same reference in another account is unrelated.
+fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'static str, String) {
+    let join = match request.view {
+        OrganizerView::Expenses(ExpenseFilter::Duplicates | ExpenseFilter::SameNumber { .. }) => {
+            "JOIN"
+        }
+        OrganizerView::Expenses(
+            ExpenseFilter::Unreviewed | ExpenseFilter::Status(ExpenseStatus::Ignored),
+        ) => return ("0", String::new()),
+        OrganizerView::Expenses(_) => "LEFT JOIN",
+        _ => return ("0", String::new()),
+    };
+    let scope = if let Some(account) = request.account {
+        values.insert(0, account.get().into());
+        "AND owner.account_id = ?"
+    } else {
+        ""
+    };
+    let mut number = "lower(json_extract(source.record,'$.expense.number'))".to_owned();
+    for ch in Expense::NUMBER_SPACING.chars() {
+        number = format!("replace({number},char({}),'')", u32::from(ch));
+    }
+    let sql = format!(
+        "{join} (
+            WITH receipts AS MATERIALIZED (
+                SELECT source.message_id, owner.account_id, {number} AS number
+                FROM message_records source
+                CROSS JOIN messages msg ON msg.id = source.message_id
+                JOIN mailboxes owner ON owner.id = msg.mailbox_id
+                WHERE msg.draft = 0 AND owner.role NOT IN ('junk','trash','drafts')
+                  AND json_extract(source.record,'$.expense.status') IN ('pending','submitted','reimbursed')
+                  {scope}
+            )
+            SELECT message_id, number, count(*) OVER (PARTITION BY account_id, number) - 1 AS others
+            FROM receipts WHERE number <> ''
+        ) refs ON refs.message_id = m.id"
+    );
+    ("coalesce(refs.others,0)", sql)
+}
+
+fn uses_search(request: &OrganizerQuery) -> bool {
+    !request.text.is_empty()
+        && !matches!(
+            request.view,
+            OrganizerView::Expenses(ExpenseFilter::SameNumber { .. })
+        )
 }
 
 fn linked(m: &str, record: &str) -> String {
@@ -462,7 +527,7 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
     let sender = key_sql("m.sender_address");
     let list = key_sql("m.list_id");
     let grouped = matches!(request.view, OrganizerView::Subscriptions);
-    if !request.text.is_empty() {
+    if uses_search(request) {
         // Match field values only. JSON keys and escaped quotes aren't
         // user text, and a receipt note is separate from a follow-up.
         let record = match &request.view {
@@ -518,7 +583,7 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             tests.push(cleanup_filter(*filter, &mut values));
         }
         OrganizerView::Expenses(filter) => {
-            tests.push(expense_filter(*filter));
+            tests.push(expense_filter(*filter, request, &mut values));
         }
     }
     (tests.join(" AND "), values)
@@ -560,18 +625,19 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
             String::new(),
         )
     };
-    let needle = if request.text.is_empty() {
-        ""
-    } else {
+    let needle = if uses_search(request) {
         values.insert(0, request.text.to_ascii_lowercase().into());
         "CROSS JOIN (SELECT ? AS needle)"
+    } else {
+        ""
     };
+    let (matches, numbers) = receipt_numbers(request, &mut values);
     let sql = format!(
-        "SELECT m.id, {sort} AS ranking, {fields}
+        "SELECT m.id, {sort} AS ranking, {fields}, {matches} AS expense_matches
          FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
          LEFT JOIN message_records r ON r.message_id = m.id
          LEFT JOIN reply_reminders rem ON rem.message_id = m.id
-         {needle} WHERE {conditions} {window}"
+         {numbers} {needle} WHERE {conditions} {window}"
     );
     (sql, values)
 }
@@ -675,6 +741,7 @@ pub(crate) fn page(
             reminder,
             unsubscribe_requested_at: column(row, "requested_at")?,
             record: read_record(row)?,
+            expense_matches: column(row, "expense_matches")?,
             count: column(row, "volume")?,
             unread: column(row, "unread")?,
             bytes: size(row, "bytes")?,

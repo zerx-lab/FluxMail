@@ -51,6 +51,7 @@ impl Section {
             Self::Expenses => vec![
                 Filter::Receipts,
                 Filter::Review,
+                Filter::Duplicates,
                 Filter::Pending,
                 Filter::Submitted,
                 Filter::Reimbursed,
@@ -88,6 +89,7 @@ pub(super) enum Filter {
     Lists,
     Receipts,
     Review,
+    Duplicates,
     Pending,
     Submitted,
     Reimbursed,
@@ -113,6 +115,7 @@ impl Filter {
             Self::Lists => "organizer.subscriptions",
             Self::Receipts => "organizer.receipts",
             Self::Review => "organizer.review",
+            Self::Duplicates => "organizer.matches.filter",
             Self::Pending => "organizer.expense.pending",
             Self::Submitted => "organizer.expense.submitted",
             Self::Reimbursed => "organizer.expense.reimbursed",
@@ -149,6 +152,7 @@ impl Filter {
             Self::Lists => OrganizerView::Cleanup(CleanupFilter::Subscriptions),
             Self::Receipts => OrganizerView::Expenses(ExpenseFilter::All),
             Self::Review => OrganizerView::Expenses(ExpenseFilter::Unreviewed),
+            Self::Duplicates => OrganizerView::Expenses(ExpenseFilter::Duplicates),
             Self::Pending => OrganizerView::Expenses(ExpenseFilter::Status(ExpenseStatus::Pending)),
             Self::Submitted => {
                 OrganizerView::Expenses(ExpenseFilter::Status(ExpenseStatus::Submitted))
@@ -322,6 +326,12 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
         }
         Section::Expenses => {
             if let Some(e) = &row.record.expense {
+                if row.expense_matches > 0 {
+                    parts.push(nsh_core::t!(
+                        "organizer.matches.row",
+                        count = row.expense_matches
+                    ));
+                }
                 parts.push(nsh_core::t!(records::expense_label(e.status)));
                 if let Some(amount) = e.hundredths {
                     parts.push(format!("{} {}", e.currency, records::amount_text(amount)));

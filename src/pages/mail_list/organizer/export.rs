@@ -4,7 +4,7 @@
 use fluxmail_proto::OrganizerItem;
 use nsh_core::{element::blocking, prelude::*};
 
-use super::{Kind, model, receipts};
+use super::{Center, Kind, model, receipts};
 use crate::{
     pages::records,
     store::{Message, Store, write_private},
@@ -149,10 +149,11 @@ pub(super) fn success(kind: Kind, count: usize) -> String {
 }
 
 pub(super) async fn selected(
-    store: Store,
+    state: Center,
     kind: Kind,
     rows: &[OrganizerItem],
 ) -> Result<bool, Message> {
+    let store = state.store;
     let review = (kind == Kind::Expense).then(|| receipts::Review::of(rows));
     if !is_desktop() {
         let (title, detail, failed) = if let Some(review) = review {
@@ -172,7 +173,10 @@ pub(super) async fn selected(
                 "organizer.task.copy_failed",
             )
         };
-        if !ui::confirm_text(title, detail, "organizer.copy_confirm").await? {
+        if !ui::confirm_text(title, detail, "organizer.copy_confirm").await? || state.stopped() {
+            return Ok(false);
+        }
+        if kind == Kind::Expense && !receipts::current(state, rows).await? {
             return Ok(false);
         }
         let data = String::from_utf8(table(store, kind, rows)?)
@@ -185,9 +189,9 @@ pub(super) async fn selected(
         return Ok(true);
     }
     if let Some(review) = review
-        && review.repeated()
+        && let Some(title) = review.warning()
         && !ui::confirm_text(
-            nsh_core::t!("organizer.duplicate.title"),
+            nsh_core::t!(title),
             review.text(),
             "organizer.export_anyway",
         )
@@ -195,7 +199,9 @@ pub(super) async fn selected(
     {
         return Ok(false);
     }
-    let data = table(store, kind, rows)?;
+    if state.stopped() {
+        return Ok(false);
+    }
     let path = file_dialog()
         .title(nsh_core::t!("organizer.export"))
         .file_name(match kind {
@@ -208,6 +214,10 @@ pub(super) async fn selected(
     let Some(path) = path else {
         return Ok(false);
     };
+    if state.stopped() || (kind == Kind::Expense && !receipts::current(state, rows).await?) {
+        return Ok(false);
+    }
+    let data = table(store, kind, rows)?;
     blocking(move || write_private(&path, &data))
         .await
         .map_err(|error| Message::Internal(error.to_string()))??;

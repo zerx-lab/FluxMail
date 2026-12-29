@@ -8,10 +8,10 @@ use crate::{
     store::Message,
     ui::{self, ButtonSize, Icon},
 };
-use fluxmail_proto::{Expense, ExpenseStatus, OrganizerItem};
+use fluxmail_proto::{AccountId, Expense, ExpenseStatus, OrganizerItem};
 use jiff::{Span, civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 /// Half-open local month. The lengths of its first and last days may vary.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,17 +121,26 @@ pub(super) struct Review {
     totals: BTreeMap<String, u64>,
     missing: usize,
     repeats: usize,
+    outside: u64,
 }
 
 impl Review {
     pub(super) fn of(rows: &[OrganizerItem]) -> Self {
-        Self::summarize(rows.iter().map(|row| row.record.expense.as_ref()))
+        Self::summarize(rows.iter().map(|row| {
+            (
+                row.message.account,
+                row.record.expense.as_ref(),
+                row.expense_matches,
+            )
+        }))
     }
 
-    fn summarize<'a>(expenses: impl IntoIterator<Item = Option<&'a Expense>>) -> Self {
-        let mut held = HashSet::new();
+    fn summarize<'a>(
+        expenses: impl IntoIterator<Item = (AccountId, Option<&'a Expense>, u32)>,
+    ) -> Self {
+        let mut held = HashMap::new();
         let mut review = Self::default();
-        for expense in expenses {
+        for (account, expense, others) in expenses {
             let Some(expense) = expense else {
                 review.missing += 1;
                 continue;
@@ -142,22 +151,46 @@ impl Review {
             } else {
                 review.missing += 1;
             }
-            let reference = expense.number.trim();
-            if !reference.is_empty() && !held.insert(reference.to_ascii_uppercase()) {
-                review.repeats += 1;
+            let reference = Expense::number_key(&expense.number);
+            if !reference.is_empty() && expense.status != ExpenseStatus::Ignored {
+                // Each row reports all its peers, including the selected
+                // ones. Count each outside record only once per reference.
+                match held.entry((account, reference)) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(others);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        review.repeats += 1;
+                        let rest = slot.get().saturating_sub(1);
+                        slot.insert(rest);
+                    }
+                }
             }
         }
+        review.outside = held.into_values().map(u64::from).sum();
         review
     }
 
-    pub(super) fn repeated(&self) -> bool {
-        self.repeats > 0
+    pub(super) fn warning(&self) -> Option<&'static str> {
+        if self.repeats > 0 {
+            Some("organizer.duplicate.title")
+        } else if self.outside > 0 {
+            Some("organizer.matches.export_title")
+        } else {
+            None
+        }
     }
 
     pub(super) fn text(&self) -> String {
         let mut fields = Vec::new();
-        if self.repeated() {
+        if self.repeats > 0 {
             fields.push(nsh_core::t!("organizer.duplicate", count = self.repeats));
+        }
+        if self.outside > 0 {
+            fields.push(nsh_core::t!(
+                "organizer.matches.outside",
+                count = self.outside
+            ));
         }
         if self.missing > 0 {
             fields.push(nsh_core::t!("organizer.no_amount", count = self.missing));
@@ -169,6 +202,26 @@ impl Review {
         );
         fields.join(" · ")
     }
+}
+
+/// A save picker or confirmation can outlive the page it was opened
+/// from. Do not silently substitute fresh rows for what was reviewed.
+pub(super) async fn current(state: Center, rows: &[OrganizerItem]) -> Result<bool, Message> {
+    if state.stopped() {
+        return Ok(false);
+    }
+    let latest = state
+        .store
+        .organizer_page(untracked(|| state.query()))
+        .await?;
+    if state.stopped() {
+        return Ok(false);
+    }
+    if !rows.iter().all(|shown| latest.items.contains(shown)) {
+        state.refresh();
+        return Err(Message::Label("organizer.matches.changed"));
+    }
+    Ok(true)
 }
 
 pub(super) fn summary(state: Center) -> impl IntoElement {
@@ -229,6 +282,9 @@ async fn change(
         nsh_core::t!("organizer.set_hint")
     );
     if !ui::confirm_text(title, detail, "organizer.apply").await? || state.stopped() {
+        return Ok(false);
+    }
+    if !current(state, &rows).await? {
         return Ok(false);
     }
     let mut updated = 0;
@@ -293,10 +349,42 @@ mod tests {
             expense("CNY", "", Some(450)),
             expense("", "", None),
         ];
-        let summary = Review::summarize(rows.iter().map(Some).chain([None]));
+        let account = AccountId::new(1);
+        let summary = Review::summarize(
+            rows.iter()
+                .map(|row| (account, Some(row), 0))
+                .chain([(account, None, 0)]),
+        );
         assert_eq!(summary.repeats, 1);
         assert_eq!(summary.missing, 2);
         assert_eq!(summary.totals.get("USD"), Some(&33));
         assert_eq!(summary.totals.get("CNY"), Some(&450));
+    }
+
+    #[test]
+    fn outside_receipts_count_once_per_number_and_never_change_selected_amounts() {
+        let first = AccountId::new(1);
+        let second = AccountId::new(2);
+        let row = Expense {
+            status: ExpenseStatus::Submitted,
+            number: "AB 12".to_owned(),
+            currency: "USD".to_owned(),
+            hundredths: Some(100),
+            note: String::new(),
+        };
+        let ignored = Expense {
+            status: ExpenseStatus::Ignored,
+            ..row.clone()
+        };
+        let summary = Review::summarize([
+            (first, Some(&row), 3),
+            (first, Some(&row), 3),
+            (second, Some(&row), 0),
+            (first, Some(&ignored), 0),
+        ]);
+        assert_eq!((summary.repeats, summary.outside), (1, 2));
+        assert_eq!(summary.totals.get("USD"), Some(&400));
+        let unrelated = Review::summarize([(first, Some(&row), 0), (second, Some(&row), 0)]);
+        assert!(unrelated.warning().is_none());
     }
 }
