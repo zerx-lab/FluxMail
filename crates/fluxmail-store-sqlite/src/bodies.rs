@@ -353,12 +353,21 @@ pub(crate) fn part(
     id: MessageId,
     part: &PartId,
 ) -> Result<Option<Vec<u8>>, StorageError> {
-    Ok(message_part::Entity::find()
-        .filter(message_part::Column::MessageId.eq(id.get()))
-        .filter(message_part::Column::Part.eq(part.0.as_str()))
-        .one(db)
-        .map_err(backend)?
-        .map(|row| row.data))
+    let read = |message: MessageId| {
+        message_part::Entity::find()
+            .filter(message_part::Column::MessageId.eq(message.get()))
+            .filter(message_part::Column::Part.eq(part.0.as_str()))
+            .one(db)
+            .map_err(backend)
+            .map(|row| row.map(|row| row.data))
+    };
+    let direct = read(id)?;
+    if direct.is_none()
+        && let Some(owner) = crate::attachment_usage::pinned_copy(db, id, part)?
+    {
+        return read(owner);
+    }
+    Ok(direct)
 }
 
 pub(crate) fn set_part(

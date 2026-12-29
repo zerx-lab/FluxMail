@@ -70,11 +70,20 @@ pub(crate) fn part_len(
     message: MessageId,
     part: PartId,
 ) -> Result<Option<u64>, StorageError> {
-    number(
-        db,
-        "SELECT length(data) AS n FROM message_parts WHERE message_id = ? AND part = ?",
-        vec![message.get().into(), part.0.into()],
-    )
+    let length = |id: MessageId| {
+        number(
+            db,
+            "SELECT length(data) AS n FROM message_parts WHERE message_id = ? AND part = ?",
+            vec![id.get().into(), part.0.as_str().into()],
+        )
+    };
+    let direct = length(message)?;
+    if direct.is_none()
+        && let Some(owner) = attachment_usage::pinned_copy(db, message, &part)?
+    {
+        return length(owner);
+    }
+    Ok(direct)
 }
 
 pub(crate) fn pending(

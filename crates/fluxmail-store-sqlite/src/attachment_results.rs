@@ -224,9 +224,8 @@ fn page_statement(
         };
         ("attachment_files f", "", rank, order)
     };
-    const CACHE: &str =
-        "LEFT JOIN message_parts c ON c.message_id = f.message_id AND c.part = f.part";
-    let cache = if needs_cache { CACHE } else { "" };
+    let page_cache = crate::attachment_usage::cache_join();
+    let cache = if needs_cache { page_cache.as_str() } else { "" };
     let take = bind(i64::from(limit).into());
     let skip = bind(i64::from(offset).into());
     // Date order without a file predicate is the hot path. SQLite can inline
@@ -271,7 +270,7 @@ fn page_statement(
          LEFT JOIN messages m ON m.id = p.message_id
          LEFT JOIN mailboxes b ON b.id = m.mailbox_id
          LEFT JOIN attachment_files f ON f.message_id = p.message_id
-         {CACHE}
+         {page_cache}
          {history}
          LEFT JOIN attachment_pins pin ON pin.message_id = c.message_id AND pin.part = c.part
          ORDER BY {order}, f.ordinal"
