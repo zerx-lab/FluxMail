@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use fluxmail_proto::{
     CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
-    CalendarOccurrence, EventReminder, EventTime, EventZone, MessageId, ParticipationStatus,
+    CalendarOccurrence, EventOverride, EventReminder, EventTime, EventZone, MessageId,
+    ParticipationStatus,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -258,7 +259,7 @@ struct Fields {
 }
 
 /// The instant of an event's time here; a floating one is this zone's.
-pub(super) fn instant(time: &EventTime) -> Option<i64> {
+fn instant(time: &EventTime) -> Option<i64> {
     match time.zone {
         EventZone::Floating => Timestamp::from_second(time.seconds)
             .ok()?
@@ -736,10 +737,20 @@ impl Fields {
             let unchanged = (self.start, self.end, self.all_day)
                 == (initial.start, initial.end, initial.all_day);
             let (single_start, single_end) = if unchanged {
-                (
-                    occurrence_time(occurrence.start, occurrence.all_day, &event.start.zone),
-                    occurrence_time(occurrence.end, occurrence.all_day, &event.end.zone),
-                )
+                // A moved meeting can name different zones from the series.
+                // Editing its notes must not rewrite those original times.
+                let change = occurrence_override(event, occurrence);
+                let moved = change.and_then(|change| change.start.as_ref());
+                let start = moved.cloned().unwrap_or_else(|| {
+                    occurrence_time(occurrence.start, occurrence.all_day, &event.start.zone)
+                });
+                let end = change
+                    .and_then(|change| change.end.clone())
+                    .unwrap_or_else(|| {
+                        let zone = moved.map_or(&event.end.zone, |start| &start.zone);
+                        occurrence_time(occurrence.end, occurrence.all_day, zone)
+                    });
+                (start, end)
             } else {
                 (start.clone(), end.clone())
             };
@@ -877,7 +888,26 @@ pub(super) fn occurrence_instance(
     event: &CalendarEvent,
     occurrence: &CalendarOccurrence,
 ) -> EventTime {
-    occurrence_time(occurrence.instance, event.start.all_day, &event.start.zone)
+    occurrence_override(event, occurrence).map_or_else(
+        || occurrence_time(occurrence.instance, event.start.all_day, &event.start.zone),
+        |change| change.recurrence_id.clone(),
+    )
+}
+
+/// The original recurrence id identifies the exception, even when it
+/// moved to another date or the file wrote the id in a different zone.
+pub(super) fn occurrence_override<'a>(
+    event: &'a CalendarEvent,
+    item: &CalendarOccurrence,
+) -> Option<&'a EventOverride> {
+    event.overrides.iter().find(|change| {
+        let id = &change.recurrence_id;
+        if id.all_day {
+            id.seconds == item.instance
+        } else {
+            instant(id) == Some(item.instance)
+        }
+    })
 }
 
 /// The start of `instance` once its series starts at `to` instead of `from`:

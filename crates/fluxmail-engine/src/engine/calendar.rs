@@ -267,25 +267,50 @@ impl Engine {
             if draft.calendar != held.calendar {
                 return Err(invalid("a single instance stays in its calendar"));
             }
-            let change = EventOverride {
-                recurrence_id: instance.clone(),
-                start: Some(draft.start),
-                end: Some(end),
-                summary: Some(summary),
-                location: Some(location.unwrap_or_default()),
-                description: Some(description.unwrap_or_default()),
-                reminders: Some(reminders),
-                cancelled: false,
-                attendees: Vec::new(),
-                message: None,
-            };
-            match held
+            // Preserve per-instance attendees and message links. The form
+            // edits neither. A field inherited from the series must follow
+            // later series edits until this occurrence actually changes it.
+            let previous = held
                 .overrides
                 .iter_mut()
-                .find(|held_change| same_instance(&held_change.recurrence_id, &instance))
+                .find(|change| same_instance(&change.recurrence_id, &instance));
+            let mut change = previous
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| unchanged(instance.clone()));
+            let duration = end.seconds.saturating_sub(draft.start.seconds);
+            let usual = held.end.seconds.saturating_sub(held.start.seconds);
+            let moved = !same_instance(change.start.as_ref().unwrap_or(&instance), &draft.start);
+            if change.start.is_some()
+                || !same_instance(&draft.start, &instance)
+                || draft.start.zone != held.start.zone
             {
-                Some(held_change) => *held_change = change,
-                None => held.overrides.push(change),
+                change.start = Some(draft.start);
+            }
+            let end_zone = change
+                .start
+                .as_ref()
+                .map_or(&held.end.zone, |start| &start.zone);
+            if change.end.is_some() || moved || duration != usual || end.zone != *end_zone {
+                change.end = Some(end);
+            }
+            if change.summary.is_some() || summary != held.summary {
+                change.summary = Some(summary);
+            }
+            if change.location.is_some() || location != held.location {
+                change.location = Some(location.unwrap_or_default());
+            }
+            if change.description.is_some() || description != held.description {
+                change.description = Some(description.unwrap_or_default());
+            }
+            if change.reminders.is_some() || reminders != held.reminders {
+                change.reminders = Some(reminders);
+            }
+            change.cancelled = false;
+            if let Some(previous) = previous {
+                *previous = change;
+            } else if change != unchanged(instance) {
+                held.overrides.push(change);
             }
             held.updated = now;
             if !storage.update_calendar_event(&held)? {
@@ -1793,7 +1818,10 @@ mod tests {
                     end: None,
                     recurrence: Some("FREQ=WEEKLY;COUNT=3".to_owned()),
                     exdates: Vec::new(),
-                    overrides: Vec::new(),
+                    overrides: vec![EventOverride {
+                        message: Some(MessageId::new(77)),
+                        ..unchanged(at(start + 7 * 86_400))
+                    }],
                     reminders: vec![EventReminder { minutes_before: 10 }],
                     attendees: Vec::new(),
                     message: None,
@@ -1836,11 +1864,14 @@ mod tests {
             .find(|item| item.instance == second.instance)
             .unwrap();
         assert_eq!(moved.summary, "Only this week");
+        assert_eq!(moved.message, Some(MessageId::new(77)));
         assert_eq!(moved.location.as_deref(), Some("Room 4"));
         assert_eq!(moved.start, second.start + 3600);
         assert_eq!(moved.reminders, vec![EventReminder { minutes_before: 30 }]);
         assert_eq!(after[0].summary, "Weekly");
         assert_eq!(after[2].summary, "Weekly");
+        assert_eq!(after.first(), before.first());
+        assert_eq!(after.last(), before.last());
         let held = match engine.query(Query::CalendarEvent { id }).unwrap() {
             Response::CalendarEvent(Some(event)) => *event,
             other => panic!("{other:?}"),

@@ -3171,6 +3171,95 @@ fn calendar_file_preview_can_be_cancelled_and_a_second_import_keeps_the_original
 }
 
 #[test]
+fn editing_one_imported_occurrence_preserves_its_people_zones_and_series_defaults_on_export() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("original.ics");
+    std::fs::write(
+        &source,
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+        BEGIN:VEVENT\r\nUID:review@office\r\nSUMMARY:Review\r\nLOCATION:Room A\r\n\
+        DTSTART;TZID=America/New_York:20300101T090000\r\n\
+        DTEND;TZID=America/New_York:20300101T100000\r\n\
+        RRULE:FREQ=DAILY;COUNT=3\r\n\
+        ATTENDEE;CN=Ada:mailto:ada@example.org\r\n\
+        BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nEND:VEVENT\r\n\
+        BEGIN:VEVENT\r\nUID:review@office\r\nRECURRENCE-ID:20300102T140000Z\r\n\
+        SUMMARY:Tokyo call\r\nDTSTART;TZID=Asia/Tokyo:20300102T180000\r\n\
+        DTEND;TZID=Asia/Tokyo:20300102T190000\r\n\
+        ATTENDEE;CN=Bo;PARTSTAT=ACCEPTED:mailto:bo@example.org\r\n\
+        END:VEVENT\r\nEND:VCALENDAR\r\n",
+    )
+    .unwrap();
+    let moved = "role:button[/^9:00 AM – 10:00 AM, Tokyo call, /]";
+    let import = |dir: &Path, source| {
+        let mut app = open(dir);
+        app.on_open_dialog(vec![source]).unwrap();
+        app.answer_dialogs_myself();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+        app.wait_until("review import", TIMEOUT, |screen| {
+            !screen.dialogs().is_empty()
+        })
+        .unwrap();
+        app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+            .unwrap();
+        app.wait_for(moved).unwrap();
+        app
+    };
+    let mut app = import(dir.path(), source);
+    edit(&mut app, moved);
+    app.type_text("label:Description", "Bring notes").unwrap();
+    save(&mut app);
+    // The meeting changed its notes only. A later series edit should still
+    // supply the room and alarms for this occurrence and the others.
+    edit(
+        &mut app,
+        "role:button[/^2:00 PM – 3:00 PM, Review, Room A, /] >> nth=0",
+    );
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.clear("label:Location").unwrap();
+    app.type_text("label:Location", "Room B").unwrap();
+    app.press("role:button[Reminder: 10 minutes before]")
+        .unwrap();
+    app.press("30 minutes before").unwrap();
+    save(&mut app);
+    app.wait_for("role:button[/^9:00 AM – 10:00 AM, Tokyo call, Room B, /]")
+        .unwrap();
+    let target = dir.path().join("edited.ics");
+    app.on_save_dialog(Some(target.clone())).unwrap();
+    app.press("role:button[Actions for Personal]").unwrap();
+    app.press("Export calendar…").unwrap();
+    app.wait_for("Calendar file saved").unwrap();
+    drop(app);
+    let other = tempdir().unwrap();
+    let mut app = import(other.path(), target);
+    app.press(moved).unwrap();
+    app.wait_for("Bring notes").unwrap();
+    app.wait_for("30 minutes before").unwrap();
+    app.wait_for("Asia/Tokyo · Wednesday, Jan 2, 2030, 6:00 PM – 7:00 PM")
+        .unwrap();
+    drop(app);
+    let events = stored(other.path());
+    assert_eq!(events.len(), 1);
+    let event = events.first().unwrap();
+    assert_eq!(event.attendees.first().unwrap().address, "ada@example.org");
+    assert_eq!(event.location.as_deref(), Some("Room B"));
+    assert_eq!(event.overrides.len(), 1);
+    let change = event.overrides.first().unwrap();
+    assert_eq!(change.recurrence_id, at(24 + 14));
+    assert_eq!(change.location, None);
+    assert_eq!(change.reminders, None);
+    assert_eq!(change.description.as_deref(), Some("Bring notes"));
+    let attendee = change.attendees.first().unwrap();
+    assert_eq!(attendee.address, "bo@example.org");
+    assert_eq!(attendee.status, ParticipationStatus::Accepted);
+    let zone = EventZone::Named("Asia/Tokyo".to_owned());
+    assert_eq!(change.start.as_ref().unwrap().zone, zone);
+    assert_eq!(change.end.as_ref().unwrap().zone, zone);
+}
+
+#[test]
 fn search_combines_attendees_and_place_and_reveals_the_right_month() {
     let dir = tempdir().unwrap();
     {

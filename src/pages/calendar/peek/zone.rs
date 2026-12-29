@@ -49,14 +49,7 @@ pub(super) fn other_clock(event: &CalendarEvent, item: &CalendarOccurrence) -> O
     if event.uid != item.uid || event.calendar != item.calendar || item.all_day {
         return None;
     }
-    let changed = event.overrides.iter().find(|change| {
-        let id = &change.recurrence_id;
-        if id.all_day {
-            id.seconds == item.instance
-        } else {
-            editor::instant(id) == Some(item.instance)
-        }
-    });
+    let changed = editor::occurrence_override(event, item);
     let moved = changed.and_then(|change| change.start.as_ref());
     let from = moved.unwrap_or(&event.start);
     // With only a new start, the series supplies elapsed duration. Its
