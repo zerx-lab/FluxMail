@@ -105,6 +105,7 @@ impl Place {
 pub(crate) struct Status {
     pub controls: Controls,
     pub selected: Memo<usize>,
+    pub single_message: Memo<bool>,
     pub all: Memo<bool>,
     /// What a batch would save is not settled yet.
     pub unready: Memo<bool>,
@@ -139,6 +140,9 @@ pub(crate) enum Action {
     SaveSelected,
     CancelSave,
     SendSelected,
+    CompareSelected,
+    TrackExpense,
+    TrackTask,
     RetainSelected,
     ReleaseSelected,
     ClearHistory,

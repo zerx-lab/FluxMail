@@ -535,3 +535,62 @@ fn phone_back_exits_selection_and_compose_with_selection_starts_without_recipien
     app.wait_for_gone(PICKER, GONE).unwrap();
     app.wait_for(CHART).unwrap();
 }
+
+#[test]
+fn comparison_only_deselects_the_extra_copy_confirmed_by_the_person() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[
+            ("invoice.txt", "Paid total: 10"),
+            ("receipt.txt", "Paid total: 10"),
+            ("invoice.txt", "Paid total: 20"),
+        ],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("receipt.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    let compare = |app: &mut Headless| {
+        click(app, "role:button[Organize selected files]");
+        click(app, "role:menuitem[Compare file contents]");
+        app.wait_for("id:attachment-comparison").unwrap();
+        app.wait_for("Distinct contents · Stays selected").unwrap();
+    };
+    compare(&mut app);
+    app.press_key("escape").unwrap();
+    app.wait_for("3 selected").unwrap();
+    compare(&mut app);
+    click(&mut app, "role:button[/^receipt.txt · /]");
+    click(&mut app, "role:button[Select one per group]");
+    app.wait_for("2 selected").unwrap();
+    click(&mut app, "id:attachment-clear-selection");
+    app.wait_for("receipt.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    app.wait_for("3 selected").unwrap();
+}
+
+#[test]
+fn a_receipt_is_recorded_directly_from_a_selected_attachment() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("train.txt", "Rail")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    click(&mut app, FIRST);
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Record expense…]");
+    app.wait_for("role:button[Save record]").unwrap();
+    app.type_text("label:Note", "Team trip").unwrap();
+    click(&mut app, "role:button[Save record]");
+    app.wait_for_gone("role:button[Save record]", GONE).unwrap();
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Record expense…]");
+    app.wait_for("Team trip").unwrap();
+}

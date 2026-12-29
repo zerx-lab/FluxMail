@@ -14,8 +14,8 @@ use crate::ui::button::column_button;
 use crate::ui::tokens::control_height;
 use crate::ui::tooltip::tip;
 use crate::ui::{
-    ButtonSize, GUTTER, Icon, IconSize, Variant, cross_fade, icon, progress_bar, sized_button,
-    sized_icon_label_button,
+    ButtonSize, GUTTER, Icon, IconSize, Variant, cross_fade, icon, menu_item, menu_trigger,
+    progress_bar, sized_button, sized_icon_label_button, trailing_menu,
 };
 
 fn sort_column(filters: Signal<Filters>, by_size: bool) -> ButtonElement {
@@ -146,6 +146,47 @@ fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View 
                     })
             })
         }))
+        .child(when(
+            move || selected.get() > 1 || (!controls.picker && status.single_message.get()),
+            move || {
+                trailing_menu(menu_trigger(
+                    ButtonSize::Sm,
+                    Icon::More,
+                    tr("attachments.organize"),
+                ))
+                .child(when(
+                    move || selected.get() > 1,
+                    move || {
+                        menu_item(Some(Icon::Layers), tr("attachments.compare"), move || {
+                            act(Action::CompareSelected)
+                        })
+                        .disabled(busy)
+                    },
+                ))
+                .child(when(
+                    move || !controls.picker && status.single_message.get(),
+                    move || {
+                        view()
+                            .child(
+                                menu_item(
+                                    Some(Icon::CheckCircle),
+                                    tr("organizer.task.edit"),
+                                    move || act(Action::TrackTask),
+                                )
+                                .disabled(busy),
+                            )
+                            .child(
+                                menu_item(
+                                    Some(Icon::FileText),
+                                    tr("organizer.expense.edit"),
+                                    move || act(Action::TrackExpense),
+                                )
+                                .disabled(busy),
+                            )
+                    },
+                ))
+            },
+        ))
         .child((is_desktop() && !controls.picker).then(|| {
             sized_icon_label_button(
                 Variant::Outline,

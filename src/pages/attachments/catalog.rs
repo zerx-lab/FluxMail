@@ -9,7 +9,7 @@ use super::{
 use crate::store::Store;
 use fluxmail_proto::{
     AccountId, Attachment, AttachmentFilter, AttachmentResults, Command, FailureKind, MessageId,
-    Query, Response,
+    MessageSummary, Query, Response,
 };
 
 pub(super) const PAGE: u32 = 50;
@@ -221,6 +221,15 @@ impl Center {
     /// selection as it is now and needs nothing of the page after that, so
     /// the page may close. `None` if the files could not be looked up.
     pub(super) fn gather(self) -> impl Future<Output = Option<Gathered>> + 'static {
+        let gathered = self.gather_with_messages(false);
+        async move { gathered.await.map(|(files, _)| files) }
+    }
+
+    pub(super) fn gather_with_messages(
+        self,
+        include_messages: bool,
+    ) -> impl Future<Output = Option<(Gathered, HashMap<MessageId, MessageSummary>)>> + 'static
+    {
         let (question, wanted, expanded) = self.display.with_untracked(|d| {
             (
                 d.question.clone(),
@@ -233,6 +242,7 @@ impl Center {
             let (_, filter) = question?;
             'pass: for _ in 0..PASSES {
                 let mut left = wanted.clone();
+                let mut messages = HashMap::new();
                 let mut files = Vec::with_capacity(wanted.count);
                 let mut offset = 0;
                 let mut revision = None;
@@ -246,6 +256,9 @@ impl Center {
                         let id = hit.group.message.id;
                         if left.parts(id, hit.generation).is_none() {
                             continue;
+                        }
+                        if include_messages {
+                            messages.insert(id, hit.group.message);
                         }
                         // A local-only or recent result can lose one sibling
                         // without losing the message or changing its source.
@@ -261,12 +274,12 @@ impl Center {
                         }
                     }
                     if left.count == 0 {
-                        return Some((files, 0));
+                        return Some(((files, 0), messages));
                     }
                     let Some(next) = hits.next else {
                         let missing = left.count;
                         gone.try_set(Some((current, left)));
-                        return Some((files, missing));
+                        return Some(((files, missing), messages));
                     };
                     offset = next;
                 }

@@ -46,6 +46,16 @@ impl AttachmentSaves {
 }
 
 impl Store {
+    pub(crate) async fn compare_attachments(
+        self,
+        files: Vec<fluxmail_proto::AttachmentRef>,
+    ) -> Result<fluxmail_proto::AttachmentComparison, super::Message> {
+        match self.request(Query::CompareAttachments { files }).await? {
+            Response::CompareAttachments(report) => Ok(report),
+            _ => Err(super::Message::MailOperation),
+        }
+    }
+
     /// The accounts whose server refused the sign-in (untracked). The engine
     /// waits for new credentials there, and asking for anything else would
     /// send it the refused ones once more.

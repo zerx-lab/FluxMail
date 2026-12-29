@@ -191,7 +191,7 @@ pub(super) struct Selected {
 
 type Parts = HashMap<PartId, Selected>;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Selection {
     parts: HashMap<MessageId, (u64, Parts)>,
     pub count: usize,
@@ -201,6 +201,13 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub(super) fn one_message(&self) -> Option<MessageId> {
+        if self.parts.len() != 1 {
+            return None;
+        }
+        self.parts.keys().next().copied()
+    }
+
     pub fn parts(&self, id: MessageId, generation: u64) -> Option<&Parts> {
         let (selected, parts) = self.parts.get(&id)?;
         (*selected == generation).then_some(parts)

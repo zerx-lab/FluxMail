@@ -1,6 +1,7 @@
 //! A file-oriented view of mail. Pagination is by source message so a group
 //! cannot be split at a page boundary, even when a search matches one file.
 mod catalog;
+mod compare;
 mod model;
 mod retention;
 
@@ -19,6 +20,7 @@ use crate::{
     extensions::{self, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{AddStep, Nav, Tab, ensure_nav},
+    pages::records::{Kind as RecordKind, Records},
     store::{Store, use_store},
     ui::{
         self,
@@ -114,6 +116,7 @@ enum Pending {
 #[derive(Clone, Copy)]
 struct Center {
     store: Store,
+    owner: Owner,
     nav: Nav,
     display: Signal<Display>,
     filters: Signal<Filters>,
@@ -124,6 +127,8 @@ struct Center {
     request: Signal<(u64, bool)>,
     pending: Signal<Option<Pending>>,
     select_failed: Signal<bool>,
+    comparing: Signal<bool>,
+    records: Records,
     /// Selected files a save did not find any more, as of a revision.
     gone: Signal<Option<(u64, Selection)>>,
     actions: AttachmentActions,
@@ -221,6 +226,35 @@ impl Center {
                 }
             }
             Action::Original(id) => self.nav.open_attachment_message(id),
+            Action::CompareSelected => self.comparing.set(true),
+            Action::TrackExpense | Action::TrackTask => {
+                let kind = if matches!(action, Action::TrackExpense) {
+                    RecordKind::Expense
+                } else {
+                    RecordKind::Task
+                };
+                if let Some(id) = self
+                    .display
+                    .with_untracked(|d| d.choices.selection.one_message())
+                {
+                    let owner = self.owner;
+                    self.store.run_operation(async move {
+                        let result = self.store.message_summary(id).await;
+                        if !owner.is_live()
+                            || self
+                                .display
+                                .with_untracked(|d| d.choices.selection.one_message())
+                                != Some(id)
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(message) => self.records.open(kind, &message),
+                            Err(error) => self.store.report("notifications.attachment", error),
+                        }
+                    });
+                }
+            }
             Action::Preview(id, part) => self.preview(id, part),
             Action::Select(id, part) => {
                 self.pending.set(None);
@@ -359,6 +393,7 @@ fn center(
     let search = element_ref();
     let cursor = Cursor::new(search);
     let center = Center {
+        owner: Owner::current(),
         store,
         nav,
         display,
@@ -375,6 +410,8 @@ fn center(
         request: signal((0, false)),
         pending: signal(None),
         select_failed: signal(false),
+        comparing: signal(false),
+        records: Records::ensure(),
         gone: signal_with(None, SignalEquals::Never),
         opened: stored(None),
     };
@@ -399,6 +436,7 @@ fn center(
     let active = computed(move || {
         visible()
             && !advanced_open.get()
+            && !center.comparing.get()
             && !actions.previewing()
             && !center.transfer.busy()
             && !center.retention.busy()
@@ -479,6 +517,7 @@ fn center(
             typed.replace(text);
             if changed {
                 prior.replace(question.clone());
+                center.comparing.set(false);
                 center.pending.set(None);
                 center.select_failed.set(false);
                 center.depth.replace(PAGE);
@@ -631,6 +670,9 @@ fn center(
     let status = Status {
         controls,
         selected: computed(move || display.with(|d| d.choices.selection.count)),
+        single_message: computed(move || {
+            display.with(|d| d.choices.selection.one_message().is_some())
+        }),
         all: computed(move || display.with(Display::all)),
         unready,
         busy: computed(move || operating.get() || unready.get()),
@@ -756,6 +798,10 @@ fn center(
             move || results.loading() || stale.get() || results.with_error(|e| e.is_some()),
             cursor,
             act,
+        ))
+        .child(when(
+            move || center.comparing.get(),
+            move || compare::dialog(center),
         ))
         .child(center.transfer.modal())
         .child(center.retention.modal())
