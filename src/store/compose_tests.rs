@@ -109,6 +109,7 @@ struct Scripted {
     outbox: RefCell<Vec<OutboxItem>>,
     /// The drafts in the mailbox.
     drafts: RefCell<BTreeSet<i64>>,
+    fail_next_draft_lookup: Cell<bool>,
     next_draft: Cell<i64>,
     /// What the save on its way is to replace.
     replaces: Cell<Option<MessageId>>,
@@ -128,6 +129,7 @@ impl Scripted {
             told,
             outbox: RefCell::default(),
             drafts: RefCell::default(),
+            fail_next_draft_lookup: Cell::new(false),
             next_draft: Cell::new(7),
             replaces: Cell::new(None),
             refuses: Cell::new(case.refuses_first),
@@ -270,6 +272,11 @@ impl Backend for Scripted {
                     signature: None,
                 });
                 Response::MessageBody(body)
+            }
+            Query::MessageSummary { id }
+                if id != ORIGINAL && self.fail_next_draft_lookup.take() =>
+            {
+                return Box::pin(ready(unavailable()));
             }
             Query::MessageSummary { id }
                 if id == ORIGINAL || self.drafts.borrow().contains(&id.get()) =>
@@ -502,6 +509,10 @@ fn composer(case: Case) -> impl IntoElement {
     }
     ui::appearance::apply(prefs);
 
+    let lookup = Rc::clone(&engine);
+    on_host_event("draft-unavailable", move |_| {
+        lookup.fail_next_draft_lookup.set(true)
+    });
     let landing = Rc::clone(&engine);
     on_host_event("draft-lands", move |_| {
         let saved = landing.land();
@@ -942,6 +953,25 @@ fn DraftLands() -> impl IntoElement {
         encrypted: false,
         ..CASE
     })
+}
+
+#[test]
+fn a_failed_lookup_does_not_send_without_the_original_draft_id() {
+    let mut app = start(Root::of::<DraftLands>());
+    app.press(SAVE).unwrap();
+    app.wait_for("Told: save plain").unwrap();
+    app.wait_until("save accepted", LONG, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    host_event(&mut app, "draft-unavailable");
+    app.press(SEND).unwrap();
+    app.wait_for("Couldn’t queue the message for sending")
+        .unwrap();
+    assert!(app.shows("Told: save plain"));
+    app.press(SEND).unwrap();
+    app.wait_for("Told: save plain, send plain replacing 7")
+        .unwrap();
 }
 
 #[test]

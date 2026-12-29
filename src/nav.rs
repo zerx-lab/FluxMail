@@ -1333,11 +1333,48 @@ impl Nav {
         self.open_compose_as(next_compose_id(), request);
     }
 
+    /// Returns to a message being written without replacing the writer's
+    /// unsaved work with an older copy from the mailbox or outbox.
+    pub(crate) fn focus_composer(self, matches: impl Fn(ComposeId) -> bool) -> bool {
+        if is_desktop() {
+            let id = self
+                .compose_tabs
+                .with_untracked(|tabs| tabs.keys().copied().find(|id| matches(ComposeId(*id))));
+            let Some(id) = id else { return false };
+            self.activate(Tab::Compose(id));
+            return true;
+        }
+        let Some(at) = self
+            .mobile_compose
+            .with_untracked(|stack| stack.iter().rposition(|entry| matches(ComposeId(entry.id))))
+        else {
+            return false;
+        };
+        batch(|| {
+            self.dismiss_standalone_pages();
+            self.release_composer();
+            self.mobile_compose.update(|stack| {
+                if at + 1 < stack.len() {
+                    let composer = stack.remove(at);
+                    // An import or send finishes on top, just as when a new
+                    // composer opens while it is running.
+                    if stack.last().is_some_and(|top| top.busy || top.importing) {
+                        stack.insert(stack.len().saturating_sub(1), composer);
+                    } else {
+                        stack.push(composer);
+                    }
+                }
+            });
+        });
+        true
+    }
+
     /// As [`Self::open_compose`], for a session whose id the caller needs.
     pub(crate) fn open_compose_as(self, compose: ComposeId, request: ComposeRequest) {
         let id = compose.0;
         let place = self.compose_place();
-        let dirty = matches!(request, ComposeRequest::WithAttachments { .. });
+        let dirty = matches!(request, ComposeRequest::WithAttachments { .. })
+            || matches!(&request, ComposeRequest::Edit(edited) if edited.unsaved);
         if !is_desktop() {
             batch(|| {
                 self.dismiss_standalone_pages();
@@ -2180,6 +2217,12 @@ mod tests {
                     0,
                     || {
                         let nav = ensure_nav();
+                        on_host_event("resume-first-draft", move |_| {
+                            let first = nav.mobile_compose.with_untracked(|stack| {
+                                stack.first().map(|entry| ComposeId(entry.id))
+                            });
+                            nav.focus_composer(|compose| Some(compose) == first);
+                        });
                         nsh_base::button()
                             .child(text("Write another"))
                             .on_press(move || {
@@ -2208,7 +2251,7 @@ mod tests {
             return Err("The new message did not start empty".into());
         }
 
-        app.press("role:button[Switch]")?;
+        app.send_host_event("resume-first-draft", nsh_core::JsonValue::Null)?;
         app.wait_for(ONE_WAITING)?;
         if app.screen().input_text(SUBJECT)? != Some("First draft") {
             return Err("The waiting message lost its subject".into());

@@ -203,7 +203,7 @@ impl Store {
         let replaces = match saved {
             Some(id) => self
                 .draft_account(id)
-                .await
+                .await?
                 .filter(|account| *account == draft.account)
                 .map(|_| id),
             None => None,
@@ -223,7 +223,11 @@ impl Store {
                 server_hold,
             },
         })
-        .await?;
+        .await
+        .map_err(|error| match error {
+            Message::Conflict if replaces.is_some() => Message::Label("compose.edit.busy"),
+            other => other,
+        })?;
         if submission != Submission::SaveDraft {
             let left = self.session_drafts.with(|drafts| {
                 let draft = drafts.entry(compose).or_default();
@@ -255,6 +259,7 @@ impl Store {
                 (DraftSource::Outbox(_), Message::Conflict) => TOO_LATE,
                 (DraftSource::Outbox(id), error) => self.outbox_refused(id, error),
                 (DraftSource::Message(_), Message::NotFound) => Message::Label("compose.edit.gone"),
+                (DraftSource::Message(_), Message::Conflict) => Message::Label("compose.edit.busy"),
                 (DraftSource::Message(_), error) => error,
             }),
         }
@@ -264,6 +269,14 @@ impl Store {
     pub(crate) fn adopt_draft(self, compose: ComposeId, draft: Option<MessageId>) {
         self.session_drafts
             .with(|drafts| drafts.entry(compose).or_default().saved = draft);
+    }
+
+    pub(crate) fn edits_draft(self, compose: ComposeId, id: MessageId) -> bool {
+        self.session_drafts.with(|drafts| {
+            drafts
+                .get(&compose)
+                .is_some_and(|draft| !draft.sent && draft.saved == Some(id))
+        })
     }
 
     /// Lets `next` go on with the draft that `sent`, taken back, had saved.
@@ -459,21 +472,32 @@ impl Store {
 
     /// The account that holds `id`, while it is still a draft: one moved
     /// elsewhere is no longer the composer's to remove.
-    async fn draft_account(self, id: MessageId) -> Option<AccountId> {
-        let summary = self.message_summary(id).await.ok()?;
+    async fn draft_account(self, id: MessageId) -> Result<Option<AccountId>, Message> {
+        // Losing contact with storage is not evidence that the original is
+        // gone. Sending without its ID would bypass the duplicate check.
+        let summary = match self.message_summary(id).await {
+            Ok(summary) => summary,
+            Err(Message::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let draft = summary.flags.draft
             || self.mailboxes.with_untracked(|mailboxes| {
                 mailboxes.iter().any(|mailbox| {
                     mailbox.id == summary.mailbox && mailbox.role == MailboxRole::Drafts
                 })
             });
-        draft.then_some(summary.account)
+        Ok(draft.then_some(summary.account))
     }
 
     fn discard_draft(self, id: MessageId) {
         self.run_operation(async move {
-            if self.draft_account(id).await.is_none() {
-                return;
+            match self.draft_account(id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return,
+                Err(error) => {
+                    self.report("notifications.draft_left", error);
+                    return;
+                }
             }
             if let Err(error) = self.delete_message(id, true).await {
                 self.report("notifications.draft_left", error);

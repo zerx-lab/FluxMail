@@ -2688,6 +2688,7 @@
   "compose.edit.title": "编辑邮件",
   "compose.edit.failed": "无法打开草稿",
   "compose.edit.gone": "此草稿已不存在。",
+  "compose.edit.busy": "此草稿有待处理的更改。请在发件箱查看是否有更新的副本，或等更改完成后再试。",
   "compose.edit.format": "草稿含有编辑器无法显示的表格或图片，因此没有打开。",
   "compose.undo.sent": "正在发送邮件",
   "compose.undo.failed": "无法撤销发送",

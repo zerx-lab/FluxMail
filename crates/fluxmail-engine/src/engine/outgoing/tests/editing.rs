@@ -309,6 +309,67 @@ In-Reply-To: <original@example.org>\r\nReferences: <older@example.org> <original
 }
 
 #[test]
+fn a_queued_or_returned_replacement_keeps_the_same_draft_from_being_sent_twice() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let saved = save(&engine, &events, draft(account), None);
+    let mut newer = draft(account);
+    newer.subject = "Revised plans".to_owned();
+    engine
+        .execute(Command::SendWithUndo {
+            draft: newer,
+            replaces: Some(saved),
+            seconds: 60,
+        })
+        .unwrap();
+    let queued = outbox(&engine).first().unwrap().id;
+    let mut other = draft(account);
+    other.compose = ComposeId(734);
+    for returned in [false, true] {
+        if returned {
+            fixture
+                .storage
+                .clone()
+                .set_outbox_progress(
+                    queued,
+                    Some(&OutboxState::Returned),
+                    Some(&OutboxPhase::Ready),
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            edit(&engine, DraftSource::Message(saved)),
+            Err(Error::MessageBusy(id)) if id == saved
+        ));
+        for command in [
+            Command::SendMessage {
+                draft: other.clone(),
+                replaces: Some(saved),
+            },
+            Command::SaveDraft {
+                draft: other.clone(),
+                replaces: Some(saved),
+            },
+        ] {
+            assert!(matches!(
+                engine.execute(command),
+                Err(Error::MessageBusy(id)) if id == saved
+            ));
+        }
+        assert_eq!(outbox(&engine).len(), 1);
+        let replacement = edit(&engine, DraftSource::Outbox(queued)).unwrap();
+        assert_eq!(replacement.draft.subject, "Revised plans");
+        assert_eq!(replacement.replaces, Some(saved));
+    }
+    engine
+        .execute(Command::TakeBackOutgoing { id: queued })
+        .unwrap();
+    assert!(edit(&engine, DraftSource::Message(saved)).is_ok());
+    assert!(outbox(&engine).is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn a_waiting_message_is_edited_with_the_recipients_it_hides() {
     let (fixture, account, smtp) = setup();
     smtp.0

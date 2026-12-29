@@ -16,7 +16,9 @@ use fluxmail_proto::{
 
 use super::Engine;
 use super::keys;
-use super::outgoing::{check_editable, check_replacement, html_signature, text_signature};
+use super::outgoing::{
+    check_available_draft, check_editable, check_replacement, html_signature, text_signature,
+};
 use crate::compose::quote::{split_html, split_text, unsigned};
 use crate::compose::{self, Delivery, HIDDEN_SUBJECT};
 use crate::{CryptoError, Error, OutboxEntry, Storage, parse};
@@ -220,7 +222,7 @@ impl Engine {
                         .message_location(id)?
                         .ok_or(Error::MessageNotFound(id))?
                         .account;
-                    check_replacement(&*storage, account, Some(id))?;
+                    check_available_draft(&*storage, account, Some(id))?;
                     account
                 };
                 Ok(Written {

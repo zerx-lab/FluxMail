@@ -992,7 +992,6 @@ async fn prepare_request(
             } else {
                 senders.sort_by_key(|sender| Some(sender.identity) != edited.draft.identity);
             }
-            store.adopt_draft(compose, edited.replaces);
             return Ok(Prepared {
                 senders,
                 quote: Some(Rc::clone(&edited.draft)),

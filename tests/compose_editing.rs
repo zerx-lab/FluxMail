@@ -125,6 +125,72 @@ fn send_with_everything(app: &mut Headless, dir: &Path) {
 }
 
 #[test]
+fn reopening_a_draft_returns_to_the_original_editor_with_unsaved_changes() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    app.press("role:tab[Drafts]").unwrap();
+    app.wait_for("Plans").unwrap();
+    app.press("Plans").unwrap();
+    let edit = "role:button[Edit draft]";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.clear(SUBJECT).unwrap();
+    app.type_text(SUBJECT, "Revised plans").unwrap();
+    app.wait_for("role:tab[Revised plans]").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Revised plans")
+    );
+    assert!(!app.screen().matches("role:tab[Plans]").unwrap());
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let entries = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.first().unwrap().item.subject, "Revised plans");
+}
+
+#[test]
+fn editing_a_waiting_draft_save_returns_to_the_open_editor_and_keeps_its_later_text() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.type_text(TO, "grace@example.org,").unwrap();
+    app.type_text(SUBJECT, "First plan").unwrap();
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    app.clear(SUBJECT).unwrap();
+    app.type_text(SUBJECT, "Newer plan").unwrap();
+    app.wait_for("role:tab[Newer plan]").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.press("role:button[Outbox]").unwrap();
+    app.wait_for("role:button[Edit]").unwrap();
+    app.press("role:button[Edit]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Newer plan")
+    );
+    let waiting = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting.first().unwrap().item.kind, OutboxKind::SaveDraft);
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let queued = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(queued.len(), 1);
+    let entry = queued.first().unwrap();
+    assert_eq!(entry.item.kind, OutboxKind::Send);
+    assert_eq!(entry.item.subject, "Newer plan");
+}
+
+#[test]
 fn a_saved_draft_is_edited_and_sent_in_its_place() {
     let dir = tempdir().unwrap();
     seed(dir.path());

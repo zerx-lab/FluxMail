@@ -565,7 +565,7 @@ impl Engine {
         let (identity, reply, can_reuse) = {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
-            check_replacement(&*storage, draft.account, replaces)?;
+            check_available_draft(&*storage, draft.account, replaces)?;
             if sending {
                 check_delivery_options(&account, &draft, known)?;
             }
@@ -1404,7 +1404,9 @@ fn store_copies(
     }
     let mut storage = shared.lock()?;
     configured(&*storage, account)?;
-    check_replacement(&*storage, account, new.replaces)?;
+    // Another editor may have queued a replacement while this one encoded
+    // attachments. Check again under the lock that covers insertion.
+    check_available_draft(&*storage, account, new.replaces)?;
     if let Some(id) = new.receipt_for
         && !receipt_pending(&*storage, id)?
     {
@@ -1609,6 +1611,27 @@ fn identity_fields(mut fields: IdentityFields) -> Result<IdentityFields, Error> 
     Ok(fields)
 }
 
+/// The mailbox copy stays in place until its replacement succeeds. Sending
+/// or editing that older copy in the meantime would create a second queue
+/// entry. A returned send still owns its draft until taken back or deleted.
+pub(super) fn check_available_draft(
+    storage: &dyn Storage,
+    account: AccountId,
+    replaces: Option<MessageId>,
+) -> Result<(), Error> {
+    check_replacement(storage, account, replaces)?;
+    if let Some(id) = replaces
+        && storage
+            .outbox(Some(account))?
+            .iter()
+            .any(|entry| entry.replaces == Some(id))
+    {
+        return Err(Error::MessageBusy(id));
+    }
+    Ok(())
+}
+
+/// The replacement itself may still be taken back for editing.
 pub(super) fn check_replacement(
     storage: &dyn Storage,
     account: AccountId,

@@ -2541,6 +2541,7 @@
   "compose.edit.title": "Edit message",
   "compose.edit.failed": "Couldn’t open the draft",
   "compose.edit.gone": "This draft no longer exists.",
+  "compose.edit.busy": "A change to this draft is pending. Check the outbox for a newer copy or wait for the change to finish.",
   "compose.edit.format": "It has tables or images that the editor can’t show, so it wasn’t opened.",
   "compose.undo.sent": "Sending message",
   "compose.undo.failed": "Couldn’t undo sending",
