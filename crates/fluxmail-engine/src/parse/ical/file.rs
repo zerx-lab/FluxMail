@@ -1,8 +1,10 @@
 //! Bulk files use the invitation parser's time-zone resolver, but process
 //! each UID independently. An .ics file cannot issue an iTIP instruction.
 
-use super::{Component, MAX_EXCEPTIONS, Zones, components, duration, read_event};
-use fluxmail_proto::{EventReminder, EventZone, Invitation, InvitationMethod, MAX_CALENDAR_BYTES};
+use super::{Component, Line, MAX_EXCEPTIONS, Zones, components, duration, read_event};
+use fluxmail_proto::{
+    EventReminder, EventTime, EventZone, Invitation, InvitationMethod, MAX_CALENDAR_BYTES,
+};
 use std::collections::BTreeMap;
 
 type AlarmList = Option<Vec<EventReminder>>;
@@ -43,12 +45,17 @@ fn alarms(event: &Component) -> AlarmList {
     (!kept.is_empty() || event.line("X-FLUXMAIL-NO-ALARMS").is_some()).then_some(kept)
 }
 
+fn zone_resolved(line: &Line, at: &EventTime) -> bool {
+    line.param("TZID").is_none() || at.all_day || at.zone != EventZone::Floating
+}
+
 /// Avoid quietly converting an unknown named zone to a floating event, or
 /// importing part of a recurrence as if that were the entire series.
 fn read(event: &Component, zones: &Zones) -> Option<Invitation> {
     let read = read_event(event, InvitationMethod::Publish, zones)?;
     if event.line("RDATE").is_some()
         || event.line("EXRULE").is_some()
+        || (event.line("RRULE").is_some() && read.recurrence.is_none())
         || event
             .lines
             .iter()
@@ -59,26 +66,28 @@ fn read(event: &Component, zones: &Zones) -> Option<Invitation> {
             .line("RECURRENCE-ID")
             .is_some_and(|line| line.param("RANGE").is_some())
         || (event.line("DURATION").is_some() && read.end.is_none())
-        || read.exdates.len()
-            != event
-                .lines
-                .iter()
-                .filter(|l| l.name == "EXDATE")
-                .map(|l| l.value.split(',').count())
-                .sum::<usize>()
     {
         return None;
+    }
+    // read_event flattens EXDATE lines and skips invalid values. Check every
+    // value against its own line's TZID, including comma-separated lists.
+    let mut exclusions = read.exdates.iter();
+    for line in event.lines.iter().filter(|line| line.name == "EXDATE") {
+        for _ in line.value.split(',') {
+            if !zone_resolved(line, exclusions.next()?) {
+                return None;
+            }
+        }
     }
     for (name, parsed) in [
         ("DTSTART", read.start.as_ref()),
         ("DTEND", read.end.as_ref()),
         ("RECURRENCE-ID", read.recurrence_id.as_ref()),
     ] {
-        if let Some(line) = event.line(name) {
-            let at = parsed?;
-            if line.param("TZID").is_some() && !at.all_day && at.zone == EventZone::Floating {
-                return None;
-            }
+        if let Some(line) = event.line(name)
+            && !zone_resolved(line, parsed?)
+        {
+            return None;
         }
     }
     Some(read)

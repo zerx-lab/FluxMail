@@ -29,10 +29,9 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
         || summary.chars().count() > MAX_NAME_CHARS
         || status == EventStatus::Cancelled
         || !valid_range(&start, &end)
-        || base
-            .recurrence
-            .as_ref()
-            .is_some_and(|rule| rule.chars().any(char::is_control) || !recurrence::valid_rule(rule))
+        || base.recurrence.as_ref().is_some_and(|rule| {
+            rule.chars().any(char::is_control) || !recurrence::valid_file_rule(rule)
+        })
         || (base.recurrence.is_none() && (!base.exdates.is_empty() || !changes.is_empty()))
         || base
             .exdates

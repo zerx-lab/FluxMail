@@ -77,6 +77,45 @@ fn preview_is_read_only_and_a_stale_confirmation_cannot_duplicate_a_series() {
 }
 
 #[test]
+fn import_skips_unreadable_series_without_changing_the_other_meetings() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let source = file(
+        "BEGIN:VEVENT\nUID:invalid-hour\nDTSTART:20260301T090000Z\nSUMMARY:Bad end\n\
+        RRULE:FREQ=DAILY;UNTIL=20260331T250000Z\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:twice\nDTSTART:20260301T090000Z\nSUMMARY:Twice a day\n\
+        RRULE:FREQ=DAILY;BYHOUR=9,15;COUNT=6\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:unknown-zone\nDTSTART;TZID=America/New_York:20260301T090000\nSUMMARY:Trip\n\
+        RRULE:FREQ=WEEKLY;COUNT=5\nEXDATE;TZID=America/New_York:20260308T090000\n\
+        EXDATE;TZID=Outer/Space:20260315T090000,20260322T090000\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:bad-date\nDTSTART:20260301T090000Z\nSUMMARY:Bad exception\n\
+        RRULE:FREQ=DAILY;COUNT=5\nEXDATE:20260302T090000Z,invalid\nEND:VEVENT\n\
+        BEGIN:VEVENT\nUID:valid\nDTSTART;TZID=America/New_York:20260301T090000\nSUMMARY:Review\n\
+        RRULE:FREQ=WEEKLY;COUNT=5\nEXDATE;TZID=America/New_York:20260308T090000,20260315T090000\n\
+        EXDATE:20260322T130000Z\nEND:VEVENT",
+    );
+    let expected = preview(&engine, calendar, &source);
+    assert_eq!(
+        expected,
+        CalendarImport {
+            add: 1,
+            skipped: 4,
+            duplicates: 0,
+        }
+    );
+    engine
+        .calendar_import(calendar, &source.0, Some(expected))
+        .unwrap();
+    let events = occurrences(&engine, 1_767_225_600, 1_798_761_600);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event.uid == "valid"));
+    assert_eq!(
+        events.last().unwrap().start - events.first().unwrap().start,
+        28 * 86_400 - 3_600
+    );
+}
+
+#[test]
 fn file_round_trip_keeps_wall_times_exclusions_exceptions_and_local_reminders() {
     let (_fx, engine) = engine();
     let calendar = local_calendar(&engine);

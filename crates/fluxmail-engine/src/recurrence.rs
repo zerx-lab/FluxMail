@@ -105,7 +105,7 @@ fn add_numbers<T: FromStr + Ord + Copy>(
 fn parse_until(text: &str) -> Option<Until> {
     let text = text.trim();
     let date = |text: &str| -> Option<Date> {
-        if text.len() != 8 {
+        if text.len() != 8 || !text.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         let year: i16 = text.get(0..4)?.parse().ok()?;
@@ -122,13 +122,13 @@ fn parse_until(text: &str) -> Option<Until> {
         Some(clock) => (clock, true),
         None => (time_part, false),
     };
-    if clock.len() != 6 {
+    if clock.len() != 6 || !clock.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let hour: i8 = clock.get(0..2)?.parse().ok()?;
     let minute: i8 = clock.get(2..4)?.parse().ok()?;
     let second: i8 = clock.get(4..6)?.parse().ok()?;
-    let at = date.at(hour, minute, second, 0);
+    let at = DateTime::from_parts(date, Time::new(hour, minute, second, 0).ok()?);
     Some(if utc {
         TimeZone::UTC
             .to_timestamp(at)
@@ -225,6 +225,37 @@ fn parse_rule(text: &str) -> Option<Rule> {
 /// Whether `text` is an `RRULE` value this engine expands.
 pub(crate) fn valid_rule(text: &str) -> bool {
     parse_rule(text).is_some()
+}
+
+/// Unlike an invitation received in mail, a local file is a transfer. Do not
+/// report a series as imported if expanding it would silently drop a condition.
+pub(crate) fn valid_file_rule(text: &str) -> bool {
+    let mut seen = HashSet::new();
+    for part in text.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            return false;
+        };
+        let key = key.trim().to_ascii_uppercase();
+        if value.split(',').any(|item| item.trim().is_empty()) {
+            return false;
+        }
+        match key.as_str() {
+            "FREQ" | "INTERVAL" | "COUNT" | "UNTIL" | "BYDAY" | "BYMONTHDAY" | "BYMONTH"
+            | "BYSETPOS" => {}
+            "WKST" if parse_weekday(value.trim()).is_some() => {}
+            _ => return false,
+        }
+        if !seen.insert(key) {
+            return false;
+        }
+    }
+    let Some(rule) = parse_rule(text) else {
+        return false;
+    };
+    if rule.count == Some(0) || (rule.count.is_some() && rule.until.is_some()) {
+        return false;
+    }
+    matches!(rule.freq, Freq::Monthly | Freq::Yearly) || rule.byday.iter().all(|(n, _)| n.is_none())
 }
 
 /// The zone `time` is read in: its own, UTC, or `reader` for a floating or
@@ -453,7 +484,7 @@ fn period_dates(rule: &Rule, start: Date, step: i64) -> Vec<Date> {
             if !rule.byday.is_empty() && !byday_plain_matches(rule, date) {
                 return Vec::new();
             }
-            vec![date]
+            apply_setpos(rule, vec![date])
         }
         Freq::Weekly => {
             let start_offset = weekday_code(start.weekday());
@@ -485,7 +516,7 @@ fn period_dates(rule: &Rule, start: Date, step: i64) -> Vec<Date> {
                 }
                 dates.push(date);
             }
-            dates
+            apply_setpos(rule, dates)
         }
         Freq::Monthly => {
             let Some((year, month)) = add_months(start.year(), start.month(), step * rule.interval)
@@ -510,8 +541,12 @@ fn period_dates(rule: &Rule, start: Date, step: i64) -> Vec<Date> {
             };
             // A yearly rule with BYDAY and no BYMONTH counts its ordinals
             // over the whole year (`20MO` is the 20th Monday of the year).
-            if rule.bymonth.is_empty() && rule.bymonthday.is_empty() && !rule.byday.is_empty() {
-                return apply_setpos(rule, year_byday_dates(rule, year));
+            if rule.bymonth.is_empty() && !rule.byday.is_empty() {
+                let mut dates = year_byday_dates(rule, year);
+                if !rule.bymonthday.is_empty() {
+                    dates.retain(|date| monthday_matches(rule, *date));
+                }
+                return apply_setpos(rule, dates);
             }
             let months: Vec<i8> = if !rule.bymonth.is_empty() {
                 rule.bymonth.clone()
@@ -1053,6 +1088,51 @@ mod tests {
         let moved = &occurrences[1];
         assert_eq!(moved.start, start + 2 * 86_400 + 7200);
         assert_eq!(moved.instance, start + 2 * 86_400);
+    }
+
+    #[test]
+    fn file_rules_require_a_complete_schedule_but_keep_existing_invitation_handling() {
+        for clock in ["240000", "006000", "000061", "0-0000"] {
+            assert!(!valid_rule(&format!("FREQ=DAILY;UNTIL=20260331T{clock}Z")));
+        }
+        assert!(valid_rule("FREQ=DAILY;BYHOUR=9,15"));
+        for rule in [
+            "FREQ=DAILY;BYHOUR=9,15",
+            "FREQ=DAILY;BYMINUTE=0,30",
+            "FREQ=YEARLY;BYYEARDAY=20",
+            "FREQ=WEEKLY;BYDAY=2FR",
+            "FREQ=WEEKLY;BYDAY=MO,,WE",
+            "FREQ=WEEKLY;WKST=XX",
+            "FREQ=WEEKLY;COUNT=1;COUNT=2",
+            "FREQ=WEEKLY;COUNT=0",
+            "FREQ=WEEKLY;COUNT=3;UNTIL=20260331",
+            "FREQ=WEEKLY;BYDAY",
+        ] {
+            assert!(!valid_file_rule(rule), "{rule}");
+        }
+        assert!(valid_file_rule("freq=weekly;BYDAY=MO,WE;WKST=SU;COUNT=3"));
+    }
+
+    #[test]
+    fn set_positions_and_ordinal_weekdays_use_their_actual_period() {
+        let start = stamp("2026-01-02T09:00:00Z");
+        let starts = |rule: &str| {
+            expand(
+                &event(utc(start), utc(start + 3600), Some(rule)),
+                start,
+                stamp("2027-01-01T00:00:00Z"),
+                &TimeZone::UTC,
+            )
+            .into_iter()
+            .map(|item| item.start)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            starts("FREQ=WEEKLY;BYDAY=MO,FR;BYSETPOS=-1;COUNT=3"),
+            [start, start + 7 * 86_400, start + 14 * 86_400]
+        );
+        assert_eq!(starts("FREQ=YEARLY;BYDAY=1FR;BYMONTHDAY=2"), [start]);
+        assert!(starts("FREQ=DAILY;BYDAY=FR;BYSETPOS=2").is_empty());
     }
 
     #[test]
