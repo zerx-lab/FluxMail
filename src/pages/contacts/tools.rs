@@ -3,6 +3,7 @@
 mod groups;
 mod vcard;
 
+pub(super) use groups::{SelectedAddresses, selected_addresses};
 pub(super) use vcard::{export_vcard, native_save_dialog};
 
 use fluxmail_proto::{AccountId, ContactGroup, ContactId, ContactScope, Correspondent};
@@ -59,15 +60,22 @@ pub(super) fn reach(store: Store, nav: Nav, purpose: Purpose, people: Vec<Corres
     });
 }
 
-/// Asks for the address of each of `ids` that has several and no default.
+/// Review ambiguous, repeated, missing or changed addresses before use.
 pub(super) fn choose_addresses(
     store: Store,
     nav: Nav,
     purpose: Purpose,
     ids: Vec<ContactId>,
+    changed: bool,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    groups::preview(store, nav, groups::Audience::People(ids), purpose, close)
+    groups::preview(
+        store,
+        nav,
+        groups::Audience::People { ids, changed },
+        purpose,
+        close,
+    )
 }
 
 /// The header's More menu and the dialogs opened from it.

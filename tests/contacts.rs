@@ -59,6 +59,13 @@ fn database(dir: &Path) -> SqliteStorage {
     SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
 }
 
+fn clipboard_is(app: &Headless, expected: Option<&str>) -> Result<(), String> {
+    if app.screen().clipboard() != expected {
+        return Err("the clipboard did not contain the expected selection".to_owned());
+    }
+    Ok(())
+}
+
 /// Keeps each card as a saved contact of this device.
 fn save(dir: &Path, cards: impl IntoIterator<Item = ContactFields>) {
     let mut db = database(dir);
@@ -119,10 +126,14 @@ fn vcard_preview_keeps_local_edits_unless_replacement_is_enabled() -> Result<(),
     preview_vcard(&mut app, &path)?;
     app.wait_for("text:1 new · 1 with changes to local entries")?;
     app.wait_for("text:Affected entries include Local Ada")?;
-    assert_eq!(database(dir.path()).contacts(&[]).unwrap().len(), 1);
+    if database(dir.path()).contacts(&[]).unwrap().len() != 1 {
+        return Err("preview wrote a card before confirmation".to_owned());
+    }
     app.press("role:button[Cancel]")?;
     app.wait_for_gone("role:button[Add new entries]", GONE)?;
-    assert_eq!(database(dir.path()).contacts(&[]).unwrap().len(), 1);
+    if database(dir.path()).contacts(&[]).unwrap().len() != 1 {
+        return Err("canceling the preview imported a card".to_owned());
+    }
 
     preview_vcard(&mut app, &path)?;
     app.wait_for("role:button[Add new entries]")?;
@@ -137,7 +148,9 @@ fn vcard_preview_keeps_local_edits_unless_replacement_is_enabled() -> Result<(),
     app.press("role:button[Import and replace]")?;
     app.wait_for("id:pane-mailbox >> text:Imported Ada")?;
     app.wait_for_gone("Local note", GONE)?;
-    assert_eq!(database(dir.path()).contacts(&[]).unwrap().len(), 2);
+    if database(dir.path()).contacts(&[]).unwrap().len() != 2 {
+        return Err("replacing the matching card changed the contact count".to_owned());
+    }
     Ok(())
 }
 
@@ -151,7 +164,9 @@ fn vcard_preview_rejects_conflicting_versions_and_stays_open_to_retry() -> Resul
     app.wait_for("No contacts yet")?;
     preview_vcard(&mut app, &path)?;
     app.wait_for("text:/The same vCard ID/")?;
-    assert!(database(dir.path()).contacts(&[]).unwrap().is_empty());
+    if !database(dir.path()).contacts(&[]).unwrap().is_empty() {
+        return Err("a file with conflicting versions was partially imported".to_owned());
+    }
     std::fs::write(&path, card).unwrap();
     app.press("role:button[Choose file…]")?;
     app.wait_for("role:button[Add new entries]")?;
@@ -319,14 +334,16 @@ fn batch_delete_keeps_all_contacts_and_the_selection_if_one_note_changed() -> Re
         .find(|card| card.contact.fields.name == "Friend 001")
         .unwrap();
     changed.contact.fields.notes = "Changed while reviewing".to_owned();
-    assert!(db.update_contact(&changed).unwrap());
+    if !db.update_contact(&changed).unwrap() {
+        return Err("could not change the contact while confirming".to_owned());
+    }
     app.answer_dialog(DialogAnswer::Press("Delete".to_owned()))?;
     app.wait_for("text:/Nothing was deleted/")?;
     app.wait_for("text:3 selected")?;
     let all = db.contacts(&[]).unwrap();
-    assert_eq!(all.len(), 3);
-    assert!(all.contains(&changed));
-    assert!(db.forgotten_addresses().unwrap().is_empty());
+    if all.len() != 3 || !all.contains(&changed) || !db.forgotten_addresses().unwrap().is_empty() {
+        return Err("stale confirmation removed a contact or forgot its address".to_owned());
+    }
     Ok(())
 }
 
@@ -501,6 +518,137 @@ fn letters_head_their_own_names_and_only_in_name_order() -> Result<(), String> {
     app.wait_until("no letters", GONE, |screen| {
         ('A'..='Z').all(|letter| screen.matches(&header(letter)) == Ok(false))
     })
+}
+
+#[test]
+fn copying_unique_addresses_stays_direct_and_includes_collected_contacts() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 1);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:2 selected")?;
+    app.press("role:button[More actions]")?;
+    app.press("role:menuitem[Copy email addresses]")?;
+    app.wait_for("Copied")?;
+    clipboard_is(&app, Some("friend0@example.org, friend1@example.org"))?;
+    app.wait_for("text:2 selected")
+}
+
+#[test]
+fn copying_selected_addresses_reviews_duplicates_and_missing_addresses() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    save(
+        dir.path(),
+        [
+            ("Ada", Some("Ada@EXAMPLE.ORG")),
+            ("Alias", Some("ada@example.org")),
+            ("Phone only", None),
+        ]
+        .map(|(name, email)| ContactFields {
+            name: name.to_owned(),
+            emails: email
+                .into_iter()
+                .map(|address| ContactEmail {
+                    address: address.to_owned(),
+                    label: None,
+                })
+                .collect(),
+            ..ContactFields::default()
+        }),
+    );
+    let mut app = open(dir.path(), false);
+    app.wait_for("id:pane-mailbox >> text:Ada")?;
+    let original = app.screen().clipboard().map(str::to_owned);
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:3 selected")?;
+    for confirm in [false, true] {
+        app.press("role:button[More actions]")?;
+        app.press("role:menuitem[Copy email addresses]")?;
+        app.wait_for("text:Recipients: 1 · Duplicates skipped: 1")?;
+        app.wait_for("text:/without a usable email address will be skipped/")?;
+        clipboard_is(&app, original.as_deref())?;
+        app.press(if confirm {
+            "role:button[Copy] >> nth=0"
+        } else {
+            "role:button[Cancel]"
+        })?;
+        app.wait_for_gone("text:Recipients: 1 · Duplicates skipped: 1", GONE)?;
+    }
+    app.wait_for("Copied")?;
+    clipboard_is(&app, Some("Ada@example.org"))
+}
+
+#[test]
+fn copying_selected_addresses_rechecks_an_offscreen_contact_before_and_during_review()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 81);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("id:pane-mailbox >> text:Friend 000")?;
+    app.wait_for("text:1 selected")?;
+    app.press("role:button[Next page]")?;
+    app.wait_for("id:pane-mailbox >> text:Friend 080")?;
+    app.press("id:pane-mailbox >> text:Friend 080")?;
+    app.wait_for("text:2 selected")?;
+
+    let mut db = database(dir.path());
+    let mut first = db
+        .contacts(&[])
+        .unwrap()
+        .into_iter()
+        .find(|row| row.contact.fields.name == "Friend 000")
+        .unwrap();
+    let original = app.screen().clipboard().map(str::to_owned);
+    first.contact.fields.emails.first_mut().unwrap().address = "updated@example.org".to_owned();
+    if !db.update_contact(&first).unwrap() {
+        return Err("could not update the offscreen contact".to_owned());
+    }
+    app.press("role:button[More actions]")?;
+    app.press("role:menuitem[Copy email addresses]")?;
+    app.wait_for("text:/The contact details changed/")?;
+    app.wait_for("text:updated@example.org")?;
+    clipboard_is(&app, original.as_deref())?;
+
+    first.contact.fields.emails.first_mut().unwrap().address = "latest@example.org".to_owned();
+    if !db.update_contact(&first).unwrap() {
+        return Err("could not change the address while reviewing".to_owned());
+    }
+    app.press("role:button[Copy] >> nth=0")?;
+    app.wait_for("text:latest@example.org")?;
+    clipboard_is(&app, original.as_deref())?;
+    app.press("role:button[Copy] >> nth=0")?;
+    app.wait_for("Copied")?;
+    clipboard_is(&app, Some("latest@example.org, friend80@example.org"))
+}
+
+#[test]
+fn copying_selected_addresses_stops_if_a_contact_was_removed() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Select page]")?;
+    app.wait_for("text:3 selected")?;
+    let original = app.screen().clipboard().map(str::to_owned);
+    let mut db = database(dir.path());
+    let removed = db
+        .contacts(&[])
+        .unwrap()
+        .into_iter()
+        .find(|row| row.contact.fields.name == "Friend 001")
+        .unwrap();
+    db.delete_contact(removed.contact.id).unwrap();
+    app.press("role:button[More actions]")?;
+    app.press("role:menuitem[Copy email addresses]")?;
+    app.wait_for("text:/A selected contact is no longer available/")?;
+    clipboard_is(&app, original.as_deref())?;
+    app.wait_for("text:3 selected")
 }
 
 #[test]
