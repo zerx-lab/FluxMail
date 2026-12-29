@@ -175,6 +175,69 @@ fn undo_expires_with_the_offer_even_when_the_timer_wakes_late() {
 }
 
 #[test]
+fn removing_an_account_forgets_its_invitation_reminders_only() {
+    let (mut fx, engine) = engine();
+    let account = fx.account("ada@example.org");
+    let calendar = local_calendar(&engine);
+    let invitations = engine
+        .calendars()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.account == Some(account.id))
+        .unwrap();
+    let now = fx.clock.now();
+    let mut local = imported(&engine, calendar, "Personal");
+    local.start = at(now + 600);
+    local.end = at(now + 2400);
+    local.recurrence = None;
+    local.overrides.clear();
+    local.reminders = vec![EventReminder { minutes_before: 10 }];
+    fx.storage.update_calendar_event(&local).unwrap();
+    let invited = fx
+        .storage
+        .insert_calendar_event(&CalendarEvent {
+            calendar: invitations.id,
+            ..local.clone()
+        })
+        .unwrap();
+    let events = engine.subscribe();
+    let check = || {
+        let mut storage = engine.shared.lock().unwrap();
+        check_reminders(&engine.shared, &mut storage).unwrap();
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, Event::CalendarReminder { .. }))
+            .count()
+    };
+    assert_eq!(check(), 2);
+    assert!(
+        fx.storage
+            .calendar_reminder_fired(invited.id, now + 600, 10)
+            .unwrap()
+    );
+    engine
+        .execute(Command::RemoveAccount { id: account.id })
+        .unwrap();
+    assert!(
+        !fx.storage
+            .calendar_reminder_fired(invited.id, now + 600, 10)
+            .unwrap()
+    );
+    assert!(
+        fx.storage
+            .calendar_reminder_fired(local.id, now + 600, 10)
+            .unwrap()
+    );
+    assert_eq!(check(), 0);
+    assert!(
+        !engine.shared.calendar_reminders.lock().unwrap().contains(&(
+            invited.id.get(),
+            now + 600,
+            10
+        ))
+    );
+}
+
+#[test]
 fn undo_keeps_live_mail_and_detaches_deleted_mail_and_removed_accounts() {
     let (mut fx, engine) = engine();
     let calendar = local_calendar(&engine);

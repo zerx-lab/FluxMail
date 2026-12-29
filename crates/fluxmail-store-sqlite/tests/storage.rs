@@ -12395,6 +12395,48 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
             .unwrap()
     );
 
+    // Removing an account also removes its invitation calendar. A new
+    // local event taking over the invitation's id must not inherit its alarm.
+    let account = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let invites = storage
+        .insert_calendar(
+            "Invites",
+            KeywordHue::Teal,
+            CalendarKind::Invitations,
+            Some(account.id),
+            true,
+        )
+        .unwrap();
+    let invitation = storage
+        .insert_calendar_event(&CalendarEvent {
+            calendar: invites.id,
+            ..far.clone()
+        })
+        .unwrap();
+    storage
+        .record_calendar_reminder(invitation.id, start, 10, start - 600)
+        .unwrap();
+    assert!(storage.delete_account(account.id).unwrap());
+    let replacement = storage
+        .insert_calendar_event(&CalendarEvent {
+            uid: "replacement@example.org".to_owned(),
+            ..far.clone()
+        })
+        .unwrap();
+    assert_eq!(replacement.id, invitation.id);
+    assert!(
+        !storage
+            .calendar_reminder_fired(replacement.id, start, 10)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .calendar_reminder_fired(restored.id, start, 10)
+            .unwrap()
+    );
+
     assert!(storage.delete_calendar_event(inserted.id).unwrap());
     assert!(storage.calendar_event(inserted.id).unwrap().is_none());
     assert!(

@@ -350,6 +350,7 @@ impl Engine {
             if !storage.delete_account(id)? {
                 return Err(Error::AccountNotFound(id));
             }
+            self.clear_calendar_reminder_cache();
             self.shared.stop_worker(id);
             storage.publish(Event::AccountRemoved { id });
             let events = (|| {

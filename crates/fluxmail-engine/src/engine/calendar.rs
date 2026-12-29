@@ -142,6 +142,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Any removed calendar, including an account's, can release event ids.
+    /// Retained calendars repopulate the cache from persistent history.
+    pub(super) fn clear_calendar_reminder_cache(&self) {
+        self.shared
+            .calendar_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub(super) fn delete_calendar(&self, id: CalendarId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let calendars = storage.calendars()?;
@@ -161,13 +171,7 @@ impl Engine {
             return Err(invalid("the last local calendar cannot be removed"));
         }
         storage.delete_calendar(id)?;
-        // Removed event ids can be reused. Other calendars still have their
-        // persistent history, which repopulates this cache on the next check.
-        self.shared
-            .calendar_reminders
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.clear_calendar_reminder_cache();
         // A replacement calendar can have the same numeric id.
         storage
             .calendar_undo()

@@ -139,7 +139,15 @@ pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, S
         .filter(kept_mark::Column::AccountId.eq(id.get()))
         .exec(db)
         .map_err(backend)?;
-    // Its invitation calendar and its events.
+    // Its invitation calendar and its events. An event id can be reused
+    // immediately, so remove the associated reminder history first.
+    exec(
+        db,
+        "DELETE FROM calendar_reminder_fires WHERE event_id IN \
+         (SELECT e.id FROM calendar_events e JOIN calendars c ON c.id = e.calendar_id \
+          WHERE c.account_id = ?)",
+        vec![id.get().into()],
+    )?;
     exec(
         db,
         "DELETE FROM calendar_events WHERE calendar_id IN \

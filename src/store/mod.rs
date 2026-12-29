@@ -795,6 +795,9 @@ impl Store {
                 });
                 self.sync_failures.with(|known| known.remove(&id));
                 self.notifications.clear_sync(id);
+                // The account's invitation calendar disappeared with it.
+                self.calendar_revision
+                    .update(|rev| *rev = rev.wrapping_add(1));
                 self.pending_failures.with(|known| known.remove(&id));
                 self.pending_operations
                     .update(|known| known.retain(|operation| operation.account != id));

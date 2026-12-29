@@ -607,6 +607,14 @@ impl StorageData {
         removed
     }
 
+    fn remove_calendar_events(&mut self, gone: &[CalendarId]) {
+        self.calendar_events
+            .retain(|event| !gone.contains(&event.calendar));
+        let held: HashSet<_> = self.calendar_events.iter().map(|event| event.id).collect();
+        self.calendar_reminder_fires
+            .retain(|(event, _, _), _| held.contains(event));
+    }
+
     fn relink_local_events(&mut self, id: MessageId, next: Option<MessageId>) {
         for event in &mut self.calendar_events {
             if event.message == Some(id)
@@ -1540,8 +1548,7 @@ impl Storage for MemoryStorage {
             .collect();
         data.calendars
             .retain(|calendar| calendar.account != Some(id));
-        data.calendar_events
-            .retain(|event| !gone.contains(&event.calendar));
+        data.remove_calendar_events(&gone);
         data.account_proxies.retain(|entry| entry.account != id);
         data.ops.retain(|op| op.account != id);
         data.card_dav.remove(&id);
@@ -6221,11 +6228,7 @@ impl Storage for MemoryStorage {
         data.calendars.retain(|calendar| calendar.id != id);
         let removed = data.calendars.len() != before;
         if removed {
-            data.calendar_events.retain(|event| event.calendar != id);
-            let held: HashSet<CalendarEventId> =
-                data.calendar_events.iter().map(|event| event.id).collect();
-            data.calendar_reminder_fires
-                .retain(|(event, _, _), _| held.contains(event));
+            data.remove_calendar_events(&[id]);
             data.writes += 1;
         }
         Ok(removed)
