@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
@@ -360,6 +361,12 @@ struct Worker {
     signals: Arc<Signals>,
 }
 
+struct PendingReply {
+    answer: mpsc::Receiver<Result<Reply, Error>>,
+    /// The worker that accepted this job, even after a replacement starts.
+    signals: Arc<Signals>,
+}
+
 impl Worker {
     /// `false` when the thread has ended.
     fn send(&self, control: Control) -> bool {
@@ -466,15 +473,34 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hands `request` to the account's worker and waits for its answer, at
-    /// most the configured fetch timeout. The worker finishes the request
-    /// (and keeps what it downloads) even when nobody waits any longer.
+    /// A fetch can outlive its caller's timeout and still populate the cache.
+    /// Older mail advances a cursor instead: offering a retry while that job
+    /// still runs could load a second page. Wait for its actual result or
+    /// worker shutdown. Individual network reads retain their own timeouts.
     pub(crate) fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
-        let answer = self.hand_over(account, request, Abandon::default())?;
-        match answer.recv_timeout(self.options.fetch_timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::FetchTimedOut),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::SyncUnavailable(account)),
+        let history = matches!(request, Request::Older { .. });
+        let pending = self.hand_over(account, request, Abandon::default())?;
+        let wait = if history {
+            // Check stop even if the connection has not yet unwound.
+            Duration::from_millis(250)
+        } else {
+            self.options.fetch_timeout
+        };
+        loop {
+            match pending.answer.recv_timeout(wait) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::SyncUnavailable(account));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if !history => {
+                    return Err(Error::FetchTimedOut);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if pending.signals.is_stopped() {
+                        return Err(Error::SyncStopped);
+                    }
+                }
+            }
         }
     }
 
@@ -490,6 +516,7 @@ impl Shared {
         abandon: &Abandon,
     ) -> Result<Reply, Error> {
         self.hand_over(account, request, abandon.clone())?
+            .answer
             .recv()
             .unwrap_or(Err(Error::SyncUnavailable(account)))
     }
@@ -501,18 +528,24 @@ impl Shared {
         account: AccountId,
         request: Request,
         abandon: Abandon,
-    ) -> Result<mpsc::Receiver<Result<Reply, Error>>, Error> {
+    ) -> Result<PendingReply, Error> {
         let (reply, answer) = mpsc::channel();
         let job = Job {
             request,
             reply,
             abandon,
         };
-        if self.send(account, Control::Request(Box::new(job))) {
-            Ok(answer)
-        } else {
-            Err(Error::SyncUnavailable(account))
+        let workers = self.workers();
+        let worker = workers
+            .get(&account)
+            .ok_or(Error::SyncUnavailable(account))?;
+        if !worker.send(Control::Request(Box::new(job))) {
+            return Err(Error::SyncUnavailable(account));
         }
+        Ok(PendingReply {
+            answer,
+            signals: Arc::clone(&worker.signals),
+        })
     }
 
     /// Takes the storage. Whoever applies a change publishes its events

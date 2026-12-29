@@ -158,6 +158,41 @@ fn stopping_a_worker_stops_its_signals_and_tells_its_thread() {
 }
 
 #[test]
+fn history_stops_waiting_for_a_worker_even_if_it_still_holds_the_job() {
+    let shared = shared();
+    let account = AccountId::new(1);
+    let request = || Request::Older {
+        mailbox: MailboxId::new(1),
+        count: 50,
+    };
+    for stop in [true, false] {
+        let (inbox, _) = shared.attach_worker(account);
+        let (finished, result) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| finished.send(shared.ask(account, request())).unwrap());
+            let job = inbox.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(matches!(job, Control::Request(_)));
+            let held = if stop {
+                shared.stop_worker(account);
+                // A new worker must not prolong a wait on the previous one.
+                Some((job, shared.attach_worker(account)))
+            } else {
+                // The worker exited without an answer.
+                drop(job);
+                None
+            };
+            let answer = result.recv_timeout(Duration::from_secs(2));
+            drop(held);
+            if stop {
+                assert!(matches!(answer, Ok(Err(Error::SyncStopped))));
+            } else {
+                assert!(matches!(answer, Ok(Err(Error::SyncUnavailable(id))) if id == account));
+            }
+        });
+    }
+}
+
+#[test]
 fn stopping_interrupts_only_the_current_session_and_refuses_late_connections() {
     #[derive(Default)]
     struct Connection(AtomicBool);

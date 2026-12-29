@@ -824,6 +824,69 @@ fn remote_search_fetches_only_missing_hits_and_threads_older_headers() {
 }
 
 #[test]
+fn a_slow_history_page_waits_for_the_worker_and_a_failed_page_can_retry() {
+    use std::time::Duration;
+
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for n in 1..=6 {
+        fx.server
+            .deliver("INBOX", &format!("Message {n}"), unseen());
+    }
+    let limit = Duration::from_millis(50);
+    let (engine, events, account) = synced(
+        &fx,
+        EngineOptions {
+            fetch_timeout: limit,
+            ..manual_sync(2)
+        },
+    );
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let older = || {
+        engine.execute(Command::FetchOlder {
+            mailbox: inbox,
+            count: 2,
+        })
+    };
+    assert_eq!(messages(&engine, inbox).len(), 2);
+    fx.server.clear_calls();
+    let release = fx.server.hold_next_list();
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    fx.server
+        .wait_for_calls("busy listing", |calls| calls.contains(&Call::List));
+    let (finished, answer) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| finished.send(older()).unwrap());
+        let early = answer.recv_timeout(limit * 6);
+        // Never hold the listing through an assertion or thread join.
+        release.send(()).unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        answer
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    });
+    wait_for(&events, is_idle);
+    assert_eq!(messages(&engine, inbox).len(), 4);
+    assert!(mailbox(&engine, &["INBOX"]).has_older);
+
+    fx.server.set_unreachable(true);
+    assert!(matches!(older(), Err(Error::Remote(_))));
+    assert_eq!(messages(&engine, inbox).len(), 4);
+    fx.server.set_unreachable(false);
+    older().unwrap();
+    assert_eq!(messages(&engine, inbox).len(), 6);
+    assert!(!mailbox(&engine, &["INBOX"]).has_older);
+}
+
+#[test]
 fn fetch_older_pages_from_lowest_uid_and_stops_when_exhausted() {
     let fx = Fixture::new();
     fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
