@@ -1,5 +1,11 @@
 {
   "app.name": "FluxMail",
+  "calendar.repeat.weekdays": "Every weekday",
+  "calendar.repeat.biweekly": "Every other week",
+  "calendar.repeat.weekday_start": "Choose a Monday through Friday for the first event.",
+  "calendar.repeat.invalid_count": "Enter a positive whole number or leave blank to repeat indefinitely.",
+  "calendar.repeat.count": "Total occurrences (including the first, blank for no limit)",
+  "calendar.repeat.finite": "%{repeat} · %{count} occurrences",
   "organizer.month": "Filter by message month",
   "organizer.all_months": "All months",
   "organizer.earlier_month": "Earlier month",

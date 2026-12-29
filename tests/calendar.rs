@@ -2507,3 +2507,75 @@ fn the_calendar_comes_back_as_it_was_left() {
     cfg_app.wait_for("Week 1").unwrap();
     assert!(!has(&cfg_app, "id:calendar-day-2030-01-05"));
 }
+
+#[test]
+fn biweekly_meetings_validate_the_count_and_keep_it_through_a_series_edit() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.type_text("label:Title", "Planning meeting").unwrap();
+    app.press("role:button[Repeat: Does not repeat]").unwrap();
+    app.press("Every other week").unwrap();
+    let count = "label:Total occurrences (including the first, blank for no limit)";
+    app.wait_for(count).unwrap();
+    app.type_text(count, "0").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("text:/Enter a positive whole number/")
+        .unwrap();
+    app.clear(count).unwrap();
+    app.type_text(count, "2").unwrap();
+    save(&mut app);
+    let row = "role:button[/^9:00 AM – 10:00 AM, Planning meeting, Personal, /]";
+    app.wait_until("exactly two occurrences", TIMEOUT, |screen| {
+        screen.count(row).is_ok_and(|count| count == 2)
+    })
+    .unwrap();
+    edit(&mut app, &format!("{row} >> nth=1"));
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for(count).unwrap();
+    assert_eq!(app.screen().input_text(count).unwrap(), Some("2"));
+    app.type_text("label:Location", "Room 2").unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Planning meeting")
+        .unwrap();
+    assert_eq!(
+        event.recurrence.as_deref(),
+        Some("FREQ=WEEKLY;INTERVAL=2;BYDAY=TU;COUNT=2")
+    );
+}
+
+#[test]
+fn weekday_meeting_skips_the_weekend_and_counts_the_first_day() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.type_text("label:Title", "Morning round").unwrap();
+    app.press("role:button[Repeat: Does not repeat]").unwrap();
+    app.press("Every weekday").unwrap();
+    app.type_text(
+        "label:Total occurrences (including the first, blank for no limit)",
+        "5",
+    )
+    .unwrap();
+    save(&mut app);
+    let row = "role:button[/^9:00 AM – 10:00 AM, Morning round, Personal, /]";
+    app.wait_until("five meeting days", TIMEOUT, |screen| {
+        screen.count(row).is_ok_and(|count| count == 5)
+    })
+    .unwrap();
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Morning round")
+        .unwrap();
+    assert_eq!(
+        event.recurrence.as_deref(),
+        Some("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;COUNT=5")
+    );
+}

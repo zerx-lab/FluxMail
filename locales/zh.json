@@ -1,5 +1,11 @@
 {
   "app.name": "FluxMail",
+  "calendar.repeat.weekdays": "周一至周五",
+  "calendar.repeat.biweekly": "每两周",
+  "calendar.repeat.weekday_start": "请选择周一至周五的日期作为首次活动。",
+  "calendar.repeat.invalid_count": "请输入大于零的整数，或留空以持续重复。",
+  "calendar.repeat.count": "总次数（含首次，留空不限）",
+  "calendar.repeat.finite": "%{repeat}，共 %{count} 次",
   "organizer.month": "按邮件月份筛选",
   "organizer.all_months": "所有月份",
   "organizer.earlier_month": "上一个月",

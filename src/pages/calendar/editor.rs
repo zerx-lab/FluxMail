@@ -125,17 +125,21 @@ impl Reminder {
 enum Repeat {
     Never,
     Daily,
+    Weekdays,
     Weekly,
+    Biweekly,
     Monthly,
     Yearly,
     /// A rule this menu does not offer: kept as it is.
     Kept,
 }
 
-const REPEATS: [(Repeat, &str); 5] = [
+const REPEATS: [(Repeat, &str); 7] = [
     (Repeat::Never, "calendar.repeat.none"),
     (Repeat::Daily, "calendar.repeat.daily"),
+    (Repeat::Weekdays, "calendar.repeat.weekdays"),
     (Repeat::Weekly, "calendar.repeat.weekly"),
+    (Repeat::Biweekly, "calendar.repeat.biweekly"),
     (Repeat::Monthly, "calendar.repeat.monthly"),
     (Repeat::Yearly, "calendar.repeat.yearly"),
 ];
@@ -147,11 +151,17 @@ impl Repeat {
         match self {
             Self::Never | Self::Kept => None,
             Self::Daily => Some("FREQ=DAILY".to_owned()),
-            Self::Weekly => {
+            Self::Weekdays => Some("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR".to_owned()),
+            Self::Weekly | Self::Biweekly => {
                 let code = usize::try_from(day.weekday().to_monday_zero_offset())
                     .ok()
                     .and_then(|index| CODES.get(index))?;
-                Some(format!("FREQ=WEEKLY;BYDAY={code}"))
+                let interval = if self == Self::Biweekly {
+                    ";INTERVAL=2"
+                } else {
+                    ""
+                };
+                Some(format!("FREQ=WEEKLY{interval};BYDAY={code}"))
             }
             Self::Monthly => Some(format!("FREQ=MONTHLY;BYMONTHDAY={}", day.day())),
             Self::Yearly => Some(format!(
@@ -162,18 +172,57 @@ impl Repeat {
         }
     }
 
-    fn of(event: &CalendarEvent, day: Option<Date>) -> Self {
+    fn of(event: &CalendarEvent, day: Option<Date>) -> (Self, String) {
         let Some(rule) = event.recurrence.as_deref() else {
-            return Self::Never;
+            return (Self::Never, String::new());
         };
-        REPEATS
+        // Recognize only rules the form can reproduce. In particular, an
+        // imported custom UNTIL or a different BYDAY must stay intact.
+        let (base, count) = rule
+            .rsplit_once(";COUNT=")
+            .filter(|(_, count)| {
+                count
+                    .parse::<u32>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == *count)
+            })
+            .unwrap_or((rule, ""));
+        let repeat = REPEATS
             .iter()
             .map(|(repeat, _)| *repeat)
             .find(|repeat| {
+                if *repeat == Self::Weekdays
+                    && day.is_some_and(|date| date.weekday().to_monday_zero_offset() >= 5)
+                {
+                    return false;
+                }
                 day.and_then(|day| repeat.rule(day))
-                    .is_some_and(|offered| offered == rule)
+                    .is_some_and(|offered| offered == base)
             })
-            .unwrap_or(Self::Kept)
+            .unwrap_or(Self::Kept);
+        if repeat == Self::Kept {
+            (repeat, String::new())
+        } else {
+            (repeat, count.to_owned())
+        }
+    }
+
+    fn limited(self, day: Date, count: &str) -> Result<Option<String>, &'static str> {
+        if self == Self::Weekdays && day.weekday().to_monday_zero_offset() >= 5 {
+            return Err("calendar.repeat.weekday_start");
+        }
+        let Some(mut rule) = self.rule(day) else {
+            return Ok(None);
+        };
+        let text = count.trim();
+        if !text.is_empty() {
+            let count = text
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0 && text.bytes().all(|c| c.is_ascii_digit()))
+                .ok_or("calendar.repeat.invalid_count")?;
+            rule.push_str(&format!(";COUNT={count}"));
+        }
+        Ok(Some(rule))
     }
 }
 
@@ -192,6 +241,7 @@ struct Fields {
     calendar: Option<CalendarId>,
     reminder: Reminder,
     repeat: Repeat,
+    count: String,
 }
 
 /// The instant of an event's time here; a floating one is this zone's.
@@ -243,14 +293,24 @@ fn own_day(start: &EventTime) -> Option<Date> {
 
 /// How often `event` repeats, as the form's menu calls it.
 pub(super) fn repeat_text(event: &CalendarEvent) -> String {
-    let repeat = Fields::of(event).repeat;
-    REPEATS
+    let fields = Fields::of(event);
+    let repeat = fields.repeat;
+    let name = REPEATS
         .iter()
         .find(|(offered, _)| *offered == repeat)
         .map_or_else(
             || nsh_core::t!("calendar.repeat.custom"),
             |(_, key)| nsh_core::t!(*key),
+        );
+    if fields.count.is_empty() {
+        name
+    } else {
+        nsh_core::t!(
+            "calendar.repeat.finite",
+            repeat = name,
+            count = fields.count
         )
+    }
 }
 
 /// Whether `occurrence` of the series `event` can only go to `when` by
@@ -282,7 +342,7 @@ pub(super) fn moves_alone(
     match series.repeat {
         // The rule names its days itself: a move to another day leaves it
         // behind.
-        Repeat::Kept => old != new,
+        Repeat::Kept | Repeat::Weekdays => old != new,
         // The rule takes the day of the month its series starts on, which
         // is not `new` where a month's end lies between them; between `old`
         // and `new`, the others would not all go as far.
@@ -294,7 +354,7 @@ pub(super) fn moves_alone(
                         || series.repeat == Repeat::Yearly && start.month() != new.month()
                 })
         }
-        Repeat::Never | Repeat::Daily | Repeat::Weekly => false,
+        Repeat::Never | Repeat::Daily | Repeat::Weekly | Repeat::Biweekly => false,
     }
 }
 
@@ -429,6 +489,7 @@ impl Fields {
                     calendar: chosen.or(calendar),
                     reminder: Reminder::Before(10),
                     repeat: Repeat::Never,
+                    count: String::new(),
                 };
                 fields.take(*when);
                 fields
@@ -449,6 +510,7 @@ impl Fields {
             calendar: Some(event.calendar),
             reminder: Reminder::of(event),
             repeat: Repeat::Never,
+            count: String::new(),
         };
         if event.start.all_day {
             fields.take(When {
@@ -457,7 +519,7 @@ impl Fields {
                 all_day: true,
             });
         }
-        fields.repeat = Repeat::of(event, own_day(&event.start));
+        (fields.repeat, fields.count) = Repeat::of(event, own_day(&event.start));
         fields
     }
 
@@ -523,6 +585,7 @@ impl Fields {
             calendar: next.calendar,
             reminder: kept(self.reminder, &old.reminder, &next.reminder),
             repeat: next.repeat,
+            count: next.count.clone(),
         }
     }
 
@@ -678,7 +741,7 @@ impl Fields {
         }
         let mut exdates = Vec::new();
         let mut overrides = Vec::new();
-        let mut recurrence = self.repeat.rule(day);
+        let mut recurrence = self.repeat.limited(day, &self.count)?;
         if let Some(event) = event {
             if self.repeat == Repeat::Kept {
                 recurrence.clone_from(&event.recurrence);
@@ -929,6 +992,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let calendar = signal(opening.calendar);
     let reminder = signal(opening.reminder);
     let repeat = signal(opening.repeat);
+    let count = signal(opening.count.clone());
     let fields = move || Fields {
         title: title.get(),
         location: location.get(),
@@ -939,6 +1003,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
         calendar: calendar.get(),
         reminder: reminder.get(),
         repeat: repeat.get(),
+        count: count.get(),
     };
     let work = signal(Work::Idle);
     let locked = move || work.get() != Work::Idle;
@@ -949,7 +1014,11 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let held_start = signal(opening.start);
     // The calendar and the rule chosen for the series, while the form is
     // about one instance, which has neither of its own.
-    let held_series = stored((series_base.calendar, series_base.repeat));
+    let held_series = stored((
+        series_base.calendar,
+        series_base.repeat,
+        series_base.count.clone(),
+    ));
     // What the end is short of while whole days are on, which the hours get
     // back.
     let trimmed = stored(0_i64);
@@ -968,13 +1037,14 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             let (whole, from) = (now.all_day, now.start);
             let carry = |start| carried_start(event, occurrence, next, start, whole);
             let fields = if next == Scope::Occurrence {
-                held_series.replace((now.calendar, now.repeat));
+                held_series.replace((now.calendar, now.repeat, now.count.clone()));
                 now.carried(&series_base, &occurrence_base, carry)
             } else {
-                let (calendar, repeat) = held_series.get();
+                let (calendar, repeat, count) = held_series.get();
                 Fields {
                     calendar,
                     repeat,
+                    count,
                     ..now.carried(&occurrence_base, &series_base, carry)
                 }
             };
@@ -998,6 +1068,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 calendar.set(fields.calendar);
                 reminder.set(fields.reminder);
                 repeat.set(fields.repeat);
+                count.set(fields.count);
                 held_start.set(fields.start);
                 scope.set(next);
                 feedback.set(None);
@@ -1159,6 +1230,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             calendar: None,
             reminder: Reminder::None,
             repeat: Repeat::Never,
+            count: String::new(),
         }
         .interval()
     });
@@ -1299,6 +1371,18 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                     repeat,
                     locked,
                 )
+            },
+        ))
+        .child(when(
+            move || {
+                scope.get() == Scope::Series
+                    && !matches!(repeat.get(), Repeat::Never | Repeat::Kept)
+            },
+            move || {
+                ui::text_field("calendar.repeat.count", count)
+                    .optional()
+                    .disabled(locked)
+                    .on_edit(edited)
             },
         ))
         .child(select(
