@@ -63,6 +63,9 @@ pub enum FailureKind {
     NotFound,
     /// It collides with existing state, such as a duplicate account.
     Conflict,
+    /// Moving to another account would discard private work associated
+    /// with an original. An explicit copy leaves that work in place.
+    TransferProtected,
     /// A message was handed to a server whose answer was lost: it may have
     /// been sent. It cannot be taken back, and sending it again may deliver
     /// it twice.
@@ -118,6 +121,7 @@ impl fmt::Display for FailureKind {
             Self::InvalidInput => "invalid input",
             Self::NotFound => "not found",
             Self::Conflict => "conflict",
+            Self::TransferProtected => "original has linked work",
             Self::Unconfirmed => "unconfirmed",
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",

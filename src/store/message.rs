@@ -188,6 +188,7 @@ pub(crate) fn outbox_reason(entry: &Failure) -> Message {
 pub(crate) fn failure(failure: &Failure) -> Message {
     match failure.kind {
         FailureKind::Conflict => Message::Conflict,
+        FailureKind::TransferProtected => Message::Label("mail.move.protection.copy"),
         FailureKind::Unconfirmed => Message::Label("compose.outbox.may_have_sent"),
         FailureKind::NotFound => Message::NotFound,
         FailureKind::Unauthenticated => Message::Unauthenticated,
@@ -239,6 +240,15 @@ mod tests {
         );
         assert_eq!(sentence("Already a sentence."), "Already a sentence.");
         assert_eq!(sentence(""), "");
+    }
+
+    #[test]
+    fn a_protected_transfer_suggests_a_copy_instead_of_retrying() {
+        let problem = Failure::new(FailureKind::TransferProtected, "private note");
+        assert_eq!(
+            failure(&problem),
+            Message::Label("mail.move.protection.copy")
+        );
     }
 
     #[test]

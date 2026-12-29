@@ -566,6 +566,11 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
             None,
         );
     });
+    on_host_event("keep-transferred", move |_| {
+        store.apply(Event::TransferOriginalsKept {
+            ids: vec![MessageId::new(42), MessageId::new(43)],
+        });
+    });
     on_host_event("server-alert", move |_| {
         store.apply(Event::ServerAlert {
             account: ACCOUNT,
@@ -1265,6 +1270,18 @@ fn a_send_failure_present_at_launch_is_visible_before_the_sync_error() -> Result
     app.wait_for("Couldn’t sync mail")?;
     app.press(DISMISS)?;
     app.wait_for_gone(DISMISS, WINDOW_GONE)
+}
+
+#[test]
+fn a_move_that_kept_private_work_reports_the_number_of_originals() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("keep-transferred", nsh_core::JsonValue::Null)?;
+    app.wait_for("Copied and kept the originals")?;
+    app.wait_for("Kept 2 original messages")?;
+    app.press(DISMISS)?;
+    app.wait_for_gone(DISMISS, WINDOW_GONE)?;
+    Ok(())
 }
 
 #[test]

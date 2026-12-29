@@ -93,6 +93,11 @@ impl Engine {
             );
         }
         let (own, foreign) = Self::split_by_account(&*storage, placed, to, account, true)?;
+        // Do not start a partial batch or download its originals when a
+        // transfer would strand a local record in the source account.
+        if !storage.keep_on_transfer(&foreign)?.is_empty() {
+            return Err(Error::TransferProtected);
+        }
         drop(storage);
         self.carry_over(foreign, to, true)?;
         let mut storage = self.shared.lock()?;
@@ -949,9 +954,18 @@ pub(super) fn delete_sources(
     storage: &mut Locked<'_>,
     sources: &[MessageId],
 ) -> Result<Vec<AccountId>, Error> {
+    // Fetching or appending can take days. Recheck under the same lock as
+    // deletion, including for a local destination after a remote fetch.
+    let protected = storage.keep_on_transfer(sources)?;
+    let keep: HashSet<_> = protected.iter().copied().collect();
+    if !protected.is_empty() {
+        storage.publish(Event::TransferOriginalsKept { ids: protected });
+    }
     let mut placed = Vec::new();
     for &id in sources {
-        if let Some(location) = storage.message_location(id)? {
+        if !keep.contains(&id)
+            && let Some(location) = storage.message_location(id)?
+        {
             placed.push(Placed { id, location });
         }
     }

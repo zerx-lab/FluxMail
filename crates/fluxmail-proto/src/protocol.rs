@@ -1041,6 +1041,9 @@ pub enum Command {
     /// one. Into another account's folder a message goes as a copy that
     /// keeps its flags; its original is deleted once that account's server
     /// holds the copy (one the server refuses stays where it was).
+    /// Linked work on a departing message refuses the command with
+    /// [`crate::FailureKind::TransferProtected`]. Work added while the copy
+    /// is in flight is kept with the original ([`Event::TransferOriginalsKept`]).
     MoveMessages {
         messages: Vec<MessageId>,
         to: MailboxId,
@@ -2175,6 +2178,11 @@ pub enum Event {
     /// Messages that arrived or changed; each replaces any with its id.
     MessagesUpserted(Vec<MessageSummary>),
     MessagesRemoved {
+        ids: Vec<MessageId>,
+    },
+    /// These messages acquired linked work during a cross-account move.
+    /// The destination has the copies, and these originals were retained.
+    TransferOriginalsKept {
         ids: Vec<MessageId>,
     },
     SyncStateChanged(AccountSync),
@@ -4047,6 +4055,7 @@ mod tests {
             },
             Event::MessagesUpserted(vec![summary()]),
             Event::MessagesRemoved { ids: vec![id] },
+            Event::TransferOriginalsKept { ids: vec![id] },
             Event::sync_state(account, SyncState::Syncing),
             Event::NewMail {
                 account,

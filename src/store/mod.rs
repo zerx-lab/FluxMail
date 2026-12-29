@@ -839,6 +839,21 @@ impl Store {
                 self.mail_changed();
             }),
             Event::MessagesUpserted(_) => self.mail_changed(),
+            Event::TransferOriginalsKept { ids } => {
+                let count = ids.len();
+                if count != 0 {
+                    let key = if count == 1 {
+                        "mail.move.protection.single"
+                    } else {
+                        "mail.move.protection.multiple"
+                    };
+                    self.notifications.push(
+                        "mail.move.protection.kept",
+                        Some(nsh_core::t!(key, count = count).into()),
+                        Message::Label("mail.move.protection.detail"),
+                    );
+                }
+            }
             Event::MessagesRemoved { ids, .. } => {
                 self.drafts_removed(&ids);
                 self.drop_reminders(|reminder| ids.contains(&reminder.message));

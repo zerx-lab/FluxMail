@@ -137,6 +137,8 @@ pub enum Error {
     MailboxBusy(MailboxId),
     #[error("message {0} is still waiting for its server to finish an earlier change")]
     MessageBusy(MessageId),
+    #[error("moving mail to another account would discard linked work. Copy it instead")]
+    TransferProtected,
     #[error("message {0} is no longer in the folder it moved to")]
     MessageMoved(MessageId),
     #[error("no conversation has id {0}")]
@@ -341,6 +343,7 @@ impl From<Error> for Failure {
             | Error::OperationNotFound(_)
             | Error::ThreadNotFound(_)
             | Error::NoRoleMailbox { .. } => FailureKind::NotFound,
+            Error::TransferProtected => FailureKind::TransferProtected,
             Error::MessageBusy(_)
             | Error::MessageMoved(_)
             | Error::MailboxBusy(_)
