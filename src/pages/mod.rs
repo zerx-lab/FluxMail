@@ -45,6 +45,7 @@ mod search_editor;
 mod server_settings;
 mod settings;
 mod tasks;
+mod team_picker;
 mod translation;
 mod welcome;
 mod workbench;
