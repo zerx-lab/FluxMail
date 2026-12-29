@@ -2965,6 +2965,8 @@
   "accounts.menu": "%{address} 的操作",
   "accounts.settings": "账户设置",
   "contacts.title": "联系人",
+  "contacts.team.department": "部门",
+  "contacts.team.affiliation": "单位和部门",
   "contacts.tools.more": "更多联系人操作",
   "contacts.tools.new_group": "新建分组…",
   "contacts.tools.new_group_title": "新建分组",

@@ -2818,6 +2818,8 @@
   "accounts.menu": "Actions for %{address}",
   "accounts.settings": "Account settings",
   "contacts.title": "Contacts",
+  "contacts.team.department": "Department",
+  "contacts.team.affiliation": "Organization and department",
   "contacts.tools.more": "More contact actions",
   "contacts.tools.new_group": "New group…",
   "contacts.tools.new_group_title": "New group",

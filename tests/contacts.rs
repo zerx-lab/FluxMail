@@ -375,6 +375,53 @@ fn contact_crud_favorite_and_confirmed_removal() -> Result<(), String> {
 }
 
 #[test]
+fn a_department_edit_can_be_canceled_saved_searched_and_cleared() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    save(
+        dir.path(),
+        [ContactFields {
+            name: "Ada".into(),
+            organization: "Acme".into(),
+            title: "Lead".into(),
+            ..Default::default()
+        }],
+    );
+    let mut app = open(dir.path(), false);
+    app.wait_for("Lead · Acme")?;
+    app.press("role:button[Edit contact…]")?;
+    app.type_text("label:Department", "Research")?;
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.press_key("escape")?;
+    if app.screen().input_text("label:Department")? != Some("Research") {
+        return Err("Canceling discard lost the department".into());
+    }
+    app.press("role:button[Save contact]")?;
+    app.wait_for("Lead · Research · Acme")?;
+    if database(dir.path())
+        .contacts(&["research".into()])
+        .unwrap()
+        .len()
+        != 1
+    {
+        return Err("The saved department was not indexed".into());
+    }
+    app.press("role:button[Edit contact…]")?;
+    app.type_text("label:Department", "x")?;
+    app.press_key("Meta+a")?;
+    app.press_key("backspace")?;
+    app.press("role:button[Save contact]")?;
+    app.wait_for("Lead · Acme")?;
+    if !database(dir.path())
+        .contacts(&["research".into()])
+        .unwrap()
+        .is_empty()
+    {
+        return Err("Clearing the department left it in search".into());
+    }
+    Ok(())
+}
+
+#[test]
 fn saving_reveals_a_collapsed_invalid_birthday_without_losing_the_edit() -> Result<(), String> {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path(), false);

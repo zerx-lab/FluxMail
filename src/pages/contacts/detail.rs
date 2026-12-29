@@ -69,6 +69,7 @@ fn content(
     };
     let affiliation = [
         fields.title.as_str(),
+        fields.department.as_deref().unwrap_or_default(),
         fields.organization.as_str(),
         fields.nickname.as_str(),
     ]

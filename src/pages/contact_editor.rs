@@ -513,6 +513,21 @@ fn merge(
     if edited("contact_editor.name", new != old, new == now, now == old) {
         [merged.name, merged.given_name, merged.family_name] = new;
     }
+    // Departments belong to their organization. Never combine an employer
+    // change on one device with a department from the previous employer.
+    let unit = |fields: &ContactFields| (fields.organization.clone(), fields.department.clone());
+    let (old, new, now) = (unit(base), unit(mine), unit(theirs));
+    let label = if new.0 == now.0 {
+        "contacts.team.department"
+    } else if new.1 == now.1 {
+        "contact_editor.organization"
+    } else {
+        "contacts.team.affiliation"
+    };
+    if edited(label, new != old, new == now, now == old) {
+        merged.organization = new.0;
+        merged.department = new.1.or_else(|| now.1.map(|_| String::new()));
+    }
     macro_rules! field {
         ($($field:ident: $label:literal),+ $(,)?) => {$(
             if edited(
@@ -527,7 +542,6 @@ fn merge(
     }
     field! {
         nickname: "contact_editor.nickname",
-        organization: "contact_editor.organization",
         title: "contact_editor.title",
         notes: "contact_editor.notes",
         photo: "contact_editor.photo_name",
@@ -683,6 +697,27 @@ mod tests {
         let (merged, clashes) = merge(&base, &mine, &theirs, true);
         assert_eq!(clashes, ["contact_editor.notes"]);
         assert_eq!(merged.notes, "Mine");
+        assert_eq!(merge(&base, &mine, &theirs, false).0, theirs);
+    }
+
+    #[test]
+    fn changing_employer_does_not_inherit_a_concurrent_department_edit() {
+        let base = ContactFields {
+            organization: "Before".into(),
+            ..ContactFields::default()
+        };
+        let mine = ContactFields {
+            organization: "After".into(),
+            ..base.clone()
+        };
+        let theirs = ContactFields {
+            department: Some("Old team".into()),
+            ..base.clone()
+        };
+        let (kept, conflicts) = merge(&base, &mine, &theirs, true);
+        assert_eq!(conflicts, ["contacts.team.affiliation"]);
+        assert_eq!(kept.organization, "After");
+        assert_eq!(kept.department.as_deref(), Some(""));
         assert_eq!(merge(&base, &mine, &theirs, false).0, theirs);
     }
 
