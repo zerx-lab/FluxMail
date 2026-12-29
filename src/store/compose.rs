@@ -1,23 +1,28 @@
 //! Composition commands and typed query results. The engine owns messages and delivery state.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use fluxmail_proto::{
     AccountId, Command, ComposeId, DiscoveredKey, Draft, DraftSource, EditableDraft, EmailAddress,
     EncryptionRecommendation, Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId,
-    OutboxId, OutboxItem, OutboxKind, Query, QuoteRequest, Response, ServerSettings,
+    OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, Response, ServerSettings,
     SubmissionCapabilities, Template, TemplateDraft, TemplateId, TemplateRequest,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
-use nsh_core::prelude::SharedString;
+use nsh_core::prelude::{SharedString, timer};
 
-use super::{Message, Store};
+use super::{
+    Message, Store,
+    gmail::{Either, race},
+};
 
 static NEXT_COMPOSE: AtomicU64 = AtomicU64::new(1);
 
@@ -26,6 +31,17 @@ static NEXT_COMPOSE: AtomicU64 = AtomicU64::new(1);
 const UNDO_SECONDS: u32 = 8;
 
 const TOO_LATE: Message = Message::Label("compose.outbox.too_late");
+
+/// The outbox keeps the copy for manual recovery after this window closes.
+const RETURN_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UndoSend {
+    /// The original composer may be reopened.
+    TakenBack,
+    /// The server refused or hasn't answered. The outbox owns the only copy.
+    InOutbox,
+}
 
 /// Allocates a distinct id for each compose session in this app.
 pub(crate) fn next_compose_id() -> ComposeId {
@@ -245,69 +261,132 @@ impl Store {
         self.adopt_draft(next, saved);
     }
 
-    /// Takes back what `compose` sent with [`Submission::SendWithUndo`].
-    /// `Ok` means that it does not go out.
-    pub(crate) async fn undo_send(self, compose: ComposeId) -> Result<(), Message> {
-        let id = self
-            .current_outbox()
-            .await?
-            .iter()
-            .find(|item| item.compose == compose && item.kind == OutboxKind::Send)
-            .map(|item| item.id)
-            .ok_or(TOO_LATE)?;
-        self.take_back_outgoing(id).await
-    }
-
-    /// Removes `id` from the outbox. Unlike [`Self::cancel_outgoing`], `Ok`
-    /// means that it is gone and does not go out: a server that holds it has
-    /// given it back.
-    pub(crate) async fn take_back_outgoing(self, id: OutboxId) -> Result<(), Message> {
-        let (changed, changes) = async_channel::unbounded();
-        let subscription = self.subscribe_events(move |event| {
-            let sent = match event {
-                Event::MessageSent { id: sent, .. } => *sent == id,
-                Event::OutboxChanged(_) => false,
-                _ => return,
-            };
-            changed.try_send(sent).ok();
-        });
-        let taken = self.confirm_taken_back(id, &changes).await;
-        self.unsubscribe_event(subscription);
-        taken
-    }
-
-    async fn confirm_taken_back(
+    /// Restores only the message this editor sent. A server may have taken
+    /// it between reading the outbox and attempting the local claim.
+    pub(crate) async fn undo_send(
         self,
-        id: OutboxId,
-        changes: &async_channel::Receiver<bool>,
-    ) -> Result<(), Message> {
+        account: AccountId,
+        compose: ComposeId,
+    ) -> Result<UndoSend, Message> {
+        let mut matching = self.current_outbox().await?.into_iter().filter(|item| {
+            item.account == account && item.compose == compose && item.kind == OutboxKind::Send
+        });
+        let item = matching.next().ok_or(TOO_LATE)?;
+        if matching.next().is_some() || item.accepted || item.partial || item.scheduled.is_some() {
+            return Err(TOO_LATE);
+        }
+        if item.state == OutboxState::Returned
+            || item.undo.is_some_and(|undo| undo.cancellation_requested)
+        {
+            return Ok(UndoSend::InOutbox);
+        }
+        if item.undo.is_none_or(|undo| !undo.on_server) {
+            match self.take_back_outgoing(item.id).await {
+                Ok(()) => return Ok(UndoSend::TakenBack),
+                Err(error) if error == TOO_LATE => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.return_held_send(item).await
+    }
+
+    /// The engine checks and removes the local entry under one lock. A
+    /// server-held message cannot be claimed, even if editing began locally.
+    pub(crate) async fn take_back_outgoing(self, id: OutboxId) -> Result<(), Message> {
         self.send(Command::TakeBackOutgoing { id })
             .await
-            .map_err(|error| match self.outbox_refused(id, error) {
-                // The entry is being worked on, or its server keeps it.
-                Message::Invalid(_) | Message::Conflict => TOO_LATE,
-                error => error,
-            })?;
-        loop {
-            // The request was taken. Should the outbox not answer now, what
-            // was written must still come back.
-            let Ok(outbox) = self.current_outbox().await else {
-                return Ok(());
-            };
-            while let Ok(sent) = changes.try_recv() {
-                if sent {
-                    return Err(TOO_LATE);
+            .map_err(|error| self.take_back_refused(id, error))
+    }
+
+    fn take_back_refused(self, id: OutboxId, error: Message) -> Message {
+        match self.outbox_refused(id, error) {
+            Message::Invalid(_) | Message::Conflict => TOO_LATE,
+            error => error,
+        }
+    }
+
+    async fn return_held_send(self, item: OutboxItem) -> Result<UndoSend, Message> {
+        let OutboxItem {
+            id,
+            account,
+            compose,
+            subject,
+            ..
+        } = item;
+        let (reply, incoming) = async_channel::bounded(1);
+        let requested = Cell::new(false);
+        let subscription = self.subscribe_events(move |event| {
+            let answer = match event {
+                Event::MessageSent {
+                    id: sent,
+                    account: owner,
+                } if (*sent, *owner) == (id, account) => {
+                    Err(Message::Label("compose.undo.delivered"))
                 }
-            }
-            let Some(item) = outbox.iter().find(|item| item.id == id) else {
-                return Ok(());
+                Event::OutgoingCanceled {
+                    id: gone,
+                    account: owner,
+                } if (*gone, *owner) == (id, account) => {
+                    // Someone else claimed or discarded it.
+                    Err(Message::Label("compose.outbox.gone"))
+                }
+                Event::AccountRemoved { id: gone } if *gone == account => Err(Message::NotFound),
+                Event::OutboxChanged(items) => {
+                    let Some(item) = items.iter().find(|item| {
+                        item.id == id
+                            && item.account == account
+                            && item.compose == compose
+                            && item.kind == OutboxKind::Send
+                    }) else {
+                        // A disappearance alone says nothing about delivery.
+                        return;
+                    };
+                    if item.accepted || item.partial {
+                        Err(TOO_LATE)
+                    } else if item.state == OutboxState::Returned {
+                        Ok(UndoSend::TakenBack)
+                    } else if item.undo.is_some_and(|undo| undo.cancellation_requested) {
+                        requested.set(true);
+                        return;
+                    } else if requested.get() && matches!(item.state, OutboxState::Failed(_)) {
+                        // The outbox displays the refusal or uncertain outcome.
+                        Ok(UndoSend::InOutbox)
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
             };
-            let asked = item.undo.is_some_and(|undo| undo.cancellation_requested)
-                || item
-                    .scheduled
-                    .is_some_and(|scheduled| scheduled.cancellation_requested);
-            if !asked || changes.recv().await != Ok(false) {
-                return Err(TOO_LATE);
+            reply.try_send(answer).ok();
+        });
+        let answer = async {
+            self.send(Command::ReturnHeldOutgoing {
+                id,
+                account,
+                compose,
+            })
+            .await
+            .map_err(|error| self.take_back_refused(id, error))?;
+            incoming.recv().await.map_err(|_| Message::NotReady)?
+        };
+        let result = race(answer, timer(RETURN_WAIT)).await;
+        self.unsubscribe_event(subscription);
+        match result {
+            Either::First(Ok(UndoSend::TakenBack)) => {
+                // A second window may already have claimed it. Only the
+                // successful claimant may restore a second, editable copy.
+                self.take_back_outgoing(id).await?;
+                Ok(UndoSend::TakenBack)
+            }
+            Either::First(other) => other,
+            Either::Second(()) => {
+                self.notifications.push_outbox(
+                    id,
+                    "compose.undo.pending",
+                    (!subject.trim().is_empty()).then(|| subject.into()),
+                    Message::Label("compose.undo.pending_hint"),
+                );
+                Ok(UndoSend::InOutbox)
             }
         }
     }

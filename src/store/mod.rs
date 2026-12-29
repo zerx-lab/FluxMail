@@ -87,7 +87,7 @@ pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use attachments::AttachmentBatch;
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{
-    ComposeSender, Submission, next_compose_id, quote_offset_minutes, reserve_compose_ids,
+    ComposeSender, Submission, UndoSend, next_compose_id, quote_offset_minutes, reserve_compose_ids,
 };
 pub(crate) use contact_tools::{can_join_group, fits_group};
 pub(crate) use contacts::ContactSuggestion;
@@ -1041,11 +1041,14 @@ impl Store {
                 );
             }
         });
-        self.outbox_failures.with(|known| {
-            known.retain(|id, _| items.iter().any(|item| item.id == *id));
-        });
-        self.notifications
-            .clear_outbox(|id| !items.iter().any(|item| item.id == id));
+        let active = |id| {
+            items
+                .iter()
+                .any(|item| item.id == id && item.state != OutboxState::Returned)
+        };
+        self.outbox_failures
+            .with(|known| known.retain(|id, _| active(*id)));
+        self.notifications.clear_outbox(|id| !active(id));
         for item in &items {
             if let OutboxState::Failed(failure) = &item.state {
                 let message = self.with_servers(item.account, outbox_reason(failure));

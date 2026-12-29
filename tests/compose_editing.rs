@@ -19,7 +19,7 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_engine::{Clock, EngineConfig};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
 const GONE: Duration = Duration::from_secs(5);
@@ -337,6 +337,62 @@ fn a_refused_message_is_corrected_from_the_outbox() {
     let entry = outbox.first().unwrap();
     assert_eq!(entry.item.subject, "Night shift");
     assert_eq!(entry.envelope.recipients, ["grace@example.org"]);
+}
+
+#[test]
+fn a_late_return_reopens_with_its_file_and_blind_recipient_or_can_be_deleted_explicitly() {
+    for delete in [false, true] {
+        let dir = tempdir().unwrap();
+        seed(dir.path());
+        {
+            let mut app = start(dir.path());
+            send_with_everything(&mut app, dir.path());
+        }
+        {
+            // The server gave the message back while the editor was away.
+            let mut db = storage(dir.path());
+            let id = db.outbox(None).unwrap().first().unwrap().item.id;
+            db.set_outbox_progress(id, Some(&OutboxState::Returned), Some(&OutboxPhase::Ready))
+                .unwrap();
+        }
+        let mut app = start(dir.path());
+        app.press("role:button[Outbox]").unwrap();
+        app.wait_for("Canceled · Ready to edit").unwrap();
+        assert!(!app.screen().matches("role:button[Retry]").unwrap());
+        app.answer_dialogs_myself();
+        app.press("role:button[Delete copy…]").unwrap();
+        app.wait_until("delete local copy", GONE, |screen| {
+            screen.dialogs().iter().any(|dialog| {
+                dialog.title.as_deref() == Some("Delete the local copy of “Night shift”?")
+            })
+        })
+        .unwrap();
+        assert_eq!(storage(dir.path()).outbox(None).unwrap().len(), 1);
+        let choice = if delete { "Delete copy" } else { "Cancel" };
+        app.answer_dialog(DialogAnswer::Press(choice.to_owned()))
+            .unwrap();
+        if delete {
+            app.wait_for_gone("role:button[Edit]", GONE).unwrap();
+            assert!(!app.screen().matches(SEND_LATER).unwrap());
+        } else {
+            app.wait_for("role:button[Edit]").unwrap();
+            app.press("role:button[Edit]").unwrap();
+            app.wait_for(SEND_LATER).unwrap();
+            for part in [
+                "grace@example.org",
+                "eve@example.org",
+                "Check the telescope.",
+                "notes.txt",
+            ] {
+                app.wait_for(part).unwrap();
+            }
+            assert_eq!(
+                app.screen().input_text(SUBJECT).unwrap(),
+                Some("Night shift")
+            );
+        }
+        assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    }
 }
 
 #[test]

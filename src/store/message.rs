@@ -135,6 +135,21 @@ impl Message {
 pub(crate) fn outbox_failure(item: &OutboxItem) -> &'static str {
     if item.kind == OutboxKind::SaveDraft {
         "compose.outbox.save_failed"
+    } else if !item.accepted
+        && (item.undo.is_some_and(|undo| undo.on_server)
+            || item
+                .scheduled
+                .is_some_and(|scheduled| scheduled.on_server && scheduled.cancelable))
+    {
+        if item.undo.is_some_and(|undo| undo.cancellation_requested)
+            || item
+                .scheduled
+                .is_some_and(|scheduled| scheduled.cancellation_requested)
+        {
+            "compose.undo.pending"
+        } else {
+            "compose.undo.held"
+        }
     } else if !item.accepted {
         match &item.state {
             OutboxState::Failed(failure) if failure.kind == FailureKind::Unconfirmed => {

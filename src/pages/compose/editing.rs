@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     nav::{ComposeRequest, EditedDraft, Nav},
-    store::{Message, Store, next_compose_id},
+    store::{Message, Store, UndoSend, next_compose_id},
     ui::RichDocSession,
 };
 
@@ -149,9 +149,13 @@ pub(super) fn offer_undo(store: Store, nav: Nav, cache: ComposeTabCache, session
             let snapshot = Rc::clone(&snapshot);
             let request = request.clone();
             store.run_operation(async move {
-                if let Err(error) = store.undo_send(sent).await {
-                    store.report("compose.undo.failed", error);
-                    return;
+                match store.undo_send(snapshot.sender.account, sent).await {
+                    Ok(UndoSend::TakenBack) => {}
+                    Ok(UndoSend::InOutbox) => return,
+                    Err(error) => {
+                        store.report("compose.undo.failed", error);
+                        return;
+                    }
                 }
                 let next = next_compose_id();
                 store.pass_draft_on(sent, next);
