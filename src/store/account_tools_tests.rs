@@ -433,6 +433,7 @@ impl Server {
                     scheduled: None,
                     accepted: false,
                     partial: false,
+                    invitation_reply: None,
                     undelivered: Vec::new(),
                 }])
             }

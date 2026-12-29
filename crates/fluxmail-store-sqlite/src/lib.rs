@@ -1608,12 +1608,15 @@ impl Storage for SqliteStorage {
 
     // Outbox
 
-    fn enqueue_outbox_copies(
+    fn enqueue_outbox_work(
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
+        dispatch: Option<fluxmail_engine::InvitationDispatch>,
+        supersedes: Option<OutboxId>,
     ) -> Result<OutboxEntry, StorageError> {
-        self.worker.run(move |db| outbox::enqueue(db, new, copies))
+        self.worker
+            .run(move |db| outbox::enqueue(db, new, copies, dispatch, supersedes))
     }
 
     fn outbox_copy_raw(

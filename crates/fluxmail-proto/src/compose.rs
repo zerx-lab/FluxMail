@@ -485,6 +485,18 @@ pub struct Scheduled {
     pub cancellation_requested: bool,
 }
 
+/// The local choice attached to a calendar reply. A queued choice must
+/// not be confused with an answer the organizer's server has accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationReply {
+    pub message: crate::MessageId,
+    pub uid: String,
+    pub sequence: u32,
+    /// The original instance, even for a meeting that was moved.
+    pub recurrence_id: Option<crate::EventTime>,
+    pub response: crate::InvitationResponse,
+}
+
 /// A message waiting to be sent or stored as a draft. Messages are queued
 /// first, so writing works offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,6 +531,8 @@ pub struct OutboxItem {
     /// them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undelivered: Vec<BlindCopy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation_reply: Option<InvitationReply>,
 }
 
 /// A `Bcc` recipient whose copy is sent apart from the message.

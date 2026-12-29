@@ -7921,6 +7921,114 @@ fn invitation_record(account: AccountId, instance: &str) -> InvitationRecord {
 }
 
 #[test]
+fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let (account, identity) = storage
+        .insert_account_with_identity(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let record = invitation_record(account.id, "");
+    let original = MessageId::new(40);
+    let reply = engine::InvitationDispatch {
+        choice: fluxmail_proto::InvitationReply {
+            message: original,
+            uid: record.uid.clone(),
+            sequence: record.sequence,
+            recurrence_id: None,
+            response: InvitationResponse::Tentative,
+        },
+        identity: identity.id,
+        attendee: record.attendees.first().unwrap().participant.clone(),
+        request: Box::new(fluxmail_proto::Invitation {
+            method: fluxmail_proto::InvitationMethod::Request,
+            uid: record.uid.clone(),
+            sequence: record.sequence,
+            recurrence_id: None,
+            stamp: record.stamp,
+            summary: None,
+            location: None,
+            description: None,
+            start: None,
+            end: None,
+            recurrence: None,
+            exdates: Vec::new(),
+            status: None,
+            comment: None,
+            organizer: Some(Participant {
+                address: "bob@example.org".to_owned(),
+                ..record.attendees.first().unwrap().participant.clone()
+            }),
+            sent_by: None,
+            attendees: Vec::new(),
+            exceptions: Vec::new(),
+            state: Default::default(),
+        }),
+        attendance_only: true,
+        version: Some((record.sequence, record.stamp)),
+        series: None,
+        previous: None,
+        participant: record.attendees.first().cloned(),
+    };
+    let mail = || NewOutbox {
+        reply_of: Some(original),
+        ..queued(account.id, 0, "Invitation", 10)
+    };
+    let original = storage
+        .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), None)
+        .unwrap();
+    let id = original.item.id;
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.outbox_entry(id).unwrap().as_ref(), Some(&original));
+    assert_eq!(original.item.invitation_reply, Some(reply.choice.clone()));
+    let mut wrong = reply.clone();
+    wrong.choice.recurrence_id = Some(fluxmail_proto::EventTime {
+        zone: fluxmail_proto::EventZone::Utc,
+        seconds: 1_764_547_200,
+        all_day: false,
+    });
+    assert!(
+        storage
+            .enqueue_outbox_work(mail(), vec![], Some(wrong), Some(id))
+            .is_err()
+    );
+    assert_eq!(storage.outbox(None).unwrap(), [original]);
+    let mut changed = reply.clone();
+    changed.choice.response = InvitationResponse::Declined;
+    changed.attendee.status = ParticipationStatus::Declined;
+    let updated = storage
+        .enqueue_outbox_work(mail(), vec![], Some(changed.clone()), Some(id))
+        .unwrap();
+    assert_ne!(updated.item.id, id);
+    assert!(!storage.delete_outbox(id).unwrap());
+    let next = updated.item.id;
+    storage
+        .set_outbox_progress(next, None, Some(&OutboxPhase::Submitting))
+        .unwrap();
+    assert!(
+        storage
+            .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), Some(next))
+            .is_err()
+    );
+    storage
+        .set_outbox_progress(next, None, Some(&OutboxPhase::Submitted))
+        .unwrap();
+    assert!(
+        storage
+            .enqueue_outbox_work(mail(), vec![], Some(reply), Some(next))
+            .is_err()
+    );
+    drop(storage);
+    let storage = SqliteStorage::open(&path).unwrap();
+    let all = storage.outbox(None).unwrap();
+    assert_eq!(all.len(), 1);
+    let remaining = all.first().unwrap();
+    assert!(remaining.item.accepted);
+    assert_eq!(remaining.dispatch.as_ref(), Some(&changed));
+}
+
+#[test]
 fn what_an_account_remembers_of_an_event_is_kept_per_instance_and_goes_with_the_account() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let ada = storage

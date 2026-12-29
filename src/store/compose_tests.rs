@@ -186,6 +186,7 @@ impl Scripted {
             scheduled: None,
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         });
         self.outbox_changed();
@@ -613,6 +614,7 @@ fn HeldReturn() -> impl IntoElement {
             scheduled: None,
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         });
         request.outbox_changed();
@@ -790,6 +792,7 @@ fn HeldSends() -> impl IntoElement {
             scheduled: None,
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         });
         engine.outbox_changed();
@@ -1242,6 +1245,7 @@ fn compose_ids_keep_clear_of_those_the_outbox_holds() {
         scheduled: None,
         accepted: false,
         partial: false,
+        invitation_reply: None,
         undelivered: Vec::new(),
     };
     compose::pass_compose_ids(&[item]);

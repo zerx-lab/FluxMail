@@ -5391,14 +5391,27 @@ impl Storage for MemoryStorage {
         Ok(deleted)
     }
 
-    fn enqueue_outbox_copies(
+    fn enqueue_outbox_work(
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
+        dispatch: Option<crate::InvitationDispatch>,
+        supersedes: Option<OutboxId>,
     ) -> Result<OutboxEntry, StorageError> {
         let mut data = locked(&self.0);
         if !data.account_exists(new.account) {
             return Err(failure("no such account"));
+        }
+        if let Some(id) = supersedes {
+            let Some(index) = data.outbox.iter().position(|row| {
+                row.entry.item.id == id
+                    && dispatch
+                        .as_ref()
+                        .is_some_and(|reply| reply.may_replace(new.account, &row.entry))
+            }) else {
+                return Err(failure("the previous reply is not replaceable"));
+            };
+            data.outbox.remove(index);
         }
         data.last_outbox += 1;
         let (undo, scheduled) = new.phase.show(new.schedule);
@@ -5428,7 +5441,9 @@ impl Storage for MemoryStorage {
                 accepted: accepted(new.kind, &new.phase, &copies, false),
                 partial: false,
                 undelivered: undelivered(&copies, &OutboxState::Queued),
+                invitation_reply: dispatch.as_ref().map(|reply| reply.choice.clone()),
             },
+            dispatch,
             envelope: new.envelope,
             replaces: new.replaces,
             reply_of: new.reply_of,

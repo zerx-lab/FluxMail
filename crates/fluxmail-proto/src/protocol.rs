@@ -2868,6 +2868,7 @@ mod tests {
             }),
             accepted: true,
             partial: true,
+            invitation_reply: None,
             undelivered: vec![
                 crate::BlindCopy {
                     address: "carol@example.org".to_owned(),
@@ -3604,7 +3605,15 @@ mod tests {
             r#"["mbox","eml"]"#
         );
         round_trip(&Response::Identities(vec![identity()]));
-        round_trip(&Response::Outbox(vec![outbox_item()]));
+        let mut answer = outbox_item();
+        answer.invitation_reply = Some(crate::InvitationReply {
+            message: MessageId::new(6),
+            uid: "weekly@example.org".to_owned(),
+            sequence: 2,
+            recurrence_id: None,
+            response: crate::InvitationResponse::Accepted,
+        });
+        round_trip(&Response::Outbox(vec![outbox_item(), answer]));
         round_trip(&Response::Keys(vec![key()]));
         round_trip(&Response::ExportKey("-----BEGIN PGP".to_owned()));
         round_trip(&Response::RevocationCertificate(

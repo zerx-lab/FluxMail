@@ -405,6 +405,7 @@ mod tests {
             scheduled: None,
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         };
         let undoable = OutboxItem {

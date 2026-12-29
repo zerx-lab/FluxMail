@@ -1442,6 +1442,19 @@ pub trait Storage: Send {
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
+    ) -> Result<OutboxEntry, StorageError> {
+        self.enqueue_outbox_work(new, copies, None, None)
+    }
+
+    /// Persist a reply's booking information with the bytes. An unsent
+    /// earlier choice for the same instance can be replaced, atomically,
+    /// under a fresh id. A stale cancel must never remove its successor.
+    fn enqueue_outbox_work(
+        &mut self,
+        new: NewOutbox,
+        copies: Vec<NewCopy>,
+        dispatch: Option<InvitationDispatch>,
+        supersedes: Option<OutboxId>,
     ) -> Result<OutboxEntry, StorageError>;
 
     /// The raw bytes of the copy `recipient` gets of the entry's message.
@@ -2702,10 +2715,59 @@ pub struct Filing {
     pub to: Option<MailboxId>,
 }
 
+/// What to validate before handing an invitation reply to the server, and
+/// whose status to update after acceptance. This stays on the device. The
+/// calendar and the original message keep their last confirmed answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationDispatch {
+    pub choice: fluxmail_proto::InvitationReply,
+    pub identity: IdentityId,
+    pub attendee: Participant,
+    /// Only the reviewed occurrence. No raw message, comments or other
+    /// exceptions. A normal reply needs only the organizer and version.
+    pub request: Box<fluxmail_proto::Invitation>,
+    pub attendance_only: bool,
+    /// The invitation version known when the person chose an answer. A
+    /// single occurrence may have no separate record until the first reply.
+    pub version: Option<(u32, Option<i64>)>,
+    pub series: Option<(u32, Option<i64>)>,
+    pub previous: Option<InvitationResponse>,
+    pub participant: Option<InvitationAttendee>,
+}
+
+impl InvitationDispatch {
+    pub fn same_meeting(&self, other: &Self) -> bool {
+        self.choice.uid == other.choice.uid
+            && crate::invites::instance_key(self.choice.recurrence_id.as_ref())
+                == crate::invites::instance_key(other.choice.recurrence_id.as_ref())
+    }
+
+    /// Only an ordinary, definitely unsent reply can be superseded. In
+    /// particular the server could have taken a reply with a lost result.
+    pub fn may_replace(&self, account: AccountId, old: &OutboxEntry) -> bool {
+        old.item.account == account
+            && old.item.kind == OutboxKind::Send
+            && !old.item.accepted
+            && !old.delivered
+            && !old.reached
+            && !old.uncertain
+            && matches!(
+                old.phase,
+                OutboxPhase::Ready | OutboxPhase::LocalHold { .. }
+            )
+            && matches!(old.item.state, OutboxState::Queued | OutboxState::Failed(_))
+            && old
+                .dispatch
+                .as_ref()
+                .is_some_and(|prior| self.same_meeting(prior))
+    }
+}
+
 /// An outbox entry, without its raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub item: OutboxItem,
+    pub dispatch: Option<InvitationDispatch>,
     /// A durable delivery checkpoint, including a split SMTP group whose
     /// remaining recipients are still pending. Does not change retryability.
     pub delivered: bool,

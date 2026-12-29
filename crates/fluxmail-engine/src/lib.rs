@@ -111,10 +111,10 @@ pub use storage::CalendarReminderFire;
 pub use storage::{
     AttachmentListing, AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage,
     DkimSetup, Filing, FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee,
-    InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
-    MailboxSwitched, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
-    NetworkOptions, NewCopy, NewKey, NewMessage, NewOp, NewOutbox, ObjectRef, OpId, OpKind,
-    OutboxCopy, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, RecordSource, Relocated,
+    InvitationDispatch, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
+    MailboxRecord, MailboxSwitched, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
+    MessageText, NetworkOptions, NewCopy, NewKey, NewMessage, NewOp, NewOutbox, ObjectRef, OpId,
+    OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, RecordSource, Relocated,
     Relocation, Schedule, SenderLogoRecord, SiteIconRecord, Storage, StorageError, StoredMailbox,
     StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, partial, undelivered,
 };

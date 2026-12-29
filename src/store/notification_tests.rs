@@ -312,6 +312,7 @@ impl Backend for ScriptedBackend {
                     scheduled: None,
                     accepted: false,
                     partial: false,
+                    invitation_reply: None,
                     undelivered: Vec::new(),
                 }]))
                 .unwrap();
@@ -388,6 +389,7 @@ fn failed_send(reason: &str) -> OutboxItem {
         scheduled: None,
         accepted: false,
         partial: false,
+        invitation_reply: None,
         undelivered: Vec::new(),
     }
 }
