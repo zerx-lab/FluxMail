@@ -6,7 +6,7 @@ use fluxmail_proto::{
     AccountId, AttachmentCache, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
     LocalMailCoverage, MailboxId, MessageId, MessageRecord, OrganizerCursor, OrganizerItem,
     OrganizerPage, OrganizerQuery, OrganizerView, ReplyReminder, RetentionPolicy, SearchScope,
-    SubscriptionKey, TaskFilter, sender_key,
+    SubscriptionKey, TaskFilter, TaskLabelField, sender_key,
 };
 use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value};
 
@@ -18,6 +18,45 @@ use crate::{
     messages::{same_server_message_sql, summaries_in_order},
     views,
 };
+
+pub(crate) fn task_labels(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    field: TaskLabelField,
+    text: &str,
+) -> Result<Vec<String>, StorageError> {
+    let field = match field {
+        TaskLabelField::Project => "project",
+        TaskLabelField::Person => "person",
+    };
+    // Read only the active value. Prefer the spelling on the newest mail,
+    // and narrow before limiting, including for literal '%' and '_'.
+    let sql = format!(
+        "WITH labels AS (
+            SELECT json_extract(r.record,'$.task.{field}') AS label, m.date, m.id
+            FROM message_records r JOIN messages m ON m.id = r.message_id
+            JOIN mailboxes b ON b.id = m.mailbox_id
+            WHERE b.account_id = ? AND m.draft = 0
+              AND b.role NOT IN ('junk','trash','drafts')
+        ), matching AS (
+            SELECT label, date, id,
+                   row_number() OVER (PARTITION BY lower(label) ORDER BY date DESC, id DESC) AS position
+            FROM labels WHERE label <> '' AND instr(lower(label), ?) > 0
+        )
+        SELECT label FROM matching WHERE position = 1 ORDER BY date DESC, id DESC LIMIT 20"
+    );
+    query(
+        db,
+        &sql,
+        vec![
+            account.get().into(),
+            text.trim().to_ascii_lowercase().into(),
+        ],
+    )?
+    .iter()
+    .map(|row| column(row, "label"))
+    .collect()
+}
 
 pub(crate) fn next_task_reminder(
     db: &impl ConnectionTrait,

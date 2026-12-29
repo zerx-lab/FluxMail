@@ -1251,6 +1251,17 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| organizer::page(db, &request))
     }
 
+    fn task_labels(
+        &self,
+        account: AccountId,
+        field: fluxmail_proto::TaskLabelField,
+        text: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let text = text.to_owned();
+        self.worker
+            .run(move |db| organizer::task_labels(db, account, field, &text))
+    }
+
     fn local_mail_coverage(
         &self,
         scope: fluxmail_proto::SearchScope,

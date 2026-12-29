@@ -4,8 +4,8 @@
 mod archive;
 
 use fluxmail_proto::{
-    Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerPage, OrganizerQuery,
-    OrganizerView, TaskStatus,
+    AccountId, Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerPage,
+    OrganizerQuery, OrganizerView, TaskLabelField, TaskStatus,
 };
 
 use super::Engine;
@@ -33,6 +33,19 @@ impl Engine {
             return Err(Error::InvalidSearch("invalid organizer filter".to_owned()));
         }
         Ok(self.shared.lock()?.organizer(&query)?)
+    }
+
+    pub(super) fn task_labels(
+        &self,
+        account: AccountId,
+        field: TaskLabelField,
+        text: &str,
+    ) -> Result<Vec<String>, Error> {
+        let text = text.trim();
+        if !MailTask::valid_label(text) {
+            return Err(Error::InvalidSearch("invalid task label".to_owned()));
+        }
+        Ok(self.shared.lock()?.task_labels(account, field, text)?)
     }
 
     pub(super) fn message_record(&self, id: MessageId) -> Result<MessageRecord, Error> {
@@ -355,6 +368,42 @@ mod tests {
         assert_eq!(task.note, "private");
         assert_eq!(task.due, Some(2000));
         assert_eq!(task.remind_at, None);
+    }
+
+    #[test]
+    fn task_label_query_keeps_the_requested_field_and_rejects_invalid_fragments() {
+        use fluxmail_proto::{Query, Response};
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Plan", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        engine
+            .set_message_record(
+                id,
+                &MessageRecord::default(),
+                &MessageRecord {
+                    task: Some(MailTask {
+                        project: "Budget".into(),
+                        person: "Lee".into(),
+                        ..MailTask::default()
+                    }),
+                    ..MessageRecord::default()
+                },
+            )
+            .unwrap();
+        let query = |text: &str| {
+            engine.query(Query::TaskLabels {
+                account,
+                field: TaskLabelField::Person,
+                text: text.into(),
+            })
+        };
+        assert!(matches!(query(" LEE "), Ok(Response::TaskLabels(labels)) if labels == ["Lee"]));
+        assert!(matches!(query("Budget"), Ok(Response::TaskLabels(labels)) if labels.is_empty()));
+        assert!(matches!(query("A\nB"), Err(Error::InvalidSearch(_))));
     }
 
     #[test]

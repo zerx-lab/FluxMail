@@ -1110,6 +1110,14 @@ pub trait Storage: Send {
         request: &fluxmail_proto::OrganizerQuery,
     ) -> Result<fluxmail_proto::OrganizerPage, StorageError>;
 
+    /// Up to twenty nonempty, matching primary labels in one account.
+    fn task_labels(
+        &self,
+        account: AccountId,
+        field: fluxmail_proto::TaskLabelField,
+        text: &str,
+    ) -> Result<Vec<String>, StorageError>;
+
     /// The earliest active alarm, including ones missed while the app was closed.
     fn next_task_reminder(&self) -> Result<Option<(MessageId, i64)>, StorageError>;
 

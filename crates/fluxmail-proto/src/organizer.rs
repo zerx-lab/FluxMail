@@ -36,6 +36,14 @@ pub enum TaskStatus {
     Done,
 }
 
+/// The two local, reusable fields of a task. Neither is an address book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskLabelField {
+    Project,
+    Person,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailTask {
     pub status: TaskStatus,

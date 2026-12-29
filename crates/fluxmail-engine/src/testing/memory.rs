@@ -4283,6 +4283,20 @@ impl Storage for MemoryStorage {
         Ok(organizer::page(&locked(&self.0), request))
     }
 
+    fn task_labels(
+        &self,
+        account: AccountId,
+        field: fluxmail_proto::TaskLabelField,
+        text: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        Ok(organizer::task_labels(
+            &locked(&self.0),
+            account,
+            field,
+            text,
+        ))
+    }
+
     fn local_mail_coverage(
         &self,
         scope: SearchScope,

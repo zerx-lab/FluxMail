@@ -338,6 +338,65 @@ fn organizer_cleanup_keeps_unread_starred_pinned_deferred_and_tracked_messages()
 }
 
 #[test]
+fn organizer_task_labels_are_account_local_and_match_literal_fragments_before_limiting() {
+    use fluxmail_proto::TaskLabelField::{Person, Project};
+    let mut db = empty_storage();
+    let owner = account(&mut db);
+    let other = db
+        .insert_account(&NewAccount {
+            display_name: "Office".to_owned(),
+            address: EmailAddress::parse("office@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox);
+    let elsewhere = folder(&mut db, other, MailboxRole::Inbox);
+    let trash = folder(&mut db, owner, MailboxRole::Trash);
+    let drafts = folder(&mut db, owner, MailboxRole::Drafts);
+    let mut add = |folder, uid, project: &str, person: &str| {
+        let mut message = mail(uid, "Team update", &[]);
+        message.date = 1000 + i64::from(uid);
+        let id = insert(&mut db, folder, message);
+        db.set_message_record(
+            id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    project: project.into(),
+                    person: person.into(),
+                    ..task(TaskStatus::Done)
+                }),
+                other_tasks: vec![MailTask {
+                    person: "Historical".into(),
+                    ..task(TaskStatus::Waiting)
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    add(inbox, 1, "Q1%_Plan", "Jack");
+    for uid in 2..=27 {
+        add(inbox, uid, &format!("Office {uid}"), "Joy");
+    }
+    add(inbox, 28, "OFFICE 27", "JOY");
+    add(inbox, 29, "", "");
+    add(elsewhere, 30, "Other", "Another");
+    add(trash, 31, "Discarded", "Trashed");
+    add(drafts, 32, "Private draft", "Draft");
+    let projects = db.task_labels(owner, Project, "").unwrap();
+    assert_eq!(projects.len(), 20);
+    assert_eq!(projects.first().map(String::as_str), Some("OFFICE 27"));
+    assert_eq!(projects.last().map(String::as_str), Some("Office 8"));
+    assert_eq!(
+        db.task_labels(owner, Project, " %_pL ").unwrap(),
+        ["Q1%_Plan"]
+    );
+    assert_eq!(db.task_labels(owner, Person, "").unwrap(), ["JOY", "Jack"]);
+    assert_eq!(db.task_labels(other, Person, "").unwrap(), ["Another"]);
+    assert!(db.task_labels(owner, Person, "%").unwrap().is_empty());
+}
+
+#[test]
 fn organizer_team_filters_count_and_page_only_current_tasks_in_the_chosen_account() {
     let mut db = empty_storage();
     let first = account(&mut db);

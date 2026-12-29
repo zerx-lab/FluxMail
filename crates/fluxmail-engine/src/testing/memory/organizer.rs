@@ -2,9 +2,9 @@
 
 use super::{StorageData, StoredMessage, same_server_message};
 use fluxmail_proto::{
-    Expense, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord, OrganizerCursor,
+    AccountId, Expense, ExpenseFilter, ExpenseStatus, MailboxRole, MessageRecord, OrganizerCursor,
     OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RetentionPolicy,
-    Screening, TaskFilter, TaskStatus, sender_key,
+    Screening, TaskFilter, TaskLabelField, TaskStatus, sender_key,
 };
 use std::collections::HashMap;
 
@@ -160,16 +160,51 @@ fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
     }
 }
 
+fn eligible_message(data: &StorageData, row: &StoredMessage) -> bool {
+    !row.summary.flags.draft
+        && !matches!(
+            data.role_of(row),
+            Some(MailboxRole::Junk | MailboxRole::Trash | MailboxRole::Drafts)
+        )
+}
+
+pub(super) fn task_labels(
+    data: &StorageData,
+    account: AccountId,
+    field: TaskLabelField,
+    text: &str,
+) -> Vec<String> {
+    let text = text.trim().to_ascii_lowercase();
+    let mut recent = Vec::new();
+    for row in &data.messages {
+        if row.summary.account != account || !eligible_message(data, row) {
+            continue;
+        }
+        let Some(task) = &row.record.task else {
+            continue;
+        };
+        let label = match field {
+            TaskLabelField::Project => &task.project,
+            TaskLabelField::Person => &task.person,
+        };
+        if !label.is_empty() && label.to_ascii_lowercase().contains(&text) {
+            recent.push((row.summary.date, row.summary.id, label));
+        }
+    }
+    recent.sort_unstable_by_key(|(date, id, _)| std::cmp::Reverse((*date, *id)));
+    let mut seen = std::collections::HashSet::new();
+    recent
+        .into_iter()
+        .filter(|(_, _, label)| seen.insert(label.to_ascii_lowercase()))
+        .take(20)
+        .map(|(_, _, label)| label.clone())
+        .collect()
+}
+
 pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPage {
     let mut rows = Vec::new();
     let mut grouped = HashMap::new();
-    let eligible = |m: &StoredMessage| {
-        !m.summary.flags.draft
-            && !matches!(
-                data.role_of(m),
-                Some(MailboxRole::Junk | MailboxRole::Trash | MailboxRole::Drafts)
-            )
-    };
+    let eligible = |m: &StoredMessage| eligible_message(data, m);
     let exact = matches!(
         request.view,
         OrganizerView::Expenses(ExpenseFilter::SameNumber { .. })

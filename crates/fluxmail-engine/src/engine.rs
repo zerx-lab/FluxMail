@@ -511,6 +511,13 @@ impl Engine {
                     .sender_groups(scope, by, before, limit)?,
             )),
             Query::Organizer(request) => self.organizer(request).map(Response::Organizer),
+            Query::TaskLabels {
+                account,
+                field,
+                text,
+            } => self
+                .task_labels(account, field, &text)
+                .map(Response::TaskLabels),
             Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
             Query::RecordArchive(account) => {
                 self.record_archive(account).map(Response::RecordArchive)

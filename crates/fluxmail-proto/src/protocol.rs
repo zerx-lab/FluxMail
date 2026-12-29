@@ -120,6 +120,13 @@ pub enum Query {
     ScopePage(crate::ScopePageRequest),
     /// Local mail, grouped or filtered for a specific inbox task.
     Organizer(crate::OrganizerQuery),
+    /// Up to twenty distinct labels on this account's current tasks.
+    /// Newest messages first, with literal substring matching.
+    TaskLabels {
+        account: AccountId,
+        field: crate::TaskLabelField,
+        text: String,
+    },
     MessageRecord(MessageId),
     RecordArchive(AccountId),
     /// Independently importable JSON documents of at most 240 KiB each.
@@ -885,6 +892,7 @@ pub enum Response {
     SenderGroups(Vec<crate::SenderGroup>),
     ScopePage(crate::ScopePage),
     Organizer(crate::OrganizerPage),
+    TaskLabels(Vec<String>),
     MessageRecord(crate::MessageRecord),
     RecordArchive(crate::RecordArchive),
     RecordArchiveParts(Vec<crate::RecordArchive>),
