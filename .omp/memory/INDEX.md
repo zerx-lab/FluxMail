@@ -53,4 +53,6 @@
 - [gmail-app-password](entries/gmail-app-password.md) · decision · Gmail 的非 OAuth 登录选应用专用密码走 IMAP/SMTP，不做刷新令牌导入；Google 不在 OAuth 之外签发 Gmail 令牌
 - [app-update-like-tern](entries/app-update-like-tern.md) · preference · 应用更新的视觉与交互照 Tern:后台静默检查下载，就绪时提示一次并在标题栏常驻“重启以更新”胶囊；替换应用前必须先调 nsh_core::restart::remember_program，否则 restart() 会启动被移走的旧程序；NSH fetch 无下载进度，用 Range 分段取
 - [nsh-windows-caption-buttons](entries/nsh-windows-caption-buttons.md) · gotcha · NSH 0.11.0 Windows 上 transparent 窗口按 frameless 处理，不画系统标题按钮；要让 app 自绘需设 TitleBarOptions.controls = App 并用 window_control 视图（不能加 on_press，否则命中测试不再当窗口框架）
+- [cloud-private-repo](entries/cloud-private-repo.md) · decision · 云端指 FluxMail 的运营管理后台,不是网页邮箱;不开源,放同级私有仓库 FluxMailCloud:后端 Go,前端 React + Tailwind + TanStack 且不做 SSR;首期只有统计与用户账号、单管理员;账号独立,不与 FluxCloud 打通
+- [settings-sync](entries/settings-sync.md) · decision · 邮箱配置同步:用户选择服务器可读而非端到端加密,但数据库只存 AES-256-GCM 密文(密钥首次启动自动生成,文件只增不删,换密钥不丢数据),管理员查看时才解密并记日志;引擎逐条三方合并,本地与云端各记摘要;服务器设置、信任项、会发信的规则与自动回复不随同步改写
 - [website-tern-editorial](entries/website-tern-editorial.md) · preference · 官网借鉴 stencil.so/tern 的编辑式双栏 hero、编号章节、吸顶章节目录、轻量滚动揭示和手动主题切换，但保持邮箱客户端的克制；下载信息取 CNB 镜像 latest.json 的版本并按固定安装包命名拼链接，移动端仅标注开发中
