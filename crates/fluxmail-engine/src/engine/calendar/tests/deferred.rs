@@ -207,3 +207,45 @@ fn changing_a_single_occurrence_or_hiding_its_calendar_retires_the_pending_alarm
     assert!(tick(&engine, &events).1.is_empty());
     assert!(engine.calendar_reminder(&token).unwrap().is_none());
 }
+
+#[test]
+fn preparation_and_join_reminders_fire_once_each_and_round_trip_as_local_alarms() {
+    let (fx, app) = engine();
+    let now = fx.clock.now();
+    let events = app.subscribe();
+    let event = meeting(&app, now, &[0, 5, 10, 5]);
+    let expected = vec![
+        EventReminder { minutes_before: 0 },
+        EventReminder { minutes_before: 5 },
+        EventReminder { minutes_before: 10 },
+    ];
+    assert_eq!(event.reminders, expected);
+    let mut distinct = std::collections::HashSet::new();
+    for elapsed in [0, 300, 600] {
+        fx.clock.set(now + elapsed);
+        let (_, tokens) = tick(&app, &events);
+        assert_eq!(tokens.len(), 1);
+        let token = tokens.first().unwrap();
+        assert!(distinct.insert(token.clone()));
+        let target = app.calendar_reminder(token).unwrap().unwrap();
+        assert_eq!(target.start, now + 600);
+        assert_eq!(target.reminders, expected);
+        app.shared.calendar_reminders.lock().unwrap().clear();
+        assert!(tick(&app, &events).1.is_empty());
+    }
+
+    let data = app.calendar_export(event.calendar, Some(event.id)).unwrap();
+    let (_other, reopened) = engine();
+    reopened
+        .calendar_import(
+            local_calendar(&reopened),
+            &data.0,
+            Some(fluxmail_proto::CalendarImport {
+                add: 1,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let restored = occurrences(&reopened, now, now + 3600).pop().unwrap();
+    assert_eq!(restored.reminders, expected);
+}

@@ -3,6 +3,7 @@
 
 mod free;
 mod participants;
+mod reminders;
 pub(super) mod reuse;
 
 use std::rc::Rc;
@@ -77,33 +78,16 @@ pub(super) fn overlay(planner: Planner) -> impl IntoElement {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reminder {
-    None,
-    Before(u32),
-    /// Several, or a time this menu does not offer: kept as they are.
-    Kept,
-}
-
-const REMINDERS: [(Reminder, &str); 7] = [
-    (Reminder::None, "calendar.reminder.none"),
-    (Reminder::Before(0), "calendar.reminder.start"),
-    (Reminder::Before(5), "calendar.reminder.5"),
-    (Reminder::Before(10), "calendar.reminder.10"),
-    (Reminder::Before(15), "calendar.reminder.15"),
-    (Reminder::Before(30), "calendar.reminder.30"),
-    (Reminder::Before(60), "calendar.reminder.60"),
-];
-
 /// When a reminder comes, as the form's menu calls it where that has it.
 pub(super) fn reminder_text(minutes: u32) -> String {
     const HOUR: u32 = 60;
     const DAY: u32 = 24 * HOUR;
-    let offered = REMINDERS
+    let offered = reminders::PRESETS
         .iter()
-        .find(|(offered, _)| *offered == Reminder::Before(minutes));
+        .find(|(offered, _)| *offered == Some(minutes));
     match offered {
         Some((_, key)) => nsh_core::t!(*key),
+        None if minutes == 1 => nsh_core::t!("calendar.team.reminders.minute"),
         None if minutes == DAY => nsh_core::t!("calendar.reminder.day"),
         None if minutes.is_multiple_of(DAY) => {
             nsh_core::t!("calendar.reminder.days", count = minutes / DAY)
@@ -112,27 +96,6 @@ pub(super) fn reminder_text(minutes: u32) -> String {
             nsh_core::t!("calendar.reminder.hours", count = minutes / HOUR)
         }
         None => nsh_core::t!("calendar.reminder.minutes", count = minutes),
-    }
-}
-
-impl Reminder {
-    fn of(event: &CalendarEvent) -> Self {
-        Self::from_list(&event.reminders)
-    }
-
-    fn from_list(reminders: &[EventReminder]) -> Self {
-        match reminders {
-            [] => Self::None,
-            [one] => {
-                let choice = Self::Before(one.minutes_before);
-                if REMINDERS.iter().any(|(offered, _)| *offered == choice) {
-                    choice
-                } else {
-                    Self::Kept
-                }
-            }
-            _ => Self::Kept,
-        }
     }
 }
 
@@ -255,7 +218,7 @@ struct Fields {
     end: Option<i64>,
     all_day: bool,
     calendar: Option<CalendarId>,
-    reminder: Reminder,
+    reminders: Rc<Vec<EventReminder>>,
     repeat: Repeat,
     count: String,
 }
@@ -509,7 +472,7 @@ impl Fields {
                     end: None,
                     all_day: false,
                     calendar: chosen.or(calendar),
-                    reminder: Reminder::Before(10),
+                    reminders: Rc::new(vec![EventReminder { minutes_before: 10 }]),
                     repeat: Repeat::Never,
                     count: String::new(),
                 };
@@ -524,7 +487,7 @@ impl Fields {
                     fields.title.clone_from(title);
                     fields.location.clone_from(location);
                     fields.description.clone_from(description);
-                    fields.reminder = Reminder::from_list(reminders);
+                    fields.reminders = Rc::new(reminders.clone());
                 }
                 fields.take(*when);
                 fields
@@ -544,7 +507,7 @@ impl Fields {
             end: instant(&event.end),
             all_day: false,
             calendar: Some(event.calendar),
-            reminder: Reminder::of(event),
+            reminders: Rc::new(event.reminders.clone()),
             repeat: Repeat::Never,
             count: String::new(),
         };
@@ -586,7 +549,7 @@ impl Fields {
             location: occurrence.location.clone().unwrap_or_default(),
             description: occurrence.description.clone().unwrap_or_default(),
             attendees: Rc::new(occurrence.attendees.clone()),
-            reminder: Reminder::from_list(&occurrence.reminders),
+            reminders: Rc::new(occurrence.reminders.clone()),
             ..Self::of(event)
         };
         fields.take(When::of(occurrence));
@@ -623,7 +586,7 @@ impl Fields {
             end,
             all_day,
             calendar: next.calendar,
-            reminder: kept(self.reminder, &old.reminder, &next.reminder),
+            reminders: Rc::clone(&next.reminders),
             repeat: next.repeat,
             count: next.count.clone(),
         }
@@ -796,13 +759,7 @@ impl Fields {
                 recurrence: event.recurrence.clone(),
                 exdates: Vec::new(),
                 overrides,
-                reminders: match self.reminder {
-                    Reminder::None => Vec::new(),
-                    Reminder::Before(minutes_before) => {
-                        vec![EventReminder { minutes_before }]
-                    }
-                    Reminder::Kept => occurrence.reminders.clone(),
-                },
+                reminders: self.reminders.as_ref().clone(),
                 attendees: event.attendees.clone(),
                 message: event.message,
             });
@@ -870,14 +827,7 @@ impl Fields {
             recurrence,
             exdates,
             overrides,
-            reminders: match self.reminder {
-                Reminder::None => Vec::new(),
-                Reminder::Before(minutes_before) => vec![EventReminder { minutes_before }],
-                Reminder::Kept => match edit {
-                    Edit::Reuse { reminders, .. } => reminders.clone(),
-                    _ => event.map(|e| e.reminders.clone()).unwrap_or_default(),
-                },
-            },
+            reminders: self.reminders.as_ref().clone(),
             attendees: self.attendees.as_ref().clone(),
             message: match edit {
                 Edit::New { message, .. } => *message,
@@ -1121,7 +1071,8 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let end = signal(opening.end);
     let all_day = signal(opening.all_day);
     let calendar = signal(opening.calendar);
-    let reminder = signal(opening.reminder);
+    let reminders = signal(Rc::clone(&opening.reminders));
+    let alarms = reminders::Panel::new(reminders);
     let repeat = signal(opening.repeat);
     let count = signal(opening.count.clone());
     let fields = move || Fields {
@@ -1133,7 +1084,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
         end: end.get(),
         all_day: all_day.get(),
         calendar: calendar.get(),
-        reminder: reminder.get(),
+        reminders: reminders.get(),
         repeat: repeat.get(),
         count: count.get(),
     };
@@ -1199,7 +1150,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 end.set(fields.end);
                 all_day.set(fields.all_day);
                 calendar.set(fields.calendar);
-                reminder.set(fields.reminder);
+                reminders.set(fields.reminders);
                 repeat.set(fields.repeat);
                 count.set(fields.count);
                 held_start.set(fields.start);
@@ -1220,7 +1171,9 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 Scope::Series => &series_base,
                 Scope::Occurrence => &occurrence_base,
             };
-            if attendees.get_untracked() == base.attendees {
+            let people_changed = attendees.get_untracked() != base.attendees;
+            let alerts_changed = reminders.get_untracked() != base.reminders;
+            if !people_changed && !alerts_changed {
                 apply_scope(next);
                 return;
             }
@@ -1228,8 +1181,18 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             let apply_scope = apply_scope.clone();
             store.run_operation(async move {
                 let change = ui::confirm_destructive(
-                    nsh_core::t!("calendar.team.roster.switch_title"),
-                    "calendar.team.roster.switch_hint",
+                    nsh_core::t!(if alerts_changed && people_changed {
+                        "calendar.team.reminders.both"
+                    } else if alerts_changed {
+                        "calendar.team.reminders.switch_title"
+                    } else {
+                        "calendar.team.roster.switch_title"
+                    }),
+                    if alerts_changed {
+                        "calendar.team.reminders.switch_hint"
+                    } else {
+                        "calendar.team.roster.switch_hint"
+                    },
                     "calendar.discard",
                 )
                 .await;
@@ -1406,7 +1369,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             end: end.get(),
             all_day: all_day.get(),
             calendar: None,
-            reminder: Reminder::None,
+            reminders: Rc::default(),
             repeat: Repeat::Never,
             count: String::new(),
         }
@@ -1455,8 +1418,6 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 .into_element()
         }
     });
-    let kept_reminder =
-        occurrence_base.reminder == Reminder::Kept || series_base.reminder == Reminder::Kept;
     let kept_repeat = series_base.repeat == Repeat::Kept;
     let content = ui::dialog_body()
         .gap_4()
@@ -1603,15 +1564,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                     .on_edit(edited)
             },
         ))
-        .child(select(
-            "calendar.field.reminder",
-            REMINDERS
-                .into_iter()
-                .chain(kept_reminder.then_some((Reminder::Kept, "calendar.reminder.custom")))
-                .collect(),
-            reminder,
-            locked,
-        ))
+        .child(alarms.field(store, work, feedback))
         .child(
             ui::text_field("calendar.field.description", description)
                 .placeholder("calendar.field.description_placeholder")
@@ -1653,7 +1606,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                     ),
             ),
     );
-    framed(heading, request_close, content, footer, roster)
+    framed(heading, request_close, content, footer, roster, alarms)
 }
 
 /// The dialog around a scrolling body.
@@ -1663,12 +1616,15 @@ fn framed(
     content: impl IntoElement,
     footer: impl IntoElement,
     roster: participants::Manager,
+    alarms: reminders::Panel,
 ) -> impl IntoElement {
     let dismiss = on_close.clone();
     ui::modal(
         move || {
             if roster.open.get() {
                 nsh_core::t!("calendar.team.roster.title")
+            } else if alarms.open.get() {
+                nsh_core::t!("calendar.team.reminders.title")
             } else {
                 title()
             }
@@ -1678,6 +1634,8 @@ fn framed(
         move || {
             if roster.open.get_untracked() {
                 roster.close();
+            } else if alarms.open.get_untracked() {
+                alarms.open.set(false);
             } else {
                 dismiss();
             }
@@ -1693,7 +1651,10 @@ fn framed(
                 view()
                     .flex_1()
                     .min_h(px(0.0))
-                    .style_when(move || roster.open.get(), |s| s.hidden())
+                    .style_when(
+                        move || roster.open.get() || alarms.open.get(),
+                        |s| s.hidden(),
+                    )
                     .child(ui::dialog_header(title, on_close))
                     .child(
                         scroll()
@@ -1704,7 +1665,8 @@ fn framed(
                     )
                     .child(footer),
             )
-            .child(when(move || roster.open.get(), move || roster.form())),
+            .child(when(move || roster.open.get(), move || roster.form()))
+            .child(when(move || alarms.open.get(), move || alarms.form())),
     )
 }
 

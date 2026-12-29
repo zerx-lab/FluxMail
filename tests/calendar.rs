@@ -4420,3 +4420,136 @@ fn an_empty_local_meeting_on_a_phone_can_be_reviewed_cancelled_and_opened_as_a_d
     assert!(database(dir.path()).outbox(None).unwrap().is_empty());
     assert_eq!(stored(dir.path()), [original]);
 }
+
+#[test]
+fn a_preparation_alert_can_be_added_to_one_meeting_without_replacing_the_join_reminder() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let local = personal(&mut db);
+    db.insert_calendar_event(&CalendarEvent {
+        reminders: vec![EventReminder { minutes_before: 10 }],
+        ..series(local, "Review", 48 + 9, "FREQ=WEEKLY;COUNT=2")
+    })
+    .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    let first = format!("{REVIEW} >> nth=0");
+    app.wait_for(&first).unwrap();
+    edit(&mut app, &first);
+    app.press("role:button[Reminder: 10 minutes before]")
+        .unwrap();
+    app.press("role:menuitem[Manage reminders…]").unwrap();
+    let input = "label:Time before the event";
+    app.wait_for(input).unwrap();
+    app.press("role:radio[Days]").unwrap();
+    app.type_text(input, "29").unwrap();
+    app.press("role:button[Add reminder]").unwrap();
+    app.wait_for("Enter a whole number from 0 to 28 days, 672 hours or 40,320 minutes.")
+        .unwrap();
+    app.clear(input).unwrap();
+    app.type_text(input, "1").unwrap();
+    app.press("role:button[Add reminder]").unwrap();
+    app.wait_for("role:button[Remove reminder · 1 day before]")
+        .unwrap();
+    app.press("role:radio[Hours]").unwrap();
+    app.type_text(input, "24").unwrap();
+    app.press("role:button[Add reminder]").unwrap();
+    app.wait_for("This reminder is already on the list.")
+        .unwrap();
+    app.clear(input).unwrap();
+    app.press("role:button[Apply (2)]").unwrap();
+    app.wait_for("1 day before · 10 minutes before").unwrap();
+
+    // The quick single choice needs explicit approval to erase the list.
+    app.answer_dialogs_myself();
+    app.press("role:button[Reminder: Custom]").unwrap();
+    app.press("role:menuitemradio[30 minutes before]").unwrap();
+    app.wait_until("replacement warning", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.wait_until("keep both alerts", TIMEOUT, |screen| {
+        screen.enabled(SAVE).unwrap_or_default()
+    })
+    .unwrap();
+    assert!(has(&app, "1 day before · 10 minutes before"));
+    save(&mut app);
+    drop(app);
+
+    let events = stored(dir.path());
+    let event = events.first().unwrap();
+    let join = EventReminder { minutes_before: 10 };
+    assert_eq!(event.reminders, [join]);
+    let change = event.overrides.first().unwrap();
+    assert_eq!(change.recurrence_id, at(48 + 9));
+    assert_eq!(
+        change.reminders,
+        Some(vec![
+            join,
+            EventReminder {
+                minutes_before: 1440
+            }
+        ])
+    );
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_phone_can_cancel_and_apply_individual_reminder_edits() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Ada".to_owned(),
+        address: EmailAddress::parse("ada@example.org").unwrap(),
+    })
+    .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(NEW).unwrap();
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Workshop").unwrap();
+    let open = "role:button[Reminder: 10 minutes before]";
+    for cancel in [true, false] {
+        app.wait_for(open).unwrap();
+        let layout = app.screen().layout(open).unwrap().unwrap();
+        if layout.clipped || layout.hidden {
+            app.scroll(open, layout.bounds.origin.y - px(220.0))
+                .unwrap();
+        }
+        app.press(open).unwrap();
+        app.press("role:menuitem[Manage reminders…]").unwrap();
+        let remove = "role:button[Remove reminder · 10 minutes before]";
+        app.wait_for(remove).unwrap();
+        app.press(remove).unwrap();
+        app.wait_for("No reminders for this event.").unwrap();
+        if cancel {
+            app.press("role:button[Cancel]").unwrap();
+            continue;
+        }
+        app.type_text("label:Time before the event", "45").unwrap();
+        app.press("role:button[Add reminder]").unwrap();
+        let apply = "role:button[Apply (1)]";
+        let layout = app.screen().layout(apply).unwrap().unwrap();
+        assert!(
+            !layout.hidden && !layout.clipped && layout.bounds.right() <= px(360.0),
+            "{layout:?}"
+        );
+        app.press(apply).unwrap();
+        app.wait_for("45 minutes before").unwrap();
+    }
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(
+        events.first().unwrap().reminders,
+        [EventReminder { minutes_before: 45 }]
+    );
+}
