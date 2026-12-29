@@ -369,10 +369,8 @@ impl VCard {
             .collect();
         let organization = self
             .first("ORG")
-            .and_then(|property| components(&property.value).into_iter().next())
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+            .map(|property| components(&property.value))
+            .unwrap_or_default();
         let name_parts = self
             .first("N")
             .map(|property| components(&property.value))
@@ -388,7 +386,11 @@ impl VCard {
             name: self.name(),
             emails,
             phones,
-            organization,
+            organization: organization
+                .first()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default(),
+            department: organization.get(1).map(|s| s.trim().to_owned()),
             notes: self
                 .first("NOTE")
                 .map(Property::text)
@@ -536,8 +538,8 @@ impl VCard {
                 }
             });
         }
-        if fields.organization != held.organization {
-            self.set_organization(&fields.organization);
+        if fields.organization != held.organization || fields.department != held.department {
+            self.set_organization(&fields.organization, fields.department.as_deref());
         }
         if fields.notes != held.notes {
             let value = (!fields.notes.is_empty()).then(|| escape(&fields.notes));
@@ -638,27 +640,31 @@ impl VCard {
         self.set("N", Some(value));
     }
 
-    /// Sets the name of `ORG`, keeping the units after it (a department, a
-    /// team). Emptying it removes them too: they are units of that
-    /// organization.
-    fn set_organization(&mut self, name: &str) {
-        if name.is_empty() {
-            self.set("ORG", None);
-            return;
-        }
-        let mut parts = self
+    /// Edit the two visible components of the first ORG. An empty department
+    /// keeps its place: a more specific team cannot move up into its slot.
+    /// Keep other ORGs and the first property's parameters intact.
+    fn set_organization(&mut self, name: &str, department: Option<&str>) {
+        let parts = self
             .first("ORG")
             .map(|property| components(&property.value))
             .unwrap_or_default();
-        match parts.first_mut() {
-            Some(first) => name.clone_into(first),
-            None => parts.push(name.to_owned()),
+        if name.is_empty()
+            && department.is_none()
+            && parts.len() <= 2
+            && self.properties.iter().filter(|p| p.name == "ORG").count() <= 1
+        {
+            self.set("ORG", None);
+            return;
         }
-        let value = parts
-            .iter()
-            .map(|part| escape(part))
-            .collect::<Vec<_>>()
-            .join(";");
+        let mut value = escape(name);
+        if department.is_some() || parts.len() > 2 {
+            value.push(';');
+            value.push_str(&escape(department.unwrap_or_default()));
+        }
+        for unit in parts.iter().skip(2) {
+            value.push(';');
+            value.push_str(&escape(unit));
+        }
         self.set("ORG", Some(value));
     }
 

@@ -52,8 +52,8 @@ fn a_30_card_reads_into_fields() {
                 phone("+44 20 7946 0958", Some("cell")),
                 phone("+44 20 7946 0000", Some("work")),
             ],
-            // Only the organization itself, escaped semicolon included.
             organization: "Analytical Engines; Ltd".to_owned(),
+            department: Some("Programming".to_owned()),
             notes: "First line\nSecond, with comma; and \\ backslash".to_owned(),
             given_name: "Ada".to_owned(),
             family_name: "King".to_owned(),
@@ -152,6 +152,7 @@ fn fields_survive_a_round_trip_through_text() {
         ],
         phones: vec![phone("+49 30 1234567", Some("cell")), phone("112", None)],
         organization: "Acme; Inc, Ltd".to_owned(),
+        department: Some("R&D, Europe; West".to_owned()),
         notes:
             "Line one\nLine two; with, punctuation \\ and a trailing backslash \\\n\n日本語のメモ"
                 .to_owned(),
@@ -249,6 +250,7 @@ fn renaming_a_contact_rewrites_fn_and_n_and_removing_a_value_removes_the_propert
     let mut fields = card.fields();
     fields.name = "Ada Byron".to_owned();
     fields.organization.clear();
+    fields.department = None;
     fields.notes.clear();
     card.apply(&fields, 0);
     let text = card.serialize();
@@ -261,6 +263,35 @@ fn renaming_a_contact_rewrites_fn_and_n_and_removing_a_value_removes_the_propert
     assert_eq!(reread.family_name, "Byron");
     assert!(reread.organization.is_empty());
     assert!(reread.notes.is_empty());
+}
+
+#[test]
+fn a_department_round_trips_escaped_separators_and_keeps_other_units_and_organizations() {
+    let mut card = VCard::parse_all(
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ann\r\nORG;LANGUAGE=en:Acme\\; Inc;R&D\\; Labs;Team A;Desk\\, B\r\nORG:Second;Other\r\nEND:VCARD\r\n",
+    ).unwrap().remove(0);
+    let mut fields = card.fields();
+    assert_eq!(fields.organization, "Acme; Inc");
+    assert_eq!(fields.department.as_deref(), Some("R&D; Labs"));
+    fields.department = Some("A; B, C".to_owned());
+    card.apply(&fields, 0);
+    let text = card.serialize();
+    assert!(
+        text.contains("ORG;LANGUAGE=en:Acme\\; Inc;A\\; B\\, C;Team A;Desk\\, B\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("ORG:Second;Other\r\n"));
+    fields.department = Some(String::new());
+    card.apply(&fields, 1);
+    assert!(card.serialize().contains("Acme\\; Inc;;Team A;Desk\\, B"));
+    assert_eq!(card.fields().department.as_deref(), Some(""));
+    fields.organization.clear();
+    fields.department = Some("Accounts".to_owned());
+    card.apply(&fields, 2);
+    assert!(
+        card.serialize()
+            .contains("ORG;LANGUAGE=en:;Accounts;Team A;Desk\\, B")
+    );
 }
 
 #[test]

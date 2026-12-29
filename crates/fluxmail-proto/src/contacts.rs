@@ -137,6 +137,11 @@ pub struct ContactFields {
     pub phones: Vec<ContactPhone>,
     #[serde(default)]
     pub organization: String,
+    /// The first organizational unit of `ORG`. Missing on older cards and
+    /// clients, which must not clear a department they never received.
+    /// An explicit empty value removes it on the next update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
     #[serde(default)]
     pub notes: String,
     /// The given name (the second part of `N`); empty when the card has

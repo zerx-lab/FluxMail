@@ -391,6 +391,7 @@ impl Form {
                 .collect(),
             phones,
             organization: self.company.clone(),
+            department: None,
             notes: self.notes.clone(),
             given_name: self.given.clone(),
             family_name: self.family.clone(),

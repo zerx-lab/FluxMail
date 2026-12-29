@@ -122,11 +122,13 @@ fn a_name_that_starts_with_the_word_ranks_before_one_that_has_it_inside() {
 fn the_organization_and_a_phone_number_match_when_nothing_else_does() {
     let mut contact = stored(1, "Ada", "ada@example.com", false, 0, None);
     contact.contact.fields.organization = "Analytical Engines".to_owned();
+    contact.contact.fields.department = Some("Advanced Research".to_owned());
     contact.contact.fields.phones = vec![ContactPhone {
         number: "+44 20 7946 0958".to_owned(),
         label: None,
     }];
     assert_eq!(order(vec![contact.clone()], "engines", 0), [1]);
+    assert_eq!(order(vec![contact.clone()], "research", 0), [1]);
     assert_eq!(order(vec![contact.clone()], "+44", 0), [1]);
     assert_eq!(order(vec![contact], "gines", 0), Vec::<i64>::new());
 }
@@ -1301,6 +1303,45 @@ fn importing_a_file_without_uids_again_adds_nothing_and_says_so() {
     import(&rig, file).unwrap();
     assert_eq!(reports(&rig), [(0, 0)]);
     assert_eq!(names(&contacts(&rig)), ["Ada", "Bob"]);
+}
+
+#[test]
+fn a_department_recognizes_the_legacy_uid_without_merging_another_unit() {
+    let rig = rig();
+    let file = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nORG:Example;Research\r\nEND:VCARD\r\n";
+    let mut old = normalize(VCard::parse_all(file).unwrap().remove(0).fields(), false).unwrap();
+    old.department = None;
+    let uid = content_uid(&old, None).unwrap();
+    import(&rig, &file.replace("FN:", &format!("UID:{uid}\r\nFN:"))).unwrap();
+    let ada = named(&rig, "Ada");
+    let fields = ContactFields {
+        title: "Lead".to_owned(),
+        department: None,
+        ..ada.fields
+    };
+    rig.engine
+        .execute(Command::UpdateContact { id: ada.id, fields })
+        .unwrap();
+    import(&rig, file).unwrap();
+    let edited = named(&rig, "Ada");
+    assert_eq!(contacts(&rig).len(), 1);
+    assert_eq!(edited.uid, uid);
+    assert_eq!(edited.fields.title, "Lead");
+    assert_eq!(edited.fields.department.as_deref(), Some("Research"));
+    for _ in 0..2 {
+        import(&rig, &file.replace("Research", "Sales")).unwrap();
+    }
+    assert_eq!(contacts(&rig).len(), 2);
+    let fields = ContactFields {
+        department: Some(String::new()),
+        ..edited.fields
+    };
+    rig.engine
+        .execute(Command::UpdateContact { id: ada.id, fields })
+        .unwrap();
+    let card = export(&rig, vec![ada.id]).unwrap();
+    assert!(card.contains("ORG:Example;\r\n"));
+    assert!(!card.contains("Research"));
 }
 
 #[test]

@@ -136,6 +136,7 @@ pub(super) fn fields_of(person: &Value, photo: Option<ContactPhoto>) -> ContactF
             .filter_map(phone)
             .collect(),
         organization: of(organization, "name"),
+        department: None,
         notes: items(person, "biographies")
             .first()
             .and_then(|note| note.get("value"))

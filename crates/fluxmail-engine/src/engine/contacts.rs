@@ -221,6 +221,11 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let mut stored = contact_for_mutation(&*storage, id, original)?;
         let held = &stored.contact.fields;
+        // Editing another field from a client that predates departments
+        // must not erase a unit already saved on this device.
+        if fields.department.is_none() {
+            fields.department.clone_from(&held.department);
+        }
         // A name edited alone gives the person the given and family name
         // that go with it.
         if fields.name.trim() != held.name
@@ -1237,6 +1242,11 @@ pub(super) fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFi
         emails,
         phones,
         organization: text(&fields.organization, MAX_TEXT, "organization")?,
+        department: fields
+            .department
+            .as_deref()
+            .map(|unit| text(unit, MAX_TEXT, "department"))
+            .transpose()?,
         notes,
         given_name,
         family_name,
@@ -1356,6 +1366,7 @@ struct Haystack {
     nickname: String,
     addresses: Vec<String>,
     organization: String,
+    department: String,
     title: String,
     categories: Vec<String>,
     phones: Vec<String>,
@@ -1372,6 +1383,11 @@ impl Haystack {
                 .map(|email| email.address.to_lowercase())
                 .collect(),
             organization: fields.organization.to_lowercase(),
+            department: fields
+                .department
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
             title: fields.title.to_lowercase(),
             categories: fields
                 .categories
@@ -1389,7 +1405,7 @@ impl Haystack {
     /// How well `term` matches: 3 when the name or an address starts with
     /// it, 2 when a word of the name or nickname or a part of an address
     /// does (an address splits at `.`, `-`, `_`, `+` and `@`), 1 when a word
-    /// of the organization, title or a category or a phone number does,
+    /// of the organization, department, title, category or phone number does,
     /// `None` when nothing does.
     fn tier(&self, term: &str) -> Option<u32> {
         let words = |text: &str| -> bool {
@@ -1413,6 +1429,7 @@ impl Haystack {
         {
             Some(2)
         } else if words(&self.organization)
+            || words(&self.department)
             || words(&self.title)
             || self.categories.iter().any(|category| words(category))
             || self.phones.iter().any(|phone| phone.starts_with(term))

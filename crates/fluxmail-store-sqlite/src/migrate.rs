@@ -716,7 +716,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         JOIN accounts a ON a.id = b.account_id
         WHERE trim(coalesce(m.sender_address, ''), ' ' || char(9, 10, 13)) <> ''
         GROUP BY 1, 2, 3, 4;",
+    CONTACT_DEPARTMENT_STEP,
 ];
+
+const CONTACT_DEPARTMENT_STEP: &str = "-- Recover departments from saved contact cards.";
 
 /// [`copy_logos`] is all of this step.
 const COPIED_LOGOS_STEP: &str = "-- Puts copies any thread can draw in place of brand logos.";
@@ -1244,6 +1247,7 @@ fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Res
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let backfill: Option<fn(&Connection) -> rusqlite::Result<()>> = match step {
         CONTACT_FIELDS_STEP => Some(backfill_contact_vcards),
+        CONTACT_DEPARTMENT_STEP => Some(backfill_contact_departments),
         CATEGORY_STEP => Some(categories::backfill),
         GENERATED_CONTACTS_STEP => Some(drop_generated_contacts),
         INVITATION_SENDER_STEP => Some(add_invitation_sender),
@@ -1309,6 +1313,33 @@ fn backfill_contact_vcards(db: &Connection) -> rusqlite::Result<()> {
             search,
             row.get::<_, i64>(0)?
         ])?;
+    }
+    Ok(())
+}
+
+/// Older clients preserved all ORG components in the original card.
+/// Keep edits to other details and the pending upload state intact.
+fn backfill_contact_departments(db: &Connection) -> rusqlite::Result<()> {
+    let mut select = db.prepare(
+        "SELECT id, vcard FROM contacts
+         WHERE vcard IS NOT NULL AND members IS NULL AND json_valid(details)",
+    )?;
+    let mut update = db.prepare(
+        "UPDATE contacts SET details = json_set(details, '$.department', ?1), search = search || ?2
+         WHERE id = ?3 AND coalesce(json_extract(details, '$.department'), ?1) = ?1",
+    )?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some((fields, None)) = fluxmail_engine::saved_vcard_details(row.get_ref(1)?.as_str()?)
+        else {
+            continue;
+        };
+        if let Some(department) = fields.department {
+            // Same bound as importing the card in the current engine.
+            let department: String = department.chars().take(512).collect();
+            let line = format!("\n{}", department.to_lowercase());
+            update.execute(rusqlite::params![department, line, row.get::<_, i64>(0)?])?;
+        }
     }
     Ok(())
 }

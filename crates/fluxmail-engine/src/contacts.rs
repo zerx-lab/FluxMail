@@ -14,7 +14,7 @@ use fluxmail_proto::{Contact, ContactFields, ContactSummary};
 use crate::{Login, RemoteError};
 
 /// The text storage searches a contact by: its name, nickname, addresses,
-/// phone numbers, organization, title and categories, lowercase, one per
+/// phone numbers, organization, department, title and categories, one per
 /// line. A search term finds the contact when it is somewhere in this text.
 pub fn contact_search_text(fields: &ContactFields) -> String {
     let mut text = fields.name.to_lowercase();
@@ -28,6 +28,7 @@ pub fn contact_search_text(fields: &ContactFields) -> String {
     }
     for line in [&fields.organization, &fields.nickname, &fields.title]
         .into_iter()
+        .chain(&fields.department)
         .chain(&fields.categories)
     {
         text.push('\n');

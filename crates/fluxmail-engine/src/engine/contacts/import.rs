@@ -118,7 +118,7 @@ impl File {
         for Incoming {
             uid,
             card,
-            fields,
+            mut fields,
             members,
             unnamed,
         } in self.cards
@@ -126,17 +126,30 @@ impl File {
             if ambiguous.contains(&uid) {
                 return Err(Error::ContactImportConflict);
             }
-            let held = match by_uid.get(&uid) {
-                Some(&id) => {
-                    let held = storage.contact(id)?.ok_or(Error::ContactImportConflict)?;
-                    if held.members.is_some() != members.is_some() {
-                        return Err(Error::ContactImportConflict);
-                    }
-                    matched.insert(id);
-                    Some(held)
+            let mut id = by_uid.get(&uid).copied();
+            // Older releases hashed the same card without its department.
+            // Recognize those imports only if the saved unit agrees. This
+            // must not hide a new colleague from another department.
+            let legacy = id.is_none() && unnamed && fields.department.is_some();
+            if legacy {
+                let department = fields.department.take();
+                let old = content_uid(&fields, members.as_deref())?;
+                fields.department = department;
+                if ambiguous.contains(&old) {
+                    return Err(Error::ContactImportConflict);
                 }
-                None => None,
-            };
+                id = by_uid.get(&old).copied();
+            }
+            let held = id
+                .map(|id| storage.contact(id)?.ok_or(Error::ContactImportConflict))
+                .transpose()?
+                .filter(|stored| !legacy || stored.contact.fields.department == fields.department);
+            if let Some(stored) = &held {
+                if stored.members.is_some() != members.is_some() {
+                    return Err(Error::ContactImportConflict);
+                }
+                matched.insert(stored.contact.id);
+            }
             // A fixed-size digest per entry, in file order. Include membership
             // and unmodeled properties, but ignore changing usage counters.
             let original = held.as_ref().map(|stored| {

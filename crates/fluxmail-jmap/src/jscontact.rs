@@ -266,6 +266,7 @@ pub(crate) fn read(card: &Object, id: &str) -> Card {
             .map(|(number, label)| ContactPhone { number, label })
             .collect(),
         organization: first_text(card, "organizations", "name", |_| true),
+        department: None,
         notes: first_text(card, "notes", "note", |_| true),
         given_name: given.to_owned(),
         family_name: family.to_owned(),

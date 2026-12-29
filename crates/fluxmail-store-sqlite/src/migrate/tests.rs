@@ -478,6 +478,44 @@ fn contact_migration_recovers_details_and_group_members_from_saved_cards() {
 }
 
 #[test]
+fn department_migration_indexes_saved_units_without_overwriting_local_edits() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CONTACT_DEPARTMENT_STEP)
+        .unwrap();
+    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    let card = "BEGIN:VCARD\nVERSION:4.0\nFN:Ada\nORG:Acme\\; Inc;R&D\\; Labs;West\nEND:VCARD\n";
+    for (uid, text, details) in [
+        ("ada", card, r#"{"title":"Lead","extra":3}"#),
+        ("edited", card, r#"{"department":"Local"}"#),
+        ("broken", "not a card", "{}"),
+    ] {
+        db.execute(
+            "INSERT INTO contacts (uid, name, emails, phones, organization, notes, search,
+                 collected, uses, addressbook, vcard, state, details)
+             VALUES (?1, 'Ada', '[]', '[]', 'Acme; Inc', '', 'ada', 0, 0, '', ?2, 'modified', ?3)",
+            [uid, text, details],
+        )
+        .unwrap();
+    }
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let matches: i64 = db
+        .query_row(
+            "SELECT count(*) FROM contacts WHERE
+         (uid = 'ada' AND json_extract(details, '$.department') = 'R&D; Labs'
+          AND json_extract(details, '$.title') = 'Lead' AND json_extract(details, '$.extra') = 3
+          AND state = 'modified' AND search = 'ada' || char(10) || 'r&d; labs' AND vcard = ?1)
+         OR (uid = 'edited' AND json_extract(details, '$.department') = 'Local' AND search = 'ada')
+         OR (uid = 'broken' AND details = '{}' AND search = 'ada')",
+            [card],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(matches, 3);
+}
+
+#[test]
 fn generated_addresses_leave_the_collected_contacts_and_the_saved_ones_stay() {
     let mut db = Connection::open_in_memory().unwrap();
     let step = MIGRATIONS
