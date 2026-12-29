@@ -523,24 +523,38 @@ pub(super) fn controls(
                     })
                     .disabled(move || selection.stale.get() || !has_addresses.get()),
                 )
-                .child(ui::menu_item(
-                    Some(Icon::Download),
-                    tr(if tools::native_save_dialog() {
-                        "book.batch.export"
-                    } else {
-                        "book.batch.copy_vcard"
-                    }),
-                    move || {
-                        let ids = selection.ids.get_untracked().into_iter().collect();
-                        run(
-                            "contacts.tools.export_failure",
-                            Box::pin(async move {
-                                tools::export_vcard(store, ids).await?;
-                                Ok(false)
-                            }),
-                        );
-                    },
-                ))
+                .child(
+                    ui::menu_item(
+                        Some(Icon::Download),
+                        tr(if tools::native_save_dialog() {
+                            "book.batch.export"
+                        } else {
+                            "book.batch.copy_vcard"
+                        }),
+                        move || {
+                            let chosen = selection.ids.get_untracked();
+                            if selection.held() || chosen.is_empty() {
+                                return;
+                            }
+                            let mut ids = chosen.iter().copied().collect::<Vec<_>>();
+                            ids.sort_unstable();
+                            run(
+                                "contacts.tools.export_failure",
+                                Box::pin(async move {
+                                    tools::export_vcard(store, Some(ids), move || {
+                                        outcome.is_live()
+                                            && selection
+                                                .ids
+                                                .with_untracked(|current| *current == chosen)
+                                    })
+                                    .await?;
+                                    Ok(false)
+                                }),
+                            );
+                        },
+                    )
+                    .disabled(move || selection.stale.get()),
+                )
                 .child(when(
                     move || !members_here.with(Vec::is_empty),
                     move || {

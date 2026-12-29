@@ -798,6 +798,116 @@ fn group_selection_shows_only_saved_members() -> Result<(), String> {
 }
 
 #[test]
+fn exporting_a_contact_replaces_a_file_privately_without_other_cards() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let path = dir.path().join("selected.vcf");
+    std::fs::write(&path, "previous").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note 0")?;
+    app.on_save_dialog(Some(path.clone()))?;
+    app.press("role:button[More contact actions]")?;
+    app.press("role:menuitem[Export selected contact…]")?;
+    app.wait_for("vCard file saved")?;
+    let text = std::fs::read_to_string(&path).unwrap();
+    if !text.contains("NOTE:Private note 0")
+        || text.contains("Private note 1")
+        || text.matches("BEGIN:VCARD").count() != 1
+    {
+        return Err("the selected vCard export included the wrong details".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        if permissions.mode() & 0o777 != 0o600 {
+            return Err("a private contact export retained shared permissions".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn phone_vcard_copy_warns_once_per_attempt_and_excludes_collected_contacts_from_all()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 2);
+    let mut app = open(dir.path(), true);
+    app.wait_for("Friend 000")?;
+    let original = app.screen().clipboard().map(str::to_owned);
+    app.answer_dialogs_myself();
+    for (attempt, button) in ["Cancel", "Copy"].into_iter().enumerate() {
+        app.press("role:button[More contact actions]")?;
+        app.press("role:menuitem[Copy saved contacts and groups as vCard]")?;
+        app.wait_until("review copying private contacts", GONE, |screen| {
+            screen.dialogs().len() > attempt
+        })?;
+        let question = app.pending_dialog().unwrap();
+        if question.title.as_deref() != Some("Copy all saved contacts and groups as vCards?")
+            || !question
+                .message
+                .as_deref()
+                .is_some_and(|text| text.contains("private notes"))
+        {
+            return Err("the clipboard warning did not describe its scope and contents".to_owned());
+        }
+        clipboard_is(&app, original.as_deref())?;
+        app.answer_dialog(DialogAnswer::Press(button.to_owned()))?;
+    }
+    app.wait_for("Copied")?;
+    let cards = app.screen().clipboard().unwrap_or_default();
+    if !cards.contains("NOTE:Private note 0")
+        || !cards.contains("NOTE:Private note 1")
+        || cards.contains("friend2@example.org")
+        || cards.matches("BEGIN:VCARD").count() != 2
+        || app.screen().dialogs().len() != 2
+    {
+        return Err(
+            "copy all did not copy exactly the saved contacts after confirmation".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn phone_vcard_copy_names_the_selected_count_and_never_exports_the_whole_book() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    seed(dir.path(), 3);
+    let mut app = open(dir.path(), true);
+    app.wait_for("Friend 000")?;
+    app.press("role:button[Select contacts]")?;
+    app.press("role:button[Friend 000 friend0@example.org]")?;
+    app.press("role:button[Friend 001 friend1@example.org]")?;
+    app.wait_for("text:2 selected")?;
+    app.answer_dialogs_myself();
+    app.press("role:button[More actions]")?;
+    app.press("role:menuitem[Copy as vCard]")?;
+    app.wait_until("review copying selected contacts", GONE, |s| {
+        !s.dialogs().is_empty()
+    })?;
+    if app.pending_dialog().unwrap().title.as_deref() != Some("Copy 2 contacts as vCards?") {
+        return Err("the clipboard warning did not name the selected count".to_owned());
+    }
+    app.answer_dialog(DialogAnswer::Press("Copy".to_owned()))?;
+    app.wait_for("Copied")?;
+    let cards = app.screen().clipboard().unwrap_or_default();
+    if !cards.contains("NOTE:Private note 0")
+        || !cards.contains("NOTE:Private note 1")
+        || cards.matches("BEGIN:VCARD").count() != 2
+        || app.screen().dialogs().len() != 1
+    {
+        return Err("copy selection did not respect the two reviewed contacts".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
 fn android_opens_selected_contact_without_an_email_account() -> Result<(), String> {
     let dir = tempdir().unwrap();
     seed(dir.path(), 2);

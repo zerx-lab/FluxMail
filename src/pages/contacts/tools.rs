@@ -185,9 +185,12 @@ pub(super) fn tools(
                 store.report("contacts.tools.group_failure", Message::NotFound);
             }
         }
-        Some(Tool::Export(selected)) => operation.run(
+        Some(Tool::Export(requested)) => operation.run(
             "contacts.tools.export_failure",
-            export_vcard(store, selected.into_iter().collect()),
+            export_vcard(store, requested.map(|id| vec![id]), move || {
+                operation.owner.is_live()
+                    && requested.is_none_or(|id| selected.get_untracked() == Some(id))
+            }),
             |()| {},
         ),
         Some(tool) => active.set(Some(tool)),
