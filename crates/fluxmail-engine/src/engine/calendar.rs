@@ -322,6 +322,11 @@ impl Engine {
             return Ok(());
         }
 
+        if let Some(message) = draft.message
+            && existing.as_ref().and_then(|held| held.message) != Some(message)
+        {
+            crate::ops::ensure_durable(&*storage, &[message])?;
+        }
         let (id, uid, created, status, organizer) = match existing {
             Some(existing) => (
                 Some(existing.id),

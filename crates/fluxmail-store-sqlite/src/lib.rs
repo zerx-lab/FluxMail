@@ -1000,6 +1000,15 @@ impl Storage for SqliteStorage {
             .run(move |db| organizer::keep_on_transfer(db, &ids))
     }
 
+    fn pending_accounts(&self, ids: &[MessageId]) -> Result<Vec<AccountId>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = ids.iter().map(|id| id.get()).collect();
+        self.worker
+            .run(move |db| messages::pending_accounts(db, &ids))
+    }
+
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError> {
         self.worker.run(move |db| messages::location(db, id))
     }

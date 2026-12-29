@@ -327,6 +327,85 @@ fn a_task_added_in_flight_keeps_the_original_when_the_copy_reaches_the_server() 
 }
 
 #[test]
+fn a_provisional_target_cannot_take_private_work_until_its_server_holds_it() {
+    for refused in [false, true] {
+        let pair = inbox_of_two();
+        let rig = &pair.rig;
+        let local = pair.id(false, MailboxRole::Archive);
+        let to = pair.id(true, MailboxRole::Archive);
+        import(&rig.engine, local, MessageFormat::Mbox, &kept(2000)).unwrap();
+        let original = rig.id_of(local, "Kept");
+        rig.drain();
+        rig.fx.server.set_unreachable(true);
+        let messages = vec![original];
+        pair.execute(if refused {
+            Command::MoveMessages { messages, to }
+        } else {
+            Command::CopyMessages { messages, to }
+        })
+        .unwrap();
+        rig.until_failed();
+        let placeholder = rig.id_of(to, "Kept");
+        let task = |message| Command::SetMessageRecord {
+            message,
+            expected: Box::default(),
+            record: Box::new(confidential_task()),
+        };
+        for change in [
+            task(placeholder),
+            Command::SetPinned {
+                messages: vec![original, placeholder],
+                pinned: true,
+            },
+            Command::SetAside {
+                messages: vec![placeholder],
+                aside: true,
+            },
+            Command::Snooze {
+                messages: vec![placeholder],
+                until: Some(i64::MAX),
+            },
+        ] {
+            assert!(matches!(pair.execute(change), Err(Error::CopyPending)));
+        }
+        assert!(!rig.stored(original).pinned);
+        assert!(
+            rig.engine
+                .message_record(placeholder)
+                .unwrap()
+                .task
+                .is_none()
+        );
+        // The source still accepts edits while its new copy waits.
+        if refused {
+            pair.execute(task(original)).unwrap();
+            rig.fx.server.set_append_limit(Some(1000));
+            rig.fx.server.set_unreachable(false);
+            pair.execute(Command::Sync {
+                account: Some(rig.account),
+            })
+            .unwrap();
+            rig.until_failed();
+            assert!(rig.messages(to).is_empty());
+            assert_eq!(
+                rig.engine.message_record(original).unwrap(),
+                confidential_task()
+            );
+        } else {
+            rig.fx.server.set_unreachable(false);
+            rig.sync();
+            pair.execute(task(placeholder)).unwrap();
+            assert_eq!(
+                rig.engine.message_record(placeholder).unwrap(),
+                confidential_task()
+            );
+            assert!(rig.engine.message_record(original).unwrap().task.is_none());
+        }
+        assert!(pending_kinds(&rig.engine).is_empty());
+    }
+}
+
+#[test]
 fn a_copy_from_a_pop3_folder_to_an_imap_folder_leaves_the_original() {
     let pair = inbox_of_two();
     let rig = &pair.rig;

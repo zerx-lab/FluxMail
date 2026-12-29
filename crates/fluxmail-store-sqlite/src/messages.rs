@@ -34,6 +34,22 @@ use crate::threads::Subject;
 use crate::uids;
 use crate::views;
 
+pub(crate) fn pending_accounts(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> Result<Vec<AccountId>, StorageError> {
+    query(
+        db,
+        "SELECT DISTINCT b.account_id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         WHERE m.id IN (SELECT value FROM json_each(?1)) AND m.pending = 1
+         ORDER BY b.account_id",
+        vec![encode(&ids)?.into()],
+    )?
+    .iter()
+    .map(|row| Ok(AccountId::new(column(row, "account_id")?)))
+    .collect()
+}
+
 /// The original header identifiers without downloading a message.
 pub(crate) fn links(
     db: &impl ConnectionTrait,

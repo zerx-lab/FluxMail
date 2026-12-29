@@ -55,7 +55,10 @@ impl Engine {
                 .map(|message| message.id)
                 .collect();
             let changed = match until {
-                Some(_) => storage.set_snoozed(&ids, until)?,
+                Some(_) => {
+                    crate::ops::ensure_durable(&*storage, &ids)?;
+                    storage.set_snoozed(&ids, until)?
+                }
                 None => storage.end_snoozes(&ids, self.shared.clock.now())?,
             };
             if !changed.is_empty() {

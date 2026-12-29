@@ -125,6 +125,9 @@ impl Engine {
         }
         let data = data?;
         let mut storage = storage?;
+        if data.is_some() {
+            crate::ops::ensure_durable(&*storage, &[source.message])?;
+        }
         if !storage.retain_attachment(source, data.as_ref().map(|bytes| bytes.0.as_slice()))? {
             return Err(Error::MessageGone(source.message));
         }

@@ -1936,6 +1936,7 @@
   "mail.move.protection.single": "保留了 1 封原邮件",
   "mail.move.protection.multiple": "保留了 %{count} 封原邮件",
   "mail.move.protection.detail": "移动期间新增了关联记录或标记。目标账户已收到副本，相关记录留在原账户。",
+  "mail.move.protection.pending": "服务器尚未保存这份副本。请等待同步完成，或在原邮件上操作。",
   "mailbox.inbox": "收件箱",
   "mailbox.inbox.empty": "账户收到的邮件会显示在这里。",
   "mailbox.manage.open": "管理文件夹…",

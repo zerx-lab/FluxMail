@@ -883,6 +883,20 @@ fn retention_honors_other_labels_snoozes_marks_and_reply_reminders_in_one_accoun
 }
 
 #[test]
+fn pending_accounts_only_looks_at_the_requested_placeholders() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let source = insert(&mut db, inbox, mail(1, "Source", &[]));
+    let mut arriving = mail(2, "Pending", &[]);
+    arriving.pending = true;
+    let copy = insert(&mut db, inbox, arriving);
+    assert!(db.pending_accounts(&[]).unwrap().is_empty());
+    assert!(db.pending_accounts(&[source]).unwrap().is_empty());
+    assert_eq!(db.pending_accounts(&[source, copy, copy]).unwrap(), [who]);
+}
+
+#[test]
 fn retention_respects_read_and_star_options_independently_across_labels() {
     let mut db = empty_storage();
     let who = account(&mut db);

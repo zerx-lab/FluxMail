@@ -47,6 +47,9 @@ impl Engine {
         if current != *expected {
             return Err(Error::RecordChanged);
         }
+        if record != &MessageRecord::default() {
+            crate::ops::ensure_durable(&*storage, &[id])?;
+        }
         let alarm = record.task.as_ref().and_then(|task| task.remind_at);
         let changed = current.task.as_ref().and_then(|task| task.remind_at) != alarm;
         if changed && alarm.is_some_and(|at| at <= self.shared.clock.now()) {

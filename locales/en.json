@@ -1789,6 +1789,7 @@
   "mail.move.protection.single": "Kept 1 original message",
   "mail.move.protection.multiple": "Kept %{count} original messages",
   "mail.move.protection.detail": "Linked records or marks were added during the move. The destination has the copies. The records stay in the original account.",
+  "mail.move.protection.pending": "The server hasn’t saved this copy yet. Wait for sync to finish or use the original message.",
   "mailbox.inbox": "Inbox",
   "mailbox.inbox.empty": "Mail your accounts receive shows up here.",
   "mailbox.manage.open": "Manage folders…",

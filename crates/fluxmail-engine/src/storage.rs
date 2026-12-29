@@ -823,6 +823,10 @@ pub trait Storage: Send {
     /// Check every label of the same server object within its own account.
     fn keep_on_transfer(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError>;
 
+    /// Accounts where one of the selected rows is still a placeholder.
+    /// A move retains its identity while a refused copy can disappear.
+    fn pending_accounts(&self, ids: &[MessageId]) -> Result<Vec<AccountId>, StorageError>;
+
     /// Where the message lives on its server, with its flags; `Ok(None)`
     /// when there is no such message.
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError>;

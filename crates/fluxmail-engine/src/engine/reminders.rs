@@ -45,6 +45,7 @@ impl Engine {
                     "only a sent message can have a reply reminder".to_owned(),
                 ));
             }
+            crate::ops::ensure_durable(&*storage, &[message])?;
             storage.put_reply_reminder(&ReplyReminder {
                 message,
                 account: summary.account,

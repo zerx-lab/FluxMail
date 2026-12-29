@@ -525,6 +525,8 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             state,
         });
     }
+    let ids: Vec<_> = changes.iter().map(|item| item.message).collect();
+    crate::ops::ensure_durable(storage, &ids)?;
     Ok(Plan { preview, changes })
 }
 

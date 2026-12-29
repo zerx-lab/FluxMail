@@ -189,6 +189,7 @@ pub(crate) fn failure(failure: &Failure) -> Message {
     match failure.kind {
         FailureKind::Conflict => Message::Conflict,
         FailureKind::TransferProtected => Message::Label("mail.move.protection.copy"),
+        FailureKind::CopyPending => Message::Label("mail.move.protection.pending"),
         FailureKind::Unconfirmed => Message::Label("compose.outbox.may_have_sent"),
         FailureKind::NotFound => Message::NotFound,
         FailureKind::Unauthenticated => Message::Unauthenticated,
@@ -248,6 +249,11 @@ mod tests {
         assert_eq!(
             failure(&problem),
             Message::Label("mail.move.protection.copy")
+        );
+        let problem = Failure::new(FailureKind::CopyPending, "provisional copy");
+        assert_eq!(
+            failure(&problem),
+            Message::Label("mail.move.protection.pending")
         );
     }
 

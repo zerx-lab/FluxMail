@@ -3353,6 +3353,16 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn pending_accounts(&self, ids: &[MessageId]) -> Result<Vec<AccountId>, StorageError> {
+        let data = locked(&self.0);
+        let accounts: BTreeSet<_> = ids
+            .iter()
+            .filter_map(|id| data.location(*id))
+            .filter_map(|(row, _)| row.pending.then_some(row.summary.account))
+            .collect();
+        Ok(accounts.into_iter().collect())
+    }
+
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError> {
         Ok(locked(&self.0)
             .location(id)
