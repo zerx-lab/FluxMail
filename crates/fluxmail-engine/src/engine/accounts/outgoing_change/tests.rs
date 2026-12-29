@@ -1,6 +1,6 @@
 use fluxmail_proto::{
-    Command, ComposeId, Failure, FailureKind, Pop3Retention, Pop3Settings, Query, Response,
-    Security,
+    Auth, Command, ComposeId, EmailAddress, Failure, FailureKind, GmailSettings, GraphSettings,
+    JmapSettings, Pop3Retention, Pop3Settings, Query, Response, Security,
 };
 
 use super::*;
@@ -81,6 +81,222 @@ fn checked(id: AccountId, expected: Vec<OutboxId>) -> Command {
         secret: Some(PASSWORD.to_owned()),
         expected,
     }
+}
+
+fn jmap() -> JmapSettings {
+    JmapSettings {
+        session_url: "https://mail.example.com/jmap/session".into(),
+        username: "ada".into(),
+        auth: Auth::Password,
+        account_id: Some("A1".into()),
+    }
+}
+
+#[test]
+fn queued_mail_and_drafts_follow_a_native_mailbox_or_protocol_change_only_after_review() {
+    let api = ServerSettings::Jmap(jmap());
+    let shared = ServerSettings::Graph(GraphSettings {
+        mailbox: Some(EmailAddress::parse("team@example.com").unwrap()),
+    });
+    for (previous, next) in [
+        (settings(), api.clone()),
+        (api.clone(), settings()),
+        (
+            api.clone(),
+            ServerSettings::Jmap(JmapSettings {
+                username: "other".into(),
+                ..jmap()
+            }),
+        ),
+        (
+            api.clone(),
+            ServerSettings::Jmap(JmapSettings {
+                session_url: "https://mail.example.com/other/session".into(),
+                ..jmap()
+            }),
+        ),
+        (api, shared.clone()),
+        (
+            ServerSettings::Graph(GraphSettings::default()),
+            shared.clone(),
+        ),
+        (
+            shared,
+            ServerSettings::Graph(GraphSettings {
+                mailbox: Some(EmailAddress::parse("accounts@example.com").unwrap()),
+            }),
+        ),
+    ] {
+        let (engine, mut fx, id) = setup();
+        fx.storage.set_account_settings(id, &previous).unwrap();
+        let send = queue(&mut fx.storage, id, OutboxKind::Send, waiting());
+        let draft = queue(
+            &mut fx.storage,
+            id,
+            OutboxKind::SaveDraft,
+            OutboxPhase::Ready,
+        );
+        assert!(review(&engine, id, &previous).is_empty());
+        assert_eq!(review(&engine, id, &next), [send, draft]);
+        let secret = (next.auth() == Auth::Password).then(|| PASSWORD.to_owned());
+        for command in [
+            Command::ConfigureAccount {
+                id,
+                settings: next.clone(),
+                secret: secret.clone(),
+            },
+            Command::OpenMailbox {
+                id,
+                settings: next.clone(),
+                secret: secret.clone(),
+                abandon: vec![send, draft],
+            },
+            Command::ConfigureAccountChecked {
+                id,
+                previous: Box::new(previous.clone()),
+                settings: next,
+                secret,
+                expected: vec![send],
+            },
+        ] {
+            assert!(matches!(
+                engine.execute(command),
+                Err(Error::OutgoingServerChanged)
+            ));
+        }
+        assert_eq!(
+            fx.storage.account(id).unwrap().unwrap().settings,
+            Some(previous)
+        );
+        assert_eq!(fx.server.connects(), 0);
+    }
+}
+
+#[test]
+fn confirming_a_protocol_change_keeps_local_delivery_on_its_original_schedule() {
+    let (engine, mut fx, id) = setup();
+    let previous = ServerSettings::Jmap(jmap());
+    fx.storage.set_account_settings(id, &previous).unwrap();
+    let send = queue(&mut fx.storage, id, OutboxKind::Send, waiting());
+    let expected = review(&engine, id, &settings());
+    assert_eq!(expected, [send]);
+    engine
+        .execute(Command::ConfigureAccountChecked {
+            id,
+            previous: Box::new(previous),
+            settings: settings(),
+            secret: Some(PASSWORD.to_owned()),
+            expected,
+        })
+        .unwrap();
+    assert_eq!(
+        fx.storage.account(id).unwrap().unwrap().settings,
+        Some(settings())
+    );
+    assert_eq!(
+        fx.storage.outbox_entry(send).unwrap().unwrap().phase,
+        waiting()
+    );
+}
+
+#[test]
+fn server_owned_submissions_and_gmail_cache_restrictions_take_priority_over_review() {
+    for phase in [
+        OutboxPhase::Submitting,
+        OutboxPhase::HoldSubmitting {
+            until: 1000,
+            retry: false,
+            unknown: false,
+        },
+        OutboxPhase::ServerPending {
+            submission: "pending".into(),
+            until: 1000,
+            cancel: false,
+            return_to_editor: false,
+        },
+    ] {
+        let (engine, mut fx, id) = setup();
+        let previous = ServerSettings::Jmap(jmap());
+        fx.storage.set_account_settings(id, &previous).unwrap();
+        let send = queue(&mut fx.storage, id, OutboxKind::Send, waiting());
+        let command = || Command::ConfigureAccountChecked {
+            id,
+            previous: Box::new(previous.clone()),
+            settings: settings(),
+            secret: Some(PASSWORD.to_owned()),
+            expected: vec![send],
+        };
+        assert_eq!(review(&engine, id, &settings()), [send]);
+        queue(&mut fx.storage, id, OutboxKind::Send, phase);
+        assert!(matches!(
+            engine.query(Query::OutgoingServerChange {
+                account: id,
+                settings: Box::new(settings()),
+            }),
+            Err(Error::PendingSubmission)
+        ));
+        assert!(matches!(
+            engine.execute(command()),
+            Err(Error::PendingSubmission)
+        ));
+        assert!(matches!(
+            engine.execute(Command::ConfigureAccount {
+                id,
+                settings: ServerSettings::Gmail(GmailSettings::default()),
+                secret: None,
+            }),
+            Err(Error::GmailProtocolChange)
+        ));
+        assert_eq!(fx.server.connects(), 0);
+    }
+}
+
+#[test]
+fn native_repairs_and_released_graph_holds_do_not_require_review() {
+    let (engine, mut fx, id) = setup();
+    let shared = ServerSettings::Graph(GraphSettings {
+        mailbox: Some(EmailAddress::parse("team@example.com").unwrap()),
+    });
+    fx.storage.set_account_settings(id, &shared).unwrap();
+    queue(
+        &mut fx.storage,
+        id,
+        OutboxKind::Send,
+        OutboxPhase::ServerHeld { until: 1200 },
+    );
+    assert!(
+        review(
+            &engine,
+            id,
+            &ServerSettings::Graph(GraphSettings::default())
+        )
+        .is_empty()
+    );
+    let previous = ServerSettings::Jmap(jmap());
+    fx.storage.set_account_settings(id, &previous).unwrap();
+    queue(&mut fx.storage, id, OutboxKind::Send, waiting());
+    let token = ServerSettings::Jmap(JmapSettings {
+        auth: Auth::Token,
+        ..jmap()
+    });
+    assert!(review(&engine, id, &token).is_empty());
+    let other = ServerSettings::Jmap(JmapSettings {
+        account_id: Some("A2".into()),
+        ..jmap()
+    });
+    // This path already requires the queue to be empty. An in-progress
+    // composition must also stop if the mailbox changed during rendering.
+    assert!(review(&engine, id, &other).is_empty());
+    let (account, _) = fx
+        .storage
+        .set_account_settings(id, &other)
+        .unwrap()
+        .unwrap();
+    assert!(destination_changed(
+        &previous,
+        &account,
+        OutboxKind::SaveDraft
+    ));
 }
 
 #[test]

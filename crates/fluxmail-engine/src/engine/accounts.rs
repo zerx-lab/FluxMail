@@ -128,18 +128,10 @@ impl Engine {
         // One configuration at a time: the password and the settings of
         // concurrent calls must not interleave.
         let _serial = self.shared.serialize_configure();
-        let account = {
+        {
             let storage = self.shared.lock()?;
             let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
             outgoing_change::check(&*storage, &account, settings, review)?;
-            account
-        };
-        // Operations and the cache still address mail on the old server.
-        if account.settings.is_some_and(|previous| {
-            matches!(previous, ServerSettings::Gmail(_))
-                != matches!(settings, ServerSettings::Gmail(_))
-        }) {
-            return Err(Error::GmailProtocolChange);
         }
         // Prove the settings work before keeping anything: a refused login
         // leaves the account and its password as they were. The storage is
@@ -230,20 +222,6 @@ impl Engine {
             && opens_other_mailbox(previous, settings)
         {
             return self.switch_mailbox(storage, id, previous, settings, abandon);
-        }
-        // Submission ids belong to the server and account that accepted the message.
-        if let Some(previous) = &previous
-            && !same_submission_server(previous, settings)
-            && storage.outbox(Some(id))?.iter().any(|entry| {
-                matches!(
-                    entry.phase,
-                    crate::OutboxPhase::Submitting
-                        | crate::OutboxPhase::HoldSubmitting { .. }
-                        | crate::OutboxPhase::ServerPending { .. }
-                )
-            })
-        {
-            return Err(Error::PendingSubmission);
         }
         let rename = match &previous {
             Some(previous) => maildrop_rename(&*storage, id, previous, settings)?,
@@ -534,24 +512,6 @@ fn opens_other_mailbox(previous: &ServerSettings, next: &ServerSettings) -> bool
         (ServerSettings::Jmap(previous), ServerSettings::Jmap(next))
             if next.account_id != previous.account_id
     )
-}
-
-/// Whether `next` leaves the submissions that `previous` accepted where they
-/// can be found: the same JMAP account, or the same Graph mailbox. A protocol
-/// that holds no submission on its server has none to lose.
-fn same_submission_server(previous: &ServerSettings, next: &ServerSettings) -> bool {
-    match (previous, next) {
-        (ServerSettings::Jmap(previous), ServerSettings::Jmap(next)) => {
-            next.session_url == previous.session_url
-                && next.username == previous.username
-                && next.account_id == previous.account_id
-        }
-        (ServerSettings::Graph(previous), ServerSettings::Graph(next)) => {
-            next.mailbox == previous.mailbox
-        }
-        (ServerSettings::Jmap(_) | ServerSettings::Graph(_), _) => false,
-        _ => true,
-    }
 }
 
 /// The display name as stored: trimmed, bounded, free of control characters

@@ -1,8 +1,8 @@
-//! Mail already queued when the person edits an IMAP or POP account.
+//! Mail already queued when the person changes an account's destinations.
 
 use fluxmail_proto::{Account, AccountId, OutboxId, OutboxKind, OutboxState, ServerSettings};
 
-use super::{Engine, outgoing};
+use super::{Engine, opens_other_mailbox, outgoing};
 use crate::{CopyState, Error, OutboxEntry, OutboxPhase, Storage};
 
 #[cfg(test)]
@@ -10,7 +10,6 @@ mod tests;
 
 pub(super) type Review<'a> = Option<(&'a ServerSettings, &'a [OutboxId])>;
 
-#[derive(Default)]
 struct Change {
     submit: bool,
     upload: bool,
@@ -23,12 +22,28 @@ fn same_host(left: &str, right: &str) -> bool {
 
 impl Change {
     fn between(previous: &ServerSettings, next: &ServerSettings, address: &str) -> Self {
-        // The native API accounts have separate mailbox-switch and server
-        // hold rules. Here a password, TLS mode or port can be repaired
-        // without changing where any waiting message goes.
+        // The native APIs read and submit to the same account. An id on
+        // another JMAP server, or under another login, can name other mail.
         let (Some(before), Some(after)) = (previous.smtp(), next.smtp()) else {
-            return Self::default();
+            let changed = match (previous, next) {
+                (ServerSettings::Jmap(old), ServerSettings::Jmap(new)) => {
+                    old.session_url != new.session_url
+                        || old.username != new.username
+                        || old.account_id != new.account_id
+                }
+                (ServerSettings::Graph(old), ServerSettings::Graph(new)) => {
+                    old.mailbox != new.mailbox
+                }
+                (ServerSettings::Gmail(_), ServerSettings::Gmail(_)) => false,
+                _ => true,
+            };
+            return Self {
+                submit: changed,
+                upload: changed && !matches!(next, ServerSettings::Pop3(_)),
+            };
         };
+        // A password, TLS mode or port can be repaired without changing
+        // where any waiting message goes.
         let submit = !same_host(&before.host, &after.host)
             || outgoing::smtp_username(&before.host, address, previous.username())
                 != outgoing::smtp_username(&after.host, address, next.username());
@@ -43,7 +58,7 @@ impl Change {
         Self { submit, upload }
     }
 
-    fn affects(&self, entry: &OutboxEntry) -> bool {
+    fn affects(&self, entry: &OutboxEntry, settings: &ServerSettings) -> bool {
         if entry.item.state == OutboxState::Returned {
             return false;
         }
@@ -58,7 +73,11 @@ impl Change {
             OutboxPhase::Filed(_) | OutboxPhase::FiledReplacing(_) => {
                 self.submit && sending && copies
             }
-            OutboxPhase::Submitted | OutboxPhase::Appending(_) | OutboxPhase::ServerHeld { .. } => {
+            // Only SMTP leaves a sent copy to file when the hold ends.
+            OutboxPhase::ServerHeld { .. } => {
+                self.upload && settings.smtp().is_some() || self.submit && sending && copies
+            }
+            OutboxPhase::Submitted | OutboxPhase::Appending(_) => {
                 self.upload || self.submit && sending && copies
             }
             OutboxPhase::ServerPending { .. } | OutboxPhase::HoldSubmitting { .. } => false,
@@ -92,14 +111,37 @@ fn affected(
     let Some(previous) = account.settings.as_ref() else {
         return Ok(Vec::new());
     };
+    // Operations and the cache still address mail on the old server.
+    if matches!(previous, ServerSettings::Gmail(_)) != matches!(settings, ServerSettings::Gmail(_))
+    {
+        return Err(Error::GmailProtocolChange);
+    }
+    // Opening another JMAP mailbox has its own stricter check. It waits for
+    // an empty queue, except for explicitly abandoned server submissions.
+    if opens_other_mailbox(previous, settings) {
+        return Ok(Vec::new());
+    }
     let change = Change::between(previous, settings, account.address.as_str());
     if !change.submit && !change.upload {
         return Ok(Vec::new());
     }
-    let mut ids: Vec<_> = storage
-        .outbox(Some(account.id))?
+    let outbox = storage.outbox(Some(account.id))?;
+    // A review cannot move a submission id to a different server or mailbox.
+    if matches!(previous, ServerSettings::Jmap(_) | ServerSettings::Graph(_))
+        && outbox.iter().any(|entry| {
+            matches!(
+                entry.phase,
+                OutboxPhase::Submitting
+                    | OutboxPhase::HoldSubmitting { .. }
+                    | OutboxPhase::ServerPending { .. }
+            )
+        })
+    {
+        return Err(Error::PendingSubmission);
+    }
+    let mut ids: Vec<_> = outbox
         .into_iter()
-        .filter(|entry| change.affects(entry))
+        .filter(|entry| change.affects(entry, settings))
         .map(|entry| entry.item.id)
         .collect();
     ids.sort_unstable();
@@ -112,12 +154,13 @@ pub(super) fn check(
     settings: &ServerSettings,
     review: Review<'_>,
 ) -> Result<(), Error> {
+    let current = affected(storage, account, settings)?;
     let expected = match review {
         Some((previous, expected)) if account.settings.as_ref() == Some(previous) => expected,
         Some(_) => return Err(Error::OutgoingServerChanged),
         None => &[],
     };
-    if affected(storage, account, settings)? != expected {
+    if current != expected {
         return Err(Error::OutgoingServerChanged);
     }
     Ok(())
