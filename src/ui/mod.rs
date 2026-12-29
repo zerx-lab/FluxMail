@@ -165,7 +165,7 @@ pub(crate) use menu::{
     menu_item, menu_separator, menu_trigger, popover, submenu, toggle_menu_item, trailing_menu,
 };
 pub(crate) use motion::{BASE_MS, SLIDE_LG, cross_fade, settle, slide, unfold_rows};
-pub(crate) use notifications::notification_layer;
+pub(crate) use notifications::{calendar_delay, notification_layer};
 pub(crate) use page::{page, page_title, panel, reading_column, section};
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{

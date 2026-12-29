@@ -725,7 +725,7 @@ fn bind_card_keys(
 }
 
 /// What the card says about the event, line by line.
-fn facts(
+pub(super) fn facts(
     planner: Planner,
     occurrence: &Rc<CalendarOccurrence>,
     when: When,

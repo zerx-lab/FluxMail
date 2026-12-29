@@ -884,14 +884,14 @@ impl Store {
                     .update(|rev| *rev = rev.wrapping_add(1));
             }
             Event::CalendarReminder {
-                event,
-                occurrence,
+                token,
                 start,
+                end,
                 all_day,
                 summary,
                 location,
                 ..
-            } => self.calendar_reminder(event, occurrence, start, all_day, summary, location),
+            } => self.calendar_reminder(token, start, end, all_day, summary, location),
             Event::SenderLogoChanged { domain, logo } => self.set_logo(domain, logo.as_ref()),
             Event::SiteIconChanged { domain, icon } => self.set_icon(domain, icon.as_ref()),
             // Process completion in the ordered event stream, before a new

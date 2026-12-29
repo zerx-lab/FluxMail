@@ -35,10 +35,17 @@ pub(crate) struct Notice {
     pub(crate) message: Message,
     pub(crate) sync_account: Option<AccountId>,
     pub(crate) task: Option<MessageId>,
+    pub(crate) calendar: Option<CalendarNotice>,
     /// A sync the app started by itself failed: answers go before it.
     background_sync: bool,
     /// The outbox entry that failed.
     outbox: Option<OutboxId>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct CalendarNotice {
+    pub(crate) token: String,
+    pub(crate) end: i64,
 }
 
 /// One message moved: where from, where to, and the junk marks it had when
@@ -196,6 +203,7 @@ impl Notifications {
             message,
             sync_account: None,
             task: None,
+            calendar: None,
             background_sync: false,
             outbox: None,
         }
@@ -209,6 +217,35 @@ impl Notifications {
                 Some(subject.chars().take(160).collect::<String>().into()),
                 Message::Label("organizer.task.due_now"),
             )
+        });
+    }
+
+    pub(super) fn calendar(
+        self,
+        token: String,
+        end: i64,
+        subject: SharedString,
+        body: &'static str,
+    ) {
+        self.enqueue_answer(Notice {
+            calendar: Some(CalendarNotice { token, end }),
+            ..self.notice(
+                "notifications.calendar",
+                Some(subject),
+                Message::Label(body),
+            )
+        });
+    }
+
+    /// Opening a system notification also acknowledges its in-app copy.
+    pub(crate) fn dismiss_calendar(self, token: &str) {
+        self.queue.update(|queue| {
+            queue.retain(|notice| {
+                notice
+                    .calendar
+                    .as_ref()
+                    .is_none_or(|item| item.token != token)
+            })
         });
     }
 
@@ -333,7 +370,8 @@ impl Notifications {
         self.queue.with(|q| {
             q.iter()
                 .find(|n| {
-                    (!defer || n.sync_account.is_none()) && (dialog.is_none() || n.task.is_none())
+                    (!defer || n.sync_account.is_none())
+                        && (dialog.is_none() || (n.task.is_none() && n.calendar.is_none()))
                 })
                 .cloned()
         })

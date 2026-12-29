@@ -8,7 +8,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use fluxmail_engine::{Clock as _, Storage, SystemClock};
+use fluxmail_engine::{CalendarReminderFire, Clock as _, Storage, SystemClock};
 use fluxmail_proto::{
     AccountId, CalendarEvent, CalendarEventId, CalendarId, CalendarKind, EmailAddress,
     EventOverride, EventReminder, EventStatus, EventTime, EventZone, IdentityFields, KeywordHue,
@@ -16,7 +16,8 @@ use fluxmail_proto::{
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
-    Command, Size,
+    Command, EventKind, EventPayload, PayloadValue, ROOT_ID, Size,
+    notifications::NotificationEvent,
     platform::{Idiom, Languages, Locale, Os, TimeZone},
     prelude::{Bounds, Point, Points, point, px},
     time::Clock,
@@ -868,6 +869,161 @@ fn a_reminder_missed_while_the_app_was_closed_says_the_event_has_started() {
     let mut app = start(dir.path(), 1200.0, 800.0);
     app.wait_for("Already started").unwrap();
     assert!(!has(&app, "text:Starting soon"));
+}
+
+fn active_meeting(db: &mut SqliteStorage, calendar: CalendarId, now: i64) -> CalendarEvent {
+    let time = |seconds| EventTime {
+        seconds,
+        zone: EventZone::Utc,
+        all_day: false,
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        start: time(now + 5 * 60),
+        end: time(now + 20 * 60),
+        reminders: vec![EventReminder { minutes_before: 10 }],
+        description: Some("Check the final agenda".to_owned()),
+        location: Some("https://example.org/meeting".to_owned()),
+        ..hour_long(calendar, "Planning call", 0)
+    })
+    .unwrap()
+}
+
+fn alarm_window(dir: &Path, now: i64, phone: bool) -> Headless {
+    let (width, height) = if phone {
+        (360.0, 640.0)
+    } else {
+        (1200.0, 800.0)
+    };
+    let mut cfg = config(dir, width, height, "UTC");
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(now.unsigned_abs()));
+    cfg.environment.notifications = true;
+    if phone {
+        cfg.environment.os = Os::Android;
+        cfg.environment.idiom = Idiom::Phone;
+    }
+    Headless::start(cfg).unwrap()
+}
+
+fn press_calendar_notification(app: &mut Headless, token: &str) {
+    app.engine().control().dispatch_event(
+        ROOT_ID,
+        EventKind::Notification,
+        EventPayload::Map(vec![(
+            NotificationEvent::PRESSED,
+            PayloadValue::Str(format!("calendar:{token}")),
+        )]),
+    );
+    app.run_for(Duration::from_millis(30)).unwrap();
+}
+
+#[test]
+fn a_calendar_notice_only_offers_delays_before_the_end_and_keeps_the_original_event() {
+    let dir = tempdir().unwrap();
+    let now = SystemClock.now();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    let meeting = active_meeting(&mut db, calendar, now);
+    drop(db);
+    let mut app = alarm_window(dir.path(), now, false);
+    app.wait_for("role:button[Remind later]").unwrap();
+    app.press("role:button[Remind later]").unwrap();
+    app.wait_for("role:menuitem[In 5 minutes]").unwrap();
+    assert!(has(&app, "role:menuitem[In 10 minutes]"));
+    assert!(!has(&app, "role:menuitem[In 30 minutes]"));
+    app.press("role:menuitem[In 10 minutes]").unwrap();
+    app.wait_for("Reminder set for 10 minutes from now")
+        .unwrap();
+    app.wait_for_gone("role:button[Open event]", TIMEOUT)
+        .unwrap();
+    drop(app);
+    let db = database(dir.path());
+    assert_eq!(
+        db.calendar_event(meeting.id).unwrap(),
+        Some(meeting.clone())
+    );
+    let pending = db.snoozed_calendar_reminders().unwrap();
+    assert_eq!(pending.len(), 1);
+    let (event, fire) = pending.first().unwrap();
+    assert_eq!(*event, meeting.id);
+    assert_eq!(fire.occurrence, meeting.start.seconds);
+    assert!(fire.snoozed_until.unwrap() >= now + 600);
+}
+
+#[test]
+fn opening_a_calendar_notice_on_a_phone_shows_the_invitation_and_its_join_link() {
+    let dir = tempdir().unwrap();
+    let now = SystemClock.now();
+    let mut db = database(dir.path());
+    personal(&mut db);
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    let calendar = invitations(&mut db, "Team", None);
+    active_meeting(&mut db, calendar, now);
+    drop(db);
+    let mut app = alarm_window(dir.path(), now, true);
+    app.wait_for("role:button[Open event]").unwrap();
+    app.press("role:button[Open event]").unwrap();
+    app.wait_for("Check the final agenda").unwrap();
+    app.wait_for("role:button[Open link]").unwrap();
+    app.wait_for("role:button[Use as template]").unwrap();
+    assert!(!has(&app, EDIT));
+    app.press("role:button[Remind later]").unwrap();
+    app.wait_for("role:menuitem[In 5 minutes]").unwrap();
+    app.press("role:menuitem[In 5 minutes]").unwrap();
+    app.wait_for("Reminder set for 5 minutes from now").unwrap();
+    app.wait_for_gone("Check the final agenda", TIMEOUT)
+        .unwrap();
+}
+
+#[test]
+fn a_system_calendar_notification_waits_for_startup_and_never_replaces_a_draft() {
+    let dir = tempdir().unwrap();
+    let now = SystemClock.now();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    let meeting = active_meeting(&mut db, calendar, now);
+    let token = "0123456789abcdef0123456789abcdef";
+    assert!(
+        db.save_calendar_reminder(
+            meeting.id,
+            CalendarReminderFire {
+                occurrence: meeting.start.seconds,
+                instance_start: Some(meeting.start.seconds),
+                minutes_before: 10,
+                fired_at: now,
+                notice_token: Some(token.to_owned()),
+                snoozed_until: None,
+            },
+            None
+        )
+        .unwrap()
+    );
+    drop(db);
+    let mut app = alarm_window(dir.path(), now, false);
+    press_calendar_notification(&mut app, token);
+    app.wait_for("Check the final agenda").unwrap();
+    app.press(EDIT).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Revised call").unwrap();
+    press_calendar_notification(&mut app, token);
+    assert!(has(&app, SAVE));
+    save(&mut app);
+    app.wait_for("Check the final agenda").unwrap();
+    app.wait_for("Revised call").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("Check the final agenda", TIMEOUT)
+        .unwrap();
+    // Legacy notification ids could refer to an entirely different meeting.
+    press_calendar_notification(
+        &mut app,
+        &format!("{}:{}", meeting.id.get(), meeting.start.seconds),
+    );
+    app.wait_for("Could not open the event").unwrap();
+    assert!(!has(&app, EDIT));
 }
 
 #[test]

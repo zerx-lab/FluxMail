@@ -678,6 +678,8 @@ pub(crate) struct Nav {
     attachment_account: Signal<Option<AccountId>>,
     attachment_page: Signal<bool>,
     calendar_page: Signal<bool>,
+    /// A press can start the app before the calendar or its store are ready.
+    pending_calendar_reminder: Signal<Option<String>>,
     pub(crate) attachment_selecting: Signal<bool>,
     mail_sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
@@ -724,6 +726,7 @@ impl Nav {
             attachment_account: signal(None),
             attachment_page: signal(false),
             calendar_page: signal(false),
+            pending_calendar_reminder: signal(None),
             attachment_selecting: signal(false),
             mail_sidebar_open: signal(true),
             // One column at a time: the app opens on the unified inbox's
@@ -806,6 +809,23 @@ impl Nav {
 
     pub(crate) fn calendar_page_open(self) -> bool {
         self.calendar_page.get()
+    }
+
+    pub(crate) fn open_calendar_reminder(self, token: String) {
+        self.pending_calendar_reminder.set(Some(token));
+    }
+
+    pub(crate) fn pending_calendar_reminder(self) -> Option<String> {
+        self.pending_calendar_reminder.get()
+    }
+
+    /// Only the latest press may switch pages or present an error.
+    pub(crate) fn take_calendar_reminder(self, token: &str) -> bool {
+        if self.pending_calendar_reminder.get_untracked().as_deref() != Some(token) {
+            return false;
+        }
+        self.pending_calendar_reminder.set(None);
+        true
     }
 
     pub(crate) fn close_calendar_page(self) {

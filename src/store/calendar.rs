@@ -21,6 +21,40 @@ fn reminder_text(since_start: i64, all_day: bool) -> &'static str {
 }
 
 impl Store {
+    pub(crate) async fn calendar_reminder_target(
+        self,
+        token: String,
+    ) -> Result<Option<CalendarOccurrence>, Message> {
+        match self.request(Query::CalendarReminder { token }).await? {
+            Response::CalendarReminder(item) => Ok(item.map(|item| *item)),
+            _ => Err(Message::Internal("expected a calendar reminder".to_owned())),
+        }
+    }
+
+    pub(crate) fn defer_calendar_reminder(self, token: String, minutes: u32) {
+        self.notifications.dismiss_calendar(&token);
+        self.run_operation(async move {
+            match self
+                .send(Command::SnoozeCalendarReminder { token, minutes })
+                .await
+            {
+                Ok(()) => self
+                    .notifications
+                    .done(nsh_core::t!("calendar.alert.scheduled", count = minutes)),
+                Err(error) => self.report(
+                    "calendar.alert.failed",
+                    match error {
+                        Message::Conflict | Message::NotFound => {
+                            Message::Label("calendar.alert.expired")
+                        }
+                        Message::Invalid(_) => Message::Label("calendar.alert.too_late"),
+                        other => other,
+                    },
+                ),
+            }
+        });
+    }
+
     /// Incremented whenever a calendar or its events change (tracked).
     pub(crate) fn calendar_revision(self) -> u64 {
         self.calendar_revision.get()
@@ -153,9 +187,9 @@ impl Store {
     /// reminder missed while the app was closed comes after it.
     pub(super) fn calendar_reminder(
         self,
-        event: CalendarEventId,
-        occurrence: i64,
+        token: Option<String>,
         start: i64,
+        end: i64,
         all_day: bool,
         summary: String,
         location: Option<String>,
@@ -163,18 +197,22 @@ impl Store {
         let subject: SharedString = summary.into();
         let since_start = crate::ui::now_seconds().map_or(0, |now| now.saturating_sub(start));
         let body_key = reminder_text(since_start, all_day);
-        self.notifications.push(
-            "notifications.calendar",
-            Some(subject.clone()),
-            Message::Label(body_key),
-        );
+        let id = format!("calendar:{}", token.as_deref().unwrap_or_default());
+        if let Some(token) = token {
+            self.notifications.calendar(token, end, subject, body_key);
+        } else {
+            self.notifications.push(
+                "notifications.calendar",
+                Some(subject),
+                Message::Label(body_key),
+            );
+        }
         let mut body = nsh_core::t!(body_key);
         if let Some(location) = location.filter(|location| !location.trim().is_empty()) {
             body.push_str(" · ");
             body.push_str(&location);
         }
         let title = nsh_core::t!("notifications.calendar");
-        let id = format!("calendar:{}:{}", event.get(), occurrence);
         spawn(async move {
             let permission = notification_permission().await;
             if permission == NotificationPermission::Granted {

@@ -17,6 +17,7 @@ mod month;
 mod moves;
 mod navigator;
 mod peek;
+mod reminder;
 mod search;
 mod year;
 
@@ -103,6 +104,7 @@ pub(crate) struct Planner {
     /// A new event was asked for before the calendars came.
     awaiting: Stored<Option<Creation>>,
     editor: Signal<Option<Rc<Edit>>>,
+    reminder: Signal<Option<Rc<reminder::Reminder>>>,
     calendar_editor: Signal<Option<Rc<EditCalendar>>>,
     searching: Signal<bool>,
     /// New events a save refused while a dialog was open: their forms open
@@ -157,6 +159,7 @@ pub(crate) fn provide_planner() -> Planner {
             undoes: stored(None),
             awaiting: stored(None),
             editor: signal(None),
+            reminder: signal(None),
             calendar_editor: signal(None),
             searching: signal(false),
             refused: stored(Vec::new()),
@@ -224,6 +227,7 @@ impl Planner {
         self.browsing.get()
             || self.searching.get()
             || self.editor.with(Option::is_some)
+            || self.reminder.with(Option::is_some)
             || self.calendar_editor.with(Option::is_some)
     }
 
@@ -545,11 +549,15 @@ impl Planner {
                 return;
             }
             match loaded {
-                Ok(Some(event)) => self.editor.set(Some(Rc::new(Edit::Event {
-                    event: Box::new(event),
-                    occurrence,
-                }))),
-                Ok(None) => store.report(
+                Ok(Some(event))
+                    if event.uid == occurrence.uid && event.calendar == occurrence.calendar =>
+                {
+                    self.editor.set(Some(Rc::new(Edit::Event {
+                        event: Box::new(event),
+                        occurrence,
+                    })))
+                }
+                Ok(_) => store.report(
                     "calendar.open_failed",
                     Message::Label("calendar.event_gone"),
                 ),
@@ -646,10 +654,11 @@ pub(crate) fn open_calendar(nav: Nav, then: impl FnOnce(Planner) + 'static) {
 
 /// The dialogs of the calendar, held by the workbench so another tab coming
 /// to the front never drops a draft.
-pub(crate) fn calendar_dialogs() -> [AnyElement; 4] {
+pub(crate) fn calendar_dialogs() -> [AnyElement; 5] {
     let planner = provide_planner();
     effect(move || planner.reopen_refused());
     [
+        reminder::overlay(planner).into_element(),
         editor::overlay(planner).into_element(),
         manage::overlay(planner).into_element(),
         when(

@@ -505,7 +505,19 @@ impl MailAlerts {
 
     /// Opens the message a pressed notification was about.
     pub(super) fn open_pressed(self, notification: &str) {
-        if let Some(id) = alert_rules::noticed_message(notification) {
+        if let Some(token) = notification.strip_prefix("calendar:") {
+            self.focus_main_window();
+            // Legacy ids were calendar:<row id>:<start>. SQLite may reuse
+            // that row for a different meeting, even at the same time.
+            if token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                self.nav.open_calendar_reminder(token.to_owned());
+            } else {
+                self.store.report(
+                    "calendar.open_failed",
+                    Message::Label("calendar.alert.expired"),
+                );
+            }
+        } else if let Some(id) = alert_rules::noticed_message(notification) {
             self.open_message(id);
         }
     }
