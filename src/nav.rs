@@ -1611,10 +1611,37 @@ impl Nav {
     /// Opens the settings at `section`: their tab on the desktops; off them
     /// the section's page, pushed over the settings' list of sections.
     pub(crate) fn open_settings(self, section: SettingsSection) {
+        self.open_settings_at(section, None);
+    }
+
+    /// Taking the place of another account's details closes their dialogs,
+    /// so it asks as leaving the section does.
+    pub(crate) fn open_account_settings(self, account: AccountId) {
+        self.open_settings_at(SettingsSection::Accounts, Some(account));
+    }
+
+    fn open_settings_at(self, section: SettingsSection, account: Option<AccountId>) {
+        let desktop = is_desktop();
+        // A general visit keeps the desktop selection but opens the entire
+        // list on phones and tablets. A direct visit names an exact account.
+        let stays = self.section.get_untracked() == section
+            && if desktop {
+                account.is_none_or(|id| {
+                    untracked(|| {
+                        crate::store::try_use_store()
+                            .and_then(|store| self.shown_settings_account(&store.accounts()))
+                    }) == Some(id)
+                })
+            } else {
+                self.settings_account.get_untracked() == account
+            };
         let open = move || {
             batch(|| {
                 self.section.set(section);
-                if is_desktop() {
+                if !desktop || account.is_some() {
+                    self.select_settings_account(account);
+                }
+                if desktop {
                     self.dismiss_standalone_pages();
                     self.activate(Tab::Settings);
                 } else {
@@ -1624,7 +1651,7 @@ impl Nav {
                 }
             });
         };
-        if self.section.get_untracked() == section {
+        if stays {
             open();
         } else {
             self.leave_settings(open);
@@ -1647,7 +1674,7 @@ impl Nav {
         });
     }
 
-    /// The requested account in the desktop settings inspector (tracked).
+    /// The requested account in the inspector or on its own card (tracked).
     pub(crate) fn settings_account(self) -> Option<AccountId> {
         self.settings_account.get()
     }
@@ -1662,29 +1689,6 @@ impl Nav {
 
     pub(crate) fn select_settings_account(self, account: Option<AccountId>) {
         self.settings_account.set(account);
-    }
-
-    /// Opens account settings with the given account selected on desktop.
-    /// Taking the place of another account's details closes their dialogs,
-    /// so it asks as leaving the section does.
-    pub(crate) fn open_account_settings(self, account: AccountId) {
-        let open = move || {
-            batch(|| {
-                self.select_settings_account(Some(account));
-                self.open_settings(SettingsSection::Accounts);
-            });
-        };
-        let stays = self.section.get_untracked() == SettingsSection::Accounts
-            && (!is_desktop()
-                || untracked(|| {
-                    crate::store::try_use_store()
-                        .and_then(|store| self.shown_settings_account(&store.accounts()))
-                }) == Some(account));
-        if stays {
-            open();
-        } else {
-            self.leave_settings(open);
-        }
     }
 
     /// Whether the settings' page is open over the others (phones and

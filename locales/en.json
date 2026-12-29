@@ -2146,6 +2146,7 @@
   "accounts.form.google_browser": "Couldn’t open the browser for Google sign-in.",
   "accounts.form.google_failed": "Couldn’t sign in with Google: %{detail}.",
   "accounts.list.title": "Your accounts",
+  "accounts.list.show_all": "Show all accounts",
   "accounts.info": "Account info",
   "accounts.signatures": "Signatures",
   "accounts.service": "Mail service",

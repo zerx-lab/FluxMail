@@ -37,7 +37,7 @@ use super::{
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, Nav, ensure_nav},
+    nav::{AddStep, Nav, SettingsSection, ensure_nav},
     store::{Load, Store, describe, use_preferences, use_store},
     ui::{self, Icon, Variant},
 };
@@ -455,13 +455,32 @@ enum AccountDialog {
     History,
 }
 
-/// The added accounts (phones and tablets), a card each, or what to do when
-/// there are none, and the row that adds one.
+/// A recovery action opens just the affected account on phones and tablets.
+/// If it goes away, return to the list without picking another account.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
+    effect(move || {
+        if let Some(id) = nav.settings_account()
+            && !store.account_ids().contains(&id)
+        {
+            nav.select_settings_account(None);
+        }
+    });
+    dynamic(move || {
+        let focus = nav.settings_account();
+        untracked(|| account_cards(store, nav, focus))
+    })
+}
+
+/// Keep the dialogs scoped to the current selection. Account updates still
+/// flow into each card without resetting its tools or edits.
+fn account_cards(store: Store, nav: Nav, focus: Option<AccountId>) -> impl IntoElement {
     let selected = signal(None::<(AccountId, AccountDialog)>);
     let cards = move || {
         each(
-            move || store.accounts(),
+            move || match focus {
+                Some(id) => store.server_settings_account(id).into_iter().collect(),
+                None => store.accounts(),
+            },
             |account: &Account| account.id,
             move |account, _| account_card(store, selected, account),
         )
@@ -477,7 +496,17 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
     let close = move || selected.set(None);
     view()
         .gap_3()
-        .child(ui::group_heading(tr("accounts.list.title")))
+        .child(
+            focus
+                .is_none()
+                .then(|| ui::group_heading(tr("accounts.list.title"))),
+        )
+        .child(focus.is_some().then(|| {
+            ui::group(
+                ui::nav_row(Icon::Account, tr("accounts.list.show_all"))
+                    .on_press(move || nav.open_settings(SettingsSection::Accounts)),
+            )
+        }))
         .child(
             when(
                 move || store.accounts().is_empty(),
@@ -485,10 +514,12 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
             )
             .otherwise(move || view().gap_3().child(cards())),
         )
-        .child(ui::group(
-            ui::nav_row(Icon::Plus, tr("accounts.add"))
-                .on_press(move || nav.open_add_account(AddStep::Choose)),
-        ))
+        .child(focus.is_none().then(|| {
+            ui::group(
+                ui::nav_row(Icon::Plus, tr("accounts.add"))
+                    .on_press(move || nav.open_add_account(AddStep::Choose)),
+            )
+        }))
         .child(each(
             move || account_for(AccountDialog::Servers),
             |account: &Account| account.id,

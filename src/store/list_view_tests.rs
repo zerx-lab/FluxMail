@@ -17,7 +17,7 @@ use fluxmail_proto::{
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::platform::{Idiom, Os};
 use nsh_engine::{EngineConfig, Root};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -136,11 +136,23 @@ fn open_holding() -> BoxFuture<Result<SharedBackend, Failure>> {
 fn ListApp() -> impl IntoElement {
     let shell = crate::app_shell(open_holding, None, None);
     let store = use_context::<Store>().unwrap();
-    on_host_event("two-accounts", move |_| {
+    let nav = use_context::<crate::nav::Nav>().unwrap();
+    on_host_event("open-account", move |id| {
+        nav.open_account_settings(serde_json::from_value(id.clone()).unwrap());
+    });
+    on_host_event("remove-other", move |_| {
+        store.apply(Event::AccountRemoved { id: OTHER });
+    });
+    on_host_event("two-accounts", move |same_name| {
         SYNC_FIXTURE.set(Some(store));
+        let second = if same_name.as_bool() == Some(true) {
+            "Ada"
+        } else {
+            "Ben"
+        };
         for (id, name, address) in [
             (ACCOUNT, "Ada", "ada@example.org"),
-            (OTHER, "Ben", "ben@example.org"),
+            (OTHER, second, "ben@example.org"),
         ] {
             store.apply(Event::AccountUpdated(Account {
                 id,
@@ -249,6 +261,10 @@ fn start(data: &Path) -> Headless {
 
 /// The desktop app on an inbox of `message` alone, or of nothing.
 fn start_with(data: &Path, message: Option<NewMessage>) -> Headless {
+    start_for(data, message, Idiom::Desktop)
+}
+
+fn start_for(data: &Path, message: Option<NewMessage>, idiom: Idiom) -> Headless {
     let mut storage = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
     // Without server settings no worker tells sync states of its own.
     let (account, _) = storage
@@ -279,13 +295,16 @@ fn start_with(data: &Path, message: Option<NewMessage>) -> Headless {
     }
     drop(storage);
 
-    let mut config = EngineConfig {
-        viewport: Size::new(px(1280.0), px(860.0)),
-        ..EngineConfig::new(crate::configure_root(Root::of::<ListApp>()))
-    };
+    let mut config = EngineConfig::new(crate::configure_root(Root::of::<ListApp>()));
     config.data_dir = Some(data.to_owned());
-    config.environment.os = Os::MacOs;
-    config.environment.idiom = Idiom::Desktop;
+    config.environment.idiom = idiom;
+    if idiom == Idiom::Phone {
+        config.viewport = Size::new(px(390.0), px(844.0));
+        config.environment.os = Os::Android;
+    } else {
+        config.viewport = Size::new(px(1280.0), px(860.0));
+        config.environment.os = Os::MacOs;
+    }
     Headless::start(config).unwrap()
 }
 
@@ -366,6 +385,87 @@ fn worker(app: &mut Headless, account: AccountId, state: SyncState, retry_at: Op
 
 fn failed(kind: FailureKind) -> SyncState {
     SyncState::Failed(Failure::new(kind, "could not reach this server"))
+}
+
+const EDIT_FIRST: &str = "role:button[Edit the name and color of ada@example.org]";
+const EDIT_OTHER: &str = "role:button[Edit the name and color of ben@example.org]";
+const ALL_ACCOUNTS: &str = "role:button[Show all accounts]";
+
+fn phone_with_namesakes(data: &Path) -> Headless {
+    let mut app = start_for(data, None, Idiom::Phone);
+    app.wait_for("label:Search mail").unwrap();
+    app.send_host_event("two-accounts", json!(true)).unwrap();
+    app
+}
+
+#[test]
+fn phone_recovery_opens_only_the_failed_account_and_can_show_every_account() {
+    const OPEN: &str = "id:mail-sync-problems >> role:button[Open settings for ben@example.org]";
+    let dir = tempdir().unwrap();
+    let mut app = phone_with_namesakes(dir.path());
+    worker(&mut app, OTHER, failed(FailureKind::Unauthenticated), None);
+    app.wait_for(OPEN).unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(ALL_ACCOUNTS).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    assert!(!app.screen().matches(EDIT_FIRST).unwrap());
+
+    app.press(ALL_ACCOUNTS).unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    app.wait_for_gone(ALL_ACCOUNTS, GONE).unwrap();
+}
+
+#[test]
+fn phone_account_focus_ends_on_removal_or_a_general_visit() {
+    let dir = tempdir().unwrap();
+    let mut app = phone_with_namesakes(dir.path());
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    app.wait_for(ALL_ACCOUNTS).unwrap();
+    app.back().unwrap();
+    app.wait_for("role:button[Accounts]").unwrap();
+    app.press("role:button[Accounts]").unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    assert!(!app.screen().matches(ALL_ACCOUNTS).unwrap());
+
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    app.wait_for(ALL_ACCOUNTS).unwrap();
+    app.wait_for_gone(EDIT_FIRST, GONE).unwrap();
+    app.send_host_event("remove-other", json!(null)).unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for_gone(EDIT_OTHER, GONE).unwrap();
+    assert!(!app.screen().matches(ALL_ACCOUNTS).unwrap());
+}
+
+#[test]
+fn phone_account_switch_asks_before_discarding_a_profile_draft() {
+    const NAME: &str = "label:Display name";
+    const DRAFT: &str = "Ada Lovelace";
+    let dir = tempdir().unwrap();
+    let mut app = phone_with_namesakes(dir.path());
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    app.press(EDIT_OTHER).unwrap();
+    app.wait_for(NAME).unwrap();
+    app.clear(NAME).unwrap();
+    app.type_text(NAME, DRAFT).unwrap();
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    assert!(app.screen().dialogs().is_empty());
+    assert_eq!(app.screen().input_text(NAME).unwrap(), Some(DRAFT));
+
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.send_host_event("open-account", json!(ACCOUNT)).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert_eq!(app.screen().input_text(NAME).unwrap(), Some(DRAFT));
+
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    app.send_host_event("open-account", json!(ACCOUNT)).unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for_gone(NAME, GONE).unwrap();
+    assert!(!app.screen().matches(EDIT_OTHER).unwrap());
+    assert_eq!(app.screen().dialogs().len(), 2);
 }
 
 #[test]

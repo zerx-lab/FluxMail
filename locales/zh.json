@@ -2293,6 +2293,7 @@
   "accounts.form.google_browser": "无法打开浏览器进行 Google 登录。",
   "accounts.form.google_failed": "无法使用 Google 登录：%{detail}。",
   "accounts.list.title": "你的账户",
+  "accounts.list.show_all": "查看全部账户",
   "accounts.info": "邮箱信息",
   "accounts.signatures": "签名",
   "accounts.service": "邮箱服务",
