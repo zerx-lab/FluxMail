@@ -622,12 +622,12 @@ fn folder_row(
     .accessibility_value(move || ui::unread_value(unread()))
     .child(ui::count_badge(std::rc::Rc::new(unread)))
     .on_press(move || nav.select_folder(folder.with_untracked(|folder| folder.id)));
-    if !incoming {
-        return row.into_element();
-    }
     ui::context_menu(row)
-        .child(super::mark_all_read_item(store, move || {
-            vec![MessageScope::Mailbox(id())]
-        }))
+        .child(
+            incoming.then(|| {
+                super::mark_all_read_item(store, move || vec![MessageScope::Mailbox(id())])
+            }),
+        )
+        .child(super::offline::folder_item(move || Some(id()), || false))
         .into_element()
 }

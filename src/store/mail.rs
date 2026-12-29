@@ -298,6 +298,25 @@ impl Store {
         }
     }
 
+    /// Fetch the exact copy reviewed for offline reading. The bytes and
+    /// local indexing stay in the engine.
+    pub(crate) async fn download_original(
+        self,
+        source: &fluxmail_proto::MailOriginal,
+    ) -> Result<u64, Message> {
+        match self
+            .request(Query::DownloadOriginal {
+                message: source.message,
+                mailbox: source.mailbox,
+                generation: source.generation,
+            })
+            .await?
+        {
+            Response::DownloadOriginal(bytes) => Ok(bytes),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     /// Original RFC 5322 bytes, not the sanitized or translated body.
     pub(crate) async fn message_source(self, id: MessageId) -> Result<Vec<u8>, Message> {
         match self

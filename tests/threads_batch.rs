@@ -1185,3 +1185,65 @@ fn selected_mbox_can_leave_out_a_missing_original_after_confirmation() {
     assert!(!saved.contains(SECOND));
     app.wait_for("text:2 selected").unwrap();
 }
+
+#[test]
+fn offline_reading_checks_the_exact_selection_and_never_downloads_local_copies() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Offline reading…");
+    app.wait_for("These messages and attachments are ready offline.")
+        .unwrap();
+    app.wait_for("Available offline · 2").unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[/Download originals/]")
+            .unwrap()
+    );
+    app.press("role:button[Close]").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
+#[test]
+fn offline_reading_previews_unknown_sizes_and_keeps_unavailable_copies_for_retry() {
+    let dir = tempdir().unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let owner = account(&mut db, "travel@example.org");
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox, "Inbox");
+    db.insert_messages(
+        inbox,
+        vec![
+            message(2, FIRST, "Has a local original.", false),
+            NewMessage {
+                raw: None,
+                ..message(1, SECOND, "", false)
+            },
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Offline reading…");
+    app.wait_for("text:/Size unknown · 1/").unwrap();
+    app.press("role:switch[Use less data]").unwrap();
+    app.wait_for("text:/Larger or unknown sizes skipped · 1/")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[/Download originals/]")
+            .unwrap()
+    );
+    app.press("role:switch[Use less data]").unwrap();
+    app.press("role:button[Download originals (1)]").unwrap();
+    app.wait_for("role:button[Retry remaining (1)]").unwrap();
+    app.wait_for("text:/Download incomplete for travel@example.org/")
+        .unwrap();
+    app.press("role:button[Check again]").unwrap();
+    app.wait_for("role:button[Download originals (1)]").unwrap();
+    app.press("role:button[Close]").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}

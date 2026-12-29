@@ -1719,6 +1719,10 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 ui::menu_item(Some(Icon::MailCheck), tr("mail.mark_all_read"), mark_read)
                     .disabled(move || !can_mark_read()),
             )
+            .child(when(
+                move || offline_folder(list).is_some(),
+                move || super::offline::folder_item(move || offline_folder(list), || false),
+            ))
             .child(ui::menu_item(
                 Some(Icon::Outbox),
                 tr("mail.outbox"),
@@ -2063,6 +2067,15 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     )
 }
 
+// Never turn a category, smart folder or unified inbox into a download of
+// an entire underlying mailbox. These views can still download a selection.
+fn offline_folder(list: MailList) -> Option<MailboxId> {
+    match list.source.get() {
+        Source::Mailbox(MessageScope::Mailbox(id)) => Some(id),
+        _ => None,
+    }
+}
+
 /// What a phone's list does from iOS's own navigation bar.
 struct NativeCommands {
     title: Rc<dyn Fn() -> String>,
@@ -2081,6 +2094,7 @@ struct NativeCommands {
 /// while messages are picked, the way out and all of them at once.
 fn native_bar(commands: NativeCommands) -> ui::phone::NativeBar {
     use nsh_core::element::{desktop::MenuItem, header::HeaderItem};
+    let offline = super::offline::Offline::ensure();
     let NativeCommands {
         title,
         subtitle,
@@ -2147,6 +2161,13 @@ fn native_bar(commands: NativeCommands) -> ui::phone::NativeBar {
                     .symbol("tray.and.arrow.up")
                     .on_select(call(&open_outbox)),
             ];
+            if let Some(mailbox) = offline_folder(list) {
+                menu.push(
+                    MenuItem::new(nsh_core::t!("mail.offline.open"))
+                        .symbol("arrow.down.circle")
+                        .on_select(move || offline.folder(mailbox)),
+                );
+            }
             if list.inbox.get() {
                 menu.push(
                     MenuItem::submenu(

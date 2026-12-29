@@ -255,6 +255,7 @@ fn app_shell(
     pages::provide_label_dialogs();
     pages::provide_record_dialogs();
     pages::provide_workflows();
+    pages::provide_offline();
     if !is_desktop() {
         pages::provide_planner();
     }
@@ -312,6 +313,7 @@ fn app_shell(
             .child(pages::label_dialogs())
             .child(pages::record_dialog())
             .child(pages::workflow_dialog())
+            .child(pages::offline_dialog())
             .child(pages::block_sender_dialog())
             // Over any dialog: a refused certificate is judged where the
             // error shows, without losing what that dialog holds.

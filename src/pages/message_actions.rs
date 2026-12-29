@@ -249,6 +249,7 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
         ))
         .child(focused_item(store, &targets))
         .child(super::workflows::menu(store, Rc::clone(&targets)))
+        .child(super::offline::selection_item(Rc::clone(&targets)))
         .child(super::calendar::from_mail().map(|create| {
             let single = Rc::clone(&targets);
             let selected = Rc::clone(&targets);

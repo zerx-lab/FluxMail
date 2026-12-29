@@ -1500,3 +1500,68 @@ fn a_phone_new_contact_shortcut_follows_contacts_over_a_suspended_composer() -> 
     }
     Ok(())
 }
+
+#[test]
+fn a_folder_offline_preview_checks_only_the_newest_fifty_missing_originals() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let projects = local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        add_unread_messages(&mut cache, projects, 51);
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(ADA)?;
+    app.press(ADA)?;
+    app.wait_for("id:pane-sidebar >> text:Projects")?;
+    app.right_click("id:pane-sidebar >> text:Projects")?;
+    app.press("role:menuitem[Offline reading…]")?;
+    app.wait_for("Projects · ada@example.org")?;
+    app.wait_for("role:button[Download originals (50)]")?;
+    app.press_key("escape")?;
+    app.wait_for_gone("role:button[Download originals (50)]", GONE)?;
+    drop(app);
+    let cache = storage(dir.path());
+    assert_eq!(
+        cache
+            .mailboxes(None)
+            .unwrap()
+            .iter()
+            .map(|row| row.mailbox.unread)
+            .sum::<u32>(),
+        51
+    );
+    Ok(())
+}
+
+#[test]
+fn the_phone_offers_folder_downloads_only_for_one_real_folder() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut cache = storage(dir.path());
+        let ada = account(&mut cache, "Ada", "ada@example.org", pop());
+        let projects = local_folder(&mut cache, ada, "Projects", MailboxRole::Other);
+        add_unread(&mut cache, projects, "A travel plan");
+    }
+    let mut app = phone(dir.path());
+    let more = "role:button[More mailbox actions]";
+    let offline = "role:menuitem[Offline reading…]";
+    app.wait_for(more)?;
+    app.press(more)?;
+    app.wait_for("role:menuitem[Outbox…]")?;
+    assert!(!app.screen().matches(offline)?);
+    app.press_key("escape")?;
+    to_sidebar(&mut app)?;
+    app.press("role:button[ada@example.org]")?;
+    let projects = "id:pane-sidebar >> text:Projects";
+    app.wait_for(projects)?;
+    app.press(projects)?;
+    app.wait_for_gone(projects, GONE)?;
+    app.wait_for("A travel plan")?;
+    app.press(more)?;
+    app.press(offline)?;
+    app.wait_for("All synced messages are available offline. Sync older mail to include it.")?;
+    app.press("role:button[Finish]")?;
+    app.wait_for("A travel plan")?;
+    Ok(())
+}
