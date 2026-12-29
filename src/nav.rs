@@ -60,6 +60,7 @@ fn authored_draft(sender: ComposeSender) -> Draft {
 #[derive(PartialEq, Eq)]
 pub(crate) enum ReviewSource {
     Letter,
+    FollowUp(MessageId),
     /// Exclude the original occurrence from conflict warnings.
     Meeting(fluxmail_proto::CalendarEventId, i64),
     Receipts(Rc<[ReceiptSource]>),
@@ -1408,6 +1409,49 @@ impl Nav {
         let compose = draft.compose;
         self.review_draft(draft, text);
         compose
+    }
+
+    /// A follow-up is addressed only to the chosen person. Going back to
+    /// the same request must preserve any edits already made in its tab.
+    pub(crate) fn open_recipient_follow_up(
+        self,
+        message: MessageId,
+        sender: ComposeSender,
+        address: String,
+        subject: String,
+        text: String,
+    ) {
+        let same = |request: &ComposeRequest| {
+            matches!(request, ComposeRequest::Edit(edit)
+                if edit.source == ReviewSource::FollowUp(message)
+                    && edit.draft.account == sender.account
+                    && edit.draft.identity == Some(sender.identity)
+                    && edit.draft.to.first().is_some_and(|to| to.address == address))
+        };
+        let existing = if is_desktop() {
+            self.compose_tabs.with_untracked(|tabs| {
+                tabs.iter()
+                    .find_map(|(id, tab)| same(&tab.request).then_some(*id))
+            })
+        } else {
+            self.mobile_compose.with_untracked(|stack| {
+                stack
+                    .iter()
+                    .find_map(|tab| same(&tab.request).then_some(tab.id))
+            })
+        };
+        if existing.is_some_and(|id| self.focus_composer(|open| open.0 == id)) {
+            return;
+        }
+        let draft = Draft {
+            subject,
+            to: vec![Correspondent {
+                name: None,
+                address,
+            }],
+            ..authored_draft(sender)
+        };
+        self.open_review(draft, text, ReviewSource::FollowUp(message));
     }
 
     /// No addresses or original files are inferred from a claim.

@@ -5,6 +5,7 @@ mod copies;
 mod intake;
 mod matches;
 mod related;
+mod replies;
 pub(super) mod team;
 
 use std::rc::Rc;
@@ -50,6 +51,7 @@ struct Request {
 enum Editor {
     Single(Request),
     Intake(Rc<Vec<MessageSummary>>),
+    Replies(Rc<MessageSummary>),
 }
 
 #[derive(Clone, Copy)]
@@ -80,25 +82,28 @@ pub(crate) fn provide_record_dialogs() {
 
 pub(super) fn actions(targets: Targets) -> impl IntoElement {
     let state = Records::ensure();
+    let store = use_store();
     let single = Rc::clone(&targets);
     let multiple = Rc::clone(&targets);
     when(
         move || single().len() == 1,
         move || {
-            view().children(
-                [
-                    (Kind::Task, Icon::CheckCircle),
-                    (Kind::Expense, Icon::FileText),
-                ]
-                .map(|(kind, icon)| {
-                    let targets = Rc::clone(&targets);
-                    ui::menu_item(Some(icon), tr(kind.title()), move || {
-                        if let [message] = targets().as_slice() {
-                            state.open(kind, message);
-                        }
-                    })
-                }),
-            )
+            view()
+                .children(
+                    [
+                        (Kind::Task, Icon::CheckCircle),
+                        (Kind::Expense, Icon::FileText),
+                    ]
+                    .map(|(kind, icon)| {
+                        let targets = Rc::clone(&targets);
+                        ui::menu_item(Some(icon), tr(kind.title()), move || {
+                            if let [message] = targets().as_slice() {
+                                state.open(kind, message);
+                            }
+                        })
+                    }),
+                )
+                .child(replies::action(store, state, Rc::clone(&targets)))
         },
     )
     .otherwise(move || {
@@ -128,6 +133,9 @@ pub(crate) fn record_dialog() -> impl IntoElement {
             let request = match editor {
                 Editor::Intake(messages) => {
                     return intake::dialog(store, state, messages).into_element();
+                }
+                Editor::Replies(sent) => {
+                    return replies::dialog(store, state, sent).into_element();
                 }
                 Editor::Single(request) => request,
             };

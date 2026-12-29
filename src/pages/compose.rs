@@ -1645,7 +1645,9 @@ fn compose_editor_body(
             crate::nav::ReviewSource::Receipts(rows) => {
                 (None, Some((edited.draft.account, stored(Rc::clone(rows)))))
             }
-            crate::nav::ReviewSource::Letter => (None, None),
+            crate::nav::ReviewSource::Letter | crate::nav::ReviewSource::FollowUp(_) => {
+                (None, None)
+            }
         },
         _ => (None, None),
     };

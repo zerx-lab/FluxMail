@@ -721,3 +721,6 @@ mod organizer;
 
 #[path = "labels/claims.rs"]
 mod claims;
+
+#[path = "labels/replies.rs"]
+mod replies;

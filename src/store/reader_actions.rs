@@ -139,6 +139,18 @@ impl Store {
         }
     }
 
+    /// Only the stored envelope and reply tree. Never fetch missing members
+    /// or bodies just to review responses to a group email.
+    pub(crate) async fn local_thread(
+        self,
+        id: fluxmail_proto::ThreadId,
+    ) -> Result<Vec<fluxmail_proto::ThreadNode>, Message> {
+        match self.request(Query::Thread { id }).await? {
+            Response::Thread(nodes) => Ok(nodes),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     /// The delivery notices and read receipts stored here about `sent`,
     /// oldest first: those of its conversation, and the bounces that name
     /// one of its recipients. Each quotes the message's own `Message-ID`.
@@ -159,17 +171,12 @@ impl Store {
         };
         let mut seen = HashSet::from([sent.id]);
         let mut candidates = Vec::new();
-        match self.request(Query::Thread { id: sent.thread }).await? {
-            Response::Thread(nodes) => {
-                for node in nodes {
-                    let message = node.message;
-                    if seen.insert(message.id) {
-                        let local_only = message.size > REPORT_MAX_SIZE;
-                        candidates.push((message.date, message.id, local_only));
-                    }
-                }
+        for node in self.local_thread(sent.thread).await? {
+            let message = node.message;
+            if seen.insert(message.id) {
+                let local_only = message.size > REPORT_MAX_SIZE;
+                candidates.push((message.date, message.id, local_only));
             }
-            _ => return Err(Message::MailOperation),
         }
         let mut named = HashSet::new();
         let recipients = sent
