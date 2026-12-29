@@ -238,10 +238,7 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
         };
         match &mode {
             Mode::Filter => batch(|| {
-                if state.account.get_untracked() != Some(id) {
-                    state.task_undo.set(Rc::new(Vec::new()));
-                }
-                state.account.set(Some(id));
+                state.switch_account(Some(id));
                 state.team.set(values);
                 state.search();
                 close();

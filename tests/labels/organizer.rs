@@ -925,6 +925,201 @@ const INTAKE_REVIEW: &str = "role:button[Review messages]";
 const REPLACE: &str = "role:switch[Replace existing project and person labels]";
 const WAIT: &str = "role:switch[Mark new tasks without a status as waiting]";
 
+const VIEWS: &str = "role:button[Saved follow-up views]";
+const VIEW_SAVE_CURRENT: &str = "role:button[Save current filters]";
+const VIEW_SAVE: &str = "role:button[Save view]";
+const VIEW_NAME: &str = "label:View name";
+const VIEW_DAILY: &str = "label:Open view Daily";
+const ORGANIZER_TERM: &str = "label:Search this list";
+
+fn save_daily_view(app: &mut Headless) {
+    app.press(VIEWS).unwrap();
+    app.wait_for(VIEW_SAVE_CURRENT).unwrap();
+    app.press(VIEW_SAVE_CURRENT).unwrap();
+    app.wait_for(VIEW_NAME).unwrap();
+    app.type_text(VIEW_NAME, "Daily").unwrap();
+    app.submit(VIEW_NAME).unwrap();
+    app.wait_for(VIEW_DAILY).unwrap();
+}
+
+#[test]
+fn saved_follow_up_views_recompute_relative_dates_and_use_only_applied_text_after_restart() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        for mut row in waiting_tasks(&db) {
+            let task = row.record.task.as_mut().unwrap();
+            task.remind_at = None;
+            task.due = Some(if row.message.subject == "Hotel receipt" {
+                1_800_057_599
+            } else {
+                1_800_100_800
+            });
+            db.set_message_record(row.message.id, &row.record).unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    deadline_filter(&mut app, "Due later today", "Hotel receipt").unwrap();
+    app.wait_for_gone(TRAIN, GONE).unwrap();
+    app.type_text(ORGANIZER_TERM, "receipt").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.type_text(ORGANIZER_TERM, " unsubmitted").unwrap();
+    save_daily_view(&mut app);
+    app.wait_for("id:task-views >> text:Due later today · Search · receipt")
+        .unwrap();
+    drop(app);
+    let mut app = desktop_at(dir.path(), MORNING + 86_400);
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press(HOTEL_PICK).unwrap();
+    app.press(VIEWS).unwrap();
+    app.wait_for(VIEW_DAILY).unwrap();
+    app.press(VIEW_DAILY).unwrap();
+    app.wait_for_gone(HOTEL, GONE).unwrap();
+    app.wait_for(TRAIN).unwrap();
+    assert_eq!(
+        app.screen().input_text(ORGANIZER_TERM).unwrap(),
+        Some("receipt")
+    );
+    assert!(!app.screen().matches("text:1 selected on page").unwrap());
+}
+
+#[test]
+fn saved_follow_up_views_keep_project_and_person_with_the_chosen_same_named_account() {
+    let dir = tempdir().unwrap();
+    seed_another_team(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.press("role:button[Choose an account]").unwrap();
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    app.type_text("label:Project", "Travel %_2026").unwrap();
+    app.type_text("label:Owner or contact", "@Tanya").unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.wait_for_gone(TRAIN, GONE).unwrap();
+    app.type_text(ORGANIZER_TERM, "Hotel").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    save_daily_view(&mut app);
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(VIEW_DAILY, GONE).unwrap();
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[All accounts]").unwrap();
+    app.wait_for(TRAIN).unwrap();
+    assert_eq!(app.screen().input_text(ORGANIZER_TERM).unwrap(), Some(""));
+    app.press(VIEWS).unwrap();
+    let choose = "role:button[Choose an account]";
+    app.wait_for(choose).unwrap();
+    assert!(!app.screen().matches(VIEW_DAILY).unwrap());
+    assert!(!app.screen().matches(VIEW_SAVE_CURRENT).unwrap());
+    app.press(choose).unwrap();
+    app.press("role:menuitemradio[ben@example.org]").unwrap();
+    app.wait_for("No saved views for this account.").unwrap();
+    assert!(!app.screen().matches(VIEW_DAILY).unwrap());
+    app.press(choose).unwrap();
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    app.wait_for(VIEW_DAILY).unwrap();
+    app.press(VIEW_DAILY).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.wait_for_gone(TRAIN, GONE).unwrap();
+    assert_eq!(
+        app.screen().input_text(ORGANIZER_TERM).unwrap(),
+        Some("Hotel")
+    );
+    app.press(TEAM_FILTER).unwrap();
+    app.wait_for(APPLY_FILTER).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some("Travel %_2026")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Owner or contact").unwrap(),
+        Some("@Tanya")
+    );
+}
+
+#[test]
+fn phone_saved_views_review_same_name_replacement_rename_and_confirm_deletion() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    for control in [TEAM_FILTER, VIEWS, ORGANIZER_TERM] {
+        let layout = app.screen().layout(control).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped, "clipped {control}");
+    }
+    save_daily_view(&mut app);
+    app.press(VIEW_DAILY).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.type_text(ORGANIZER_TERM, "Train").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.wait_for_gone(HOTEL, GONE).unwrap();
+    app.answer_dialogs_myself();
+    app.press(VIEWS).unwrap();
+    app.press(VIEW_SAVE_CURRENT).unwrap();
+    app.type_text(VIEW_NAME, "Daily").unwrap();
+    app.press(VIEW_SAVE).unwrap();
+    app.wait_until("replace?", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
+    let detail = app.pending_dialog().unwrap().message.clone().unwrap();
+    assert!(detail.contains("Saved · Open and waiting"));
+    assert!(detail.contains("New · Open and waiting · Search · Train"));
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.wait_for(VIEW_SAVE).unwrap();
+    app.press(VIEW_SAVE).unwrap();
+    app.wait_until("confirm replacement", GONE, |s| s.dialogs().len() == 2)
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Replace view".to_owned()))
+        .unwrap();
+    app.wait_for(VIEW_DAILY).unwrap();
+    assert_eq!(app.screen().count(VIEW_DAILY).unwrap(), 1);
+    for control in [
+        VIEW_DAILY,
+        "label:Rename view Daily",
+        "label:Delete view Daily",
+    ] {
+        let layout = app.screen().layout(control).unwrap().unwrap();
+        assert!(!layout.hidden && !layout.clipped, "clipped {control}");
+        assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
+    }
+    app.press("label:Rename view Daily").unwrap();
+    app.wait_for(VIEW_NAME).unwrap();
+    app.clear(VIEW_NAME).unwrap();
+    app.type_text(VIEW_NAME, "Travel").unwrap();
+    app.press("role:button[Rename view]").unwrap();
+    app.wait_for("label:Open view Travel").unwrap();
+    app.wait_for_gone(VIEW_DAILY, GONE).unwrap();
+    app.wait_for("id:task-views >> text:/Search · Train/")
+        .unwrap();
+    app.press("label:Delete view Travel").unwrap();
+    app.wait_until("confirm deletion", GONE, |s| s.dialogs().len() == 3)
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Delete view".to_owned()))
+        .unwrap();
+    app.wait_for("No saved views for this account.").unwrap();
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    assert_eq!(waiting_tasks(&db).len(), 2);
+}
+
 fn open_intake(app: &mut Headless) {
     app.wait_for("role:button[Select messages]").unwrap();
     app.press("role:button[Select messages]").unwrap();

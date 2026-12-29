@@ -9,6 +9,7 @@ mod model;
 mod receipts;
 mod schedule;
 mod team;
+mod views;
 
 use super::MailList;
 use crate::{
@@ -66,6 +67,8 @@ struct Center {
     scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
     team: Signal<team::Values>,
     editing_team: Signal<Option<team::Mode>>,
+    views_open: Signal<bool>,
+    view_source: Signal<Option<crate::store::task_views::MailboxKey>>,
     handoff: Signal<Option<Rc<Vec<OrganizerItem>>>>,
     customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
@@ -108,6 +111,8 @@ impl Center {
             scheduling: signal(None),
             team: signal(team::Values::default()),
             editing_team: signal(None),
+            views_open: signal(false),
+            view_source: signal(None),
             handoff: signal(None),
             customizing: signal(false),
             task_undo: signal(Rc::new(Vec::new())),
@@ -159,12 +164,25 @@ impl Center {
     }
 
     fn clear_filter(self) {
+        self.view_source.set(None);
         self.team.set(team::Values::default());
         self.month.set(None);
         self.draft.set(String::new());
         self.term.set(String::new());
         self.cursors.set(Vec::new());
         self.reset_rows();
+    }
+
+    fn switch_account(self, id: Option<AccountId>) {
+        if self.account.get_untracked() != id {
+            self.task_undo.set(Rc::new(Vec::new()));
+            self.team.set(team::Values::default());
+            if self.view_source.with_untracked(Option::is_some) {
+                self.clear_filter();
+                self.filter.set(Filter::Active);
+            }
+            self.account.set(id);
+        }
     }
 
     fn show(self, section: Section) {
@@ -282,6 +300,36 @@ fn panel(state: Center) -> impl IntoElement {
     ui::defer_form_sync();
     let store = state.store;
     let busy = state.busy;
+    // A restore or a delegated mailbox switch can keep the same numeric
+    // account id. Never carry saved criteria or a selection into that scope.
+    let outdated = computed(move || {
+        state.view_source.with(|origin| {
+            origin.as_ref().is_some_and(|key| {
+                state
+                    .account
+                    .get()
+                    .and_then(|id| store.task_scope(id))
+                    .as_ref()
+                    != Some(key)
+            })
+        })
+    });
+    effect(move || {
+        if outdated.get() {
+            batch(|| {
+                state.views_open.set(false);
+                state.editing_team.set(None);
+                state.scheduling.set(None);
+                state.handoff.set(None);
+                state.task_undo.set(Rc::new(Vec::new()));
+                state.clear_filter();
+                state.filter.set(Filter::Active);
+                state
+                    .issue
+                    .set(Some(Message::Label(crate::store::task_views::CHANGED)));
+            });
+        }
+    });
     // A long-open review must follow the local day, including a device
     // that slept through midnight. Hold the selection stable while editing.
     effect(move || {
@@ -317,6 +365,9 @@ fn panel(state: Center) -> impl IntoElement {
     });
     let reader = resource(
         move || {
+            if outdated.get() {
+                return None;
+            }
             let query = state.query();
             let attachments = matches!(
                 query.view,
@@ -577,6 +628,7 @@ fn panel(state: Center) -> impl IntoElement {
         ))
         .child(schedule::dialog(state))
         .child(team::dialog(state))
+        .child(views::dialog(state))
         .child(handoff::dialog(state))
         .child(cleanup::dialog(state))
         // A changed filter, account or page clears the rows synchronously.
@@ -725,6 +777,10 @@ fn controls(state: Center) -> impl IntoElement {
                 .child(when(
                     move || state.section.get() == Section::Tasks,
                     move || team::filter_button(state),
+                ))
+                .child(when(
+                    move || state.section.get() == Section::Tasks,
+                    move || views::button(state),
                 )),
         )
 }
@@ -734,11 +790,7 @@ fn set_account(state: Center, id: Option<AccountId>) {
         return;
     }
     batch(|| {
-        if state.account.get_untracked() != id {
-            state.task_undo.set(Rc::new(Vec::new()));
-            state.team.set(team::Values::default());
-        }
-        state.account.set(id);
+        state.switch_account(id);
         state.search();
     });
 }

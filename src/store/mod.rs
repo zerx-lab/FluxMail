@@ -46,6 +46,7 @@ mod notification_tests;
 mod notifications;
 mod organization;
 mod organizer;
+pub(crate) use organizer::views as task_views;
 mod preferences;
 mod reader_actions;
 #[cfg(test)]
@@ -275,6 +276,7 @@ pub(crate) struct Store {
     calendar_revision: Signal<u64>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
+    task_views: Signal<task_views::Book>,
     organization_domains: Signal<organization::Book>,
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
@@ -373,6 +375,7 @@ impl Store {
             calendar_revision: signal(0),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
+            task_views: signal(task_views::Book::load()),
             organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),
             sender_logos: signal(HashMap::new()),
@@ -669,6 +672,7 @@ impl Store {
             Ok(Response::Accounts(accounts)) => {
                 self.accounts.set(accounts);
                 self.prune_attachment_filters();
+                self.prune_task_views();
                 self.prune_organization_domains();
             }
             Ok(_) => {
@@ -807,6 +811,7 @@ impl Store {
                     }
                 });
                 self.prune_attachment_filters();
+                self.prune_task_views();
                 self.prune_organization_domains();
             }),
             Event::AccountRemoved { id } => batch(|| {
@@ -826,6 +831,7 @@ impl Store {
                 self.accounts
                     .update(|accounts| accounts.retain(|known| known.id != id));
                 self.prune_attachment_filters();
+                self.prune_task_views();
                 self.prune_organization_domains();
                 self.mailboxes
                     .update(|folders| folders.retain(|folder| folder.account != id));
