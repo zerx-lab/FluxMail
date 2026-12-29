@@ -94,12 +94,36 @@ pub(super) fn export(store: Store, calendar: CalendarId, event: Option<CalendarE
     });
 }
 
+/// Check the exact file that will be written. An exception can list people
+/// even if the series has none. Only the first physical line of a property
+/// starts with its name, continuation lines have leading whitespace.
+fn contains_people(data: &[u8]) -> bool {
+    data.split(|byte| *byte == b'\n').any(|line| {
+        [b"ATTENDEE".as_slice(), b"ORGANIZER"]
+            .into_iter()
+            .any(|key| {
+                line.strip_prefix(key)
+                    .is_some_and(|tail| matches!(tail.first(), Some(b';' | b':')))
+            })
+    })
+}
+
 async fn save(
     store: Store,
     calendar: CalendarId,
     event: Option<CalendarEventId>,
 ) -> Result<(), Message> {
     let data = store.calendar_export(calendar, event).await?;
+    if contains_people(&data.0)
+        && !ui::confirm_text(
+            nsh_core::t!("calendar.team.roster.export_title"),
+            nsh_core::t!("calendar.team.roster.export_detail"),
+            "calendar.file.save",
+        )
+        .await?
+    {
+        return Ok(());
+    }
     let path = file_dialog()
         .title(nsh_core::t!("calendar.file.save"))
         .filter(filter())
@@ -120,4 +144,20 @@ async fn save(
             .done(nsh_core::t!("calendar.file.exported"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_export_warns_about_people_even_when_only_an_exception_has_a_list() {
+        assert!(contains_people(
+            b"SUMMARY:Planning\r\nATTENDEE;CN=B:\r\n mailto:b@work.test\r\n"
+        ));
+        assert!(contains_people(b"ORGANIZER:mailto:planner@work.test\r\n"));
+        assert!(!contains_people(
+            b"DESCRIPTION:ATTENDEE:tag\r\n ATTENDEE:tag\r\n"
+        ));
+    }
 }

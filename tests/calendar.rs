@@ -3808,8 +3808,18 @@ fn editing_one_imported_occurrence_preserves_its_people_zones_and_series_default
         .unwrap();
     let target = dir.path().join("edited.ics");
     app.on_save_dialog(Some(target.clone())).unwrap();
-    app.press("role:button[Actions for Personal]").unwrap();
-    app.press("Export calendar…").unwrap();
+    for answer in ["Cancel", "Save as .ics file"] {
+        let asked = app.screen().dialogs().len();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Export calendar…").unwrap();
+        app.wait_until("review addresses before exporting", TIMEOUT, |screen| {
+            screen.dialogs().len() > asked
+        })
+        .unwrap();
+        assert!(!target.exists());
+        app.answer_dialog(DialogAnswer::Press(answer.to_owned()))
+            .unwrap();
+    }
     app.wait_for("Calendar file saved").unwrap();
     drop(app);
     let other = tempdir().unwrap();
@@ -3992,4 +4002,151 @@ fn weekday_meeting_skips_the_weekend_and_counts_the_first_day() {
         event.recurrence.as_deref(),
         Some("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;COUNT=5")
     );
+}
+
+#[test]
+fn local_participants_are_reviewed_before_saving_without_sending_mail() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    app.press("role:button[Participants (0)]").unwrap();
+    app.wait_for("label:Email addresses").unwrap();
+    app.type_text("label:Email addresses", "ada@work.test, malformed")
+        .unwrap();
+    app.press("role:button[Add addresses]").unwrap();
+    app.wait_for("Check address 2. No addresses from this paste were added.")
+        .unwrap();
+    assert!(has(&app, "role:button[Apply list (0)]"));
+    app.clear("label:Email addresses").unwrap();
+    app.type_text(
+        "label:Email addresses",
+        "Ada <ada@work.test>; ADA@work.test, bo@work.test",
+    )
+    .unwrap();
+    app.press("role:button[Add addresses]").unwrap();
+    app.wait_for("Duplicate addresses skipped · 1").unwrap();
+    app.press("role:button[Edit participant bo@work.test]")
+        .unwrap();
+    app.wait_for("label:Display name").unwrap();
+    app.type_text("label:Display name", "Bo").unwrap();
+    app.press("role:radio[Optional]").unwrap();
+    app.press("role:button[Done]").unwrap();
+    app.wait_for("role:button[Apply list (2)]").unwrap();
+    app.press("role:button[Apply list (2)]").unwrap();
+    app.wait_for("role:button[Participants (2)]").unwrap();
+    assert!(stored(dir.path()).is_empty());
+    app.press("role:button[Participants (2)]").unwrap();
+    app.wait_for("role:button[Remove participant ada@work.test]")
+        .unwrap();
+    app.press("role:button[Remove participant ada@work.test]")
+        .unwrap();
+    app.wait_for("role:button[Apply list (1)]").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("role:button[Participants (2)]").unwrap();
+    save(&mut app);
+    app.wait_for(REVIEW).unwrap();
+    edit(&mut app, REVIEW);
+    app.press("role:button[Participants (2)]").unwrap();
+    app.wait_for("role:button[Remove participant ada@work.test]")
+        .unwrap();
+    app.press("role:button[Remove participant ada@work.test]")
+        .unwrap();
+    app.press("role:button[Apply list (1)]").unwrap();
+    app.wait_for(SAVE).unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events.first().unwrap();
+    assert_eq!(event.attendees.len(), 1);
+    let bo = event.attendees.first().unwrap();
+    assert_eq!(bo.address, "bo@work.test");
+    assert_eq!(bo.name.as_deref(), Some("Bo"));
+    assert_eq!(bo.role, ParticipantRole::Optional);
+    assert_eq!(bo.status, ParticipationStatus::NeedsAction);
+    assert!(!bo.rsvp);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_phone_can_pick_a_saved_contacts_secondary_address_and_review_it_locally() {
+    use fluxmail_engine::{ContactState, StoredContact};
+    use fluxmail_proto::{Contact, ContactEmail, ContactFields, ContactId};
+
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    db.insert_contact(&StoredContact {
+        contact: Contact {
+            id: ContactId::new(0),
+            fields: ContactFields {
+                name: "Ada".to_owned(),
+                emails: ["ada@home.test", "ada@work.test"]
+                    .into_iter()
+                    .map(|address| ContactEmail {
+                        address: address.to_owned(),
+                        label: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            uid: "ada".to_owned(),
+            collected: false,
+            uses: 0,
+            last_used: None,
+            source: None,
+        },
+        members: None,
+        link: None,
+        vcard: None,
+        state: ContactState::Clean,
+    })
+    .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(NEW).unwrap();
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Planning").unwrap();
+    let open = "role:button[Participants (0)]";
+    let by = bounds(&app, open).origin.y - px(220.0);
+    if by > px(0.0) {
+        app.scroll(open, by).unwrap();
+    }
+    app.press(open).unwrap();
+    app.wait_for("role:button[Contacts]").unwrap();
+    app.press("role:button[Contacts]").unwrap();
+    let work = "role:button[ada@work.test, Ada]";
+    app.wait_for(work).unwrap();
+    app.press(work).unwrap();
+    app.press("role:button[Add selected (1)]").unwrap();
+    app.wait_for("role:button[Edit participant ada@work.test]")
+        .unwrap();
+    let apply = "role:button[Apply list (1)]";
+    let layout = app.screen().layout(apply).unwrap().unwrap();
+    assert!(
+        !layout.hidden && !layout.clipped && layout.bounds.right() <= px(360.0),
+        "{layout:?}"
+    );
+    app.press(apply).unwrap();
+    app.wait_for(SAVE).unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events.first().unwrap();
+    assert_eq!(event.attendees.len(), 1);
+    let selected = event.attendees.first().unwrap();
+    assert_eq!(selected.name.as_deref(), Some("Ada"));
+    assert_eq!(selected.address, "ada@work.test");
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }

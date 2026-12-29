@@ -2,13 +2,14 @@
 //! and bring back events.
 
 mod free;
+mod participants;
 pub(super) mod reuse;
 
 use std::rc::Rc;
 
 use fluxmail_proto::{
     CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
-    CalendarOccurrence, EventOverride, EventReminder, EventTime, EventZone, MessageId,
+    CalendarOccurrence, EventOverride, EventReminder, EventTime, EventZone, MessageId, Participant,
     ParticipationStatus,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -247,6 +248,7 @@ struct Fields {
     title: String,
     location: String,
     description: String,
+    attendees: Rc<Vec<Participant>>,
     /// Instants. Of a whole-day event only the days count, the end's being
     /// its last day.
     start: Option<i64>,
@@ -502,6 +504,7 @@ impl Fields {
                     title: String::new(),
                     location: String::new(),
                     description: String::new(),
+                    attendees: Rc::default(),
                     start: None,
                     end: None,
                     all_day: false,
@@ -536,6 +539,7 @@ impl Fields {
             title: event.summary.clone(),
             location: event.location.clone().unwrap_or_default(),
             description: event.description.clone().unwrap_or_default(),
+            attendees: Rc::new(event.attendees.clone()),
             start: instant(&event.start),
             end: instant(&event.end),
             all_day: false,
@@ -581,6 +585,7 @@ impl Fields {
             title: occurrence.summary.clone(),
             location: occurrence.location.clone().unwrap_or_default(),
             description: occurrence.description.clone().unwrap_or_default(),
+            attendees: Rc::new(occurrence.attendees.clone()),
             reminder: Reminder::from_list(&occurrence.reminders),
             ..Self::of(event)
         };
@@ -611,6 +616,9 @@ impl Fields {
             title: kept(self.title, &old.title, &next.title),
             location: kept(self.location, &old.location, &next.location),
             description: kept(self.description, &old.description, &next.description),
+            // A guest of this occurrence must never silently become a
+            // participant of the entire series, or vice versa.
+            attendees: Rc::clone(&next.attendees),
             start,
             end,
             all_day,
@@ -852,7 +860,7 @@ impl Fields {
                     _ => event.map(|e| e.reminders.clone()).unwrap_or_default(),
                 },
             },
-            attendees: event.map(|e| e.attendees.clone()).unwrap_or_default(),
+            attendees: self.attendees.as_ref().clone(),
             message: match edit {
                 Edit::New { message, .. } => *message,
                 Edit::Reuse { .. } => None,
@@ -1065,8 +1073,8 @@ pub(super) fn conflicts(
 }
 
 fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
-    ui::defer_form_sync();
     let store = planner.store;
+    store.notifications().defer_sync();
     let owner = Owner::current();
     let first_calendar = planner.usual_calendar();
     let recurring = edit.event().is_some_and(|event| event.recurrence.is_some());
@@ -1089,6 +1097,8 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let title = signal(typed);
     let location = signal(opening.location.clone());
     let description = signal(opening.description.clone());
+    let attendees = signal(Rc::clone(&opening.attendees));
+    let roster = participants::Manager::new(store, attendees);
     let start = signal(opening.start);
     let end = signal(opening.end);
     let all_day = signal(opening.all_day);
@@ -1100,6 +1110,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
         title: title.get(),
         location: location.get(),
         description: description.get(),
+        attendees: attendees.get(),
         start: start.get(),
         end: end.get(),
         all_day: all_day.get(),
@@ -1165,6 +1176,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 title.set(fields.title);
                 location.set(fields.location);
                 description.set(fields.description);
+                attendees.set(fields.attendees);
                 start.set(fields.start);
                 end.set(fields.end);
                 all_day.set(fields.all_day);
@@ -1175,6 +1187,42 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 held_start.set(fields.start);
                 scope.set(next);
                 feedback.set(None);
+            });
+        }
+    };
+    let apply_scope = {
+        let series_base = Rc::clone(&series_base);
+        let occurrence_base = Rc::clone(&occurrence_base);
+        move |next| {
+            let current = scope.get_untracked();
+            if current == next || work.get_untracked() != Work::Idle {
+                return;
+            }
+            let base = match current {
+                Scope::Series => &series_base,
+                Scope::Occurrence => &occurrence_base,
+            };
+            if attendees.get_untracked() == base.attendees {
+                apply_scope(next);
+                return;
+            }
+            work.set(Work::Confirming);
+            let apply_scope = apply_scope.clone();
+            store.run_operation(async move {
+                let change = ui::confirm_destructive(
+                    nsh_core::t!("calendar.team.roster.switch_title"),
+                    "calendar.team.roster.switch_hint",
+                    "calendar.discard",
+                )
+                .await;
+                if owner.is_live() {
+                    work.set(Work::Idle);
+                    match change {
+                        Ok(true) => apply_scope(next),
+                        Ok(false) => {}
+                        Err(error) => feedback.set(Some(Feedback::Failed(error))),
+                    }
+                }
             });
         }
     };
@@ -1335,6 +1383,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             title: String::new(),
             location: String::new(),
             description: String::new(),
+            attendees: Rc::default(),
             start: start.get(),
             end: end.get(),
             all_day: all_day.get(),
@@ -1506,6 +1555,10 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 .disabled(locked)
                 .on_edit(edited),
         )
+        .child(when(
+            move || scope.get() == Scope::Series,
+            move || roster.button(locked),
+        ))
         .child(calendar_select(planner, calendar, move || {
             locked() || scope.get() == Scope::Occurrence
         }))
@@ -1585,7 +1638,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                     ),
             ),
     );
-    framed(heading, request_close, content, footer)
+    framed(heading, request_close, content, footer, roster)
 }
 
 /// The dialog around a scrolling body.
@@ -1594,12 +1647,26 @@ fn framed(
     on_close: impl Fn() + Clone + 'static,
     content: impl IntoElement,
     footer: impl IntoElement,
+    roster: participants::Manager,
 ) -> impl IntoElement {
+    let dismiss = on_close.clone();
     ui::modal(
-        title,
+        move || {
+            if roster.open.get() {
+                nsh_core::t!("calendar.team.roster.title")
+            } else {
+                title()
+            }
+        },
         EDITOR_WIDTH,
         ModalPlacement::Adaptive,
-        on_close.clone(),
+        move || {
+            if roster.open.get_untracked() {
+                roster.close();
+            } else {
+                dismiss();
+            }
+        },
         view()
             .min_h(px(0.0))
             .style_when(ui::is_compact, |s| s.flex_1())
@@ -1607,15 +1674,22 @@ fn framed(
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
             )
-            .child(ui::dialog_header(title, on_close))
             .child(
-                scroll()
+                view()
                     .flex_1()
                     .min_h(px(0.0))
-                    .keyboard_taps(KeyboardTaps::Handled)
-                    .child(content),
+                    .style_when(move || roster.open.get(), |s| s.hidden())
+                    .child(ui::dialog_header(title, on_close))
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .keyboard_taps(KeyboardTaps::Handled)
+                            .child(content),
+                    )
+                    .child(footer),
             )
-            .child(footer),
+            .child(when(move || roster.open.get(), move || roster.form())),
     )
 }
 
