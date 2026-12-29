@@ -23,7 +23,7 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, AttachmentContent, ComposeId, Correspondent, Draft, NewAttachment, Priority,
+    AccountId, AttachmentContent, ComposeId, Correspondent, Draft, Event, NewAttachment, Priority,
     Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{element::create_root, file_dialog::FileDialog, prelude::*};
@@ -976,8 +976,22 @@ async fn prepare_request(
         }
         ComposeRequest::Edit(edited) => {
             let mut senders = store.compose_senders().await?;
-            // Stable, so the others keep their order after its own.
-            senders.sort_by_key(|sender| Some(sender.identity) != edited.draft.identity);
+            // Opening an outbox entry may take long enough for its sender
+            // to change. Keep the original choice until the writer changes it.
+            if let (Some(identity), Some(address)) =
+                (edited.draft.identity, &edited.draft.expected_sender)
+            {
+                put_sender_first(
+                    &mut senders,
+                    ComposeSender {
+                        account: edited.draft.account,
+                        identity,
+                        address: address.clone().into(),
+                    },
+                );
+            } else {
+                senders.sort_by_key(|sender| Some(sender.identity) != edited.draft.identity);
+            }
             store.adopt_draft(compose, edited.replaces);
             return Ok(Prepared {
                 senders,
@@ -993,18 +1007,18 @@ async fn prepare_request(
     let request = quote_request(store, message, kind, compose).await?;
     let (quote, sender) = store.prepare_quote(request).await?;
     let mut senders = store.compose_senders().await.unwrap_or_default();
-    if !senders.iter().any(|s| s.identity == sender.identity) {
-        senders.insert(0, sender.clone());
-    } else if let Some(pos) = senders.iter().position(|s| s.identity == sender.identity) {
-        let chosen = senders.remove(pos);
-        senders.insert(0, chosen);
-    }
+    put_sender_first(&mut senders, sender);
     Ok(Prepared {
         senders,
         quote: Some(Rc::new(quote)),
         initial_body,
         initial_to: Vec::new(),
     })
+}
+
+fn put_sender_first(senders: &mut Vec<ComposeSender>, chosen: ComposeSender) {
+    senders.retain(|sender| sender.identity != chosen.identity);
+    senders.insert(0, chosen);
 }
 
 async fn quote_request(
@@ -1108,7 +1122,7 @@ enum Issue {
     InvalidAddress(&'static str),
     /// Named in a visible field, but gets a blind copy already.
     AlreadyBlind(SharedString),
-    /// The address confirmed for the attached files is gone.
+    /// The account or selected address changed while the editor was open.
     SenderMissing,
     /// Every file of the last pick that could not be attached, or the one
     /// that could not be sent.
@@ -1552,6 +1566,7 @@ fn compose_editor_body(
     let compose = session.compose;
     let quote = fields.quote;
     let cache = session.cache;
+    let senders = sender_choices(store, prepared.senders);
 
     // The writer sends the attachments although they could not be checked.
     // It holds until the message is edited or gets another file.
@@ -1748,17 +1763,20 @@ fn compose_editor_body(
                     }
                 }
             }
-            if draft
-                .attachments
-                .iter()
-                .any(|file| files::source(file).is_some())
-            {
-                let senders = store.compose_senders().await;
-                if called_off.get() {
+            let current = store.compose_senders().await;
+            if called_off.get() {
+                return;
+            }
+            match current {
+                Ok(current) if current.contains(&sender) => {}
+                Ok(current) => {
+                    senders.try_set(current);
+                    stop(Issue::SenderMissing);
                     return;
                 }
-                if !senders.is_ok_and(|senders| senders.contains(&sender)) {
-                    stop(Issue::SenderMissing);
+                Err(error) => {
+                    end_submission();
+                    store.report("compose.sender_check_failed", error);
                     return;
                 }
             }
@@ -2288,7 +2306,12 @@ fn compose_editor_body(
     let change_sender = move |next: ComposeSender| {
         let refreshed = resigned.with(|quotes| {
             quotes.as_ref().map(|(written, unsigned)| {
-                if written.identity == Some(next.identity) {
+                if written.identity == Some(next.identity)
+                    && written
+                        .expected_sender
+                        .as_deref()
+                        .is_none_or(|address| address == next.address.as_str())
+                {
                     Rc::clone(written)
                 } else {
                     Rc::clone(unsigned)
@@ -2341,9 +2364,9 @@ fn compose_editor_body(
             }
         });
     };
-    let senders = prepared.senders;
-    let sender_row =
-        move || sender_header_row(sender, senders.clone(), editing_busy, select_sender);
+    let sender_row = move || {
+        dynamic(move || sender_header_row(sender, senders.get(), editing_busy, select_sender))
+    };
 
     let recipients = fields.recipients();
     let (show_cc, show_bcc) = (fields.show_cc, fields.show_bcc);
@@ -2839,6 +2862,37 @@ fn compose_editor_body(
         .child(key_lookup::dialog(security))
 }
 
+/// A remounted composer may be restoring an old address. Refresh the menu
+/// after settings changes, without silently changing who the mail is from.
+fn sender_choices(store: Store, initial: Vec<ComposeSender>) -> Signal<Vec<ComposeSender>> {
+    let choices = signal(initial);
+    let revision = signal(0_u64);
+    let watch = store.subscribe_events(move |event| {
+        if matches!(
+            event,
+            Event::IdentitiesChanged { .. }
+                | Event::AccountAdded(_)
+                | Event::AccountUpdated(_)
+                | Event::AccountRemoved { .. }
+        ) {
+            revision.update(|value| *value = value.wrapping_add(1));
+        }
+    });
+    cleanup(move || store.unsubscribe_event(watch));
+    effect(move || {
+        let current = revision.get();
+        spawn(async move {
+            if let Ok(updated) = store.compose_senders().await
+                && revision.try_get() == Some(current)
+                && choices.with_untracked(|known| *known != updated)
+            {
+                choices.set(updated);
+            }
+        });
+    });
+    choices
+}
+
 /// Full-row clickable dropdown for choosing the sender account/identity.
 fn sender_header_row(
     selected: Signal<ComposeSender>,
@@ -2850,15 +2904,13 @@ fn sender_header_row(
     let trigger =
         ui::dropdown_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
     let control = ui::menu(trigger, false).children(senders.into_iter().map(|sender| {
-        let identity = sender.identity;
+        let choice = sender.clone();
         let addr = sender.address.clone();
         ui::check_menu_item(
             move || addr.to_string(),
-            move || selected.with(|current| current.identity == identity),
+            move || selected.with(|current| *current == choice),
             move || {
-                if !busy.get_untracked()
-                    && selected.with_untracked(|current| current.identity != identity)
-                {
+                if !busy.get_untracked() {
                     select(sender.clone());
                 }
             },
@@ -2945,6 +2997,7 @@ fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
         compose,
         account,
         identity: None,
+        expected_sender: None,
         to: Vec::new(),
         cc: Vec::new(),
         bcc: Vec::new(),

@@ -10,7 +10,8 @@ use std::borrow::Cow;
 
 use fluxmail_proto::{
     AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, DraftSource,
-    EditableDraft, Identity, MessageId, NewAttachment, OutboxKind, Protection, QuotedBody,
+    EditableDraft, EmailAddress, Identity, MessageId, NewAttachment, OutboxKind, Protection,
+    QuotedBody,
 };
 
 use super::Engine;
@@ -68,6 +69,17 @@ impl Engine {
             _ => head.subject,
         };
         let identity = self.writer(account, head.from.as_ref())?;
+        // A removed alias may leave us with only a default identity. Preserve
+        // the actual address until the writer selects its replacement. Drafts
+        // without a From header still start with the default identity.
+        let sender = head
+            .from
+            .as_ref()
+            .map(|from| from.address.as_str())
+            .or_else(|| entry.as_ref().map(|entry| entry.envelope.from.as_str()))
+            .and_then(|address| EmailAddress::parse(address).ok())
+            .filter(|address| !compose::same_address(identity.address.as_str(), address.as_str()))
+            .unwrap_or_else(|| identity.address.clone());
         let (reply_of, forward_of) =
             self.originals(account, entry.as_ref(), head.in_reply_to.first())?;
         let mut bcc = fields.bcc;
@@ -171,6 +183,7 @@ impl Engine {
                 compose,
                 account,
                 identity: Some(identity.id),
+                expected_sender: Some(sender.to_string()),
                 to: as_written(head.to),
                 cc: as_written(head.cc),
                 bcc: as_written(bcc),

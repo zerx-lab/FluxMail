@@ -774,6 +774,75 @@ fn leave_and_return(app: &mut Headless) {
 }
 
 #[test]
+fn a_mail_merge_waits_for_confirmation_before_retrying_from_a_new_address() {
+    const RETRY: &str = "role:button[Retry messages not queued]";
+    let (dir, account) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    // The fixture has no login. Its alert would cover the dialog footer.
+    app.wait_for("Couldn’t sync mail").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("Couldn’t sync mail", GONE).unwrap();
+    app.type_text(SUBJECT, "Crew note").unwrap();
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "Email,Name,Shift\ngrace@example.org,Grace,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Shift for Grace").unwrap();
+    app.press(NEXT).unwrap();
+
+    let mut db = storage(dir.path());
+    let sender = db.identities(Some(account)).unwrap().first().unwrap().id;
+    db.update_identity(
+        sender,
+        &IdentityFields {
+            name: "Ada".to_owned(),
+            address: EmailAddress::parse("work@example.org").unwrap(),
+            reply_to: None,
+            signature: String::new(),
+            signature_html: None,
+            is_default: true,
+            signature_position: SignaturePosition::Below,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    drop(db);
+    app.press("role:button[Send 1]").unwrap();
+    app.wait_for("text:/^The sending address has changed/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    app.press("role:button[Done]").unwrap();
+    leave_and_return(&mut app);
+    app.press("role:button[Choose sending account]").unwrap();
+    let work = "role:menuitemradio[work@example.org]";
+    app.wait_for(work).unwrap();
+    app.press(work).unwrap();
+    app.press(MERGE).unwrap();
+    app.wait_for(RETRY).unwrap();
+    app.on_dialog(|dialog| {
+        assert_eq!(
+            dialog.title.as_deref(),
+            Some("Retry from work@example.org?")
+        );
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    app.press(RETRY).unwrap();
+    app.wait_for(RETRY).unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    app.on_dialog(|_| DialogAnswer::Press("Retry messages not queued".to_owned()));
+    app.press(RETRY).unwrap();
+    app.wait_for("label:Cancel message to grace@example.org")
+        .unwrap();
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 1. Canceled: 0.")
+        .unwrap();
+    let messages = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages.first().unwrap().envelope.from, "work@example.org");
+}
+
+#[test]
 fn a_mail_merge_stays_through_a_tab_switch_until_every_message_is_settled() {
     let (dir, _) = seeded();
     add_template(dir.path(), Vec::new());

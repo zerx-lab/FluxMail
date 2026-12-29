@@ -180,6 +180,7 @@ impl Engine {
             compose: request.compose,
             account: account.id,
             identity: Some(identity.id),
+            expected_sender: Some(identity.address.to_string()),
             to,
             cc,
             bcc: Vec::new(),

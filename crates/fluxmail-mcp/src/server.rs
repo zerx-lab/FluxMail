@@ -859,6 +859,7 @@ impl MailServer {
             compose,
             account: identity.account,
             identity: Some(identity.id),
+            expected_sender: Some(identity.address.to_string()),
             to: recipients(&args.to)?,
             cc: recipients(&args.cc)?,
             bcc: recipients(&args.bcc)?,

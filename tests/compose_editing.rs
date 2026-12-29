@@ -167,6 +167,89 @@ fn identity(address: &str, signature: &str, is_default: bool) -> IdentityFields 
 }
 
 #[test]
+fn a_reopened_draft_with_a_retired_alias_keeps_its_own_from_until_the_writer_changes_it() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    storage(dir.path())
+        .update_identity(IdentityId::new(1), &identity("work@example.org", "", true))
+        .unwrap()
+        .unwrap();
+    let mut app = start(dir.path());
+    app.press("role:tab[Drafts]").unwrap();
+    app.wait_for("Plans").unwrap();
+    app.press("Plans").unwrap();
+    app.wait_for("role:button[Edit draft]").unwrap();
+    app.press("role:button[Edit draft]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    let sender = "role:button[Choose sending account]";
+    app.wait_for(&format!("{sender} >> text:ada@example.org"))
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/^The selected sender is no longer available/")
+        .unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    app.press(sender).unwrap();
+    app.press("role:menuitemradio[work@example.org]").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let entries = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = entries.first().unwrap();
+    assert_eq!(entry.envelope.from, "work@example.org");
+    assert!(entry.replaces.is_some());
+    assert!(
+        entry
+            .envelope
+            .recipients
+            .contains(&"eve@example.org".to_owned())
+    );
+}
+
+#[test]
+fn an_open_message_keeps_its_text_when_the_selected_address_changes_under_the_same_id() {
+    const MISSING: &str = "The selected sender is no longer available. Check the account and address before continuing.";
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.type_text(TO, "grace@example.org,").unwrap();
+    app.type_text(SUBJECT, "Personal note").unwrap();
+    app.type_text(BODY, "Private message.").unwrap();
+    // Another settings window updated the local identity. The ID and the
+    // account are unchanged. The displayed address is still the old one.
+    let sender = "role:button[Choose sending account]";
+    app.wait_for(&format!("{sender} >> text:ada@example.org"))
+        .unwrap();
+    storage(dir.path())
+        .update_identity(IdentityId::new(1), &identity("work@example.org", "", true))
+        .unwrap()
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_until("sender review or submission", GONE, |screen| {
+        screen.shows(MISSING) || !screen.matches(SEND_LATER).unwrap()
+    })
+    .unwrap();
+    let queued = storage(dir.path()).outbox(None).unwrap();
+    assert!(
+        queued.is_empty(),
+        "silently sent as {:?}",
+        queued.first().map(|entry| &entry.envelope.from)
+    );
+    app.wait_for(MISSING).unwrap();
+    app.wait_for("Private message.").unwrap();
+    app.press(sender).unwrap();
+    app.press("role:menuitemradio[work@example.org]").unwrap();
+    app.wait_for(&format!("{sender} >> text:work@example.org"))
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let queued = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued.first().unwrap().envelope.from, "work@example.org");
+}
+
+#[test]
 fn changing_the_sender_of_a_saved_forward_changes_its_signature() {
     let dir = tempdir().unwrap();
     let account = seed(dir.path());

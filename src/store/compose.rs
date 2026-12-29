@@ -141,13 +141,25 @@ impl Store {
         self,
         request: QuoteRequest,
     ) -> Result<(Draft, ComposeSender), Message> {
-        let draft = self.quoted_draft(request).await?;
+        let mut draft = self.quoted_draft(request).await?;
         let identity = self
             .identities()
             .await?
             .into_iter()
-            .find(|identity| draft.identity == Some(identity.id))
+            .find(|identity| {
+                draft.account == identity.account && draft.identity == Some(identity.id)
+            })
             .ok_or(Message::NotFound)?;
+        // Quick replies can go straight to SendWithUndo. A full composer
+        // updates this again if the writer picks another identity.
+        if draft
+            .expected_sender
+            .as_deref()
+            .is_some_and(|selected| selected != identity.address.as_str())
+        {
+            return Err(Message::Label("compose.files.sender_missing"));
+        }
+        draft.expected_sender = Some(identity.address.to_string());
         let sender = ComposeSender {
             account: draft.account,
             identity: identity.id,
@@ -171,7 +183,8 @@ impl Store {
         submission: Submission,
         sender: &ComposeSender,
     ) -> Result<(), Message> {
-        // One constraint binds the whole submission, including delayed sends.
+        draft.expected_sender = Some(sender.address.to_string());
+        // Older engines also check the address on files from the mailbox.
         for file in &mut draft.attachments {
             if let fluxmail_proto::AttachmentContent::Staged {
                 source: Some(_),
@@ -580,6 +593,15 @@ impl Store {
     /// Queues one message per row. A failure may leave the rows before the
     /// refused one queued.
     pub(crate) async fn send_merge(self, request: MergeRequest) -> Result<(), Message> {
+        if let Some(address) = &request.expected_sender
+            && !self.compose_senders().await?.iter().any(|sender| {
+                sender.account == request.account
+                    && Some(sender.identity) == request.identity
+                    && sender.address.as_str() == address.as_str()
+            })
+        {
+            return Err(Message::Label("compose.merge.retry_sender.unavailable"));
+        }
         self.send(Command::SendMerge { request }).await
     }
 

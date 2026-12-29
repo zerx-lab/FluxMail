@@ -609,6 +609,16 @@ impl Engine {
             )
         };
 
+        // Bind the choice to the same owned identity used to build both
+        // the envelope and the From header. A local alias can change in
+        // place while the editor checks recipients or waits on a draft.
+        let check_sender = |expected: Option<&str>| {
+            if expected.is_some_and(|address| address != identity.address.as_str()) {
+                return Err(invalid("the confirmed sender has changed"));
+            }
+            Ok(())
+        };
+        check_sender(draft.expected_sender.as_deref())?;
         let mut attachments = Vec::with_capacity(draft.attachments.len());
         let mut staged = BTreeMap::new();
         let mut sources = Vec::new();
@@ -623,12 +633,7 @@ impl Engine {
                     expected_sender,
                     copied_from,
                 } => {
-                    if expected_sender
-                        .as_deref()
-                        .is_some_and(|address| address != identity.address.as_str())
-                    {
-                        return Err(invalid("the confirmed sender has changed"));
-                    }
+                    check_sender(expected_sender.as_deref())?;
                     if sending && let Some(source) = source {
                         sources.push(source);
                     }

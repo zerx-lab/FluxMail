@@ -89,6 +89,10 @@ pub struct Draft {
     pub account: AccountId,
     /// The identity it is sent as; `None` for the account's default.
     pub identity: Option<IdentityId>,
+    /// The address the writer selected. Identity IDs can survive an address
+    /// change. When supplied, a different sender must not be substituted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sender: Option<String>,
     pub to: Vec<crate::Correspondent>,
     pub cc: Vec<crate::Correspondent>,
     pub bcc: Vec<crate::Correspondent>,

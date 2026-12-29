@@ -7,7 +7,7 @@ use std::{
 
 use fluxmail_proto::{ComposeId, Failure, MergeRequest, OutboxId, OutboxItem, OutboxState};
 
-use crate::store::{outbox_failure, outbox_reason};
+use crate::store::{ComposeSender, outbox_failure, outbox_reason};
 
 /// Where one message of a merge that ran stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,20 @@ impl Run {
 
     pub(super) fn address(&self, at: usize) -> Option<&str> {
         Some(&self.request.rows.get(at)?.to.address)
+    }
+
+    pub(super) fn uses_sender(&self, sender: &ComposeSender) -> bool {
+        self.request.account == sender.account
+            && self.request.identity == Some(sender.identity)
+            && self.request.expected_sender.as_deref() == Some(sender.address.as_str())
+    }
+
+    /// Only rows not yet queued will use this choice.
+    pub(super) fn change_sender(&mut self, sender: &ComposeSender) {
+        let request = Rc::make_mut(&mut self.request);
+        request.account = sender.account;
+        request.identity = Some(sender.identity);
+        request.expected_sender = Some(sender.address.to_string());
     }
 
     /// The rows the merge stopped before.
@@ -308,6 +322,7 @@ mod tests {
             checked_attachments: Vec::new(),
             account: AccountId::new(1),
             identity: None,
+            expected_sender: None,
             compose: ComposeId(0),
             rows: vec![row; count],
         });
@@ -332,12 +347,23 @@ mod tests {
     #[test]
     fn only_the_rows_that_were_not_queued_are_handed_over_again() {
         let mut run = run(3);
+        let mut sender = ComposeSender {
+            account: AccountId::new(1),
+            identity: fluxmail_proto::IdentityId::new(1),
+            address: "ada@example.org".into(),
+        };
+        run.change_sender(&sender);
         run.observe(&[item(10, OutboxState::Queued)]);
         run.settle(true);
         let rows = run.unqueued();
         assert_eq!(rows, [1, 2]);
+        sender.address = "work@example.org".into();
+        assert!(!run.uses_sender(&sender));
+        run.change_sender(&sender);
+        assert!(run.uses_sender(&sender));
         let again = run.hand_over(&rows, ComposeId(50));
         assert_eq!((again.compose, again.rows.len()), (ComposeId(50), 2));
+        assert_eq!(again.expected_sender.as_deref(), Some("work@example.org"));
         // The row queued before is still followed beside them.
         run.follow(&rows, ComposeId(50), &[item(10, OutboxState::Queued)]);
         run.observe(&[

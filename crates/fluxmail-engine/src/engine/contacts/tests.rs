@@ -1566,6 +1566,7 @@ fn send_mail(rig: &Rig) {
                 compose: fluxmail_proto::ComposeId(1),
                 account: rig.account,
                 identity: None,
+                expected_sender: None,
                 to: vec![crate::testing::person(None, "grace@example.org")],
                 cc: Vec::new(),
                 bcc: Vec::new(),

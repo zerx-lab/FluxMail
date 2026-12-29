@@ -64,12 +64,15 @@ async fn taken_apart(
         return Err(Message::Label("compose.edit.format"));
     }
     let senders = store.compose_senders().await?;
-    if !senders
+    let Some(sender) = senders
         .iter()
-        .any(|sender| Some(sender.identity) == draft.identity)
-    {
+        .find(|sender| sender.account == draft.account && Some(sender.identity) == draft.identity)
+    else {
         return Err(Message::Label("compose.no_sender"));
-    }
+    };
+    draft
+        .expected_sender
+        .get_or_insert_with(|| sender.address.to_string());
     let files = std::mem::take(&mut draft.attachments);
     let unsigned = unsigned.map(|quote| {
         Rc::new(Draft {

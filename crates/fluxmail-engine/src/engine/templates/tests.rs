@@ -418,6 +418,7 @@ fn a_changed_template_cannot_queue_unchecked_files_for_any_row() {
             checked_attachments: approved.draft.attachments,
             account: rig.account,
             identity: None,
+            expected_sender: None,
             compose: ComposeId(100),
             rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
         },
@@ -426,6 +427,29 @@ fn a_changed_template_cannot_queue_unchecked_files_for_any_row() {
         matches!(result, Err(Error::InvalidTemplate(_))),
         "{result:?}"
     );
+    assert!(outbox(&rig).is_empty());
+}
+
+#[test]
+fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
+    let (rig, _) = Rig::sending(rig::server());
+    add(&rig, "welcome", &greeting()).unwrap();
+    let template = templates(&rig).first().unwrap().id;
+    let error = rig
+        .engine
+        .execute(Command::SendMerge {
+            request: MergeRequest {
+                template,
+                checked_attachments: Vec::new(),
+                account: rig.account,
+                identity: None,
+                expected_sender: Some("stale@example.org".to_owned()),
+                compose: ComposeId(100),
+                rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
+            },
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::OutgoingInvalid(_)), "{error}");
     assert!(outbox(&rig).is_empty());
 }
 
@@ -442,6 +466,7 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
+                expected_sender: None,
                 compose: ComposeId(100),
                 rows: vec![
                     row("ann@example.org", &[("name", "Ann"), ("code", "1")]),
@@ -510,6 +535,7 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
+                expected_sender: None,
                 compose: ComposeId(100),
                 rows: (0..ROWS)
                     .map(|at| row(&format!("reader{at}@example.org"), &[("name", "Ann")]))
@@ -538,6 +564,7 @@ fn a_mail_merge_that_cannot_run_as_a_whole_queues_nothing() {
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
+                expected_sender: None,
                 compose: ComposeId(compose),
                 rows,
             },

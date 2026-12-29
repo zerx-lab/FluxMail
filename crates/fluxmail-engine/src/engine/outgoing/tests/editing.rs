@@ -253,6 +253,7 @@ fn a_saved_forward_sent_as_someone_else_carries_only_their_signature() {
         edited.draft.text = Some(quote.text);
         edited.draft.html = Some(quote.html);
         edited.draft.identity = Some(work);
+        edited.draft.expected_sender = Some(address.to_string());
         engine
             .execute(Command::SendMessage {
                 draft: unchanged(&edited),

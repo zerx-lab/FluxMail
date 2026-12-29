@@ -15,6 +15,7 @@ use crate::{
     extensions::Extensions,
     picked_file::PickedFile,
     store::{ComposeSender, Store, reserve_compose_ids},
+    ui,
 };
 
 use self::{
@@ -331,6 +332,7 @@ impl Merge {
             checked_attachments: Vec::new(),
             account: sender.account,
             identity: Some(sender.identity),
+            expected_sender: Some(sender.address.to_string()),
             // Numbered as its rows are handed over.
             compose: ComposeId(0),
             rows: self.plan.get_untracked().rows.clone(),
@@ -342,9 +344,37 @@ impl Merge {
         if self.busy.get_untracked() {
             return;
         }
-        if let Some(run) = self.run.get_untracked() {
+        let Some(run) = self.run.get_untracked() else {
+            return;
+        };
+        let sender = self.sender.get_untracked();
+        if run.uses_sender(&sender) {
             self.check_files(run);
+            return;
         }
+        self.busy.set(true);
+        self.spawn(async move {
+            let confirm = ui::confirm_text(
+                nsh_core::t!(
+                    "compose.merge.retry_sender.title",
+                    address = sender.address.clone()
+                ),
+                nsh_core::t!("compose.merge.retry_sender.detail"),
+                "compose.merge.results.retry",
+            )
+            .await;
+            self.busy.set(false);
+            match confirm {
+                Ok(true) => {
+                    self.edit_run(|run| run.change_sender(&sender));
+                    if let Some(run) = self.run.get_untracked() {
+                        self.check_files(run);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => self.issue.set(Some(error.text().into())),
+            }
+        });
     }
 
     /// The chosen template as the store has it now.

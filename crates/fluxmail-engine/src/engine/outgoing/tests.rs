@@ -271,6 +271,7 @@ fn draft(account: AccountId) -> Draft {
         compose: ComposeId(42),
         account,
         identity: None,
+        expected_sender: None,
         to: vec![person(None, "recipient@example.com")],
         cc: Vec::new(),
         bcc: vec![person(None, "blind@example.org")],
@@ -998,6 +999,57 @@ fn unsigned_one_click_falls_back_to_list_mailto() {
         parse::body(message, bytes).text.as_deref().map(str::trim),
         Some("please remove")
     );
+}
+
+#[test]
+fn the_address_chosen_in_the_editor_must_still_match_for_every_kind_of_submission() {
+    let (fixture, account, smtp) = setup();
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    let id = identity_of(&engine, "ada@example.com");
+    let mut draft = draft(account);
+    draft.identity = Some(id);
+    draft.expected_sender = Some("ada@example.com".to_owned());
+    engine
+        .execute(Command::UpdateIdentity {
+            id,
+            fields: IdentityFields {
+                name: "Work".to_owned(),
+                address: EmailAddress::parse("work@example.org").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: true,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
+            },
+        })
+        .unwrap();
+
+    for command in [
+        Command::SaveDraft {
+            draft: draft.clone(),
+            replaces: None,
+        },
+        Command::SendMessage {
+            draft: draft.clone(),
+            replaces: None,
+        },
+        Command::SendWithUndo {
+            draft: draft.clone(),
+            replaces: None,
+            seconds: 8,
+        },
+        Command::SendLater {
+            draft,
+            replaces: None,
+            at: fixture.clock.now() + 3600,
+            server_hold: false,
+        },
+    ] {
+        let error = engine.execute(command).unwrap_err();
+        assert!(matches!(error, Error::OutgoingInvalid(_)), "{error}");
+    }
+    assert!(outbox(&engine).is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
 }
 
 #[test]

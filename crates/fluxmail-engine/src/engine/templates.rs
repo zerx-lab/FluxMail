@@ -81,6 +81,7 @@ impl Engine {
             checked_attachments,
             account,
             identity,
+            expected_sender,
             compose,
             rows,
         } = request;
@@ -113,14 +114,16 @@ impl Engine {
             return Err(invalid("the compose ids of the rows overflow"));
         }
         let drafts = (0u64..).zip(rows).map(|(offset, row)| {
-            fill_draft(
+            let mut draft = fill_draft(
                 &template,
                 account,
                 ComposeId(compose.0.saturating_add(offset)),
                 identity,
                 Recipients::Only(row.to),
                 &row.values,
-            )
+            );
+            draft.expected_sender.clone_from(&expected_sender);
+            draft
         });
         self.send_all(account, drafts)
     }
@@ -188,6 +191,7 @@ fn fill_draft(
         compose,
         account,
         identity,
+        expected_sender: None,
         to,
         cc,
         bcc,

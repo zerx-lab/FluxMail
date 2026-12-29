@@ -2732,6 +2732,7 @@ mod tests {
             compose: ComposeId(11),
             account: AccountId::new(7),
             identity: None,
+            expected_sender: None,
             to: vec![person("bob@example.org")],
             cc: Vec::new(),
             bcc: vec![person("eve@example.org")],
@@ -5357,6 +5358,7 @@ mod tests {
         round_trip(&Event::KeyPublicationsChanged(vec![published]));
         round_trip(&Command::SendMessage {
             draft: Draft {
+                expected_sender: Some("ada@example.org".into()),
                 attachments: vec![NewAttachment {
                     name: "original.eml".to_owned(),
                     mime_type: "message/rfc822".to_owned(),
@@ -5455,6 +5457,7 @@ mod tests {
                 checked_attachments: template.draft.attachments.clone(),
                 account: AccountId::new(1),
                 identity: Some(IdentityId::new(2)),
+                expected_sender: Some("ada@example.org".into()),
                 compose: ComposeId(100),
                 rows: vec![MergeRow { to: ada, values }],
             },
@@ -5465,6 +5468,17 @@ mod tests {
             serde_json::from_str(r#"{"template":3,"account":1,"compose":7}"#).unwrap();
         assert_eq!(bare.identity, None);
         assert!(bare.values.is_empty());
+        let older: crate::MergeRequest =
+            serde_json::from_str(r#"{"template":3,"account":1,"compose":7,"rows":[]}"#).unwrap();
+        assert_eq!(older.expected_sender, None);
+        let older = serde_json::to_value(draft()).unwrap();
+        assert!(older.get("expected_sender").is_none());
+        assert_eq!(
+            serde_json::from_value::<Draft>(older)
+                .unwrap()
+                .expected_sender,
+            None
+        );
 
         let reminder = ReplyReminder {
             message: MessageId::new(9),
