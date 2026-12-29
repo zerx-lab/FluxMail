@@ -13,28 +13,31 @@ use nsh_core::prelude::*;
 const WEEK: i64 = 7;
 const WORKDAY: (u16, u16) = (9 * 60, 18 * 60);
 const ALL_HOURS: (u16, u16) = (0, model::DAY_MINUTES);
+const GAPS: [i64; 5] = [0, 5 * 60, 10 * 60, 15 * 60, 30 * 60];
 
 /// Busy intervals are sorted by local start instant, including all-day
-/// entries. A meeting ending exactly at the next one's start is fine.
+/// entries. The selected hours and duration describe the meeting itself.
+/// Its gaps may extend beyond those hours but must be free and not past.
 fn first_free(
     (from, until): (i64, i64),
     duration: i64,
     now: i64,
     busy: &[(i64, i64)],
+    (before, after): (i64, i64),
 ) -> Option<When> {
-    if duration <= 0 {
+    if duration <= 0 || before < 0 || after < 0 {
         return None;
     }
     let minute = |time: i64| time.checked_add((60 - time.rem_euclid(60)) % 60);
-    let mut start = minute(from.max(now))?;
+    let mut start = minute(from.max(now.checked_add(before)?))?;
     for &(begin, end) in busy {
-        if end <= start || begin >= end {
+        if end <= start.saturating_sub(before) || begin >= end {
             continue;
         }
-        if start.checked_add(duration)? <= begin {
+        if start.checked_add(duration)?.checked_add(after)? <= begin {
             break;
         }
-        start = minute(end)?;
+        start = minute(end.checked_add(before)?)?;
     }
     let end = start.checked_add(duration)?;
     (end <= until).then_some(When {
@@ -47,12 +50,45 @@ fn first_free(
 #[test]
 fn find_a_time_never_offers_a_past_minute_or_overlaps_a_partial_minute() {
     let busy = [(0, 100), (50, 161), (120, 130), (300, 400)];
-    let fits = first_free((0, 600), 120, 30, &busy).unwrap();
+    let fits = first_free((0, 600), 120, 30, &busy, (0, 0)).unwrap();
     assert_eq!((fits.start, fits.end), (180, 300));
-    let later = first_free((0, 600), 120, 181, &busy).unwrap();
+    let later = first_free((0, 600), 120, 181, &busy, (0, 0)).unwrap();
     assert_eq!((later.start, later.end), (420, 540));
-    assert!(first_free((0, 600), 120, 481, &busy).is_none());
-    assert!(first_free((0, 600), 120, 0, &[(0, 600)]).is_none());
+    assert!(first_free((0, 600), 120, 481, &busy, (0, 0)).is_none());
+    assert!(first_free((0, 600), 120, 0, &[(0, 600)], (0, 0)).is_none());
+}
+
+#[test]
+fn gaps_consider_neighboring_days_without_extending_the_meeting() {
+    let gaps = (15 * 60, 5 * 60);
+    let span = (0, 3600);
+    // The prior day ended with a meeting and the next starts two minutes
+    // after this window. A 45-minute call would miss its follow-up gap.
+    let busy = [(-3600, 0), (3720, 7200)];
+    assert!(first_free(span, 2700, -7200, &busy, gaps).is_none());
+    let exact = first_free(span, 2520, -7200, &busy, gaps).unwrap();
+    assert_eq!((exact.start, exact.end), (900, 3420));
+    let now = first_free(span, 1800, 1, &[], gaps).unwrap();
+    assert_eq!((now.start, now.end), (960, 2760));
+    let edge = first_free(span, 3600, -900, &[(-1800, -900), (3900, 4500)], gaps).unwrap();
+    assert_eq!((edge.start, edge.end), span);
+}
+
+#[test]
+fn gaps_skip_overlapping_meetings_and_reject_overflow() {
+    let busy = [(0, 300), (100, 541), (900, 1200), (2400, 2700)];
+    let slot = first_free((0, 3000), 600, 0, &busy, (300, 300)).unwrap();
+    assert_eq!((slot.start, slot.end), (1500, 2100));
+    assert!(first_free((0, 3000), 600, i64::MAX, &[], (300, 300)).is_none());
+    assert!(first_free((0, 3000), 600, 0, &[(0, i64::MAX)], (300, 300)).is_none());
+}
+
+fn gap_text(seconds: i64) -> String {
+    if seconds == 0 {
+        nsh_core::t!("calendar.team.gap.none")
+    } else {
+        duration_text(seconds)
+    }
 }
 
 fn duration_text(seconds: i64) -> String {
@@ -157,6 +193,9 @@ fn panel(
     let weekends = signal(model::is_weekend(anchor.get_untracked()));
     let hours = signal(WORKDAY);
     let duration = signal(length);
+    let expanded = signal(false);
+    let before = signal(0_i64);
+    let after = signal(0_i64);
     let mut durations = vec![900, 1800, 2700, 3600, 5400, 7200, length];
     durations.sort_unstable();
     durations.dedup();
@@ -176,7 +215,9 @@ fn panel(
             Ok::<_, Message>((window, events))
         },
     );
-    // Refilter the same local snapshot on a duration, hours or RSVP change.
+    // Window::events fetches the adjacent days as well. An event just
+    // outside the displayed week can still overlap a required gap.
+    // Refilter the same local snapshot on a duration, gap or RSVP change.
     // Never label a different week's data as this week's availability.
     let refreshed = signal(0_i64);
     let answer = computed(move || {
@@ -210,6 +251,7 @@ fn panel(
             .max(refreshed.get());
         let (from, to) = hours.get();
         let length = duration.get();
+        let gaps = (before.get(), after.get());
         let times = (0..WEEK)
             .map(|offset| model::add_days(day(), offset))
             .filter(|date| weekends.get() || !model::is_weekend(*date))
@@ -217,7 +259,7 @@ fn panel(
                 // Resolve each boundary on its own date. A day can have 23
                 // or 25 hours, and a multi-day block may span either change.
                 let span = (model::at_minute(date, from)?, model::at_minute(date, to)?);
-                first_free(span, length, now, &busy)
+                first_free(span, length, now, &busy, gaps)
             })
             .collect();
         Answer::Times(times)
@@ -228,7 +270,8 @@ fn panel(
         {
             return;
         }
-        if let Some(now) = ui::now_seconds().filter(|now| *now > when.start) {
+        let prepare = when.start.saturating_sub(before.get_untracked());
+        if let Some(now) = ui::now_seconds().filter(|now| *now > prepare) {
             refreshed.set(now);
             return;
         }
@@ -291,6 +334,44 @@ fn panel(
             )
             .disabled(locked),
         )
+        .child(
+            ui::compact_disclosure_button(
+                tr("calendar.team.gap.title"),
+                move || match (before.get(), after.get()) {
+                    (0, 0) => nsh_core::t!("calendar.team.gap.none"),
+                    (first, last) => nsh_core::t!(
+                        "calendar.team.gap.summary",
+                        before = first / 60,
+                        after = last / 60,
+                    ),
+                },
+                move || expanded.get(),
+            )
+            .disabled(locked)
+            .on_press(move || expanded.update(|open| *open = !*open)),
+        )
+        .child(when(
+            move || expanded.get(),
+            move || {
+                view()
+                    .gap_2()
+                    .child(choices(
+                        "calendar.team.gap.before",
+                        GAPS,
+                        before,
+                        gap_text,
+                        locked,
+                    ))
+                    .child(choices(
+                        "calendar.team.gap.after",
+                        GAPS,
+                        after,
+                        gap_text,
+                        locked,
+                    ))
+                    .child(ui::note(tr("calendar.team.gap.hint")))
+            },
+        ))
         .child(dynamic(move || match answer.get() {
             Answer::Loading => ui::loading_banner("calendar.free.loading").into_element(),
             Answer::Failed => {

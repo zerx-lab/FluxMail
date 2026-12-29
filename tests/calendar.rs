@@ -4553,3 +4553,94 @@ fn a_phone_can_cancel_and_apply_individual_reminder_edits() {
         [EventReminder { minutes_before: 45 }]
     );
 }
+
+#[test]
+fn find_a_time_leaves_room_before_and_after_invitations_but_only_saves_meeting_time() {
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut db = database(dir.path());
+        let calendar = personal(&mut db);
+        let (account, _) = db
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Ada".into(),
+                address: EmailAddress::parse("ada@example.org").unwrap(),
+            })
+            .unwrap();
+        let shared = invitations(&mut db, "Invitations", Some(account.id));
+        db.insert_calendar_event(&hour_long(calendar, "Morning update", 9))
+            .unwrap();
+        for (name, hour, answer) in [
+            ("Daily review", 11, ParticipationStatus::Tentative),
+            ("Optional lunch", 12, ParticipationStatus::Declined),
+        ] {
+            db.insert_calendar_event(&CalendarEvent {
+                start: EventTime {
+                    seconds: at(hour).seconds + 20 * 60,
+                    ..at(hour)
+                },
+                organizer: Some(person("bo@work.test", ParticipationStatus::Accepted)),
+                attendees: vec![person("ada@example.org", answer)],
+                ..hour_long(shared, name, hour)
+            })
+            .unwrap();
+        }
+        drop(db);
+
+        let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+        if phone {
+            cfg.environment.idiom = Idiom::Phone;
+            cfg.environment.os = Os::Android;
+            cfg.viewport = Size::new(px(360.0), px(640.0));
+        }
+        let mut app = Headless::start(cfg).unwrap();
+        app.wait_for("role:tab[Calendar]").unwrap();
+        app.press("role:tab[Calendar]").unwrap();
+        app.wait_for(NEW).unwrap();
+        app.press(NEW).unwrap();
+        app.wait_for("label:Title").unwrap();
+        app.type_text("label:Title", "Workshop").unwrap();
+        app.press("role:button[Find a time]").unwrap();
+        app.wait_for("role:button[Use Tuesday, Jan 1, 2030, 10:00 AM – 11:00 AM]")
+            .unwrap();
+        let press = |app: &mut Headless, selector: &str| {
+            app.wait_for(selector).unwrap();
+            let layout = app.screen().layout(selector).unwrap().unwrap();
+            if layout.clipped || layout.hidden {
+                app.scroll(selector, layout.bounds.origin.y - px(230.0))
+                    .unwrap();
+            }
+            let layout = app.screen().layout(selector).unwrap().unwrap();
+            assert!(!layout.clipped && !layout.hidden, "{selector}: {layout:?}");
+            assert!(
+                !phone || layout.bounds.right() <= px(360.0),
+                "{selector}: {layout:?}"
+            );
+            app.press(selector).unwrap();
+        };
+        press(&mut app, "role:button[Meeting gaps]");
+        press(&mut app, "role:button[Before meeting: None]");
+        app.press("role:menuitemradio[15 min]").unwrap();
+        app.wait_for_gone("role:menuitemradio[15 min]", TIMEOUT)
+            .unwrap();
+        let short = "role:button[Use Tuesday, Jan 1, 2030, 10:15 AM – 11:15 AM]";
+        app.wait_for(short).unwrap();
+        press(&mut app, "role:button[After meeting: None]");
+        app.press("role:menuitemradio[10 min]").unwrap();
+        app.wait_for_gone(short, TIMEOUT).unwrap();
+        let slot = "role:button[Use Tuesday, Jan 1, 2030, 12:15 PM – 1:15 PM]";
+        press(&mut app, slot);
+        app.wait_for_gone(slot, TIMEOUT).unwrap();
+        save(&mut app);
+        drop(app);
+
+        let events = stored(dir.path());
+        assert_eq!(events.len(), 4);
+        let meeting = events
+            .iter()
+            .find(|entry| entry.summary == "Workshop")
+            .unwrap();
+        assert_eq!(meeting.start.seconds, at(12).seconds + 15 * 60);
+        assert_eq!(meeting.end.seconds, at(13).seconds + 15 * 60);
+        assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    }
+}
