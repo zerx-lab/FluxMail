@@ -438,15 +438,6 @@ fn clearing_cache_preserves_the_mail_and_a_cancelled_move_keeps_selection() {
     let db = SqliteStorage::open(&path).unwrap();
     assert_eq!(db.attachment_cache().unwrap().evictable, 0);
     assert_eq!(db.summaries(&[id]).unwrap().len(), 1);
-    // The configured test account has no credentials. Dismiss its sign-in
-    // notification before using the dialog footer beneath it.
-    if app
-        .screen()
-        .matches("role:button[Dismiss notification]")
-        .unwrap()
-    {
-        app.press("role:button[Dismiss notification]").unwrap();
-    }
     app.press("label:Select Old newsletter").unwrap();
     let trash = "role:button[Move to Trash…]";
     app.answer_dialogs_myself();
@@ -940,6 +931,34 @@ fn save_daily_view(app: &mut Headless) {
     app.type_text(VIEW_NAME, "Daily").unwrap();
     app.submit(VIEW_NAME).unwrap();
     app.wait_for(VIEW_DAILY).unwrap();
+}
+
+#[test]
+fn desktop_follow_up_views_keep_sync_notices_until_the_organizer_closes() {
+    let dir = tempdir().unwrap();
+    seed_configured(dir.path());
+    let mut app = desktop(dir.path());
+    app.set_viewport(Size::new(px(1200.0), px(640.0))).unwrap();
+    let notice = "Couldn’t sync mail";
+    app.wait_for(notice).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(VIEWS).unwrap();
+    app.wait_for_gone(notice, GONE).unwrap();
+    app.press(VIEWS).unwrap();
+    app.wait_for(VIEW_SAVE_CURRENT).unwrap();
+    app.press(VIEW_SAVE_CURRENT).unwrap();
+    app.wait_for(VIEW_NAME).unwrap();
+    app.type_text(VIEW_NAME, "Daily").unwrap();
+    assert!(!app.screen().shows(notice));
+    app.press(VIEW_SAVE).unwrap();
+    app.wait_for(VIEW_DAILY).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(VIEW_DAILY, GONE).unwrap();
+    assert!(!app.screen().shows(notice));
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(VIEWS, GONE).unwrap();
+    app.wait_for(notice).unwrap();
+    app.wait_for("role:button[Reauthorize]").unwrap();
 }
 
 #[test]

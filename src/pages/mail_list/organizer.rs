@@ -326,8 +326,10 @@ pub(super) fn dialog(
 }
 
 fn panel(state: Center) -> impl IntoElement {
-    ui::defer_form_sync();
     let store = state.store;
+    // Desktop panels can fill the available height too. Keep the footer
+    // clear through nested forms, then restore pending sync notices.
+    store.notifications().defer_sync();
     let busy = state.busy;
     // A restore or a delegated mailbox switch can keep the same numeric
     // account id. Never carry saved criteria or a selection into that scope.
