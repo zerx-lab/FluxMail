@@ -1174,6 +1174,12 @@ pub enum Command {
         expected: Box<crate::MessageRecord>,
         record: Box<crate::MessageRecord>,
     },
+    /// Apply or undo a local follow-up on one reviewed message. Recheck
+    /// its account, folder, private record and inherited dates atomically.
+    SetSelectedTask {
+        expected: Box<crate::OrganizerItem>,
+        task: Option<crate::MailTask>,
+    },
     ImportRecords {
         data: Bytes,
         expected: crate::RecordImport,

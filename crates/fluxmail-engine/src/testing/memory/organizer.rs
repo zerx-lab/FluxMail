@@ -6,7 +6,7 @@ use fluxmail_proto::{
     OrganizerItem, OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RetentionPolicy,
     Screening, TaskFilter, TaskLabelField, TaskStatus, sender_key,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn has_term(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
@@ -202,6 +202,17 @@ pub(super) fn task_labels(
 }
 
 pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPage {
+    let selected = if let OrganizerView::SelectedTasks(ids) = &request.view {
+        if request.account.is_none()
+            || ids.is_empty()
+            || ids.len() > OrganizerView::MAX_SELECTED_TASKS
+        {
+            return OrganizerPage::default();
+        }
+        Some(ids.iter().copied().collect::<HashSet<_>>())
+    } else {
+        None
+    };
     let mut rows = Vec::new();
     let mut grouped = HashMap::new();
     let eligible = |m: &StoredMessage| eligible_message(data, m);
@@ -237,6 +248,12 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
     }
     for stored in data.messages.iter().filter(|m| eligible(m)) {
         let m = &stored.summary;
+        if selected
+            .as_ref()
+            .is_some_and(|selection| !selection.contains(&m.id))
+        {
+            continue;
+        }
         if request.account.is_some_and(|account| account != m.account) {
             continue;
         }
@@ -264,11 +281,11 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
         let contains = |text: &str| text.to_ascii_lowercase().contains(&term);
         let matches_record =
             || match &request.view {
-                OrganizerView::Tasks(_) | OrganizerView::TeamTasks { .. } => {
-                    stored.record.task.as_ref().is_some_and(|t| {
-                        contains(&t.note) || contains(&t.project) || contains(&t.person)
-                    })
-                }
+                OrganizerView::Tasks(_)
+                | OrganizerView::TeamTasks { .. }
+                | OrganizerView::SelectedTasks(_) => stored.record.task.as_ref().is_some_and(|t| {
+                    contains(&t.note) || contains(&t.project) || contains(&t.person)
+                }),
                 OrganizerView::Expenses(_) => stored.record.expense.as_ref().is_some_and(|e| {
                     contains(&e.note) || contains(&e.number) || contains(&e.currency)
                 }),
@@ -389,6 +406,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 }
                 m.date
             }
+            OrganizerView::SelectedTasks(_) => m.date,
             OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => {
                 if let OrganizerView::TeamTasks {
                     project, person, ..

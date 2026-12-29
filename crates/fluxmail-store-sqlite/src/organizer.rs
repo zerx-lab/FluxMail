@@ -12,7 +12,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value
 
 use crate::{
     convert::{decode, encode, role_text},
-    db::{column, exec, query, write},
+    db::{column, exec, placeholders, query, write},
     entity::message_link,
     marks::key_sql,
     messages::{same_server_message_sql, summaries_in_order},
@@ -759,7 +759,9 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
         // Match field values only. JSON keys and escaped quotes aren't
         // user text, and a receipt note is separate from a follow-up.
         let record = match &request.view {
-            OrganizerView::Tasks(_) | OrganizerView::TeamTasks { .. } => {
+            OrganizerView::Tasks(_)
+            | OrganizerView::TeamTasks { .. }
+            | OrganizerView::SelectedTasks(_) => {
                 " OR instr(lower(json_extract(r.record, '$.task.note')),needle)
                   OR instr(lower(json_extract(r.record, '$.task.project')),needle)
                   OR instr(lower(json_extract(r.record, '$.task.person')),needle)"
@@ -810,6 +812,17 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             }
         }
         OrganizerView::Tasks(filter) => tests.push(task_filter(*filter, &mut values)),
+        OrganizerView::SelectedTasks(ids) => {
+            if request.account.is_none()
+                || ids.is_empty()
+                || ids.len() > OrganizerView::MAX_SELECTED_TASKS
+            {
+                tests.push("0".to_owned());
+            } else {
+                tests.push(format!("m.id IN ({})", placeholders(ids.len())));
+                values.extend(ids.iter().map(|id| Value::from(id.get())));
+            }
+        }
         OrganizerView::TeamTasks {
             filter,
             project,

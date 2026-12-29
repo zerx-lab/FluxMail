@@ -472,6 +472,80 @@ fn organizer_team_filters_count_and_page_only_current_tasks_in_the_chosen_accoun
 }
 
 #[test]
+fn selected_tasks_include_untracked_mail_and_existing_versions_in_one_account_before_paging() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let other = db
+        .insert_account(&NewAccount {
+            display_name: "Other".to_owned(),
+            address: EmailAddress::parse("other@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let archived = folder(&mut db, who, MailboxRole::Archive);
+    let second = folder(&mut db, other, MailboxRole::Inbox);
+    let mut fresh = mail(1, "New", &[]);
+    fresh.date = 2000;
+    let selected = insert(&mut db, inbox, fresh);
+    let mut old = mail(2, "Existing", &[]);
+    old.date = 1000;
+    let previous = insert(&mut db, archived, old);
+    let record = MessageRecord {
+        task: Some(MailTask {
+            project: "Q4".into(),
+            ..task(TaskStatus::Done)
+        }),
+        other_tasks: vec![task(TaskStatus::Open)],
+        expense: Some(expense(ExpenseStatus::Pending)),
+        ..Default::default()
+    };
+    db.set_message_record(previous, &record).unwrap();
+    db.put_reply_reminder(&ReplyReminder {
+        message: previous,
+        account: who,
+        due: 2000,
+        fired: false,
+    })
+    .unwrap();
+    insert(&mut db, inbox, mail(3, "Not selected", &[]));
+    let foreign = insert(&mut db, second, mail(1, "Other account", &[]));
+    let mut ids = vec![previous, selected, selected, foreign];
+    for role in [MailboxRole::Drafts, MailboxRole::Junk, MailboxRole::Trash] {
+        let hidden = folder(&mut db, who, role);
+        ids.push(insert(&mut db, hidden, mail(1, "Hidden", &[])));
+    }
+    let mut draft = mail(4, "Draft in a regular folder", &[]);
+    draft.flags.draft = true;
+    ids.push(insert(&mut db, inbox, draft));
+    let mut request = query(OrganizerView::SelectedTasks(ids));
+    request.limit = 1;
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+    request.account = Some(who);
+    let head = db.organizer(&request).unwrap();
+    assert_eq!((head.rows, head.messages), (2, 2));
+    let first = head.items.first().unwrap();
+    assert_eq!(first.message.id, selected);
+    assert_eq!(first.record, MessageRecord::default());
+    request.after = Some(head.next.unwrap());
+    let tail = db.organizer(&request).unwrap();
+    let row = tail.items.first().unwrap();
+    assert_eq!(row.message.id, previous);
+    assert_eq!(row.record, record);
+    assert_eq!(row.reminder.as_ref().unwrap().due, 2000);
+    assert!(tail.next.is_none());
+    request.after = None;
+    request.text = "q4".to_owned();
+    assert_eq!(db.organizer(&request).unwrap().rows, 1);
+    request.text.clear();
+    request.view = OrganizerView::SelectedTasks(Vec::new());
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+    request.view =
+        OrganizerView::SelectedTasks(vec![selected; OrganizerView::MAX_SELECTED_TASKS + 1]);
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+}
+
+#[test]
 fn organizer_deadlines_include_effective_dates_once_and_page_by_due_time() {
     let mut db = empty_storage();
     let who = account(&mut db);

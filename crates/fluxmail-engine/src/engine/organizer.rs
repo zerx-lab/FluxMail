@@ -4,8 +4,8 @@
 mod archive;
 
 use fluxmail_proto::{
-    AccountId, Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerPage,
-    OrganizerQuery, OrganizerView, TaskLabelField, TaskStatus,
+    AccountId, Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerItem,
+    OrganizerPage, OrganizerQuery, OrganizerView, TaskLabelField, TaskStatus,
 };
 
 use super::Engine;
@@ -14,6 +14,13 @@ use crate::Error;
 impl Engine {
     pub(super) fn organizer(&self, mut query: OrganizerQuery) -> Result<OrganizerPage, Error> {
         query.limit = query.limit.min(Self::MAX_PAGE_SIZE);
+        if let OrganizerView::SelectedTasks(ids) = &query.view
+            && ids.len() > OrganizerView::MAX_SELECTED_TASKS
+        {
+            return Err(Error::InvalidSearch(
+                "too many selected messages".to_owned(),
+            ));
+        }
         query.text = query.text.trim().to_owned();
         if let OrganizerView::TeamTasks {
             project, person, ..
@@ -61,11 +68,62 @@ impl Engine {
         expected: &MessageRecord,
         record: &MessageRecord,
     ) -> Result<(), Error> {
+        self.write_record(id, expected, record, None)
+    }
+
+    pub(super) fn set_selected_task(
+        &self,
+        expected: &OrganizerItem,
+        task: Option<MailTask>,
+    ) -> Result<(), Error> {
+        let mut record = expected.record.clone();
+        record.task = task;
+        self.write_record(
+            expected.message.id,
+            &expected.record,
+            &record,
+            Some(expected),
+        )
+    }
+
+    fn write_record(
+        &self,
+        id: MessageId,
+        expected: &MessageRecord,
+        record: &MessageRecord,
+        selection: Option<&OrganizerItem>,
+    ) -> Result<(), Error> {
         validate(record)?;
         let mut storage = self.shared.lock()?;
-        let current = storage
-            .message_record(id)?
-            .ok_or(Error::MessageNotFound(id))?;
+        let current = if let Some(shown) = selection {
+            // The last row in a long operation may have moved or gained
+            // a reminder after the initial review. Re-read the indexed ID
+            // under the write lock. A read flag alone can change harmlessly.
+            let message = &shown.message;
+            let query = OrganizerQuery::selected_tasks(message.account, vec![id]);
+            let row = storage
+                .organizer(&query)?
+                .items
+                .pop()
+                .ok_or(Error::RecordChanged)?;
+            if row.message.account != message.account
+                || row.message.mailbox != message.mailbox
+                || row.message.id != id
+                || row.message.from != message.from
+                || row.message.subject != message.subject
+                || row.message.date != message.date
+                || row.message.follow_up != message.follow_up
+                || row.reminder != shown.reminder
+                || row.record != *expected
+            {
+                return Err(Error::RecordChanged);
+            }
+            row.record
+        } else {
+            storage
+                .message_record(id)?
+                .ok_or(Error::MessageNotFound(id))?
+        };
         if current == *record {
             return Ok(());
         }
@@ -238,6 +296,112 @@ mod tests {
     use super::*;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{Command, Expense, ExpenseStatus, MailboxRole, TaskStatus};
+
+    #[test]
+    fn selected_tasks_check_scope_location_and_reminders_through_apply_and_undo() {
+        use crate::Storage;
+        use fluxmail_proto::{Query, ReplyReminder};
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let account = fx.account("ada@example.org").id;
+        let other = fx.account("other@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let archive = fx
+            .storage
+            .seed_mailbox(account, "Archive", MailboxRole::Archive, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Planning", 1).id;
+        let mut db = fx.storage.clone();
+        let baseline = MessageRecord {
+            expense: Some(Expense {
+                status: ExpenseStatus::Pending,
+                hundredths: Some(120),
+                currency: "EUR".to_owned(),
+                number: "P1".to_owned(),
+                note: "Travel".to_owned(),
+            }),
+            ..Default::default()
+        };
+        db.set_message_record(id, &baseline).unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let too_many = OrganizerQuery::selected_tasks(
+            account,
+            vec![id; OrganizerView::MAX_SELECTED_TASKS + 1],
+        );
+        assert!(matches!(
+            engine.query(Query::Organizer(too_many)),
+            Err(Error::InvalidSearch(_))
+        ));
+        let read = || {
+            engine
+                .organizer(OrganizerQuery::selected_tasks(account, vec![id]))
+                .unwrap()
+                .items
+                .pop()
+                .unwrap()
+        };
+        let apply = |row: &OrganizerItem, task| {
+            engine.execute(Command::SetSelectedTask {
+                expected: Box::new(row.clone()),
+                task,
+            })
+        };
+        let fresh = read();
+        let task = Some(MailTask {
+            project: "Launch".to_owned(),
+            ..Default::default()
+        });
+        let mut foreign = fresh.clone();
+        foreign.message.account = other;
+        assert!(matches!(
+            apply(&foreign, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        db.move_messages(&[id], archive, false).unwrap();
+        assert!(matches!(
+            apply(&fresh, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        let moved = read();
+        db.put_reply_reminder(&ReplyReminder {
+            account,
+            message: id,
+            due: 2100,
+            fired: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            apply(&moved, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        let reviewed = read();
+        apply(&reviewed, task.clone()).unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::MessageRecordChanged { message: id }
+        );
+        // An identical change by a second window must not acquire undo
+        // rights over an edit it did not make.
+        assert!(matches!(
+            apply(&reviewed, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        let after = read();
+        assert_eq!(after.record.expense, baseline.expense);
+        assert_eq!(after.record.task, task);
+        assert_eq!(after.reminder, reviewed.reminder);
+        apply(&after, None).unwrap();
+        assert_eq!(read().record, baseline);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::MessageRecordChanged { message: id }
+        );
+        db.delete_messages(&[id]).unwrap();
+        assert!(matches!(apply(&reviewed, task), Err(Error::RecordChanged)));
+        assert!(events.try_recv().is_err());
+    }
 
     #[test]
     fn checked_cache_clearing_never_broadens_scope_or_discards_new_downloads() {

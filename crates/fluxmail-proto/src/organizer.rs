@@ -406,10 +406,18 @@ pub enum OrganizerView {
         project: Option<String>,
         person: Option<String>,
     },
+    /// An explicit selection from one account. Also includes ordinary
+    /// messages with no local or server follow-up yet. An empty selection or
+    /// missing account never expands to every message.
+    SelectedTasks(Vec<MessageId>),
     Expenses(ExpenseFilter),
 }
 
 impl OrganizerView {
+    /// The maximum number of input IDs, including duplicates, in a single
+    /// review. The result page may be smaller.
+    pub const MAX_SELECTED_TASKS: usize = 500;
+
     pub fn groups_subscriptions(&self) -> bool {
         matches!(self, Self::Subscriptions | Self::FilteredSubscriptions(_))
     }
@@ -434,6 +442,19 @@ pub struct OrganizerQuery {
     pub dated: Option<(i64, i64)>,
     pub after: Option<OrganizerCursor>,
     pub limit: u32,
+}
+
+impl OrganizerQuery {
+    pub fn selected_tasks(account: AccountId, messages: Vec<MessageId>) -> Self {
+        Self {
+            limit: u32::try_from(messages.len()).unwrap_or(u32::MAX),
+            view: OrganizerView::SelectedTasks(messages),
+            account: Some(account),
+            text: String::new(),
+            dated: None,
+            after: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
