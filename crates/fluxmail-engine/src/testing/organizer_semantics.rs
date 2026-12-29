@@ -451,7 +451,14 @@ fn organizer_matches_whole_receipt_numbers_by_account_before_filtering_or_paging
     add(inbox, 4, "AB-002", ExpenseStatus::Pending, "AB-0020");
     add(inbox, 5, "No number", ExpenseStatus::Pending, " \u{2009} ");
     add(inbox, 6, "Blank", ExpenseStatus::Pending, "");
-    add(inbox, 7, "Ignored", ExpenseStatus::Ignored, "ab-002");
+    let ignored = add(inbox, 7, "Ignored", ExpenseStatus::Ignored, "ab-002");
+    add(
+        inbox,
+        10,
+        "Another ignored",
+        ExpenseStatus::Ignored,
+        "AB-002",
+    );
     add(trash, 8, "Discarded", ExpenseStatus::Submitted, "ab-002");
     add(second, 9, "Private", ExpenseStatus::Submitted, "AB-002");
 
@@ -506,6 +513,15 @@ fn organizer_matches_whole_receipt_numbers_by_account_before_filtering_or_paging
         request.text = blank.to_owned();
         assert!(db.organizer(&request).unwrap().items.is_empty());
     }
+    // Restoring this ignored receipt would put it alongside three active
+    // records. The second ignored receipt and other accounts never count.
+    request.view = OrganizerView::Expenses(ExpenseFilter::Status(ExpenseStatus::Ignored));
+    request.dated = Some((700, 800));
+    request.text.clear();
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 1);
+    assert_eq!(page.items[0].message.id, ignored);
+    assert_eq!(page.items[0].expense_matches, 3);
 }
 
 #[test]

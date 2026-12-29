@@ -1712,6 +1712,92 @@ fn compare_receipt_numbers_across_months_without_losing_the_draft() {
 }
 
 #[test]
+fn restoring_ignored_receipts_reviews_duplicates_and_rechecks_changes_outside_the_selection() {
+    use fluxmail_proto::{ExpenseStatus, MessageRecord};
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let mut selected = waiting_tasks(&db);
+    for row in &mut selected {
+        row.record.expense.as_mut().unwrap().status = ExpenseStatus::Ignored;
+        db.set_message_record(row.message.id, &row.record).unwrap();
+    }
+    let first = selected.first().unwrap();
+    let other = db
+        .insert_messages(
+            first.message.mailbox,
+            vec![message(3, "Already reimbursed")],
+        )
+        .unwrap()
+        .added
+        .remove(0)
+        .id;
+    let mut paid = MessageRecord {
+        expense: first.record.expense.clone(),
+        ..Default::default()
+    };
+    let expense = paid.expense.as_mut().unwrap();
+    expense.status = ExpenseStatus::Reimbursed;
+    expense.hundredths = Some(9900);
+    expense.number = "tx - 12".to_owned();
+    db.set_message_record(other, &paid).unwrap();
+    drop(db);
+
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:Already reimbursed")
+        .unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Ignored]").unwrap();
+    let warning = "id:organizer-rows >> text:/Same number on 1 others/";
+    app.wait_for(warning).unwrap();
+    app.press("id:organizer-page").unwrap();
+    app.wait_for("text:/USD 45.00/").unwrap();
+    app.answer_dialogs_myself();
+    let review = |app: &mut Headless, count| {
+        app.press("label:Update selected receipt status").unwrap();
+        app.press("role:menuitem[Submitted]").unwrap();
+        app.wait_until("review before restoring", GONE, |s| {
+            s.dialogs().len() == count
+        })
+        .unwrap();
+        app.pending_dialog().unwrap().message.clone().unwrap()
+    };
+    let notice = review(&mut app, 1);
+    assert!(notice.contains("Repeated numbers: 1 included in totals"));
+    assert!(notice.contains("Same number outside selection · 1 excluded"));
+    assert!(notice.contains("USD 45.00") && !notice.contains("99.00"));
+    let mut db = SqliteStorage::open(&path).unwrap();
+    paid.expense.as_mut().unwrap().number = "TX-13".to_owned();
+    db.set_message_record(other, &paid).unwrap();
+    app.answer_dialog(DialogAnswer::Press("Update status".to_owned()))
+        .unwrap();
+    app.wait_for("text:/Receipts or matching numbers changed/")
+        .unwrap();
+    app.wait_for_gone(warning, GONE).unwrap();
+    for row in &selected {
+        assert_eq!(
+            db.message_record(row.message.id).unwrap().as_ref(),
+            Some(&row.record)
+        );
+    }
+    let refreshed = review(&mut app, 2);
+    assert!(refreshed.contains("Repeated numbers: 1 included in totals"));
+    assert!(!refreshed.contains("Same number outside selection"));
+    app.answer_dialog(DialogAnswer::Press("Update status".to_owned()))
+        .unwrap();
+    app.wait_for("Receipt records updated: 2.").unwrap();
+    for mut row in selected {
+        row.record.expense.as_mut().unwrap().status = ExpenseStatus::Submitted;
+        assert_eq!(db.message_record(row.message.id).unwrap(), Some(row.record));
+    }
+    assert_eq!(db.message_record(other).unwrap(), Some(paid));
+}
+
+#[test]
 fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked() {
     let dir = tempdir().unwrap();
     seed_receipt(dir.path());

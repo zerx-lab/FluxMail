@@ -126,18 +126,27 @@ pub(super) struct Review {
 
 impl Review {
     pub(super) fn of(rows: &[OrganizerItem]) -> Self {
-        Self::summarize(rows.iter().map(|row| {
-            (
-                row.message.account,
-                row.record.expense.as_ref(),
-                row.expense_matches,
-            )
-        }))
+        Self::for_status(rows, None)
+    }
+
+    fn for_status(rows: &[OrganizerItem], status: Option<ExpenseStatus>) -> Self {
+        Self::summarize(
+            status,
+            rows.iter().map(|row| {
+                (
+                    row.message.account,
+                    row.record.expense.as_ref(),
+                    row.expense_matches,
+                )
+            }),
+        )
     }
 
     fn summarize<'a>(
+        status: Option<ExpenseStatus>,
         expenses: impl IntoIterator<Item = (AccountId, Option<&'a Expense>, u32)>,
     ) -> Self {
+        let restoring = status.is_some_and(|s| s != ExpenseStatus::Ignored);
         let mut held = HashMap::new();
         let mut review = Self::default();
         for (account, expense, others) in expenses {
@@ -152,17 +161,20 @@ impl Review {
                 review.missing += 1;
             }
             let reference = Expense::number_key(&expense.number);
-            if !reference.is_empty() && expense.status != ExpenseStatus::Ignored {
-                // Each row reports all its peers, including the selected
-                // ones. Count each outside record only once per reference.
+            let active = expense.status != ExpenseStatus::Ignored;
+            if !reference.is_empty() && (active || restoring) {
+                // Outside matches are active receipts only. A second row
+                // being restored is a repeat, but was never in that count.
                 match held.entry((account, reference)) {
                     Entry::Vacant(slot) => {
                         slot.insert(others);
                     }
                     Entry::Occupied(mut slot) => {
                         review.repeats += 1;
-                        let rest = slot.get().saturating_sub(1);
-                        slot.insert(rest);
+                        if active {
+                            let rest = slot.get().saturating_sub(1);
+                            slot.insert(rest);
+                        }
                     }
                 }
             }
@@ -274,7 +286,7 @@ async fn change(
     rows: Vec<OrganizerItem>,
     status: ExpenseStatus,
 ) -> Result<bool, Message> {
-    let review = Review::of(&rows);
+    let review = Review::for_status(&rows, Some(status));
     let title = nsh_core::t!(
         "organizer.set_status",
         count = rows.len(),
@@ -355,6 +367,7 @@ mod tests {
         ];
         let account = AccountId::new(1);
         let summary = Review::summarize(
+            None,
             rows.iter()
                 .map(|row| (account, Some(row), 0))
                 .chain([(account, None, 0)]),
@@ -380,15 +393,51 @@ mod tests {
             status: ExpenseStatus::Ignored,
             ..row.clone()
         };
-        let summary = Review::summarize([
-            (first, Some(&row), 3),
-            (first, Some(&row), 3),
-            (second, Some(&row), 0),
-            (first, Some(&ignored), 0),
-        ]);
+        let summary = Review::summarize(
+            None,
+            [
+                (first, Some(&row), 3),
+                (first, Some(&row), 3),
+                (second, Some(&row), 0),
+                (first, Some(&ignored), 0),
+            ],
+        );
         assert_eq!((summary.repeats, summary.outside), (1, 2));
         assert_eq!(summary.totals.get("USD"), Some(&400));
-        let unrelated = Review::summarize([(first, Some(&row), 0), (second, Some(&row), 0)]);
+        let unrelated = Review::summarize(None, [(first, Some(&row), 0), (second, Some(&row), 0)]);
         assert!(unrelated.warning().is_none());
+    }
+
+    #[test]
+    fn restoring_ignored_receipts_counts_repeats_without_hiding_active_peers() {
+        let first = AccountId::new(1);
+        let second = AccountId::new(2);
+        let ignored = Expense {
+            status: ExpenseStatus::Ignored,
+            number: "Tx 12".to_owned(),
+            currency: "USD".to_owned(),
+            hundredths: Some(100),
+            note: String::new(),
+        };
+        let rows = [
+            (first, Some(&ignored), 2),
+            (first, Some(&ignored), 2),
+            (second, Some(&ignored), 0),
+        ];
+        assert!(Review::summarize(None, rows).warning().is_none());
+        assert!(
+            Review::summarize(Some(ExpenseStatus::Ignored), rows)
+                .warning()
+                .is_none()
+        );
+        for status in [
+            ExpenseStatus::Pending,
+            ExpenseStatus::Submitted,
+            ExpenseStatus::Reimbursed,
+        ] {
+            let review = Review::summarize(Some(status), rows);
+            assert_eq!((review.repeats, review.outside), (1, 2));
+            assert_eq!(review.totals.get("USD"), Some(&300));
+        }
     }
 }

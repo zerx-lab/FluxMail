@@ -475,16 +475,14 @@ fn expense_filter(
 }
 
 /// Count in the sparse record table before applying the organizer's
-/// month, search, status and cursor. Exclude alternate versions and
-/// ignored receipts. The same reference in another account is unrelated.
+/// month, search, status and cursor. Ignored receipts can see existing
+/// matches before restoration, but contribute nothing to anyone's count.
 fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'static str, String) {
     let join = match request.view {
         OrganizerView::Expenses(ExpenseFilter::Duplicates | ExpenseFilter::SameNumber { .. }) => {
             "JOIN"
         }
-        OrganizerView::Expenses(
-            ExpenseFilter::Unreviewed | ExpenseFilter::Status(ExpenseStatus::Ignored),
-        ) => return ("0", String::new()),
+        OrganizerView::Expenses(ExpenseFilter::Unreviewed) => return ("0", String::new()),
         OrganizerView::Expenses(_) => "LEFT JOIN",
         _ => return ("0", String::new()),
     };
@@ -498,19 +496,29 @@ fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'stat
     for ch in Expense::NUMBER_SPACING.chars() {
         number = format!("replace({number},char({}),'')", u32::from(ch));
     }
+    let eligible = if matches!(
+        request.view,
+        OrganizerView::Expenses(ExpenseFilter::Status(ExpenseStatus::Ignored))
+    ) {
+        ""
+    } else {
+        "AND active"
+    };
     let sql = format!(
         "{join} (
             WITH receipts AS MATERIALIZED (
-                SELECT source.message_id, owner.account_id, {number} AS number
+                SELECT source.message_id, owner.account_id, {number} AS number,
+                       json_extract(source.record,'$.expense.status')
+                           IN ('pending','submitted','reimbursed') AS active
                 FROM message_records source
                 CROSS JOIN messages msg ON msg.id = source.message_id
                 JOIN mailboxes owner ON owner.id = msg.mailbox_id
                 WHERE msg.draft = 0 AND owner.role NOT IN ('junk','trash','drafts')
-                  AND json_extract(source.record,'$.expense.status') IN ('pending','submitted','reimbursed')
+                  AND json_extract(source.record,'$.expense.number') IS NOT NULL
                   {scope}
             )
-            SELECT message_id, number, count(*) OVER (PARTITION BY account_id, number) - 1 AS others
-            FROM receipts WHERE number <> ''
+            SELECT message_id, number, sum(active) OVER (PARTITION BY account_id, number) - active AS others
+            FROM receipts WHERE number <> '' {eligible}
         ) refs ON refs.message_id = m.id"
     );
     ("coalesce(refs.others,0)", sql)

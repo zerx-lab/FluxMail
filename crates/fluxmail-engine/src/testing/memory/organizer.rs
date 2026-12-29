@@ -164,11 +164,11 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
     if exact && (request.account.is_none() || term.is_empty()) {
         return OrganizerPage::default();
     }
-    let number = |row: &StoredMessage| {
+    let number = |row: &StoredMessage, include_ignored: bool| {
         row.record
             .expense
             .as_ref()
-            .filter(|value| value.status != ExpenseStatus::Ignored)
+            .filter(|value| include_ignored || value.status != ExpenseStatus::Ignored)
             .map(|value| Expense::number_key(&value.number))
             .filter(|key| !key.is_empty())
     };
@@ -176,7 +176,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
     if matches!(request.view, OrganizerView::Expenses(_)) {
         for row in data.messages.iter().filter(|row| eligible(row)) {
             if request.account.is_none_or(|id| row.summary.account == id)
-                && let Some(key) = number(row)
+                && let Some(key) = number(row, false)
             {
                 *counts.entry((row.summary.account, key)).or_insert(0_u32) += 1;
             }
@@ -308,13 +308,14 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             }
             OrganizerView::Expenses(filter) => {
                 row.file = receipt_name(stored).map(ToOwned::to_owned);
-                let key = number(stored);
+                let ignored = *filter == ExpenseFilter::Status(ExpenseStatus::Ignored);
+                let key = number(stored, ignored);
                 if let Some(key) = &key {
                     row.expense_matches = counts
                         .get(&(m.account, key.clone()))
                         .copied()
                         .unwrap_or_default()
-                        .saturating_sub(1);
+                        .saturating_sub(u32::from(!ignored));
                 }
                 let status = row.record.expense.as_ref().map(|e| e.status);
                 let candidate = candidate(stored)
