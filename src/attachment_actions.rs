@@ -4,7 +4,10 @@
 
 mod batch;
 mod export;
+mod find;
 mod preview;
+
+pub(crate) use find::TextMatch;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

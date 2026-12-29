@@ -537,6 +537,104 @@ fn phone_back_exits_selection_and_compose_with_selection_starts_without_recipien
 }
 
 #[test]
+fn find_local_text_narrows_a_selection_without_using_file_names_or_changing_history() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[
+            ("old.txt", "合同编号 PR-203\napproved"),
+            ("PR-203.txt", "The wrong account"),
+            ("other.txt", "Private message body."),
+        ],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("old.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    let open = |app: &mut Headless| {
+        click(app, "role:button[Organize selected files]");
+        click(app, "role:menuitem[Find in selected files…]");
+        app.wait_for("label:Text to find").unwrap();
+    };
+    open(&mut app);
+    app.type_text("label:Text to find", "pr-203").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Matches 1 · Searched 3 · Couldn’t check 0")
+        .unwrap();
+    app.wait_for("id:attachment-find-rows >> text:/合同编号 PR-203 approved/")
+        .unwrap();
+    app.clear("label:Text to find").unwrap();
+    app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
+    app.type_text("label:Text to find", "ops@example.org")
+        .unwrap();
+    click(&mut app, "role:button[Find]");
+    app.wait_for("Matches 0 · Searched 3 · Couldn’t check 0")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Select matches only]")
+            .unwrap()
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for("3 selected").unwrap();
+    open(&mut app);
+    app.type_text("label:Text to find", "合同编号").unwrap();
+    click(&mut app, "role:button[Find]");
+    click(&mut app, "role:button[Select matches only]");
+    app.wait_for("1 selected").unwrap();
+    app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
+    let db = storage(dir.path());
+    let page = db
+        .attachment_results(
+            &fluxmail_proto::AttachmentFilter {
+                recent: true,
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+    assert!(page.groups.is_empty());
+    let inbox = db.mailboxes(None).unwrap().first().unwrap().mailbox.id;
+    let messages = db
+        .messages(fluxmail_proto::MessageScope::Mailbox(inbox), None, 10)
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(!messages.first().unwrap().flags.seen);
+}
+
+#[test]
+fn find_local_text_on_a_phone_keeps_selection_when_the_user_goes_back() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("brief.txt", "Weekend plan 14:30")],
+    );
+    let mut app = start(dir.path(), true);
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("brief.txt").unwrap();
+    click(&mut app, "id:attachment-select-mode");
+    click(&mut app, FIRST);
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Find in selected files…]");
+    app.wait_for("label:Text to find").unwrap();
+    app.type_text("label:Text to find", "PLAN").unwrap();
+    click(&mut app, "role:button[Find]");
+    app.wait_for("id:attachment-find-rows >> text:/Weekend plan/")
+        .unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
+    app.wait_for("id:attachment-send-selected").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:attachment-send-selected", GONE)
+        .unwrap();
+}
+
+#[test]
 fn comparison_only_deselects_the_extra_copy_confirmed_by_the_person() {
     let dir = tempdir().unwrap();
     seed(
@@ -643,6 +741,21 @@ fn comparison_never_claims_files_are_distinct_without_two_readable_files() {
         assert!(!app.shows("Select one per group"));
         app.press_key("escape").unwrap();
         app.wait_for_gone("id:attachment-comparison", GONE).unwrap();
+        app.wait_for("2 selected").unwrap();
+        click(&mut app, "role:button[Organize selected files]");
+        click(&mut app, "role:menuitem[Find in selected files…]");
+        app.wait_for("label:Text to find").unwrap();
+        app.type_text("label:Text to find", "data").unwrap();
+        click(&mut app, "role:button[Find]");
+        app.wait_for(&format!(
+            "Matches {readable} · Searched {readable} · Couldn’t check {}",
+            2 - readable
+        ))
+        .unwrap();
+        app.wait_for("Local copy unavailable or over the read limit")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
         app.wait_for("2 selected").unwrap();
     }
 }

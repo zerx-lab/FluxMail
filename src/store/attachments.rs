@@ -46,6 +46,33 @@ impl AttachmentSaves {
 }
 
 impl Store {
+    pub(crate) async fn local_attachment_preview(
+        self,
+        source: fluxmail_proto::AttachmentRef,
+        remaining: u64,
+    ) -> Result<fluxmail_proto::LocalAttachmentPreview, super::Message> {
+        match self
+            .request(Query::LocalAttachmentPreview { source, remaining })
+            .await?
+        {
+            Response::LocalAttachmentPreview(preview) => Ok(preview),
+            _ => Err(super::Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn attachment_selection_current(
+        self,
+        files: Vec<fluxmail_proto::AttachmentRef>,
+    ) -> Result<bool, super::Message> {
+        let count = files.len();
+        match self.request(Query::ValidateAttachments { files }).await? {
+            Response::ValidateAttachments(valid) => {
+                Ok(valid.len() == count && valid.into_iter().all(|file| file))
+            }
+            _ => Err(super::Message::MailOperation),
+        }
+    }
+
     pub(crate) async fn compare_attachments(
         self,
         files: Vec<fluxmail_proto::AttachmentRef>,

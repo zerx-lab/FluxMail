@@ -2,6 +2,7 @@
 //! cannot be split at a page boundary, even when a search matches one file.
 mod catalog;
 mod compare;
+mod find;
 mod model;
 mod retention;
 
@@ -128,6 +129,7 @@ struct Center {
     pending: Signal<Option<Pending>>,
     select_failed: Signal<bool>,
     comparing: Signal<bool>,
+    finding: Signal<bool>,
     records: Records,
     /// Selected files a save did not find any more, as of a revision.
     gone: Signal<Option<(u64, Selection)>>,
@@ -266,6 +268,7 @@ impl Center {
             }
             Action::Original(id) => self.nav.open_attachment_message(id),
             Action::CompareSelected => self.comparing.set(true),
+            Action::FindInSelected => self.finding.set(true),
             Action::TrackExpense | Action::TrackTask => {
                 let kind = if matches!(action, Action::TrackExpense) {
                     RecordKind::Expense
@@ -450,6 +453,7 @@ fn center(
         pending: signal(None),
         select_failed: signal(false),
         comparing: signal(false),
+        finding: signal(false),
         records: Records::ensure(),
         gone: signal_with(None, SignalEquals::Never),
         opened: stored(None),
@@ -471,11 +475,18 @@ fn center(
         })
     });
     let visible = move || picker || !nav.has_account_rail() || nav.active() == Tab::Attachments;
+    effect(move || {
+        if !visible() {
+            center.finding.set(false);
+            center.comparing.set(false);
+        }
+    });
     let advanced_open = signal(false);
     let active = computed(move || {
         visible()
             && !advanced_open.get()
             && !center.comparing.get()
+            && !center.finding.get()
             && !actions.previewing()
             && !center.transfer.busy()
             && !center.retention.busy()
@@ -557,6 +568,7 @@ fn center(
             if changed {
                 prior.replace(question.clone());
                 center.comparing.set(false);
+                center.finding.set(false);
                 center.pending.set(None);
                 center.select_failed.set(false);
                 center.depth.replace(PAGE);
@@ -844,6 +856,10 @@ fn center(
         .child(when(
             move || center.comparing.get(),
             move || compare::dialog(center),
+        ))
+        .child(when(
+            move || center.finding.get(),
+            move || find::dialog(center, picker),
         ))
         .child(center.transfer.modal())
         .child(center.retention.modal())

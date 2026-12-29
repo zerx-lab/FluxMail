@@ -147,13 +147,19 @@ fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View 
             })
         }))
         .child(when(
-            move || selected.get() > 1 || (!controls.picker && status.single_message.get()),
+            move || selected.get() > 0,
             move || {
                 trailing_menu(menu_trigger(
                     ButtonSize::Sm,
                     Icon::More,
                     tr("attachments.organize"),
                 ))
+                .child(
+                    menu_item(Some(Icon::Search), tr("attachments.find.open"), move || {
+                        act(Action::FindInSelected)
+                    })
+                    .disabled(move || busy.get() || unready.get()),
+                )
                 .child(when(
                     move || selected.get() > 1,
                     move || {

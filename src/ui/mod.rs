@@ -104,7 +104,8 @@ pub(crate) use band::{BandRows, PointerSelection, row_selection};
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button,
     compact_disclosure_button, disclosure_button, header_button, icon_button, icon_label_button,
-    option_button, search_button, sized_button, sized_icon_label_button, sized_primary_icon_button,
+    option_button, search_button, sized_button, sized_icon_button, sized_icon_label_button,
+    sized_primary_icon_button,
 };
 pub(crate) use calendar::{
     AgendaDate, BAND_TOP, BarPlace, CardPlace, CardStage, DAY_NUMBER_LINE, DayLook, Drops,

@@ -86,6 +86,12 @@ pub(crate) struct PreviewLabels {
 }
 
 impl PreviewLabels {
+    /// Omit interface copy from the text searched in a local file. Generated
+    /// column numbers and slide headings are not part of the document.
+    pub(crate) fn for_search() -> Self {
+        Self::read(|_| String::new())
+    }
+
     /// In the language shown now.
     pub(crate) fn current() -> Self {
         Self::read(|key| nsh_core::t!(key))
@@ -1874,7 +1880,9 @@ fn parse_docx_markdown(bytes: &[u8], labels: &PreviewLabels) -> Result<String, S
     if let Some(body) = doc.descendants().find(|n| n.tag_name().name() == "body") {
         for child in body.children() {
             if md.len() >= MAX_DOC_TEXT_BYTES {
-                md.push_str(&format!("\n\n*{}*\n", labels.truncated));
+                if !labels.truncated.is_empty() {
+                    md.push_str(&format!("\n\n*{}*\n", labels.truncated));
+                }
                 break;
             }
             match child.tag_name().name() {
@@ -1913,7 +1921,7 @@ fn parse_docx_markdown(bytes: &[u8], labels: &PreviewLabels) -> Result<String, S
             }
         }
     }
-    if md.trim().is_empty() {
+    if md.trim().is_empty() && !labels.no_text.is_empty() {
         Ok(format!("*{}*", labels.no_text))
     } else {
         Ok(clean_invisible_text(&md))
@@ -2033,7 +2041,9 @@ fn parse_pptx_markdown(bytes: &[u8], labels: &PreviewLabels) -> Result<String, S
         let Ok(doc) = roxmltree::Document::parse(&xml) else {
             continue;
         };
-        md.push_str(&format!("## {}\n\n", numbered(&labels.slide, num)));
+        if !labels.slide.is_empty() {
+            md.push_str(&format!("## {}\n\n", numbered(&labels.slide, num)));
+        }
         for p in doc.descendants().filter(|n| n.tag_name().name() == "p") {
             let line: String = p
                 .descendants()
@@ -2048,7 +2058,7 @@ fn parse_pptx_markdown(bytes: &[u8], labels: &PreviewLabels) -> Result<String, S
         }
         md.push('\n');
     }
-    if md.trim().is_empty() {
+    if md.trim().is_empty() && !labels.no_text.is_empty() {
         Ok(format!("*{}*", labels.no_text))
     } else {
         Ok(clean_invisible_text(&md))
@@ -2107,7 +2117,9 @@ fn parse_epub_markdown(
         .take(30)
     {
         if md.len() >= MAX_DOC_TEXT_BYTES {
-            md.push_str(&format!("\n\n*{}*\n", labels.truncated));
+            if !labels.truncated.is_empty() {
+                md.push_str(&format!("\n\n*{}*\n", labels.truncated));
+            }
             break;
         }
         let Some(idref) = itemref.attribute("idref") else {
@@ -3432,6 +3444,21 @@ mod tests {
             zip.write_all(content.as_bytes()).unwrap();
         }
         zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn search_excludes_invented_column_numbers_slide_titles_and_empty_document_notes() {
+        let labels = PreviewLabels::for_search();
+        let empty = zipped(&[("word/document.xml", "<document><body/></document>")]);
+        assert!(parse_docx_markdown(&empty, &labels).unwrap().is_empty());
+        let slides = zipped(&[(
+            "ppt/slides/slide17.xml",
+            "<slide><p><t>Plan</t></p></slide>",
+        )]);
+        let text = parse_pptx_markdown(&slides, &labels).unwrap();
+        assert!(text.contains("Plan") && !text.contains("17"));
+        let csv = parse_csv_sheet(",Price\nLunch,14", b',', "data.csv", &labels).unwrap();
+        assert_eq!(csv.headers, ["", "Price"]);
     }
 
     /// The first column of a workbook with a header and `cells`.

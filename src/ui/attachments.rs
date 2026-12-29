@@ -141,6 +141,7 @@ pub(crate) enum Action {
     CancelSave,
     SendSelected,
     CompareSelected,
+    FindInSelected,
     TrackExpense,
     TrackTask,
     RetainSelected,
