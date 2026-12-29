@@ -38,6 +38,7 @@ mod keys;
 mod list_view_tests;
 mod mail;
 mod mail_alerts;
+mod mailbox_scope;
 mod message;
 mod network;
 #[cfg(test)]
