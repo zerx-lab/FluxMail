@@ -420,7 +420,10 @@ pub trait Storage: Send {
     fn finish_attachment_send(&mut self, id: OutboxId) -> Result<bool, StorageError>;
 
     /// Metadata probes must not transfer attachment or message bytes.
-    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError>;
+    fn part_len(&self, message: MessageId, part: &PartId) -> Result<Option<u64>, StorageError>;
+    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
+        Ok(self.part_len(message, part)?.is_some())
+    }
     fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError>;
 
     /// Up to `limit` messages of `account` with id greater than `after`,

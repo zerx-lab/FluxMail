@@ -189,6 +189,9 @@ impl Engine {
             } => self
                 .refresh_attachment_index(account, before, limit, cached_only)
                 .map(Response::RefreshAttachmentIndex),
+            Query::CompareAttachments { files } => self
+                .compare_attachments(files)
+                .map(Response::CompareAttachments),
             Query::AttachmentResults {
                 filter,
                 offset,

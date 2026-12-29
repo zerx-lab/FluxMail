@@ -2118,10 +2118,10 @@ impl Storage for MemoryStorage {
         Ok(changed)
     }
 
-    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
+    fn part_len(&self, message: MessageId, part: &PartId) -> Result<Option<u64>, StorageError> {
         Ok(locked(&self.0)
             .location(message)
-            .is_some_and(|(m, _)| m.cached_len(part).is_some()))
+            .and_then(|(m, _)| m.cached_len(part)))
     }
 
     fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError> {

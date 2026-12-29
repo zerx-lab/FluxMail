@@ -14,6 +14,7 @@ use super::Engine;
 use crate::driver::{Reply, Request, StructureOf, Structures, imap::structure};
 use crate::{AttachmentListing, Error, MessageLocation, ops, parse};
 
+mod compare;
 mod leases;
 pub(super) use leases::Leases;
 

@@ -38,6 +38,17 @@ pub struct AttachmentRef {
     pub part: PartId,
 }
 
+/// A comparison is a bounded, local operation. No file content or hashes
+/// are returned. The first item of a group is first in the requested order.
+pub const MAX_COMPARE_FILES: usize = 128;
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentComparison {
+    /// Only groups containing at least two byte-for-byte identical files.
+    pub identical: Vec<Vec<AttachmentRef>>,
+    /// Remote, stale or over the local read budget. Never assume these match.
+    pub unverified: Vec<AttachmentRef>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentCategory {

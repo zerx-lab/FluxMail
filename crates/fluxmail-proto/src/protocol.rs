@@ -72,6 +72,10 @@ pub enum Query {
         offset: u32,
         limit: u32,
     },
+    /// Compare selected catalog entries using local bytes only.
+    CompareAttachments {
+        files: Vec<crate::AttachmentRef>,
+    },
     /// Up to `limit` messages of `scope`, newest first, older than `before`
     /// when given (the last message of the previous page).
     Messages {
@@ -674,6 +678,7 @@ pub enum Response {
     Messages(Vec<MessageSummary>),
     RefreshAttachmentIndex(crate::AttachmentProgress),
     AttachmentResults(crate::AttachmentResults),
+    CompareAttachments(crate::AttachmentComparison),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
     ThreadPage(crate::CorrespondencePage),

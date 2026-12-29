@@ -65,17 +65,16 @@ pub(crate) fn body_len(
     )
 }
 
-pub(crate) fn part_cached(
+pub(crate) fn part_len(
     db: &impl ConnectionTrait,
     message: MessageId,
     part: PartId,
-) -> Result<bool, StorageError> {
-    Ok(number(
+) -> Result<Option<u64>, StorageError> {
+    number(
         db,
-        "SELECT 1 AS n FROM message_parts WHERE message_id = ? AND part = ?",
+        "SELECT length(data) AS n FROM message_parts WHERE message_id = ? AND part = ?",
         vec![message.get().into(), part.0.into()],
-    )?
-    .is_some())
+    )
 }
 
 pub(crate) fn pending(

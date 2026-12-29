@@ -579,10 +579,10 @@ impl Storage for SqliteStorage {
             .run(move |db| attachment_usage::finish_send(db, id))
     }
 
-    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
+    fn part_len(&self, message: MessageId, part: &PartId) -> Result<Option<u64>, StorageError> {
         let part = part.clone();
         self.worker
-            .run(move |db| attachment_index::part_cached(db, message, part))
+            .run(move |db| attachment_index::part_len(db, message, part))
     }
 
     fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError> {

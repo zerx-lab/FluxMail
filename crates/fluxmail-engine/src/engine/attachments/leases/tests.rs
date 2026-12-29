@@ -311,3 +311,31 @@ fn cancellation_wins_before_commit_and_replays_never_change_pins() {
     );
     assert!(recent(&rig).groups.first().unwrap().retained.is_empty());
 }
+
+#[test]
+fn comparing_files_skips_unknown_sources_and_does_not_record_use() {
+    let (rig, source) = reader(1024);
+    let mut wrong = source.clone();
+    wrong.generation = wrong.generation.wrapping_add(1);
+    let mut absent = source.clone();
+    absent.message = fluxmail_proto::MessageId::new(444);
+    let Response::CompareAttachments(report) = rig
+        .engine
+        .query(Query::CompareAttachments {
+            files: vec![wrong.clone(), absent.clone(), wrong.clone()],
+        })
+        .unwrap()
+    else {
+        panic!("comparison expected");
+    };
+    assert_eq!(report.unverified, vec![wrong, absent]);
+    assert!(report.identical.is_empty());
+    assert!(recent(&rig).groups.is_empty());
+    assert!(
+        rig.engine
+            .query(Query::CompareAttachments {
+                files: vec![source; fluxmail_proto::MAX_COMPARE_FILES + 1]
+            })
+            .is_err()
+    );
+}
