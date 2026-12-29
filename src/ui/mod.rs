@@ -180,8 +180,9 @@ pub(crate) use page::{column, page, page_title, reading_column, section, task_co
 pub(crate) use palette::{PaletteItem, palette};
 pub(crate) use pane::{
     PaneSurface, count_badge, disclosure_chevron, foot_bar, list_end, list_tools, nav_columns,
-    pane, row_menu_space, sheet, sidebar_group, sidebar_heading, sidebar_nested, sidebar_path_row,
-    sidebar_places, sidebar_row, sidebar_row_with_leading, sidebar_row_with_menu, unread_value,
+    pane, paper_places, row_menu_space, sheet, sidebar_group, sidebar_heading, sidebar_nested,
+    sidebar_path_row, sidebar_places, sidebar_row, sidebar_row_with_leading, sidebar_row_with_menu,
+    unread_value,
 };
 pub(crate) use pane_grid::{Edge, Node, PaneKey, PaneRect, Zone, pane_grid, zone_at};
 pub(crate) use progress::{busy_edge, progress_bar};

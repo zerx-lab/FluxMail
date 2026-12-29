@@ -19,8 +19,8 @@ use super::{
     pane::{count_badge, selection_stop, shares_selection, sidebar_layout, unread_value},
     theme::primary_hover,
     tokens::{
-        GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop,
-        touch_slop_across,
+        GROUP_INSET, HAIRLINE, RING_WIDTH, TAB_BAND_HEIGHT, control_height, small_radius,
+        touch_slop, touch_slop_across,
     },
 };
 use crate::i18n::tr;
@@ -183,7 +183,7 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                     .flex_shrink(1.0)
                     .gap_2()
                     .px_1()
-                    .min_h(px(44.0))
+                    .min_h(TAB_BAND_HEIGHT)
                     .hover(|s| s.bg(move || theme().foreground.opacity(0.035)))
                     .active(|s| s.bg(move || theme().foreground.opacity(0.07))),
             };

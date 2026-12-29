@@ -1,15 +1,18 @@
 //! Desktop mailbox inspector and account-scoped recovery controls.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use fluxmail_proto::{AccountId, Auth, SyncState};
-use nsh_base::{text_view, theme};
-use nsh_core::prelude::*;
+use nsh_base::{ButtonElement, button, text_view, theme};
+use nsh_core::{AccessibilityValue, prelude::*};
 
 use super::{
-    ButtonSize, Icon, IconSize, Setting, Variant, app_mark, icon, page_title, provider_badge,
-    setting, sized_icon_label_button,
-    tokens::{ENVELOPE_AVATAR_SIZE, GUTTER, HAIRLINE},
+    ButtonSize, Icon, Setting, Variant, app_mark,
+    motion::settle,
+    pane::{selection_stop, sidebar_layout},
+    provider_badge, setting, sized_icon_label_button,
+    tokens::{ENVELOPE_AVATAR_SIZE, GUTTER, HAIRLINE, RING_WIDTH, TAB_BAND_HEIGHT},
+    tooltip::tip,
 };
 use crate::{
     i18n::tr,
@@ -17,9 +20,11 @@ use crate::{
 };
 
 /// The accounts beside the one that shows, on the page's own sheet: a
-/// column under the page's title, a hairline, and the `detail`.
+/// column under a band with the title and `add`, a hairline, and the
+/// `detail`. The band is as tall as the detail's tabs, so one line runs
+/// under both.
 pub(crate) fn inspector(
-    sidebar: impl IntoElement,
+    accounts: impl IntoElement,
     add: impl IntoElement,
     detail: impl IntoElement,
 ) -> impl IntoElement {
@@ -31,26 +36,105 @@ pub(crate) fn inspector(
             view()
                 .w(relative(0.32))
                 .min_w(px(184.0))
-                .max_w(px(264.0))
-                .bg(move || theme().sidebar)
+                .max_w(px(288.0))
                 .border_r(HAIRLINE)
                 .border_color(move || theme().border)
                 .child(
                     view()
-                        .px(GUTTER)
-                        .pt(px(GUTTER.0 + PAGE_TITLE_DROP.0))
-                        .pb_2()
-                        .child(page_title(tr("accounts.list.title"))),
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_h(px(TAB_BAND_HEIGHT.0 + HAIRLINE.0))
+                        .ps(GUTTER)
+                        .pe_2()
+                        .border_b(HAIRLINE)
+                        .border_color(move || theme().border)
+                        .child(
+                            text(tr("accounts.list.title"))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(add),
                 )
                 .child(
                     scroll()
                         .flex_1()
                         .test_id("settings-accounts")
-                        .child(sidebar),
-                )
-                .child(view().flex_row().p_2().child(add)),
+                        .child(accounts),
+                ),
         )
         .child(view().flex_1().min_w(px(0.0)).child(detail))
+}
+
+/// The mark at the start of an [`account_row`].
+pub(crate) const ACCOUNT_ROW_MARK: Points = px(28.0);
+
+/// An account in the [`inspector`]'s list, made in `ui::paper_places`: its
+/// `mark`, its `name`, and a quiet line `about` it, in the color of errors
+/// while `failed` holds. Screen readers hear the line as the row's value.
+pub(crate) fn account_row(
+    mark: impl IntoElement,
+    name: impl Fn() -> String + Copy + 'static,
+    about: impl Fn() -> String + Copy + 'static,
+    failed: impl Fn() -> bool + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let row = sidebar_layout(button()).py_2().selected(selected);
+    let row = match selection_stop(selected) {
+        Some(element) => row.element_ref(&element),
+        None => row,
+    };
+    let row = row
+        .hover(move |s| {
+            s.bg(move || {
+                // The selection is behind the row: a wash dims it.
+                if selected() {
+                    AdaptiveColor::TRANSPARENT
+                } else {
+                    theme().foreground.opacity(0.045)
+                }
+            })
+        })
+        .active(|s| s.bg(move || theme().foreground.opacity(0.08)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .accessibility_value(move || {
+            Some(AccessibilityValue {
+                text: Some(Arc::from(about())),
+                ..AccessibilityValue::default()
+            })
+        })
+        .tooltip(tip(name, Placement::Right));
+    settle(row, reduce_motion()).child(mark).child(
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap_0p5()
+            .child(
+                text(name)
+                    .truncate()
+                    .text_sm()
+                    .text_color(move || theme().foreground),
+            )
+            .child(text(about).truncate().text_xs().text_color(move || {
+                if failed() {
+                    theme().destructive
+                } else {
+                    theme().muted_foreground
+                }
+            })),
+    )
+}
+
+/// The hairline that sets another kind of account apart in the list, on the
+/// rows' content edges.
+pub(crate) fn account_divider() -> View {
+    view().h(HAIRLINE).mx_2().my_1().bg(move || theme().border)
 }
 
 /// An account's head on its pane: its mark, its name with the color `mark`
@@ -200,10 +284,6 @@ pub(crate) fn status(
             theme().card_foreground
         }
     })
-}
-
-pub(crate) fn error_mark() -> impl IntoElement {
-    icon(Icon::CircleAlert, IconSize::Md).text_color(move || theme().destructive)
 }
 
 /// The key of the action that gives an account with `auth` a new password or

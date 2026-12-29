@@ -11,7 +11,7 @@ use std::{rc::Rc, sync::Arc};
 use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
 use nsh_core::{
     AccessibilityValue, EllipsizeMode,
-    element::{NavPage, os},
+    element::{NavPage, StyleRefinement, os},
     platform::Os,
     prelude::*,
 };
@@ -512,6 +512,22 @@ struct SidebarIndent(Points);
 /// fill lies behind all rows that `rows` puts in the column, tabs and
 /// buttons of every group alike, and slides to the place that shows.
 pub(crate) fn sidebar_places(rows: impl Fn(View) -> View + 'static) -> impl IntoElement {
+    places(glass::selection(), rows)
+}
+
+/// [`sidebar_places`] for a list on the content's paper, whose fill is the
+/// selection of the other lists there.
+pub(crate) fn paper_places(rows: impl Fn(View) -> View + 'static) -> impl IntoElement {
+    places(
+        |style| style.bg(move || theme().primary.opacity(0.10)),
+        rows,
+    )
+}
+
+fn places(
+    look: impl Fn(StyleRefinement) -> StyleRefinement + Copy + 'static,
+    rows: impl Fn(View) -> View + 'static,
+) -> impl IntoElement {
     // Its own owner: rows beside the column (in a dialog) are not its places.
     when(
         || true,
@@ -524,7 +540,7 @@ pub(crate) fn sidebar_places(rows: impl Fn(View) -> View + 'static) -> impl Into
                 .left(move || px(SIDEBAR_GUTTER.0 + glide.place().unwrap_or_default().0))
                 .right(SIDEBAR_GUTTER)
                 .rounded(move || theme().radius)
-                .style_when(move || glide.place().is_some(), glass::selection());
+                .style_when(move || glide.place().is_some(), look);
             rows(view().px(SIDEBAR_GUTTER).child(fill))
         },
     )

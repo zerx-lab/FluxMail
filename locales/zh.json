@@ -37,6 +37,7 @@
   "settings.about": "关于",
   "settings.cloud": "FluxMail 账号",
   "cloud.about": "登录后可在多台设备间同步邮箱配置。",
+  "cloud.list.about": "在多台设备间同步配置",
   "cloud.sign_in.about": "这是 FluxMail 的账号，与你的邮箱无关。请勿填写邮箱密码。",
   "cloud.register.about": "请设置至少 10 个字符的新密码，不要使用邮箱密码。",
   "cloud.to_register": "没有账号？注册",

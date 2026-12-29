@@ -107,6 +107,9 @@ pub(crate) fn sidebar_row_height() -> Points {
     }
 }
 
+/// The height of a band of underlined tabs, without the hairline under it.
+pub(crate) const TAB_BAND_HEIGHT: Points = px(44.0);
+
 /// The desktop mailbox row's least height: compact sender and date, subject,
 /// and one line of excerpt. The virtual list reserves this height before it
 /// measures a row.

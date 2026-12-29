@@ -39,7 +39,7 @@ use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{AddStep, Nav, SettingsSection, ensure_nav},
-    store::{Cloud, Load, Store, describe, use_preferences, use_store},
+    store::{Cloud, CloudStanding, Load, Store, describe, use_preferences, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -172,17 +172,15 @@ fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl Into
     sync_interval_menu(store, account, trigger)
 }
 
-/// The mark at the start of a row of the desktop inspector.
-const ACCOUNT_MARK: Points = px(18.0);
-
 fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let accounts = computed(move || store.accounts());
     let selected = computed(move || accounts.with(|items| nav.shown_settings_account(items)));
     let signatures = signal(false);
-    let has_fluxmail = use_context::<Cloud>().is_some();
+    let cloud = use_context::<Cloud>();
+    let has_fluxmail = cloud.is_some();
     let on_fluxmail =
         computed(move || has_fluxmail && nav.settings_section() == SettingsSection::Cloud);
-    let sidebar = ui::sidebar_places(move |places| {
+    let list = ui::paper_places(move |places| {
         places
             .pt_2()
             .pb_2()
@@ -193,22 +191,13 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
                 move |account, _| {
                     let id = account.with_untracked(|a| a.id);
                     let address = move || account.with(|a| a.address.to_string());
-                    let failed = move || {
-                        matches!(
-                            store.account_sync(id).map(|s| s.state),
-                            Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited
-                        )
-                    };
-                    ui::sidebar_row_with_leading(
-                        ui::provider_badge(address, ACCOUNT_MARK),
+                    ui::accounts::account_row(
+                        ui::provider_badge(address, ui::accounts::ACCOUNT_ROW_MARK),
                         address,
+                        move || account.with(|a| sync_status(store, a)),
+                        move || account.with(|a| sync_failed(store, a)),
                         move || !on_fluxmail.get() && selected.get() == Some(id),
                     )
-                    .accessibility_label(move || Some(address().into()))
-                    .accessibility_hint(move || {
-                        failed().then(|| nsh_core::t!("accounts.sync.failed").into())
-                    })
-                    .child(when(failed, ui::accounts::error_mark))
                     .on_press(move || {
                         batch(|| {
                             nav.select_settings_account(Some(id));
@@ -217,17 +206,21 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
                     })
                 },
             ))
-            .child(has_fluxmail.then(|| {
+            .child(cloud.map(|cloud| {
                 view()
-                    .gap_1()
                     .child(when(
                         move || accounts.with(|items| !items.is_empty()),
-                        ui::row_divider,
+                        ui::accounts::account_divider,
                     ))
                     .child(
-                        ui::sidebar_row_with_leading(
-                            ui::app_mark(ACCOUNT_MARK),
+                        ui::accounts::account_row(
+                            ui::app_mark(ui::accounts::ACCOUNT_ROW_MARK),
                             tr("settings.cloud"),
+                            move || match cloud.standing() {
+                                CloudStanding::SignedIn(account) => account.email,
+                                _ => nsh_core::t!("cloud.list.about"),
+                            },
+                            || false,
                             move || on_fluxmail.get(),
                         )
                         .on_press(move || nav.select_settings_section(SettingsSection::Cloud)),
@@ -247,8 +240,8 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
         .otherwise(move || account_details(store, selected, signatures)),
     );
     ui::accounts::inspector(
-        sidebar,
-        ui::icon_label_button(Variant::Ghost, Icon::Plus, tr("accounts.add"))
+        list,
+        ui::header_button(Icon::Plus, "accounts.add", || false)
             .on_press(move || nav.open_add_account(AddStep::Choose)),
         details,
     )

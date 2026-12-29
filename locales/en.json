@@ -37,6 +37,7 @@
   "settings.about": "About",
   "settings.cloud": "FluxMail account",
   "cloud.about": "Sign in to sync mail settings between your devices.",
+  "cloud.list.about": "Sync settings across devices",
   "cloud.sign_in.about": "This is an account with FluxMail, not your mailbox. Don’t enter your mail password.",
   "cloud.register.about": "Choose a new password of at least 10 characters. Don’t use your mail password.",
   "cloud.to_register": "New here? Create account",
