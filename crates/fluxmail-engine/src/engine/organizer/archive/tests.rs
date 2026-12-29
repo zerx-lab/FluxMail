@@ -80,6 +80,137 @@ fn export() -> RecordArchive {
 }
 
 #[test]
+fn an_unrecorded_lookalike_in_the_same_source_folder_blocks_an_unsafe_export() {
+    let fx = Fixture::new();
+    let who = fx.account(ADDRESS).id;
+    let other = fx.account("other@example.org").id;
+    let mut db = fx.storage.clone();
+    let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let elsewhere = db.seed_mailbox(other, "INBOX", MailboxRole::Inbox, 1);
+    let original = issue(&fx, inbox, 1, "shared@vendor", 100);
+    issue(&fx, inbox, 2, "shared@vendor", 100);
+    let unique = issue(&fx, inbox, 3, "shared@vendor", 200);
+    issue(&fx, elsewhere, 1, "shared@vendor", 200);
+    let mut sensitive = record(1300);
+    sensitive.task.as_mut().unwrap().note = "Do not attach to the other message".into();
+    db.set_message_record(original, &sensitive).unwrap();
+    db.set_message_record(unique, &record(2000)).unwrap();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let file = engine.record_archive(who).unwrap();
+    assert_eq!((file.written, file.skipped), (1, 1));
+    assert!(
+        !std::str::from_utf8(&file.data)
+            .unwrap()
+            .contains("Do not attach")
+    );
+    let entries = Archive::parse(&file.data).unwrap().entries;
+    let remaining = entries.first().unwrap();
+    assert_eq!(remaining.key.date, 200);
+    assert!(!remaining.require_folder);
+}
+
+#[test]
+fn separate_objects_with_the_same_headers_require_the_original_folder_on_restore() {
+    // The previous format rejects unknown fields. A stricter file must
+    // never turn into an unrestricted match on an older installation.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyEntry {
+        #[serde(rename = "key")]
+        _key: Key,
+        #[serde(rename = "folder")]
+        _folder: Vec<String>,
+        #[serde(rename = "record")]
+        _record: MessageRecord,
+    }
+    for (remote, shared) in [(true, false), (false, false), (true, true), (false, true)] {
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let who = fx.account(ADDRESS).id;
+        let mut db = fx.storage.clone();
+        let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let all = db.seed_mailbox(who, "All Mail", MailboxRole::All, 1);
+        let mut add = |folder, stable: &str| {
+            db.insert_messages(
+                folder,
+                vec![NewMessage {
+                    uid: 1,
+                    date: 100,
+                    remote_id: remote.then(|| stable.to_owned()),
+                    email_id: Some(if remote { "same-email-id" } else { stable }.to_owned()),
+                    from: Some(person(None, "vendor@example.org")),
+                    links: ThreadLinks {
+                        message_id: Some("one@vendor".into()),
+                        ..ThreadLinks::default()
+                    },
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap()
+            .added
+            .first()
+            .unwrap()
+            .id
+        };
+        let id = add(inbox, "server-object-A");
+        add(
+            all,
+            if shared {
+                "server-object-A"
+            } else {
+                "server-object-B"
+            },
+        );
+        db.set_message_record(id, &record(1300)).unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let file = engine.record_archive(who).unwrap();
+        assert_eq!((file.written, file.skipped), (1, 0));
+        let text = std::str::from_utf8(&file.data).unwrap();
+        assert!(!text.contains("server-object") && !text.contains("same-email-id"));
+        let decoded = Archive::parse(&file.data).unwrap();
+        let entry = decoded.entries.first().unwrap();
+        assert_eq!(entry.require_folder, !shared);
+        let old = serde_json::from_slice::<LegacyEntry>(&serde_json::to_vec(entry).unwrap());
+        assert_eq!(old.is_ok(), shared);
+
+        // On a new device only the other folder has synced so far.
+        let next = Fixture::new();
+        next.clock.set(1000);
+        let who = next.account(ADDRESS).id;
+        let all = next
+            .storage
+            .seed_mailbox(who, "All Mail", MailboxRole::All, 1);
+        let survivor = issue(&next, all, 1, "one@vendor", 100);
+        let reader = Engine::new(next.services(), manual_sync(50));
+        let preview = reader.record_import_preview(file.data.clone()).unwrap();
+        if shared {
+            assert_eq!(preview.additions.first().unwrap().message, survivor);
+            continue;
+        }
+        assert_eq!(preview.unmatched, 1);
+        assert!(preview.additions.is_empty());
+        reader.import_records(file.data.clone(), preview).unwrap();
+        assert_eq!(
+            reader.message_record(survivor).unwrap(),
+            MessageRecord::default()
+        );
+        assert!(next.storage.next_task_reminder().unwrap().is_none());
+        let inbox = next
+            .storage
+            .seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let original = issue(&next, inbox, 1, "one@vendor", 100);
+        let preview = reader.record_import_preview(file.data.clone()).unwrap();
+        assert_eq!(preview.additions.first().unwrap().message, original);
+        reader.import_records(file.data, preview).unwrap();
+        assert_eq!(reader.message_record(original).unwrap(), record(1300));
+        assert_eq!(
+            next.storage.next_task_reminder().unwrap(),
+            Some((original, 1300))
+        );
+    }
+}
+
+#[test]
 fn repeating_an_import_after_another_label_syncs_will_not_double_count_work() {
     for imap in [false, true] {
         let fx = Fixture::new();

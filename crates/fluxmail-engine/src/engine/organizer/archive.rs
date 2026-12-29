@@ -40,6 +40,11 @@ fn mailbox(account: &fluxmail_proto::Account) -> Option<&str> {
 struct Entry {
     key: Key,
     folder: Vec<String>,
+    /// Another source folder contained an indistinguishable message.
+    /// Older readers deny unknown fields, so they refuse this entry
+    /// instead of following it to a different surviving message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_folder: bool,
     record: MessageRecord,
 }
 
@@ -121,41 +126,58 @@ impl Engine {
         &self,
         account: AccountId,
     ) -> Result<RecordArchive, Error> {
-        let (jmap_mailbox, address, folders, sources) = {
+        let (jmap_mailbox, address, folders, sources, candidates) = {
             let storage = self.shared.lock()?;
             let who = storage
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?;
+            let folders = folders(&*storage, account)?;
+            let sources = storage.record_sources(account, None, MAX_RECORDS + 1)?;
+            if count(sources.len())? > MAX_RECORDS {
+                return Err(invalid());
+            }
+            // The sparse record list alone cannot tell whether a different
+            // message without records has the same identifying headers.
+            // Resolve those headers under the same storage guard.
+            let ids: Vec<_> = sources
+                .iter()
+                .filter(|source| folders.contains_key(&source.mailbox))
+                .filter_map(Key::of)
+                .map(|key| key.rfc_id)
+                .collect();
+            let candidates = candidate_sources(&*storage, account, &ids)?;
             (
                 mailbox(&who).map(str::to_owned),
                 who.address,
-                folders(&*storage, account)?,
-                storage.record_sources(account, None, MAX_RECORDS + 1)?,
+                folders,
+                sources,
+                candidates,
             )
         };
         let total = count(sources.len())?;
-        if total > MAX_RECORDS {
-            return Err(invalid());
-        }
+        let copies = by_key(&candidates, &folders);
         let mut entries = Vec::new();
         for source in sources {
-            if let (Some(key), Some(folder)) = (Key::of(&source), folders.get(&source.mailbox)) {
-                validate(&source.record)?;
-                entries.push(Entry {
-                    key,
-                    folder: folder.clone(),
-                    record: source.record,
-                });
+            let (Some(key), Some(folder)) = (Key::of(&source), folders.get(&source.mailbox)) else {
+                continue;
+            };
+            let Some(group) = copies.get(&key) else {
+                continue;
+            };
+            if group
+                .resolve(folder, false)
+                .is_none_or(|row| row.message != source.message)
+            {
+                continue;
             }
+            validate(&source.record)?;
+            entries.push(Entry {
+                key,
+                folder: folder.clone(),
+                require_folder: group.distinct_objects,
+                record: source.record,
+            });
         }
-        // Two messages with identical identifying metadata in the same folder
-        // cannot be restored reliably, even if only one copy survives.
-        let duplicates = duplicates(&entries);
-        let entries: Vec<_> = entries
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, entry)| (!duplicates.contains(&index)).then_some(entry))
-            .collect();
         let written = count(entries.len())?;
         let data = serde_json::to_vec(&Archive {
             fluxmail_records: FORMAT,
@@ -231,10 +253,28 @@ struct Copies<'a> {
     folders: HashMap<&'a [String], Option<&'a RecordSource>>,
     // A prior import may have matched All Mail before Inbox was synced.
     recorded: Vec<&'a RecordSource>,
+    first: Option<&'a RecordSource>,
+    distinct_objects: bool,
+}
+
+fn same_object(a: &RecordSource, b: &RecordSource) -> bool {
+    match (&a.remote_id, &b.remote_id) {
+        (Some(left), Some(right)) => !left.is_empty() && left == right,
+        (None, None) => a
+            .email_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty() && b.email_id.as_ref() == Some(id)),
+        _ => false,
+    }
 }
 
 impl<'a> Copies<'a> {
     fn add(&mut self, path: &'a [String], row: &'a RecordSource) {
+        if let Some(first) = self.first {
+            self.distinct_objects |= !same_object(first, row);
+        } else {
+            self.first = Some(row);
+        }
         if row.record.task.is_some() || row.record.expense.is_some() {
             self.recorded.push(row);
         }
@@ -253,20 +293,12 @@ impl<'a> Copies<'a> {
 
     /// Keep each existing field, including edits after the first import.
     /// Archives with separate entries per folder keep those independent.
-    fn occupied(&self, found: &RecordSource, allow_move: bool) -> (bool, bool) {
+    fn occupied(&self, found: &RecordSource, single_entry: bool) -> (bool, bool) {
         let mut task = found.record.task.is_some();
         let mut expense = found.record.expense.is_some();
-        if allow_move {
+        if single_entry {
             for row in &self.recorded {
-                let same = match (&found.remote_id, &row.remote_id) {
-                    (Some(a), Some(b)) => !a.is_empty() && a == b,
-                    (None, None) => found
-                        .email_id
-                        .as_ref()
-                        .is_some_and(|id| !id.is_empty() && row.email_id.as_ref() == Some(id)),
-                    _ => false,
-                };
-                if same {
+                if same_object(found, row) {
                     task |= row.record.task.is_some();
                     expense |= row.record.expense.is_some();
                 }
@@ -274,6 +306,34 @@ impl<'a> Copies<'a> {
         }
         (task, expense)
     }
+}
+
+fn candidate_sources(
+    storage: &dyn Storage,
+    account: AccountId,
+    ids: &[String],
+) -> Result<Vec<RecordSource>, Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidates = storage.record_sources(account, Some(ids), MAX_CANDIDATES + 1)?;
+    if count(candidates.len())? > MAX_CANDIDATES {
+        return Err(invalid());
+    }
+    Ok(candidates)
+}
+
+fn by_key<'a>(
+    candidates: &'a [RecordSource],
+    folders: &'a HashMap<MailboxId, Vec<String>>,
+) -> HashMap<Key, Copies<'a>> {
+    let mut copies = HashMap::<Key, Copies>::new();
+    for source in candidates {
+        if let (Some(key), Some(folder)) = (Key::of(source), folders.get(&source.mailbox)) {
+            copies.entry(key).or_default().add(folder, source);
+        }
+    }
+    copies
 }
 
 fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
@@ -299,16 +359,8 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     };
     let folders = folders(storage, account)?;
     let ids: Vec<_> = file.entries.iter().map(|e| e.key.rfc_id.clone()).collect();
-    let candidates = storage.record_sources(account, Some(&ids), MAX_CANDIDATES + 1)?;
-    if count(candidates.len())? > MAX_CANDIDATES {
-        return Err(invalid());
-    }
-    let mut copies = HashMap::<Key, Copies>::new();
-    for source in &candidates {
-        if let (Some(key), Some(folder)) = (Key::of(source), folders.get(&source.mailbox)) {
-            copies.entry(key).or_default().add(folder, source);
-        }
-    }
+    let candidates = candidate_sources(storage, account, &ids)?;
+    let copies = by_key(&candidates, &folders);
     let duplicates = duplicates(&file.entries);
     let mut occurrences = HashMap::new();
     for entry in &file.entries {
@@ -320,15 +372,16 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
         }
         // Follow a move only if both the file and this device contain a
         // single unambiguous copy. Otherwise require the original folder.
-        let allow_move = occurrences.get(&entry.key) == Some(&1);
+        let single_entry = occurrences.get(&entry.key) == Some(&1);
         let Some(group) = copies.get(&entry.key) else {
             continue;
         };
-        let Some(found) = group.resolve(&entry.folder, allow_move) else {
+        let Some(found) = group.resolve(&entry.folder, single_entry && !entry.require_folder)
+        else {
             continue;
         };
         preview.unmatched -= 1;
-        let (task, expense) = group.occupied(found, allow_move);
+        let (task, expense) = group.occupied(found, single_entry);
         let mut extra = entry.record.clone();
         if task && extra.task.take().is_some() {
             extra.other_tasks.clear();
