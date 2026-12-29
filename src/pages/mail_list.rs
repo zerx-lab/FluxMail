@@ -6,6 +6,8 @@ use std::{
     rc::Rc,
 };
 
+use super::search_editor::Run;
+
 mod batch;
 mod conversation;
 mod coverage;
@@ -66,10 +68,10 @@ enum Source {
     Mailbox(MessageScope),
     Archives(Rc<[ArchiveSource]>),
     Empty(AccountId),
-    Search(Rc<Search>),
+    Search(Rc<Run>),
     /// The definition is part of the cache key. Editing a smart folder in
     /// place must not leave results for a previous account under its title.
-    SmartFolder(SavedSearchId, Option<Rc<Search>>),
+    SmartFolder(SavedSearchId, Option<Rc<Run>>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -277,12 +279,24 @@ impl Missed {
 }
 
 impl Source {
-    fn query(&self) -> Option<&Search> {
+    fn run(&self) -> Option<&Run> {
         match self {
-            Self::Search(query) => Some(query),
+            Self::Search(run) => Some(run),
             Self::SmartFolder(_, query) => query.as_deref(),
             _ => None,
         }
+    }
+
+    fn query(&self) -> Option<&Search> {
+        self.run().map(|run| &run.query)
+    }
+
+    fn remote(&self) -> bool {
+        self.query().is_some_and(|query| query.remote)
+    }
+
+    fn blocked(&self, store: Store) -> Option<&'static str> {
+        self.run().and_then(|run| run.blocked(store))
     }
 
     fn includes_folder(&self, folder: &Folder) -> bool {
@@ -468,7 +482,8 @@ pub(super) struct MailList {
     source: Memo<Source>,
     sync: Memo<Report>,
     coverage: super::search_editor::Coverage,
-    search: Signal<Option<Rc<Search>>>,
+    search: Signal<Option<Rc<Run>>>,
+    blocked: Memo<Option<&'static str>>,
     filter: Signal<Filter>,
     limit: Signal<u32>,
     selection: Signal<Option<MessageId>>,
@@ -551,7 +566,7 @@ impl MailList {
         let account = computed(move || nav.mail_account(store));
         let folder_id = computed(move || nav.folder(store));
         let folder = computed(move || store.managed_folder(folder_id.get()?));
-        let search = signal(None::<Rc<Search>>);
+        let search = signal(None::<Rc<Run>>);
         let draft = signal(String::new());
         let filter = signal(Filter::All);
         let mailbox_scope = computed(move || {
@@ -565,6 +580,14 @@ impl MailList {
                 .unwrap_or(MessageScope::Role(MailboxRole::Inbox))
         });
         let prefs = use_preferences();
+        // Changes to other saved searches must not renew the provider
+        // approval for a folder already open.
+        let smart = computed(move || {
+            let Some(Mailbox::SmartFolder(id)) = nav.unified_mailbox() else {
+                return None;
+            };
+            Some((id, store.saved_search(id).map(|saved| saved.search)))
+        });
         let source = computed(move || {
             if let Some(term) = search.get() {
                 return Source::Search(term);
@@ -575,10 +598,10 @@ impl MailList {
             {
                 return Source::Empty(id);
             }
-            if let Some(Mailbox::SmartFolder(id)) = nav.unified_mailbox() {
+            if let Some((id, query)) = smart.get() {
                 return Source::SmartFolder(
                     id,
-                    store.saved_search(id).map(|saved| Rc::new(saved.search)),
+                    query.map(|query| Rc::new(Run::saved(store, query))),
                 );
             }
             let scope = mailbox_scope.get();
@@ -759,6 +782,7 @@ impl MailList {
         // The revision the latest load reads, and what asks for another load.
         let started = stored(None::<u64>);
         let again = signal(0_u64);
+        let local_refresh = stored(None::<Source>);
         let page = resource(
             move || {
                 matches!(store.load(), Load::Ready).then(|| {
@@ -768,14 +792,16 @@ impl MailList {
                 })
             },
             move |(source, revision, limit), info| async move {
+                let local = local_refresh.replace(None).as_ref() == Some(&source);
                 // Source switches always requery the first page. Pagination may
                 // take a matching, current prefix without loading it again.
                 let previous = active_page.with_untracked(|cached| {
                     cached
                         .as_ref()
                         .filter(|entry| {
-                            !info.refetching
-                                && entry.revision == revision
+                            !local
+                                && !info.refetching
+                                && (entry.revision == revision || source.remote())
                                 && entry.page.source == source
                                 && entry.page.more
                                 && u32::try_from(entry.page.rows.len())
@@ -785,7 +811,7 @@ impl MailList {
                 });
                 started.replace(Some(revision));
                 missed.replace(Some(Missed::default()));
-                let loaded = load(store, source.clone(), limit, previous.as_deref()).await;
+                let loaded = load(store, source.clone(), limit, previous.as_deref(), local).await;
                 let since = missed.replace(None).unwrap_or_default();
                 let page = match loaded {
                     Ok(page) => {
@@ -840,6 +866,12 @@ impl MailList {
         // changing would never let a long list finish. What changes during a
         // load is read by one more after it.
         effect(move || {
+            // Server hits publish their own upserts. Keep this snapshot
+            // (events still patch changed and removed rows) until another
+            // explicit submission, retry or page request.
+            if source.with(Source::remote) {
+                return;
+            }
             let newest = store.mail_revision();
             if !page.loading() && started.get().is_some_and(|read| read != newest) {
                 again.update(|turn| *turn = turn.wrapping_add(1));
@@ -869,6 +901,23 @@ impl MailList {
                         })
                     })
             })
+        });
+        let blocked = computed(move || source.with(|source| source.blocked(store)));
+        // A changed or unavailable server invalidates the displayed snapshot.
+        // Keep the replacement local even if the worker recovers before the
+        // resource actually runs. Recovery alone must not send another query.
+        effect(move || {
+            if blocked.get().is_some()
+                && !page.loading()
+                && page.with_error(|error| error.is_none())
+                && displayed.with(|page| {
+                    page.as_ref()
+                        .is_some_and(|page| page.remote != RemoteSearch::NotRequested)
+                })
+            {
+                local_refresh.replace(Some(source.get_untracked()));
+                page.refetch();
+            }
         });
         // Look up an exact jump directly by ID. Old messages can be many
         // pages away, and extending the normal page would load unrelated mail.
@@ -1007,6 +1056,7 @@ impl MailList {
                 })
             }),
             search,
+            blocked,
             filter,
             limit,
             selection,
@@ -1129,10 +1179,12 @@ impl MailList {
             // Opening a message can fetch the complete original, which
             // removes it from a "missing" search. Do not walk the whole
             // result set downloading mail just by showing the reader pane.
-            let missing = here
+            // A server search also only requested headers. Reading its
+            // first result must be a separate choice.
+            let manual = here
                 .query()
-                .is_some_and(|query| query.criteria.local_original == Some(false));
-            if missing {
+                .is_some_and(|query| query.remote || query.criteria.local_original == Some(false));
+            if manual {
                 return;
             }
             let next = trail.and_then(|trail| {
@@ -1305,21 +1357,35 @@ impl MailList {
         });
     }
 
-    fn set_search(self, term: Option<Rc<Search>>) {
+    fn set_search(self, term: Option<Rc<Run>>) {
+        let repeat = term.as_ref().is_some_and(|term| term.query.remote)
+            && self.search.get_untracked() == term;
+        if repeat && self.page.loading() {
+            return;
+        }
         batch(|| {
             self.set_selection(None);
             self.batch.clear();
             self.limit.set(PAGE_SIZE);
             self.search.set(term);
+            if repeat {
+                // Resetting the limit alone can look like pagination when
+                // the server returned fewer matches than a full page.
+                self.page.refetch();
+            }
         });
     }
 
     /// A preview refresh can start during a press. Keep paging available
     /// while the displayed prefix already covers the requested depth.
     fn can_load_more(self) -> bool {
+        if self.source.with(Source::remote) && self.page.loading() {
+            return false;
+        }
         self.with_page(|page| {
             page.is_some_and(|page| {
                 page.more
+                    && (page.remote == RemoteSearch::NotRequested || self.blocked.get().is_none())
                     && (!self.page.loading()
                         || u32::try_from(page.rows.len()) == Ok(self.limit.get()))
             })
@@ -1403,7 +1469,11 @@ async fn load(
     source: Source,
     limit: u32,
     previous: Option<&Page>,
+    local: bool,
 ) -> Result<Page, Message> {
+    let previous = previous.filter(|page| {
+        page.remote == RemoteSearch::NotRequested || source.blocked(store).is_none()
+    });
     let mut rows = previous.map_or_else(Vec::new, |page| page.rows.clone());
     let prefix = rows.len();
     let remaining = limit
@@ -1427,7 +1497,7 @@ async fn load(
                     remote,
                 });
             }
-            let Some(mut search) = source.query().cloned() else {
+            let Some(run) = source.run() else {
                 return Ok(Page {
                     source,
                     rows: Vec::new(),
@@ -1436,11 +1506,16 @@ async fn load(
                     remote,
                 });
             };
-            let cursor = if prefix == 0 {
-                None
-            } else {
-                previous.and_then(|page| page.next.clone())
-            };
+            let mut search = run.query.clone();
+            // A local fallback stays local through pagination. Retrying
+            // the whole search is the only way back to the server.
+            if local
+                || previous.is_some_and(|page| page.remote == RemoteSearch::NotRequested)
+                || source.blocked(store).is_some()
+            {
+                search.remote = false;
+            }
+            let cursor = previous.and_then(|page| page.next.clone());
             if prefix > 0 && cursor.is_none() {
                 return Ok(Page {
                     source,
@@ -1453,7 +1528,22 @@ async fn load(
             search.limit = need;
             search.cursor = cursor;
             let next = loop {
-                let result = store.search_page(search.clone()).await?;
+                let response = run.page(store, search.clone()).await;
+                // Settings can change while the server is answering. Do
+                // not mix a previous provider's page with the new mailbox.
+                let declined = previous.is_some()
+                    && response
+                        .as_ref()
+                        .is_ok_and(|page| page.remote == RemoteSearch::NotRequested);
+                if search.remote && (source.blocked(store).is_some() || declined) {
+                    search.remote = false;
+                    search.limit = u32::try_from(limit).unwrap_or(u32::MAX);
+                    search.cursor = None;
+                    rows.clear();
+                    remote = RemoteSearch::NotRequested;
+                    continue;
+                }
+                let result = response?;
                 // An unavailable server on any page leaves a gap until
                 // the whole displayed prefix is read again.
                 if !matches!(remote, RemoteSearch::Failed(_)) {
@@ -1464,7 +1554,7 @@ async fn load(
                 }
                 rows.extend(result.messages.into_iter().map(Rc::new));
                 let next = result.next;
-                if rows.len() >= limit || next.is_none() {
+                if search.remote || rows.len() >= limit || next.is_none() {
                     break next;
                 }
                 let remaining = u32::try_from(limit.saturating_sub(rows.len())).unwrap_or(u32::MAX);
@@ -1576,13 +1666,19 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     let current_query = move || {
         let term = draft.get_untracked();
         let search = list.search.get_untracked();
-        let mut query = search.as_deref().cloned().unwrap_or_else(|| Search {
-            scope: default_account().map_or(SearchScope::All, SearchScope::Account),
-            criteria: SearchCriteria::default(),
-            remote: false,
-            limit: PAGE_SIZE,
-            cursor: None,
-        });
+        let mut query = search
+            .as_deref()
+            .map(|run| run.query.clone())
+            .unwrap_or_else(|| Search {
+                scope: default_account().map_or(SearchScope::All, SearchScope::Account),
+                criteria: SearchCriteria::default(),
+                remote: false,
+                limit: PAGE_SIZE,
+                cursor: None,
+            });
+        // The ordinary search field and each new dialog start on device,
+        // even if the last submitted criteria included a server.
+        query.remote = false;
         let term = term.trim();
         query.criteria.text = (!term.is_empty()).then(|| term.to_owned());
         query
@@ -1591,7 +1687,9 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         let query = current_query();
         batch(|| {
             nav.clear_pending_message();
-            list.set_search((query.criteria != SearchCriteria::default()).then(|| Rc::new(query)));
+            list.set_search(
+                (query.criteria != SearchCriteria::default()).then(|| Rc::new(Run::local(query))),
+            );
         });
     };
     let editing_search = signal(false);
@@ -1600,11 +1698,11 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         editing_search.get().then(|| {
             untracked(|| {
                 use super::search_editor::{self, Editor};
-                let apply = Rc::new(move |query: Search| {
+                let apply = Rc::new(move |run: Run| {
                     nav.clear_pending_message();
-                    draft.set(query.criteria.text.clone().unwrap_or_default());
+                    draft.set(run.query.criteria.text.clone().unwrap_or_default());
                     list.filter.set(Filter::All);
-                    list.set_search(Some(Rc::new(query)));
+                    list.set_search(Some(Rc::new(run)));
                 });
                 let mode = Editor::Find {
                     initial: Rc::new(current_query()),
@@ -1926,7 +2024,11 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 .child(when(
                     move || {
                         list.search.with(|query| {
-                            query.as_deref().is_some_and(|query| {
+                            query.as_deref().is_some_and(|run| {
+                                let query = &run.query;
+                                if query.remote {
+                                    return false;
+                                }
                                 let mut criteria = query.criteria.clone();
                                 criteria.text = None;
                                 criteria != SearchCriteria::default()
@@ -2018,7 +2120,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 move || {
                     // Reaching the end loads more by itself where nothing
                     // is filtered out; a phone has no room to say so.
-                    (!phone || list.filter.get() != Filter::All)
+                    (!phone || list.filter.get() != Filter::All || list.source.with(Source::remote))
                         && list.grouped.with(Option::is_none)
                         && list.with_page(|page| page.is_some_and(|page| page.more))
                 },
@@ -2560,7 +2662,7 @@ fn row_data(
     let show_account = list.account.get().is_none()
         || list
             .source
-            .with(|source| matches!(source, Source::Search(query) if !matches!(query.scope, SearchScope::Account(id) if Some(id) == list.account.get())));
+            .with(|source| matches!(source, Source::Search(run) if !matches!(run.query.scope, SearchScope::Account(id) if Some(id) == list.account.get())));
     let sent = if searching {
         store
             .mailboxes()
@@ -3029,7 +3131,8 @@ fn rows(
     // which would spring it back from rows that are still coming.
     .load_more_threshold(3.0)
     .on_load_more(move || {
-        if list.filter.get_untracked() == Filter::All {
+        if list.filter.get_untracked() == Filter::All && !list.source.with_untracked(Source::remote)
+        {
             list.load_more();
         }
     })

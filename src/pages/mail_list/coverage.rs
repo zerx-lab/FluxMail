@@ -45,12 +45,25 @@ pub(super) fn subtitle(store: Store, list: MailList) -> String {
     let Some(name) = scope_name(store, scope) else {
         return nsh_core::t!("search.coverage.unavailable");
     };
-    // A server search with a local-only criterion can in fact be local.
-    if requested
-        && list.with_page(|page| page.is_none_or(|page| page.remote != RemoteSearch::NotRequested))
-    {
-        nsh_core::t!("search.coverage.remote_scope", scope = name)
-    } else if scope == SearchScope::All {
+    // A shared Graph mailbox can differ from the local account address.
+    // Keep the disclosure and the server result tied to the same mailbox.
+    if requested && list.blocked.get().is_none() {
+        let server = list.source.with(|source| {
+            source
+                .run()
+                .and_then(|run| run.server_address())
+                .map(str::to_owned)
+        });
+        let destination = server.as_deref().unwrap_or(&name);
+        if list.with_page(|page| page.is_none()) {
+            return nsh_core::t!("search.server.pending", scope = destination);
+        }
+        if list.with_page(|page| page.is_some_and(|page| page.remote != RemoteSearch::NotRequested))
+        {
+            return nsh_core::t!("search.coverage.remote_scope", scope = destination);
+        }
+    }
+    if scope == SearchScope::All {
         nsh_core::t!("mail.search_scope")
     } else {
         nsh_core::t!("mail.search_account_scope", address = name)
@@ -108,16 +121,37 @@ pub(super) fn notice(list: MailList) -> impl IntoElement {
         if list.page.with_error(|error| error.is_some()) {
             return None;
         }
-        if partial(list) {
-            return Some((nsh_core::t!("search.coverage.partial"), true));
+        if list.source.with(Source::remote) {
+            if let Some(reason) = list.blocked.get() {
+                return Some((nsh_core::t!(reason), None));
+            }
+            return list.with_page(|page| {
+                Some(match &page?.remote {
+                    RemoteSearch::Failed(_) => (
+                        nsh_core::t!("search.coverage.partial"),
+                        Some("common.retry"),
+                    ),
+                    RemoteSearch::NotRequested => {
+                        (nsh_core::t!("search.server.local"), Some("common.retry"))
+                    }
+                    RemoteSearch::Complete => (
+                        nsh_core::t!("search.server.snapshot"),
+                        Some("search.server.repeat"),
+                    ),
+                })
+            });
         }
-        gaps(list).map(|line| (line, false))
+        gaps(list).map(|line| (line, None))
     });
     dynamic(move || {
         let (line, retry) = problem.get()?;
         Some(
             view()
-                .test_id("search-limits")
+                .test_id(if retry == Some("search.server.repeat") {
+                    "server-snapshot"
+                } else {
+                    "search-limits"
+                })
                 .flex_row()
                 .items_center()
                 .gap_2()
@@ -129,11 +163,14 @@ pub(super) fn notice(list: MailList) -> impl IntoElement {
                         .flex_1()
                         .child(ui::note(move || line.clone())),
                 )
-                .child(retry.then(|| {
-                    ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("common.retry"))
+                .child(retry.map(|label| {
+                    ui::sized_button(Variant::Outline, ButtonSize::Sm, tr(label))
                         .disabled(move || list.page.loading())
                         .on_press(move || {
-                            if !list.page.loading() && partial(list) {
+                            if !list.page.loading()
+                                && list.source.with_untracked(Source::remote)
+                                && list.blocked.get_untracked().is_none()
+                            {
                                 list.page.refetch();
                             }
                         })

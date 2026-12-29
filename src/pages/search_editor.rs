@@ -1,12 +1,14 @@
 //! The same local criteria can be run immediately or saved as a smart folder.
 
 mod dates;
+mod server;
 
 use dates::DateFilter;
 use fluxmail_proto::{
     AccountId, LocalMailCoverage, SavedSearchId, Search, SearchCriteria, SearchScope,
 };
 use nsh_core::prelude::*;
+pub(super) use server::Run;
 use std::{collections::HashMap, rc::Rc};
 
 use crate::{
@@ -20,7 +22,7 @@ pub(super) enum Editor {
     Edit(SavedSearchId),
     Find {
         initial: Rc<Search>,
-        apply: Rc<dyn Fn(Search)>,
+        apply: Rc<dyn Fn(Run)>,
     },
 }
 
@@ -129,6 +131,34 @@ pub(super) fn dialog(
         SearchScope::Mailbox(id) => store.folder_account(id).is_some(),
         SearchScope::All | SearchScope::Role(_) => true,
     });
+    let server = server::Choice::new(
+        store,
+        move || account.get().scope(initial_scope),
+        move || {
+            !finding
+                || SearchCriteria {
+                    tag: tag.get(),
+                    local_original: original.get(),
+                    attachment_name: Some(filename.get()),
+                    attachment_type: Some(media.get()),
+                    ..Default::default()
+                }
+                .local_only()
+        },
+    );
+    // A remote smart folder from a backup keeps its explicit setting,
+    // but editing its scope never transfers that permission.
+    let was_remote = current.as_ref().is_some_and(|saved| saved.search.remote);
+    let keep_remote = signal(was_remote);
+    let select_account = move |next| {
+        if account.get_untracked() != next {
+            batch(|| {
+                server.reset();
+                keep_remote.set(false);
+                account.set(next);
+            });
+        }
+    };
     let busy = signal(false);
     let issue = signal(None::<Message>);
     let owner = Owner::current();
@@ -202,16 +232,26 @@ pub(super) fn dialog(
         let search = Search {
             scope,
             criteria,
-            remote: base.as_ref().is_some_and(|search| search.remote),
+            remote: keep_remote.get_untracked() && scope == initial_scope,
             limit: base.as_ref().map_or(50, |search| search.limit),
             cursor: None,
         };
-        let apply = apply.clone();
+        let apply = if let Some(apply) = &apply {
+            match server.prepare(search.clone()) {
+                Ok(run) => Some((Rc::clone(apply), run)),
+                Err(reason) => {
+                    issue.set(Some(Message::Label(reason)));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         if trimmed.is_empty()
-            && let Some(apply) = apply
+            && let Some((apply, run)) = apply
         {
             batch(|| {
-                apply(search);
+                apply(run);
                 dismiss();
             });
             return;
@@ -222,16 +262,16 @@ pub(super) fn dialog(
         });
         store.run_operation(async move {
             let result = match editing {
-                Some(id) => store.update_saved_search(id, trimmed, search.clone()).await,
-                None => store.add_saved_search(trimmed, search.clone()).await,
+                Some(id) => store.update_saved_search(id, trimmed, search).await,
+                None => store.add_saved_search(trimmed, search).await,
             };
             if owner.is_live() {
                 batch(|| {
                     busy.try_set(false);
                     match result {
                         Ok(()) => {
-                            if let Some(apply) = apply {
-                                apply(search);
+                            if let Some((apply, run)) = apply {
+                                apply(run);
                             }
                             dismiss();
                         }
@@ -312,7 +352,7 @@ pub(super) fn dialog(
             ui::check_menu_item(
                 tr("mail.all_accounts"),
                 move || account.get() == AccountScope::All,
-                move || account.set(AccountScope::All),
+                move || select_account(AccountScope::All),
             )
             .disabled(busy),
         )
@@ -320,7 +360,7 @@ pub(super) fn dialog(
             ui::check_menu_item(
                 move || label.clone(),
                 move || account.get() == AccountScope::Account(id),
-                move || account.set(AccountScope::Account(id)),
+                move || select_account(AccountScope::Account(id)),
             )
             .disabled(busy)
         }))
@@ -351,7 +391,15 @@ pub(super) fn dialog(
                                 .on_edit(move || issue.set(None))
                                 .on_submit(submit_field)
                         }))
-                        .child(finding.then(|| ui::caption(tr("mail.advanced.local"))))
+                        .child(finding.then(|| {
+                            ui::caption(move || {
+                                if server.checked() {
+                                    nsh_core::t!("search.server.once")
+                                } else {
+                                    nsh_core::t!("mail.advanced.local")
+                                }
+                            })
+                        }))
                         .child({
                             let field = ui::text_field("mail.smart.text", text)
                                 .optional()
@@ -399,6 +447,16 @@ pub(super) fn dialog(
                                 .gap_1p5()
                                 .child(ui::caption(tr("mail.smart.account")))
                                 .child(account_menu)
+                                .child(finding.then(|| server.control(busy)))
+                                .child(was_remote.then(|| {
+                                    ui::note(move || {
+                                        if keep_remote.get() {
+                                            nsh_core::t!("search.server.saved_remote")
+                                        } else {
+                                            nsh_core::t!("search.server.saved_local")
+                                        }
+                                    })
+                                }))
                                 .child(ui::note(move || {
                                     if available.get() {
                                         counts.text()
@@ -464,7 +522,11 @@ pub(super) fn dialog(
                                 .optional()
                                 .disabled(disabled_busy)
                                 .on_edit(move || issue.set(None))
-                        })),
+                        }))
+                        .child(when(
+                            move || server.checked() && name.with(|name| !name.trim().is_empty()),
+                            || ui::note(tr("search.server.saved_local")),
+                        )),
                 ),
         )
         .child(dynamic(move || {
@@ -489,7 +551,14 @@ pub(super) fn dialog(
                 )
                 .child(
                     ui::button(Variant::Primary, move || {
-                        if finding && name.with(|value| !value.trim().is_empty()) {
+                        let save = finding && name.with(|value| !value.trim().is_empty());
+                        if server.checked() {
+                            if save {
+                                nsh_core::t!("search.server.save")
+                            } else {
+                                nsh_core::t!("search.server.run")
+                            }
+                        } else if save {
                             nsh_core::t!("mail.advanced.save_and_search")
                         } else {
                             nsh_core::t!(action)

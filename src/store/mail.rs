@@ -5,9 +5,10 @@ use std::{collections::HashSet, rc::Rc, time::Duration};
 use async_channel::Receiver;
 use fluxmail_proto::{
     AccountId, AccountSync, Command, Correspondence, CorrespondencePage, CorrespondenceStats,
-    Event, FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageMove, MessageScope,
-    MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchResult,
-    SyncState, TranslationRequest, TranslationResult, UndoOutcome, UndoneMove,
+    EmailAddress, Event, FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageMove,
+    MessageScope, MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search,
+    SearchResult, ServerSettings, SyncState, TranslationRequest, TranslationResult, UndoOutcome,
+    UndoneMove,
 };
 use nsh_core::prelude::timer;
 
@@ -107,6 +108,28 @@ impl Store {
             .map_err(mail_failure)?
         {
             Response::Search(result) => Ok(result),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Query only the provider approved for this run. The worker validates
+    /// this original target even if settings change while the page waits.
+    pub(crate) async fn search_checked(
+        self,
+        search: Search,
+        address: EmailAddress,
+        settings: ServerSettings,
+    ) -> Result<SearchResult, Message> {
+        match self
+            .request(Query::SearchChecked {
+                search,
+                address,
+                settings,
+            })
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::SearchChecked(result) => Ok(result),
             _ => Err(Message::MailOperation),
         }
     }

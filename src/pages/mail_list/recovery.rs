@@ -47,13 +47,8 @@ pub(super) struct Report {
 impl Report {
     pub(super) fn read(store: Store, source: &Source, selected: Option<AccountId>) -> Self {
         let scope = match source {
-            Source::Search(query) => query.scope,
-            Source::SmartFolder(_, search) => {
-                let Some(search) = search else {
-                    return Self::default();
-                };
-                search.scope
-            }
+            Source::Search(run) | Source::SmartFolder(_, Some(run)) => run.query.scope,
+            Source::SmartFolder(_, None) => return Self::default(),
             _ => selected.map_or(SearchScope::All, SearchScope::Account),
         };
         let account = match scope {

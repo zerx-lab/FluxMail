@@ -1,6 +1,8 @@
 //! The mail list's header and empty states over the real engine, with sync
 //! states told and page reads held back as a slow server would.
 
+mod server;
+
 use std::{
     cell::{Cell, RefCell},
     path::Path,
@@ -63,22 +65,47 @@ struct HoldingBackend(SharedBackend);
 
 impl Backend for HoldingBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
-        if let Query::Search(search) = &query
-            && search.remote
-        {
+        let remote = match &query {
+            Query::SearchChecked {
+                search,
+                address,
+                settings,
+            } => Some((search, Some((address, settings)))),
+            Query::Search(search) if search.remote => Some((search, None)),
+            _ => None,
+        };
+        if let Some((search, target)) = remote {
+            let recording = server::record(search, target);
+            let checked = target.is_some();
+            let later = search.cursor.is_some();
             let local = self.0.request(Query::Search(Search {
                 remote: false,
+                cursor: if recording {
+                    None
+                } else {
+                    search.cursor.clone()
+                },
                 ..search.clone()
             }));
             let online = SEARCH_ONLINE.get();
             return Box::pin(async move {
-                let mut response = local.await?;
-                if let Response::Search(page) = &mut response {
-                    page.remote = if online {
+                let response = local.await?;
+                if let Response::Search(mut page) = response {
+                    page.remote = if server::no_folder() {
+                        RemoteSearch::NotRequested
+                    } else if online {
+                        if recording {
+                            server::publish(&mut page, later);
+                        }
                         RemoteSearch::Complete
                     } else {
                         RemoteSearch::Failed(Failure::new(FailureKind::Unavailable, "offline"))
                     };
+                    return Ok(if checked {
+                        Response::SearchChecked(page)
+                    } else {
+                        Response::Search(page)
+                    });
                 }
                 Ok(response)
             });
@@ -160,6 +187,7 @@ fn ListApp() -> impl IntoElement {
     let shell = crate::app_shell(open_holding, None, None);
     let store = use_context::<Store>().unwrap();
     let nav = use_context::<crate::nav::Nav>().unwrap();
+    server::fixture(store);
     on_host_event("open-account", move |id| {
         nav.open_account_settings(serde_json::from_value(id.clone()).unwrap());
     });
@@ -718,6 +746,7 @@ fn a_saved_search_keeps_local_matches_and_retries_an_incomplete_server_search() 
     const EMPTY: &str = "No matches in the available mail";
     let dir = tempdir().unwrap();
     let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(null)).unwrap();
     saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", true);
     app.wait_for("Device and servers · ada@example.org")
         .unwrap();
