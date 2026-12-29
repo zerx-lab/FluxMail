@@ -2657,6 +2657,7 @@ fn a_slow_download_goes_on_and_a_file_given_up_behind_it_is_never_fetched() {
             },
             reply,
             abandon: abandon.clone(),
+            search_target: None,
         };
         let control = crate::shared::Control::Request(Box::new(job));
         assert!(engine.shared.send(account, control));

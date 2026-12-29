@@ -295,7 +295,14 @@ impl Engine {
                 check()?;
                 Ok(Response::IndexedAttachment(bytes))
             }
-            Query::Search(search) => self.search(search).map(Response::Search),
+            Query::Search(search) => self.search(search, None).map(Response::Search),
+            Query::SearchChecked {
+                search,
+                address,
+                settings,
+            } => self
+                .search(search, Some((address, settings)))
+                .map(Response::SearchChecked),
             Query::Correspondence(request) => {
                 self.correspondence(request).map(Response::Correspondence)
             }

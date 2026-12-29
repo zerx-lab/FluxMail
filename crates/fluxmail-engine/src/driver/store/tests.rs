@@ -5095,7 +5095,7 @@ fn jmap_event_source_requests_a_full_sync_and_shutdown_interrupts_the_wait() {
         account,
         signals: &signals,
     };
-    let mut driver = crate::driver::connect(&ctx).unwrap();
+    let mut driver = crate::driver::connect(&ctx).unwrap().live;
     let listen = driver.listener().unwrap();
     driver.hang_up();
     assert!(crate::idle::start(&shared, account, &signals, listen).is_some());
@@ -5210,7 +5210,7 @@ fn a_gmail_pubsub_account_listens_over_a_session_with_the_pubsub_grant() {
         account,
         signals: &signals,
     };
-    let mut driver = crate::driver::connect(&ctx).unwrap();
+    let mut driver = crate::driver::connect(&ctx).unwrap().live;
     let listen = driver.listener().unwrap();
     driver.hang_up();
     assert!(crate::idle::start(&shared, account, &signals, listen).is_some());
@@ -5258,7 +5258,7 @@ fn a_gmail_account_without_a_subscription_polls() {
         account,
         signals: &signals,
     };
-    let driver = crate::driver::connect(&ctx).unwrap();
+    let driver = crate::driver::connect(&ctx).unwrap().live;
     assert!(driver.listener().is_none());
     assert!(script.pubsubs().is_empty());
     assert_eq!(script.connects(), 1);

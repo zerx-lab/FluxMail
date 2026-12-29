@@ -8,6 +8,8 @@ use crate::engine::rig::{Rig, server};
 use crate::testing::{Call, Fixture, manual_sync, seen, unseen};
 use crate::{Engine, Error, MessageText, NewMessage, Storage};
 
+mod checked;
+
 fn message(subject: &str, date: &str) -> Vec<u8> {
     format!(
         "Date: {date}\r\nFrom: Bob <bob@example.org>\r\nTo: Ada <ada@example.com>\r\n\

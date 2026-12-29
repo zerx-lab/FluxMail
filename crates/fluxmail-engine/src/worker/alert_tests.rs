@@ -111,15 +111,19 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
         shared: &shared,
         signals: &signals,
         inbox: &inbox,
-        driver: Some(Box::new(Alerting {
-            alerts: vec![
-                "Mailbox moves tonight".to_owned(),
-                "Password expires".to_owned(),
-            ],
-            next: vec!["Over quota".to_owned()],
-            incomplete: false,
-            sync_error: None,
-        })),
+        driver: Some(super::test_connection(
+            &shared,
+            account,
+            Box::new(Alerting {
+                alerts: vec![
+                    "Mailbox moves tonight".to_owned(),
+                    "Password expires".to_owned(),
+                ],
+                next: vec!["Over quota".to_owned()],
+                incomplete: false,
+                sync_error: None,
+            }),
+        )),
         pending: Pending::default(),
         rounds: 0,
         failed: false,
@@ -176,12 +180,18 @@ fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surfac
             shared: &shared,
             signals: &signals,
             inbox: &inbox,
-            driver: Some(Box::new(Alerting {
-                alerts: Vec::new(),
-                next: Vec::new(),
-                incomplete: false,
-                sync_error: Some(RemoteError::new(kind, "test quota delay").with_retry_after(wait)),
-            })),
+            driver: Some(super::test_connection(
+                &shared,
+                account,
+                Box::new(Alerting {
+                    alerts: Vec::new(),
+                    next: Vec::new(),
+                    incomplete: false,
+                    sync_error: Some(
+                        RemoteError::new(kind, "test quota delay").with_retry_after(wait),
+                    ),
+                }),
+            )),
             pending: Pending::default(),
             rounds: 0,
             failed: false,
@@ -260,10 +270,14 @@ fn brief_server_rate_limits_retry_silently_before_surfacing() {
         shared: &shared,
         signals: &signals,
         inbox: &inbox,
-        driver: Some(Box::new(RepeatingLimit {
-            remaining: super::SILENT_RATE_LIMIT_ATTEMPTS + 1,
-            wait: Duration::from_secs(2),
-        })),
+        driver: Some(super::test_connection(
+            &shared,
+            account,
+            Box::new(RepeatingLimit {
+                remaining: super::SILENT_RATE_LIMIT_ATTEMPTS + 1,
+                wait: Duration::from_secs(2),
+            }),
+        )),
         pending: Pending::default(),
         rounds: 0,
         failed: false,

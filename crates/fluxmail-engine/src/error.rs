@@ -232,6 +232,8 @@ pub enum Error {
     /// cursor no search gave, or a name that is empty or too long.
     #[error("{0}")]
     InvalidSearch(String),
+    #[error("the account or server approved for this search has changed")]
+    SearchTargetChanged,
     #[error("{0}")]
     InvalidRecord(String),
     #[error("the local message record changed while it was being edited")]
@@ -313,6 +315,7 @@ impl From<Error> for Failure {
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)
             | Error::SavedSearchExists(_)
+            | Error::SearchTargetChanged
             | Error::TagExists(_)
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)

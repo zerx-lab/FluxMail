@@ -1,0 +1,288 @@
+//! The server shown before a search remains its only destination, including
+//! on the next page, in a sync interlude and after a lost connection.
+
+use std::{
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use fluxmail_proto::{
+    Auth, Command, EmailAddress, Failure, FailureKind, MailboxRole, OAuthProvider, Query,
+    RemoteSearch, Response, Search, SearchResult, SearchScope, ServerSettings, SyncState,
+};
+
+use super::{from_bob, message, subjects};
+use crate::{
+    Abandon, Error, Storage,
+    driver::{Job, Request, SearchTarget},
+    engine::rig::{Rig, server},
+    shared::{Control, Signals},
+    testing::{Call, imap_settings, settings, unseen},
+};
+
+fn seeded() -> Rig {
+    let fx = server();
+    for minute in 0..3 {
+        fx.server.deliver_raw(
+            "INBOX",
+            &message(
+                &format!("stored {minute}"),
+                &format!("Tue, 05 Mar 2024 09:0{minute}:00 +0000"),
+            ),
+            unseen(),
+        );
+    }
+    let rig = Rig::new(fx);
+    rig.fx.server.clear_calls();
+    rig
+}
+
+fn request(rig: &Rig) -> Search {
+    Search {
+        scope: SearchScope::Account(rig.account),
+        ..from_bob(10)
+    }
+}
+
+fn address() -> EmailAddress {
+    EmailAddress::parse("ada@example.com").unwrap()
+}
+
+fn changed() -> ServerSettings {
+    let mut imap = imap_settings();
+    imap.incoming.host = "new.example.org".to_owned();
+    ServerSettings::Imap(imap)
+}
+
+fn checked(
+    rig: &Rig,
+    search: Search,
+    address: EmailAddress,
+    settings: ServerSettings,
+) -> SearchResult {
+    let Response::SearchChecked(result) = rig
+        .engine
+        .query(Query::SearchChecked {
+            search,
+            address,
+            settings,
+        })
+        .unwrap()
+    else {
+        panic!("expected a checked search result")
+    };
+    result
+}
+
+fn searched(call: &Call) -> bool {
+    matches!(
+        call,
+        Call::Search(_) | Call::SearchMailboxes(_) | Call::SearchFetch { .. }
+    )
+}
+
+fn assert_local(result: &SearchResult) {
+    assert_eq!(subjects(result), ["stored 2", "stored 1", "stored 0"]);
+    assert_eq!(result.remote, RemoteSearch::NotRequested);
+}
+
+#[test]
+fn checked_search_requires_one_account_and_no_credentials() {
+    let rig = seeded();
+    for scope in [
+        SearchScope::All,
+        SearchScope::Role(MailboxRole::Inbox),
+        SearchScope::Mailbox(rig.mailbox("INBOX").id),
+    ] {
+        let result = rig.engine.query(Query::SearchChecked {
+            search: Search {
+                scope,
+                ..request(&rig)
+            },
+            address: address(),
+            settings: settings(),
+        });
+        assert!(matches!(result, Err(Error::InvalidSearch(_))));
+    }
+    let mut imap = imap_settings();
+    let client = serde_json::from_value(serde_json::json!({
+        "authorization_endpoint": "https://example.com/auth",
+        "token_endpoint": "https://example.com/token",
+        "client_id": "test",
+        "client_secret": "must-not-be-sent"
+    }))
+    .unwrap();
+    imap.auth = Auth::OAuth2(OAuthProvider::Custom(client));
+    let result = rig.engine.query(Query::SearchChecked {
+        search: request(&rig),
+        address: address(),
+        settings: ServerSettings::Imap(imap),
+    });
+    assert!(matches!(result, Err(Error::InvalidSearch(_))));
+    assert!(!rig.fx.server.calls().iter().any(searched));
+}
+
+#[test]
+fn checked_search_stays_local_for_a_stale_address_settings_or_paused_login() {
+    let rig = seeded();
+    let search = request(&rig);
+    let wrong = EmailAddress::parse("someone@example.com").unwrap();
+    assert_local(&checked(&rig, search.clone(), wrong, settings()));
+    assert_local(&checked(&rig, search.clone(), address(), changed()));
+    let mut local = search.clone();
+    local.remote = false;
+    assert_local(&checked(&rig, local, address(), settings()));
+    let signals = Signals::default();
+    for kind in [FailureKind::RateLimited, FailureKind::Unauthenticated] {
+        rig.engine.shared.set_state(
+            rig.account,
+            SyncState::Failed(Failure::new(kind, "paused")),
+            &signals,
+        );
+        assert_local(&checked(&rig, search.clone(), address(), settings()));
+    }
+    assert!(!rig.fx.server.calls().iter().any(searched));
+    // Unlike a paused login, a previous network outage permits an explicit retry.
+    rig.engine.shared.set_state(
+        rig.account,
+        SyncState::Failed(Failure::new(FailureKind::Unavailable, "offline")),
+        &signals,
+    );
+    assert_eq!(
+        checked(&rig, search, address(), settings()).remote,
+        RemoteSearch::Complete
+    );
+    assert!(rig.fx.server.calls().iter().any(searched));
+}
+
+#[test]
+fn checked_search_pages_on_the_approved_connection_and_never_crosses_a_reconfiguration() {
+    let rig = seeded();
+    rig.fx.server.deliver_raw(
+        "INBOX",
+        &message("only on server", "Tue, 05 Mar 2024 10:00:00 +0000"),
+        unseen(),
+    );
+    let mut page = Search {
+        limit: 1,
+        ..request(&rig)
+    };
+    let first = checked(&rig, page.clone(), address(), settings());
+    assert_eq!(first.remote, RemoteSearch::Complete);
+    assert_eq!(subjects(&first), ["only on server"]);
+    page.cursor = Some(first.next.unwrap());
+    let second = checked(&rig, page.clone(), address(), settings());
+    assert_eq!(second.remote, RemoteSearch::Complete);
+    assert_eq!(subjects(&second), ["stored 2"]);
+    page.cursor = Some(second.next.unwrap());
+
+    // Settings have been committed, but the worker is still serving over
+    // the previous connection. Neither approval can use it at this point.
+    rig.fx
+        .storage
+        .clone()
+        .set_account_settings(rig.account, &changed())
+        .unwrap();
+    rig.fx.server.clear_calls();
+    let old = checked(&rig, page.clone(), address(), settings());
+    assert_eq!(old.remote, RemoteSearch::NotRequested);
+    assert_eq!(subjects(&old), ["stored 1"]);
+    let fresh = checked(&rig, page.clone(), address(), changed());
+    assert!(matches!(
+        fresh.remote,
+        RemoteSearch::Failed(Failure {
+            kind: FailureKind::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(subjects(&fresh), ["stored 1"]);
+    assert!(!rig.fx.server.calls().iter().any(searched));
+
+    let rig = rig.restart();
+    rig.fx.server.clear_calls();
+    let old = checked(&rig, page.clone(), address(), settings());
+    assert_eq!(old.remote, RemoteSearch::NotRequested);
+    assert!(!rig.fx.server.calls().iter().any(searched));
+    let fresh = checked(&rig, page, address(), changed());
+    assert_eq!(fresh.remote, RemoteSearch::Complete);
+    assert!(rig.fx.server.calls().iter().any(searched));
+}
+
+#[test]
+fn a_checked_search_queued_during_sync_rechecks_the_account_before_using_the_live_session() {
+    let rig = seeded();
+    let release = rig.fx.server.hold_next_list();
+    rig.engine
+        .execute(Command::Sync {
+            account: Some(rig.account),
+        })
+        .unwrap();
+    rig.fx
+        .server
+        .wait_for_calls("a round blocked in LIST", |calls| {
+            calls.contains(&Call::List)
+        });
+    let (reply, answer) = mpsc::channel();
+    let job = Job {
+        request: Request::Search {
+            mailboxes: vec![rig.mailbox("INBOX").id],
+            criteria: request(&rig).criteria,
+            limit: 10,
+        },
+        reply,
+        abandon: Abandon::default(),
+        search_target: Some(Arc::new(SearchTarget {
+            account: rig.account,
+            address: address(),
+            settings: settings(),
+        })),
+    };
+    assert!(
+        rig.engine
+            .shared
+            .send(rig.account, Control::Request(Box::new(job)))
+    );
+    rig.fx
+        .storage
+        .clone()
+        .set_account_settings(rig.account, &changed())
+        .unwrap();
+    release.send(()).unwrap();
+    let result = answer.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(result, Err(Error::SearchTargetChanged)));
+    assert!(!rig.fx.server.calls().iter().any(searched));
+}
+
+#[test]
+fn a_checked_search_never_replays_the_original_terms_on_a_new_server_after_connection_loss() {
+    let rig = seeded();
+    let mut storage = rig.fx.storage.clone();
+    let owner = rig.account;
+    rig.fx.server.drop_on(move |call| {
+        if !searched(call) {
+            return false;
+        }
+        storage.set_account_settings(owner, &changed()).unwrap();
+        true
+    });
+    let connections = rig.fx.server.connects();
+    let result = checked(&rig, request(&rig), address(), settings());
+    assert_eq!(subjects(&result), ["stored 2", "stored 1", "stored 0"]);
+    assert!(matches!(
+        result.remote,
+        RemoteSearch::Failed(Failure {
+            kind: FailureKind::Conflict,
+            ..
+        })
+    ));
+    assert_eq!(rig.fx.server.connects(), connections);
+    assert_eq!(
+        rig.fx
+            .server
+            .calls()
+            .iter()
+            .filter(|call| searched(call))
+            .count(),
+        1
+    );
+}

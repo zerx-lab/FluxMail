@@ -11,13 +11,14 @@
 //! this module are the only places that name a protocol.
 
 use std::ops::ControlFlow;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AclEntry, AclRights, Event, Identity, IdentityFields, JmapAccount, KeywordColor,
-    KeywordHue, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota, QuotaLimit,
-    QuotaRoot, SearchCriteria, SearchSnippet, ServerSettings, SharingPrincipal, Vacation,
+    AccountId, AclEntry, AclRights, EmailAddress, Event, Identity, IdentityFields, JmapAccount,
+    KeywordColor, KeywordHue, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota,
+    QuotaLimit, QuotaRoot, SearchCriteria, SearchSnippet, ServerSettings, SharingPrincipal,
+    Vacation,
 };
 
 use crate::idle::IdleStop;
@@ -379,12 +380,33 @@ impl Reply {
     }
 }
 
+/// Identifies the server and mailbox of an approved search. This carries
+/// only the same public settings as an account listing, never a password.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SearchTarget {
+    pub(crate) account: AccountId,
+    pub(crate) address: EmailAddress,
+    pub(crate) settings: ServerSettings,
+}
+
+impl SearchTarget {
+    pub(crate) fn current(&self, shared: &Shared, storage: &dyn Storage) -> Result<bool, Error> {
+        Ok(!matches!(self.settings, ServerSettings::Pop3(_))
+            && storage.account(self.account)?.is_some_and(|account| {
+                account.address == self.address && account.settings.as_ref() == Some(&self.settings)
+            })
+            && shared.permits_checked_search(self.account))
+    }
+}
+
 /// A [`Request`] and where its answer goes.
 #[derive(Debug)]
 pub(crate) struct Job {
     pub(crate) request: Request,
     pub(crate) reply: mpsc::Sender<Result<Reply, Error>>,
     pub(crate) abandon: Abandon,
+    /// Travels with the job through connection loss, deferral and OAuth retry.
+    pub(crate) search_target: Option<Arc<SearchTarget>>,
 }
 
 impl Job {
@@ -475,18 +497,33 @@ pub(crate) trait Driver: Serve + Send {
     fn hang_up(&mut self);
 }
 
+/// The exact configuration that opened the connection stays with it. Reading
+/// it back from storage after login would race a concurrent reconfiguration.
+pub(crate) struct Connected {
+    pub(crate) live: Box<dyn Driver>,
+    pub(crate) target: SearchTarget,
+}
+
 /// Logs the account of `ctx` in and returns its driver.
-pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Box<dyn Driver>, Error> {
+pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Connected, Error> {
     let id = ctx.account;
     let account = ctx.lock()?.account(id)?.ok_or(Error::AccountNotFound(id))?;
     let settings = account.settings.ok_or(Error::AccountNotConfigured(id))?;
-    match &settings {
+    let live = match &settings {
         ServerSettings::Imap(imap) => imap::connect(ctx, imap),
         ServerSettings::Pop3(pop3) => pop3::connect(ctx, pop3),
         ServerSettings::Jmap(jmap) => jmap::connect(ctx, jmap),
         ServerSettings::Graph(graph) => graph::connect(ctx, graph),
         ServerSettings::Gmail(gmail) => gmail::connect(ctx, gmail, account.address.as_str()),
-    }
+    }?;
+    Ok(Connected {
+        live,
+        target: SearchTarget {
+            account: id,
+            address: account.address,
+            settings,
+        },
+    })
 }
 
 /// Whether the protocol of `settings` can keep contacts next to the mail

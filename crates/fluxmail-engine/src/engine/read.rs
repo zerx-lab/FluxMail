@@ -1,18 +1,19 @@
 //! Queries on mail: lists, threads, message content, search and quotas.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, AttachmentLocation, Bytes, CodeExposure, Correspondence, CorrespondenceCursor,
-    CorrespondencePage, CorrespondenceStats, Event, MailboxId, MailboxRole, MessageBody, MessageId,
-    MessageScope, MessageSource, MessageSummary, PartId, Quota, QuotaLimit, QuotaRoot,
-    RemoteSearch, Report, ReportKind, Search, SearchCriteria, SearchCursor, SearchResult,
-    SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
+    CorrespondencePage, CorrespondenceStats, EmailAddress, Event, MailboxId, MailboxRole,
+    MessageBody, MessageId, MessageScope, MessageSource, MessageSummary, PartId, Quota, QuotaLimit,
+    QuotaRoot, RemoteSearch, Report, ReportKind, Search, SearchCriteria, SearchCursor,
+    SearchResult, SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
 };
 
 use super::authentication::{arrival, receiving_hosts};
 use super::{Engine, keys, outgoing};
-use crate::driver::{self, Capability, Reply, Request};
+use crate::driver::{self, Capability, Reply, Request, SearchTarget};
 use crate::ops;
 use crate::parse;
 use crate::threading;
@@ -534,7 +535,31 @@ impl Engine {
     /// The answer's `next` continues after its last message; pages cut at
     /// the same date still follow each other exactly, since the order is
     /// date, then id.
-    pub(super) fn search(&self, search: Search) -> Result<SearchResult, Error> {
+    pub(super) fn search(
+        &self,
+        search: Search,
+        approved: Option<(EmailAddress, ServerSettings)>,
+    ) -> Result<SearchResult, Error> {
+        let target = if let Some((address, settings)) = approved {
+            let SearchScope::Account(account) = search.scope else {
+                return Err(Error::InvalidSearch(
+                    "a checked search requires one account".to_owned(),
+                ));
+            };
+            if matches!(settings.auth(), fluxmail_proto::Auth::OAuth2(fluxmail_proto::OAuthProvider::Custom(client)) if client.holds_secret())
+            {
+                return Err(Error::InvalidSearch(
+                    "a search must not contain credentials".to_owned(),
+                ));
+            }
+            Some(Arc::new(SearchTarget {
+                account,
+                address,
+                settings,
+            }))
+        } else {
+            None
+        };
         let after = search
             .cursor
             .as_ref()
@@ -563,7 +588,11 @@ impl Engine {
             let storage = self.shared.lock()?;
             // One more than the page tells whether another page follows.
             let hits = storage.search(search.scope, &criteria, after, limit.saturating_add(1))?;
-            let servers = if asks_servers {
+            let approved = match &target {
+                Some(target) if asks_servers => target.current(&self.shared, &*storage)?,
+                _ => asks_servers,
+            };
+            let servers = if approved {
                 searchable(&*storage, search.scope)?
             } else {
                 BTreeMap::new()
@@ -606,7 +635,7 @@ impl Engine {
                 after,
                 limit,
             };
-            match self.server_hits(account, &mailboxes, &narrowed, &page) {
+            match self.server_hits(account, &mailboxes, &narrowed, &page, target.as_ref()) {
                 Ok(found) => {
                     snippets.extend(found.snippets);
                     more |= found.reached.is_some();
@@ -628,6 +657,11 @@ impl Engine {
                         }
                         hits.push(summary);
                     }
+                }
+                Err(Error::SearchTargetChanged | Error::SyncStopped) if target.is_some() => {
+                    // A connection may already have searched the approved
+                    // server before a retry encountered the changed target.
+                    remote = RemoteSearch::Failed(Error::SearchTargetChanged.into());
                 }
                 Err(
                     error @ (Error::Remote(_) | Error::SyncUnavailable(_) | Error::FetchTimedOut),
@@ -664,6 +698,7 @@ impl Engine {
         mailboxes: &[MailboxId],
         narrowed: &SearchCriteria,
         page: &SearchPage<'_>,
+        target: Option<&Arc<SearchTarget>>,
     ) -> Result<ServerHits, Error> {
         let mut limit = page.limit;
         loop {
@@ -672,13 +707,21 @@ impl Engine {
                 criteria: narrowed.clone(),
                 limit,
             };
-            let (mut hits, snippets) = self.shared.ask(account, request).and_then(Reply::hits)?;
+            let (mut hits, snippets) = self
+                .shared
+                .ask_with_target(account, request, target.cloned())
+                .and_then(Reply::hits)?;
             // A server that filled its page may hold more.
             let full = hits.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
             let oldest = hits.iter().map(|hit| (hit.date, hit.id)).min();
             hits.retain(|hit| page.after.is_none_or(|after| (hit.date, hit.id) < after));
             {
                 let storage = self.shared.lock()?;
+                if let Some(target) = target
+                    && !target.current(&self.shared, &*storage)?
+                {
+                    return Err(Error::SearchTargetChanged);
+                }
                 leave_out_other_dates(&*storage, page.criteria, &mut hits)?;
                 leave_out_shown_copies(&*storage, page, &mut hits)?;
             }

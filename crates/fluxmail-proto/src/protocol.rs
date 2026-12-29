@@ -307,6 +307,14 @@ pub enum Query {
     /// Messages matching a search, newest first, with what asking the
     /// servers came to.
     Search(Search),
+    /// Search one account, using the server only while the approved address
+    /// and credential-free settings still match its live connection. Repeat
+    /// the original target on every page. A stale target yields local hits.
+    SearchChecked {
+        search: Search,
+        address: EmailAddress,
+        settings: ServerSettings,
+    },
     /// Local messages with exact matches in the stored From, To or Cc fields.
     Correspondence(crate::Correspondence),
     /// For each entry of `people`, one person's complete addresses, how
@@ -798,6 +806,7 @@ pub enum Response {
     StageAttachment(#[debug(skip)] String),
     StagedAttachment(Bytes),
     Search(SearchResult),
+    SearchChecked(SearchResult),
     Correspondence(crate::CorrespondencePage),
     CorrespondenceStats(Vec<crate::CorrespondenceStats>),
     MessageSummary(MessageSummary),
@@ -3081,6 +3090,30 @@ mod tests {
             secret: Some("password".into()),
             expected,
         });
+    }
+
+    #[test]
+    fn checked_search_and_its_local_fallback_survive_json() {
+        round_trip(&Query::SearchChecked {
+            search: Search {
+                scope: SearchScope::Account(AccountId::new(3)),
+                criteria: SearchCriteria {
+                    text: Some("invoice".to_owned()),
+                    ..SearchCriteria::default()
+                },
+                remote: true,
+                limit: 30,
+                cursor: Some(SearchCursor::after(&summary())),
+            },
+            address: address(),
+            settings: settings(),
+        });
+        round_trip(&Response::SearchChecked(SearchResult {
+            messages: vec![summary()],
+            remote: RemoteSearch::NotRequested,
+            next: None,
+            snippets: Vec::new(),
+        }));
     }
 
     #[test]
