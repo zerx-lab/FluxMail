@@ -344,7 +344,11 @@ fn sharing(cloud: Cloud, store: Store) -> impl IntoElement {
                 .into_iter()
                 .map(|account| (account.id, account.address))
                 .collect();
-            (here, cloud.offered())
+            // One just added is offered until its round ends. Listed twice,
+            // its rows would be made anew then, losing a press under way.
+            let mut offered = cloud.offered();
+            offered.retain(|address| here.iter().all(|(_, known)| known != address));
+            (here, offered)
         })
     });
     let status = move || match cloud.synced() {
