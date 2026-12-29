@@ -784,6 +784,7 @@ pub(super) fn facts(
                             .child(elsewhere),
                     )),
                 )
+                .child(super::followup::button(planner, occurrence))
                 .child(super::team::invite_button(planner, occurrence))
                 .child(super::team::share_button(planner, occurrence)),
         )

@@ -8,6 +8,7 @@ mod drags;
 mod editor;
 mod events;
 mod files;
+mod followup;
 mod hours;
 mod layout;
 mod manage;

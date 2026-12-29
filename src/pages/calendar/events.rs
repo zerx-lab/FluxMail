@@ -193,6 +193,7 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
                 moves::open_mail(planner, message, &linked)
             })
         }))
+        .child(super::followup::item(planner, event))
         .child(super::files::can_save().then(|| {
             ui::menu_item(
                 Some(Icon::Download),
@@ -241,6 +242,7 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
             tr("calendar.open_mail"),
             move || moves::open_mail(planner, message, &opened),
         ))
+        .child(super::followup::item(planner, event))
         .child(reuse_item(planner, event))
         .child(super::team::menu_item(planner, event))
         .child(super::team::share_item(planner, event));

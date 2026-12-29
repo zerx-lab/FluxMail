@@ -4916,3 +4916,142 @@ fn phone_attendance_check_ins_require_an_explicit_choice_and_allow_backing_out()
     assert_eq!(stored(dir.path()), [original]);
     assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }
+
+const FOLLOW_UP: &str = "role:button[Follow up on this message]";
+const SAVE_FOLLOW_UP: &str = "role:button[Save record]";
+const FOLLOW_UP_SCOPE: &str = "Open the message’s follow-up?";
+
+#[test]
+fn meetings_with_the_same_mail_share_one_follow_up_and_keep_the_saved_project() {
+    let dir = tempdir().unwrap();
+    let mut app = open_weekly_invitation(dir.path());
+    let original = stored(dir.path());
+    let id = original.first().unwrap().message.unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let second = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 8, 2030/]";
+    app.wait_for(second).unwrap();
+    app.right_click(second).unwrap();
+    let item = "role:menuitem[Follow up on this message]";
+    app.wait_for(item).unwrap();
+    app.answer_dialogs_myself();
+    choose_reply(
+        &mut app,
+        item,
+        FOLLOW_UP_SCOPE,
+        "Tuesday, Jan 8, 2030",
+        "Open follow-up",
+    );
+    app.wait_for(SAVE_FOLLOW_UP).unwrap();
+    app.type_text("label:Project", "Launch").unwrap();
+    app.type_text("label:Owner or contact", "Lee").unwrap();
+    app.type_text("label:Due date (YYYY-MM-DD)", "2030-01-12")
+        .unwrap();
+    app.type_text("label:Note", "Share the estimate").unwrap();
+    app.press(SAVE_FOLLOW_UP).unwrap();
+    app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
+
+    let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
+    app.press(first).unwrap();
+    app.wait_for(FOLLOW_UP).unwrap();
+    choose_reply(
+        &mut app,
+        FOLLOW_UP,
+        FOLLOW_UP_SCOPE,
+        "All dates linked to this email share one follow-up.",
+        "Open follow-up",
+    );
+    app.wait_for(SAVE_FOLLOW_UP).unwrap();
+    for (field, expected) in [
+        ("label:Project", "Launch"),
+        ("label:Owner or contact", "Lee"),
+        ("label:Due date (YYYY-MM-DD)", "2030-01-12"),
+        ("label:Note", "Share the estimate"),
+    ] {
+        assert_eq!(app.screen().input_text(field).unwrap(), Some(expected));
+    }
+    app.press("role:button[Close]").unwrap();
+    drop(app);
+    assert_eq!(stored(dir.path()), original);
+    let db = database(dir.path());
+    let record = db.message_record(id).unwrap().unwrap();
+    assert!(record.other_tasks.is_empty());
+    let task = record.task.unwrap();
+    assert_eq!(task.project, "Launch");
+    assert_eq!(task.person, "Lee");
+    assert_eq!(task.note, "Share the estimate");
+    assert!(db.outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn meeting_follow_up_on_a_phone_can_be_cancelled_and_rechecks_a_detached_invitation() {
+    let dir = tempdir().unwrap();
+    drop(open_weekly_invitation(dir.path()));
+    let mut original = stored(dir.path()).into_iter().next().unwrap();
+    let id = original.message.unwrap();
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
+    app.wait_for(first).unwrap();
+    app.press(first).unwrap();
+    app.wait_for(FOLLOW_UP).unwrap();
+    let layout = app.screen().layout(FOLLOW_UP).unwrap().unwrap();
+    assert!(
+        !layout.hidden && !layout.clipped && layout.bounds.right() <= px(360.0),
+        "{layout:?}"
+    );
+    app.answer_dialogs_myself();
+    choose_reply(
+        &mut app,
+        FOLLOW_UP,
+        FOLLOW_UP_SCOPE,
+        "Project invitation",
+        "Cancel",
+    );
+    assert!(!has(&app, SAVE_FOLLOW_UP));
+    app.wait_for(FOLLOW_UP).unwrap();
+    let count = app.screen().dialogs().len();
+    app.press(FOLLOW_UP).unwrap();
+    app.wait_until("review the linked email", TIMEOUT, |screen| {
+        screen.dialogs().len() > count
+    })
+    .unwrap();
+    // The series loses its source while the person is deciding.
+    original.message = None;
+    assert!(
+        database(dir.path())
+            .update_calendar_event(&original)
+            .unwrap()
+    );
+    app.answer_dialog(DialogAnswer::Press("Open follow-up".into()))
+        .unwrap();
+    app.wait_for("Couldn’t open the follow-up").unwrap();
+    assert!(!has(&app, SAVE_FOLLOW_UP));
+    drop(app);
+    assert!(
+        database(dir.path())
+            .message_record(id)
+            .unwrap()
+            .unwrap()
+            .task
+            .is_none()
+    );
+}
+
+#[test]
+fn follow_up_never_invents_mail_for_an_unlinked_local_meeting() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    db.insert_calendar_event(&hour_long(calendar, "Review", 9))
+        .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for("role:button[Use as template]").unwrap();
+    assert!(!has(&app, FOLLOW_UP));
+}
