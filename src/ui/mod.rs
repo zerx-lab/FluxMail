@@ -102,8 +102,8 @@ pub(crate) use account_tools::{color_dot, copy_value, device_code, record_field,
 pub(crate) use band::{BandRows, PointerSelection, row_selection};
 pub(crate) use button::{
     ButtonSize, CopyDone, CopyFeedback, CopyState, OptionMark, Variant, button,
-    compact_disclosure_button, disclosure_button, header_button, icon_label_button, option_button,
-    search_button, sized_button, sized_icon_label_button, sized_primary_icon_button,
+    compact_disclosure_button, disclosure_button, header_button, icon_button, icon_label_button,
+    option_button, search_button, sized_button, sized_icon_label_button, sized_primary_icon_button,
 };
 pub(crate) use calendar::{
     AgendaDate, BAND_TOP, BarPlace, CardPlace, CardStage, DAY_NUMBER_LINE, DayLook, Drops,
@@ -141,8 +141,8 @@ pub(crate) use date::{
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{
     ModalPlacement, choose_text, choose_version, confirm_destructive, confirm_destructive_text,
-    confirm_text, dialog_body, dialog_footer, dialog_header, dialog_header_with_disabled_close,
-    dialog_notice, modal,
+    confirm_text, defer_form_sync, dialog_body, dialog_footer, dialog_header,
+    dialog_header_with_disabled_close, dialog_notice, modal,
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{

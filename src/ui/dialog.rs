@@ -82,6 +82,14 @@ pub(super) fn ios_escape(id: u64, dismiss: impl Fn() + 'static) {
     }
 }
 
+/// Reserve a compact form's footer for its own actions and errors.
+/// Background mail notices return when the form is closed.
+pub(crate) fn defer_form_sync() {
+    if untracked(super::is_compact) {
+        use_store().notifications().defer_sync();
+    }
+}
+
 /// A panel `width` wide at most over the window, holding `content`, named
 /// `name` (tracked) for screen readers. The window dims behind it; Escape
 /// and a press on the dimmed window run `on_close`, which can go back a

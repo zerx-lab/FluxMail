@@ -90,7 +90,6 @@ pub(crate) use compose::{
 pub(crate) use contact_tools::{can_join_group, fits_group};
 pub(crate) use contacts::ContactSuggestion;
 pub(crate) use gmail::{AccountSetup, AddMethod, Attempt, SetupEnd, SignInMethod, SignInStep};
-pub(crate) use mail::text_search;
 pub(crate) use mail_alerts::{
     IncomingMailAlert, IslandPhase, MailAlerts, dynamic_island_supported, try_use_mail_alerts,
 };

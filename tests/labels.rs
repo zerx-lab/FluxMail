@@ -434,3 +434,79 @@ fn moved_sent_message_keeps_only_cancel_reminder() -> Result<(), String> {
     app.press("role:menuitem[Cancel reminder]")?;
     Ok(())
 }
+
+#[test]
+fn advanced_search_validates_dates_reopens_and_saves_the_same_criteria() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    let advanced = "role:button[Advanced search]";
+    let run = "role:button[Run search]";
+    app.press(advanced).unwrap();
+    app.wait_for(run).unwrap();
+    app.wait_for("text:/Local copies in this scope: 3/")
+        .unwrap();
+    app.type_text("label:Subject", "Alpha").unwrap();
+    app.type_text("label:Start date", "2025-02-29").unwrap();
+    app.press(run).unwrap();
+    app.wait_for("Enter a valid date in YYYY-MM-DD format.")
+        .unwrap();
+    app.clear("label:Start date").unwrap();
+    app.press(run).unwrap();
+    app.wait_for("Advanced filters · on this device").unwrap();
+    expect_message(&mut app, "Alpha report").unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)
+        .unwrap();
+    app.press(advanced).unwrap();
+    app.wait_for(run).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Alpha")
+    );
+    app.type_text(
+        "label:Save as smart folder (leave blank to search once)",
+        "Alpha only",
+    )
+    .unwrap();
+    app.press("role:button[Save and search]").unwrap();
+    app.wait_for("id:pane-sidebar >> role:button[Alpha only]")
+        .unwrap();
+    app.press("role:button[Clear search]").unwrap();
+    expect_message(&mut app, "Beta report").unwrap();
+    app.press("id:pane-sidebar >> role:button[Alpha only]")
+        .unwrap();
+    expect_message(&mut app, "Alpha report").unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)
+        .unwrap();
+}
+
+#[test]
+fn empty_local_search_explains_which_history_is_missing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        db.insert_messages(
+            inbox,
+            vec![NewMessage {
+                uid: 1,
+                subject: "Only headers".to_owned(),
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap();
+        db.set_mailbox_has_older(inbox, true).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    app.type_text("label:Search mail", "something absent")
+        .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+    app.wait_for("text:/Folders with older mail still on the server: 1/")
+        .unwrap();
+}

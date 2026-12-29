@@ -36,6 +36,7 @@ mod mail_reader;
 mod message_actions;
 mod notifications;
 mod people;
+mod search_editor;
 mod server_settings;
 mod settings;
 mod tasks;

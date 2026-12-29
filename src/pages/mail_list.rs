@@ -22,7 +22,7 @@ pub(super) use swipes::action_label as swipe_label;
 use fluxmail_proto::{
     AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
     Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
-    SavedSearchId, Screening, SearchCursor, SyncState,
+    SavedSearchId, Screening, Search, SearchCriteria, SearchCursor, SearchScope, SyncState,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::{element::StyleRefinement, prelude::*};
@@ -32,9 +32,7 @@ use crate::{
     extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
-    store::{
-        ColumnLayout, InboxLayout, Load, Message, Store, text_search, use_preferences, use_store,
-    },
+    store::{ColumnLayout, InboxLayout, Load, Message, Store, use_preferences, use_store},
     ui::{self, ButtonSize, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
 };
 
@@ -64,7 +62,7 @@ enum Source {
     Mailbox(MessageScope),
     Archives(Rc<[ArchiveSource]>),
     Empty(AccountId),
-    Search(SharedString, Option<AccountId>),
+    Search(Rc<Search>),
     SmartFolder(SavedSearchId),
 }
 
@@ -314,7 +312,9 @@ impl Source {
             Self::Mailbox(MessageScope::View(_)) => folder.selectable,
             Self::Archives(sources) => sources.iter().any(|source| source.id() == folder.id),
             Self::Empty(_) => false,
-            Self::Search(_, account) => account.is_none_or(|id| folder.account == id),
+            Self::Search(query) => {
+                !matches!(query.scope, SearchScope::Account(id) if id != folder.account)
+            }
             Self::SmartFolder(_) => true,
         }
     }
@@ -478,7 +478,7 @@ pub(super) struct MailList {
     folder: Memo<Option<Folder>>,
     draft: Signal<String>,
     source: Memo<Source>,
-    search: Signal<Option<SharedString>>,
+    search: Signal<Option<Rc<Search>>>,
     filter: Signal<Filter>,
     limit: Signal<u32>,
     selection: Signal<Option<MessageId>>,
@@ -561,8 +561,7 @@ impl MailList {
         let account = computed(move || nav.mail_account(store));
         let folder_id = computed(move || nav.folder(store));
         let folder = computed(move || store.managed_folder(folder_id.get()?));
-        let scoped_search = nav.has_account_rail();
-        let search = signal(None::<SharedString>);
+        let search = signal(None::<Rc<Search>>);
         let draft = signal(String::new());
         let filter = signal(Filter::All);
         let mailbox_scope = computed(move || {
@@ -578,7 +577,7 @@ impl MailList {
         let prefs = use_preferences();
         let source = computed(move || {
             if let Some(term) = search.get() {
-                return Source::Search(term, if scoped_search { account.get() } else { None });
+                return Source::Search(term);
             }
             // An account without folders must never fall through to the unified inbox.
             if let Some(id) = account.get()
@@ -1291,7 +1290,7 @@ impl MailList {
         });
     }
 
-    fn set_search(self, term: Option<SharedString>) {
+    fn set_search(self, term: Option<Rc<Search>>) {
         batch(|| {
             self.set_selection(None);
             self.batch.clear();
@@ -1411,7 +1410,7 @@ async fn load(
                 });
             }
             let search = match &source {
-                Source::Search(term, account) => text_search(term.as_ref(), *account),
+                Source::Search(query) => Some(query.as_ref().clone()),
                 Source::SmartFolder(id) => store.saved_search(*id).map(|saved| saved.search),
                 _ => None,
             };
@@ -1544,16 +1543,53 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .iter()
             .any(|account| account.settings.is_some())
     };
-    let submit = move || {
-        let term = draft.with_untracked(|value| {
-            let term = value.trim();
-            (!term.is_empty()).then(|| SharedString::from(term.to_owned()))
+    let default_account = move || {
+        if nav.has_account_rail() {
+            list.account.get()
+        } else {
+            None
+        }
+    };
+    let current_query = move || {
+        let term = draft.get_untracked();
+        let search = list.search.get_untracked();
+        let mut query = search.as_deref().cloned().unwrap_or_else(|| Search {
+            scope: default_account().map_or(SearchScope::All, SearchScope::Account),
+            criteria: SearchCriteria::default(),
+            remote: false,
+            limit: PAGE_SIZE,
+            cursor: None,
         });
+        let term = term.trim();
+        query.criteria.text = (!term.is_empty()).then(|| term.to_owned());
+        query
+    };
+    let submit = move || {
+        let query = current_query();
         batch(|| {
             nav.clear_pending_message();
-            list.set_search(term);
+            list.set_search((query.criteria != SearchCriteria::default()).then(|| Rc::new(query)));
         });
     };
+    let editing_search = signal(false);
+    let search_dialog = dynamic(move || {
+        editing_search.get().then(|| {
+            untracked(|| {
+                use super::search_editor::{self, Editor};
+                let apply = Rc::new(move |query: Search| {
+                    nav.clear_pending_message();
+                    draft.set(query.criteria.text.clone().unwrap_or_default());
+                    list.filter.set(Filter::All);
+                    list.set_search(Some(Rc::new(query)));
+                });
+                let mode = Editor::Find {
+                    initial: Rc::new(current_query()),
+                    apply,
+                };
+                search_editor::dialog(store, mode, move || editing_search.set(false)).into_element()
+            })
+        })
+    });
     let clear = move || {
         batch(|| {
             nav.clear_pending_message();
@@ -1655,11 +1691,13 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         )
     };
     let subtitle = move || match list.source.get() {
-        Source::Search(_, None) => nsh_core::t!("mail.search_scope"),
-        Source::Search(_, Some(id)) => nsh_core::t!(
-            "mail.search_account_scope",
-            address = store.folder_account_address(id)
-        ),
+        Source::Search(query) => match query.scope {
+            SearchScope::Account(id) => nsh_core::t!(
+                "mail.search_account_scope",
+                address = store.folder_account_address(id)
+            ),
+            _ => nsh_core::t!("mail.search_scope"),
+        },
         _ if phone => whose(),
         _ if syncing.get() => nsh_core::t!("mail.syncing"),
         _ => match Behind::of(store, list.account.get()) {
@@ -1853,7 +1891,32 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         ))
         .child(
             ui::list_tools()
-                .child(search)
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_1()
+                        .items_center()
+                        .child(view().flex_1().min_w(px(0.0)).child(search))
+                        .child(
+                            ui::icon_button(Icon::SlidersHorizontal, "mail.advanced.title")
+                                .on_press(move || editing_search.set(true)),
+                        ),
+                )
+                .child(when(
+                    move || {
+                        list.search.with(|query| {
+                            query.as_deref().is_some_and(|query| {
+                                let mut criteria = query.criteria.clone();
+                                criteria.text = None;
+                                criteria != SearchCriteria::default()
+                                    || query.scope
+                                        != default_account()
+                                            .map_or(SearchScope::All, SearchScope::Account)
+                            })
+                        })
+                    },
+                    move || ui::caption(tr("mail.advanced.active")),
+                ))
                 .child(filter_pills(store, nav, list)),
         )
         .child(
@@ -1898,6 +1961,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .flex_1()
             .min_h(px(0.0))
             .child(above)
+            .child(search_dialog)
             .child(super::mail::screening::review_dialog(store, nav, reviewing))
             .child((!phone).then(|| batch::controls(store, nav, list)))
             .child(dynamic(move || {
@@ -2407,12 +2471,17 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                     }),
             )
             .into_element(),
-        Placeholder::NoResults => ui::pane_placeholder(
-            Icon::Search,
-            tr("mail.no_results"),
-            tr("mail.no_results_hint"),
-        )
-        .into_element(),
+        Placeholder::NoResults => {
+            let coverage =
+                super::search_editor::coverage_text(store, move || match list.source.get() {
+                    Source::Search(request) => Some(request.scope),
+                    _ => None,
+                });
+            ui::pane_placeholder(Icon::Search, tr("mail.no_results"), move || {
+                format!("{} {}", nsh_core::t!("mail.no_results_hint"), coverage())
+            })
+            .into_element()
+        }
         Placeholder::SmartFolder(id) => ui::pane_placeholder(
             Icon::Filter,
             move || {
@@ -2474,7 +2543,7 @@ fn row_data(
     let show_account = list.account.get().is_none()
         || list
             .source
-            .with(|source| matches!(source, Source::Search(_, None)));
+            .with(|source| matches!(source, Source::Search(query) if !matches!(query.scope, SearchScope::Account(id) if Some(id) == list.account.get())));
     let sent = if searching {
         store
             .mailboxes()

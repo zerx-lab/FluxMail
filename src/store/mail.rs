@@ -6,9 +6,8 @@ use async_channel::Receiver;
 use fluxmail_proto::{
     AccountId, AccountSync, Command, Correspondence, CorrespondencePage, CorrespondenceStats,
     Event, FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageMove, MessageScope,
-    MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchCriteria,
-    SearchResult, SearchScope, SyncState, TranslationRequest, TranslationResult, UndoOutcome,
-    UndoneMove,
+    MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchResult,
+    SyncState, TranslationRequest, TranslationResult, UndoOutcome, UndoneMove,
 };
 use nsh_core::prelude::timer;
 
@@ -29,25 +28,6 @@ enum UndoNews {
     Answer(Vec<UndoneMove>),
     /// The changes on their way to a server are others now.
     Queue,
-}
-
-/// The first page of a text search; the mail list asks for its own depth.
-const SEARCH_PAGE: u32 = 50;
-
-/// A search of the local mail for `term`, in one account or in all; `None`
-/// when there is nothing to look for.
-pub(crate) fn text_search(term: &str, account: Option<AccountId>) -> Option<Search> {
-    let term = term.trim();
-    (!term.is_empty()).then(|| Search {
-        scope: account.map_or(SearchScope::All, SearchScope::Account),
-        criteria: SearchCriteria {
-            text: Some(term.to_owned()),
-            ..SearchCriteria::default()
-        },
-        remote: false,
-        limit: SEARCH_PAGE,
-        cursor: None,
-    })
 }
 
 impl Store {
