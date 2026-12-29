@@ -146,16 +146,24 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 .flat_map(|l| &l.files)
                 .filter_map(|f| f.name.as_deref())
         };
+        let contains = |text: &str| text.to_ascii_lowercase().contains(&term);
+        let matches_record =
+            || match &request.view {
+                OrganizerView::Tasks(_) => stored
+                    .record
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| contains(&t.note)),
+                OrganizerView::Expenses(_) => stored.record.expense.as_ref().is_some_and(|e| {
+                    contains(&e.note) || contains(&e.number) || contains(&e.currency)
+                }),
+                _ => false,
+            };
         if !(term.is_empty()
             || sender.contains(&term)
             || list.contains(&term)
             || (!matches!(request.view, OrganizerView::Subscriptions)
-                && (m.subject.to_ascii_lowercase().contains(&term)
-                    || serde_json::to_string(&stored.record)
-                        .unwrap()
-                        .to_ascii_lowercase()
-                        .contains(&term)
-                    || files().any(|name| name.to_ascii_lowercase().contains(&term)))))
+                && (contains(&m.subject) || matches_record() || files().any(contains))))
         {
             continue;
         }

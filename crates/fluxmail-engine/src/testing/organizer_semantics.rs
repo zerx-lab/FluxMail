@@ -462,3 +462,41 @@ fn organizer_protects_priority_keywords_and_important_folders() {
     assert_eq!(clean.rows, 1);
     assert_eq!(clean.items[0].message.id, control);
 }
+
+#[test]
+fn organizer_search_checks_the_current_record_fields_and_not_the_serialization() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let first = insert(&mut db, inbox, mail(1, "Visit", &[]));
+    db.set_message_record(
+        first,
+        &MessageRecord {
+            task: Some(MailTask {
+                note: "Call \"Quinn\"".to_owned(),
+                ..task(TaskStatus::Open)
+            }),
+            expense: Some(expense(ExpenseStatus::Submitted)),
+        },
+    )
+    .unwrap();
+    let count = |view, text: &str| {
+        let mut request = query(view);
+        request.text = text.to_owned();
+        db.organizer(&request).unwrap().rows
+    };
+    let tasks = OrganizerView::Tasks(TaskFilter::Active);
+    let receipts = OrganizerView::Expenses(ExpenseFilter::All);
+    for text in ["status", "expense", "hundredths", "task"] {
+        assert_eq!(count(tasks.clone(), text), 0);
+        assert_eq!(count(receipts.clone(), text), 0);
+    }
+    assert_eq!(count(tasks.clone(), "\"Quinn\""), 1);
+    assert_eq!(count(receipts.clone(), "quinn"), 0);
+    for text in ["Train", "AB-002", "cny"] {
+        assert_eq!(count(tasks.clone(), text), 0);
+        assert_eq!(count(receipts.clone(), text), 1);
+    }
+    assert_eq!(count(tasks, "visit"), 1);
+    assert_eq!(count(receipts, EVE), 1);
+}

@@ -321,14 +321,27 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
     let list = key_sql("m.list_id");
     let grouped = matches!(request.view, OrganizerView::Subscriptions);
     if !request.text.is_empty() {
+        // Match field values only. JSON keys and escaped quotes aren't
+        // user text, and a receipt note is separate from a follow-up.
+        let record = match &request.view {
+            OrganizerView::Tasks(_) => {
+                " OR instr(lower(json_extract(r.record, '$.task.note')),needle)"
+            }
+            OrganizerView::Expenses(_) => {
+                " OR instr(lower(json_extract(r.record, '$.expense.note')),needle)
+                OR instr(lower(json_extract(r.record, '$.expense.number')),needle)
+                OR instr(lower(json_extract(r.record, '$.expense.currency')),needle)"
+            }
+            _ => "",
+        };
         let other = if grouped {
             ""
         } else {
-            " OR instr(lower(m.subject), needle) OR instr(lower(coalesce(r.record,'')), needle)
+            " OR instr(lower(m.subject), needle)
               OR EXISTS(SELECT 1 FROM attachment_files f WHERE f.message_id = m.id AND instr(lower(f.name),needle))"
         };
         tests.push(format!(
-            "(instr({sender},needle) OR instr({list},needle) {other})"
+            "(instr({sender},needle) OR instr({list},needle) {other} {record})"
         ));
     }
     // Notes and reminders belong to a particular copy, even if a server
