@@ -14,7 +14,7 @@ use nsh_core::prelude::*;
 use crate::{
     extensions::Extensions,
     picked_file::PickedFile,
-    store::{ComposeSender, Store, reserve_compose_ids},
+    store::{ComposeSender, ExternalRecipients, RecipientPolicy, Store, reserve_compose_ids},
     ui,
 };
 
@@ -393,7 +393,7 @@ impl Merge {
             .map(|template| template.draft.attachments.clone())
             .unwrap_or_default();
         if files.is_empty() {
-            self.hand_over(run, checked);
+            self.check_recipients(run, checked);
             return;
         }
         self.busy.set(true);
@@ -411,7 +411,7 @@ impl Merge {
             if matches!(allowed, Ok(true)) {
                 // The engine reads the template again: it has to be this one.
                 if self.stored_template() == checked {
-                    self.hand_over(run, checked);
+                    self.check_recipients(run, checked);
                     return;
                 }
                 if shown {
@@ -428,7 +428,78 @@ impl Merge {
         });
     }
 
-    fn hand_over(self, mut run: Run, checked: Option<Template>) {
+    /// Every retry reviews just the rows that have yet to enter the
+    /// outbox, under the sender actually selected for this attempt.
+    fn check_recipients(self, run: Run, checked: Option<Template>) {
+        let sender = self.sender.get_untracked();
+        let Some(policy) = self
+            .store
+            .recipient_policy(sender.account)
+            .filter(|_| run.uses_sender(&sender))
+        else {
+            self.issue.set(Some(
+                nsh_core::t!("compose.merge.retry_sender.unavailable").into(),
+            ));
+            return;
+        };
+        let rows = run.unqueued();
+        if rows.is_empty() {
+            return;
+        }
+        let review = policy.review(
+            rows.iter().filter_map(|&at| run.address(at)),
+            std::iter::empty(),
+        );
+        let Some(review) = review else {
+            self.hand_over(run, checked, policy);
+            return;
+        };
+        self.busy.set(true);
+        self.issue.set(None);
+        self.spawn(async move {
+            let answer = ui::confirm_text(
+                nsh_core::t!(
+                    "office.review.merge_title",
+                    address = sender.address.clone()
+                ),
+                merge_summary(&review),
+                "compose.review.send",
+            )
+            .await;
+            self.busy.set(false);
+            let same_template = self.stored_template() == checked;
+            if !same_template && let Some(templates) = self.templates.get_untracked() {
+                self.accept(templates);
+            }
+            match answer {
+                Err(error) => self.issue.set(Some(error.text().into())),
+                Ok(false) => {}
+                Ok(true) => {
+                    let current = if self.step.get_untracked() == Step::Results {
+                        self.run.get_untracked().unwrap_or(run)
+                    } else {
+                        run
+                    };
+                    if !same_template
+                        || self.sender.get_untracked() != sender
+                        || !current.uses_sender(&sender)
+                        || current.unqueued() != rows
+                        || self
+                            .store
+                            .check_recipient_policy(sender.account, &policy)
+                            .is_err()
+                    {
+                        self.issue
+                            .set(Some(nsh_core::t!("office.review.merge_changed").into()));
+                        return;
+                    }
+                    self.hand_over(current, checked, policy);
+                }
+            }
+        });
+    }
+
+    fn hand_over(self, mut run: Run, checked: Option<Template>, policy: RecipientPolicy) {
         let rows = run.unqueued();
         let first = reserve_compose_ids(rows.len().try_into().unwrap_or(u64::MAX));
         let mut request = run.hand_over(&rows, first);
@@ -448,7 +519,7 @@ impl Merge {
             let result = match self.store.current_outbox().await {
                 Ok(outbox) => {
                     self.edit_run(|run| run.follow(&rows, first, &outbox));
-                    self.store.send_merge(request).await
+                    self.store.send_merge(request, &policy).await
                 }
                 Err(error) => Err(error),
             };
@@ -503,6 +574,18 @@ impl Merge {
             }
         });
     }
+}
+
+fn merge_summary(review: &ExternalRecipients) -> String {
+    let mut text = nsh_core::t!("office.review.merge", count = review.visible);
+    if !review.domains.is_empty() {
+        text.push(' ');
+        text.push_str(&nsh_core::t!(
+            "office.review.examples",
+            domains = review.domains.join(", ")
+        ));
+    }
+    text
 }
 
 fn table_problem(error: TableError) -> String {

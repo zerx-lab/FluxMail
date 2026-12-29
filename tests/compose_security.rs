@@ -612,6 +612,57 @@ fn open_merge_table(app: &mut Headless) {
 }
 
 #[test]
+fn external_merge_confirms_only_external_rows_and_returns_to_the_same_batch_on_cancel() {
+    let (dir, _) = seeded();
+    configure_domains(dir.path());
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "Email,Name,Shift\njoe@client.org,Joe,day\ngrace@example.org,Grace,night",
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Shift for Joe").unwrap();
+    app.wait_for("External · Joe <joe@client.org>").unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("text:/^Messages going outside your organization · 1/")
+        .unwrap();
+    app.answer_dialogs_myself();
+    let send = "role:button[Send 2]";
+    for confirmed in [false, true] {
+        let before = app.screen().dialogs().len();
+        app.press(send).unwrap();
+        app.wait_until("check outgoing merge destinations", GONE, |s| {
+            s.dialogs().len() > before
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        let text = dialog.message.as_deref().unwrap();
+        assert!(
+            text.contains("organization · 1") && text.contains("client.org"),
+            "{text}"
+        );
+        assert!(!text.contains("example.org") && !text.contains("joe@"));
+        assert_eq!(queued(dir.path()), 0);
+        let choice = if confirmed { "Send anyway" } else { "Cancel" };
+        app.answer_dialog(DialogAnswer::Press(choice.to_owned()))
+            .unwrap();
+        if !confirmed {
+            app.wait_until("the same batch can be reviewed again", GONE, |s| {
+                s.enabled(send) == Ok(true)
+            })
+            .unwrap();
+        }
+    }
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 2. Canceled: 0.")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 2);
+}
+
+#[test]
 fn a_mail_merge_goes_from_template_to_queue_and_one_can_be_canceled() {
     let (dir, _) = seeded();
     add_template(dir.path(), Vec::new());

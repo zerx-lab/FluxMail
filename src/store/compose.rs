@@ -642,7 +642,11 @@ impl Store {
 
     /// Queues one message per row. A failure may leave the rows before the
     /// refused one queued.
-    pub(crate) async fn send_merge(self, request: MergeRequest) -> Result<(), Message> {
+    pub(crate) async fn send_merge(
+        self,
+        request: MergeRequest,
+        reviewed: &RecipientPolicy,
+    ) -> Result<(), Message> {
         if let Some(address) = &request.expected_sender
             && !self.compose_senders().await?.iter().any(|sender| {
                 sender.account == request.account
@@ -652,6 +656,7 @@ impl Store {
         {
             return Err(Message::Label("compose.merge.retry_sender.unavailable"));
         }
+        self.check_recipient_policy(request.account, reviewed)?;
         self.send(Command::SendMerge { request }).await
     }
 

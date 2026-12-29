@@ -419,9 +419,20 @@ impl Merge {
             self.plan.with(|plan| {
                 plan.rows
                     .get(self.shown.get())
-                    .map(|row| match &row.to.name {
-                        Some(name) => format!("{name} <{}>", row.to.address),
-                        None => row.to.address.clone(),
+                    .map(|row| {
+                        let shown = match &row.to.name {
+                            Some(name) => format!("{name} <{}>", row.to.address),
+                            None => row.to.address.clone(),
+                        };
+                        if self
+                            .store
+                            .recipient_policy(self.sender.with(|s| s.account))
+                            .is_some_and(|policy| policy.domains.external(&row.to.address))
+                        {
+                            nsh_core::t!("office.review.badge", name = shown)
+                        } else {
+                            shown
+                        }
                     })
                     .unwrap_or_default()
             })
@@ -564,6 +575,18 @@ impl Merge {
                 )
             }))
             .child(ui::note(move || self.origin()))
+            .child(dynamic(move || {
+                let policy = self
+                    .store
+                    .recipient_policy(self.sender.with(|s| s.account))?;
+                let review = self.plan.with(|plan| {
+                    policy.review(
+                        plan.rows.iter().map(|row| row.to.address.as_str()),
+                        std::iter::empty(),
+                    )
+                })?;
+                Some(ui::note(move || super::merge_summary(&review)))
+            }))
             .children(self.warnings())
             // The merge has no protection to carry. Whoever turned it on for
             // the draft beside it must not take these to be encrypted too.
