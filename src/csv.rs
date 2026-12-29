@@ -1,22 +1,22 @@
-//! Reads the table of a mail merge: a CSV file, or cells pasted from a
-//! spreadsheet, which arrive separated by tabs.
+//! Read local CSV files and tab-separated spreadsheet selections. Keep
+//! source lines for the user to verify individual rows before importing.
 
 /// A table whose rows all have as many cells as it has headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Table {
-    pub(super) headers: Vec<String>,
-    pub(super) rows: Vec<Record>,
+pub(crate) struct Table {
+    pub(crate) headers: Vec<String>,
+    pub(crate) rows: Vec<Record>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Record {
+pub(crate) struct Record {
     /// The line of the text it starts on, from 1.
-    pub(super) line: usize,
-    pub(super) cells: Vec<String>,
+    pub(crate) line: usize,
+    pub(crate) cells: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TableError {
+pub(crate) enum TableError {
     /// The bytes are not text in an encoding a table is saved in.
     Encoding,
     /// There is no header row.
@@ -31,7 +31,7 @@ pub(super) enum TableError {
 
 /// The text of a file: UTF-8, or UTF-16 with a byte order mark, which is what
 /// spreadsheets save as "Unicode text".
-pub(super) fn decode(bytes: Vec<u8>) -> Result<String, TableError> {
+pub(crate) fn decode(bytes: Vec<u8>) -> Result<String, TableError> {
     let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let (pairs, []) = rest.as_chunks::<2>() else {
             return Err(TableError::Encoding);
@@ -49,7 +49,7 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<String, TableError> {
 
 /// Reads `text`, whose first row names the columns. Rows without any text are
 /// left out, short rows are filled up with empty cells.
-pub(super) fn parse(text: &str) -> Result<Table, TableError> {
+pub(crate) fn parse(text: &str) -> Result<Table, TableError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records = records(text, delimiter(text))?.into_iter();
     let mut headers = records.next().ok_or(TableError::Empty)?.cells;

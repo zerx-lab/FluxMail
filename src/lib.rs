@@ -17,6 +17,7 @@ mod attachment_transfer;
 mod backend;
 pub mod bridge;
 mod commands;
+mod csv;
 pub mod extensions;
 mod i18n;
 mod mail_html_translate;

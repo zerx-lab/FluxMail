@@ -2,7 +2,6 @@
 //! Markdown with live split preview, file attachments, full-row sender picker,
 //! and recipient chips with contact suggestions and address-book selection.
 
-mod csv;
 mod delivery;
 mod editing;
 mod files;

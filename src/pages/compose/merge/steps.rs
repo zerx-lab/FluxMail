@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{MAX_ROWS, Merge, Step, plan::Mapping, run::Outcome};
-use crate::pages::compose::csv;
+use crate::csv;
 
 /// How many line numbers a message lists before it stops.
 const LISTED: usize = 5;

@@ -12,6 +12,7 @@ use fluxmail_proto::{ComposeId, Event, MergeRequest, OutboxId, Protection, Templ
 use nsh_core::prelude::*;
 
 use crate::{
+    csv::{self, Table, TableError},
     extensions::Extensions,
     picked_file::PickedFile,
     store::{ComposeSender, ExternalRecipients, RecipientPolicy, Store, reserve_compose_ids},
@@ -22,11 +23,7 @@ use self::{
     plan::{Mapping, Plan},
     run::Run,
 };
-use super::{
-    csv::{self, Table, TableError},
-    files,
-    templates::placeholders,
-};
+use super::{files, templates::placeholders};
 
 /// The most rows the engine takes in one merge.
 const MAX_ROWS: usize = 1000;
