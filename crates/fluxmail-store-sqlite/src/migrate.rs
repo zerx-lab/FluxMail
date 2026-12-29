@@ -691,6 +691,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         WHERE notice_token IS NOT NULL;
     CREATE INDEX calendar_reminders_by_wake ON calendar_reminder_fires(snoozed_until)
         WHERE snoozed_until IS NOT NULL;",
+    // SQLite allows repeated NULLs in a unique index. Match the entity in
+    // both build modes while retaining legacy fires which have no token.
+    "DROP INDEX IF EXISTS calendar_reminders_by_notice;
+    CREATE UNIQUE INDEX calendar_reminders_by_notice ON calendar_reminder_fires(notice_token);",
 ];
 
 /// [`copy_logos`] is all of this step.
