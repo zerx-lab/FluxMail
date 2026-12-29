@@ -400,7 +400,7 @@ pub struct NewAttachment {
 }
 
 /// Where an attachment's bytes come from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AttachmentContent {
     /// The bytes themselves.
@@ -408,6 +408,7 @@ pub enum AttachmentContent {
     /// An immutable, session-local copy. The token is opaque and must not
     /// be written into MIME, a saved template or a persisted draft.
     Staged {
+        #[debug(skip)]
         token: String,
         size: u64,
         source: Option<crate::AttachmentRef>,

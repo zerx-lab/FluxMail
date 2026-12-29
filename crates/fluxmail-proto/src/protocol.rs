@@ -27,7 +27,7 @@ use crate::{
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
 /// the one named like the query.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Query {
     /// Every account, in the order they were added.
@@ -274,16 +274,19 @@ pub enum Query {
     },
     /// Append only at the current offset; no empty or oversized writes.
     AppendAttachmentStage {
+        #[debug(skip)]
         token: String,
         offset: u64,
         bytes: Bytes,
     },
     /// Publish a copy only once, at the exact declared length.
     FinishAttachmentStage {
+        #[debug(skip)]
         token: String,
     },
     /// Whole-file staging from older clients may not have a probe.
     StagedAttachmentProbe {
+        #[debug(skip)]
         token: String,
     },
     /// Stage a private, immutable editor copy, returning its opaque token.
@@ -291,6 +294,7 @@ pub enum Query {
         bytes: Bytes,
     },
     StagedAttachment {
+        #[debug(skip)]
         token: String,
     },
     /// Like `Attachment`, but reject reused part numbers after a source change.
@@ -340,6 +344,7 @@ pub enum Query {
     /// stored protected needs [`Command::UnlockKey`] first.
     ExportSecretKey {
         id: KeyId,
+        #[debug(skip)]
         passphrase: String,
     },
     /// The PKCS #10 request (PEM) a certificate authority issues the
@@ -544,6 +549,7 @@ pub enum Query {
     DiscoverCardDav {
         account: AccountId,
         username: Option<String>,
+        #[debug(skip)]
         password: Option<String>,
     },
     /// Every calendar: the local ones and each account's invitation calendar,
@@ -577,6 +583,7 @@ pub enum Query {
     /// Resolves a delivered reminder to the current occurrence. Returns
     /// None after the occurrence ends, changes time or is no longer visible.
     CalendarReminder {
+        #[debug(skip)]
         token: String,
     },
     /// A draft that quotes a stored message, to answer or forward it: the
@@ -714,6 +721,7 @@ pub enum Query {
     /// not part of it: see [`Query::ExportAccount`].
     ExportBackup {
         #[serde(default)]
+        #[debug(skip)]
         secret_key_passphrase: Option<String>,
     },
     /// Which folders announce new mail and which senders are marked.
@@ -742,7 +750,7 @@ pub enum Query {
 }
 
 /// The answer to a [`Query`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Response {
     Accounts(Vec<Account>),
@@ -783,11 +791,11 @@ pub enum Response {
     SetAttachmentRetained,
     AttachmentStorageFull,
     AttachmentRetentionCanceled,
-    BeginAttachmentStage(String),
+    BeginAttachmentStage(#[debug(skip)] String),
     AppendAttachmentStage,
     FinishAttachmentStage(crate::StagedProbe),
     StagedAttachmentProbe(Option<crate::StagedProbe>),
-    StageAttachment(String),
+    StageAttachment(#[debug(skip)] String),
     StagedAttachment(Bytes),
     Search(SearchResult),
     Correspondence(crate::CorrespondencePage),
@@ -821,7 +829,7 @@ pub enum Response {
     DiscoveredKeys(Vec<DiscoveredKey>),
     AutocryptPreference(AutocryptPreference),
     EncryptionRecommendation(EncryptionRecommendation),
-    AutocryptSetupCode(String),
+    AutocryptSetupCode(#[debug(skip)] String),
     DiscoverOAuth(CustomOAuth),
     Contacts(Vec<Contact>),
     ContactPage(ContactPage),
@@ -884,7 +892,7 @@ pub enum Response {
 
 /// A change request. Accepting it returns nothing; its effect arrives as
 /// [`Event`]s, to every subscriber, the sender included.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
     RecordAttachmentUse {
@@ -897,6 +905,7 @@ pub enum Command {
         operation: u64,
     },
     ReleaseStagedAttachment {
+        #[debug(skip)]
         token: String,
     },
     AddAccount(NewAccount),
@@ -908,6 +917,7 @@ pub enum Command {
     ConfigureAccount {
         id: AccountId,
         settings: ServerSettings,
+        #[debug(skip)]
         secret: Option<String>,
     },
     /// Apply a reviewed change of servers. A different account configuration
@@ -916,6 +926,7 @@ pub enum Command {
         id: AccountId,
         previous: Box<ServerSettings>,
         settings: ServerSettings,
+        #[debug(skip)]
         secret: Option<String>,
         expected: Vec<OutboxId>,
     },
@@ -928,6 +939,7 @@ pub enum Command {
     OpenMailbox {
         id: AccountId,
         settings: ServerSettings,
+        #[debug(skip)]
         secret: Option<String>,
         abandon: Vec<OutboxId>,
     },
@@ -988,6 +1000,7 @@ pub enum Command {
     /// the sign-in waiting for the right one.
     CompleteAuthorization {
         account: AccountId,
+        #[debug(skip)]
         redirect_url: String,
     },
     /// Starts signing the account in with an OAuth 2.0 provider through the
@@ -1403,6 +1416,7 @@ pub enum Command {
     /// or the engine stops.
     UnlockKey {
         id: KeyId,
+        #[debug(skip)]
         passphrase: String,
     },
     LockKey {
@@ -1599,6 +1613,7 @@ pub enum Command {
     /// protected.
     SendAutocryptSetupMessage {
         account: AccountId,
+        #[debug(skip)]
         setup_code: String,
     },
     /// Opens the Autocrypt Setup Message `message` with `setup_code` and
@@ -1607,6 +1622,7 @@ pub enum Command {
     /// [`FailureKind::InvalidInput`](crate::FailureKind).
     ImportAutocryptSetupMessage {
         message: MessageId,
+        #[debug(skip)]
         setup_code: String,
     },
     /// Adds a contact. With `account`, the contact is created in that
@@ -1704,6 +1720,7 @@ pub enum Command {
         account: AccountId,
         settings: Option<CardDavSettings>,
         #[serde(default)]
+        #[debug(skip)]
         password: Option<String>,
     },
     /// Syncs the account's address books now: uploads what changed here,
@@ -1769,6 +1786,7 @@ pub enum Command {
     /// Announce this one reminder again in 5, 10 or 30 minutes, before
     /// the occurrence ends. The event and its other reminders stay intact.
     SnoozeCalendarReminder {
+        #[debug(skip)]
         token: String,
         minutes: u32,
     },
@@ -1853,8 +1871,10 @@ pub enum Command {
     ChangeKeyPassphrase {
         id: KeyId,
         #[serde(default)]
+        #[debug(skip)]
         current: Option<String>,
         #[serde(default)]
+        #[debug(skip)]
         new: Option<String>,
     },
     /// Moves messages to Outlook's Focused tab (`true`) or Other tab
@@ -2113,6 +2133,7 @@ pub enum Command {
     RestoreBackup {
         data: Bytes,
         #[serde(default)]
+        #[debug(skip)]
         secret_key_passphrase: Option<String>,
     },
     /// As [`Command::RestoreBackup`], with a fresh 16-byte request id echoed
@@ -2121,6 +2142,7 @@ pub enum Command {
         request: Bytes,
         data: Bytes,
         #[serde(default)]
+        #[debug(skip)]
         secret_key_passphrase: Option<String>,
     },
     /// Decides whether new mail in a folder is announced
@@ -2176,7 +2198,7 @@ impl Event {
 }
 
 /// A change to the engine's state, in the order the engine applied it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
     /// The visible attachment sources have changed and may need scanning.
@@ -2276,6 +2298,7 @@ pub enum Event {
     AuthorizationRequested {
         account: AccountId,
         provider: OAuthProvider,
+        #[debug(skip)]
         url: String,
     },
     /// The grant is kept; the account can be configured with OAuth 2.0.
@@ -2293,7 +2316,9 @@ pub enum Event {
     DeviceCodeIssued {
         account: AccountId,
         provider: OAuthProvider,
+        #[debug(skip)]
         user_code: String,
+        #[debug(skip)]
         verification_uri: String,
         expires_at: i64,
     },
@@ -2377,6 +2402,7 @@ pub enum Event {
         /// Identifies this delivery without exposing an organizer's UID.
         /// Earlier versions only supplied the event's reusable row id.
         #[serde(default)]
+        #[debug(skip)]
         token: Option<String>,
         event: CalendarEventId,
         calendar: CalendarId,
@@ -4481,6 +4507,105 @@ mod tests {
             serde_json::to_value(FailureKind::UntrustedCertificate).unwrap(),
             serde_json::json!("untrusted_certificate")
         );
+    }
+
+    #[test]
+    fn debug_hides_credentials_without_changing_what_reaches_the_engine() {
+        const PRIVATE: &str = "fixture-private-value";
+        fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: T) {
+            assert!(serde_json::to_string(&value).unwrap().contains(PRIVATE));
+            round_trip(&value);
+            assert!(!format!("{value:?}").contains(PRIVATE));
+            assert!(!format!("{value:#?}").contains(PRIVATE));
+        }
+        let id = AccountId::new(42);
+        let key = KeyId::new(6);
+        check(Command::ConfigureAccount {
+            id,
+            settings: settings(),
+            secret: Some(PRIVATE.into()),
+        });
+        check(Command::ConfigureAccountChecked {
+            id,
+            previous: Box::new(settings()),
+            settings: settings(),
+            expected: vec![OutboxId::new(8)],
+            secret: Some(PRIVATE.into()),
+        });
+        check(Command::OpenMailbox {
+            id,
+            settings: settings(),
+            secret: Some(PRIVATE.into()),
+            abandon: vec![],
+        });
+        check(Query::DiscoverCardDav {
+            account: id,
+            username: None,
+            password: Some(PRIVATE.into()),
+        });
+        check(Command::SetCardDav {
+            account: id,
+            settings: None,
+            password: Some(PRIVATE.into()),
+        });
+        check(Event::AuthorizationRequested {
+            account: id,
+            provider: OAuthProvider::Google,
+            url: format!("https://example.org/auth?state={PRIVATE}"),
+        });
+        check(Command::CompleteAuthorization {
+            account: id,
+            redirect_url: format!("https://example.org/redirect?code={PRIVATE}"),
+        });
+        check(Event::DeviceCodeIssued {
+            account: id,
+            provider: OAuthProvider::Microsoft,
+            user_code: PRIVATE.into(),
+            verification_uri: format!("https://example.org/verify?code={PRIVATE}"),
+            expires_at: 999,
+        });
+        check(Query::ExportBackup {
+            secret_key_passphrase: Some(PRIVATE.into()),
+        });
+        check(Query::ExportSecretKey {
+            id: key,
+            passphrase: PRIVATE.into(),
+        });
+        check(Command::UnlockKey {
+            id: key,
+            passphrase: PRIVATE.into(),
+        });
+        check(Command::ChangeKeyPassphrase {
+            id: key,
+            current: Some(format!("old-{PRIVATE}")),
+            new: Some(format!("new-{PRIVATE}")),
+        });
+        check(Command::ImportKey(KeyImport {
+            account: Some(id),
+            data: Bytes::default(),
+            passphrase: Some(PRIVATE.into()),
+        }));
+        check(Command::GenerateKey {
+            account: id,
+            options: KeyGeneration {
+                passphrase: Some(PRIVATE.into()),
+                ..Default::default()
+            },
+        });
+        check(DkimKeySource::Import {
+            private_key: PRIVATE.into(),
+        });
+        check(Response::AutocryptSetupCode(PRIVATE.into()));
+        check(Command::SendAutocryptSetupMessage {
+            account: id,
+            setup_code: PRIVATE.into(),
+        });
+        check(Query::AppendAttachmentStage {
+            token: PRIVATE.into(),
+            offset: 0,
+            bytes: Bytes::default(),
+        });
+        check(Response::StageAttachment(PRIVATE.into()));
     }
 
     #[test]

@@ -35,6 +35,7 @@ fluxmail-translate = { path = "crates/fluxmail-translate" }
 fluxmail-host = { path = "crates/fluxmail-host" }
 async-channel = "2.5"
 base64 = "0.22"
+derive_more = { version = "2.1", default-features = false, features = ["debug"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 sea-orm-sync = { version = "2.0.4", default-features = false, features = ["sync", "rusqlite", "macros", "schema-sync", "entity-registry", "sqlite-use-returning-for-3_35"] }
 serde = { version = "1", features = ["derive"] }
