@@ -531,6 +531,9 @@ impl Shared {
         let (sender, receiver) = async_channel::unbounded();
         let first = {
             let mut subscribers = self.subscribers();
+            // The last receiver may have gone away since the last publish.
+            // Its replacement must wake reminders waiting for a listener.
+            subscribers.retain(|sender| !sender.is_closed());
             subscribers.push(sender);
             subscribers.len() == 1
         };
@@ -542,7 +545,12 @@ impl Shared {
     }
 
     pub(crate) fn subscriber_count(&self) -> usize {
-        self.subscribers().len()
+        // A timer can run after the window dropped its receiver and before
+        // any further publish would have removed the sender.
+        self.subscribers()
+            .iter()
+            .filter(|sender| !sender.is_closed())
+            .count()
     }
 
     // A sender list stays valid whatever panicked while it was held, so a

@@ -14,6 +14,10 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub minutes_before: i64,
     pub fired_at: i64,
+    pub instance_start: Option<i64>,
+    #[sea_orm(column_type = "Text", unique)]
+    pub notice_token: Option<String>,
+    pub snoozed_until: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -680,6 +680,17 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "ALTER TABLE parked_messages ADD COLUMN record TEXT
         CHECK (record IS NULL OR json_valid(record));
      ALTER TABLE parked_messages ADD COLUMN unsubscribe_requested_at INTEGER;",
+    // Keep existing reminder history. Only new deliveries can be opened
+    // or deferred. Old versions could leave fires after account removal.
+    "DELETE FROM calendar_reminder_fires
+        WHERE NOT EXISTS (SELECT 1 FROM calendar_events WHERE id = event_id);
+    ALTER TABLE calendar_reminder_fires ADD COLUMN instance_start INTEGER;
+    ALTER TABLE calendar_reminder_fires ADD COLUMN notice_token TEXT;
+    ALTER TABLE calendar_reminder_fires ADD COLUMN snoozed_until INTEGER;
+    CREATE UNIQUE INDEX calendar_reminders_by_notice ON calendar_reminder_fires(notice_token)
+        WHERE notice_token IS NOT NULL;
+    CREATE INDEX calendar_reminders_by_wake ON calendar_reminder_fires(snoozed_until)
+        WHERE snoozed_until IS NOT NULL;",
 ];
 
 /// [`copy_logos`] is all of this step.

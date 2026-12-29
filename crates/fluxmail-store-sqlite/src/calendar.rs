@@ -305,7 +305,7 @@ pub(crate) fn insert_calendar_event(
         let mut stored = event.clone();
         stored.id = CalendarEventId::new(column(row, "id")?);
         for fire in fires {
-            insert_fire(txn, stored.id, *fire)?;
+            insert_fire(txn, stored.id, fire)?;
         }
         Ok(stored)
     })
@@ -345,21 +345,66 @@ pub(crate) fn delete_calendar_event(
         }
         let rows = query(
             txn,
-            "DELETE FROM calendar_reminder_fires WHERE event_id = ? \
-             RETURNING occurrence, minutes_before, fired_at",
+            &format!(
+                "DELETE FROM calendar_reminder_fires WHERE event_id = ? RETURNING {FIRE_COLUMNS}"
+            ),
             vec![id.get().into()],
         )?;
-        let mut fires = Vec::with_capacity(rows.len());
-        for row in &rows {
-            fires.push(CalendarReminderFire {
-                occurrence: column(row, "occurrence")?,
-                minutes_before: u32::try_from(column::<i64>(row, "minutes_before")?)
-                    .map_err(StorageError::backend)?,
-                fired_at: column(row, "fired_at")?,
-            });
-        }
-        Ok(Some(fires))
+        rows.iter()
+            .map(fire_row)
+            .collect::<Result<_, _>>()
+            .map(Some)
     })
+}
+
+const FIRE_COLUMNS: &str =
+    "occurrence, minutes_before, fired_at, instance_start, notice_token, snoozed_until";
+
+fn fire_row(row: &sea_orm::QueryResult) -> Result<CalendarReminderFire, StorageError> {
+    Ok(CalendarReminderFire {
+        occurrence: column(row, "occurrence")?,
+        minutes_before: u32::try_from(column::<i64>(row, "minutes_before")?)
+            .map_err(StorageError::backend)?,
+        fired_at: column(row, "fired_at")?,
+        instance_start: column(row, "instance_start")?,
+        notice_token: column(row, "notice_token")?,
+        snoozed_until: column(row, "snoozed_until")?,
+    })
+}
+
+fn fired_event(
+    row: &sea_orm::QueryResult,
+) -> Result<(CalendarEventId, CalendarReminderFire), StorageError> {
+    Ok((
+        CalendarEventId::new(column(row, "event_id")?),
+        fire_row(row)?,
+    ))
+}
+
+pub(crate) fn calendar_reminder_by_token(
+    db: &impl ConnectionTrait,
+    token: &str,
+) -> Result<Option<(CalendarEventId, CalendarReminderFire)>, StorageError> {
+    query(
+        db,
+        &format!(
+            "SELECT event_id, {FIRE_COLUMNS} FROM calendar_reminder_fires WHERE notice_token = ?"
+        ),
+        vec![token.to_owned().into()],
+    )?
+    .first()
+    .map(fired_event)
+    .transpose()
+}
+
+pub(crate) fn snoozed_calendar_reminders(
+    db: &impl ConnectionTrait,
+) -> Result<Vec<(CalendarEventId, CalendarReminderFire)>, StorageError> {
+    query(
+        db,
+        &format!("SELECT event_id, {FIRE_COLUMNS} FROM calendar_reminder_fires WHERE snoozed_until IS NOT NULL"),
+        Vec::new(),
+    )?.iter().map(fired_event).collect()
 }
 
 pub(crate) fn calendar_reminder_fired(
@@ -380,45 +425,60 @@ pub(crate) fn calendar_reminder_fired(
 fn insert_fire(
     db: &impl ConnectionTrait,
     event: CalendarEventId,
-    fire: CalendarReminderFire,
-) -> Result<(), StorageError> {
-    exec(
+    fire: &CalendarReminderFire,
+) -> Result<bool, StorageError> {
+    let changed = exec(
         db,
-        "INSERT OR IGNORE INTO calendar_reminder_fires \
-         (event_id, occurrence, minutes_before, fired_at) VALUES (?, ?, ?, ?)",
+        &format!(
+            "INSERT INTO calendar_reminder_fires (event_id, {FIRE_COLUMNS}) \
+         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_id, occurrence, minutes_before) DO NOTHING"
+        ),
         vec![
             event.get().into(),
             fire.occurrence.into(),
             fire.minutes_before.into(),
             fire.fired_at.into(),
+            Value::BigInt(fire.instance_start),
+            fire.notice_token.clone().into(),
+            Value::BigInt(fire.snoozed_until),
         ],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
-pub(crate) fn record_calendar_reminder(
+pub(crate) fn save_calendar_reminder(
     db: &DatabaseConnection,
     event: CalendarEventId,
-    occurrence: i64,
-    minutes_before: u32,
-    fired_at: i64,
-) -> Result<(), StorageError> {
+    fire: &CalendarReminderFire,
+    previous: Option<&str>,
+) -> Result<bool, StorageError> {
     write(db, |txn| {
-        insert_fire(
-            txn,
-            event,
-            CalendarReminderFire {
-                occurrence,
-                minutes_before,
-                fired_at,
-            },
-        )?;
+        if let Some(token) = previous {
+            let changed = exec(
+                txn,
+                "UPDATE calendar_reminder_fires SET fired_at = ?, instance_start = ?, \
+                 notice_token = ?, snoozed_until = ? WHERE event_id = ? AND occurrence = ? \
+                 AND minutes_before = ? AND notice_token = ?",
+                vec![
+                    fire.fired_at.into(),
+                    Value::BigInt(fire.instance_start),
+                    fire.notice_token.clone().into(),
+                    Value::BigInt(fire.snoozed_until),
+                    event.get().into(),
+                    fire.occurrence.into(),
+                    fire.minutes_before.into(),
+                    token.to_owned().into(),
+                ],
+            )?;
+            return Ok(changed > 0);
+        }
+        let inserted = insert_fire(txn, event, fire)?;
         // Keep a season of fires; older events cannot remind again.
         exec(
             txn,
-            "DELETE FROM calendar_reminder_fires WHERE fired_at < ?",
-            vec![fired_at.saturating_sub(90 * 86_400).into()],
+            "DELETE FROM calendar_reminder_fires WHERE snoozed_until IS NULL AND fired_at < ?",
+            vec![fire.fired_at.saturating_sub(90 * 86_400).into()],
         )?;
-        Ok(())
+        Ok(inserted)
     })
 }

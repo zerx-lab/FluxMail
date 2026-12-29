@@ -543,6 +543,11 @@ pub enum Query {
     CalendarEvent {
         id: CalendarEventId,
     },
+    /// Resolves a delivered reminder to the current occurrence. Returns
+    /// None after the occurrence ends, changes time or is no longer visible.
+    CalendarReminder {
+        token: String,
+    },
     /// A draft that quotes a stored message, to answer or forward it: the
     /// recipients, the subject, the quoted text and HTML, and for a forward
     /// the original's files. Nothing is saved: the client edits the draft
@@ -799,6 +804,7 @@ pub enum Response {
     CalendarExport(Bytes),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
+    CalendarReminder(Option<Box<CalendarOccurrence>>),
     QuotedDraft(Draft),
     EditableDraft(Box<crate::EditableDraft>),
     RemoteContentRules(Vec<RemoteContentRule>),
@@ -1661,6 +1667,12 @@ pub enum Command {
         id: CalendarEventId,
         uid: String,
     },
+    /// Announce this one reminder again in 5, 10 or 30 minutes, before
+    /// the occurrence ends. The event and its other reminders stay intact.
+    SnoozeCalendarReminder {
+        token: String,
+        minutes: u32,
+    },
     /// Sets the limits of a quota root of an IMAP account (`SETQUOTA`,
     /// RFC 9208): each resource in `limits` gets its limit, and a resource
     /// the list leaves out loses the one it had. A limit on a resource
@@ -2232,6 +2244,10 @@ pub enum Event {
     CalendarEventsChanged,
     /// An event's reminder came due while the engine runs.
     CalendarReminder {
+        /// Identifies this delivery without exposing an organizer's UID.
+        /// Earlier versions only supplied the event's reusable row id.
+        #[serde(default)]
+        token: Option<String>,
         event: CalendarEventId,
         calendar: CalendarId,
         /// The start of the occurrence the reminder is for, seconds since the
@@ -2241,6 +2257,9 @@ pub enum Event {
         /// whole day, the start of that day there. It may have passed.
         #[serde(default)]
         start: i64,
+        /// The instant after which this reminder can no longer be deferred.
+        #[serde(default)]
+        end: i64,
         #[serde(default)]
         all_day: bool,
         minutes_before: u32,
@@ -4859,6 +4878,10 @@ mod tests {
             zone: Some("Europe/Berlin".to_owned()),
         });
         round_trip(&Query::CalendarEvent { id: event.id });
+        round_trip(&Query::CalendarReminder {
+            token: "notice".to_owned(),
+        });
+        round_trip(&Response::CalendarReminder(None));
         round_trip(&Response::Calendars(vec![calendar.clone()]));
         round_trip(&Response::CalendarEvents(vec![CalendarOccurrence {
             event: event.id,
@@ -4921,21 +4944,39 @@ mod tests {
                 id: event.id,
                 uid: event.uid.clone(),
             },
+            Command::SnoozeCalendarReminder {
+                token: "notice".to_owned(),
+                minutes: 5,
+            },
         ] {
             round_trip(&command);
         }
         round_trip(&Event::CalendarsChanged);
         round_trip(&Event::CalendarEventsChanged);
         round_trip(&Event::CalendarReminder {
+            token: Some("notice".to_owned()),
             event: event.id,
             calendar: calendar.id,
             occurrence: time.seconds,
             start: time.seconds,
+            end: time.seconds + 3600,
             all_day: false,
             minutes_before: 10,
             summary: "Standup".to_owned(),
             location: Some("Room 1".to_owned()),
         });
+        let old: Event = serde_json::from_str(
+            r#"{"type":"calendar_reminder","data":{"event":1,"calendar":3,"occurrence":100,"minutes_before":10,"summary":"Standup","location":null}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            Event::CalendarReminder {
+                token: None,
+                end: 0,
+                ..
+            }
+        ));
         // A calendar command without optional fields reads them as absent.
         let command: Command =
             serde_json::from_str(r#"{"type":"save_calendar_event","data":{"draft":{"calendar":3,"summary":"Lunch","start":{"seconds":1,"zone":"utc","all_day":false}}}}"#)

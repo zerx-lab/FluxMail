@@ -2,6 +2,7 @@
 //! expanding and reminding what is in them.
 
 mod files;
+mod reminders;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1094,6 +1095,10 @@ pub(crate) fn check_reminders(
     let calendars = storage.calendars()?;
     let events = storage.calendar_events(from, window_end)?;
     let mut next = undo_deadline(storage, now);
+    let mut batch = reminders::Batch::new(now);
+    if let Some(at) = batch.deferred(storage, heard)? {
+        next = Some(next.map_or(at, |held| held.min(at)));
+    }
     let mut fired = shared
         .calendar_reminders
         .lock()
@@ -1111,26 +1116,13 @@ pub(crate) fn check_reminders(
         let invited = calendar
             .account
             .filter(|_| calendar.kind == CalendarKind::Invitations);
-        // A whole-day event's start names its date; its reminders fall at the
-        // start of that day where the person is, not at UTC midnight. A
-        // timed event's instants are already fixed, whatever the reader.
-        let reminder_zone = match &event.start.zone {
-            EventZone::Named(name) => TimeZone::get(name).unwrap_or(TimeZone::UTC),
-            _ => TimeZone::system(),
-        };
+        let reminder_zone = reminders::zone(&event);
         let occurrences = recurrence::expand(&event, from, window_end, &reminder_zone);
         for occurrence in occurrences {
             if occurrence.status == EventStatus::Cancelled {
                 continue;
             }
-            let (start, end) = if occurrence.all_day {
-                (
-                    local_day_start(occurrence.start, &reminder_zone),
-                    local_day_start(occurrence.end, &reminder_zone),
-                )
-            } else {
-                (occurrence.start, occurrence.end)
-            };
+            let (start, end) = reminders::times(&occurrence, &reminder_zone);
             for reminder in &occurrence.reminders {
                 let at = start.saturating_sub(i64::from(reminder.minutes_before) * 60);
                 if at > now {
@@ -1161,23 +1153,14 @@ pub(crate) fn check_reminders(
                     fired.insert(key);
                     continue;
                 }
-                storage.record_calendar_reminder(
-                    event.id,
-                    occurrence.start,
+                batch.announce(
+                    storage,
+                    &occurrence,
+                    (start, end),
                     reminder.minutes_before,
-                    now,
+                    None,
                 )?;
                 fired.insert(key);
-                storage.publish(Event::CalendarReminder {
-                    event: event.id,
-                    calendar: event.calendar,
-                    occurrence: occurrence.start,
-                    start,
-                    all_day: occurrence.all_day,
-                    minutes_before: reminder.minutes_before,
-                    summary: occurrence.summary.clone(),
-                    location: occurrence.location.clone(),
-                });
             }
         }
     }
@@ -1187,6 +1170,7 @@ pub(crate) fn check_reminders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod deferred;
     mod deletion;
     mod files;
     use crate::Clock;

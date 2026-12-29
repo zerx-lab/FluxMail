@@ -2025,16 +2025,32 @@ impl Storage for SqliteStorage {
             .run(move |db| calendar::calendar_reminder_fired(db, event, occurrence, minutes_before))
     }
 
-    fn record_calendar_reminder(
+    fn save_calendar_reminder(
         &mut self,
         event: CalendarEventId,
-        occurrence: i64,
-        minutes_before: u32,
-        fired_at: i64,
-    ) -> Result<(), StorageError> {
-        self.worker.run(move |db| {
-            calendar::record_calendar_reminder(db, event, occurrence, minutes_before, fired_at)
-        })
+        fire: fluxmail_engine::CalendarReminderFire,
+        previous: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let previous = previous.map(str::to_owned);
+        self.worker
+            .run(move |db| calendar::save_calendar_reminder(db, event, &fire, previous.as_deref()))
+    }
+
+    fn calendar_reminder_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<(CalendarEventId, fluxmail_engine::CalendarReminderFire)>, StorageError>
+    {
+        let token = token.to_owned();
+        self.worker
+            .run(move |db| calendar::calendar_reminder_by_token(db, &token))
+    }
+
+    fn snoozed_calendar_reminders(
+        &self,
+    ) -> Result<Vec<(CalendarEventId, fluxmail_engine::CalendarReminderFire)>, StorageError> {
+        self.worker
+            .run(|db| calendar::snoozed_calendar_reminders(db))
     }
 
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {

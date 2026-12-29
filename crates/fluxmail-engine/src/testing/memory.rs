@@ -78,7 +78,7 @@ struct StorageData {
     invitations: HashMap<(AccountId, String, String), InvitationRecord>,
     calendars: Vec<Calendar>,
     calendar_events: Vec<CalendarEvent>,
-    calendar_reminder_fires: HashMap<(CalendarEventId, i64, u32), i64>,
+    calendar_reminder_fires: HashMap<(CalendarEventId, i64, u32), crate::CalendarReminderFire>,
     last_calendar: i64,
     last_calendar_event: i64,
     last_account: i64,
@@ -6305,7 +6305,7 @@ impl Storage for MemoryStorage {
         for fire in fires {
             data.calendar_reminder_fires.insert(
                 (stored.id, fire.occurrence, fire.minutes_before),
-                fire.fired_at,
+                fire.clone(),
             );
         }
         data.calendar_events.push(stored.clone());
@@ -6342,13 +6342,7 @@ impl Storage for MemoryStorage {
         let fires = data
             .calendar_reminder_fires
             .extract_if(|(event, _, _), _| *event == id)
-            .map(
-                |((_, occurrence, minutes_before), fired_at)| crate::CalendarReminderFire {
-                    occurrence,
-                    minutes_before,
-                    fired_at,
-                },
-            )
+            .map(|(_, fire)| fire)
             .collect();
         data.writes += 1;
         Ok(Some(fires))
@@ -6364,22 +6358,46 @@ impl Storage for MemoryStorage {
         Ok(locked(&self.0).calendar_reminder_fires.contains_key(&key))
     }
 
-    fn record_calendar_reminder(
+    fn save_calendar_reminder(
         &mut self,
         event: CalendarEventId,
-        occurrence: i64,
-        minutes_before: u32,
-        fired_at: i64,
-    ) -> Result<(), StorageError> {
+        fire: crate::CalendarReminderFire,
+        previous: Option<&str>,
+    ) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
-        if let std::collections::hash_map::Entry::Vacant(entry) = data
-            .calendar_reminder_fires
-            .entry((event, occurrence, minutes_before))
-        {
-            entry.insert(fired_at);
+        let key = (event, fire.occurrence, fire.minutes_before);
+        let matches = match (data.calendar_reminder_fires.get(&key), previous) {
+            (None, None) => true,
+            (Some(old), Some(token)) => old.notice_token.as_deref() == Some(token),
+            _ => false,
+        };
+        if matches {
+            data.calendar_reminder_fires.insert(key, fire);
             data.writes += 1;
         }
-        Ok(())
+        Ok(matches)
+    }
+
+    fn calendar_reminder_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<(CalendarEventId, crate::CalendarReminderFire)>, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_reminder_fires
+            .iter()
+            .find(|(_, fire)| fire.notice_token.as_deref() == Some(token))
+            .map(|((id, _, _), fire)| (*id, fire.clone())))
+    }
+
+    fn snoozed_calendar_reminders(
+        &self,
+    ) -> Result<Vec<(CalendarEventId, crate::CalendarReminderFire)>, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_reminder_fires
+            .iter()
+            .filter(|(_, fire)| fire.snoozed_until.is_some())
+            .map(|((id, _, _), fire)| (*id, fire.clone()))
+            .collect())
     }
 
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {

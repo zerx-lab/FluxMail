@@ -12218,7 +12218,9 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         CalendarEvent, CalendarEventId, CalendarKind, EventOverride, EventReminder, EventStatus,
         EventTime, EventZone,
     };
-    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calendar.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
     let calendar = storage
         .insert_calendar(
             "Personal",
@@ -12358,20 +12360,35 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
     // SQLite can assign the deleted row id to a new meeting at the same
     // time. Undo must attach the old history only to the restored meeting.
     let start = far.start.seconds;
-    storage
-        .record_calendar_reminder(far.id, start, 10, start - 600)
-        .unwrap();
+    let alarm = fluxmail_engine::CalendarReminderFire {
+        occurrence: start,
+        minutes_before: 10,
+        fired_at: start - 600,
+        instance_start: Some(start),
+        notice_token: Some("notice".to_owned()),
+        snoozed_until: Some(start - 300),
+    };
+    assert!(
+        storage
+            .save_calendar_reminder(far.id, alarm.clone(), None)
+            .unwrap()
+    );
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        storage.snoozed_calendar_reminders().unwrap(),
+        [(far.id, alarm.clone())]
+    );
     let fires = storage
         .delete_calendar_event_with_reminders(far.id)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        fires,
-        [fluxmail_engine::CalendarReminderFire {
-            occurrence: start,
-            minutes_before: 10,
-            fired_at: start - 600,
-        }]
+    assert_eq!(fires.as_slice(), std::slice::from_ref(&alarm));
+    assert!(
+        storage
+            .calendar_reminder_by_token("notice")
+            .unwrap()
+            .is_none()
     );
     let other = storage
         .insert_calendar_event(&CalendarEvent {
@@ -12384,6 +12401,40 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         .insert_calendar_event_with_reminders(&far, &fires)
         .unwrap();
     assert_ne!(restored.id, other.id);
+    assert_eq!(
+        storage.calendar_reminder_by_token("notice").unwrap(),
+        Some((restored.id, alarm.clone()))
+    );
+    let delivered = fluxmail_engine::CalendarReminderFire {
+        notice_token: Some("again".to_owned()),
+        snoozed_until: None,
+        ..alarm.clone()
+    };
+    assert!(
+        storage
+            .save_calendar_reminder(restored.id, delivered, Some("notice"))
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .save_calendar_reminder(restored.id, alarm, Some("notice"))
+            .unwrap()
+    );
+    assert!(storage.snoozed_calendar_reminders().unwrap().is_empty());
+    assert!(
+        storage
+            .calendar_reminder_by_token("notice")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage
+            .calendar_reminder_by_token("again")
+            .unwrap()
+            .unwrap()
+            .0,
+        restored.id
+    );
     assert!(
         !storage
             .calendar_reminder_fired(other.id, start, 10)

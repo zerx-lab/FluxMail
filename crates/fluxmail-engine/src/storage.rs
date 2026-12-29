@@ -1807,7 +1807,39 @@ pub trait Storage: Send {
         occurrence: i64,
         minutes_before: u32,
         fired_at: i64,
-    ) -> Result<(), StorageError>;
+    ) -> Result<(), StorageError> {
+        self.save_calendar_reminder(
+            event,
+            CalendarReminderFire {
+                occurrence,
+                minutes_before,
+                fired_at,
+                ..CalendarReminderFire::default()
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Records a new fire only once. With a previous delivery token, only
+    /// updates that delivery. False means another value was already there.
+    fn save_calendar_reminder(
+        &mut self,
+        event: CalendarEventId,
+        fire: CalendarReminderFire,
+        previous: Option<&str>,
+    ) -> Result<bool, StorageError>;
+
+    /// The fire a notification identified, even after restarting.
+    fn calendar_reminder_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<(CalendarEventId, CalendarReminderFire)>, StorageError>;
+
+    /// Only the reminders explicitly deferred by the person.
+    fn snoozed_calendar_reminders(
+        &self,
+    ) -> Result<Vec<(CalendarEventId, CalendarReminderFire)>, StorageError>;
 
     // Contacts
 
@@ -2028,11 +2060,16 @@ pub struct SenderLogoRecord {
 }
 
 /// A reminder already announced for an event. Its storage id can change on undo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CalendarReminderFire {
     pub occurrence: i64,
     pub minutes_before: u32,
     pub fired_at: i64,
+    /// The original recurrence id, even when this occurrence moved.
+    pub instance_start: Option<i64>,
+    /// A fresh identifier for each notification, independent of reusable row ids.
+    pub notice_token: Option<String>,
+    pub snoozed_until: Option<i64>,
 }
 
 /// What an account remembers of one calendar event, or one instance of a

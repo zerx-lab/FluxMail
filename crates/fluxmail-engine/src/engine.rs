@@ -331,6 +331,9 @@ impl Engine {
             Query::CalendarEvent { id } => self
                 .calendar_event(id)
                 .map(|event| Response::CalendarEvent(event.map(Box::new))),
+            Query::CalendarReminder { token } => self
+                .calendar_reminder(&token)
+                .map(|item| Response::CalendarReminder(item.map(Box::new))),
             Query::CardDav { account } => self.card_dav(account).map(Response::CardDav),
             Query::DiscoverCardDav {
                 account,
@@ -629,6 +632,9 @@ impl Engine {
             }
             Command::UndoCalendarDeletion { calendar, id, uid } => {
                 self.undo_calendar_deletion(calendar, id, &uid)
+            }
+            Command::SnoozeCalendarReminder { token, minutes } => {
+                self.snooze_calendar_reminder(&token, minutes)
             }
             Command::RemoveDirectory { id } => self.remove_directory(id),
             Command::ImportDiscoveredCertificate {
