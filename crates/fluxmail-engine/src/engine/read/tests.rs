@@ -81,8 +81,31 @@ fn a_tag_filter_is_judged_here_and_not_sent_to_servers() {
         tag: Some(TagId::new(1)),
         ..SearchCriteria::default()
     };
-    assert!(super::judged_here_only(&mutual));
-    assert!(!super::judged_here_only(&SearchCriteria::default()));
+    assert!(mutual.local_only());
+    assert!(!SearchCriteria::default().local_only());
+}
+
+#[test]
+fn a_remote_request_for_a_local_folder_keeps_hits_without_claiming_a_server_answer() {
+    let rig = Rig::new(server());
+    let mut storage = rig.fx.storage.clone();
+    let owner = rig.mailbox("INBOX").account;
+    let folder = storage
+        .create_local_mailbox(owner, vec!["Local".into()], MailboxRole::Other)
+        .unwrap()
+        .mailbox
+        .id;
+    storage.seed_message(folder, 1, "Local chart", 1);
+    rig.fx.server.clear_calls();
+    let mut request = search(SearchScope::Mailbox(folder), SearchCriteria::default(), 10);
+    request.remote = true;
+    let result = run(&rig, request).unwrap();
+    assert_eq!(subjects(&result), ["Local chart"]);
+    assert_eq!(result.remote, RemoteSearch::NotRequested);
+    assert!(rig.fx.server.calls().iter().all(|call| !matches!(
+        call,
+        Call::Search(_) | Call::SearchMailboxes(_) | Call::SearchFetch { .. }
+    )));
 }
 
 #[test]

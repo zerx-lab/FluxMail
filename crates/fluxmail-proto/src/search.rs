@@ -88,6 +88,21 @@ pub struct SearchCriteria {
 }
 
 impl SearchCriteria {
+    /// Whether these criteria can only be checked against mail on this
+    /// device. A search with any one of them sends no criteria to a server.
+    #[must_use]
+    pub fn local_only(&self) -> bool {
+        self.tag.is_some()
+            || self.local_original.is_some()
+            || [&self.attachment_name, &self.attachment_type]
+                .into_iter()
+                .any(|criterion| {
+                    criterion
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+    }
+
     /// These criteria with [`older_than`](Self::older_than) and
     /// [`younger_than`](Self::younger_than) turned into the dates they mean
     /// at `now` (seconds since the Unix epoch): the narrower of the date
@@ -154,9 +169,9 @@ impl SearchCursor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteSearch {
-    /// The search did not ask the servers: [`Search::remote`] is `false`, or
-    /// the criteria can only be judged on the messages stored here
-    /// (attachment details, tags, or [`SearchCriteria::local_original`]).
+    /// No server was asked. The request was local, the criteria are
+    /// [`SearchCriteria::local_only`], or the scope has no searchable
+    /// server folder.
     NotRequested,
     /// Every server asked answered; the messages include what they found.
     Complete,
@@ -295,6 +310,26 @@ pub struct ThreadNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_eligibility_uses_the_same_nonempty_attachment_filters_as_search() {
+        let mut criteria = SearchCriteria {
+            body: Some("invoice".into()),
+            has_attachments: Some(true),
+            attachment_name: Some("  ".into()),
+            attachment_type: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(!criteria.local_only());
+        criteria.attachment_type = Some(" application/pdf ".into());
+        assert!(criteria.local_only());
+        criteria.attachment_type = None;
+        criteria.attachment_name = Some("receipt".into());
+        assert!(criteria.local_only());
+        criteria.attachment_name = None;
+        criteria.local_original = Some(false);
+        assert!(criteria.local_only());
+    }
 
     #[test]
     fn relative_ages_become_the_dates_they_mean_and_keep_the_narrower_bound() {

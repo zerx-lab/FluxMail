@@ -544,17 +544,12 @@ impl Engine {
                 })
             })
             .transpose()?;
-        let asks_servers = search.remote && !judged_here_only(&search.criteria);
-        let remote = if asks_servers {
-            RemoteSearch::Complete
-        } else {
-            RemoteSearch::NotRequested
-        };
+        let asks_servers = search.remote && !search.criteria.local_only();
         let limit = search.limit.min(Self::MAX_PAGE_SIZE);
         if limit == 0 {
             return Ok(SearchResult {
                 messages: Vec::new(),
-                remote,
+                remote: RemoteSearch::NotRequested,
                 next: None,
                 snippets: Vec::new(),
             });
@@ -578,7 +573,13 @@ impl Engine {
         let mut more = hits.len() > page;
         if servers.is_empty() {
             hits.truncate(page);
-            return self.with_snippets(hits, more, remote, &criteria, Vec::new());
+            return self.with_snippets(
+                hits,
+                more,
+                RemoteSearch::NotRequested,
+                &criteria,
+                Vec::new(),
+            );
         }
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
@@ -902,7 +903,10 @@ fn searchable(
         }
     };
     mailboxes.retain(|stored| {
-        stored.mailbox.selectable && !stored.local && !ops::is_placeholder(&stored.remote)
+        stored.mailbox.selectable
+            && stored.mailbox.rights.is_none_or(|rights| rights.read)
+            && !stored.local
+            && !ops::is_placeholder(&stored.remote)
     });
     let mut labelled = BTreeSet::new();
     if matches!(scope, SearchScope::All | SearchScope::Account(_)) {
@@ -933,21 +937,6 @@ fn searchable(
         }
     }
     Ok(servers)
-}
-
-/// Whether only the messages stored here can be judged against `criteria`:
-/// the names and types of files are indexed with the text of the bodies
-/// read here, and no server is asked to match them.
-fn judged_here_only(criteria: &SearchCriteria) -> bool {
-    criteria.tag.is_some()
-        || criteria.local_original.is_some()
-        || [&criteria.attachment_name, &criteria.attachment_type]
-            .into_iter()
-            .any(|criterion| {
-                criterion
-                    .as_deref()
-                    .is_some_and(|text| !text.trim().is_empty())
-            })
 }
 
 /// `criteria` narrowed to the dates a cursor leaves: its own second or
