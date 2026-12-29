@@ -615,6 +615,7 @@
   "organizer.team.batch_hint": "%{count} selected. Leave a field blank to keep its value. Adding a label creates a local follow-up if needed. No one is notified.",
   "organizer.team.account": "Choose an account",
   "organizer.team.unavailable": "This account is no longer available.",
+  "organizer.team.scope_changed": "The mailbox changed. Review the current follow-ups before continuing.",
   "organizer.team.clear_filter": "Clear filters",
   "organizer.team.apply_filter": "Apply filters",
   "organizer.team.project": "Project",

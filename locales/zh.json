@@ -615,6 +615,7 @@
   "organizer.team.batch_hint": "已选择 %{count} 项。留空保留原值。填写标记时，尚无本机待办的邮件会新建待办。不会通知任何人。",
   "organizer.team.account": "选择账户",
   "organizer.team.unavailable": "此账户已不可用。",
+  "organizer.team.scope_changed": "邮箱已切换，请重新核对当前邮箱的待办。",
   "organizer.team.clear_filter": "清除筛选",
   "organizer.team.apply_filter": "应用筛选",
   "organizer.team.project": "所属项目",

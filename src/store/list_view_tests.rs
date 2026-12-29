@@ -2,6 +2,7 @@
 //! states told and page reads held back as a slow server would.
 
 mod server;
+mod team;
 
 use std::{
     cell::{Cell, RefCell},
@@ -65,6 +66,9 @@ struct HoldingBackend(SharedBackend);
 
 impl Backend for HoldingBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if matches!(&query, Query::Organizer(_)) {
+            team::before_page();
+        }
         let remote = match &query {
             Query::SearchChecked {
                 search,
@@ -190,6 +194,7 @@ fn ListApp() -> impl IntoElement {
     let store = use_context::<Store>().unwrap();
     let nav = use_context::<crate::nav::Nav>().unwrap();
     server::fixture(store);
+    team::fixture(store);
     on_host_event("open-account", move |id| {
         nav.open_account_settings(serde_json::from_value(id.clone()).unwrap());
     });

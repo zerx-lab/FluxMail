@@ -68,12 +68,14 @@ struct Center {
     scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
     team: Signal<team::Values>,
     editing_team: Signal<Option<team::Mode>>,
+    team_target: Signal<Option<team::Target>>,
     views_open: Signal<bool>,
     progress_open: Signal<bool>,
     view_source: Signal<Option<crate::store::task_views::MailboxKey>>,
     handoff: Signal<Option<handoff::Selection>>,
     customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
+    undo_target: Signal<Option<team::Target>>,
     cache: Signal<Option<(Option<AccountId>, AttachmentCache)>>,
     feedback: Signal<HashMap<MessageId, (String, bool)>>,
     summary: Signal<String>,
@@ -115,12 +117,14 @@ impl Center {
             scheduling: signal(None),
             team: signal(team::Values::default()),
             editing_team: signal(None),
+            team_target: signal(None),
             views_open: signal(false),
             progress_open: signal(false),
             view_source: signal(None),
             handoff: signal(None),
             customizing: signal(false),
             task_undo: signal(Rc::new(Vec::new())),
+            undo_target: signal(None),
             cache: signal(None),
             feedback: signal(HashMap::new()),
             summary: signal(String::new()),
@@ -182,6 +186,7 @@ impl Center {
     fn switch_account(self, id: Option<AccountId>) {
         if self.account.get_untracked() != id {
             self.task_undo.set(Rc::new(Vec::new()));
+            self.undo_target.set(None);
             self.team.set(team::Values::default());
             if self.view_source.with_untracked(Option::is_some) {
                 self.clear_filter();
@@ -332,32 +337,51 @@ fn panel(state: Center) -> impl IntoElement {
     store.notifications().defer_sync();
     let busy = state.busy;
     // A restore or a delegated mailbox switch can keep the same numeric
-    // account id. Never carry saved criteria or a selection into that scope.
+    // account id. Never carry typed or saved criteria into the new mailbox.
     let outdated = computed(move || {
-        state.view_source.with(|origin| {
-            origin.as_ref().is_some_and(|key| {
-                state
-                    .account
-                    .get()
-                    .and_then(|id| store.task_scope(id))
-                    .as_ref()
-                    != Some(key)
+        state
+            .team_target
+            .with(|target| target.as_ref().is_some_and(|target| !target.current(store)))
+            || state.view_source.with(|origin| {
+                origin.as_ref().is_some_and(|key| {
+                    state
+                        .account
+                        .get()
+                        .and_then(|id| store.task_scope(id))
+                        .as_ref()
+                        != Some(key)
+                })
             })
-        })
     });
     effect(move || {
         if outdated.get() {
             batch(|| {
                 state.views_open.set(false);
                 state.editing_team.set(None);
+                state.team_target.set(None);
                 state.scheduling.set(None);
                 state.handoff.set(None);
                 state.task_undo.set(Rc::new(Vec::new()));
+                state.undo_target.set(None);
                 state.clear_filter();
                 state.filter.set(Filter::Active);
-                state
-                    .issue
-                    .set(Some(Message::Label(crate::store::task_views::CHANGED)));
+                // The same numeric account and an already-empty search can
+                // otherwise leave the resource key unchanged after reset.
+                state.refresh();
+                state.issue.set(Some(team::CHANGED));
+            });
+        }
+    });
+    // An undo receipt may belong to another mailbox in a unified list.
+    // Expiring it must not discard unrelated input in the open editor.
+    effect(move || {
+        if state
+            .undo_target
+            .with(|target| target.as_ref().is_some_and(|target| !target.current(store)))
+        {
+            batch(|| {
+                state.task_undo.set(Rc::new(Vec::new()));
+                state.undo_target.set(None);
             });
         }
     });

@@ -10,9 +10,11 @@ use super::{Center, schedule};
 use crate::{
     i18n::tr,
     pages::records::team,
-    store::Message,
+    store::{Message, Store, task_views::MailboxKey},
     ui::{self, ButtonSize, Icon, Variant},
 };
+
+pub(super) const CHANGED: Message = Message::Label("organizer.team.scope_changed");
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct Values {
@@ -62,6 +64,24 @@ pub(super) enum Mode {
     Batch(Rc<Vec<OrganizerItem>>),
 }
 
+/// A delegated mailbox can change without changing the account number.
+/// Display names and sync settings do not identify a mailbox.
+#[derive(Clone, PartialEq)]
+pub(super) struct Target {
+    id: AccountId,
+    key: MailboxKey,
+}
+
+impl Target {
+    fn capture(store: Store, id: AccountId) -> Option<Self> {
+        store.task_scope(id).map(|key| Self { id, key })
+    }
+
+    pub(super) fn current(&self, store: Store) -> bool {
+        store.task_scope(self.id).as_ref() == Some(&self.key)
+    }
+}
+
 pub(super) fn account(rows: &[OrganizerItem]) -> Result<AccountId, Message> {
     let id = rows.first().ok_or(Message::NotFound)?.message.account;
     if rows.iter().any(|row| row.message.account != id) {
@@ -71,7 +91,21 @@ pub(super) fn account(rows: &[OrganizerItem]) -> Result<AccountId, Message> {
 }
 
 pub(super) fn filter_button(state: Center) -> impl IntoElement {
-    let open = move || state.editing_team.set(Some(Mode::Filter));
+    let open =
+        move || {
+            let account = state.account.get_untracked().or_else(|| {
+                match state.store.account_ids().as_slice() {
+                    [only] => Some(*only),
+                    _ => None,
+                }
+            });
+            batch(|| {
+                state
+                    .team_target
+                    .set(account.and_then(|id| Target::capture(state.store, id)));
+                state.editing_team.set(Some(Mode::Filter));
+            });
+        };
     dynamic(move || {
         let label = tr("organizer.team.filter");
         let button = if !ui::is_cramped() {
@@ -96,8 +130,13 @@ pub(super) fn batch_button(
                 return;
             }
             let rows = untracked(|| state.selected());
-            match account(&rows) {
-                Ok(_) => state.editing_team.set(Some(Mode::Batch(Rc::new(rows)))),
+            match account(&rows)
+                .and_then(|id| Target::capture(state.store, id).ok_or(Message::NotFound))
+            {
+                Ok(target) => batch(|| {
+                    state.team_target.set(Some(target));
+                    state.editing_team.set(Some(Mode::Batch(Rc::new(rows))));
+                }),
                 Err(error) => state.issue.set(Some(error)),
             }
         })
@@ -181,34 +220,31 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
     let active = initial.active();
     let project = Label::new(initial.project);
     let person = Label::new(initial.person);
-    let selected = signal(match &mode {
-        Mode::Batch(rows) => account(rows).ok(),
-        Mode::Filter => {
-            state
-                .account
-                .get_untracked()
-                .or_else(|| match store.accounts().as_slice() {
-                    [only] => Some(only.id),
-                    _ => None,
-                })
-        }
-    });
+    let selected = state.team_target;
     let available = computed(move || {
-        selected
-            .get()
-            .filter(|id| !store.folder_account_address(*id).is_empty())
+        selected.with(|target| {
+            target
+                .as_ref()
+                .filter(|target| target.current(store))
+                .map(|target| target.id)
+        })
     });
     let select_account = move |next| {
-        if selected.get_untracked() != Some(next) {
+        if available.get_untracked() != Some(next) {
             batch(|| {
                 project.reset();
                 person.reset();
                 error.set(None);
-                selected.set(Some(next));
+                selected.set(Target::capture(store, next));
             });
         }
     };
-    let close = move || state.editing_team.set(None);
+    let close = move || {
+        batch(|| {
+            state.editing_team.set(None);
+            selected.set(None);
+        })
+    };
     let title = if editing {
         "organizer.team.batch"
     } else {
@@ -219,7 +255,10 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
         Mode::Batch(rows) => nsh_core::t!("organizer.team.batch_hint", count = rows.len()),
     };
     let apply = move || {
-        let Some(id) = available.get_untracked() else {
+        let Some(target) = selected
+            .get_untracked()
+            .filter(|target| target.current(store))
+        else {
             return;
         };
         if state.busy.get_untracked() {
@@ -238,7 +277,8 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
         };
         match &mode {
             Mode::Filter => batch(|| {
-                state.switch_account(Some(id));
+                state.switch_account(Some(target.id));
+                state.view_source.set(Some(target.key));
                 state.team.set(values);
                 state.search();
                 close();
@@ -250,9 +290,15 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
                     return;
                 }
                 state.start();
-                close();
+                // Keep the editor's original target until the last write,
+                // including the asynchronous page check before the first.
+                state.editing_team.set(None);
                 state.store.run_operation(async move {
-                    state.finish(schedule::save(state, edits).await);
+                    let result = schedule::save_for(state, edits, Some(target)).await;
+                    if state.owner.is_live() {
+                        selected.set(None);
+                    }
+                    state.finish(result);
                 });
             }
         }
