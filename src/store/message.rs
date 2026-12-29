@@ -26,6 +26,7 @@ pub(crate) enum Message {
     Unsubscribe(UnsubscribeError),
     /// The passphrase does not open the backup's secret keys.
     WrongPassphrase,
+    InvalidMaildirFolder(String),
     Label(&'static str),
     Server(SharedString),
     RateLimited,
@@ -74,6 +75,7 @@ impl Message {
                 UnsubscribeError::Changed => "mail.reader.unsubscribe.changed",
             },
             Self::WrongPassphrase => "errors.failure.wrong_passphrase",
+            Self::InvalidMaildirFolder(_) => "data.import.check.folder_name",
             Self::Label(key) => key,
             Self::Server(_) => "errors.failure.invalid",
             Self::RateLimited => "errors.failure.rate_limited",
@@ -95,7 +97,8 @@ impl Message {
     fn detail(&self) -> Option<&str> {
         match self {
             Self::Server(detail) => Some(detail.as_ref()),
-            Self::Invalid(detail)
+            Self::InvalidMaildirFolder(detail)
+            | Self::Invalid(detail)
             | Self::Unavailable(detail)
             | Self::Internal(detail)
             | Self::Denied(detail)

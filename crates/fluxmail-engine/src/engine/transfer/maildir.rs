@@ -18,7 +18,7 @@
 //! (`%`, `.`, `/`, `\`, `:`, `?`, `*`, `"`, `<`, `>`, `|`) is written `%` and
 //! its two hex digits.
 
-use fluxmail_proto::{MessageFlags, MessageId};
+use fluxmail_proto::{MailImportSource, MessageFlags, MessageId};
 
 /// The directories of a Maildir.
 pub(super) const CUR: &str = "cur";
@@ -111,24 +111,6 @@ pub(super) fn escape(name: &str) -> String {
     out
 }
 
-/// What [`escape`] made of a name; `None` for text it could not have made.
-pub(super) fn unescape(text: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'%' {
-            let digits = text.get(index + 1..index + 3)?;
-            out.push(u8::from_str_radix(digits, 16).ok()?);
-            index += 3;
-        } else {
-            out.push(byte);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 /// The folder's directory below a Maildir++ root: `.Parent.Child`.
 pub(super) fn folder_dir(path: &[String]) -> String {
     let mut name = String::new();
@@ -142,9 +124,7 @@ pub(super) fn folder_dir(path: &[String]) -> String {
 /// The folder a directory of a Maildir++ root is: `None` for a name that is
 /// no folder's (the root's own `cur`, a stray file).
 pub(super) fn folder_of_dir(name: &str) -> Option<Vec<String>> {
-    let rest = name.strip_prefix('.')?;
-    let parts: Option<Vec<String>> = rest.split('.').map(unescape).collect();
-    parts.filter(|parts| parts.iter().all(|part| !part.is_empty()))
+    MailImportSource::maildir_folder(name)
 }
 
 /// The name of the mbox file of a folder: its path joined by dots.

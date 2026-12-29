@@ -2,13 +2,14 @@
 //! the engine thread.
 
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions, Permissions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use fluxmail_proto::{Bytes, EmailAddress, MessageFormat};
+use fluxmail_proto::{Bytes, EmailAddress, MailImportSource, MessageFormat};
 use serde::{Deserialize, de::IgnoredAny};
 
 use super::Message;
@@ -374,18 +375,33 @@ pub(super) fn count_maildir(path: &Path) -> Result<u32, Message> {
 /// below it.
 pub(super) fn count_maildir_tree(path: &Path) -> Result<u32, Message> {
     let mut total = maildir_messages(path)?;
+    let mut folders = HashSet::new();
     for entry in fs::read_dir(path).map_err(failed)? {
         let entry = entry.map_err(failed)?;
         let kind = entry.file_type().map_err(failed)?;
         if !kind.is_dir() && !kind.is_file() {
             return Err(Message::Label("data.import.check.regular"));
         }
-        if entry.file_name().to_string_lossy().starts_with('.')
-            && kind.is_dir()
-            && let Some(messages) = maildir_messages(&entry.path())?
-        {
-            total = Some(total.unwrap_or(0).saturating_add(messages));
+        let name = entry.file_name();
+        if !kind.is_dir() || matches!(name.to_str(), Some("cur" | "new" | "tmp")) {
+            continue;
         }
+        let Some(messages) = maildir_messages(&entry.path())? else {
+            continue;
+        };
+        if messages > 0
+            && !name
+                .to_str()
+                .and_then(MailImportSource::maildir_folder)
+                .is_some_and(|folder| folders.insert(folder))
+        {
+            // Only the local notice gets the basename. Avoid passing a path
+            // or control characters on to the engine or the screen reader.
+            return Err(Message::InvalidMaildirFolder(
+                name.to_string_lossy().replace(char::is_control, "�"),
+            ));
+        }
+        total = Some(total.unwrap_or(0).saturating_add(messages));
     }
     match total {
         None => Err(Message::Label("data.import.not_maildir")),

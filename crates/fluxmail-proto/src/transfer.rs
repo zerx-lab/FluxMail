@@ -133,8 +133,8 @@ pub struct ExportReport {
     pub folders: u32,
     /// Messages written.
     pub messages: u32,
-    /// Messages left out because they were deleted, here or on their server,
-    /// while the export ran.
+    /// Messages deleted or moved out of their original folder while the
+    /// export ran.
     pub skipped: u32,
     /// Messages left out because their original was unavailable locally in
     /// offline mode, the server refused it or a move had not reached it.
@@ -175,6 +175,32 @@ pub enum MailImportSource {
         account: AccountId,
         path: String,
     },
+}
+
+impl MailImportSource {
+    /// Decode a Maildir++ folder below the inbox. The picker and importer
+    /// must agree on every name that contributes messages to a tree.
+    pub fn maildir_folder(name: &str) -> Option<Vec<String>> {
+        fn decode(part: &str) -> Option<String> {
+            let mut bytes = part.bytes();
+            let mut out = Vec::with_capacity(part.len());
+            while let Some(byte) = bytes.next() {
+                if byte == b'%' {
+                    let hex = [bytes.next()?, bytes.next()?];
+                    if !hex.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+                } else {
+                    out.push(byte);
+                }
+            }
+            let value = String::from_utf8(out).ok()?;
+            (!value.trim().is_empty() && !value.chars().any(char::is_control)).then_some(value)
+        }
+
+        name.strip_prefix('.')?.split('.').map(decode).collect()
+    }
 }
 
 /// What an import of mail did
@@ -394,6 +420,26 @@ mod tests {
         let json = serde_json::to_string(value).unwrap();
         let back: T = serde_json::from_str(&json).unwrap();
         assert_eq!(&back, value, "through {json}");
+    }
+
+    #[test]
+    fn maildir_folder_names_decode_escapes_and_refuse_empty_or_unreadable_parts() {
+        assert_eq!(
+            MailImportSource::maildir_folder(".Work.%E5%8F%91%E7%A5%A8%2E100%25"),
+            Some(vec!["Work".to_owned(), "发票.100%".to_owned()])
+        );
+        for bad in [
+            "cur",
+            ".A..B",
+            ".A%zz",
+            ".X%FF",
+            ".Empty.%20",
+            ".Bad%00",
+            ".Bad%+1",
+            ".100%",
+        ] {
+            assert_eq!(MailImportSource::maildir_folder(bad), None, "{bad}");
+        }
     }
 
     #[test]

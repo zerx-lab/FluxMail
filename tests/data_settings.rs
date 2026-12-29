@@ -704,6 +704,43 @@ fn an_account_is_exported_and_its_maildirs_come_back() {
 }
 
 #[test]
+fn an_unreadable_maildir_subfolder_is_named_before_any_mail_is_imported_and_can_be_retried() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let mut app = open(dir.path());
+    let root = files.path().join("tree");
+    let bad = root.join(".100%");
+    // A POP3 inbox belongs to the server. Both import destinations in
+    // this fixture must be local folders.
+    let ready = root.join(".Receipts/new");
+    fs::create_dir_all(bad.join("cur")).unwrap();
+    fs::create_dir_all(&ready).unwrap();
+    fs::create_dir_all(root.join(".metadata")).unwrap();
+    write(&ready, "one", "Subject: Receipt copy\n\nOne.\n");
+    write(&bad.join("cur"), "two", "Subject: Nested copy\n\nTwo.\n");
+    app.on_open_dialog(vec![root.clone()]).unwrap();
+    app.press(IMPORT_MAILDIR).unwrap();
+    let title = "Couldn’t import mail";
+    wait_for(&mut app, title);
+    let notice = announced(&app, title);
+    assert!(notice.contains("“.100%”"), "{notice}");
+    assert!(!notice.contains(&root.display().to_string()), "{notice}");
+    assert!(subjects(dir.path(), folders.inbox).is_empty());
+    assert_eq!(subjects(dir.path(), folders.receipts).len(), 2);
+    assert!(subjects(dir.path(), folders.trash).is_empty());
+
+    fs::rename(&bad, root.join(".Trash")).unwrap();
+    app.press(RETRY_MAILDIR).unwrap();
+    wait_for(&mut app, "Import finished. Messages: 2");
+    assert!(subjects(dir.path(), folders.inbox).is_empty());
+    assert_eq!(
+        subjects(dir.path(), folders.receipts),
+        ["Read note", "Receipt copy", "Unread note"]
+    );
+    assert_eq!(subjects(dir.path(), folders.trash), ["Nested copy"]);
+}
+
+#[test]
 fn imports_name_the_files_that_failed() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());

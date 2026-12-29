@@ -541,15 +541,19 @@ fn a_message_exported_from_a_folder_is_not_imported_into_it_again() {
     assert_eq!((reports[0].stored, reports[0].skipped), (0, 1));
 }
 
-/// A file system where the messages `doomed` are deleted from `storage` as
-/// the first message of an export is written.
-struct DeletingFiles {
-    files: FakeFiles,
-    storage: MemoryStorage,
-    doomed: Mutex<Vec<MessageId>>,
+enum DuringExport {
+    Delete(Vec<MessageId>),
+    Move(MessageId, MailboxId),
 }
 
-impl Files for DeletingFiles {
+/// Simulate a sync changing the mail as the first export file is opened.
+struct ChangingFiles {
+    files: FakeFiles,
+    storage: MemoryStorage,
+    change: Mutex<Option<DuringExport>>,
+}
+
+impl Files for ChangingFiles {
     fn join(&self, dir: &str, name: &str) -> String {
         self.files.join(dir, name)
     }
@@ -559,8 +563,16 @@ impl Files for DeletingFiles {
     }
 
     fn create(&self, path: &str) -> Result<Box<dyn FileWriter>, FileError> {
-        let doomed = std::mem::take(&mut *self.doomed.lock().unwrap());
-        self.storage.clone().delete_messages(&doomed).unwrap();
+        let mut storage = self.storage.clone();
+        match self.change.lock().unwrap().take() {
+            Some(DuringExport::Delete(doomed)) => {
+                storage.delete_messages(&doomed).unwrap();
+            }
+            Some(DuringExport::Move(id, to)) => {
+                storage.move_messages(&[id], to, false).unwrap();
+            }
+            None => {}
+        }
         self.files.create(path)
     }
 
@@ -1018,10 +1030,10 @@ fn mail_deleted_during_an_export_does_not_end_it() {
     // The last one of the first page, and one further down.
     let doomed = vec![listed[99].id, listed[180].id];
     let mut services = fx.services();
-    services.files = Box::new(DeletingFiles {
+    services.files = Box::new(ChangingFiles {
         files: fx.files.clone(),
         storage: fx.storage.clone(),
-        doomed: Mutex::new(doomed),
+        change: Mutex::new(Some(DuringExport::Delete(doomed))),
     });
     let engine = Engine::new(services, crate::testing::manual_sync(50));
 
@@ -1037,6 +1049,63 @@ fn mail_deleted_during_an_export_does_not_end_it() {
 
     assert_eq!((done.messages, done.skipped), (248, 2));
     assert_eq!(fx.files.paths().len(), 248);
+}
+
+#[test]
+fn an_account_export_never_loses_or_repeats_a_move_between_two_folders_silently() {
+    for (format, move_first, expected) in [
+        (ArchiveFormat::Mbox, false, (1, 1)),
+        (ArchiveFormat::Maildir, false, (1, 1)),
+        // The first original has already been read when its Maildir file
+        // opens. It must not turn up again in the second folder.
+        (ArchiveFormat::Maildir, true, (2, 0)),
+    ] {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.com").id;
+        let seed = |name: &str, role, body: &[u8]| {
+            let mut storage = fx.storage.clone();
+            let folder = storage
+                .create_local_mailbox(account, vec![name.to_owned()], role)
+                .unwrap()
+                .mailbox
+                .id;
+            let id = storage.seed_message(folder, 1, name, 123).id;
+            storage
+                .set_message_body(id, body.to_vec(), String::new())
+                .unwrap();
+            (folder, id)
+        };
+        let (inbox, first) = seed("Inbox", MailboxRole::Inbox, PLAIN);
+        let (archive, second) = seed("Archive", MailboxRole::Archive, QUOTING);
+        let change = if move_first {
+            DuringExport::Move(first, archive)
+        } else {
+            DuringExport::Move(second, inbox)
+        };
+        let mut services = fx.services();
+        services.files = Box::new(ChangingFiles {
+            files: fx.files.clone(),
+            storage: fx.storage.clone(),
+            change: Mutex::new(Some(change)),
+        });
+        let engine = Engine::new(services, crate::testing::manual_sync(50));
+        let done = report(
+            engine
+                .query(Query::ExportArchive {
+                    scope: ArchiveScope::Account(account),
+                    source: ArchiveSource::LocalOnly,
+                    format,
+                    path: "tree".to_owned(),
+                })
+                .unwrap(),
+        );
+        assert_eq!((done.messages, done.skipped), expected, "{format:?}");
+        assert_eq!(done.unreadable, 0);
+        assert_eq!(
+            fx.storage.listing(archive).len(),
+            if move_first { 2 } else { 0 }
+        );
+    }
 }
 
 #[test]
@@ -1071,6 +1140,41 @@ fn folders_of_one_name_in_and_beside_the_inbox_export_apart() {
     assert_eq!(mail_in(".Archive"), [PLAIN], "{paths:?}");
     assert_eq!(mail_in(".INBOX.Archive"), [QUOTING], "{paths:?}");
     assert_eq!(mail_in(".Work"), [PLAIN], "{paths:?}");
+}
+
+#[test]
+fn a_maildir_tree_checks_subfolder_names_before_importing_the_inbox() {
+    let rig = Rig::new(server());
+    let inbox = rig.mailbox("INBOX").id;
+    let before = rig.fx.storage.mailbox_list(rig.account);
+    for (index, bad) in [".A..B", ".100%", "Projects", ".%41"].iter().enumerate() {
+        let tree = format!("bad{index}");
+        rig.fx.files.put(&format!("{tree}/cur/one"), PLAIN);
+        rig.fx.files.put(&format!("{tree}/.A/new/two"), QUOTING);
+        rig.fx.files.put(&format!("{tree}/{bad}/cur/three"), PLAIN);
+        let reports = imports(&rig.engine, || {
+            let error = rig
+                .engine
+                .execute(Command::ImportMaildirTree {
+                    account: rig.account,
+                    path: tree,
+                })
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidTransfer(_)));
+        });
+        assert!(reports.is_empty());
+        assert!(rig.messages(inbox).is_empty());
+        assert_eq!(rig.fx.storage.mailbox_list(rig.account), before);
+    }
+    rig.fx.files.put("empty/.metadata/readme", b"metadata");
+    assert!(
+        rig.engine
+            .execute(Command::ImportMaildirTree {
+                account: rig.account,
+                path: "empty".to_owned(),
+            })
+            .is_err()
+    );
 }
 
 #[test]

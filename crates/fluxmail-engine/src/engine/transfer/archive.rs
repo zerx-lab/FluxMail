@@ -14,7 +14,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use fluxmail_proto::{
     AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, ExportReport,
@@ -78,7 +78,14 @@ impl Engine {
                 return self.export_account_from(account, format, source, path);
             }
             ArchiveScope::Mailbox { mailbox, filter } => {
-                self.message_ids(mailbox, filter, source)?
+                let storage = self.shared.lock()?;
+                let stored = storage
+                    .mailbox(mailbox)?
+                    .ok_or(Error::MailboxNotFound(mailbox))?;
+                if !stored.mailbox.selectable {
+                    return Err(Error::MailboxUnusable(mailbox));
+                }
+                Self::message_ids(&*storage, mailbox, filter, source)?
             }
             ArchiveScope::Messages(mut ids) => {
                 if format != ArchiveFormat::Mbox
@@ -122,7 +129,11 @@ impl Engine {
         source: ArchiveSource,
         path: &str,
     ) -> Result<ExportReport, Error> {
-        let folders: Vec<StoredMailbox> = {
+        // Take the membership of every folder together. Listing the next
+        // folder after writing the first could count a move twice or omit
+        // it entirely without reporting a skipped message. The lock is
+        // released before any file or network access.
+        let folders: Vec<(StoredMailbox, ArchiveMessages)> = {
             let storage = self.shared.lock()?;
             storage
                 .account(account)?
@@ -131,23 +142,31 @@ impl Engine {
                 .mailboxes(Some(account))?
                 .into_iter()
                 .filter(|stored| stored.mailbox.selectable)
-                .collect()
+                .map(|stored| {
+                    let messages = Self::message_ids(
+                        &*storage,
+                        stored.mailbox.id,
+                        ArchiveFilter::All,
+                        source,
+                    )?;
+                    Ok((stored, messages))
+                })
+                .collect::<Result<_, Error>>()?
         };
         let files = &*self.shared.files;
         files.create_dir_all(path)?;
         let mut report = ExportReport::default();
         match format {
             ArchiveFormat::Mbox => {
-                for stored in &folders {
+                for (stored, messages) in &folders {
                     let file = files.join(path, &maildir::mbox_file(&stored.mailbox.path));
-                    let messages =
-                        self.message_ids(stored.mailbox.id, ArchiveFilter::All, source)?;
-                    self.export_mbox(&messages, &file, &mut report)?;
+                    self.export_mbox(messages, &file, &mut report)?;
                 }
             }
             ArchiveFormat::Maildir => {
                 let inbox = folders
                     .iter()
+                    .map(|(stored, _)| stored)
                     .find(|stored| stored.mailbox.role == MailboxRole::Inbox);
                 // The root is a Maildir even when the account has no inbox.
                 for part in [CUR, NEW, TMP] {
@@ -155,13 +174,11 @@ impl Engine {
                 }
                 let paths: HashSet<&[String]> = folders
                     .iter()
-                    .map(|stored| stored.mailbox.path.as_slice())
+                    .map(|(stored, _)| stored.mailbox.path.as_slice())
                     .collect();
-                for stored in &folders {
-                    let messages =
-                        self.message_ids(stored.mailbox.id, ArchiveFilter::All, source)?;
+                for (stored, messages) in &folders {
                     if inbox.is_some_and(|inbox| inbox.mailbox.id == stored.mailbox.id) {
-                        self.export_maildir(&messages, path, false, &mut report)?;
+                        self.export_maildir(messages, path, false, &mut report)?;
                         continue;
                     }
                     // A folder below the inbox is named without it, unless
@@ -173,7 +190,7 @@ impl Engine {
                         .filter(|rest| !rest.is_empty() && !paths.contains(rest))
                         .unwrap_or(&stored.mailbox.path);
                     let dir = files.join(path, &maildir::folder_dir(relative));
-                    self.export_maildir(&messages, &dir, true, &mut report)?;
+                    self.export_maildir(messages, &dir, true, &mut report)?;
                     files.create(&files.join(&dir, FOLDER_MARKER))?.finish()?;
                 }
             }
@@ -248,18 +265,11 @@ impl Engine {
     /// (snoozed, set aside, held or blocked senders) included. They are
     /// listed under one lock, so nothing changes between two pages.
     fn message_ids(
-        &self,
+        storage: &dyn Storage,
         mailbox: MailboxId,
         filter: ArchiveFilter,
         source: ArchiveSource,
     ) -> Result<ArchiveMessages, Error> {
-        let storage = self.shared.lock()?;
-        let stored = storage
-            .mailbox(mailbox)?
-            .ok_or(Error::MailboxNotFound(mailbox))?;
-        if !stored.mailbox.selectable {
-            return Err(Error::MailboxUnusable(mailbox));
-        }
         let criteria = SearchCriteria {
             unread: (filter == ArchiveFilter::Unread).then_some(true),
             flagged: (filter == ArchiveFilter::Starred).then_some(true),
@@ -420,30 +430,42 @@ impl Engine {
         tally: &mut Tally,
     ) -> Result<(), Error> {
         let files = &*self.shared.files;
-        let mut folders: Vec<(Vec<String>, String)> = files
-            .list(path)?
-            .into_iter()
-            .filter(|entry| entry.is_dir)
-            .filter_map(|entry| {
-                maildir::folder_of_dir(&entry.name).map(|folder| (folder, entry.name))
-            })
-            .collect();
-        folders.sort();
-        let root_has_mail = self
-            .maildir_files(path)?
-            .is_some_and(|found| !found.is_empty());
-        if root_has_mail {
-            let inbox = role_mailbox(&*self.shared.lock()?, account, MailboxRole::Inbox)?;
-            self.store_maildir(inbox, path, tally)?;
-        }
-        for (folder, name) in folders {
-            let dir = files.join(path, &name);
+        // Check every subdirectory with mail before writing the inbox.
+        // A bad or ambiguous name must not silently drop or merge folders.
+        let mut folders = BTreeMap::new();
+        for entry in files.list(path)? {
+            if !entry.is_dir || matches!(entry.name.as_str(), CUR | NEW | TMP) {
+                continue;
+            }
+            let dir = files.join(path, &entry.name);
             if self
                 .maildir_files(&dir)?
                 .is_none_or(|found| found.is_empty())
             {
                 continue;
             }
+            let folder = maildir::folder_of_dir(&entry.name).ok_or_else(|| {
+                Error::InvalidTransfer("invalid Maildir++ folder name".to_owned())
+            })?;
+            if folders.insert(folder, dir).is_some() {
+                return Err(Error::InvalidTransfer(
+                    "ambiguous Maildir++ folder names".to_owned(),
+                ));
+            }
+        }
+        let root_has_mail = self
+            .maildir_files(path)?
+            .is_some_and(|found| !found.is_empty());
+        if !root_has_mail && folders.is_empty() {
+            return Err(Error::InvalidTransfer(
+                "the Maildir tree holds no message".to_owned(),
+            ));
+        }
+        if root_has_mail {
+            let inbox = role_mailbox(&*self.shared.lock()?, account, MailboxRole::Inbox)?;
+            self.store_maildir(inbox, path, tally)?;
+        }
+        for (folder, dir) in folders {
             let mailbox = self.ensure_folder(account, &folder)?;
             self.store_maildir(mailbox, &dir, tally)?;
         }
