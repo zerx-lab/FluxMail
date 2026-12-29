@@ -11,19 +11,21 @@ mod conversation;
 mod groups;
 mod organizer;
 mod pins;
+mod recovery;
 mod split;
 mod swipes;
 
 pub(super) use conversation::conversation;
 pub(super) use groups::LAYOUTS as INBOX_LAYOUTS;
+use recovery::{Behind, Report};
 use split::ReaderSplit;
 pub(super) use split::{reader_handle, reader_in_front, split_options, split_reader_surface};
 pub(super) use swipes::action_label as swipe_label;
 
 use fluxmail_proto::{
-    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
-    Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
-    SavedSearchId, Screening, Search, SearchCriteria, SearchCursor, SearchScope, SyncState,
+    AccountId, Correspondent, Event, GmailView, JunkState, MailView, Mailbox as Folder, MailboxId,
+    MailboxRole, MessageId, MessageScope, MessageSummary, SavedSearchId, Screening, Search,
+    SearchCriteria, SearchCursor, SearchScope,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::{element::StyleRefinement, prelude::*};
@@ -97,37 +99,6 @@ struct Page {
     rows: Vec<Rc<MessageSummary>>,
     more: bool,
     next: Option<SearchCursor>,
-}
-
-/// Why a list may not hold the newest mail.
-#[derive(Clone, Copy, PartialEq)]
-enum Behind {
-    Paused,
-    Syncing,
-    Incomplete,
-}
-
-impl Behind {
-    /// What the sync of `account` says, or of all of them (tracked).
-    fn of(store: Store, account: Option<AccountId>) -> Option<Self> {
-        let states = store.sync_states();
-        let any = |test: fn(&SyncState) -> bool| {
-            states
-                .iter()
-                .any(|sync| account.is_none_or(|id| id == sync.account) && test(&sync.state))
-        };
-        if any(
-            |state| matches!(state, SyncState::Failed(failure) if failure.kind == FailureKind::RateLimited),
-        ) {
-            Some(Self::Paused)
-        } else if any(|state| *state == SyncState::Syncing) {
-            Some(Self::Syncing)
-        } else if any(|state| matches!(state, SyncState::Failed(_))) {
-            Some(Self::Incomplete)
-        } else {
-            None
-        }
-    }
 }
 
 /// What stands in for the rows of a list that shows none.
@@ -479,6 +450,7 @@ pub(super) struct MailList {
     folder: Memo<Option<Folder>>,
     draft: Signal<String>,
     source: Memo<Source>,
+    sync: Memo<Report>,
     search: Signal<Option<Rc<Search>>>,
     filter: Signal<Filter>,
     limit: Signal<u32>,
@@ -1001,6 +973,9 @@ impl MailList {
             folder,
             draft,
             source,
+            sync: computed(move || {
+                source.with(|source| Report::read(store, source, account.get()))
+            }),
             search,
             filter,
             limit,
@@ -1552,12 +1527,6 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         })
     });
     let refresh_busy = signal(false);
-    let syncing = computed(move || {
-        let account = list.account.get();
-        store.sync_states().iter().any(|state| {
-            account.is_none_or(|id| state.account == id) && state.state == SyncState::Syncing
-        })
-    });
     let can_send = move || {
         store
             .accounts()
@@ -1621,19 +1590,12 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
     };
     let clearable =
         move || draft.with(|value| !value.is_empty()) || list.search.with(Option::is_some);
-    let refreshing = move || syncing.get() || refresh_busy.get();
+    let refreshing = move || refresh_busy.get() || list.sync.with(Report::refreshing);
+    let can_refresh = move || !refresh_busy.get() && list.sync.with(Report::can_refresh);
     let refresh = move || {
-        if refreshing() || !can_send() {
-            return;
+        if can_refresh() {
+            list.sync.get_untracked().refresh(store, refresh_busy);
         }
-        let account = list.account.get_untracked();
-        refresh_busy.set(true);
-        store.run_operation(async move {
-            if let Err(error) = store.sync_mail(account).await {
-                store.report("notifications.sync", error);
-            }
-            refresh_busy.try_set(false);
-        });
     };
     // Only a pull should reserve space above the rows, never a background sync.
     let pulling = signal(false);
@@ -1721,11 +1683,11 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             _ => nsh_core::t!("mail.search_scope"),
         },
         _ if phone => whose(),
-        _ if syncing.get() => nsh_core::t!("mail.syncing"),
-        _ => match Behind::of(store, list.account.get()) {
+        _ => match list.sync.with(Report::behind) {
             Some(Behind::Paused) => nsh_core::t!("mail.sync_paused"),
             Some(Behind::Incomplete) => nsh_core::t!("mail.sync_incomplete"),
-            Some(Behind::Syncing) | None => whose(),
+            Some(Behind::Syncing) => nsh_core::t!("mail.syncing"),
+            None => whose(),
         },
     };
     // A phone's list keeps two commands in its bar; the rest are in a menu.
@@ -1733,7 +1695,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         let more = ui::trailing_menu(ui::phone::bar_menu_trigger(tr("phone.list_menu")))
             .child(
                 ui::menu_item(Some(Icon::Refresh), tr("mail.refresh"), refresh)
-                    .disabled(move || refreshing() || !can_send()),
+                    .disabled(move || !can_refresh()),
             )
             .child(
                 ui::menu_item(Some(Icon::MailCheck), tr("mail.mark_all_read"), mark_read)
@@ -1795,7 +1757,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             )
             .child(
                 ui::header_button(Icon::Refresh, "mail.refresh", refreshing)
-                    .disabled(move || refreshing() || !can_send())
+                    .disabled(move || !can_refresh())
                     .on_press(refresh),
             )
             .child((!is_desktop()).then(|| {
@@ -1827,7 +1789,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             search: Rc::new(move || search_handle.focus()),
             advanced_search: Rc::new(move || editing_search.set(true)),
             organize: Rc::new(move |section| organizing.set(Some(section))),
-            can_sync: Rc::new(move || !refreshing() && can_send()),
+            can_sync: Rc::new(can_refresh),
             sync: Rc::new(refresh),
             triage: TriageTarget {
                 label: Rc::new(move |action| match action {
@@ -1885,7 +1847,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             subtitle: Rc::new(subtitle),
             open_drawer: Rc::new(move || nav.show_mailboxes()),
             sync: Rc::new(refresh),
-            can_sync: Rc::new(move || !refreshing() && can_send()),
+            can_sync: Rc::new(can_refresh),
             mark_read: Rc::new(mark_read),
             can_mark_read: Rc::new(can_mark_read),
             open_outbox: Rc::new(move || outbox.set(true)),
@@ -1951,6 +1913,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                 ))
                 .child(filter_pills(store, nav, list)),
         )
+        .child(recovery::strip(store, nav, list.sync))
         .child(
             extensions.render_slot_with(SlotId::MailboxBanner, move || MailboxContext {
                 mailbox: SharedString::from(nav.mailbox().key()),
@@ -2432,7 +2395,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
         }
         let mailbox = nav.mailbox();
         let account = list.account.get();
-        match Behind::of(store, account) {
+        match list.sync.with(Report::behind) {
             Some(Behind::Paused) => {
                 return Placeholder::Unsynced {
                     mailbox,

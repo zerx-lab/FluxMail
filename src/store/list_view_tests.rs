@@ -11,7 +11,8 @@ use std::{
 
 use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
-    MailView, MailboxRole, MessageFlags, MessageScope, MessageSummary, NewAccount, ThreadId,
+    GmailSettings, MailView, MailboxRole, MessageFlags, MessageScope, MessageSummary, NewAccount,
+    ServerSettings, ThreadId,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::platform::{Idiom, Os};
@@ -24,6 +25,7 @@ use super::*;
 use crate::backend::{Backend, open_ephemeral};
 
 const ACCOUNT: AccountId = AccountId::new(1);
+const OTHER: AccountId = AccountId::new(2);
 const MESSAGE: MessageId = MessageId::new(1);
 const SUBJECT: &str = "Dome schedule";
 /// The newer message a server tells of while others keep changing.
@@ -46,6 +48,8 @@ static COUNTED: AtomicU32 = AtomicU32::new(u32::MAX);
 static RELOADS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 thread_local! {
+    /// In the scripted two-account fixture, only a requested worker finishes.
+    static SYNC_FIXTURE: Cell<Option<Store>> = const { Cell::new(None) };
     static GATE: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
     static READS: Cell<u32> = const { Cell::new(0) };
     /// Whether [`ARRIVAL`] is there and pages are read slowly.
@@ -98,6 +102,23 @@ impl Backend for HoldingBackend {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if let Some(store) = SYNC_FIXTURE.get()
+            && let Command::Sync { account } = &command
+        {
+            let account = *account;
+            return Box::pin(async move {
+                for id in [ACCOUNT, OTHER] {
+                    if account.is_none_or(|target| target == id) {
+                        store.apply(Event::SyncStateChanged(AccountSync {
+                            account: id,
+                            state: SyncState::Idle,
+                            retry_at: None,
+                        }));
+                    }
+                }
+                Ok(())
+            });
+        }
         self.0.send(command)
     }
 
@@ -115,6 +136,31 @@ fn open_holding() -> BoxFuture<Result<SharedBackend, Failure>> {
 fn ListApp() -> impl IntoElement {
     let shell = crate::app_shell(open_holding, None, None);
     let store = use_context::<Store>().unwrap();
+    on_host_event("two-accounts", move |_| {
+        SYNC_FIXTURE.set(Some(store));
+        for (id, name, address) in [
+            (ACCOUNT, "Ada", "ada@example.org"),
+            (OTHER, "Ben", "ben@example.org"),
+        ] {
+            store.apply(Event::AccountUpdated(Account {
+                id,
+                display_name: name.to_owned(),
+                address: EmailAddress::parse(address).unwrap(),
+                settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+                sync_interval_secs: None,
+            }));
+            store.apply(Event::SyncStateChanged(AccountSync {
+                account: id,
+                state: SyncState::Idle,
+                retry_at: None,
+            }));
+        }
+    });
+    on_host_event("worker", move |event| {
+        store.apply(Event::SyncStateChanged(
+            serde_json::from_value(event.clone()).unwrap(),
+        ));
+    });
     on_host_event("sync", move |state| {
         store.apply(Event::SyncStateChanged(AccountSync {
             account: ACCOUNT,
@@ -279,6 +325,119 @@ fn the_list_header_says_how_the_sync_stands() {
     app.send_host_event("sync", json!(SyncState::Idle)).unwrap();
     app.wait_for(SCOPE).unwrap();
     assert!(!app.screen().matches(INCOMPLETE).unwrap());
+}
+
+#[test]
+fn a_busy_account_does_not_hide_or_block_another_accounts_failed_sync() {
+    const SCOPE: &str = "id:pane-mailbox >> text:Mail sync is incomplete";
+    const EMPTY: &str = "id:pane-mailbox >> text:No messages";
+    const RUNNING: &str = "id:pane-mailbox >> text:Syncing mail…";
+    let dir = tempdir().unwrap();
+    let mut app = start_with(dir.path(), None);
+    app.wait_for(EMPTY).unwrap();
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    worker(&mut app, OTHER, SyncState::Syncing, None);
+    app.wait_for(RUNNING).unwrap();
+    worker(&mut app, ACCOUNT, failed(FailureKind::Unavailable), None);
+    app.wait_for(SCOPE).unwrap();
+    app.wait_for("id:mail-sync-problems >> role:button[Retry sync for ada@example.org]")
+        .unwrap();
+    assert!(!app.screen().matches(EMPTY).unwrap());
+    assert!(!app.screen().matches(RUNNING).unwrap());
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.press("role:button[Sync mail]").unwrap();
+    app.wait_for_gone("id:mail-sync-problems", GONE).unwrap();
+    // A global request would have finished Ben's sync too.
+    app.wait_for(RUNNING).unwrap();
+    app.wait_for(EMPTY).unwrap();
+}
+
+fn worker(app: &mut Headless, account: AccountId, state: SyncState, retry_at: Option<i64>) {
+    app.send_host_event(
+        "worker",
+        json!(AccountSync {
+            account,
+            state,
+            retry_at
+        }),
+    )
+    .unwrap();
+}
+
+fn failed(kind: FailureKind) -> SyncState {
+    SyncState::Failed(Failure::new(kind, "could not reach this server"))
+}
+
+#[test]
+fn retry_skips_paused_and_signed_out_accounts_and_keeps_the_retry_time() {
+    const SYNC: &str = "role:button[Sync mail]";
+    const MENU: &str = "id:mail-sync-problems >> role:button[Review accounts]";
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    worker(
+        &mut app,
+        ACCOUNT,
+        failed(FailureKind::Unauthenticated),
+        None,
+    );
+    worker(
+        &mut app,
+        OTHER,
+        failed(FailureKind::RateLimited),
+        Some(2_100_000_000),
+    );
+    app.wait_for(MENU).unwrap();
+    assert!(!app.screen().enabled(SYNC).unwrap());
+    assert!(app.shows("Mail sync is incomplete"));
+    worker(&mut app, ACCOUNT, failed(FailureKind::Unavailable), None);
+    app.wait_until("may retry Ada alone", GONE, |s| s.enabled(SYNC) == Ok(true))
+        .unwrap();
+    app.press(MENU).unwrap();
+    let retry = "role:menuitem[Retry sync for ada@example.org]";
+    app.wait_for(retry).unwrap();
+    assert!(!app.shows("Retry sync for ben@example.org"));
+    app.press(retry).unwrap();
+    app.wait_for("id:mail-sync-problems >> text:/Paused until .*ben@example.org/")
+        .unwrap();
+    app.wait_for("Mail sync is incomplete").unwrap();
+    assert!(!app.shows("Mail sync is paused"));
+    assert!(!app.screen().matches(MENU).unwrap());
+    worker(
+        &mut app,
+        ACCOUNT,
+        failed(FailureKind::Unauthenticated),
+        None,
+    );
+    worker(&mut app, OTHER, SyncState::Idle, None);
+    app.wait_for("id:mail-sync-problems >> role:button[Open settings for ada@example.org]")
+        .unwrap();
+    app.press(SYNC).unwrap();
+    app.wait(SETTLED).unwrap();
+    assert!(app.shows("Sign in again to sync ada@example.org"));
+}
+
+#[test]
+fn a_filtered_search_does_not_warn_about_an_unrelated_accounts_sync() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    worker(&mut app, OTHER, failed(FailureKind::Unavailable), None);
+    app.wait_for("id:mail-sync-problems").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.press("role:button[Advanced search]").unwrap();
+    app.wait_for("role:button[Run search]").unwrap();
+    app.type_text("label:Subject", "Dome").unwrap();
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[Ada]").unwrap();
+    app.press("role:button[Run search]").unwrap();
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for_gone("id:mail-sync-problems", GONE).unwrap();
+    app.press("role:button[Sync mail]").unwrap();
+    app.wait(SETTLED).unwrap();
+    app.press("role:button[Clear search]").unwrap();
+    app.wait_for("id:mail-sync-problems >> role:button[Retry sync for ben@example.org]")
+        .unwrap();
 }
 
 #[test]
