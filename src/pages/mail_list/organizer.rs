@@ -36,7 +36,7 @@ struct Center {
     prefs: Preferences,
     records: Records,
     owner: Owner,
-    open: Signal<bool>,
+    open: Signal<Option<Section>>,
     section: Signal<Section>,
     filter: Signal<Filter>,
     account: Signal<Option<AccountId>>,
@@ -58,7 +58,13 @@ struct Center {
 }
 
 impl Center {
-    fn new(store: Store, nav: Nav, list: MailList, open: Signal<bool>) -> Self {
+    fn new(
+        store: Store,
+        nav: Nav,
+        list: MailList,
+        open: Signal<Option<Section>>,
+        initial: Section,
+    ) -> Self {
         Self {
             store,
             nav,
@@ -67,8 +73,8 @@ impl Center {
             prefs: use_preferences(),
             records: Records::ensure(),
             owner: Owner::current(),
-            section: signal(Section::Tasks),
-            filter: signal(Filter::Active),
+            section: signal(initial),
+            filter: signal(initial.first()),
             account: signal(list.account.get_untracked()),
             group: signal(None),
             draft: signal(String::new()),
@@ -172,7 +178,7 @@ impl Center {
         } else if self.group.get_untracked().is_some() {
             self.show(Section::Subscriptions);
         } else {
-            self.open.set(false);
+            self.open.set(None);
         }
     }
 
@@ -181,7 +187,7 @@ impl Center {
             return;
         }
         batch(|| {
-            self.open.set(false);
+            self.open.set(None);
             self.nav.open_attachment_message(id);
         });
     }
@@ -206,12 +212,12 @@ pub(super) fn dialog(
     store: Store,
     nav: Nav,
     list: MailList,
-    open: Signal<bool>,
+    open: Signal<Option<Section>>,
 ) -> impl IntoElement {
     dynamic(move || {
-        open.get().then(|| {
+        open.get().map(|initial| {
             untracked(|| {
-                let center = Center::new(store, nav, list, open);
+                let center = Center::new(store, nav, list, open, initial);
                 panel(center).into_element()
             })
         })

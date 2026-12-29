@@ -7,22 +7,9 @@ use fluxmail_proto::{
 
 use crate::{mail_security::format_file_size, pages::records, ui};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(super) enum Section {
-    #[default]
-    Tasks,
-    Subscriptions,
-    Storage,
-    Expenses,
-}
+pub(super) use crate::commands::OrganizerSection as Section;
 
 impl Section {
-    pub(super) const ALL: [Self; 4] = [
-        Self::Tasks,
-        Self::Subscriptions,
-        Self::Storage,
-        Self::Expenses,
-    ];
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Tasks => "organizer.tasks",

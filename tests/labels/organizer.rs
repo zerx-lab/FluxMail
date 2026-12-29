@@ -614,3 +614,108 @@ fn phone_follow_up_copy_warns_before_exposing_private_notes() {
     assert!(csv.contains("Train receipt") && csv.contains("'=Check the booking"));
     assert!(!csv.contains("Hotel receipt") && !csv.contains("TX-12"));
 }
+
+#[test]
+fn palette_opens_the_requested_tool_in_the_current_account_and_respects_dialogs() {
+    const PALETTE: &str = "text:Type a command";
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let other = account(&mut db, "bob@example.org", false);
+        let inbox = mailbox(&mut db, other, "INBOX", MailboxRole::Inbox);
+        db.insert_messages(inbox, vec![message(1, "Bob receipt")])
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    let bob = "role:button[bob@example.org]";
+    app.wait_for(bob).unwrap();
+    app.press(bob).unwrap();
+    expect_message(&mut app, "Bob receipt").unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.wait_for(PALETTE).unwrap();
+    app.type_text(PALETTE, "Advanced search").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Run search]").unwrap();
+    app.wait_for("text:/Local copies in this scope: 1/")
+        .unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.wait_for(PALETTE).unwrap();
+    assert_eq!(
+        app.screen()
+            .count("role:option[/^Mail organizer · /]")
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        app.screen().count("role:option[Advanced search]").unwrap(),
+        0
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(PALETTE, GONE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:button[Run search]", GONE).unwrap();
+    for (title, screen) in [
+        ("Follow-up", "text:Open and waiting"),
+        ("Subscriptions", "text:/Grouped by account/"),
+        ("Storage", "text:Largest first"),
+        ("Receipts", "text:All receipts"),
+    ] {
+        app.press_key("Meta+k").unwrap();
+        app.wait_for(PALETTE).unwrap();
+        app.type_text(PALETTE, "Mail organizer").unwrap();
+        app.press(&format!("role:option[Mail organizer · {title}]"))
+            .unwrap();
+        app.wait_for_gone(PALETTE, GONE).unwrap();
+        app.wait_for(screen).unwrap();
+        if title == "Receipts" {
+            app.wait_for("id:organizer-rows >> text:Bob receipt")
+                .unwrap();
+            assert_eq!(
+                app.screen()
+                    .count("id:organizer-rows >> text:Hotel receipt")
+                    .unwrap(),
+                0
+            );
+        }
+        app.press_key("escape").unwrap();
+        app.wait_for_gone(screen, GONE).unwrap();
+    }
+    app.press("role:button[ada@example.org]").unwrap();
+    expect_message(&mut app, "Hotel receipt").unwrap();
+    app.press_key("Meta+k").unwrap();
+    app.wait_for(PALETTE).unwrap();
+    app.type_text(PALETTE, "Receipts").unwrap();
+    app.press("role:option[Mail organizer · Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:Hotel receipt")
+        .unwrap();
+    assert_eq!(
+        app.screen()
+            .count("id:organizer-rows >> text:Bob receipt")
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn keyboard_on_a_phone_opens_the_selected_organizer_page_and_back_returns_to_mail() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press_key("Control+k").unwrap();
+    app.wait_for("text:Type a command").unwrap();
+    app.type_text("text:Type a command", "Receipts").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:All receipts").unwrap();
+    app.wait_for("id:organizer-rows >> text:Hotel receipt")
+        .unwrap();
+    app.back().unwrap();
+    app.wait_for_gone(ROWS, GONE).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+}

@@ -139,7 +139,7 @@ fn apply(state: Center, rows: Vec<OrganizerItem>, action: Action) {
         move |ok| {
             if ok && state.owner.is_live() && matches!(action, Action::Delete) {
                 // Move receipts and their Undo live in the main window.
-                state.open.set(false);
+                state.open.set(None);
                 return;
             }
             if ok && state.owner.is_live() {

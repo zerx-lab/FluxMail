@@ -108,7 +108,7 @@ The sender's HTML stays intact: no theme painted over the message, wide layouts 
 
 ## Everyday mail tasks
 
-Open **Advanced search** or **Mail organizer** beside the search box in the message list. Choose an account to narrow the scope. Batch actions in the organizer affect selected items on the current page.
+Open **Advanced search** or **Mail organizer** beside the search box in the message list. You can also press `⌘K` or `Ctrl+K` in the list and type **Advanced search**, **Follow-up**, **Subscriptions**, **Storage** or **Receipts**. The organizer starts with the account scope of the list. Batch actions affect selected items on the current page.
 
 | When you need to… | What to do |
 |---|---|

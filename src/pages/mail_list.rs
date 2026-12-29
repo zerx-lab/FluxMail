@@ -29,7 +29,7 @@ use nsh_base::ColumnVisibility;
 use nsh_core::{element::StyleRefinement, prelude::*};
 
 use crate::{
-    commands::{ListTarget, MailTargets, TriageAction, TriageTarget},
+    commands::{ListTarget, MailTargets, OrganizerSection, TriageAction, TriageTarget},
     extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
@@ -1573,7 +1573,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
         });
     };
     let editing_search = signal(false);
-    let organizing = signal(false);
+    let organizing = signal(None::<OrganizerSection>);
     let search_dialog = dynamic(move || {
         editing_search.get().then(|| {
             untracked(|| {
@@ -1801,6 +1801,8 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                     }
             }),
             search: Rc::new(move || search_handle.focus()),
+            advanced_search: Rc::new(move || editing_search.set(true)),
+            organize: Rc::new(move |section| organizing.set(Some(section))),
             can_sync: Rc::new(move || !refreshing() && can_send()),
             sync: Rc::new(refresh),
             triage: TriageTarget {
@@ -1905,7 +1907,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                         )
                         .child(
                             ui::icon_button(Icon::Layers, "organizer.title")
-                                .on_press(move || organizing.set(true)),
+                                .on_press(move || organizing.set(Some(OrganizerSection::Tasks))),
                         ),
                 )
                 .child(when(
