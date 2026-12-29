@@ -1,4 +1,4 @@
-//! Finder for a single timed event or an alternative to suggest by mail.
+//! Finder for a timed event or calendar openings to suggest by mail.
 
 use super::{
     CalendarOccurrence, Editing, Planner, When, Window, blocks, choice_field, local_date, model,
@@ -20,6 +20,10 @@ const GAPS: [i64; 5] = [0, 5 * 60, 10 * 60, 15 * 60, 30 * 60];
 enum Search {
     Edit(Option<Editing>),
     Suggest(When),
+    Options {
+        picked: Memo<Vec<Slot>>,
+        review: Signal<bool>,
+    },
 }
 
 impl Search {
@@ -29,6 +33,7 @@ impl Search {
             // The original meeting still stands. An alias that declined
             // it must not turn its own time into an alternative.
             Self::Suggest(original) => (None, Some(original)),
+            Self::Options { .. } => (None, None),
         };
         let mut busy = events
             .iter()
@@ -57,6 +62,28 @@ impl Slot {
         original: When,
         owner: Owner,
     ) -> Result<bool, Message> {
+        self.recheck(planner, Search::Suggest(original), owner)
+            .await
+    }
+
+    pub(in super::super) async fn available_to_offer(
+        self,
+        planner: Planner,
+        owner: Owner,
+    ) -> Result<bool, Message> {
+        self.recheck(planner, Search::Edit(None), owner).await
+    }
+
+    pub(in super::super) fn upcoming(self, now: i64) -> bool {
+        self.fits(now, &[])
+    }
+
+    async fn recheck(
+        self,
+        planner: Planner,
+        search: Search,
+        owner: Owner,
+    ) -> Result<bool, Message> {
         let store = planner.store;
         let span = (
             self.when.start.saturating_sub(self.gaps.0),
@@ -67,7 +94,7 @@ impl Slot {
         if !owner.is_live() || window != Window::new(store, span) {
             return Ok(false);
         }
-        let Some(busy) = Search::Suggest(original).busy(planner, &events) else {
+        let Some(busy) = search.busy(planner, &events) else {
             return Ok(false);
         };
         let Some(now) = ui::now_seconds() else {
@@ -85,6 +112,58 @@ impl Slot {
             self.gaps,
         ) == Some(self.when)
     }
+}
+
+/// Options are mutually exclusive. Their meeting times must be distinct
+/// but, unlike booked events, they can share preparation and travel time.
+fn first_other(
+    mut span: (i64, i64),
+    duration: i64,
+    now: i64,
+    busy: &[(i64, i64)],
+    gaps: (i64, i64),
+    picked: &[Slot],
+) -> Option<When> {
+    loop {
+        let next = first_free(span, duration, now, busy, gaps)?;
+        let overlap = picked
+            .iter()
+            .map(|slot| slot.when)
+            .filter(|when| when.start < next.end && next.start < when.end)
+            .map(|when| when.end)
+            .max();
+        match overlap {
+            Some(end) => span.0 = end,
+            None => return Some(next),
+        }
+    }
+}
+
+#[test]
+fn time_options_can_share_gaps_but_never_overlap_even_after_changing_duration() {
+    let choice = |start, end| Slot {
+        when: When {
+            start,
+            end,
+            all_day: false,
+        },
+        gaps: (300, 300),
+    };
+    let picked = [choice(900, 1800), choice(2400, 3600)];
+    let find = |duration| first_other((0, 5400), duration, 0, &[(0, 300)], (300, 300), &picked);
+    assert_eq!(find(300).unwrap().start, 600);
+    assert_eq!(find(600).unwrap().start, 1800);
+    assert_eq!(find(900).unwrap().start, 3600);
+    assert!(find(2100).is_none());
+    let start = first_other(
+        (0, 5400),
+        600,
+        0,
+        &[(0, 300), (2550, 2700)],
+        (300, 300),
+        &picked,
+    );
+    assert_eq!(start.unwrap().start, 3600);
 }
 
 /// Busy intervals are sorted by local start instant, including all-day
@@ -200,6 +279,45 @@ fn hours_text(hours: (u16, u16)) -> String {
     }
 }
 
+/// A short wall-clock range can appear reversed, or appear twice on the
+/// same date. Disambiguate those choices before the user selects one.
+fn clock_change(when: When) -> Option<String> {
+    let zone = ui::local_zone();
+    let local = |seconds| {
+        Some(
+            jiff::Timestamp::from_second(seconds)
+                .ok()?
+                .to_zoned_datetime(zone.clone()),
+        )
+    };
+    let first = local(when.start)?;
+    let last = local(when.end)?;
+    if first.offset() == last.offset()
+        && zone
+            .to_ambiguous_timestamp(first.datetime())
+            .unambiguous()
+            .is_ok()
+        && zone
+            .to_ambiguous_timestamp(last.datetime())
+            .unambiguous()
+            .is_ok()
+    {
+        return None;
+    }
+    let with_offset = |time: &jiff::ZonedDateTime| {
+        nsh_core::t!(
+            "calendar.zone.offset",
+            time = ui::wall_time(time.time()),
+            offset = time.strftime("%:z").to_string()
+        )
+    };
+    Some(nsh_core::t!(
+        "calendar.range",
+        start = with_offset(&first),
+        end = with_offset(&last)
+    ))
+}
+
 fn choices<T: Copy + PartialEq + 'static>(
     label: &'static str,
     options: impl IntoIterator<Item = T>,
@@ -283,6 +401,23 @@ pub(in super::super) fn alternatives(
     )
 }
 
+pub(in super::super) fn options(
+    planner: Planner,
+    picked: Memo<Vec<Slot>>,
+    review: Signal<bool>,
+    locked: impl Fn() -> bool + Copy + 'static,
+    choose: impl Fn(Slot) + Copy + 'static,
+) -> impl IntoElement {
+    panel(
+        planner,
+        Search::Options { picked, review },
+        planner.anchor.get_untracked(),
+        1800,
+        locked,
+        choose,
+    )
+}
+
 #[derive(Clone, PartialEq)]
 enum Answer {
     Loading,
@@ -317,7 +452,12 @@ fn panel(
             .map(|span| Window::new(store, span))
     });
     let source = resource(
-        move || query.get(),
+        // Reopen a fresh week after checking the selected intervals,
+        // while retaining the user's hours, week, duration and gaps.
+        move || match search {
+            Search::Options { review, .. } if review.get() => None,
+            _ => query.get(),
+        },
         move |window, _| async move {
             let events = if store.calendars().await?.iter().any(|c| c.enabled) {
                 Some(window.events(store).await?)
@@ -358,6 +498,10 @@ fn panel(
         let (from, to) = hours.get();
         let length = duration.get();
         let gaps = (before.get(), after.get());
+        let picked = match search {
+            Search::Options { picked, .. } => picked.get(),
+            _ => Vec::new(),
+        };
         let times = (0..WEEK)
             .map(|offset| model::add_days(day(), offset))
             .filter(|date| weekends.get() || !model::is_weekend(*date))
@@ -365,7 +509,7 @@ fn panel(
                 // Resolve each boundary on its own date. A day can have 23
                 // or 25 hours, and a multi-day block may span either change.
                 let span = (model::at_minute(date, from)?, model::at_minute(date, to)?);
-                first_free(span, length, now, &busy, gaps)
+                first_other(span, length, now, &busy, gaps, &picked)
             })
             .collect();
         Answer::Times(times)
@@ -478,7 +622,11 @@ fn panel(
                         gap_text,
                         locked,
                     ))
-                    .child(ui::note(tr("calendar.team.gap.hint")))
+                    .child(ui::note(tr(if matches!(search, Search::Options { .. }) {
+                        "calendar.team.options.gap"
+                    } else {
+                        "calendar.team.gap.hint"
+                    })))
             },
         ))
         .child(dynamic(move || match answer.get() {
@@ -501,25 +649,33 @@ fn panel(
                 // At most seven buttons, one for each day in this week.
                 .children(times.into_iter().filter_map(move |when| {
                     let date = local_date(when.start)?;
-                    Some(
-                        ui::button(Variant::Outline, move || {
-                            nsh_core::t!(
-                                "calendar.free.option",
-                                weekday = model::short_weekday(date),
-                                date = date.strftime(&nsh_core::t!("mail.date.day")).to_string(),
-                                hours = ui::brief_range(when.start, when.end)
-                            )
-                        })
-                        .accessibility_label(move || {
-                            Some(SharedString::from(nsh_core::t!(
-                                "calendar.free.use",
-                                day = model::day_title(date),
-                                hours = when.text()
-                            )))
-                        })
-                        .disabled(locked)
-                        .on_press(move || apply(when)),
-                    )
+                    let extra = clock_change(when);
+                    let announced = extra.clone();
+                    let button = ui::button(Variant::Outline, move || {
+                        nsh_core::t!(
+                            "calendar.free.option",
+                            weekday = model::short_weekday(date),
+                            date = date.strftime(&nsh_core::t!("mail.date.day")).to_string(),
+                            hours = ui::brief_range(when.start, when.end)
+                        )
+                    })
+                    .accessibility_label(move || {
+                        Some(SharedString::from(nsh_core::t!(
+                            "calendar.free.use",
+                            day = model::day_title(date),
+                            hours = announced.clone().unwrap_or_else(|| when.text())
+                        )))
+                    })
+                    .disabled(locked)
+                    .on_press(move || apply(when));
+                    Some(match extra {
+                        Some(label) => view()
+                            .gap_1()
+                            .child(button)
+                            .child(ui::caption(label))
+                            .into_element(),
+                        None => button.into_element(),
+                    })
                 }))
                 .into_element(),
         }))

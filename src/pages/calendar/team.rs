@@ -2,6 +2,7 @@
 //! the draft once open. Nothing here submits mail or changes an invitation.
 
 mod checkin;
+mod options;
 mod people;
 mod proposal;
 #[cfg(test)]
@@ -34,20 +35,39 @@ fn available(event: &CalendarOccurrence) -> bool {
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct Request {
-    event: Rc<CalendarOccurrence>,
-    purpose: Purpose,
+pub(super) enum Request {
+    Meeting {
+        event: Rc<CalendarOccurrence>,
+        purpose: Purpose,
+    },
+    Options,
 }
 
 fn open(planner: Planner, event: &Rc<CalendarOccurrence>, purpose: Purpose) {
     batch(|| {
         planner.put_away();
         planner.reminder.set(None);
-        planner.meeting_mail.set(Some(Request {
+        planner.meeting_mail.set(Some(Request::Meeting {
             event: Rc::clone(event),
             purpose,
         }));
     });
+}
+
+pub(super) fn offer_button(planner: Planner) -> impl IntoElement {
+    ui::sized_icon_label_button(
+        Variant::Outline,
+        ButtonSize::Sm,
+        Icon::Clock,
+        tr("calendar.team.options.open"),
+    )
+    .on_press(move || {
+        batch(|| {
+            planner.put_away();
+            planner.browsing.set(false);
+            planner.meeting_mail.set(Some(Request::Options));
+        })
+    })
 }
 
 fn email(planner: Planner, event: &Rc<CalendarOccurrence>) {
@@ -140,7 +160,10 @@ pub(super) fn share_item(planner: Planner, event: &Rc<CalendarOccurrence>) -> im
 pub(super) fn overlay(planner: Planner) -> impl IntoElement {
     dynamic(move || {
         let request = planner.meeting_mail.get()?;
-        Some(untracked(|| dialog(planner, request)))
+        Some(untracked(|| match request {
+            Request::Meeting { event, purpose } => dialog(planner, event, purpose).into_element(),
+            Request::Options => options::dialog(planner).into_element(),
+        }))
     })
 }
 
@@ -209,6 +232,26 @@ struct Review {
 
 const CHANGED: Message = Message::Label("calendar.team.changed");
 
+fn sender_labels(senders: &[ComposeSender], accounts: &[fluxmail_proto::Account]) -> Vec<String> {
+    senders
+        .iter()
+        .map(|sender| {
+            let address = sender.address.to_string();
+            accounts
+                .iter()
+                .find(|account| account.id == sender.account)
+                .filter(|account| {
+                    mailbox_key(account.address.as_str())
+                        .is_none_or(|key| Some(key) != mailbox_key(&address))
+                })
+                .map_or_else(
+                    || address.clone(),
+                    |account| format!("{address} · {}", account.address),
+                )
+        })
+        .collect()
+}
+
 async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Result<Review, Message> {
     let calendar = store
         .calendars()
@@ -232,23 +275,7 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
         .collect();
     let roster = people::roster(event, &own);
     let suggested = people::suggested_sender(&senders, calendar.account, &roster.people);
-    let labels = senders
-        .iter()
-        .map(|sender| {
-            let address = sender.address.to_string();
-            accounts
-                .iter()
-                .find(|account| account.id == sender.account)
-                .filter(|account| {
-                    mailbox_key(account.address.as_str())
-                        .is_none_or(|key| Some(key) != mailbox_key(&address))
-                })
-                .map_or_else(
-                    || address.clone(),
-                    |account| format!("{address} · {}", account.address),
-                )
-        })
-        .collect();
+    let labels = sender_labels(&senders, &accounts);
     let zone = ui::local_zone().iana_name().map(str::to_owned);
     let current = store
         .calendar_events(event.start, event.start.saturating_add(1), zone)
@@ -268,20 +295,20 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
     })
 }
 
-fn dialog(planner: Planner, request: Request) -> impl IntoElement {
-    let Request { event, purpose } = request;
+fn dialog(planner: Planner, event: Rc<CalendarOccurrence>, purpose: Purpose) -> impl IntoElement {
     let title = match purpose {
         Purpose::Share => "calendar.team.share.action",
         Purpose::Invite => "calendar.team.invite.action",
         Purpose::Notes | Purpose::Prepare => "calendar.team.action",
     };
-    // The desktop panel can also overlap the sync notice while offline.
-    // Keep its actions in reach. The notice returns when the panel closes.
-    planner.store.notifications().defer_sync();
-    let close = move || planner.meeting_mail.set(None);
-    let source = resource(|| Some(()), {
+    let height = if purpose == Purpose::Share {
+        420.0
+    } else {
+        590.0
+    };
+    let load = {
         let event = Rc::clone(&event);
-        move |(), _| {
+        move || {
             let event = Rc::clone(&event);
             async move {
                 review(planner.store, &event, purpose == Purpose::Invite)
@@ -289,24 +316,31 @@ fn dialog(planner: Planner, request: Request) -> impl IntoElement {
                     .map(Rc::new)
             }
         }
-    });
+    };
+    mail_dialog(planner, title, height, load, move |current| {
+        (!current.senders.is_empty())
+            .then(|| form(planner, Rc::clone(&event), current, purpose).into_element())
+    })
+}
+
+fn mail_dialog<T: Clone + 'static, F: Future<Output = Result<T, Message>> + 'static>(
+    planner: Planner,
+    title: &'static str,
+    height: f32,
+    load: impl Fn() -> F + 'static,
+    render: impl Fn(T) -> Option<AnyElement> + 'static,
+) -> impl IntoElement {
+    // The desktop panel can also overlap the sync notice while offline.
+    // Keep its actions in reach. The notice returns when the panel closes.
+    planner.store.notifications().defer_sync();
+    let close = move || planner.meeting_mail.set(None);
+    let source = resource(|| Some(()), move |(), _| load());
     let body = view()
         .min_h(px(0.0))
         .style_when(ui::is_compact, |style| style.flex_1())
         .style_when(
             || !ui::is_compact(),
-            move |style| {
-                style.h(move || {
-                    px((window().height.0 - 48.0).clamp(
-                        0.0,
-                        if purpose == Purpose::Share {
-                            420.0
-                        } else {
-                            590.0
-                        },
-                    ))
-                })
-            },
+            move |style| style.h(move || px((window().height.0 - 48.0).clamp(0.0, height))),
         )
         .child(ui::dialog_header(tr(title), close))
         .child(dynamic(move || {
@@ -325,13 +359,8 @@ fn dialog(planner: Planner, request: Request) -> impl IntoElement {
                 );
             }
             let current = source.get()?;
-            if current.senders.is_empty() {
-                return Some(
-                    ui::empty_state("compose.no_sender", "compose.no_sender_hint").into_element(),
-                );
-            }
-            Some(untracked(|| {
-                form(planner, Rc::clone(&event), current, purpose).into_element()
+            Some(untracked(|| render(current)).unwrap_or_else(|| {
+                ui::empty_state("compose.no_sender", "compose.no_sender_hint").into_element()
             }))
         }));
     ui::modal(
@@ -344,7 +373,7 @@ fn dialog(planner: Planner, request: Request) -> impl IntoElement {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Purpose {
+pub(super) enum Purpose {
     Prepare,
     Notes,
     Share,
@@ -381,7 +410,17 @@ fn sender_field(
     } else {
         "compose.from"
     };
-    let labels = stored(review.labels.clone());
+    sender_menu(&review.labels, sender, busy, label, eligible)
+}
+
+fn sender_menu(
+    choices: &[String],
+    sender: Signal<Option<usize>>,
+    busy: Signal<bool>,
+    label: &'static str,
+    eligible: Option<&[usize]>,
+) -> impl IntoElement + use<> {
+    let labels = stored(choices.to_vec());
     let shown = move || {
         labels.with(|labels| {
             sender
@@ -390,8 +429,7 @@ fn sender_field(
                 .unwrap_or_else(|| nsh_core::t!("calendar.team.choose"))
         })
     };
-    let items = review
-        .labels
+    let items = choices
         .iter()
         .enumerate()
         .filter(|(index, _)| eligible.is_none_or(|list| list.contains(index)))

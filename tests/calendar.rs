@@ -5055,3 +5055,263 @@ fn follow_up_never_invents_mail_for_an_unlinked_local_meeting() {
     app.wait_for("role:button[Use as template]").unwrap();
     assert!(!has(&app, FOLLOW_UP));
 }
+
+fn offer_calendar(dir: &Path, alias: bool) -> CalendarId {
+    use fluxmail_proto::{GmailSettings, ServerSettings};
+
+    let mut db = database(dir);
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".into(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    if alias {
+        db.insert_identity(
+            account.id,
+            &IdentityFields {
+                name: "Support".into(),
+                address: EmailAddress::parse("support@example.org").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: false,
+                signature_position: Default::default(),
+            },
+        )
+        .unwrap();
+    }
+    personal(&mut db)
+}
+
+fn press_option(app: &mut Headless, selector: &str) {
+    app.wait_for(selector).unwrap();
+    let layout = app.screen().layout(selector).unwrap().unwrap();
+    if layout.clipped || layout.hidden {
+        app.scroll(selector, layout.bounds.origin.y - px(230.0))
+            .unwrap();
+    }
+    let layout = app.screen().layout(selector).unwrap().unwrap();
+    assert!(!layout.clipped && !layout.hidden, "{selector}: {layout:?}");
+    app.press(selector).unwrap();
+}
+
+fn offering_times(mut cfg: EngineConfig, phone: bool) -> Headless {
+    if phone {
+        cfg.viewport = Size::new(px(360.0), px(640.0));
+        cfg.environment.os = Os::Android;
+        cfg.environment.idiom = Idiom::Phone;
+    }
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    if phone {
+        press_option(&mut app, "role:button[Date and calendars]");
+    }
+    press_option(&mut app, "role:button[Offer times by email]");
+    app.wait_for("role:button[Review (0/5)]").unwrap();
+    app
+}
+
+const DRAFT_TIMES: &str = "role:button[Draft email]";
+
+fn save_times(mut app: Headless, dir: &Path, phone: bool, from: &str) -> String {
+    press_option(&mut app, DRAFT_TIMES);
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Meeting time options")
+    );
+    assert!(!has(&app, "role:button[Edit meeting]"));
+    assert!(database(dir).outbox(None).unwrap().is_empty());
+    if phone {
+        app.press("role:button[More message actions]").unwrap();
+        app.press("role:menuitem[Save draft]").unwrap();
+    } else {
+        app.press("role:button[Save draft]").unwrap();
+    }
+    app.wait_for("Draft saved").unwrap();
+    drop(app);
+    let db = database(dir);
+    let outbox = db.outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    let draft = outbox.first().unwrap();
+    assert_eq!(draft.item.kind, fluxmail_proto::OutboxKind::SaveDraft);
+    assert_eq!(draft.envelope.from, from);
+    assert!(draft.envelope.recipients.is_empty());
+    assert!(draft.item.to.is_empty());
+    assert!(draft.item.invitation_reply.is_none());
+    let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("text/calendar"));
+    let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    message.body_text(0).unwrap().into_owned()
+}
+
+#[test]
+fn time_options_cross_weeks_and_share_only_the_reviewed_times_from_the_chosen_sender() {
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        let calendar = offer_calendar(dir.path(), !phone);
+        let original = database(dir.path())
+            .insert_calendar_event(&CalendarEvent {
+                description: Some("Private budget".into()),
+                location: Some("https://meeting.example.org/internal".into()),
+                attendees: vec![person("ceo@example.org", ParticipationStatus::Accepted)],
+                ..hour_long(calendar, "Confidential", 9)
+            })
+            .unwrap();
+        let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), phone);
+        assert!(!app.screen().enabled("role:button[Review (0/5)]").unwrap());
+        press_option(
+            &mut app,
+            "role:button[Use Tuesday, Jan 1, 2030, 10:00 AM – 10:30 AM]",
+        );
+        press_option(&mut app, "role:button[Review (1/5)]");
+        app.wait_for(DRAFT_TIMES).unwrap();
+        assert!(!app.screen().enabled(DRAFT_TIMES).unwrap());
+        press_option(&mut app, "role:button[Choose times]");
+        press_option(
+            &mut app,
+            "role:button[Use Tuesday, Jan 1, 2030, 10:30 AM – 11:00 AM]",
+        );
+        press_option(&mut app, "role:button[Check next week]");
+        press_option(
+            &mut app,
+            "role:button[Use Tuesday, Jan 8, 2030, 9:00 AM – 9:30 AM]",
+        );
+        press_option(&mut app, "role:button[Review (3/5)]");
+        press_option(
+            &mut app,
+            "role:button[Remove Tuesday, Jan 1, 2030, 10:30 AM – 11:00 AM (UTC+00:00)]",
+        );
+        let from = if phone {
+            "ada@example.org"
+        } else {
+            assert!(!app.screen().enabled(DRAFT_TIMES).unwrap());
+            press_option(&mut app, "role:button[From: Choose a sender]");
+            app.press("role:menuitemradio[support@example.org · ada@example.org]")
+                .unwrap();
+            app.wait_for("role:button[From: support@example.org · ada@example.org]")
+                .unwrap();
+            "support@example.org"
+        };
+        let text = save_times(app, dir.path(), phone, from);
+        assert_eq!(stored(dir.path()), [original]);
+        assert!(
+            text.contains("1. Tuesday, Jan 1, 2030, 10:00 AM – 10:30 AM (UTC+00:00)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2. Tuesday, Jan 8, 2030, 9:00 AM – 9:30 AM (UTC+00:00)"),
+            "{text}"
+        );
+        for private in [
+            "11:00 AM",
+            "Confidential",
+            "Private budget",
+            "https://meeting",
+            "ceo@example.org",
+        ] {
+            assert!(!text.contains(private), "{text}");
+        }
+    }
+}
+
+#[test]
+fn time_options_recheck_before_drafting_and_a_phone_can_replace_a_taken_slot() {
+    let dir = tempdir().unwrap();
+    let calendar = offer_calendar(dir.path(), false);
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), true);
+    press_option(
+        &mut app,
+        "role:button[Use Wednesday, Jan 2, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(
+        &mut app,
+        "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    app.wait_for("1. Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM (UTC+00:00)")
+        .unwrap();
+    let late = database(dir.path())
+        .insert_calendar_event(&hour_long(calendar, "Urgent", 9))
+        .unwrap();
+    press_option(&mut app, DRAFT_TIMES);
+    app.wait_for(
+        "This option or its gaps may no longer be free. Remove it and choose another time.",
+    )
+    .unwrap();
+    assert!(!app.screen().enabled(DRAFT_TIMES).unwrap());
+    assert!(!has(&app, "label:Subject"));
+    press_option(
+        &mut app,
+        "role:button[Remove Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM (UTC+00:00)]",
+    );
+    press_option(
+        &mut app,
+        "role:button[Use Tuesday, Jan 1, 2030, 10:00 AM – 10:30 AM]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    app.wait_for("1. Tuesday, Jan 1, 2030, 10:00 AM – 10:30 AM (UTC+00:00)")
+        .unwrap();
+    assert!(app.screen().enabled(DRAFT_TIMES).unwrap());
+    press_option(&mut app, "role:button[Choose times]");
+    press_option(&mut app, "role:button[Cancel]");
+    app.wait_for_gone("role:button[Review (2/5)]", TIMEOUT)
+        .unwrap();
+    drop(app);
+    assert_eq!(stored(dir.path()), [late]);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn time_options_display_and_write_both_offsets_across_both_clock_changes() {
+    for (day, hour, date, range) in [
+        (
+            68,
+            5,
+            "Sunday, Mar 10, 2030",
+            "1:45 AM (UTC-05:00) – 3:15 AM (UTC-04:00)",
+        ),
+        (
+            306,
+            4,
+            "Sunday, Nov 3, 2030",
+            "1:45 AM (UTC-04:00) – 1:15 AM (UTC-05:00)",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let calendar = offer_calendar(dir.path(), false);
+        let midnight = NEW_YEAR + day * DAY + hour * HOUR;
+        let start = EventTime {
+            seconds: midnight,
+            ..at(0)
+        };
+        database(dir.path())
+            .insert_calendar_event(&CalendarEvent {
+                end: EventTime {
+                    seconds: midnight + 105 * 60,
+                    ..start.clone()
+                },
+                start,
+                ..hour_long(calendar, "Night shift", 0)
+            })
+            .unwrap();
+        let mut cfg = config(dir.path(), 1200.0, 800.0, "America/New_York");
+        cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(midnight.unsigned_abs()));
+        let mut app = offering_times(cfg, false);
+        press_option(&mut app, "role:button[Hours: 9:00 AM – 6:00 PM]");
+        app.press("role:menuitemradio[Any time]").unwrap();
+        app.wait_for_gone("role:menuitemradio[Any time]", TIMEOUT)
+            .unwrap();
+        press_option(&mut app, &format!("role:button[Use {date}, {range}]"));
+        press_option(&mut app, "role:button[/^Use Monday,/]");
+        press_option(&mut app, "role:button[Review (2/5)]");
+        let first = format!("1. {date}, {range}");
+        app.wait_for(&first).unwrap();
+        let text = save_times(app, dir.path(), false, "ada@example.org");
+        assert!(text.contains(&first), "{text}");
+    }
+}
