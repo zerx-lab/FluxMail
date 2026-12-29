@@ -64,11 +64,17 @@ impl Purpose {
         format!("{}-{}-", self.prefix(), std::process::id())
     }
 
-    /// What the directory called `name` was made for.
+    /// Match the entire name produced by `write_in`, never a prefix
+    /// shared with somebody else's files in the temporary folder.
     fn of(name: &str) -> Option<Self> {
-        [Self::Print, Self::Attachment]
-            .into_iter()
-            .find(|purpose| name.starts_with(purpose.prefix()))
+        [Self::Print, Self::Attachment].into_iter().find(|purpose| {
+            name.strip_prefix(purpose.prefix())
+                .and_then(|tail| tail.strip_prefix('-'))
+                .and_then(|tail| tail.split_once('-'))
+                .is_some_and(|(pid, number)| {
+                    pid.parse::<u32>().is_ok_and(|id| id.to_string() == pid) && is_number(number)
+                })
+        })
     }
 
     fn lifetime(self) -> Duration {
@@ -77,6 +83,10 @@ impl Purpose {
             Self::Attachment => ATTACHMENT_LIFETIME,
         }
     }
+}
+
+fn is_number(name: &str) -> bool {
+    name.parse::<u64>().is_ok_and(|n| n.to_string() == name)
 }
 
 /// Whether `name` names a file in the directory it is joined to. Neither a
@@ -161,12 +171,23 @@ fn write_in(root: &Path, purpose: Purpose, name: &str, bytes: &[u8]) -> std::io:
 pub(crate) async fn discard(path: PathBuf) {
     let removed = blocking(move || {
         if let Some(dir) = path.parent() {
-            remove(dir);
+            remove_own(dir);
         }
     })
     .await;
     if let Err(error) = removed {
         log::warn!("a file handed to another app could not be removed: {error}");
+    }
+}
+
+fn remove_own(dir: &Path) {
+    if !locks().contains_key(dir) {
+        return;
+    }
+    if marked(dir) {
+        remove(dir);
+    } else {
+        drop(locks().remove(dir));
     }
 }
 
@@ -211,16 +232,55 @@ pub(crate) fn clean_up(store: Store) {
 }
 
 fn remove_own_pages(root: &Path) {
-    let own = Purpose::Print.own_prefix();
-    remove_dirs(root, |name, _| name.starts_with(&own));
+    // A PID can be reused. Only the pages registered by this run are ours.
+    let pages: Vec<_> = locks()
+        .keys()
+        .filter(|dir| {
+            dir.parent() == Some(root)
+                && matches!(
+                    dir.file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(Purpose::of),
+                    Some(Purpose::Print)
+                )
+        })
+        .cloned()
+        .collect();
+    for page in pages {
+        remove_own(&page);
+    }
 }
 
 /// Removes what ended runs left in `root` once its lifetime is over.
 fn sweep(root: &Path) {
     remove_dirs(root, |name, dir| {
-        Purpose::of(name).is_some_and(|purpose| unchanged_for(dir, purpose.lifetime()))
-            && !in_use(dir)
+        if name == "fluxmail-attachments" {
+            // The legacy layout had no lock. Remove only old msg-N folders
+            // of ordinary files, never the shared parent or unknown contents.
+            remove_dirs(dir, |name, message| {
+                name.strip_prefix("msg-").is_some_and(is_number)
+                    && std::fs::read_dir(message).is_ok_and(|mut files| {
+                        files.all(|entry| {
+                            entry
+                                .and_then(|entry| entry.file_type())
+                                .is_ok_and(|ty| ty.is_file())
+                        })
+                    })
+                    && unchanged_for(message, ATTACHMENT_LIFETIME)
+            });
+            return false;
+        }
+        Purpose::of(name).is_some_and(|purpose| {
+            marked(dir) && !in_use(dir) && unchanged_for(dir, purpose.lifetime())
+        })
     });
+}
+
+/// A missing or replaced lock file is not proof of ownership.
+fn marked(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+        && std::fs::symlink_metadata(dir.join(LOCK_NAME))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == 0)
 }
 
 /// Whether nothing at `path` or below it changed within `age`. An app may
@@ -237,12 +297,14 @@ fn unchanged_for(path: &Path, age: Duration) -> bool {
             }))
 }
 
-/// Whether the run that made `dir` still lives. Earlier versions left no
-/// lock, and where the system has none only the age counts.
+/// Whether the run that made `dir` still lives. On systems without
+/// support for locking, also consult this run's registry.
 fn in_use(dir: &Path) -> bool {
-    let lock = match File::open(dir.join(LOCK_NAME)) {
-        Ok(lock) => lock,
-        Err(error) => return error.kind() != ErrorKind::NotFound,
+    if locks().contains_key(dir) {
+        return true;
+    }
+    let Ok(lock) = File::open(dir.join(LOCK_NAME)) else {
+        return true;
     };
     match lock.try_lock() {
         Ok(()) => false,
@@ -258,10 +320,11 @@ fn remove_dirs(root: &Path, doomed: impl Fn(&str, &Path) -> bool) {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| doomed(name, &dir))
+        if entry.file_type().is_ok_and(|ty| ty.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| doomed(name, &dir))
         {
             remove(&dir);
         }
@@ -303,13 +366,12 @@ mod tests {
     fn a_start_removes_what_ended_runs_left_and_nobody_changed_since() {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
-        let [page, edited, old, foreign] = [
-            "fluxmail-print-other-0",
-            "fluxmail-attachment-other-0",
-            "fluxmail-attachments/msg-1",
-            "someone-else",
-        ]
-        .map(|dir| {
+        let page = write_in(root, Purpose::Print, "message.html", b"page").unwrap();
+        let edited = write_in(root, Purpose::Attachment, "report.pdf", b"secret").unwrap();
+        for file in [&page, &edited] {
+            drop(locks().remove(file.parent().unwrap()));
+        }
+        let [old, foreign] = ["fluxmail-attachments/msg-1", "someone-else"].map(|dir| {
             let dir = root.join(dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("report.pdf");
@@ -343,6 +405,66 @@ mod tests {
         sweep(root);
         assert!(!edited.exists() && !held.exists());
         assert!(foreign.exists());
+    }
+
+    #[test]
+    fn cleanup_leaves_unrelated_and_unmarked_folders_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let files = [
+            "fluxmail-print-project",
+            "fluxmail-attachment-1-2-backup",
+            "fluxmail-attachments-backup",
+            "fluxmail-attachment-01-2",
+            "fluxmail-attachments/notes",
+            "fluxmail-attachments/msg-7/other",
+            "fluxmail-attachments/msg-abc",
+        ]
+        .map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            File::create(dir.join(LOCK_NAME)).unwrap();
+            let file = dir.join("notes.txt");
+            std::fs::write(&file, "mine").unwrap();
+            file
+        });
+        let unmarked = root.join("fluxmail-attachment-1-2");
+        std::fs::create_dir(&unmarked).unwrap();
+        let wrong_marker = root.join("fluxmail-print-3-4");
+        std::fs::create_dir(&wrong_marker).unwrap();
+        std::fs::write(wrong_marker.join(LOCK_NAME), "data").unwrap();
+        let reused = write_in(root, Purpose::Print, "message.html", b"old").unwrap();
+        drop(locks().remove(reused.parent().unwrap()));
+        remove_own_pages(root);
+        assert!(reused.exists());
+        make_older(root, ATTACHMENT_LIFETIME * 2);
+        sweep(root);
+        assert!(!reused.exists());
+        assert!(unmarked.exists() && wrong_marker.exists());
+        for path in files {
+            assert_eq!(std::fs::read(path).unwrap(), b"mine");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_a_link_into_another_folder() {
+        use std::os::unix::fs::symlink;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("msg-1");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("document"), b"mine").unwrap();
+        File::create(target.join(LOCK_NAME)).unwrap();
+        make_older(outside.path(), ATTACHMENT_LIFETIME * 2);
+        let legacy = root.join("fluxmail-attachments");
+        let current = root.join("fluxmail-attachment-1-2");
+        symlink(outside.path(), &legacy).unwrap();
+        symlink(&target, &current).unwrap();
+        sweep(root);
+        assert!(legacy.is_symlink() && current.is_symlink());
+        assert_eq!(std::fs::read(target.join("document")).unwrap(), b"mine");
     }
 
     #[cfg(unix)]
