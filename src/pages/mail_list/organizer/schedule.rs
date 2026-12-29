@@ -240,7 +240,11 @@ async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Message> {
         }
         report(
             state,
-            nsh_core::t!("organizer.updated", count = count),
+            if count == 1 {
+                nsh_core::t!("organizer.updated_one")
+            } else {
+                nsh_core::t!("organizer.updated", count = count)
+            },
             total - count,
             0,
         );

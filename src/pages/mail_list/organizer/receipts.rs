@@ -287,8 +287,13 @@ async fn change(
     status: ExpenseStatus,
 ) -> Result<bool, Message> {
     let review = Review::for_status(&rows, Some(status));
+    let key = if rows.len() == 1 {
+        "organizer.set_status_one"
+    } else {
+        "organizer.set_status"
+    };
     let title = nsh_core::t!(
-        "organizer.set_status",
+        key,
         count = rows.len(),
         status = nsh_core::t!(records::expense_label(status))
     );

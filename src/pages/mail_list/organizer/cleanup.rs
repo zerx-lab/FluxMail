@@ -49,7 +49,11 @@ impl Limits {
             parts.push(nsh_core::t!("organizer.cleanup.size", count = mb));
         }
         if let Some(days) = self.days {
-            parts.push(nsh_core::t!("organizer.cleanup.age", count = days));
+            parts.push(if days == 1 {
+                nsh_core::t!("organizer.cleanup.age_one")
+            } else {
+                nsh_core::t!("organizer.cleanup.age", count = days)
+            });
         }
         if self.files {
             parts.push(nsh_core::t!("mail.smart.attachments"));

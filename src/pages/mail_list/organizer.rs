@@ -460,8 +460,13 @@ fn panel(state: Center) -> impl IntoElement {
                                         return nsh_core::t!("mail.loading");
                                     }
                                     state.page.with(|page| {
+                                        let key = if page.messages == 1 {
+                                            "organizer.totals_one"
+                                        } else {
+                                            "organizer.totals"
+                                        };
                                         nsh_core::t!(
-                                            "organizer.totals",
+                                            key,
                                             count = page.messages,
                                             size = model::size(page.bytes, page.unknown_sizes),
                                             page = state.cursors.with(Vec::len) + 1

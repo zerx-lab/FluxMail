@@ -142,6 +142,7 @@ pub(super) fn success(kind: Kind, count: usize) -> String {
     let key = match (kind, is_desktop()) {
         (Kind::Task, true) => "organizer.task.exported",
         (Kind::Task, false) => "organizer.task.copied",
+        (Kind::Expense, true) if count == 1 => return nsh_core::t!("organizer.export.done_one"),
         (Kind::Expense, true) => "organizer.export.done",
         (Kind::Expense, false) => "organizer.copy_done",
     };
@@ -158,7 +159,11 @@ pub(super) async fn selected(
     if !is_desktop() {
         let (title, detail, failed) = if let Some(review) = review {
             (
-                nsh_core::t!("organizer.copy_title", count = rows.len()),
+                if rows.len() == 1 {
+                    nsh_core::t!("organizer.copy_title_one")
+                } else {
+                    nsh_core::t!("organizer.copy_title", count = rows.len())
+                },
                 format!(
                     "{}\n\n{}",
                     review.text(),
@@ -168,7 +173,11 @@ pub(super) async fn selected(
             )
         } else {
             (
-                nsh_core::t!("organizer.task.copy_title", count = rows.len()),
+                if rows.len() == 1 {
+                    nsh_core::t!("organizer.task.copy_title_one")
+                } else {
+                    nsh_core::t!("organizer.task.copy_title", count = rows.len())
+                },
                 nsh_core::t!("organizer.task.copy_hint"),
                 "organizer.task.copy_failed",
             )

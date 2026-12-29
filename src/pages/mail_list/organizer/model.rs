@@ -342,7 +342,9 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
         }
         Section::Expenses => {
             if let Some(e) = &row.record.expense {
-                if row.expense_matches > 0 {
+                if row.expense_matches == 1 {
+                    parts.push(nsh_core::t!("organizer.matches.row_one"));
+                } else if row.expense_matches > 1 {
                     parts.push(nsh_core::t!(
                         "organizer.matches.row",
                         count = row.expense_matches

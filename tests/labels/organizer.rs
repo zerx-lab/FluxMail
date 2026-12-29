@@ -77,7 +77,7 @@ fn expense_register_checks_the_amount_and_exports_only_selected_rows() {
     let report = dir.path().join("expenses.csv");
     app.on_save_dialog(Some(report.clone())).unwrap();
     app.press("role:button[Export CSV…]").unwrap();
-    app.wait_for("Exported 1 receipt rows.").unwrap();
+    app.wait_for("Exported 1 receipt row.").unwrap();
     let content = std::fs::read_to_string(report).unwrap();
     assert!(content.contains("Beta report") && content.contains("CNY,15.10"));
     assert!(content.contains("'=1+1"));
@@ -107,8 +107,18 @@ fn review_a_list_and_skip_unverified_methods_without_sending() {
     app.wait_for("id:organizer-rows >> text:/2 messages/")
         .unwrap();
     app.press("label:Select news.example.org").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Verify and unsubscribe".to_owned()));
+    app.answer_dialogs_myself();
     app.press("role:button[Unsubscribe…]").unwrap();
+    app.wait_until("one subscription, two issues", GONE, |s| {
+        !s.dialogs().is_empty()
+    })
+    .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Check and unsubscribe from 1 selected list?")
+    );
+    app.answer_dialog(DialogAnswer::Press("Verify and unsubscribe".to_owned()))
+        .unwrap();
     app.wait_for("text:/0 requested · 1 skipped/").unwrap();
     app.press("id:organizer-rows >> text:news.example.org")
         .unwrap();
@@ -318,6 +328,7 @@ fn a_combined_cleanup_review_keeps_only_old_large_subscriptions_with_files() {
     app.wait_for(TARGET).unwrap();
     app.wait_for("text:/At least 10 MB · Older than 90 days/")
         .unwrap();
+    app.wait_for("text:/1 message · .* · Page 1/").unwrap();
     for other in [
         "Recent issue",
         "No file",
@@ -380,6 +391,14 @@ fn a_phone_can_refine_a_storage_preset_and_go_back_without_changing_it() {
         .unwrap();
     app.wait_for("text:/At least 5 MB · Older than 30 days/")
         .unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Custom filters…]").unwrap();
+    app.wait_for("role:button[Apply filters]").unwrap();
+    app.clear("label:Older than (days)").unwrap();
+    app.type_text("label:Older than (days)", "1").unwrap();
+    app.press("role:button[Apply filters]").unwrap();
+    app.wait_for("text:/At least 5 MB · Older than 1 day$/")
+        .unwrap();
 }
 
 #[test]
@@ -429,12 +448,33 @@ fn clearing_cache_preserves_the_mail_and_a_cancelled_move_keeps_selection() {
         app.press("role:button[Dismiss notification]").unwrap();
     }
     app.press("label:Select Old newsletter").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
-    app.press("role:button[Move to Trash…]").unwrap();
-    app.run_for(Duration::from_millis(100)).unwrap();
+    let trash = "role:button[Move to Trash…]";
+    app.answer_dialogs_myself();
+    let confirm = |app: &mut Headless, choice: &str| {
+        let before = app.screen().dialogs().len();
+        app.press(trash).unwrap();
+        app.wait_until("review the trash selection", GONE, |s| {
+            s.dialogs().len() > before
+        })
+        .unwrap();
+        let review = app.pending_dialog().unwrap();
+        assert_eq!(
+            review.title.as_deref(),
+            Some("Move 1 selected message to Trash?")
+        );
+        let preview = review.message.as_deref().unwrap();
+        assert!(preview.contains("Old newsletter") && !preview.contains("Keep me"));
+        app.answer_dialog(DialogAnswer::Press(choice.to_owned()))
+            .unwrap();
+    };
+    confirm(&mut app, "Cancel");
+    app.wait_until("review ended with selection intact", GONE, |s| {
+        s.enabled(trash) == Ok(true)
+    })
+    .unwrap();
     app.wait_for("1 selected on page").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Move to Trash".to_owned()));
-    app.press("role:button[Move to Trash…]").unwrap();
+    assert_eq!(db.summaries(&[id]).unwrap().len(), 1);
+    confirm(&mut app, "Move to Trash");
     app.wait_for_gone("id:organizer-rows >> text:Old newsletter", GONE)
         .unwrap();
     app.wait_for("role:button[Undo]").unwrap();
@@ -768,6 +808,10 @@ fn month_and_totals_are_scoped_to_the_selection_and_repeated_numbers_prompt_befo
     app.wait_until("review update", GONE, |s| s.dialogs().len() == 2)
         .unwrap();
     let dialog = app.pending_dialog().unwrap();
+    assert_eq!(
+        dialog.title.as_deref(),
+        Some("Mark 1 receipt as “Submitted”?")
+    );
     assert!(dialog.message.as_deref().unwrap().contains("USD 22.50"));
     app.answer_dialog(DialogAnswer::Press("Update status".to_owned()))
         .unwrap();
@@ -815,6 +859,10 @@ fn phone_receipt_copy_asks_before_sharing_and_fits_the_screen() {
     app.press(copy).unwrap();
     app.wait_until("clipboard warning", GONE, |s| s.dialogs().len() == 1)
         .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Copy 1 receipt to the clipboard?")
+    );
     assert!(
         app.pending_dialog()
             .unwrap()
@@ -994,6 +1042,10 @@ fn phone_follow_up_copy_warns_before_exposing_private_notes() {
     app.press(copy).unwrap();
     app.wait_until("clipboard warning", GONE, |s| s.dialogs().len() == 1)
         .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Copy 1 follow-up to the clipboard?")
+    );
     let question = app.pending_dialog().unwrap().message.as_deref().unwrap();
     assert!(question.contains("follow-up status") && question.contains("Other apps may read"));
     app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
@@ -1410,6 +1462,7 @@ fn reschedule_preserves_versions_and_rejects_a_stale_picker() {
     app.press(tomorrow).unwrap();
     app.press(APPLY_DATES).unwrap();
     app.wait_for("role:button[Undo changes (1)]").unwrap();
+    app.wait_for("Updated 1 follow-up.").unwrap();
     let mut expected = original;
     let current = expected.task.as_mut().unwrap();
     current.due = Some(1_800_143_999);
@@ -1752,7 +1805,7 @@ fn restoring_ignored_receipts_reviews_duplicates_and_rechecks_changes_outside_th
         .unwrap();
     app.press("role:button[Filter messages]").unwrap();
     app.press("role:menuitemradio[Ignored]").unwrap();
-    let warning = "id:organizer-rows >> text:/Same number on 1 others/";
+    let warning = "id:organizer-rows >> text:/Same number on 1 other receipt/";
     app.wait_for(warning).unwrap();
     app.press("id:organizer-page").unwrap();
     app.wait_for("text:/USD 45.00/").unwrap();
@@ -1764,6 +1817,10 @@ fn restoring_ignored_receipts_reviews_duplicates_and_rechecks_changes_outside_th
             s.dialogs().len() == count
         })
         .unwrap();
+        assert_eq!(
+            app.pending_dialog().unwrap().title.as_deref(),
+            Some("Mark 2 receipts as “Submitted”?")
+        );
         app.pending_dialog().unwrap().message.clone().unwrap()
     };
     let notice = review(&mut app, 1);
@@ -1850,7 +1907,7 @@ fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked(
     );
     app.answer_dialog(DialogAnswer::Press("Export anyway".to_owned()))
         .unwrap();
-    app.wait_for("Exported 1 receipt rows.").unwrap();
+    app.wait_for("Exported 1 receipt row.").unwrap();
     let csv = std::fs::read_to_string(report).unwrap();
     assert!(csv.contains("Hotel receipt") && csv.contains("USD,10.50"));
     assert!(!csv.contains("Train receipt") && !csv.contains("22.50"));

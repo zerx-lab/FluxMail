@@ -225,7 +225,11 @@ fn review_trash(state: Center, rows: Vec<OrganizerItem>) {
         .join("\n");
     state.store.run_operation(async move {
         let confirmed = ui::confirm_destructive_text(
-            nsh_core::t!("organizer.trash.title", count = count),
+            if count == 1 {
+                nsh_core::t!("organizer.trash.title_one")
+            } else {
+                nsh_core::t!("organizer.trash.title", count = count)
+            },
             nsh_core::t!("organizer.trash.detail", size = size, preview = preview),
             "organizer.trash.confirm",
         )
@@ -298,7 +302,11 @@ async fn update_tasks(
 async fn unsubscribe(state: Center, rows: Vec<OrganizerItem>) -> Result<bool, Message> {
     let total = rows.len();
     let accepted = ui::confirm_text(
-        nsh_core::t!("organizer.unsubscribe.title", count = total),
+        if total == 1 {
+            nsh_core::t!("organizer.unsubscribe.title_one")
+        } else {
+            nsh_core::t!("organizer.unsubscribe.title", count = total)
+        },
         nsh_core::t!("organizer.unsubscribe.detail"),
         "organizer.unsubscribe.confirm",
     )
