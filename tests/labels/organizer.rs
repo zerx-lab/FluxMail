@@ -1030,20 +1030,20 @@ fn waiting_tasks(db: &SqliteStorage) -> Vec<fluxmail_proto::OrganizerItem> {
 }
 
 #[test]
-fn reschedule_a_page_and_undo_only_unchanged_follow_ups() -> Result<(), String> {
+fn reschedule_a_page_and_undo_only_unchanged_follow_ups() {
     let dir = tempdir().unwrap();
     seed_receipt(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    schedule_page(&mut app)?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    schedule_page(&mut app).unwrap();
     let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     let before = waiting_tasks(&db);
     assert_eq!(before.len(), 2);
-    app.press("role:button[+1 week]")?;
-    app.press(APPLY_DATES)?;
+    app.press("role:button[+1 week]").unwrap();
+    app.press(APPLY_DATES).unwrap();
     let undo = "role:button[Undo changes (2)]";
-    app.wait_for(undo)?;
+    app.wait_for(undo).unwrap();
     let mut newer = None;
     for row in &before {
         let mut shifted = row.record.clone();
@@ -1060,8 +1060,9 @@ fn reschedule_a_page_and_undo_only_unchanged_follow_ups() -> Result<(), String> 
             newer = Some(shifted);
         }
     }
-    app.press(undo)?;
-    app.wait_for("text:/Follow-ups restored · 1.*Skipped · 1/")?;
+    app.press(undo).unwrap();
+    app.wait_for("text:/Follow-ups restored · 1.*Skipped · 1/")
+        .unwrap();
     for row in before {
         let expected = if row.message.subject == "Hotel receipt" {
             newer.clone().unwrap()
@@ -1070,47 +1071,46 @@ fn reschedule_a_page_and_undo_only_unchanged_follow_ups() -> Result<(), String> 
         };
         assert_eq!(db.message_record(row.message.id).unwrap(), Some(expected));
     }
-    Ok(())
 }
 
 #[test]
-fn reschedule_preserves_versions_and_rejects_a_stale_picker() -> Result<(), String> {
+fn reschedule_preserves_versions_and_rejects_a_stale_picker() {
     let dir = tempdir().unwrap();
     let (id, original) = seed_versions(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    schedule_page(&mut app)?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    schedule_page(&mut app).unwrap();
     let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     let tomorrow = "role:button[Tomorrow at 8 AM]";
-    assert!(!app.screen().enabled(APPLY_DATES)?);
-    app.press(tomorrow)?;
-    app.press_key("escape")?;
-    app.wait_for_gone(APPLY_DATES, GONE)?;
+    assert!(!app.screen().enabled(APPLY_DATES).unwrap());
+    app.press(tomorrow).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(APPLY_DATES, GONE).unwrap();
     assert_eq!(db.message_record(id).unwrap(), Some(original.clone()));
-    app.press(RESCHEDULE)?;
-    app.wait_for(tomorrow)?;
-    app.press(tomorrow)?;
-    app.press(APPLY_DATES)?;
-    app.wait_for("role:button[Undo changes (1)]")?;
+    app.press(RESCHEDULE).unwrap();
+    app.wait_for(tomorrow).unwrap();
+    app.press(tomorrow).unwrap();
+    app.press(APPLY_DATES).unwrap();
+    app.wait_for("role:button[Undo changes (1)]").unwrap();
     let mut expected = original;
     let current = expected.task.as_mut().unwrap();
     current.due = Some(1_800_143_999);
     current.remind_at = Some(1_800_086_400);
     assert_eq!(db.message_record(id).unwrap(), Some(expected.clone()));
-    schedule_page(&mut app)?;
-    app.press("role:switch[Clear follow-up reminders]")?;
-    app.press("role:switch[Clear local due dates]")?;
+    schedule_page(&mut app).unwrap();
+    app.press("role:switch[Clear follow-up reminders]").unwrap();
+    app.press("role:switch[Clear local due dates]").unwrap();
     expected.task.as_mut().unwrap().note = "Discussed with organizer".to_owned();
     db.set_message_record(id, &expected).unwrap();
-    app.press(APPLY_DATES)?;
-    app.wait_for("text:/Updated 0 follow-ups.*Skipped · 1/")?;
+    app.press(APPLY_DATES).unwrap();
+    app.wait_for("text:/Updated 0 follow-ups.*Skipped · 1/")
+        .unwrap();
     assert_eq!(db.message_record(id).unwrap(), Some(expected));
-    Ok(())
 }
 
 #[test]
-fn clearing_local_dates_skips_server_flags_without_a_local_task() -> Result<(), String> {
+fn clearing_local_dates_skips_server_flags_without_a_local_task() {
     use fluxmail_proto::{FollowUp, MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
@@ -1143,25 +1143,27 @@ fn clearing_local_dates_skips_server_flags_without_a_local_task() -> Result<(), 
     db.set_message_record(local, &expected).unwrap();
     drop(db);
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
     let select = "id:organizer-rows >> label:Select Only on server";
-    app.wait_for(select)?;
-    app.press(select)?;
-    app.press(RESCHEDULE)?;
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    app.press(RESCHEDULE).unwrap();
     let clear = "role:switch[Clear local due dates]";
-    app.wait_for(clear)?;
-    app.press(clear)?;
-    app.press(APPLY_DATES)?;
-    app.wait_for("These follow-ups already have those settings.")?;
-    app.press_key("escape")?;
-    app.wait_for_gone(APPLY_DATES, GONE)?;
-    app.press("id:organizer-rows >> label:Select Local due date")?;
-    app.press(RESCHEDULE)?;
-    app.wait_for(clear)?;
-    app.press(clear)?;
-    app.press(APPLY_DATES)?;
-    app.wait_for("role:button[Undo changes (1)]")?;
+    app.wait_for(clear).unwrap();
+    app.press(clear).unwrap();
+    app.press(APPLY_DATES).unwrap();
+    app.wait_for("These follow-ups already have those settings.")
+        .unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(APPLY_DATES, GONE).unwrap();
+    app.press("id:organizer-rows >> label:Select Local due date")
+        .unwrap();
+    app.press(RESCHEDULE).unwrap();
+    app.wait_for(clear).unwrap();
+    app.press(clear).unwrap();
+    app.press(APPLY_DATES).unwrap();
+    app.wait_for("role:button[Undo changes (1)]").unwrap();
     expected.task.as_mut().unwrap().due = None;
     let db = SqliteStorage::open(&path).unwrap();
     assert_eq!(db.message_record(local).unwrap(), Some(expected));
@@ -1173,32 +1175,31 @@ fn clearing_local_dates_skips_server_flags_without_a_local_task() -> Result<(), 
         db.summaries(&[server]).unwrap().first().unwrap().follow_up,
         Some(flag)
     );
-    Ok(())
 }
 
 #[test]
-fn undo_completion_from_an_empty_page_preserves_reminders() -> Result<(), String> {
+fn undo_completion_from_an_empty_page_preserves_reminders() {
     let dir = tempdir().unwrap();
     seed_receipt(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    app.wait_for(ROWS)?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(ROWS).unwrap();
     let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     let before = waiting_tasks(&db);
-    app.press("id:organizer-page")?;
-    app.press("role:button[Mark complete]")?;
-    app.wait_for_gone(ROWS, GONE)?;
+    app.press("id:organizer-page").unwrap();
+    app.press("role:button[Mark complete]").unwrap();
+    app.wait_for_gone(ROWS, GONE).unwrap();
     assert!(db.next_task_reminder().unwrap().is_none());
-    app.press("role:button[Undo changes (2)]")?;
-    app.wait_for("Follow-ups restored · 2.")?;
-    app.wait_for("id:organizer-rows >> text:Train receipt")?;
+    app.press("role:button[Undo changes (2)]").unwrap();
+    app.wait_for("Follow-ups restored · 2.").unwrap();
+    app.wait_for("id:organizer-rows >> text:Train receipt")
+        .unwrap();
     assert_eq!(waiting_tasks(&db), before);
-    Ok(())
 }
 
 #[test]
-fn phone_can_clear_local_dates_without_altering_receipts() -> Result<(), String> {
+fn phone_can_clear_local_dates_without_altering_receipts() {
     let dir = tempdir().unwrap();
     seed_receipt(dir.path());
     let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
@@ -1207,9 +1208,9 @@ fn phone_can_clear_local_dates_without_altering_receipts() -> Result<(), String>
     config.environment.idiom = Idiom::Phone;
     config.data_dir = Some(dir.path().to_owned());
     let mut app = Headless::start(config).unwrap();
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    schedule_page(&mut app)?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    schedule_page(&mut app).unwrap();
     let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     let before = waiting_tasks(&db);
     for target in [
@@ -1217,12 +1218,12 @@ fn phone_can_clear_local_dates_without_altering_receipts() -> Result<(), String>
         "role:switch[Clear follow-up reminders]",
         APPLY_DATES,
     ] {
-        let layout = app.screen().layout(target)?.unwrap();
+        let layout = app.screen().layout(target).unwrap().unwrap();
         assert!(!layout.hidden && !layout.clipped);
         assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
-        app.press(target)?;
+        app.press(target).unwrap();
     }
-    app.wait_for("role:button[Undo changes (2)]")?;
+    app.wait_for("role:button[Undo changes (2)]").unwrap();
     for row in before {
         let mut expected = row.record;
         let task = expected.task.as_mut().unwrap();
@@ -1230,7 +1231,6 @@ fn phone_can_clear_local_dates_without_altering_receipts() -> Result<(), String>
         task.remind_at = None;
         assert_eq!(db.message_record(row.message.id).unwrap(), Some(expected));
     }
-    Ok(())
 }
 
 fn deadline_filter(app: &mut Headless, option: &str, subject: &str) -> Result<(), String> {
@@ -1240,7 +1240,7 @@ fn deadline_filter(app: &mut Headless, option: &str, subject: &str) -> Result<()
 }
 
 #[test]
-fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() -> Result<(), String> {
+fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() {
     use fluxmail_proto::{MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();
     {
@@ -1275,38 +1275,42 @@ fn follow_up_deadlines_roll_over_at_local_midnight_and_undo_undated_edits() -> R
         }
     }
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    app.wait_for(ROWS)?;
-    deadline_filter(&mut app, "Overdue", "Late reply")?;
-    deadline_filter(&mut app, "Tomorrow and later", "Tomorrow lunch")?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(ROWS).unwrap();
+    deadline_filter(&mut app, "Overdue", "Late reply").unwrap();
+    deadline_filter(&mut app, "Tomorrow and later", "Tomorrow lunch").unwrap();
     assert!(
         !app.screen()
-            .matches("id:organizer-rows >> text:End of today")?
+            .matches("id:organizer-rows >> text:End of today")
+            .unwrap()
     );
-    deadline_filter(&mut app, "Due later today", "End of today")?;
+    deadline_filter(&mut app, "Due later today", "End of today").unwrap();
     assert!(
         !app.screen()
-            .matches("id:organizer-rows >> text:Late reply")?
+            .matches("id:organizer-rows >> text:Late reply")
+            .unwrap()
     );
-    app.fast_forward(Duration::from_secs(17 * 3600))?;
-    app.wait_for("id:organizer-rows >> text:Tomorrow lunch")?;
+    app.fast_forward(Duration::from_secs(17 * 3600)).unwrap();
+    app.wait_for("id:organizer-rows >> text:Tomorrow lunch")
+        .unwrap();
     assert!(
         !app.screen()
-            .matches("id:organizer-rows >> text:End of today")?
+            .matches("id:organizer-rows >> text:End of today")
+            .unwrap()
     );
-    deadline_filter(&mut app, "No due date", "Unplanned trip")?;
-    schedule_page(&mut app)?;
-    app.press("role:button[+1 day]")?;
-    app.press(APPLY_DATES)?;
-    app.wait_for_gone(ROWS, GONE)?;
-    app.press("role:button[Undo changes (1)]")?;
-    app.wait_for("id:organizer-rows >> text:Unplanned trip")?;
-    Ok(())
+    deadline_filter(&mut app, "No due date", "Unplanned trip").unwrap();
+    schedule_page(&mut app).unwrap();
+    app.press("role:button[+1 day]").unwrap();
+    app.press(APPLY_DATES).unwrap();
+    app.wait_for_gone(ROWS, GONE).unwrap();
+    app.press("role:button[Undo changes (1)]").unwrap();
+    app.wait_for("id:organizer-rows >> text:Unplanned trip")
+        .unwrap();
 }
 
 #[test]
-fn compare_receipt_numbers_across_months_without_losing_the_draft() -> Result<(), String> {
+fn compare_receipt_numbers_across_months_without_losing_the_draft() {
     use fluxmail_proto::{ExpenseStatus, MessageRecord};
     let dir = tempdir().unwrap();
     seed_receipt(dir.path());
@@ -1339,70 +1343,76 @@ fn compare_receipt_numbers_across_months_without_losing_the_draft() -> Result<()
     .unwrap();
     drop(db);
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    app.press("role:button[Receipts]")?;
-    app.wait_for("id:organizer-rows >> text:/Same number on 2 others/")?;
-    app.press("role:button[Filter messages]")?;
-    app.press("role:menuitemradio[Repeated numbers]")?;
-    app.press("label:Filter by message month")?;
-    app.press("text:January 2027")?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:/Same number on 2 others/")
+        .unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Repeated numbers]").unwrap();
+    app.press("label:Filter by message month").unwrap();
+    app.press("text:January 2027").unwrap();
     let hotel = "id:organizer-rows >> text:Hotel receipt";
-    app.wait_for(hotel)?;
+    app.wait_for(hotel).unwrap();
     assert!(
         !app.screen()
-            .matches("id:organizer-rows >> text:Business lunch")?
+            .matches("id:organizer-rows >> text:Business lunch")
+            .unwrap()
     );
-    app.press(hotel)?;
-    app.wait_for(SAVE)?;
+    app.press(hotel).unwrap();
+    app.wait_for(SAVE).unwrap();
     let review = "role:button[Review matching receipts (2)]";
-    app.wait_for(review)?;
-    app.clear("label:Note")?;
-    app.type_text("label:Note", "Pending approval")?;
-    app.press(review)?;
-    app.wait_for("id:matching-receipts >> text:/Business lunch/")?;
-    app.wait_for("id:matching-receipts >> text:/Submitted · USD 47.50/")?;
-    app.wait_for("id:matching-receipts >> text:/Team lunch/")?;
-    app.press("role:button[Next matching receipt]")?;
-    app.wait_for("id:matching-receipts >> text:/Train receipt/")?;
-    app.clear("label:Receipt number")?;
-    app.type_text("label:Receipt number", "TX-123")?;
-    app.wait_for_gone("id:matching-receipts", GONE)?;
-    app.clear("label:Receipt number")?;
-    app.type_text("label:Receipt number", "tx -12")?;
-    app.wait_for(review)?;
+    app.wait_for(review).unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Pending approval").unwrap();
+    app.press(review).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Business lunch/")
+        .unwrap();
+    app.wait_for("id:matching-receipts >> text:/Submitted · USD 47.50/")
+        .unwrap();
+    app.wait_for("id:matching-receipts >> text:/Team lunch/")
+        .unwrap();
+    app.press("role:button[Next matching receipt]").unwrap();
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")
+        .unwrap();
+    app.clear("label:Receipt number").unwrap();
+    app.type_text("label:Receipt number", "TX-123").unwrap();
+    app.wait_for_gone("id:matching-receipts", GONE).unwrap();
+    app.clear("label:Receipt number").unwrap();
+    app.type_text("label:Receipt number", "tx -12").unwrap();
+    app.wait_for(review).unwrap();
     assert_eq!(
-        app.screen().input_text("label:Note")?,
+        app.screen().input_text("label:Note").unwrap(),
         Some("Pending approval")
     );
-    app.press_key("escape")?;
-    app.wait_for_gone(SAVE, GONE)?;
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, GONE).unwrap();
     let db = SqliteStorage::open(&path).unwrap();
     assert_eq!(
         db.message_record(current.message.id).unwrap(),
         Some(current.record)
     );
-    Ok(())
 }
 
 #[test]
-fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked()
--> Result<(), String> {
+fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked() {
     let dir = tempdir().unwrap();
     seed_receipt(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    app.press("role:button[Receipts]")?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
     let select = "id:organizer-rows >> label:Select Hotel receipt";
-    app.wait_for(select)?;
-    app.press(select)?;
-    app.wait_for("text:/Same number outside selection · 1 excluded/")?;
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    app.wait_for("text:/Same number outside selection · 1 excluded/")
+        .unwrap();
     let report = dir.path().join("selected.csv");
     app.answer_dialogs_myself();
-    app.on_save_dialog(Some(report.clone()))?;
-    app.press("role:button[Export CSV…]")?;
-    app.wait_until("review other months", GONE, |s| s.dialogs().len() == 1)?;
+    app.on_save_dialog(Some(report.clone())).unwrap();
+    app.press("role:button[Export CSV…]").unwrap();
+    app.wait_until("review other months", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
     let warning = app.pending_dialog().unwrap();
     assert_eq!(
         warning.title.as_deref(),
@@ -1416,13 +1426,17 @@ fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked(
         .unwrap();
     row.record.expense.as_mut().unwrap().hundredths = Some(1050);
     db.set_message_record(row.message.id, &row.record).unwrap();
-    app.answer_dialog(DialogAnswer::Press("Export anyway".to_owned()))?;
-    app.wait_for("text:/Receipts or matching numbers changed/")?;
+    app.answer_dialog(DialogAnswer::Press("Export anyway".to_owned()))
+        .unwrap();
+    app.wait_for("text:/Receipts or matching numbers changed/")
+        .unwrap();
     assert!(!report.exists());
-    app.wait_for("id:organizer-rows >> text:/USD 10.50/")?;
-    app.on_save_dialog(Some(report.clone()))?;
-    app.press("role:button[Export CSV…]")?;
-    app.wait_until("confirm refreshed amount", GONE, |s| s.dialogs().len() == 2)?;
+    app.wait_for("id:organizer-rows >> text:/USD 10.50/")
+        .unwrap();
+    app.on_save_dialog(Some(report.clone())).unwrap();
+    app.press("role:button[Export CSV…]").unwrap();
+    app.wait_until("confirm refreshed amount", GONE, |s| s.dialogs().len() == 2)
+        .unwrap();
     assert!(
         app.pending_dialog()
             .unwrap()
@@ -1431,10 +1445,10 @@ fn a_matching_receipt_outside_the_export_prompts_once_and_stale_data_is_blocked(
             .unwrap()
             .contains("USD 10.50")
     );
-    app.answer_dialog(DialogAnswer::Press("Export anyway".to_owned()))?;
-    app.wait_for("Exported 1 receipt rows.")?;
+    app.answer_dialog(DialogAnswer::Press("Export anyway".to_owned()))
+        .unwrap();
+    app.wait_for("Exported 1 receipt rows.").unwrap();
     let csv = std::fs::read_to_string(report).unwrap();
     assert!(csv.contains("Hotel receipt") && csv.contains("USD,10.50"));
     assert!(!csv.contains("Train receipt") && !csv.contains("22.50"));
-    Ok(())
 }

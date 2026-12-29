@@ -1522,15 +1522,15 @@ fn a_folder_offline_preview_checks_only_the_newest_fifty_missing_originals() -> 
     app.wait_for_gone("role:button[Download originals (50)]", GONE)?;
     drop(app);
     let cache = storage(dir.path());
-    assert_eq!(
-        cache
-            .mailboxes(None)
-            .unwrap()
-            .iter()
-            .map(|row| row.mailbox.unread)
-            .sum::<u32>(),
-        51
-    );
+    let unread = cache
+        .mailboxes(None)
+        .unwrap()
+        .iter()
+        .map(|row| row.mailbox.unread)
+        .sum::<u32>();
+    if unread != 51 {
+        return Err(format!("preview changed the unread count to {unread}"));
+    }
     Ok(())
 }
 
@@ -1549,7 +1549,9 @@ fn the_phone_offers_folder_downloads_only_for_one_real_folder() -> Result<(), St
     app.wait_for(more)?;
     app.press(more)?;
     app.wait_for("role:menuitem[Outbox…]")?;
-    assert!(!app.screen().matches(offline)?);
+    if app.screen().matches(offline)? {
+        return Err("the unified inbox offered a whole-folder download".into());
+    }
     app.press_key("escape")?;
     to_sidebar(&mut app)?;
     app.press("role:button[ada@example.org]")?;

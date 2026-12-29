@@ -579,7 +579,9 @@ fn a_smart_folder_can_find_missing_originals_without_opening_or_downloading_the_
     app.wait_for("Advanced filters · on this device")?;
     app.wait_for(missing)?;
     app.wait_for_gone(ready, GONE)?;
-    assert!(!app.screen().matches(OPTIONS)?);
+    if app.screen().matches(OPTIONS)? {
+        return Err("preview opened the first missing original in a search".into());
+    }
     app.press(advanced)?;
     app.wait_for("text:Needs download")?;
     app.press(status)?;
@@ -592,8 +594,9 @@ fn a_smart_folder_can_find_missing_originals_without_opening_or_downloading_the_
     app.press("id:pane-sidebar >> role:button[Before the trip]")?;
     app.wait_for_gone(ready, GONE)?;
     app.wait_for(missing)?;
-    assert!(!app.screen().matches(OPTIONS)?);
-    assert!(!app.shows("Couldn’t load message"));
+    if app.screen().matches(OPTIONS)? || app.shows("Couldn’t load message") {
+        return Err("smart folder attempted to fetch a missing original".into());
+    }
     Ok(())
 }
 
