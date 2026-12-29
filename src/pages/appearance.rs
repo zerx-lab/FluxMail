@@ -32,6 +32,12 @@ fn appearance_settings_view() -> impl IntoElement {
                 .row(palette(prefs))
                 .row(language(prefs))
                 .row(ui::switch_row(
+                    "appearance.mail_colors",
+                    Some("appearance.mail_colors_hint"),
+                    move || prefs.adapts_mail(),
+                    move |adapts| prefs.set_adapts_mail(adapts),
+                ))
+                .row(ui::switch_row(
                     "appearance.site_icons",
                     Some("appearance.site_icons_hint"),
                     move || prefs.site_icons(),

@@ -848,6 +848,103 @@ fn opening_a_cancellation_updates_the_previously_read_invitation() {
 }
 
 #[test]
+fn on_the_dark_theme_a_message_shows_as_sent_on_request_and_its_sender_is_remembered() {
+    use nsh_core::{Command, EventKind, EventPayload, PayloadValue, platform::ColorScheme};
+
+    const HTML: &str = "id:reader-html";
+    const PAPER: &str = "id:reader-paper";
+    const MORE: &str = "role:button[More reading options]";
+    const KEEP_LIGHT: &str = "Always light for this sender";
+    let dir = tempdir().unwrap();
+    let html = |uid, subject| {
+        message(
+            uid,
+            subject,
+            "Content-Type: text/html; charset=utf-8\r\n\r\n<p>Visible at sunset.</p>",
+        )
+    };
+    seed(
+        dir.path(),
+        false,
+        vec![html(2, "Sky chart"), html(1, "Star chart")],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for(HTML).unwrap();
+    let load = |app: &mut Headless| {
+        let web = app.screen().id(HTML).unwrap();
+        app.engine()
+            .control()
+            .dispatch_event(web, EventKind::Load, EventPayload::None);
+        app.settle();
+    };
+    let report = |app: &mut Headless, light: bool| {
+        let web = app.screen().id(HTML).unwrap();
+        let data = format!(r#"{{"type":"paper","light":{light}}}"#);
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Message,
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))]),
+        );
+        app.settle();
+    };
+    let last_look = |app: &Headless| {
+        app.screen()
+            .commands()
+            .iter()
+            .rev()
+            .find_map(|(_, command)| match command {
+                Command::PostMessage(value) => value.strip_prefix("colors ").map(str::to_owned),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let inset = |app: &Headless| {
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        bounds(HTML).origin.x - bounds(PAPER).origin.x
+    };
+
+    // A light app leaves mail alone and offers no other shade.
+    load(&mut app);
+    assert_eq!(last_look(&app), "off");
+    app.press(MORE).unwrap();
+    app.wait_for("Print…").unwrap();
+    assert!(!app.screen().matches("Show in light colors").unwrap());
+    app.press_key("Escape").unwrap();
+
+    app.set_environment("dark appearance", |env| {
+        env.color_scheme = ColorScheme::Dark;
+    })
+    .unwrap();
+    app.settle();
+    assert!(last_look(&app).starts_with("auto #"));
+    report(&mut app, false);
+    assert_eq!(inset(&app), px(0.0));
+
+    app.press(MORE).unwrap();
+    app.wait_for("Show in light colors").unwrap();
+    assert!(!app.screen().matches(KEEP_LIGHT).unwrap());
+    app.press("Show in light colors").unwrap();
+    app.settle();
+    assert!(last_look(&app).starts_with("light #"));
+    report(&mut app, true);
+    assert!(inset(&app) > px(0.0));
+
+    app.press(MORE).unwrap();
+    app.wait_for("Show in dark colors").unwrap();
+    app.press(KEEP_LIGHT).unwrap();
+    app.settle();
+    app.press_key("Escape").unwrap();
+
+    // The sender's next message opens that way.
+    app.press("id:pane-mailbox >> text:Star chart").unwrap();
+    app.wait_for("id:pane-reader >> role:header[Star chart]")
+        .unwrap();
+    app.wait_for(HTML).unwrap();
+    load(&mut app);
+    assert!(last_look(&app).starts_with("light #"));
+}
+
+#[test]
 fn zooming_the_body_keeps_its_focal_point_and_offers_the_way_back() {
     use nsh_core::{Command, EventKind, EventPayload, PayloadValue};
 

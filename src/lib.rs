@@ -22,6 +22,7 @@ mod cloud;
 mod commands;
 pub mod extensions;
 mod i18n;
+mod mail_colors;
 mod mail_html_translate;
 mod mail_security;
 mod nav;

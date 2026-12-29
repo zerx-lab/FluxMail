@@ -468,6 +468,28 @@ impl Default for CalendarLook {
     }
 }
 
+/// Which way a message's HTML shows on the dark theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MailShade {
+    /// As sent, on light paper.
+    Light,
+    /// Its colors fitted to the theme.
+    Dark,
+}
+
+/// Whether messages are fitted to the dark theme on their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MailColors {
+    #[default]
+    Adapt,
+    Sent,
+}
+
+/// The senders whose shade is remembered; the longest unchanged go first.
+const MOST_SENDER_SHADES: usize = 500;
+
 /// What is saved: every preference, each its default when the saved JSON
 /// leaves it out (one saved by an older version).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -492,6 +514,8 @@ struct Saved {
     pinned_folded: bool,
     folded_groups: BTreeSet<SidebarGroup>,
     calendar: CalendarLook,
+    mail_colors: MailColors,
+    sender_shades: Vec<(String, MailShade)>,
     auto_update: AutoUpdate,
     usage_report: UsageReport,
 }
@@ -530,6 +554,9 @@ pub(crate) struct Preferences {
     pinned_folded: Signal<bool>,
     folded_groups: Signal<BTreeSet<SidebarGroup>>,
     calendar: Signal<CalendarLook>,
+    mail_colors: Signal<MailColors>,
+    /// By address in lower case, the last changed at the end.
+    sender_shades: Signal<Vec<(String, MailShade)>>,
     auto_update: Signal<AutoUpdate>,
     usage_report: Signal<UsageReport>,
     notifications: Option<super::Notifications>,
@@ -580,6 +607,8 @@ impl Preferences {
             pinned_folded: signal(saved.pinned_folded),
             folded_groups: signal(saved.folded_groups),
             calendar: signal(saved.calendar),
+            mail_colors: signal(saved.mail_colors),
+            sender_shades: signal(saved.sender_shades),
             auto_update: signal(saved.auto_update),
             usage_report: signal(saved.usage_report),
             notifications: super::try_use_store().map(super::Store::notifications),
@@ -656,6 +685,42 @@ impl Preferences {
 
     pub(crate) fn set_calendar(self, look: CalendarLook) {
         self.change(self.calendar, look);
+    }
+
+    /// Whether messages are fitted to the dark theme on their own.
+    pub(crate) fn adapts_mail(self) -> bool {
+        self.mail_colors.get() == MailColors::Adapt
+    }
+
+    pub(crate) fn set_adapts_mail(self, adapts: bool) {
+        let value = if adapts {
+            MailColors::Adapt
+        } else {
+            MailColors::Sent
+        };
+        self.change(self.mail_colors, value);
+    }
+
+    /// The shade the person keeps the messages of `address` in.
+    pub(crate) fn sender_shade(self, address: &str) -> Option<MailShade> {
+        self.sender_shades.with(|shades| {
+            shades
+                .iter()
+                .find(|(sender, _)| sender.eq_ignore_ascii_case(address))
+                .map(|(_, shade)| *shade)
+        })
+    }
+
+    pub(crate) fn set_sender_shade(self, address: &str, shade: Option<MailShade>) {
+        self.sender_shades.update(|shades| {
+            shades.retain(|(sender, _)| !sender.eq_ignore_ascii_case(address));
+            if let Some(shade) = shade {
+                shades.push((address.to_ascii_lowercase(), shade));
+                let extra = shades.len().saturating_sub(MOST_SENDER_SHADES);
+                shades.drain(..extra);
+            }
+        });
+        self.save();
     }
 
     /// Whether the pinned messages over a list are folded away.
@@ -897,6 +962,8 @@ impl Preferences {
             pinned_folded: self.pinned_folded.get_untracked(),
             folded_groups: self.folded_groups.get_untracked(),
             calendar: self.calendar.get_untracked(),
+            mail_colors: self.mail_colors.get_untracked(),
+            sender_shades: self.sender_shades.get_untracked(),
             auto_update: self.auto_update.get_untracked(),
             usage_report: self.usage_report.get_untracked(),
         };

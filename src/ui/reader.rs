@@ -8,13 +8,14 @@ use std::rc::Rc;
 use nsh_base::{ButtonElement, PopoverEvent, button, input, theme};
 use nsh_core::{
     LineHeight,
-    element::{Style, StyleRefinement, web_view_html},
+    element::{Style, StyleRefinement, dark, web_view_html},
     platform::Os,
     prelude::*,
     web_resource::WebResourceRequest,
 };
 
 use super::{
+    appearance::content_surface,
     avatar::sender_avatar,
     button::{
         ButtonSize, CopyDone, CopyFeedback, Variant, copy_button, sized_button,
@@ -42,10 +43,12 @@ use super::{
 };
 use crate::{
     i18n::tr,
+    mail_colors::Look,
     mail_security::{
         BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning, RemoteResourcePolicy,
         ZoomReport, ZoomStep, format_file_size, reader_bridge,
     },
+    store::MailShade,
 };
 use fluxmail_proto::AttachmentKind;
 
@@ -1359,6 +1362,11 @@ impl BodyZoom {
         }
     }
 
+    /// Sends the page `message`, which its script reads.
+    pub(crate) fn tell_page(self, message: String) {
+        self.web.post_message(message);
+    }
+
     /// Whether `step` would change the body's size (tracked).
     pub(crate) fn can(self, step: ZoomStep) -> bool {
         let (scale, fitted) = self
@@ -1529,7 +1537,11 @@ fn pager_height() -> Points {
 /// scroll view, not a second vertical one. The first time the system ends
 /// the page's process the page loads again; `on_unavailable` hears the next.
 pub(crate) fn html_body(
-    html_doc: impl Fn() -> String + 'static,
+    page: Page<
+        impl Fn() -> String + 'static,
+        impl Fn() -> Look + Copy + 'static,
+        impl Fn() -> bool + Copy + 'static,
+    >,
     zoom: BodyZoom,
     height: Signal<f32>,
     ready: Signal<bool>,
@@ -1537,6 +1549,11 @@ pub(crate) fn html_body(
     on_unavailable: impl Fn(&str) + Copy + 'static,
     cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
 ) -> impl IntoElement {
+    let Page {
+        html,
+        look,
+        light_paper,
+    } = page;
     let BodyZoom {
         web,
         frame,
@@ -1593,15 +1610,35 @@ pub(crate) fn html_body(
     let revived = signal(false);
     let reviving = stored(false);
     let source = move || {
-        let mut page = html_doc();
+        // Later looks reach the page as messages, without loading it again.
+        let mut page = untracked(look).open(&html());
         if revived.get() {
             page.push_str("\n<!-- again -->");
         }
         page
     };
+    let recolor = move |look: Look| web.post_message(format!("colors {}", look.words()));
+    effect(move || {
+        let look = look();
+        if ready.get_untracked() {
+            recolor(look);
+        }
+    });
+    let ground = content_surface();
     let document = web_view_html(source, None)
         .test_id("reader-html")
         .element_ref(&web)
+        // Where the page paints nothing, what is behind shows through. Only
+        // WebKitGTK paints white there unless the view has a solid color.
+        .bg(move || {
+            if light_paper() {
+                AdaptiveColor::from(theme().card.light)
+            } else if os() == Os::Linux {
+                ground().map(|color| color.alpha(1.0))
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
         .w(move || px(viewport.get().max(extent.get())))
         .h(move || px(height.get()))
         .incognito(true)
@@ -1619,6 +1656,7 @@ pub(crate) fn html_body(
         })
         .on_load(move |_: &WebNavigation| {
             ready.set(true);
+            recolor(untracked(look));
             web.post_message(viewport.get_untracked().to_string());
         })
         .on_message(on_message)
@@ -1702,9 +1740,46 @@ pub(crate) fn html_body(
     view().child(when(wide, pager)).child(
         // Around the scroll view it only listens: plain wheels still scroll.
         view()
-            .when(outside, |body| body.on_wheel(wheeled))
-            .child(panned),
+            .test_id("reader-paper")
+            .style_when(light_paper, |sheet| {
+                sheet
+                    .p_3()
+                    .rounded(surface_radius())
+                    .bg(AdaptiveColor::from(theme().card.light))
+            })
+            .child(
+                view()
+                    .when(outside, |body| body.on_wheel(wheeled))
+                    .child(panned),
+            ),
     )
+}
+
+/// What [`html_body`] shows (each tracked).
+pub(crate) struct Page<H, L, P> {
+    pub(crate) html: H,
+    /// What the page's colors follow.
+    pub(crate) look: L,
+    /// Whether the page lies on a sheet of the light theme's paper.
+    pub(crate) light_paper: P,
+}
+
+/// The look of a message in `shade` on what the reader lies on now.
+pub(crate) fn mail_look(
+    shade: impl Fn() -> Option<MailShade> + Copy + 'static,
+) -> impl Fn() -> Look + Copy + 'static {
+    let ground = content_surface();
+    move || {
+        if dark() {
+            Look::Dark {
+                shade: shade(),
+                paper: ground().dark,
+                ink: theme().card_foreground.dark,
+            }
+        } else {
+            Look::Sent
+        }
+    }
 }
 
 /// Subtle floating URL preview pill shown while hovering a link in the reader.

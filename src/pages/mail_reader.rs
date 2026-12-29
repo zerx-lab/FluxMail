@@ -23,7 +23,7 @@ use fluxmail_proto::{
 };
 use nsh_core::{
     TouchEvent, TouchPhase,
-    element::{blocking, desktop::perform_menu_role, open_url, set_clipboard_text},
+    element::{blocking, dark, desktop::perform_menu_role, open_url, set_clipboard_text},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -45,6 +45,7 @@ use crate::{
         ensure_extensions,
     },
     i18n::tr,
+    mail_colors::{Look, pixels_message},
     mail_html_translate::{HtmlTranslationPlan, needs_translation},
     mail_security::{
         BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, ZoomStep, build_safe_html_document,
@@ -54,7 +55,7 @@ use crate::{
     },
     nav::{ComposeRequest, Nav, Tab, ensure_nav},
     store::{
-        Message, MoveKind, MoveReceipt, Moved, Store,
+        MailShade, Message, MoveKind, MoveReceipt, Moved, Store,
         folders::{ArchiveTarget, archive_target},
         use_preferences, use_store,
     },
@@ -414,6 +415,30 @@ fn selected_message(
     });
     let (cid_tx, cid_rx) = async_channel::unbounded::<WebResourceRequest>();
     cid_route.connect(cid_tx);
+    // The shade picked for this message, until another opens.
+    let picked_shade = signal(None::<MailShade>);
+    let kept_shade = computed(move || {
+        sender_address.with(|address| {
+            address
+                .as_deref()
+                .and_then(|address| prefs.sender_shade(address))
+        })
+    });
+    let look = styled::mail_look(move || {
+        picked_shade
+            .get()
+            .or_else(|| kept_shade.get())
+            .or_else(|| (!prefs.adapts_mail()).then_some(MailShade::Light))
+    });
+    let page_light = signal(false);
+    let light_paper = computed(move || dark() && page_light.get());
+    let shown_shade = move || {
+        if light_paper.get() {
+            MailShade::Light
+        } else {
+            MailShade::Dark
+        }
+    };
     spawn(async move {
         while let Ok(request) = cid_rx.recv().await {
             if request.is_cancelled() {
@@ -439,7 +464,16 @@ fn selected_message(
                 continue;
             }
             match bytes {
-                Ok(bytes) => request.respond(WebResource::new(mime, Arc::unwrap_or_clone(bytes))),
+                Ok(bytes) => {
+                    if untracked(dark) {
+                        let (url, image) = (request.url().to_owned(), Arc::clone(&bytes));
+                        let pixels = blocking(move || pixels_message(&url, &image)).await;
+                        if let Ok(Some(pixels)) = pixels {
+                            zoom.tell_page(pixels);
+                        }
+                    }
+                    request.respond(WebResource::new(mime, Arc::unwrap_or_clone(bytes)));
+                }
                 Err(_) => request.fail(),
             }
         }
@@ -1079,6 +1113,52 @@ fn selected_message(
         .child(message_actions::menu(store, action_targets))
         .child(ui::menu_separator())
         .child(when(
+            move || dark() && shows_html.get() && !light_paper.get(),
+            move || {
+                ui::menu_item(Some(Icon::Sun), tr("mail.reader.show_light"), move || {
+                    picked_shade.set(Some(MailShade::Light));
+                })
+            },
+        ))
+        .child(when(
+            move || shows_html.get() && light_paper.get(),
+            move || {
+                ui::menu_item(Some(Icon::Moon), tr("mail.reader.show_dark"), move || {
+                    picked_shade.set(Some(MailShade::Dark));
+                })
+            },
+        ))
+        .child(when(
+            move || {
+                dark()
+                    && shows_html.get()
+                    && sender_address.with(Option::is_some)
+                    && (picked_shade.with(Option::is_some) || kept_shade.with(Option::is_some))
+            },
+            move || {
+                let kept = move || kept_shade.get() == Some(shown_shade());
+                ui::toggle_menu_item(
+                    move || {
+                        nsh_core::t!(match shown_shade() {
+                            MailShade::Light => "mail.reader.sender_light",
+                            MailShade::Dark => "mail.reader.sender_dark",
+                        })
+                    },
+                    kept,
+                    move || {
+                        untracked(|| {
+                            let shade = (!kept()).then(shown_shade);
+                            // Forgetting it changes later messages, not this.
+                            picked_shade.set(Some(shown_shade()));
+                            if let Some(address) = sender_address.get() {
+                                prefs.set_sender_shade(&address, shade);
+                            }
+                        });
+                    },
+                )
+            },
+        ))
+        .child(when(
             move || shows_html.get() && zoom.can(ZoomStep::Actual),
             move || {
                 ui::menu_item(
@@ -1468,6 +1548,9 @@ fn selected_message(
                             // Outside the region above: the pane's next message
                             // reconciles onto this web view and only loads its HTML.
                             .child(message_web(MessageWeb {
+                                look,
+                                page_light,
+                                light_paper,
                                 store,
                                 nav,
                                 id,
@@ -1692,7 +1775,7 @@ struct ReaderContentCtx {
 }
 
 /// What the message's web view reads and reports to.
-struct MessageWeb {
+struct MessageWeb<L> {
     store: Store,
     nav: Nav,
     id: MessageId,
@@ -1706,6 +1789,9 @@ struct MessageWeb {
     hovered_link: Signal<Option<SharedString>>,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
     cid_route: CidRoute,
+    look: L,
+    page_light: Signal<bool>,
+    light_paper: Memo<bool>,
 }
 
 /// How long a clicked link waits for the check of the sender before it asks.
@@ -1715,7 +1801,7 @@ const SENDER_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(
 /// the tree then too, so the web view outlives plain and loading messages.
 /// Without HTML it loads an empty page: a reused web view never shows the
 /// previous message under this one's envelope while its body loads.
-fn message_web(web: MessageWeb) -> impl IntoElement {
+fn message_web(web: MessageWeb<impl Fn() -> Look + Copy + 'static>) -> impl IntoElement {
     let MessageWeb {
         store,
         nav,
@@ -1730,6 +1816,9 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
         hovered_link,
         pending_link,
         cid_route,
+        look,
+        page_light,
+        light_paper,
     } = web;
     let document = move || {
         prepared_html.with(|prepared| {
@@ -1756,7 +1845,11 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
     view()
         .style_when(move || !shows_html.get(), |style| style.hidden())
         .child(styled::html_body(
-            document,
+            styled::Page {
+                html: document,
+                look,
+                light_paper: move || light_paper.get(),
+            },
             zoom,
             web_height,
             web_ready,
@@ -1795,6 +1888,7 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
                     }
                     BridgeMessage::Zoom(step) => zoom.zoom_from_page(step),
                     BridgeMessage::Menu(role) => perform_menu_role(role),
+                    BridgeMessage::Paper { light } => page_light.set(light),
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {
                         let risk = link_risk.get_untracked();

@@ -113,8 +113,8 @@ pub(crate) use notifications::{
 };
 pub(crate) use preferences::{
     Blur, CalendarLook, CalendarPeriod, CloseAction, Glass, InboxLayout, Language,
-    MailNotificationMode, Palette, Preferences, SidebarGroup, SwipeAction, Swipes, ThemeMode,
-    TranslationTarget, use_preferences,
+    MailNotificationMode, MailShade, Palette, Preferences, SidebarGroup, SwipeAction, Swipes,
+    ThemeMode, TranslationTarget, use_preferences,
 };
 pub(crate) use residency::{Residency, try_use_residency};
 pub(crate) use transfer::{

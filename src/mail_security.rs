@@ -215,6 +215,10 @@ pub(crate) enum BridgeMessage {
     /// The shortcut of a menu item of the system's, pressed while the page
     /// has the keyboard on macOS.
     Menu(MenuRole),
+    /// On the dark theme: whether the message shows as sent, on light paper.
+    Paper {
+        light: bool,
+    },
 }
 
 /// A change of the body's zoom.
@@ -256,6 +260,7 @@ pub(crate) struct SafeFileName {
 /// 4. With `mac`, hand the system's shortcuts (Quit, Hide, Minimize, full
 ///    screen) to the app: WebKit takes a Command key before the menu bar
 ///    does, and the app's own bindings cannot name these.
+/// 5. Fit the message's colors to the dark theme (`mail_colors`).
 ///
 /// With `touch` the page takes double taps and pinches and pans sideways
 /// itself: its web view stays as wide as the pane, because Android scales a
@@ -263,10 +268,12 @@ pub(crate) struct SafeFileName {
 /// Otherwise a native scroll view pans a web view as wide as the page.
 /// A zoom that is not under a finger takes `motion_ms` (0: none).
 pub(crate) fn reader_bridge(touch: bool, mac: bool, motion_ms: f32) -> String {
-    format!("{READER_BRIDGE_JS}({touch}, {mac}, {motion_ms});")
+    let colors = crate::mail_colors::SCRIPT;
+    let blocked = fluxmail_proto::BLOCKED_IMAGE_SRC;
+    format!("{READER_BRIDGE_JS}({touch}, {mac}, {motion_ms}, '{blocked}', {colors});")
 }
 
-const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
+const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION, BLOCKED, mailColors) {
   // Not merely truthy: an element with this `id` answers to the name too.
   if (window.__fluxmailBridge === true) return;
   window.__fluxmailBridge = true;
@@ -280,6 +287,9 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
   var root = document.getElementById('fluxmail-root');
   if (!root) return;
   var box = root.parentElement, pan = box.parentElement;
+  var colors = mailColors(root, BLOCKED, function (light) {
+    post({ type: 'paper', light: light });
+  });
   // The least a wide page shrinks to on its own. A phone shows it whole, as
   // a double tap enlarges it; a desktop keeps it readable and scrolls.
   var FLOOR = TOUCH ? 0.4 : 0.7;
@@ -354,8 +364,10 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
     }
   }
   function pinQueries() {
+    var turned = false;
     queries.forEach(function (query) {
-      var text = query.text.replace(
+      // A touch screen's web view is always as wide as the pane.
+      var text = TOUCH ? query.text : query.text.replace(
         WIDTH_FEATURE,
         function (_, side, size, unit, below, belowUnit, belowSign, sign, above, aboveUnit) {
           var held = side
@@ -365,8 +377,11 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
           return held ? '(min-width: 0px)' : '(max-width: 0px)';
         }
       );
-      if (query.media.mediaText !== text) query.media.mediaText = text;
+      if (TOUCH || query.pinned !== text) turned = true;
+      query.pinned = text;
     });
+    // Puts the queries in force too, answered for the colors that show.
+    if (turned) colors.refresh();
   }
   // Lays the page out for `width` and returns the width it takes.
   function measure(width) {
@@ -499,6 +514,15 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
       case 'in': zoomStep(true, x, y); return;
       case 'out': zoomStep(false, x, y); return;
       case 'actual': glide(1, x, y); return;
+      case 'colors':
+        colors.set(words[1], words[2], words[3]);
+        scheduleFit();
+        return;
+      case 'pixels':
+        colors.describe(words[1], words[2].match(/../g).map(function (byte) {
+          return parseInt(byte, 16);
+        }));
+        return;
       // A step of a pinch or a turn of the wheel, by the factor `x`.
       case 'scale':
         if (!resting) begin(y, Number(words[3]) || 0);
@@ -634,7 +658,9 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
   }
   // A late image can change scrollWidth without changing the root's height.
   function imageChanged(event) {
-    if (event.target.tagName === 'IMG') scheduleFit();
+    if (event.target.tagName !== 'IMG') return;
+    colors.imageLoaded(event.target);
+    scheduleFit();
   }
   document.addEventListener('load', imageChanged, true);
   document.addEventListener('error', imageChanged, true);
@@ -691,12 +717,19 @@ const READER_BRIDGE_JS: &str = r#"(function (TOUCH, MAC, MOTION) {
     pinQueries();
     scheduleFit();
   });
-  // A touch screen's web view is always as wide as the pane.
-  if (!TOUCH) {
-    Array.prototype.forEach.call(document.styleSheets, function (sheet) {
-      collect(sheet.cssRules);
-    });
-    if (viewport) pinQueries();
+  Array.prototype.forEach.call(document.styleSheets, function (sheet) {
+    collect(sheet.cssRules);
+  });
+  colors.watch(queries);
+  if (viewport) pinQueries();
+  // The document waits unseen for its colors (`mail_colors::Look`).
+  var page = document.documentElement;
+  var opening = page.dataset.colors;
+  if (opening) {
+    // First: what is unseen does not count as text that must read. Nothing
+    // paints before this script ends.
+    delete page.dataset.colors;
+    colors.set.apply(null, opening.split(' '));
   }
   fit();
 })"#;
@@ -763,6 +796,9 @@ pub(crate) fn parse_bridge_message(raw: &str) -> Option<BridgeMessage> {
                 .find(|step| step.word() == word)
                 .map(BridgeMessage::Zoom)
         }
+        "paper" => Some(BridgeMessage::Paper {
+            light: value.get("light")?.as_bool()?,
+        }),
         "menu" => {
             let role = match value.get("role")?.as_str()? {
                 "quit" => MenuRole::Quit,
@@ -1252,6 +1288,9 @@ body {{ margin: 0; }}
 #fluxmail-pan {{ overflow: hidden; touch-action: pan-x pan-y; }}
 #fluxmail-box {{ overflow: hidden; overflow: clip; }}
 #fluxmail-root {{ display: flow-root; transform-origin: 0 0; }}
+:root {{ color-scheme: only light; }}
+[data-colors] #fluxmail-root {{ visibility: hidden; animation: fluxmail-show 0s 2s forwards; }}
+@keyframes fluxmail-show {{ to {{ visibility: visible; }} }}
 fluxmail-html, fluxmail-body {{ display: block; }}
 img[src="{blocked}"]:not([height]) {{ display: none; }}
 </style>
