@@ -1779,6 +1779,49 @@ fn private_records_move_to_another_device_only_after_preview_and_do_not_overwrit
 }
 
 #[test]
+fn changed_records_during_export_leave_the_previous_file_untouched_and_retry_uses_fresh_records() {
+    let source = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    let id = seed_record(source.path(), true);
+    let path = write(output.path(), "work.json", "Earlier export");
+    let mut app = open(source.path());
+    app.answer_dialogs_myself();
+    let review = |app: &mut Headless, count: usize| {
+        app.on_save_dialog(Some(path.clone())).unwrap();
+        app.press(SAVE_RECORDS).unwrap();
+        app.press("role:menuitem[ada@example.org]").unwrap();
+        app.wait_until("review records", TIMEOUT, |s| s.dialogs().len() == count)
+            .unwrap();
+    };
+    review(&mut app, 1);
+    // The count hasn't changed, but the reviewed note is no longer current.
+    {
+        let mut db = storage(source.path());
+        let mut record = db.message_record(id).unwrap().unwrap();
+        record.task.as_mut().unwrap().note = "Edited during review".to_owned();
+        db.set_message_record(id, &record).unwrap();
+    }
+    app.answer_dialog(DialogAnswer::Press("Choose location".to_owned()))
+        .unwrap();
+    let title = "Couldn’t transfer local mail records";
+    wait_for(&mut app, title);
+    assert!(announced(&app, title).contains("Records changed during export"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Earlier export");
+    assert_eq!(entries(output.path()).len(), 1);
+
+    review(&mut app, 2);
+    // Read status is not part of the archive. An unrelated sync is harmless.
+    storage(source.path())
+        .set_flags(&[(id, MessageFlags::default())], false)
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Choose location".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Records exported · Messages included 1");
+    let file = fs::read_to_string(&path).unwrap();
+    assert!(file.contains("Edited during review") && !file.contains("In transit"));
+}
+
+#[test]
 fn state_only_transfer_reviews_actions_and_explains_which_reply_reminders_were_skipped() {
     use fluxmail_proto::{Correspondent, ReplyReminder};
 

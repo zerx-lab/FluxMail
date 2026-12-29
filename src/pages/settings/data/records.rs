@@ -92,7 +92,7 @@ async fn save(store: Store, account: AccountId, address: String) -> Result<(), M
         .await
         .map_err(Message::Unavailable)?;
     if let Some(path) = path {
-        store.save_record_archive(path, archive);
+        store.save_record_archive(account, path, archive);
     }
     Ok(())
 }

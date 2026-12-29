@@ -1428,6 +1428,7 @@
   "data.records.state.answered": "Replies received · %{count} reply reminders skipped.",
   "data.records.state.outside_sent": "Outside Sent · %{count} reply reminders skipped.",
   "data.records.state.applied": "Mail actions restored · %{count}",
+  "data.records.state.export_changed": "Records changed during export. Review the latest records and try again.",
   "data.records.confirm": "Add records",
   "data.records.saved": "Records exported · Messages included %{written}",
   "data.records.keep_safe": "Skipped messages · %{skipped}. Keep this file private.",

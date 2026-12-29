@@ -555,11 +555,31 @@ impl Store {
         }
     }
 
-    pub(crate) fn save_record_archive(self, path: PathBuf, archive: RecordArchive) {
+    /// Confirmation and the destination picker can stay open across edits,
+    /// syncs or an account removal. Compare the actual reviewed contents,
+    /// including notes and deadlines that can change without changing counts.
+    pub(crate) async fn verify_record_archive(
+        self,
+        account: AccountId,
+        reviewed: &RecordArchive,
+    ) -> Result<(), Message> {
+        if &self.record_archive(account).await? != reviewed {
+            return Err(Message::Label("data.records.state.export_changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_record_archive(
+        self,
+        account: AccountId,
+        path: PathBuf,
+        archive: RecordArchive,
+    ) {
         self.run_transfer(
             TransferJob::Records,
             SharedString::default(),
             move |_| async move {
+                self.verify_record_archive(account, &archive).await?;
                 let target = path.clone();
                 disk(move || files::write_private(&target, &archive.data)).await?;
                 Ok(Some(TransferOutcome::RecordsSaved {
