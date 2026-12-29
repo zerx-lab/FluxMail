@@ -742,6 +742,71 @@ fn cancelling_a_batch_keeps_the_files_that_are_done() {
     // The selection is back in the place the progress had.
     app.wait_for("3 selected").unwrap();
     assert_eq!(names(output.path()), ["first.txt", "slow-second.txt"]);
+    app.wait_for("Unsaved files from the last batch · 1")
+        .unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
+    app.press("id:attachment-retry-save").unwrap();
+    app.wait_for("id:attachment-retry-save").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-retry-save").unwrap();
+    app.wait_for("Saved 1 attachment").unwrap();
+    app.wait_for_gone("id:attachment-retry-save", GONE).unwrap();
+    assert_eq!(
+        names(output.path()),
+        ["first.txt", "slow-second.txt", "third.txt"]
+    );
+    app.wait_for("3 selected").unwrap();
+}
+
+#[test]
+fn retry_skips_files_already_saved_individually_and_new_versions() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(3, &["a.txt"]), (2, &["b.txt"]), (1, &["c.txt"])]).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    send(&mut app, "offline").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for("Unsaved files from the last batch · 3")
+        .unwrap();
+    // The error queue keeps the first failure visible until dismissed.
+    app.wait_for("Attachments saved: 0 of 3.").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("Attachments saved: 0 of 3.", GONE)
+        .unwrap();
+    send(&mut app, "online").unwrap();
+    app.on_save_dialog(Some(output.path().join("a.txt")))
+        .unwrap();
+    app.press("role:button[Save a.txt]").unwrap();
+    app.wait_for("Unsaved files from the last batch · 2")
+        .unwrap();
+    app.send_host_event("replace", 2.into()).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-retry-save").unwrap();
+    app.wait_for("Attachments saved: 1 of 2. No longer available: 1.")
+        .unwrap();
+    app.wait_for_gone("id:attachment-retry-save", GONE).unwrap();
+    assert_eq!(names(output.path()), ["a.txt", "c.txt"]);
+}
+
+#[test]
+fn account_switch_forgets_the_previous_batch_even_if_it_finishes_late() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["other.txt"]), (1, &["slow-first.txt", "last.txt"])]).unwrap();
+    send(&mut app, "shared-cache").unwrap();
+    app.wait_for_gone(&preview("other.txt"), GONE).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.wait_for("2 selected").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    app.run_for(DOWNLOAD / 3).unwrap();
+    app.press("id:attachment-save-cancel").unwrap();
+    send(&mut app, "other-account").unwrap();
+    app.wait_for(&preview("other.txt")).unwrap();
+    app.wait_for("Stopped. Attachments saved: 1 of 2.").unwrap();
+    app.wait_for_gone(PROGRESS, GONE).unwrap();
+    assert!(!app.shows("Retry unsaved files…"));
+    assert_eq!(names(output.path()), ["slow-first.txt"]);
 }
 
 #[test]

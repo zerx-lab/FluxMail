@@ -141,6 +141,45 @@ struct Center {
 }
 
 impl Center {
+    fn retry_bar(self, status: Status) -> impl IntoElement {
+        let actions = self.actions;
+        when(
+            move || {
+                is_desktop()
+                    && !status.controls.picker
+                    && !actions.saving_batch()
+                    && actions.unsaved_count() > 0
+            },
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .px_4()
+                    .py_1()
+                    .gap_2()
+                    .child(ui::caption(move || {
+                        nsh_core::t!("attachments.retry.count", count = actions.unsaved_count())
+                    }))
+                    .child(
+                        ui::sized_button(
+                            ui::Variant::Outline,
+                            ui::ButtonSize::Sm,
+                            tr("attachments.retry.save"),
+                        )
+                        .test_id("attachment-retry-save")
+                        .disabled(status.busy)
+                        .on_press(move || self.retry_save()),
+                    )
+                    .child(
+                        ui::icon_button(ui::Icon::Close, "attachments.retry.dismiss")
+                            .test_id("attachment-dismiss-retry")
+                            .on_press(move || actions.dismiss_unsaved()),
+                    )
+            },
+        )
+    }
+
     fn load_results(self, more: bool) {
         self.dirty.set(false);
         self.request.update(|r| *r = (r.0.wrapping_add(1), more));
@@ -524,6 +563,7 @@ fn center(
                 center.opened.replace(None);
                 cursor.release(|_| false);
                 actions.close();
+                actions.dismiss_unsaved();
                 // A search still being typed leaves the rows alone; filters
                 // that contradict each other have none.
                 if foreign || question.is_none() && !typing {
@@ -793,6 +833,7 @@ fn center(
                 .completion()
                 .map(|message| ui::caption(message).px_4())
         }))
+        .child(center.retry_bar(status))
         .child(styled::footer(
             note,
             more,

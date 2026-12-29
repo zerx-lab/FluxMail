@@ -131,6 +131,9 @@ impl AttachmentActions {
             blocking(move || write_file(&dest, &data.bytes))
                 .await
                 .map_err(|e| Message::Internal(e.to_string()))??;
+            if let Some(source) = &data.source {
+                self.saved_individually(source);
+            }
             record_use(self.store, data.source);
             self.store.notifications().done(nsh_core::t!(
                 "mail.reader.attachment_saved",

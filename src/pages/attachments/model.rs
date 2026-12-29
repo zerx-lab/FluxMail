@@ -201,6 +201,16 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    /// A lookup list for retrying a save. The current search supplies the
+    /// file metadata. These temporary entries are never used for display.
+    pub(super) fn for_retry(files: Vec<AttachmentRef>) -> Self {
+        let mut wanted = Self::default();
+        for file in files {
+            wanted.insert(file.message, file.generation, file.part, 0, false);
+        }
+        wanted
+    }
+
     pub(super) fn one_message(&self) -> Option<MessageId> {
         if self.parts.len() != 1 {
             return None;

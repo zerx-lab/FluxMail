@@ -225,15 +225,35 @@ impl Center {
         async move { gathered.await.map(|(files, _)| files) }
     }
 
+    /// The checked rows are still the person's original selection. A retry
+    /// asks only for files missing from the last completed batch.
+    pub(super) fn retry_save(self) {
+        let files = self.actions.unsaved_files();
+        if !files.is_empty() {
+            let gathered = self.gather_files(false, Some(Selection::for_retry(files)));
+            self.actions
+                .save_gathered(async move { gathered.await.map(|(files, _)| files) });
+        }
+    }
+
     pub(super) fn gather_with_messages(
         self,
         include_messages: bool,
     ) -> impl Future<Output = Option<(Gathered, HashMap<MessageId, MessageSummary>)>> + 'static
     {
+        self.gather_files(include_messages, None)
+    }
+
+    fn gather_files(
+        self,
+        include_messages: bool,
+        retry: Option<Selection>,
+    ) -> impl Future<Output = Option<(Gathered, HashMap<MessageId, MessageSummary>)>> + 'static
+    {
         let (question, wanted, expanded) = self.display.with_untracked(|d| {
             (
                 d.question.clone(),
-                d.choices.selection.clone(),
+                retry.unwrap_or_else(|| d.choices.selection.clone()),
                 d.choices.expanded.keys().copied().collect::<HashSet<_>>(),
             )
         });

@@ -111,6 +111,7 @@ pub(crate) struct AttachmentActions {
     original: Option<Nav>,
     /// The files being saved or opened one by one.
     busy: Signal<HashSet<(MessageId, PartId)>>,
+    unsaved: Signal<batch::Unsaved>,
     preview: Signal<Option<AttachmentPreviewState>>,
     /// What fills the preview. Another preview takes its place, so that a
     /// file nobody waits for holds up no other.
@@ -139,6 +140,7 @@ impl AttachmentActions {
             original,
             generation: None,
             busy: signal(HashSet::new()),
+            unsaved: signal(batch::Unsaved::default()),
             preview: signal(None),
             preview_task: stored(None),
             cache,
