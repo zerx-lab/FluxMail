@@ -784,6 +784,7 @@ pub(super) fn facts(
                             .child(elsewhere),
                     )),
                 )
+                .child(super::team::invite_button(planner, occurrence))
                 .child(super::team::share_button(planner, occurrence)),
         )
         .child(recurring.then(|| ui::card_row(Icon::Repeat, ui::card_text(repeats))))

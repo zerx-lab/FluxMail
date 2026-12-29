@@ -96,3 +96,108 @@ fn meeting_mail_needs_a_choice_for_a_retired_alias_or_multiple_matching_identiti
     event.attendees.push(person("ada@example.org"));
     assert_eq!(suggest(&event, &senders), None);
 }
+
+#[test]
+fn a_fresh_invitation_starts_unanswered_at_the_moved_instants_without_private_fields() {
+    let mut event = meeting();
+    event.location = Some("https://meet.example.org/join".into());
+    event.description = Some("Internal budget".into());
+    event.attendees.extend([
+        Participant {
+            role: ParticipantRole::Optional,
+            ..person("copy@example.org")
+        },
+        person("guest@example.org"),
+        person("GUEST@example.org"),
+        Participant {
+            status: ParticipationStatus::Declined,
+            ..person("away@example.org")
+        },
+        Participant {
+            role: ParticipantRole::NonParticipant,
+            ..person("fyi@example.org")
+        },
+    ]);
+    let list = people::roster(&event, &HashSet::from(["my.alias@example.org".into()]));
+    let picked = list
+        .people
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| row.suggest_invite().then_some(i))
+        .collect();
+    let draft = invitation(&event, &list, &picked, false);
+    assert_eq!(draft.method, InvitationMethod::Request);
+    assert_eq!(draft.sequence, 0);
+    assert!(draft.uid.is_none() && draft.recurrence.is_none());
+    assert!(draft.description.is_none() && draft.location.is_none());
+    assert!(draft.summary.is_none());
+    assert_eq!(draft.start.zone, EventZone::Utc);
+    assert_eq!(draft.start.seconds, event.start);
+    assert_ne!(draft.start.seconds, event.instance);
+    assert_eq!(draft.end.unwrap().seconds, event.end);
+    let [copy, guest]: &[Participant; 2] = draft.attendees.as_slice().try_into().unwrap();
+    assert_eq!(copy.address, "copy@example.org");
+    assert_eq!(copy.role, ParticipantRole::Optional);
+    assert_eq!(guest.address, "guest@example.org");
+    assert_eq!(guest.role, ParticipantRole::Required);
+    assert!(
+        draft
+            .attendees
+            .iter()
+            .all(|p| p.status == ParticipationStatus::NeedsAction && p.rsvp)
+    );
+
+    // The organizer of an imported meeting becomes an attendee only
+    // when explicitly picked. The sender never becomes an attendee.
+    let all = (0..list.people.len()).collect();
+    let draft = invitation(&event, &list, &all, true);
+    assert_eq!(draft.location, event.location);
+    assert!(
+        draft
+            .attendees
+            .iter()
+            .any(|p| p.address == "chair@example.org")
+    );
+    assert!(
+        !draft
+            .attendees
+            .iter()
+            .any(|p| p.address == "my.alias@example.org")
+    );
+}
+
+#[test]
+fn a_local_day_can_start_an_empty_invitation_with_its_exclusive_end_intact() {
+    let event = CalendarOccurrence {
+        organizer: None,
+        attendees: Vec::new(),
+        start: 86_400,
+        end: 3 * 86_400,
+        all_day: true,
+        ..meeting()
+    };
+    let mut calendar = Calendar {
+        id: event.calendar,
+        name: "Personal".into(),
+        color: fluxmail_proto::KeywordHue::Blue,
+        kind: CalendarKind::Local,
+        account: None,
+        enabled: true,
+        read_only: false,
+    };
+    assert!(local(&calendar, &event));
+    calendar.read_only = true;
+    assert!(!local(&calendar, &event));
+    calendar.read_only = false;
+    calendar.kind = CalendarKind::Invitations;
+    assert!(!local(&calendar, &event));
+    let list = people::roster(&event, &HashSet::new());
+    let draft = invitation(&event, &list, &HashSet::new(), false);
+    assert!(draft.attendees.is_empty());
+    let end = draft.end.unwrap();
+    assert!(draft.start.all_day && end.all_day);
+    assert_eq!(draft.start.zone, EventZone::Floating);
+    assert_eq!(end.zone, EventZone::Floating);
+    assert_eq!(draft.start.seconds, event.start);
+    assert_eq!(end.seconds, event.end);
+}

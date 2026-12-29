@@ -1,5 +1,5 @@
-//! Ordinary email about one occurrence. The composer owns the draft from
-//! the moment it opens. Nothing here submits mail or changes an invitation.
+//! Mail and new meeting drafts based on one occurrence. The composer owns
+//! the draft once open. Nothing here submits mail or changes an invitation.
 
 mod people;
 #[cfg(test)]
@@ -7,7 +7,10 @@ mod tests;
 
 use std::{collections::HashSet, rc::Rc};
 
-use fluxmail_proto::{AttachmentContent, CalendarOccurrence, NewAttachment};
+use fluxmail_proto::{
+    AttachmentContent, Calendar, CalendarKind, CalendarOccurrence, EventStatus, EventTime,
+    EventZone, InvitationMethod, NewAttachment, NewInvitation,
+};
 use jiff::Timestamp;
 use nsh_core::prelude::*;
 
@@ -30,18 +33,40 @@ fn available(event: &CalendarOccurrence) -> bool {
 #[derive(Clone, PartialEq)]
 pub(super) struct Request {
     event: Rc<CalendarOccurrence>,
-    share: bool,
+    purpose: Purpose,
 }
 
-fn open(planner: Planner, event: &Rc<CalendarOccurrence>, share: bool) {
+fn open(planner: Planner, event: &Rc<CalendarOccurrence>, purpose: Purpose) {
     batch(|| {
         planner.put_away();
         planner.reminder.set(None);
         planner.meeting_mail.set(Some(Request {
             event: Rc::clone(event),
-            share,
+            purpose,
         }));
     });
+}
+
+fn email(planner: Planner, event: &Rc<CalendarOccurrence>) {
+    let purpose = if planner.is_over(When::of(event)) {
+        Purpose::Notes
+    } else {
+        Purpose::Prepare
+    };
+    open(planner, event, purpose);
+}
+
+fn local(calendar: &Calendar, event: &CalendarOccurrence) -> bool {
+    calendar.kind == CalendarKind::Local
+        && !calendar.read_only
+        && calendar.enabled
+        && event.status != EventStatus::Cancelled
+}
+
+fn can_invite(planner: Planner, event: &CalendarOccurrence) -> bool {
+    planner
+        .calendar(event.calendar)
+        .is_some_and(|calendar| local(&calendar, event))
 }
 
 pub(super) fn action(planner: Planner, event: &Rc<CalendarOccurrence>) -> Option<impl IntoElement> {
@@ -53,14 +78,39 @@ pub(super) fn action(planner: Planner, event: &Rc<CalendarOccurrence>) -> Option
             Icon::Mail,
             tr("calendar.team.action"),
         )
-        .on_press(move || open(planner, &event, false))
+        .on_press(move || email(planner, &event))
     })
 }
 
 pub(super) fn share_button(planner: Planner, event: &Rc<CalendarOccurrence>) -> impl IntoElement {
     let event = Rc::clone(event);
     ui::card_action(Icon::ForwardMail, "calendar.team.share.action", None)
-        .on_press(move || open(planner, &event, true))
+        .on_press(move || open(planner, &event, Purpose::Share))
+}
+
+pub(super) fn invite_button(
+    planner: Planner,
+    event: &Rc<CalendarOccurrence>,
+) -> Option<impl IntoElement> {
+    can_invite(planner, event).then(|| {
+        let event = Rc::clone(event);
+        ui::card_action(Icon::Users, "calendar.team.invite.action", None)
+            .on_press(move || open(planner, &event, Purpose::Invite))
+    })
+}
+
+pub(super) fn invite_item(
+    planner: Planner,
+    event: &Rc<CalendarOccurrence>,
+) -> Option<impl IntoElement> {
+    can_invite(planner, event).then(|| {
+        let event = Rc::clone(event);
+        ui::menu_item(
+            Some(Icon::Users),
+            tr("calendar.team.invite.action"),
+            move || open(planner, &event, Purpose::Invite),
+        )
+    })
 }
 
 pub(super) fn menu_item(
@@ -70,7 +120,7 @@ pub(super) fn menu_item(
     available(event).then(|| {
         let event = Rc::clone(event);
         ui::menu_item(Some(Icon::Mail), tr("calendar.team.action"), move || {
-            open(planner, &event, false)
+            email(planner, &event)
         })
     })
 }
@@ -80,7 +130,7 @@ pub(super) fn share_item(planner: Planner, event: &Rc<CalendarOccurrence>) -> im
     ui::menu_item(
         Some(Icon::ForwardMail),
         tr("calendar.team.share.action"),
-        move || open(planner, &event, true),
+        move || open(planner, &event, Purpose::Share),
     )
 }
 
@@ -155,13 +205,16 @@ struct Review {
 
 const CHANGED: Message = Message::Label("calendar.team.changed");
 
-async fn review(store: Store, event: &CalendarOccurrence) -> Result<Review, Message> {
+async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Result<Review, Message> {
     let calendar = store
         .calendars()
         .await?
         .into_iter()
         .find(|calendar| calendar.id == event.calendar && calendar.enabled)
         .ok_or(CHANGED)?;
+    if invite && !local(&calendar, event) {
+        return Err(CHANGED);
+    }
     let senders = store.compose_senders().await?;
     let accounts = store.accounts();
     let own = accounts
@@ -202,11 +255,11 @@ async fn review(store: Store, event: &CalendarOccurrence) -> Result<Review, Mess
 }
 
 fn dialog(planner: Planner, request: Request) -> impl IntoElement {
-    let Request { event, share } = request;
-    let title = if share {
-        "calendar.team.share.action"
-    } else {
-        "calendar.team.action"
+    let Request { event, purpose } = request;
+    let title = match purpose {
+        Purpose::Share => "calendar.team.share.action",
+        Purpose::Invite => "calendar.team.invite.action",
+        Purpose::Notes | Purpose::Prepare => "calendar.team.action",
     };
     // The desktop panel can also overlap the sync notice while offline.
     // Keep its actions in reach. The notice returns when the panel closes.
@@ -216,7 +269,11 @@ fn dialog(planner: Planner, request: Request) -> impl IntoElement {
         let event = Rc::clone(&event);
         move |(), _| {
             let event = Rc::clone(&event);
-            async move { review(planner.store, &event).await.map(Rc::new) }
+            async move {
+                review(planner.store, &event, purpose == Purpose::Invite)
+                    .await
+                    .map(Rc::new)
+            }
         }
     });
     let body = view()
@@ -226,7 +283,14 @@ fn dialog(planner: Planner, request: Request) -> impl IntoElement {
             || !ui::is_compact(),
             move |style| {
                 style.h(move || {
-                    px((window().height.0 - 48.0).clamp(0.0, if share { 420.0 } else { 590.0 }))
+                    px((window().height.0 - 48.0).clamp(
+                        0.0,
+                        if purpose == Purpose::Share {
+                            420.0
+                        } else {
+                            590.0
+                        },
+                    ))
                 })
             },
         )
@@ -253,7 +317,7 @@ fn dialog(planner: Planner, request: Request) -> impl IntoElement {
                 );
             }
             Some(untracked(|| {
-                form(planner, Rc::clone(&event), current, share).into_element()
+                form(planner, Rc::clone(&event), current, purpose).into_element()
             }))
         }));
     ui::modal(
@@ -270,6 +334,7 @@ enum Purpose {
     Prepare,
     Notes,
     Share,
+    Invite,
 }
 
 impl Purpose {
@@ -281,6 +346,7 @@ impl Purpose {
             ),
             Self::Notes => ("calendar.team.notes_subject", "calendar.team.notes_text"),
             Self::Share => ("calendar.team.share.subject", "calendar.team.share.text"),
+            Self::Invite => return (title.to_owned(), String::new()),
         };
         (
             nsh_core::t!(subject, title = title),
@@ -293,7 +359,13 @@ fn sender_field(
     review: &Rc<Review>,
     sender: Signal<Option<usize>>,
     busy: Signal<bool>,
+    invite: bool,
 ) -> impl IntoElement {
+    let label = if invite {
+        "mail.reader.invitation.organizer"
+    } else {
+        "compose.from"
+    };
     let labels = stored(review.labels.clone());
     let shown = move || {
         labels.with(|labels| {
@@ -321,12 +393,12 @@ fn sender_field(
         .items_center()
         .gap_3()
         .justify_between()
-        .child(ui::caption(tr("compose.from")))
+        .child(ui::caption(tr(label)))
         .child(
             ui::trailing_menu(ui::menu_button(ButtonSize::Md, shown, move || {
                 nsh_core::t!(
                     "calendar.field_value",
-                    field = nsh_core::t!("compose.from"),
+                    field = nsh_core::t!(label),
                     value = shown()
                 )
             }))
@@ -338,7 +410,7 @@ fn form(
     planner: Planner,
     event: Rc<CalendarOccurrence>,
     review_data: Rc<Review>,
-    share: bool,
+    initial: Purpose,
 ) -> impl IntoElement {
     let store = planner.store;
     let nav = ensure_nav();
@@ -347,13 +419,10 @@ fn form(
     let busy = signal(false);
     let error = signal(None::<Message>);
     let location = signal(false);
-    let purpose = signal(if share {
-        Purpose::Share
-    } else if planner.is_over(When::of(&event)) {
-        Purpose::Notes
-    } else {
-        Purpose::Prepare
-    });
+    let purpose = signal(initial);
+    let invite = initial == Purpose::Invite;
+    let share = initial == Purpose::Share;
+    let mail = !invite && !share;
     let sender = signal(review_data.suggested);
     let defaults = stored(
         review_data
@@ -361,7 +430,9 @@ fn form(
             .people
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| (!share && row.suggested()).then_some(index))
+            .filter_map(|(index, row)| {
+                (invite && row.suggest_invite() || mail && row.suggested()).then_some(index)
+            })
             .collect::<HashSet<_>>(),
     );
     let selected = signal(defaults.with(|initial| initial.clone()));
@@ -371,7 +442,7 @@ fn form(
         .gap_2p5()
         .child(ui::caption(title.clone()))
         .child(ui::note(review_data.time.clone()))
-        .child((!share).then(|| {
+        .child(mail.then(|| {
             ui::choice(
                 "calendar.team.purpose",
                 vec![
@@ -384,39 +455,43 @@ fn form(
             .disabled(move || busy.get())
             .auto_focus()
         }))
-        .child(sender_field(&review_data, sender, busy));
+        .child(sender_field(&review_data, sender, busy, invite))
+        .child((share || invite).then(|| {
+            ui::note(tr(if invite {
+                "calendar.team.invite.scope"
+            } else {
+                "calendar.team.share.scope"
+            }))
+        }))
+        .child(
+            event
+                .location
+                .as_deref()
+                .filter(|place| (share || invite) && !place.trim().is_empty())
+                .map(|place| {
+                    view()
+                        .gap_1()
+                        .child(
+                            ui::switch_row(
+                                "calendar.team.share.location",
+                                None,
+                                move || location.get(),
+                                move |next| location.set(next),
+                            )
+                            .disabled(move || busy.get()),
+                        )
+                        .child(ui::note(place.to_owned()))
+                }),
+        );
     let rows = if share {
         scroll()
             .flex_1()
             .min_h(px(0.0))
-            .child(
-                header
-                    .child(ui::note(tr("calendar.team.share.scope")))
-                    .child(
-                        event
-                            .location
-                            .as_deref()
-                            .filter(|place| !place.trim().is_empty())
-                            .map(|place| {
-                                view()
-                                    .gap_1()
-                                    .child(
-                                        ui::switch_row(
-                                            "calendar.team.share.location",
-                                            None,
-                                            move || location.get(),
-                                            move |next| location.set(next),
-                                        )
-                                        .disabled(move || busy.get()),
-                                    )
-                                    .child(ui::note(place.to_owned()))
-                            }),
-                    ),
-            )
+            .child(header)
             .into_element()
     } else {
         let header = header
-            .child(ui::note(tr("calendar.team.scope")))
+            .child(mail.then(|| ui::note(tr("calendar.team.scope"))))
             .child(
                 (invalid > 0)
                     .then(|| ui::note(nsh_core::t!("calendar.team.invalid", count = invalid))),
@@ -427,8 +502,12 @@ fn form(
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(ui::caption(tr("compose.to")))
-                    .child(
+                    .child(ui::caption(tr(if invite {
+                        "calendar.team.roster.title"
+                    } else {
+                        "compose.to"
+                    })))
+                    .child((!review_data.roster.people.is_empty()).then(|| {
                         ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
                             nsh_core::t!(if count() == 0 {
                                 "calendar.team.reset"
@@ -445,19 +524,29 @@ fn form(
                             } else {
                                 selected.set(HashSet::new());
                             }
-                        }),
-                    ),
-            );
+                        })
+                    })),
+            )
+            .child(when(
+                move || invite && count() == 0,
+                || ui::note(tr("calendar.team.invite.empty")),
+            ));
         let roster = Rc::clone(&review_data);
         nsh_core::element::list(roster.roster.people.len(), move |at| {
             let list = Rc::clone(&roster);
             let row = computed(move || list.roster.people.get(at.index()).cloned());
+            let blocked = move || {
+                busy.get() || invite && row.with(|row| row.as_ref().is_none_or(|p| !p.can_invite()))
+            };
             view().px_3().child(recipient_choice_row(
                 move || row.get().map(|p| p.mail.address).unwrap_or_default(),
-                move || row.get().map(|p| p.detail()).unwrap_or_default(),
+                move || row.get().map(|p| p.detail(invite)).unwrap_or_default(),
                 move || selected.with(|picked| picked.contains(&at.index())),
-                move || busy.get(),
+                blocked,
                 move || {
+                    if untracked(blocked) {
+                        return;
+                    }
                     let index = untracked(|| at.index());
                     selected.update(|picked| {
                         if !picked.remove(&index) {
@@ -473,7 +562,7 @@ fn form(
         .min_h(px(0.0))
         .into_element()
     };
-    let disabled = move || busy.get() || sender.get().is_none() || !share && count() == 0;
+    let disabled = move || busy.get() || sender.get().is_none() || mail && count() == 0;
     let write = move || {
         if untracked(disabled) {
             return;
@@ -485,19 +574,13 @@ fn form(
         else {
             return;
         };
-        let to = selected.with_untracked(|picked| {
-            review_data
-                .roster
-                .people
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| picked.contains(index))
-                .map(|(_, person)| person.mail.clone())
-                .collect::<Vec<_>>()
-        });
+        let picked = selected.get_untracked();
         let (subject, mut text) = purpose.get_untracked().message(&title, &review_data.time);
-        let include_location = share && location.get_untracked();
-        if include_location && let Some(place) = &event.location {
+        let include_location = (share || invite) && location.get_untracked();
+        if share
+            && include_location
+            && let Some(place) = &event.location
+        {
             text.push('\n');
             text.push_str(&clean(place));
         }
@@ -507,7 +590,7 @@ fn form(
         busy.set(true);
         store.run_operation(async move {
             let prepared = async {
-                if review(store, &event).await? != *snapshot {
+                if review(store, &event, invite).await? != *snapshot {
                     return Err(CHANGED);
                 }
                 let mut files = Vec::new();
@@ -533,7 +616,21 @@ fn form(
             match prepared {
                 Ok(files) => batch(|| {
                     planner.meeting_mail.set(None);
-                    nav.open_work_draft(from, to, subject, text, files);
+                    if invite {
+                        let invitation =
+                            invitation(&event, &snapshot.roster, &picked, include_location);
+                        nav.open_meeting_draft(from, subject, invitation);
+                    } else {
+                        let to = snapshot
+                            .roster
+                            .people
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| picked.contains(index))
+                            .map(|(_, person)| person.mail.clone())
+                            .collect();
+                        nav.open_work_draft(from, to, subject, text, files);
+                    }
                 }),
                 Err(issue) => error.set(Some(issue)),
             }
@@ -572,4 +669,48 @@ fn form(
                         .on_press(write),
                 ),
         ))
+}
+
+/// The review already resolved this occurrence's local clock. Timed events
+/// use the exact instants, all-day events keep their exclusive civil end.
+/// Nothing from the original series identifies or updates this new meeting.
+fn invitation(
+    event: &CalendarOccurrence,
+    roster: &people::Roster,
+    picked: &HashSet<usize>,
+    include_location: bool,
+) -> NewInvitation {
+    let at = |seconds| EventTime {
+        seconds,
+        zone: if event.all_day {
+            EventZone::Floating
+        } else {
+            EventZone::Utc
+        },
+        all_day: event.all_day,
+    };
+    NewInvitation {
+        method: InvitationMethod::Request,
+        uid: None,
+        sequence: 0,
+        // The subject stays editable and is the authoritative title.
+        summary: None,
+        location: event
+            .location
+            .as_deref()
+            .filter(|_| include_location)
+            .map(clean)
+            .filter(|text| !text.is_empty()),
+        description: None,
+        start: at(event.start),
+        end: Some(at(event.end)),
+        recurrence: None,
+        attendees: roster
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| picked.contains(index))
+            .filter_map(|(_, person)| person.guest())
+            .collect(),
+    }
 }

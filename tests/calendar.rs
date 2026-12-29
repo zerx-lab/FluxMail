@@ -3172,6 +3172,7 @@ fn meeting_notes_use_the_moved_occurrence_and_its_invited_alias_without_sending(
     let meeting = "role:button[/, Late support, /]";
     app.wait_for(meeting).unwrap();
     app.right_click(meeting).unwrap();
+    assert!(!has(&app, "role:menuitem[New invitation]"));
     app.press("role:menuitem[Email participants]").unwrap();
     app.wait_for("role:button[From: support@example.org · ada@example.org]")
         .unwrap();
@@ -3238,6 +3239,7 @@ fn meeting_mail_on_a_phone_reviews_the_actual_invitation_and_can_be_cancelled() 
         app.wait_for(first).unwrap();
         app.press(first).unwrap();
         app.wait_for("role:button[Email participants]").unwrap();
+        assert!(!has(&app, "role:button[New invitation]"));
         app.press("role:button[Email participants]").unwrap();
         app.wait_for(write).unwrap();
         app.wait_for("Selected · 1").unwrap();
@@ -4243,4 +4245,178 @@ fn editing_a_moved_meetings_roster_never_replaces_the_series_list() {
     assert_eq!(change.summary.as_deref(), Some("Project review"));
     assert!(change.replace_attendees && change.attendees.is_empty());
     assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_new_invitation_reviews_a_moved_local_meeting_without_sending_or_changing_the_series() {
+    use fluxmail_proto::{GmailSettings, ServerSettings};
+
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".into(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    db.insert_identity(
+        account.id,
+        &IdentityFields {
+            name: "Projects".into(),
+            address: EmailAddress::parse("project@example.org").unwrap(),
+            reply_to: None,
+            signature: String::new(),
+            signature_html: None,
+            is_default: false,
+            signature_position: Default::default(),
+        },
+    )
+    .unwrap();
+    let calendar = personal(&mut db);
+    let original = db
+        .insert_calendar_event(&CalendarEvent {
+            location: Some("https://meet.example.org/join".into()),
+            description: Some("Confidential objectives".into()),
+            organizer: Some(person("chair@example.org", ParticipationStatus::Accepted)),
+            attendees: vec![person("master@example.org", ParticipationStatus::Accepted)],
+            overrides: vec![EventOverride {
+                recurrence_id: at(9),
+                start: Some(at(15)),
+                end: Some(at(17)),
+                summary: Some("Evening launch".into()),
+                location: None,
+                description: None,
+                reminders: None,
+                cancelled: false,
+                replace_attendees: true,
+                invited_addresses: Vec::new(),
+                attendees: vec![
+                    person("project@example.org", ParticipationStatus::Accepted),
+                    person("guest@example.org", ParticipationStatus::NeedsAction),
+                    Participant {
+                        role: ParticipantRole::Optional,
+                        ..person("copy@example.org", ParticipationStatus::NeedsAction)
+                    },
+                    person("away@example.org", ParticipationStatus::Declined),
+                ],
+                message: None,
+            }],
+            ..series(calendar, "Planning", 9, "FREQ=WEEKLY;COUNT=3")
+        })
+        .unwrap();
+    drop(db);
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "Asia/Shanghai");
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Evening launch, /]";
+    app.wait_for(event).unwrap();
+    app.right_click(event).unwrap();
+    app.press("role:menuitem[New invitation]").unwrap();
+    app.wait_for("role:button[Organizer: project@example.org · ada@example.org]")
+        .unwrap();
+    app.wait_for("Selected · 2").unwrap();
+    app.wait_for("role:button[copy@example.org, Optional]")
+        .unwrap();
+    app.wait_for("role:button[guest@example.org, Required]")
+        .unwrap();
+    assert!(!has(&app, "text:master@example.org"));
+    let toggle = "role:switch[Include location or meeting link]";
+    assert_eq!(
+        app.screen().accessibility_state(toggle).unwrap().checked,
+        Some(nsh_core::Checked::False)
+    );
+    let texts = app.screen().texts().join("\n");
+    for when in [
+        "Jan 1, 2030",
+        "Jan 2, 2030",
+        "11:00 PM",
+        "1:00 AM",
+        "UTC+08:00",
+    ] {
+        assert!(texts.contains(when), "{texts}");
+    }
+    assert!(!texts.contains("Confidential objectives"));
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    app.press("role:button[Open draft]").unwrap();
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Evening launch")
+    );
+    app.wait_for("role:button[Edit meeting]").unwrap();
+    app.wait_for("role:button[Remove guest@example.org]")
+        .unwrap();
+    app.wait_for("role:button[Remove copy@example.org]")
+        .unwrap();
+    for excluded in ["master", "away", "chair", "project"] {
+        assert!(!has(
+            &app,
+            &format!("role:button[Remove {excluded}@example.org]")
+        ));
+    }
+    drop(app);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    assert_eq!(stored(dir.path()), [original]);
+}
+
+#[test]
+fn an_empty_local_meeting_on_a_phone_can_be_reviewed_cancelled_and_opened_as_a_draft() {
+    use fluxmail_proto::{GmailSettings, ServerSettings};
+
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".into(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    let calendar = personal(&mut db);
+    let original = db
+        .insert_calendar_event(&hour_long(calendar, "Planning", 9))
+        .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Planning, /]";
+    for cancel in [true, false] {
+        app.wait_for(event).unwrap();
+        app.press(event).unwrap();
+        let invite = "role:button[New invitation]";
+        app.wait_for(invite).unwrap();
+        let layout = app.screen().layout(invite).unwrap().unwrap();
+        assert!(
+            !layout.clipped && !layout.hidden && layout.bounds.right() <= px(360.0),
+            "{layout:?}"
+        );
+        assert!(layout.bounds.size.height >= px(48.0), "{layout:?}");
+        app.press(invite).unwrap();
+        app.wait_for("Add participants in the draft.").unwrap();
+        let write = "role:button[Open draft]";
+        assert!(app.screen().enabled(write).unwrap());
+        if cancel {
+            app.press("role:button[Close]").unwrap();
+            app.wait_for_gone(write, TIMEOUT).unwrap();
+            assert!(!has(&app, "label:Subject"));
+        } else {
+            app.press(write).unwrap();
+            app.wait_for("label:Subject").unwrap();
+            assert_eq!(
+                app.screen().input_text("label:Subject").unwrap(),
+                Some("Planning")
+            );
+            app.wait_for("role:button[Edit meeting]").unwrap();
+        }
+    }
+    drop(app);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    assert_eq!(stored(dir.path()), [original]);
 }

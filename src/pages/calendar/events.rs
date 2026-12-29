@@ -186,6 +186,7 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         ))
         .child(reuse_item(planner, event))
         .child(super::team::menu_item(planner, event))
+        .child(super::team::invite_item(planner, event))
         .child(super::team::share_item(planner, event))
         .child(event.message.map(|message| {
             ui::menu_item(Some(Icon::MailOpen), tr("calendar.open_mail"), move || {

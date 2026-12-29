@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use fluxmail_proto::{
-    AccountId, CalendarOccurrence, Correspondent, ParticipantRole, ParticipationStatus,
+    AccountId, CalendarOccurrence, Correspondent, Participant, ParticipantRole, ParticipationStatus,
 };
 
 use super::clean;
@@ -15,6 +15,7 @@ pub(super) struct Person {
     organizer: bool,
     status: Option<ParticipationStatus>,
     observer: bool,
+    optional: bool,
     own: bool,
 }
 
@@ -28,13 +29,41 @@ impl Person {
             )
     }
 
-    pub(super) fn detail(&self) -> String {
+    pub(super) fn can_invite(&self) -> bool {
+        !self.own
+    }
+
+    pub(super) fn suggest_invite(&self) -> bool {
+        !self.organizer && self.suggested()
+    }
+
+    /// A separate request starts with unanswered guests. The old organizer
+    /// becomes a guest only when explicitly chosen.
+    pub(super) fn guest(&self) -> Option<Participant> {
+        self.can_invite().then(|| Participant {
+            address: self.mail.address.clone(),
+            name: self.mail.name.clone(),
+            role: if self.optional {
+                ParticipantRole::Optional
+            } else {
+                ParticipantRole::Required
+            },
+            status: ParticipationStatus::NeedsAction,
+            rsvp: true,
+        })
+    }
+
+    pub(super) fn detail(&self, invite: bool) -> String {
         let mut labels = Vec::new();
         if let Some(name) = self.mail.name.as_ref() {
             labels.push(name.clone());
         }
         if self.organizer {
-            labels.push(nsh_core::t!("mail.reader.invitation.organizer"));
+            labels.push(nsh_core::t!(if invite {
+                "calendar.team.invite.previous_organizer"
+            } else {
+                "mail.reader.invitation.organizer"
+            }));
         }
         if self.own {
             labels.push(nsh_core::t!("calendar.team.you"));
@@ -42,8 +71,23 @@ impl Person {
         if self.observer {
             labels.push(nsh_core::t!("calendar.team.observer"));
         }
-        if let Some(status) = self.status {
-            labels.push(nsh_core::t!(moves::status_key(status)));
+        if invite && self.can_invite() {
+            labels.push(nsh_core::t!(if self.optional {
+                "calendar.team.roster.optional"
+            } else {
+                "calendar.team.roster.required"
+            }));
+        }
+        if let Some(status) = self
+            .status
+            .filter(|s| !invite || *s != ParticipationStatus::NeedsAction)
+        {
+            let response = nsh_core::t!(moves::status_key(status));
+            labels.push(if invite {
+                nsh_core::t!("calendar.team.invite.response", status = response)
+            } else {
+                response
+            });
         }
         labels.join(" · ")
     }
@@ -68,6 +112,7 @@ pub(super) fn roster(event: &CalendarOccurrence, own: &HashSet<String>) -> Roste
         };
         let key = address.as_str().to_lowercase();
         let observer = !organizer && person.role == ParticipantRole::NonParticipant;
+        let optional = observer || person.role == ParticipantRole::Optional;
         if let Some(existing) = by_address.get(&key).and_then(|i| people.get_mut(*i)) {
             // The organizer may also be listed as an attendee. When copies
             // disagree about a decline, do not opt that person back in.
@@ -75,6 +120,7 @@ pub(super) fn roster(event: &CalendarOccurrence, own: &HashSet<String>) -> Roste
                 existing.status = Some(person.status);
             }
             existing.observer |= observer;
+            existing.optional |= optional;
             continue;
         }
         let mine = own.contains(&key);
@@ -91,6 +137,7 @@ pub(super) fn roster(event: &CalendarOccurrence, own: &HashSet<String>) -> Roste
             organizer,
             status: (!organizer).then_some(person.status),
             observer,
+            optional,
             own: mine,
         });
     }

@@ -1407,6 +1407,36 @@ impl Nav {
         self.review_draft(draft, String::new());
     }
 
+    /// Invite people to an independent meeting, never update or cancel a
+    /// calendar entry. The composer rebuilds the final roster at submission.
+    pub(crate) fn open_meeting_draft(
+        self,
+        sender: ComposeSender,
+        subject: String,
+        mut invitation: fluxmail_proto::NewInvitation,
+    ) {
+        let mut draft = authored_draft(sender);
+        for person in &invitation.attendees {
+            let recipients = match person.role {
+                fluxmail_proto::ParticipantRole::Optional => &mut draft.cc,
+                fluxmail_proto::ParticipantRole::Required
+                | fluxmail_proto::ParticipantRole::Chair => &mut draft.to,
+                fluxmail_proto::ParticipantRole::NonParticipant => continue,
+            };
+            recipients.push(Correspondent {
+                name: person.name.clone(),
+                address: person.address.clone(),
+            });
+        }
+        invitation.uid = None;
+        invitation.sequence = 0;
+        invitation.method = fluxmail_proto::InvitationMethod::Request;
+        invitation.recurrence = None;
+        draft.subject = subject;
+        draft.invitation = Some(invitation);
+        self.review_draft(draft, String::new());
+    }
+
     /// Preserve the reviewed recipients, selected identity, quote and the
     /// writer's unsaved text when moving into the full editor.
     pub(crate) fn review_draft(self, mut draft: Draft, text: String) {
