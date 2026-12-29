@@ -1716,6 +1716,15 @@ pub enum Command {
     SaveCalendarEvent {
         draft: CalendarEventDraft,
     },
+    /// Answers the invitation seen in a calendar. The engine checks the
+    /// occurrence again in its display zone before queueing any mail.
+    /// A moved occurrence keeps its original recurrence ID.
+    RespondToCalendarInvitation {
+        occurrence: Box<CalendarOccurrence>,
+        zone: Option<String>,
+        scope: crate::CalendarReplyScope,
+        response: InvitationResponse,
+    },
     /// Removes an event, or one instance of a recurring event when
     /// `recurrence_id` names it. Of a series in an invitation calendar only
     /// all of it goes; an event deleted there comes back with a later version
@@ -5080,7 +5089,7 @@ mod tests {
         });
         round_trip(&Response::CalendarReminder(None));
         round_trip(&Response::Calendars(vec![calendar.clone()]));
-        round_trip(&Response::CalendarEvents(vec![CalendarOccurrence {
+        let occurrence = CalendarOccurrence {
             event: event.id,
             calendar: calendar.id,
             uid: event.uid.clone(),
@@ -5097,7 +5106,21 @@ mod tests {
             attendees: Vec::new(),
             message: event.message,
             reminders: Vec::new(),
-        }]));
+        };
+        round_trip(&Response::CalendarEvents(vec![occurrence.clone()]));
+        for scope in [
+            crate::CalendarReplyScope::Occurrence,
+            crate::CalendarReplyScope::Series {
+                message: MessageId::new(4),
+            },
+        ] {
+            round_trip(&Command::RespondToCalendarInvitation {
+                occurrence: Box::new(occurrence.clone()),
+                zone: Some("Europe/Berlin".to_owned()),
+                scope,
+                response: InvitationResponse::Tentative,
+            });
+        }
         round_trip(&Response::CalendarEvent(Some(Box::new(event.clone()))));
         let draft = CalendarEventDraft {
             id: Some(event.id),

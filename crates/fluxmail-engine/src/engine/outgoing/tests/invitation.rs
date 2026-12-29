@@ -17,6 +17,8 @@ use crate::parse::{
 use crate::testing::{Fixture, ScriptedPgp, manual_sync, unseen};
 use crate::{Clock, InvitationRecord, Storage};
 
+mod calendar;
+
 /// A message from `from` carrying `ics` as the calendar alternative of a
 /// `multipart/alternative`, as Google and Exchange send invitations.
 fn mail(from: &str, subject: &str, id: &str, ics: &str) -> Vec<u8> {
@@ -632,6 +634,7 @@ fn by_assistant(ics: &str) -> String {
 /// Ada's inbox and the calendar its invitations are mirrored into.
 struct Inbox {
     fixture: Fixture,
+    smtp: super::Smtp,
     account: AccountId,
     engine: Engine,
     events: Receiver<Event>,
@@ -644,6 +647,7 @@ impl Inbox {
         let (engine, events) = start(&fixture, &smtp, Http::default());
         Self {
             fixture,
+            smtp,
             account,
             engine,
             events,

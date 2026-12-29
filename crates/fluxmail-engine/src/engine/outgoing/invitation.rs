@@ -2,13 +2,18 @@
 //! in the light of what the account remembers of it, answering an invitation,
 //! and remembering the events the account invites to.
 
+mod calendar;
+
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, Invitation, InvitationMethod, InvitationResponse,
     MessageBody, MessageId, OutboxKind, Participant, ParticipationStatus,
 };
 
 use super::super::calendar::{deleted_here, invitation_event, lone_instance, mirror_invitation};
-use super::{Engine, choose_identity, configured, enqueue, invalid, sender, validate_address};
+use super::{
+    Engine, announce_queued, choose_identity, configured, invalid, sender, store_copies,
+    validate_address,
+};
 use crate::compose::{self, Calendar, Outgoing, Reply};
 use crate::engine::keys;
 use crate::invites::{self, Event, Mailed};
@@ -269,6 +274,17 @@ impl Engine {
         response: InvitationResponse,
         comment: Option<String>,
     ) -> Result<(), Error> {
+        self.answer_request(account, message, response, comment, None)
+    }
+
+    fn answer_request(
+        &self,
+        account: AccountId,
+        message: MessageId,
+        response: InvitationResponse,
+        comment: Option<String>,
+        target: Option<calendar::Target>,
+    ) -> Result<(), Error> {
         let links = {
             let storage = self.shared.lock()?;
             let location = storage
@@ -285,6 +301,9 @@ impl Engine {
             .message_body(message)?
             .invitation
             .ok_or_else(|| invalid("the message holds no calendar invitation"))?;
+        if let Some(target) = &target {
+            target.select(&mut invitation)?;
+        }
         if invitation.method != InvitationMethod::Request {
             return Err(invalid("the message does not ask for an answer"));
         }
@@ -399,7 +418,7 @@ impl Engine {
         };
         let envelope = compose::envelope(&outgoing);
         let raw = compose::build(&outgoing);
-        enqueue(
+        let (id, mut storage) = store_copies(
             &self.shared,
             NewOutbox {
                 compose: ComposeId(0),
@@ -417,41 +436,77 @@ impl Engine {
                 queued_at: now,
                 schedule: None,
             },
+            Vec::new(),
+            &[],
+            |storage| {
+                if let Some(target) = &target {
+                    target.check(storage, account, message, &identity, &invitation)?;
+                }
+                Ok(())
+            },
         )?;
-        let mut storage = self.shared.lock()?;
-        let (held, series) = known_records(&storage, account, &invitation)?;
-        let record = invites::answered(
-            account,
-            held,
-            series.as_ref(),
-            &invitation,
-            &me.address,
-            response,
-            now,
-        );
-        storage.put_invitation(&record)?;
-        invites::overlay(&record, &mut invitation);
-        if invites::outdated(&record, &invitation)
-            || (response == InvitationResponse::Declined
-                && deleted_here(&storage, account, &record)?)
-        {
-            // A later copy of the same version is known: the answer counts
-            // for it, and what this one says of the event does not. Nor does
-            // declining bring back an event the person deleted.
-            invitation.method = InvitationMethod::Reply;
-            invitation.attendees = vec![me];
-        }
-        mirror_invitation(
+        // A calendar answer applies only to the selected attendance. The
+        // message may describe the entire series or just one moved meeting.
+        let result = record_answer(
             &mut storage,
             account,
-            Some(message),
-            &invitation,
-            &[],
-            &record,
+            message,
+            &mut invitation,
+            (me, response),
             now,
-        )?;
-        Ok(())
+            target.is_some(),
+        );
+        if let Err(error) = result {
+            // No worker can have claimed the entry while this lock is held.
+            storage.delete_outbox(id)?;
+            return Err(error);
+        }
+        drop(storage);
+        announce_queued(&self.shared, account)
     }
+}
+
+fn record_answer(
+    storage: &mut Locked<'_>,
+    account: AccountId,
+    message: MessageId,
+    invitation: &mut Invitation,
+    (me, response): (Participant, InvitationResponse),
+    now: i64,
+    attendance_only: bool,
+) -> Result<(), Error> {
+    let (held, series) = known_records(storage, account, invitation)?;
+    let record = invites::answered(
+        account,
+        held,
+        series.as_ref(),
+        invitation,
+        &me.address,
+        response,
+        now,
+    );
+    storage.put_invitation(&record)?;
+    invites::overlay(&record, invitation);
+    if attendance_only
+        || invites::outdated(&record, invitation)
+        || (response == InvitationResponse::Declined && deleted_here(storage, account, &record)?)
+    {
+        // A later copy of the same version is known: the answer counts
+        // for it, and what this one says of the event does not. Nor does
+        // declining bring back an event the person deleted.
+        invitation.method = InvitationMethod::Reply;
+        invitation.attendees = vec![me];
+    }
+    mirror_invitation(
+        storage,
+        account,
+        Some(message),
+        invitation,
+        &[],
+        &record,
+        now,
+    )?;
+    Ok(())
 }
 
 /// Remembers the event of an invitation or cancellation a server has taken,

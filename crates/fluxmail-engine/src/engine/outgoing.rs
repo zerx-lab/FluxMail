@@ -860,6 +860,7 @@ impl Engine {
             },
             copies,
             &sources,
+            |_| Ok(()),
         )
         .map(|_| ())
     }
@@ -1341,7 +1342,7 @@ pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error>
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
     let account = new.account;
-    let id = store_copies(shared, new, Vec::new(), &[])?;
+    let (id, _) = store_copies(shared, new, Vec::new(), &[], |_| Ok(()))?;
     announce_queued(shared, account)?;
     Ok(id)
 }
@@ -1355,13 +1356,15 @@ fn announce_queued(shared: &Arc<Shared>, account: AccountId) -> Result<(), Error
 
 /// The part of [`enqueue_entry`] before [`announce_queued`], with the copies
 /// of the recipients the others must not learn of. They are signed and
-/// limited in size as the message is.
-fn store_copies(
-    shared: &Arc<Shared>,
+/// limited in size as the message is. A caller can check that its source
+/// is still current after signing and record the result under the same lock.
+fn store_copies<'a>(
+    shared: &'a Arc<Shared>,
     mut new: NewOutbox,
     mut copies: Vec<NewCopy>,
     sources: &[fluxmail_proto::AttachmentRef],
-) -> Result<OutboxId, Error> {
+    check: impl FnOnce(&Locked<'_>) -> Result<(), Error>,
+) -> Result<(OutboxId, Locked<'a>), Error> {
     let account = new.account;
     // The message is final here, protection included: sign last.
     if new.kind == OutboxKind::Send {
@@ -1413,6 +1416,7 @@ fn store_copies(
         return Err(invalid("a read receipt has already been queued or sent"));
     }
     let receipt_for = new.receipt_for;
+    check(&storage)?;
     let entry = storage.enqueue_outbox_copies(new, copies)?;
     // Link under the same lock as enqueue: even a worker already draining
     // this account cannot claim the message before the links are recorded.
@@ -1428,7 +1432,7 @@ fn store_copies(
     if let Some(id) = receipt_for {
         storage.set_receipt_answered(id, true)?;
     }
-    Ok(entry.item.id)
+    Ok((entry.item.id, storage))
 }
 
 /// Whether the server holds the entry's message and says what becomes of it.

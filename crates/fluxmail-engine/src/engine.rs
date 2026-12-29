@@ -656,6 +656,12 @@ impl Engine {
                 .calendar_import(calendar, &data.0, Some(expected))
                 .map(drop),
             Command::SaveCalendarEvent { draft } => self.save_calendar_event(draft),
+            Command::RespondToCalendarInvitation {
+                occurrence,
+                zone,
+                scope,
+                response,
+            } => self.respond_to_calendar_invitation(*occurrence, zone.as_deref(), scope, response),
             Command::DeleteCalendarEvent { id, recurrence_id } => {
                 self.delete_calendar_event(id, recurrence_id)
             }

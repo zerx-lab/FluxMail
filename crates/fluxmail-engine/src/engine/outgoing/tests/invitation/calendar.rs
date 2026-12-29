@@ -1,0 +1,312 @@
+use super::*;
+use fluxmail_proto::CalendarReplyScope::{self, Occurrence, Series};
+
+fn answer_at(
+    meeting: &CalendarOccurrence,
+    scope: CalendarReplyScope,
+    response: InvitationResponse,
+    zone: Option<&str>,
+) -> Command {
+    Command::RespondToCalendarInvitation {
+        occurrence: Box::new(meeting.clone()),
+        zone: zone.map(str::to_owned),
+        scope,
+        response,
+    }
+}
+
+fn second_week(shown: &[CalendarOccurrence]) -> &CalendarOccurrence {
+    let [_, second, _] = shown else {
+        panic!("expected three meetings, got {shown:?}");
+    };
+    second
+}
+
+fn next_reply(inbox: &Inbox) -> Invitation {
+    until(&inbox.events, |event| {
+        matches!(event, Event::MessageSent { .. })
+    });
+    let state = inbox.smtp.0.lock().unwrap();
+    let (envelope, raw) = state.sends.last().unwrap();
+    assert_eq!(envelope.recipients, [GRACE]);
+    let reply = *parse::body(MessageId::new(0), raw).invitation.unwrap();
+    assert_eq!(reply.method, InvitationMethod::Reply);
+    assert_eq!(reply.attendees.len(), 1);
+    reply
+}
+
+#[test]
+fn a_calendar_decline_applies_only_to_the_selected_week_and_its_reminder() {
+    use ParticipationStatus::{Accepted, Declined, NeedsAction};
+    let inbox = Inbox::open();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(2, 1, "20261216T09", WEEKLY)]),
+    );
+    let second = second_week(&inbox.shown()).clone();
+    inbox
+        .engine
+        .execute(answer_at(
+            &second,
+            Occurrence,
+            InvitationResponse::Declined,
+            None,
+        ))
+        .unwrap();
+    let reply = next_reply(&inbox);
+    assert_eq!(reply.sequence, 2);
+    assert_eq!(reply.recurrence_id.unwrap().seconds, FIRST + WEEK);
+    assert_eq!(inbox.standing(ADA), [NeedsAction, Declined, NeedsAction]);
+    assert_eq!(inbox.record().response, None);
+    assert!(
+        inbox
+            .engine
+            .execute(answer_at(
+                &second,
+                Occurrence,
+                InvitationResponse::Accepted,
+                None
+            ))
+            .is_err()
+    );
+
+    let first = inbox.shown().first().unwrap().clone();
+    let series = Series {
+        message: first.message.unwrap(),
+    };
+    inbox
+        .engine
+        .execute(answer_at(
+            &first,
+            series,
+            InvitationResponse::Accepted,
+            None,
+        ))
+        .unwrap();
+    assert!(next_reply(&inbox).recurrence_id.is_none());
+    assert_eq!(inbox.standing(ADA), [Accepted, Declined, Accepted]);
+    let mut storage = inbox.engine.shared.lock().unwrap();
+    for week in 0..3 {
+        inbox.fixture.clock.set(FIRST + WEEK * week - 300);
+        check_reminders(&inbox.engine.shared, &mut storage).unwrap();
+    }
+    drop(storage);
+    let starts: Vec<_> = std::iter::from_fn(|| inbox.events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::CalendarReminder { start, .. } => Some(start),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts, [FIRST, FIRST + 2 * WEEK]);
+}
+
+#[test]
+fn replying_to_a_moved_week_keeps_the_original_id_and_the_new_time() {
+    for bundled in [true, false] {
+        let inbox = Inbox::open();
+        let series = event(2, 1, "20261216T09", WEEKLY);
+        let moved = event(
+            3,
+            5,
+            "20261223T14",
+            &format!("{SECOND_WEEK}LOCATION:New room\r\n"),
+        );
+        if bundled {
+            inbox.read(GRACE, &ics("REQUEST", &[series, moved]));
+        } else {
+            inbox.read(GRACE, &ics("REQUEST", &[series]));
+            inbox.read(GRACE, &ics("REQUEST", &[moved]));
+        }
+        let week = second_week(&inbox.shown()).clone();
+        inbox
+            .engine
+            .execute(answer_at(
+                &week,
+                Occurrence,
+                InvitationResponse::Tentative,
+                None,
+            ))
+            .unwrap();
+        let reply = next_reply(&inbox);
+        assert_eq!(reply.sequence, 3);
+        assert_eq!(reply.recurrence_id.unwrap().seconds, FIRST + WEEK);
+        assert_eq!(reply.start.unwrap().seconds, FIRST + WEEK + 5 * HOUR);
+        assert_eq!(reply.end.unwrap().seconds, FIRST + WEEK + 5 * HOUR + 1800);
+        let after = second_week(&inbox.shown()).clone();
+        assert_eq!(after.location.as_deref(), Some("New room"));
+        assert_eq!(
+            (after.instance, after.start, after.message),
+            (week.instance, week.start, week.message)
+        );
+        assert_eq!(
+            inbox.standing(ADA),
+            [
+                ParticipationStatus::NeedsAction,
+                ParticipationStatus::Tentative,
+                ParticipationStatus::NeedsAction
+            ]
+        );
+    }
+}
+
+#[test]
+fn an_old_calendar_card_cannot_answer_a_rescheduled_or_cancelled_meeting() {
+    let inbox = Inbox::open();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]),
+    );
+    let old = second_week(&inbox.shown()).clone();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(1, 2, "20261223T14", SECOND_WEEK)]),
+    );
+    let moved = second_week(&inbox.shown()).clone();
+    let wrong_series = Series {
+        message: moved.message.unwrap(),
+    };
+    let refuse = |item, scope| {
+        let error = inbox
+            .engine
+            .execute(answer_at(item, scope, InvitationResponse::Accepted, None))
+            .unwrap_err();
+        assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
+        assert!(outbox(&inbox.engine).is_empty());
+        assert!(inbox.smtp.0.lock().unwrap().sends.is_empty());
+    };
+    refuse(&old, Occurrence);
+    refuse(&moved, wrong_series);
+    inbox.read(
+        GRACE,
+        &ics("CANCEL", &[event(2, 3, "20261223T14", SECOND_WEEK)]),
+    );
+    refuse(&moved, Occurrence);
+}
+
+#[test]
+fn a_detached_invitation_without_the_series_can_only_be_answered_for_itself() {
+    let inbox = Inbox::open();
+    inbox.read(
+        GRACE,
+        &ics("REQUEST", &[event(3, 2, "20261223T14", SECOND_WEEK)]),
+    );
+    let week = inbox.shown().first().unwrap().clone();
+    let scope = Series {
+        message: week.message.unwrap(),
+    };
+    assert!(
+        inbox
+            .engine
+            .execute(answer_at(&week, scope, InvitationResponse::Accepted, None))
+            .is_err()
+    );
+    inbox
+        .engine
+        .execute(answer_at(
+            &week,
+            Occurrence,
+            InvitationResponse::Accepted,
+            None,
+        ))
+        .unwrap();
+    let reply = next_reply(&inbox);
+    assert_eq!(reply.recurrence_id.unwrap().seconds, FIRST + WEEK);
+    assert_eq!(reply.start.unwrap().seconds, FIRST + WEEK + 5 * HOUR);
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::Accepted]);
+}
+
+#[test]
+fn a_calendar_reply_after_daylight_saving_uses_the_actual_occurrence_instant() {
+    let inbox = Inbox::open();
+    let invite = event(0, 1, "20261028T09", WEEKLY)
+        .replace(
+            "DTSTART:20261028T090000Z",
+            "DTSTART;TZID=America/New_York:20261028T090000",
+        )
+        .replace(
+            "DTEND:20261028T093000Z",
+            "DTEND;TZID=America/New_York:20261028T093000",
+        );
+    inbox.read(GRACE, &ics("REQUEST", &[invite]));
+    let Response::CalendarEvents(shown) = inbox
+        .engine
+        .query(Query::CalendarEvents {
+            from: FIRST - 12 * WEEK,
+            to: FIRST,
+            zone: Some("Asia/Tokyo".to_owned()),
+        })
+        .unwrap()
+    else {
+        panic!("not calendar events");
+    };
+    let week = second_week(&shown);
+    let start = "2026-11-04T14:00:00Z"
+        .parse::<jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    assert_eq!(week.start, start);
+    inbox
+        .engine
+        .execute(answer_at(
+            week,
+            Occurrence,
+            InvitationResponse::Tentative,
+            Some("Asia/Tokyo"),
+        ))
+        .unwrap();
+    let reply = next_reply(&inbox);
+    assert_eq!(reply.recurrence_id.unwrap().seconds, start);
+    assert_eq!(reply.start.unwrap().seconds, start);
+    assert_eq!(reply.end.unwrap().seconds, start + 1800);
+}
+
+#[test]
+fn answering_floating_and_all_day_meetings_keeps_their_calendar_dates() {
+    const ZONE: &str = "Asia/Tokyo";
+    for all_day in [false, true] {
+        let inbox = Inbox::open();
+        let times = if all_day {
+            "DTSTART;VALUE=DATE:20261216\r\nDTEND;VALUE=DATE:20261217"
+        } else {
+            "DTSTART:20261216T090000\r\nDTEND:20261216T093000"
+        };
+        let invite = event(0, 1, "20261216T09", WEEKLY)
+            .replace("DTSTART:20261216T090000Z\r\nDTEND:20261216T093000Z", times);
+        inbox.read(GRACE, &ics("REQUEST", &[invite]));
+        let Response::CalendarEvents(shown) = inbox
+            .engine
+            .query(Query::CalendarEvents {
+                from: FIRST - WEEK,
+                to: FIRST + 3 * WEEK,
+                zone: Some(ZONE.to_owned()),
+            })
+            .unwrap()
+        else {
+            panic!("not calendar events");
+        };
+        let meeting = second_week(&shown);
+        assert_eq!(meeting.start, FIRST + WEEK - 9 * HOUR);
+        inbox
+            .engine
+            .execute(answer_at(
+                meeting,
+                Occurrence,
+                InvitationResponse::Accepted,
+                Some(ZONE),
+            ))
+            .unwrap();
+        let reply = next_reply(&inbox);
+        let id = reply.recurrence_id.unwrap();
+        assert_eq!(id.all_day, all_day);
+        assert_eq!(id.zone, EventZone::Floating);
+        assert_eq!(
+            id.seconds,
+            if all_day {
+                FIRST + WEEK - 9 * HOUR
+            } else {
+                FIRST + WEEK
+            }
+        );
+        assert_eq!(reply.start.unwrap(), id);
+    }
+}

@@ -48,6 +48,17 @@ pub enum InvitationResponse {
     Declined,
 }
 
+/// How much of the invitation selected in a calendar an answer covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CalendarReplyScope {
+    /// The selected meeting, including one occurrence of a series.
+    Occurrence,
+    /// The series as a whole, leaving individual replies in place. The
+    /// originating message may differ from the selected occurrence's.
+    Series { message: MessageId },
+}
+
 /// Where an attendee stands (`PARTSTAT`, RFC 5545 section 3.2.12), for an
 /// event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
