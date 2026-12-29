@@ -245,6 +245,10 @@ fn clearing_one_accounts_cache_rechecks_usage_without_touching_another_mailbox()
         160
     );
     app.press("role:button[Account]").unwrap();
+    app.wait_for("role:menuitemradio[home@example.org]")
+        .unwrap();
+    app.wait_for("role:menuitemradio[work@example.org]")
+        .unwrap();
     app.press("role:menuitemradio[All accounts]").unwrap();
     app.wait_for("text:/All accounts · 160 B temporary/")
         .unwrap();
@@ -256,6 +260,126 @@ fn clearing_one_accounts_cache_rechecks_usage_without_touching_another_mailbox()
     app.answer_dialog(DialogAnswer::Press("Cancel".into()))
         .unwrap();
     assert_eq!(db.attachment_cache().unwrap().evictable, 160);
+}
+
+#[test]
+fn a_combined_cleanup_review_keeps_only_old_large_subscriptions_with_files() {
+    const EDIT: &str = "role:menuitemradio[Custom filters…]";
+    const FILTER: &str = "role:button[Filter messages]";
+    const APPLY: &str = "role:button[Apply filters]";
+    const SIZE: &str = "label:Minimum size (MB)";
+    const DAYS: &str = "label:Older than (days)";
+    const TARGET: &str = "id:organizer-rows >> text:Old issue";
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let owner = account(&mut db, "ada@example.org", false);
+    let inbox = mailbox(&mut db, owner, "INBOX", MailboxRole::Inbox);
+    let mut mail = vec![
+        message(1, "Old issue"),
+        message(2, "Recent issue"),
+        message(3, "No file"),
+        message(4, "Private mail"),
+        message(5, "Small issue"),
+        message(6, "Starred issue"),
+    ];
+    for m in &mut mail {
+        m.list_id = (m.uid != 4).then(|| "daily.example".into());
+        m.has_attachments = Some(m.uid != 3);
+        m.size = if m.uid == 5 { 100 } else { 10 * 1024 * 1024 };
+        m.flags.flagged = m.uid == 6;
+        if m.uid == 2 {
+            m.date = i64::try_from(MORNING).unwrap() - 3600;
+        }
+    }
+    let saved = db.insert_messages(inbox, mail).unwrap();
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Storage]").unwrap();
+    app.wait_for(TARGET).unwrap();
+    app.press("label:Select Old issue").unwrap();
+    app.press(FILTER).unwrap();
+    app.press(EDIT).unwrap();
+    app.wait_for(APPLY).unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for("text:/Enter a limit/").unwrap();
+    app.type_text(SIZE, "4096").unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for("text:/4095 MB/").unwrap();
+    app.clear(SIZE).unwrap();
+    app.type_text(SIZE, "10").unwrap();
+    app.type_text(DAYS, "90").unwrap();
+    app.press("role:switch[Only mail with attachments]")
+        .unwrap();
+    app.press("role:switch[Only subscription mail]").unwrap();
+    app.press(APPLY).unwrap();
+    app.wait_for_gone(APPLY, GONE).unwrap();
+    app.wait_for(TARGET).unwrap();
+    app.wait_for("text:/At least 10 MB · Older than 90 days/")
+        .unwrap();
+    for other in [
+        "Recent issue",
+        "No file",
+        "Private mail",
+        "Small issue",
+        "Starred issue",
+    ] {
+        assert!(
+            !app.screen()
+                .matches(&format!("id:organizer-rows >> text:{other}"))
+                .unwrap()
+        );
+    }
+    assert!(!app.screen().matches("1 selected on page").unwrap());
+    app.press(FILTER).unwrap();
+    app.press(EDIT).unwrap();
+    app.wait_for(APPLY).unwrap();
+    app.clear(SIZE).unwrap();
+    app.type_text(SIZE, "15").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(APPLY, GONE).unwrap();
+    app.wait_for(TARGET).unwrap();
+    app.wait_for("text:/At least 10 MB · Older than 90 days/")
+        .unwrap();
+    assert_eq!(
+        db.summaries(&saved.added.iter().map(|s| s.id).collect::<Vec<_>>())
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+#[test]
+fn a_phone_can_refine_a_storage_preset_and_go_back_without_changing_it() {
+    let dir = tempdir().unwrap();
+    seed_receipt(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Storage]").unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[At least 5 MB]").unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Custom filters…]").unwrap();
+    app.wait_for("role:button[Apply filters]").unwrap();
+    app.type_text("label:Older than (days)", "30").unwrap();
+    app.press("role:button[Apply filters]").unwrap();
+    app.wait_for("text:/At least 5 MB · Older than 30 days/")
+        .unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Custom filters…]").unwrap();
+    app.wait_for("role:button[Apply filters]").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("role:button[Apply filters]", GONE)
+        .unwrap();
+    app.wait_for("text:/At least 5 MB · Older than 30 days/")
+        .unwrap();
 }
 
 #[test]

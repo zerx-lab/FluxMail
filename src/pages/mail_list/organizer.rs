@@ -2,6 +2,7 @@
 //! reconcile selection by message id, never by a row's current position.
 
 mod actions;
+mod cleanup;
 mod export;
 mod model;
 mod receipts;
@@ -61,6 +62,7 @@ struct Center {
     page: Signal<Rc<OrganizerPage>>,
     chosen: Signal<HashSet<MessageId>>,
     scheduling: Signal<Option<Rc<Vec<OrganizerItem>>>>,
+    customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
     cache: Signal<Option<(Option<AccountId>, AttachmentCache)>>,
     feedback: Signal<HashMap<MessageId, (String, bool)>>,
@@ -99,6 +101,7 @@ impl Center {
             page: signal(Rc::new(OrganizerPage::default())),
             chosen: signal(HashSet::new()),
             scheduling: signal(None),
+            customizing: signal(false),
             task_undo: signal(Rc::new(Vec::new())),
             cache: signal(None),
             feedback: signal(HashMap::new()),
@@ -419,6 +422,9 @@ fn panel(state: Center) -> impl IntoElement {
                     },
                     move || {
                         ui::caption(move || {
+                            if let Filter::Custom(limits) = state.filter.get() {
+                                return limits.summary();
+                            }
                             let key = match state.filter.get() {
                                 Filter::Subscriptions(Some(
                                     fluxmail_proto::SubscriptionFilter::LaterMail,
@@ -546,6 +552,7 @@ fn panel(state: Center) -> impl IntoElement {
             },
         ))
         .child(schedule::dialog(state))
+        .child(cleanup::dialog(state))
         // A changed filter, account or page clears the rows synchronously.
         // A background refresh of the same page keeps its checkboxes and
         // actions usable. Cleanup and unsubscribe re-read before applying.
@@ -568,6 +575,15 @@ fn controls(state: Center) -> impl IntoElement {
             |id| state.store.folder_account_address(id),
         )
     };
+    let accounts = state.store.accounts();
+    let mut names = HashSet::new();
+    let duplicates: HashSet<_> = accounts
+        .iter()
+        .filter_map(|account| {
+            let name = account.label();
+            (!names.insert(name)).then(|| name.to_owned())
+        })
+        .collect();
     let account = ui::menu(
         ui::menu_button(ButtonSize::Sm, account_label, tr("mail.smart.account")),
         false,
@@ -580,9 +596,13 @@ fn controls(state: Center) -> impl IntoElement {
         )
         .disabled(state.busy),
     )
-    .children(state.store.accounts().into_iter().map(move |account| {
+    .children(accounts.into_iter().map(move |account| {
         let id = account.id;
-        let label = account.label().to_owned();
+        let label = if duplicates.contains(account.label()) {
+            account.address.to_string()
+        } else {
+            account.label().to_owned()
+        };
         ui::check_menu_item(
             move || label.clone(),
             move || state.account.get() == Some(id),
@@ -607,8 +627,18 @@ fn controls(state: Center) -> impl IntoElement {
             .children(section.filters().into_iter().map(move |filter| {
                 ui::check_menu_item(
                     tr(filter.label()),
-                    move || state.filter.get() == filter,
                     move || {
+                        state.filter.get() == filter
+                            || matches!(
+                                (state.filter.get(), filter),
+                                (Filter::Custom(_), Filter::Custom(_))
+                            )
+                    },
+                    move || {
+                        if matches!(filter, Filter::Custom(_)) {
+                            state.customizing.set(true);
+                            return;
+                        }
                         batch(|| {
                             state.filter.set(filter);
                             state.search();

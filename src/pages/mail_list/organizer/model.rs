@@ -47,6 +47,7 @@ impl Section {
                 Filter::Old,
                 Filter::Files,
                 Filter::Lists,
+                Filter::Custom(super::cleanup::Limits::default()),
             ],
             Self::Expenses => vec![
                 Filter::Receipts,
@@ -94,6 +95,7 @@ pub(super) enum Filter {
     Old,
     Files,
     Lists,
+    Custom(super::cleanup::Limits),
     Subscriptions(Option<SubscriptionFilter>),
     Receipts,
     Review,
@@ -121,6 +123,7 @@ impl Filter {
             Self::Old => "organizer.old",
             Self::Files => "mail.smart.attachments",
             Self::Lists => "organizer.subscriptions",
+            Self::Custom(_) => "organizer.cleanup.menu",
             Self::Subscriptions(None) => "organizer.lists.all",
             Self::Subscriptions(Some(SubscriptionFilter::Unread)) => "organizer.lists.unread",
             Self::Subscriptions(Some(SubscriptionFilter::Checkable)) => "organizer.lists.checkable",
@@ -164,6 +167,7 @@ impl Filter {
             }
             Self::Files => OrganizerView::Cleanup(CleanupFilter::WithFiles),
             Self::Lists => OrganizerView::Cleanup(CleanupFilter::Subscriptions),
+            Self::Custom(limits) => OrganizerView::Cleanup(limits.filter(now)),
             Self::Subscriptions(None) => OrganizerView::Subscriptions,
             Self::Subscriptions(Some(filter)) => OrganizerView::FilteredSubscriptions(filter),
             Self::Receipts => OrganizerView::Expenses(ExpenseFilter::All),
