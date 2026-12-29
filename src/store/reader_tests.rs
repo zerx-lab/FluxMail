@@ -82,6 +82,8 @@ struct Script {
     hold_keys: bool,
     /// Unlocking and reporting are not done until the release.
     hold_commands: bool,
+    /// Another client changed the meeting before the next reply or retry.
+    reply_conflict: bool,
     /// The first question for the keys fails.
     refuse_keys: RefCell<bool>,
     /// The first check of the sender fails, and the next one is not done
@@ -207,6 +209,13 @@ impl Backend for ScriptedBackend {
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
         match command {
+            Command::RetryOutgoing { .. }
+            | Command::RespondToInvitation {
+                response: fluxmail_proto::InvitationResponse::Declined,
+                ..
+            } if self.script.reply_conflict => {
+                Box::pin(async { Err(Failure::new(FailureKind::Conflict, "meeting changed")) })
+            }
             Command::UnlockKey { .. } => {
                 let released = self.released(self.script.hold_commands);
                 let keys_changed = Rc::clone(&self.keys_changed);
@@ -451,6 +460,34 @@ fn open(app: &mut Headless, id: MessageId, text: &str) {
 
 fn release(app: &mut Headless) {
     app.send_host_event("release", json!(null)).unwrap();
+}
+
+#[test]
+fn retrying_or_changing_a_reply_explains_a_meeting_conflict() {
+    const CHANGED: &str = "The invitation or reply has changed, or the reply is being sent. Check the latest invitation and the outbox.";
+    const ADDRESS: &str = "That address is already added.";
+    const DISMISS: &str = "role:button[Dismiss notification]";
+    let (dir, mut app) = start(SENDER, &json!({"meeting": true, "reply_conflict": true}));
+    dismiss_sync_notice(&mut app);
+    app.wait_for("role:button[Accept]").unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("Reply failed · Accept").unwrap();
+    app.wait_for("Send failed").unwrap();
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone("Send failed", GONE).unwrap();
+
+    app.press("role:button[Try again]").unwrap();
+    app.wait_for("Couldn’t update the outbox").unwrap();
+    app.wait_for(CHANGED).unwrap();
+    assert!(!app.shows(ADDRESS));
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone(CHANGED, GONE).unwrap();
+
+    app.press("role:button[Decline]").unwrap();
+    app.wait_for(CHANGED).unwrap();
+    assert!(!app.shows(ADDRESS));
+    assert!(app.shows("Reply failed · Accept"));
+    assert_eq!(storage(dir.path()).outbox(None).unwrap().len(), 1);
 }
 
 #[test]
