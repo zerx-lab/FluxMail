@@ -73,7 +73,13 @@ impl Files for NativeFiles {
     }
 
     fn create(&self, path: &str) -> Result<Box<dyn FileWriter>, FileError> {
-        let file = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
             .write(true)
             .create_new(true)
             .open(path)

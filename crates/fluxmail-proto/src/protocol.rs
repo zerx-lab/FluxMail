@@ -658,6 +658,15 @@ pub enum Query {
         format: crate::ArchiveFormat,
         path: String,
     },
+    /// Streams a folder, account or explicit selection through the host's
+    /// file writer. The caller supplies a new staging path and decides
+    /// whether to keep the result after inspecting the report.
+    ExportArchive {
+        scope: crate::ArchiveScope,
+        format: crate::ArchiveFormat,
+        source: crate::ArchiveSource,
+        path: String,
+    },
     /// A backup of the engine's settings as one JSON file with a format
     /// version: the accounts with their server settings (never a password
     /// or token), identities, rules and automatic replies, the proxy and
@@ -809,6 +818,7 @@ pub enum Response {
     RetentionPreview { count: u32, more: bool },
     ExportMailbox(crate::ExportReport),
     ExportAccount(crate::ExportReport),
+    ExportArchive(crate::ExportReport),
     ExportBackup(crate::BackupExport),
     NewMailSettings(crate::NewMailSettings),
     SenderGroups(Vec<crate::SenderGroup>),
@@ -5297,6 +5307,22 @@ mod tests {
             format: ArchiveFormat::Mbox,
             path: "/tmp/ada".to_owned(),
         });
+        for scope in [
+            crate::ArchiveScope::Account(account),
+            crate::ArchiveScope::Mailbox {
+                mailbox,
+                filter: crate::ArchiveFilter::Unread,
+            },
+            crate::ArchiveScope::Messages(vec![MessageId::new(8), MessageId::new(2)]),
+        ] {
+            round_trip(&Query::ExportArchive {
+                scope,
+                format: ArchiveFormat::Mbox,
+                source: crate::ArchiveSource::LocalOnly,
+                path: "/tmp/ada.mbox".to_owned(),
+            });
+        }
+        round_trip(&Response::ExportArchive(ExportReport::default()));
         round_trip(&Query::ExportBackup {
             secret_key_passphrase: Some("correct horse".to_owned()),
         });

@@ -1,8 +1,8 @@
 //! Exporting a folder or an account to files, and importing a Maildir.
 //!
 //! The engine writes through the host's [`Files`](crate::Files), one message
-//! at a time: a message is read (fetched from its server first when its text
-//! is not stored, as [`Query::MessageSource`](fluxmail_proto::Query) does),
+//! at a time: a message is read (unless exporting local originals only,
+//! missing originals are fetched as [`Query::MessageSource`](fluxmail_proto::Query) does),
 //! framed, and written, so that a folder larger than memory exports. An mbox
 //! file is written in pieces of about [`EXPORT_CHUNK`] bytes, a Maildir
 //! message in one piece into `tmp` and then moved to `cur` or `new`, as
@@ -17,8 +17,9 @@ mod tests;
 use std::collections::HashSet;
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, ExportReport, MailboxId, MailboxRole, MessageId, MessageSummary,
-    SearchCriteria, SearchScope,
+    AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, ExportReport,
+    MAX_ARCHIVE_SELECTION, MailboxId, MailboxRole, MessageId, MessageSummary, SearchCriteria,
+    SearchScope,
 };
 
 use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
@@ -37,6 +38,13 @@ const LISTING_PAGE: u32 = 1000;
 /// How many bytes of an mbox file are gathered before they are written.
 pub(super) const EXPORT_CHUNK: usize = 1024 * 1024;
 
+/// A snapshot of ids, never of the bodies. A selection can span folders.
+struct ArchiveMessages {
+    ids: Vec<MessageId>,
+    mailbox: Option<MailboxId>,
+    source: ArchiveSource,
+}
+
 impl Engine {
     /// Writes the messages of one folder to `path`: an mbox file, or a
     /// Maildir directory.
@@ -46,18 +54,52 @@ impl Engine {
         format: ArchiveFormat,
         path: &str,
     ) -> Result<ExportReport, Error> {
-        let stored = self
-            .shared
-            .lock()?
-            .mailbox(mailbox)?
-            .ok_or(Error::MailboxNotFound(mailbox))?;
-        if !stored.mailbox.selectable {
-            return Err(Error::MailboxUnusable(mailbox));
-        }
+        self.export_archive(
+            ArchiveScope::Mailbox {
+                mailbox,
+                filter: ArchiveFilter::All,
+            },
+            format,
+            ArchiveSource::FetchMissing,
+            path,
+        )
+    }
+
+    pub(in crate::engine) fn export_archive(
+        &self,
+        scope: ArchiveScope,
+        format: ArchiveFormat,
+        source: ArchiveSource,
+        path: &str,
+    ) -> Result<ExportReport, Error> {
         let mut report = ExportReport::default();
+        let messages = match scope {
+            ArchiveScope::Account(account) => {
+                return self.export_account_from(account, format, source, path);
+            }
+            ArchiveScope::Mailbox { mailbox, filter } => {
+                self.message_ids(mailbox, filter, source)?
+            }
+            ArchiveScope::Messages(mut ids) => {
+                if format != ArchiveFormat::Mbox
+                    || !(1..=MAX_ARCHIVE_SELECTION).contains(&ids.len())
+                {
+                    return Err(Error::InvalidTransfer(
+                        "expected a nonempty, bounded mbox selection".to_owned(),
+                    ));
+                }
+                let mut seen = HashSet::new();
+                ids.retain(|id| seen.insert(*id));
+                ArchiveMessages {
+                    ids,
+                    mailbox: None,
+                    source,
+                }
+            }
+        };
         match format {
-            ArchiveFormat::Mbox => self.export_mbox(&stored, path, &mut report)?,
-            ArchiveFormat::Maildir => self.export_maildir(&stored, path, true, &mut report)?,
+            ArchiveFormat::Mbox => self.export_mbox(&messages, path, &mut report)?,
+            ArchiveFormat::Maildir => self.export_maildir(&messages, path, true, &mut report)?,
         }
         Ok(report)
     }
@@ -68,6 +110,16 @@ impl Engine {
         &self,
         account: AccountId,
         format: ArchiveFormat,
+        path: &str,
+    ) -> Result<ExportReport, Error> {
+        self.export_account_from(account, format, ArchiveSource::FetchMissing, path)
+    }
+
+    fn export_account_from(
+        &self,
+        account: AccountId,
+        format: ArchiveFormat,
+        source: ArchiveSource,
         path: &str,
     ) -> Result<ExportReport, Error> {
         let folders: Vec<StoredMailbox> = {
@@ -88,7 +140,9 @@ impl Engine {
             ArchiveFormat::Mbox => {
                 for stored in &folders {
                     let file = files.join(path, &maildir::mbox_file(&stored.mailbox.path));
-                    self.export_mbox(stored, &file, &mut report)?;
+                    let messages =
+                        self.message_ids(stored.mailbox.id, ArchiveFilter::All, source)?;
+                    self.export_mbox(&messages, &file, &mut report)?;
                 }
             }
             ArchiveFormat::Maildir => {
@@ -104,8 +158,10 @@ impl Engine {
                     .map(|stored| stored.mailbox.path.as_slice())
                     .collect();
                 for stored in &folders {
+                    let messages =
+                        self.message_ids(stored.mailbox.id, ArchiveFilter::All, source)?;
                     if inbox.is_some_and(|inbox| inbox.mailbox.id == stored.mailbox.id) {
-                        self.export_maildir(stored, path, false, &mut report)?;
+                        self.export_maildir(&messages, path, false, &mut report)?;
                         continue;
                     }
                     // A folder below the inbox is named without it, unless
@@ -117,7 +173,7 @@ impl Engine {
                         .filter(|rest| !rest.is_empty() && !paths.contains(rest))
                         .unwrap_or(&stored.mailbox.path);
                     let dir = files.join(path, &maildir::folder_dir(relative));
-                    self.export_maildir(stored, &dir, true, &mut report)?;
+                    self.export_maildir(&messages, &dir, true, &mut report)?;
                     files.create(&files.join(&dir, FOLDER_MARKER))?.finish()?;
                 }
             }
@@ -125,30 +181,54 @@ impl Engine {
         Ok(report)
     }
 
-    /// Hands `visit` every message the folder holds now with its text,
-    /// newest first, a page of summaries at a time. A message deleted
+    /// Hands `visit` every message in order, one page of summaries at a time.
+    /// A message deleted or moved out of its folder
     /// meanwhile is counted as skipped, and one whose text cannot be had now
     /// (its server refuses it, or a move has yet to place it) as unreadable.
     fn each_message(
         &self,
-        mailbox: MailboxId,
+        messages: &ArchiveMessages,
         report: &mut ExportReport,
         mut visit: impl FnMut(&MessageSummary, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        for ids in self.message_ids(mailbox)?.chunks(EXPORT_PAGE) {
+        for ids in messages.ids.chunks(EXPORT_PAGE) {
             let page = self.shared.lock()?.summaries(ids)?;
             let gone = ids.len().saturating_sub(page.len());
             report.skipped = report
                 .skipped
                 .saturating_add(u32::try_from(gone).unwrap_or(u32::MAX));
             for summary in &page {
-                match self.message_source(summary.id) {
-                    Ok(source) => {
-                        visit(summary, &source.raw.0)?;
+                if messages
+                    .mailbox
+                    .is_some_and(|mailbox| mailbox != summary.mailbox)
+                {
+                    report.skipped = report.skipped.saturating_add(1);
+                    continue;
+                }
+                let raw = match messages.source {
+                    ArchiveSource::FetchMissing => {
+                        self.message_source(summary.id).map(|s| Some(s.raw.0))
+                    }
+                    ArchiveSource::LocalOnly => {
+                        let storage = self.shared.lock()?;
+                        match storage.message_body(summary.id)? {
+                            None if storage.message_location(summary.id)?.is_none() => {
+                                Err(Error::MessageNotFound(summary.id))
+                            }
+                            held => Ok(held),
+                        }
+                    }
+                };
+                match raw {
+                    Ok(Some(raw)) => {
+                        visit(summary, &raw)?;
                         report.messages = report.messages.saturating_add(1);
                         report.bytes = report
                             .bytes
-                            .saturating_add(u64::try_from(source.raw.0.len()).unwrap_or(u64::MAX));
+                            .saturating_add(u64::try_from(raw.len()).unwrap_or(u64::MAX));
+                    }
+                    Ok(None) => {
+                        report.unreadable = report.unreadable.saturating_add(1);
                     }
                     Err(Error::MessageNotFound(_) | Error::MessageGone(_)) => {
                         report.skipped = report.skipped.saturating_add(1);
@@ -167,20 +247,39 @@ impl Engine {
     /// The ids of the folder's messages, newest first, those its list hides
     /// (snoozed, set aside, held or blocked senders) included. They are
     /// listed under one lock, so nothing changes between two pages.
-    fn message_ids(&self, mailbox: MailboxId) -> Result<Vec<MessageId>, Error> {
+    fn message_ids(
+        &self,
+        mailbox: MailboxId,
+        filter: ArchiveFilter,
+        source: ArchiveSource,
+    ) -> Result<ArchiveMessages, Error> {
         let storage = self.shared.lock()?;
-        let everything = SearchCriteria::default();
+        let stored = storage
+            .mailbox(mailbox)?
+            .ok_or(Error::MailboxNotFound(mailbox))?;
+        if !stored.mailbox.selectable {
+            return Err(Error::MailboxUnusable(mailbox));
+        }
+        let criteria = SearchCriteria {
+            unread: (filter == ArchiveFilter::Unread).then_some(true),
+            flagged: (filter == ArchiveFilter::Starred).then_some(true),
+            ..SearchCriteria::default()
+        };
         let mut ids = Vec::new();
         let mut after = None;
         loop {
             let page = storage.search(
                 SearchScope::Mailbox(mailbox),
-                &everything,
+                &criteria,
                 after,
                 LISTING_PAGE,
             )?;
             let Some(last) = page.last() else {
-                return Ok(ids);
+                return Ok(ArchiveMessages {
+                    ids,
+                    mailbox: Some(mailbox),
+                    source,
+                });
             };
             after = Some((last.date, last.id));
             ids.extend(page.iter().map(|summary| summary.id));
@@ -190,13 +289,13 @@ impl Engine {
     /// One mbox file at `path`. Dropped half written, the file goes.
     fn export_mbox(
         &self,
-        stored: &StoredMailbox,
+        messages: &ArchiveMessages,
         path: &str,
         report: &mut ExportReport,
     ) -> Result<(), Error> {
         let mut writer = self.shared.files.create(path)?;
         let mut buffer = Vec::new();
-        self.each_message(stored.mailbox.id, report, |summary, raw| {
+        self.each_message(messages, report, |summary, raw| {
             let sender = summary.from.as_ref().map(|from| from.address.as_str());
             mbox::write(&mut buffer, sender, summary.date, summary.flags, raw);
             if buffer.len() >= EXPORT_CHUNK {
@@ -217,7 +316,7 @@ impl Engine {
     /// and `tmp` are not made yet.
     fn export_maildir(
         &self,
-        stored: &StoredMailbox,
+        messages: &ArchiveMessages,
         path: &str,
         make_dirs: bool,
         report: &mut ExportReport,
@@ -230,7 +329,7 @@ impl Engine {
             }
         }
         let tmp = files.join(path, TMP);
-        self.each_message(stored.mailbox.id, report, |summary, raw| {
+        self.each_message(messages, report, |summary, raw| {
             let (directory, name) = maildir::file_name(summary.date, summary.id, summary.flags);
             let staged = files.join(&tmp, &name);
             let mut writer = files.create(&staged)?;

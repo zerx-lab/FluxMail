@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId};
+use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId, MessageId};
 
 /// The way a folder or an account is laid out as files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -26,6 +26,44 @@ pub enum ArchiveFormat {
     Maildir,
 }
 
+/// Maximum number of explicitly selected ids in a single export request.
+/// Folder and account exports have no such limit.
+pub const MAX_ARCHIVE_SELECTION: usize = 10_000;
+
+/// Which messages a folder export takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveFilter {
+    All,
+    Unread,
+    Starred,
+}
+
+/// What an archive reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ArchiveScope {
+    Account(AccountId),
+    Mailbox {
+        mailbox: MailboxId,
+        filter: ArchiveFilter,
+    },
+    /// One mbox in the requested order. Repeated ids are ignored. Folders,
+    /// threads and other copies of the same mail are never added implicitly.
+    /// Accepts one to [`MAX_ARCHIVE_SELECTION`] ids across accounts.
+    Messages(Vec<MessageId>),
+}
+
+/// How to handle original messages that are missing from the local cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveSource {
+    FetchMissing,
+    /// Never contact a server. Missing originals count as
+    /// [`ExportReport::unreadable`].
+    LocalOnly,
+}
+
 /// What an export wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportReport {
@@ -36,8 +74,8 @@ pub struct ExportReport {
     /// Messages left out because they were deleted, here or on their server,
     /// while the export ran.
     pub skipped: u32,
-    /// Messages left out because their text could not be had: the server
-    /// refused it, or a move of the message has yet to reach the server.
+    /// Messages left out because their original was unavailable locally in
+    /// offline mode, the server refused it or a move had not reached it.
     #[serde(default)]
     pub unreadable: u32,
     /// Bytes of message text written (without the framing the format adds).

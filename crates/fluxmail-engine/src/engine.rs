@@ -458,6 +458,14 @@ impl Engine {
             } => self
                 .export_account(account, format, &path)
                 .map(Response::ExportAccount),
+            Query::ExportArchive {
+                scope,
+                format,
+                source,
+                path,
+            } => self
+                .export_archive(scope, format, source, &path)
+                .map(Response::ExportArchive),
             Query::ExportBackup {
                 secret_key_passphrase,
             } => self

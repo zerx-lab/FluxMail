@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    ArchiveFormat, Auth, Command, Event, ExportReport, ImportReport, MailboxRole, MessageFlags,
-    MessageFormat, MessageId, Pop3Retention, Pop3Settings, Query, Response, Screening,
-    ServerSettings,
+    ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Command, Event, ExportReport,
+    ImportReport, MAX_ARCHIVE_SELECTION, MailboxRole, MessageFlags, MessageFormat, MessageId,
+    Pop3Retention, Pop3Settings, Query, Response, Screening, ServerSettings,
 };
 
 use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread, import, pending_kinds};
@@ -392,9 +392,122 @@ fn big(subject: &str) -> Vec<u8> {
 
 fn report(response: Response) -> ExportReport {
     match response {
-        Response::ExportMailbox(report) | Response::ExportAccount(report) => report,
+        Response::ExportMailbox(report)
+        | Response::ExportAccount(report)
+        | Response::ExportArchive(report) => report,
         response => panic!("unexpected response: {response:?}"),
     }
+}
+
+#[test]
+fn local_only_exports_skip_missing_originals_without_fetching_them() {
+    let fx = server();
+    fx.server.deliver_raw("INBOX", PLAIN, unseen());
+    fx.server
+        .deliver_raw("INBOX", QUOTING, everything_but_unread());
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let plain = rig.id_of(inbox, "Plain");
+    rig.fx
+        .storage
+        .clone()
+        .set_message_body(plain, PLAIN.to_vec(), String::new())
+        .unwrap();
+    rig.fx.files.put("out/.keep", b"");
+    rig.fx.server.clear_calls();
+
+    let export = |scope, format, path: &str| {
+        report(
+            rig.engine
+                .query(Query::ExportArchive {
+                    scope,
+                    format,
+                    source: ArchiveSource::LocalOnly,
+                    path: path.to_owned(),
+                })
+                .unwrap(),
+        )
+    };
+    let all = export(
+        ArchiveScope::Account(rig.account),
+        ArchiveFormat::Maildir,
+        "out/tree",
+    );
+    assert_eq!((all.messages, all.skipped, all.unreadable), (1, 0, 1));
+    let files = rig.fx.files.paths();
+    let path = files
+        .iter()
+        .find(|name| name.starts_with("out/tree/new/"))
+        .unwrap();
+    assert_eq!(rig.fx.files.file(path).unwrap(), PLAIN);
+
+    let limited = |filter, path| {
+        export(
+            ArchiveScope::Mailbox {
+                mailbox: inbox,
+                filter,
+            },
+            ArchiveFormat::Mbox,
+            path,
+        )
+    };
+    let unread = limited(ArchiveFilter::Unread, "out/unread");
+    assert_eq!((unread.messages, unread.unreadable), (1, 0));
+    let starred = limited(ArchiveFilter::Starred, "out/starred");
+    assert_eq!((starred.messages, starred.unreadable), (0, 1));
+    assert_eq!(rig.fx.server.raw_fetches(), 0);
+}
+
+#[test]
+fn exporting_selected_ids_across_accounts_is_ordered_bounded_and_exact() {
+    let fx = Fixture::new();
+    let mut storage = fx.storage.clone();
+    let mut add = |address, subject: &str, cached: bool| {
+        let account = fx.account(address).id;
+        let mailbox = storage
+            .create_local_mailbox(account, vec!["Kept".to_owned()], MailboxRole::Archive)
+            .unwrap()
+            .mailbox
+            .id;
+        let messages = [subject, "Unselected"].map(|name| crate::NewMessage {
+            subject: name.to_owned(),
+            raw: cached.then(|| with_id(name, name).into_bytes()),
+            ..Default::default()
+        });
+        storage
+            .insert_messages(mailbox, messages.into())
+            .unwrap()
+            .added
+            .into_iter()
+            .find(|message| message.subject == subject)
+            .unwrap()
+            .id
+    };
+    let first = add("ada@example.com", "First", true);
+    let second = add("bob@example.com", "Second", true);
+    let missing = add("cora@example.com", "Missing", false);
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    fx.files.put("out/.keep", b"");
+    let export = |ids, format| {
+        engine.query(Query::ExportArchive {
+            scope: ArchiveScope::Messages(ids),
+            format,
+            source: ArchiveSource::LocalOnly,
+            path: "out/selection".to_owned(),
+        })
+    };
+    assert!(export(vec![], ArchiveFormat::Mbox).is_err());
+    assert!(export(vec![first; MAX_ARCHIVE_SELECTION + 1], ArchiveFormat::Mbox).is_err());
+    assert!(export(vec![first], ArchiveFormat::Maildir).is_err());
+    assert_eq!(fx.files.paths(), ["out/.keep"]);
+
+    let ids = vec![second, MessageId::new(9999), second, missing, first];
+    let done = report(export(ids, ArchiveFormat::Mbox).unwrap());
+    assert_eq!((done.messages, done.skipped, done.unreadable), (2, 1, 1));
+    let file = String::from_utf8(fx.files.file("out/selection").unwrap()).unwrap();
+    assert_eq!(file.matches("Subject: Second").count(), 1);
+    assert!(file.find("Subject: Second").unwrap() < file.find("Subject: First").unwrap());
+    assert!(!file.contains("Unselected"));
 }
 
 #[test]
