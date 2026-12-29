@@ -69,6 +69,59 @@ fn undo_restores_the_imported_series_once_with_its_uid_and_organizer() {
 }
 
 #[test]
+fn undo_keeps_announced_reminders_without_muting_another_meeting_or_later_alarms() {
+    let (mut fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let now = fx.clock.now();
+    let mut meeting = imported(&engine, calendar, "Weekly");
+    meeting.start = at(now + 600);
+    meeting.end = at(now + 2400);
+    meeting.recurrence = None;
+    meeting.overrides.clear();
+    meeting.reminders = vec![
+        EventReminder { minutes_before: 10 },
+        EventReminder { minutes_before: 5 },
+    ];
+    fx.storage.update_calendar_event(&meeting).unwrap();
+    let events = engine.subscribe();
+    let reminders = || {
+        let mut storage = engine.shared.lock().unwrap();
+        check_reminders(&engine.shared, &mut storage).unwrap();
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|notice| match notice {
+                Event::CalendarReminder {
+                    event,
+                    minutes_before,
+                    ..
+                } => Some((event, minutes_before)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reminders(), [(meeting.id, 10)]);
+    let undo = delete(&engine, &meeting);
+    assert!(engine.shared.calendar_reminders.lock().unwrap().is_empty());
+    let other = fx
+        .storage
+        .insert_calendar_event(&CalendarEvent {
+            uid: "other@example.org".to_owned(),
+            reminders: vec![EventReminder { minutes_before: 10 }],
+            ..meeting.clone()
+        })
+        .unwrap();
+    assert_eq!(reminders(), [(other.id, 10)]);
+
+    engine.execute(undo).unwrap();
+    let restored = find(&engine, calendar);
+    assert!(reminders().is_empty());
+    // A restarted process relies entirely on the stored history.
+    engine.shared.calendar_reminders.lock().unwrap().clear();
+    assert!(reminders().is_empty());
+    fx.clock.set(now + 300);
+    assert_eq!(reminders(), [(restored.id, 5)]);
+}
+
+#[test]
 fn undo_never_replaces_a_newer_copy_or_resurrects_a_removed_calendar() {
     let (mut fx, engine) = engine();
     let calendar = local_calendar(&engine);

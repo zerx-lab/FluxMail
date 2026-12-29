@@ -1982,13 +1982,15 @@ impl Storage for SqliteStorage {
             .run(move |db| calendar::import_events(db, &events))
     }
 
-    fn insert_calendar_event(
+    fn insert_calendar_event_with_reminders(
         &mut self,
         event: &CalendarEvent,
+        fires: &[fluxmail_engine::CalendarReminderFire],
     ) -> Result<CalendarEvent, StorageError> {
         let event = event.clone();
+        let fires = fires.to_vec();
         self.worker
-            .run(move |db| calendar::insert_calendar_event(db, &event))
+            .run(move |db| calendar::insert_calendar_event(db, &event, &fires))
     }
 
     fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError> {
@@ -1997,7 +1999,10 @@ impl Storage for SqliteStorage {
             .run(move |db| calendar::update_calendar_event(db, &event))
     }
 
-    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError> {
+    fn delete_calendar_event_with_reminders(
+        &mut self,
+        id: CalendarEventId,
+    ) -> Result<Option<Vec<fluxmail_engine::CalendarReminderFire>>, StorageError> {
         self.worker
             .run(move |db| calendar::delete_calendar_event(db, id))
     }

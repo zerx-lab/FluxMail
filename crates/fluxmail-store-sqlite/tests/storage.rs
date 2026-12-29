@@ -12355,6 +12355,46 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
             .calendar_reminder_fired(inserted.id, 1_000, 10)
             .unwrap()
     );
+    // SQLite can assign the deleted row id to a new meeting at the same
+    // time. Undo must attach the old history only to the restored meeting.
+    let start = far.start.seconds;
+    storage
+        .record_calendar_reminder(far.id, start, 10, start - 600)
+        .unwrap();
+    let fires = storage
+        .delete_calendar_event_with_reminders(far.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fires,
+        [fluxmail_engine::CalendarReminderFire {
+            occurrence: start,
+            minutes_before: 10,
+            fired_at: start - 600,
+        }]
+    );
+    let other = storage
+        .insert_calendar_event(&CalendarEvent {
+            uid: "other@example.org".to_owned(),
+            ..far.clone()
+        })
+        .unwrap();
+    assert_eq!(other.id, far.id);
+    let restored = storage
+        .insert_calendar_event_with_reminders(&far, &fires)
+        .unwrap();
+    assert_ne!(restored.id, other.id);
+    assert!(
+        !storage
+            .calendar_reminder_fired(other.id, start, 10)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .calendar_reminder_fired(restored.id, start, 10)
+            .unwrap()
+    );
+
     assert!(storage.delete_calendar_event(inserted.id).unwrap());
     assert!(storage.calendar_event(inserted.id).unwrap().is_none());
     assert!(
@@ -12367,4 +12407,10 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
     // Removing the calendar removes its events.
     assert!(storage.delete_calendar(calendar.id).unwrap());
     assert!(storage.calendar_event(far.id).unwrap().is_none());
+    assert!(storage.calendar_event(restored.id).unwrap().is_none());
+    assert!(
+        !storage
+            .calendar_reminder_fired(restored.id, start, 10)
+            .unwrap()
+    );
 }

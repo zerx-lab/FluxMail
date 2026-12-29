@@ -1757,13 +1757,31 @@ pub trait Storage: Send {
     fn insert_calendar_event(
         &mut self,
         event: &CalendarEvent,
+    ) -> Result<CalendarEvent, StorageError> {
+        self.insert_calendar_event_with_reminders(event, &[])
+    }
+
+    /// Restores an event and its announced reminders atomically under its new id.
+    fn insert_calendar_event_with_reminders(
+        &mut self,
+        event: &CalendarEvent,
+        fires: &[CalendarReminderFire],
     ) -> Result<CalendarEvent, StorageError>;
 
     /// Replaces the event with the same id; `Ok(false)` when there is none.
     fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError>;
 
     /// Removes the event. `Ok(false)` when there is none.
-    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError>;
+    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError> {
+        Ok(self.delete_calendar_event_with_reminders(id)?.is_some())
+    }
+
+    /// Removes an event and returns the reminders announced for it, or
+    /// None if the event was already gone.
+    fn delete_calendar_event_with_reminders(
+        &mut self,
+        id: CalendarEventId,
+    ) -> Result<Option<Vec<CalendarReminderFire>>, StorageError>;
 
     /// Whether the reminder of an occurrence has already been announced,
     /// also before a restart.
@@ -1999,6 +2017,14 @@ pub struct SenderLogoRecord {
     /// When a message of the domain was last checked, seconds since the
     /// Unix epoch.
     pub checked_at: i64,
+}
+
+/// A reminder already announced for an event. Its storage id can change on undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarReminderFire {
+    pub occurrence: i64,
+    pub minutes_before: u32,
+    pub fired_at: i64,
 }
 
 /// What an account remembers of one calendar event, or one instance of a

@@ -1,6 +1,6 @@
 //! Calendars and their events in SQLite.
 
-use fluxmail_engine::StorageError;
+use fluxmail_engine::{CalendarReminderFire, StorageError};
 use fluxmail_proto::{
     AccountId, Calendar, CalendarEvent, CalendarEventId, CalendarId, CalendarKind, EventStatus,
     EventTime, KeywordHue, MessageId,
@@ -292,6 +292,7 @@ pub(crate) fn import_events(
 pub(crate) fn insert_calendar_event(
     db: &DatabaseConnection,
     event: &CalendarEvent,
+    fires: &[CalendarReminderFire],
 ) -> Result<CalendarEvent, StorageError> {
     let values = event_values(event)?;
     write(db, |txn| {
@@ -303,6 +304,9 @@ pub(crate) fn insert_calendar_event(
             .ok_or_else(|| StorageError::backend(std::io::Error::other("no event id")))?;
         let mut stored = event.clone();
         stored.id = CalendarEventId::new(column(row, "id")?);
+        for fire in fires {
+            insert_fire(txn, stored.id, *fire)?;
+        }
         Ok(stored)
     })
 }
@@ -329,21 +333,32 @@ pub(crate) fn update_calendar_event(
 pub(crate) fn delete_calendar_event(
     db: &DatabaseConnection,
     id: CalendarEventId,
-) -> Result<bool, StorageError> {
+) -> Result<Option<Vec<CalendarReminderFire>>, StorageError> {
     write(db, |txn| {
         let changed = exec(
             txn,
             "DELETE FROM calendar_events WHERE id = ?",
             vec![id.get().into()],
         )?;
-        if changed > 0 {
-            exec(
-                txn,
-                "DELETE FROM calendar_reminder_fires WHERE event_id = ?",
-                vec![id.get().into()],
-            )?;
+        if changed == 0 {
+            return Ok(None);
         }
-        Ok(changed > 0)
+        let rows = query(
+            txn,
+            "DELETE FROM calendar_reminder_fires WHERE event_id = ? \
+             RETURNING occurrence, minutes_before, fired_at",
+            vec![id.get().into()],
+        )?;
+        let mut fires = Vec::with_capacity(rows.len());
+        for row in &rows {
+            fires.push(CalendarReminderFire {
+                occurrence: column(row, "occurrence")?,
+                minutes_before: u32::try_from(column::<i64>(row, "minutes_before")?)
+                    .map_err(StorageError::backend)?,
+                fired_at: column(row, "fired_at")?,
+            });
+        }
+        Ok(Some(fires))
     })
 }
 
@@ -362,6 +377,25 @@ pub(crate) fn calendar_reminder_fired(
     Ok(!rows.is_empty())
 }
 
+fn insert_fire(
+    db: &impl ConnectionTrait,
+    event: CalendarEventId,
+    fire: CalendarReminderFire,
+) -> Result<(), StorageError> {
+    exec(
+        db,
+        "INSERT OR IGNORE INTO calendar_reminder_fires \
+         (event_id, occurrence, minutes_before, fired_at) VALUES (?, ?, ?, ?)",
+        vec![
+            event.get().into(),
+            fire.occurrence.into(),
+            fire.minutes_before.into(),
+            fire.fired_at.into(),
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn record_calendar_reminder(
     db: &DatabaseConnection,
     event: CalendarEventId,
@@ -370,16 +404,14 @@ pub(crate) fn record_calendar_reminder(
     fired_at: i64,
 ) -> Result<(), StorageError> {
     write(db, |txn| {
-        exec(
+        insert_fire(
             txn,
-            "INSERT OR IGNORE INTO calendar_reminder_fires \
-             (event_id, occurrence, minutes_before, fired_at) VALUES (?, ?, ?, ?)",
-            vec![
-                event.get().into(),
-                occurrence.into(),
-                minutes_before.into(),
-                fired_at.into(),
-            ],
+            event,
+            CalendarReminderFire {
+                occurrence,
+                minutes_before,
+                fired_at,
+            },
         )?;
         // Keep a season of fires; older events cannot remind again.
         exec(

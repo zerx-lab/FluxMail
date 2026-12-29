@@ -32,6 +32,7 @@ const MAX_REMINDER_MINUTES: u32 = 4 * 7 * 24 * 60;
 pub(crate) struct CalendarDeletion {
     at: i64,
     event: CalendarEvent,
+    fires: Vec<crate::CalendarReminderFire>,
 }
 
 /// Called both by the timer and by Undo, so a delayed timer or a backwards
@@ -160,6 +161,13 @@ impl Engine {
             return Err(invalid("the last local calendar cannot be removed"));
         }
         storage.delete_calendar(id)?;
+        // Removed event ids can be reused. Other calendars still have their
+        // persistent history, which repopulates this cache on the next check.
+        self.shared
+            .calendar_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         // A replacement calendar can have the same numeric id.
         storage
             .calendar_undo()
@@ -387,13 +395,20 @@ impl Engine {
                 }
             }
             None => {
-                if !storage.delete_calendar_event(id)? {
-                    return Err(Error::CalendarEventNotFound(id));
-                }
+                let fires = storage
+                    .delete_calendar_event_with_reminders(id)?
+                    .ok_or(Error::CalendarEventNotFound(id))?;
+                // Another event at this same time can get the vacated row id.
+                self.shared
+                    .calendar_reminders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|(event, _, _)| *event != id.get());
                 if calendar.kind == CalendarKind::Local {
                     *storage.calendar_undo() = Some(Box::new(CalendarDeletion {
                         at: self.shared.clock.now(),
                         event,
+                        fires,
                     }));
                 }
             }
@@ -448,7 +463,7 @@ impl Engine {
         // The previous row id may now belong to an unrelated event. Insert
         // with the original UID, organizer, status and creation timestamps.
         event.id = CalendarEventId::new(0);
-        storage.insert_calendar_event(&event)?;
+        storage.insert_calendar_event_with_reminders(&event, &deleted.fires)?;
         storage.publish(Event::CalendarEventsChanged);
         storage.wake_snooze();
         Ok(())
@@ -1134,12 +1149,12 @@ pub(crate) fn check_reminders(
                 {
                     continue;
                 }
-                fired.insert(key);
                 if storage.calendar_reminder_fired(
                     event.id,
                     occurrence.start,
                     reminder.minutes_before,
                 )? {
+                    fired.insert(key);
                     continue;
                 }
                 storage.record_calendar_reminder(
@@ -1148,6 +1163,7 @@ pub(crate) fn check_reminders(
                     reminder.minutes_before,
                     now,
                 )?;
+                fired.insert(key);
                 storage.publish(Event::CalendarReminder {
                     event: event.id,
                     calendar: event.calendar,
