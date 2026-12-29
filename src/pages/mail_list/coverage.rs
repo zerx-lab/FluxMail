@@ -167,11 +167,10 @@ pub(super) fn notice(list: MailList) -> impl IntoElement {
                     ui::sized_button(Variant::Outline, ButtonSize::Sm, tr(label))
                         .disabled(move || list.page.loading())
                         .on_press(move || {
-                            if !list.page.loading()
-                                && list.source.with_untracked(Source::remote)
+                            if list.source.with_untracked(Source::remote)
                                 && list.blocked.get_untracked().is_none()
                             {
-                                list.page.refetch();
+                                list.retry_page();
                             }
                         })
                 })),

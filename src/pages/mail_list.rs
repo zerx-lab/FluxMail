@@ -1392,6 +1392,19 @@ impl MailList {
         });
     }
 
+    fn retry_page(self) {
+        if !self.page.loading() {
+            batch(|| {
+                // A server retry must start before any local-only cursor,
+                // including one reached after several pages offline.
+                if self.source.with_untracked(Source::remote) {
+                    self.limit.set(PAGE_SIZE);
+                }
+                self.page.refetch();
+            });
+        }
+    }
+
     /// A preview refresh can start during a press. Keep paging available
     /// while the displayed prefix already covers the requested depth.
     fn can_load_more(self) -> bool {
@@ -1524,10 +1537,10 @@ async fn load(
                 });
             };
             let mut search = run.query.clone();
-            // A local fallback stays local through pagination. Retrying
-            // the whole search is the only way back to the server.
+            // A failed page may have more local matches. Continuing on
+            // the server from that cursor would skip newer server matches.
             if local
-                || previous.is_some_and(|page| page.remote == RemoteSearch::NotRequested)
+                || previous.is_some_and(|page| page.remote != RemoteSearch::Complete)
                 || source.blocked(store, revoked).is_some()
             {
                 search.remote = false;
@@ -2502,7 +2515,7 @@ fn results(
                     && !list.page.loading()
                     && list.page.with_error(|error| error.is_some())
             },
-            move || retry_strip(move || list.page.refetch()),
+            move || retry_strip(move || list.retry_page()),
         ))
 }
 
@@ -2597,7 +2610,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     dynamic(move || match placeholder.get() {
         Placeholder::Loading(message) => ui::loading_state(message).into_element(),
         Placeholder::Failed => {
-            ui::retry_state("mail.list_failed", move || list.page.refetch()).into_element()
+            ui::retry_state("mail.list_failed", move || list.retry_page()).into_element()
         }
         Placeholder::PinnedFolded { count, whole } => view()
             .flex_1()

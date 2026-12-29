@@ -24,6 +24,7 @@ thread_local! {
     static PROBE: Cell<Option<Store>> = const { Cell::new(None) };
     static PHONE_PROBE: Cell<bool> = const { Cell::new(false) };
     static CONFLICT: Cell<Option<bool>> = const { Cell::new(None) };
+    static TRACK_PAGES: Cell<bool> = const { Cell::new(false) };
     static LOCAL_RESULT: Cell<bool> = const { Cell::new(false) };
     static SWITCH_DURING_SEARCH: Cell<bool> = const { Cell::new(false) };
 }
@@ -33,6 +34,7 @@ thread_local! {
 static CALLS: Mutex<Vec<Search>> = Mutex::new(Vec::new());
 static PHONE_CALLS: AtomicU32 = AtomicU32::new(0);
 static CONFLICT_CALLS: AtomicU32 = AtomicU32::new(0);
+static SERVER_PAGES: Mutex<Vec<(bool, u32)>> = Mutex::new(Vec::new());
 
 pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSettings)>) -> bool {
     assert_eq!(
@@ -51,6 +53,12 @@ pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSett
     }
     if CONFLICT.get().is_some() {
         CONFLICT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+    if TRACK_PAGES.get() {
+        SERVER_PAGES
+            .lock()
+            .unwrap()
+            .push((search.cursor.is_none(), search.limit));
     }
     if PHONE_PROBE.get() {
         assert_eq!(search.scope, SearchScope::Account(ACCOUNT));
@@ -128,6 +136,7 @@ pub(super) fn fixture(store: Store) {
     on_host_event("search-conflict", |event| {
         CONFLICT.set(Some(event.as_bool().unwrap()))
     });
+    on_host_event("track-pages", |_| TRACK_PAGES.set(true));
     on_host_event("search-provider", move |event| {
         provider(store, event.as_str().unwrap());
     });
@@ -355,9 +364,7 @@ fn server_search_requires_an_explicit_run_and_never_repeats_on_arrival() {
     calls(&mut app, 10);
 }
 
-#[test]
-fn a_worker_target_conflict_keeps_paging_local_until_the_user_chooses_again() {
-    let dir = tempdir().unwrap();
+fn three_pages(data: &Path) -> Headless {
     let messages = (1..=135)
         .map(|uid| NewMessage {
             uid,
@@ -366,16 +373,63 @@ fn a_worker_target_conflict_keeps_paging_local_until_the_user_chooses_again() {
             ..NewMessage::default()
         })
         .collect();
-    let mut app = start_messages(dir.path(), messages, Idiom::Desktop);
+    let mut app = start_messages(data, messages, Idiom::Desktop);
     app.wait_for("id:pane-mailbox >> text:Dome 001").unwrap();
     app.send_host_event("two-accounts", json!(null)).unwrap();
-    app.send_host_event("search-online", json!(true)).unwrap();
-    app.send_host_event("search-conflict", json!(false))
-        .unwrap();
     open(&mut app);
     account(&mut app, "Ada");
     app.type_text(SUBJECT_FIELD, "Dome").unwrap();
     app.press(INCLUDE).unwrap();
+    app.wait_for(SERVER).unwrap();
+    app
+}
+
+#[test]
+fn failed_server_pages_continue_locally_and_retry_from_the_first_page_only_on_request() {
+    let dir = tempdir().unwrap();
+    let mut app = three_pages(dir.path());
+    app.send_host_event("track-pages", json!(null)).unwrap();
+    app.send_host_event("search-online", json!(false)).unwrap();
+    app.press(SERVER).unwrap();
+    app.wait_for(TRY).unwrap();
+    app.wait_for(MORE).unwrap();
+    app.send_host_event("search-online", json!(true)).unwrap();
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.press(MORE).unwrap();
+    app.wait(SETTLED).unwrap();
+    app.press(MORE).unwrap();
+    app.wait_for_gone(MORE, GONE).unwrap();
+    app.wait_for(TRY).unwrap();
+    assert_eq!(SERVER_PAGES.lock().unwrap().as_slice(), &[(true, 50)]);
+
+    // The first explicit retry starts over. Losing the server on page two
+    // again keeps the next page local, even after connectivity returns.
+    app.press(TRY).unwrap();
+    app.wait_for(REPEAT).unwrap();
+    app.wait_for(MORE).unwrap();
+    app.send_host_event("search-online", json!(false)).unwrap();
+    app.press(MORE).unwrap();
+    app.wait_for(TRY).unwrap();
+    app.send_host_event("search-online", json!(true)).unwrap();
+    app.press(MORE).unwrap();
+    app.wait_for_gone(MORE, GONE).unwrap();
+    app.wait_for(TRY).unwrap();
+    app.press(TRY).unwrap();
+    app.wait_for(REPEAT).unwrap();
+    app.wait_for(MORE).unwrap();
+    assert_eq!(
+        SERVER_PAGES.lock().unwrap().as_slice(),
+        &[(true, 50), (true, 50), (false, 50), (true, 50)]
+    );
+}
+
+#[test]
+fn a_worker_target_conflict_keeps_paging_local_until_the_user_chooses_again() {
+    let dir = tempdir().unwrap();
+    let mut app = three_pages(dir.path());
+    app.send_host_event("search-online", json!(true)).unwrap();
+    app.send_host_event("search-conflict", json!(false))
+        .unwrap();
     app.press(SERVER).unwrap();
     app.wait_for(REPEAT).unwrap();
     app.wait_for(MORE).unwrap();
