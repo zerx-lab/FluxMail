@@ -572,6 +572,16 @@ impl MailList {
         let folder = computed(move || store.managed_folder(folder_id.get()?));
         let search = signal(None::<Rc<Run>>);
         let revoked = signal(None::<Source>);
+        // A temporary query has its own approval. Submitting or clearing
+        // it cannot restore a revoked smart-folder search underneath.
+        let folder_revoked = signal(None::<Source>);
+        let revocation = move |source: &Source| {
+            if matches!(source, Source::SmartFolder(..)) {
+                folder_revoked
+            } else {
+                revoked
+            }
+        };
         let draft = signal(String::new());
         let filter = signal(Filter::All);
         let mailbox_scope = computed(move || {
@@ -585,15 +595,15 @@ impl MailList {
                 .unwrap_or(MessageScope::Role(MailboxRole::Inbox))
         });
         let prefs = use_preferences();
-        // Changes to other saved searches must not renew the provider
-        // approval for a folder already open.
         let smart = computed(move || {
             let Some(Mailbox::SmartFolder(id)) = nav.unified_mailbox() else {
                 return None;
             };
-            Some((id, store.saved_search(id).map(|saved| saved.search)))
+            store.saved_search(id)
         });
+        let saved = Run::saved(store, smart);
         let source = computed(move || {
+            let folder = saved.get();
             if let Some(term) = search.get() {
                 return Source::Search(term);
             }
@@ -603,11 +613,8 @@ impl MailList {
             {
                 return Source::Empty(id);
             }
-            if let Some((id, query)) = smart.get() {
-                return Source::SmartFolder(
-                    id,
-                    query.map(|query| Rc::new(Run::saved(store, query))),
-                );
+            if let Some(Mailbox::SmartFolder(id)) = nav.unified_mailbox() {
+                return Source::SmartFolder(id, folder);
             }
             let scope = mailbox_scope.get();
             if scope == MessageScope::Role(MailboxRole::Archive) {
@@ -652,6 +659,7 @@ impl MailList {
                 draft.set(String::new());
                 search.set(None);
                 revoked.set(None);
+                folder_revoked.set(None);
                 filter.set(Filter::All);
                 selection_batch.clear();
                 selection.set(None);
@@ -823,7 +831,7 @@ impl MailList {
                     limit,
                     previous.as_deref(),
                     local,
-                    revoked,
+                    revocation(&source),
                 )
                 .await;
                 let since = missed.replace(None).unwrap_or_default();
@@ -916,7 +924,8 @@ impl MailList {
                     })
             })
         });
-        let blocked = computed(move || source.with(|source| source.blocked(store, revoked)));
+        let blocked =
+            computed(move || source.with(|source| source.blocked(store, revocation(source))));
         // A changed or unavailable server invalidates the displayed snapshot.
         // Keep the replacement local even if the worker recovers before the
         // resource actually runs. Recovery alone must not send another query.

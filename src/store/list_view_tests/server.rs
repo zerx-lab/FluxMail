@@ -23,7 +23,7 @@ const CHANGED: &str = "The account or server changed. Open advanced search to ch
 thread_local! {
     static PROBE: Cell<Option<Store>> = const { Cell::new(None) };
     static PHONE_PROBE: Cell<bool> = const { Cell::new(false) };
-    static CONFLICT: Cell<Option<bool>> = const { Cell::new(None) };
+    static CONFLICT: Cell<Option<(&'static AtomicU32, bool)>> = const { Cell::new(None) };
     static TRACK_PAGES: Cell<bool> = const { Cell::new(false) };
     static LOCAL_RESULT: Cell<bool> = const { Cell::new(false) };
     static SWITCH_DURING_SEARCH: Cell<bool> = const { Cell::new(false) };
@@ -34,6 +34,7 @@ thread_local! {
 static CALLS: Mutex<Vec<Search>> = Mutex::new(Vec::new());
 static PHONE_CALLS: AtomicU32 = AtomicU32::new(0);
 static CONFLICT_CALLS: AtomicU32 = AtomicU32::new(0);
+static SAVED_CALLS: AtomicU32 = AtomicU32::new(0);
 static SERVER_PAGES: Mutex<Vec<(bool, u32)>> = Mutex::new(Vec::new());
 
 pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSettings)>) -> bool {
@@ -51,8 +52,8 @@ pub(super) fn record(search: &Search, target: Option<(&EmailAddress, &ServerSett
                 && entry.settings.as_ref() == Some(settings)
         }));
     }
-    if CONFLICT.get().is_some() {
-        CONFLICT_CALLS.fetch_add(1, Ordering::SeqCst);
+    if let Some((calls, _)) = CONFLICT.get() {
+        calls.fetch_add(1, Ordering::SeqCst);
     }
     if TRACK_PAGES.get() {
         SERVER_PAGES
@@ -87,7 +88,7 @@ pub(super) fn no_folder() -> bool {
 }
 
 pub(super) fn conflict() -> bool {
-    CONFLICT.get() == Some(true)
+    CONFLICT.get().is_some_and(|(_, changed)| changed)
 }
 
 pub(super) fn publish(page: &mut SearchResult, later: bool) {
@@ -134,7 +135,10 @@ pub(super) fn fixture(store: Store) {
         LOCAL_RESULT.set(event.as_bool().unwrap())
     });
     on_host_event("search-conflict", |event| {
-        CONFLICT.set(Some(event.as_bool().unwrap()))
+        CONFLICT.set(Some((&CONFLICT_CALLS, event.as_bool().unwrap())))
+    });
+    on_host_event("saved-conflict", |event| {
+        CONFLICT.set(Some((&SAVED_CALLS, event.as_bool().unwrap())))
     });
     on_host_event("track-pages", |_| TRACK_PAGES.set(true));
     on_host_event("search-provider", move |event| {
@@ -523,6 +527,54 @@ fn phone_server_search_retries_only_the_shared_mailbox_chosen_among_namesakes() 
     app.press("role:button[Cancel]").unwrap();
     app.wait(SETTLED).unwrap();
     assert_eq!(PHONE_CALLS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn clearing_a_temporary_search_does_not_reapprove_the_smart_folder_underneath() {
+    const ROW: &str = "id:pane-sidebar >> role:button[Old server search]";
+    let dir = tempdir().unwrap();
+    let mut app = setup(dir.path());
+    app.send_host_event("saved-conflict", json!(false)).unwrap();
+    app.send_host_event("restore-search", json!(null)).unwrap();
+    app.wait_for(ROW).unwrap();
+    app.press(ROW).unwrap();
+    app.wait_for(REPEAT).unwrap();
+    for (worker_changed, expected) in [(false, 1), (true, 3)] {
+        if worker_changed {
+            // The worker saw a change before the store did. Its revocation
+            // also survives a temporary search over this folder.
+            app.send_host_event("saved-conflict", json!(true)).unwrap();
+            app.press(REPEAT).unwrap();
+            app.wait_for(CHANGED).unwrap();
+            app.send_host_event("saved-conflict", json!(false)).unwrap();
+        }
+        app.type_text("label:Search mail", "Dome").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("On this device · all accounts").unwrap();
+        if !worker_changed {
+            app.send_host_event("search-provider", json!("graph"))
+                .unwrap();
+        }
+        app.press("role:button[Clear search]").unwrap();
+        app.wait_for(CHANGED).unwrap();
+        app.wait_for("On this device · ada@example.org").unwrap();
+        app.wait_for("id:pane-mailbox >> text:Dome schedule")
+            .unwrap();
+        app.wait(SETTLED).unwrap();
+        assert!(!app.screen().matches(TRY).unwrap());
+        assert!(!app.screen().matches(REPEAT).unwrap());
+        assert_eq!(SAVED_CALLS.load(Ordering::SeqCst), expected);
+
+        app.press("role:tab[Inbox]").unwrap();
+        app.wait_for("id:pane-mailbox >> text:All accounts")
+            .unwrap();
+        app.press(ROW).unwrap();
+        app.wait_for("Device and servers · team@example.org")
+            .unwrap();
+        app.wait_for(REPEAT).unwrap();
+        app.wait(SETTLED).unwrap();
+        assert_eq!(SAVED_CALLS.load(Ordering::SeqCst), expected + 1);
+    }
 }
 
 #[test]

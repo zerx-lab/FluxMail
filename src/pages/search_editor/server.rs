@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, EmailAddress, FailureKind, Search, SearchCriteria, SearchResult, SearchScope,
-    ServerSettings, SyncState,
+    AccountId, EmailAddress, FailureKind, SavedSearch, Search, SearchCriteria, SearchResult,
+    SearchScope, ServerSettings, SyncState,
 };
 use nsh_core::prelude::*;
 
@@ -92,15 +92,33 @@ impl Run {
         }
     }
 
-    /// A restored folder keeps its server flag. Only opening it or changing
-    /// its definition can select a new provider, never a settings event.
-    pub(in crate::pages) fn saved(store: Store, query: Search) -> Self {
-        let target = if query.remote {
-            untracked(|| Target::configured(store, query.scope).ok())
-        } else {
-            None
-        };
-        Self { query, target }
+    /// Bind a restored folder's destination when it opens. Changes to its
+    /// terms, account settings or a temporary search over it cannot renew
+    /// that permission. Leaving and reopening selects the provider anew.
+    pub(in crate::pages) fn saved(
+        store: Store,
+        saved: Memo<Option<SavedSearch>>,
+    ) -> Memo<Option<Rc<Self>>> {
+        let selected = computed(move || saved.with(|entry| entry.as_ref().map(|entry| entry.id)));
+        let target = computed(move || {
+            selected.get()?;
+            untracked(|| {
+                let query = saved.get()?.search;
+                if query.remote {
+                    Target::configured(store, query.scope).ok()
+                } else {
+                    None
+                }
+            })
+        });
+        computed(move || {
+            let target = target.get();
+            let query = saved.get()?.search;
+            let target = target.filter(|target| {
+                query.remote && query.scope == SearchScope::Account(target.account)
+            });
+            Some(Rc::new(Self { query, target }))
+        })
     }
 
     pub(in crate::pages) fn server_address(&self) -> Option<&str> {
