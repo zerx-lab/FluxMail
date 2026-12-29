@@ -3016,6 +3016,185 @@ fn a_right_click_offers_what_the_card_does() {
     app.wait_for(SAVE).unwrap();
 }
 
+/// Open the original mail so the calendar gets a real invitation record.
+/// The account has no credentials, so replies stay in the local outbox.
+fn open_weekly_invitation(dir: &Path) -> Headless {
+    use fluxmail_engine::{MailboxRecord, NewMessage};
+    use fluxmail_proto::{Correspondent, GmailSettings, MailboxRole, ServerSettings};
+
+    let mut db = database(dir);
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse("ada@example.org").unwrap(),
+        })
+        .unwrap();
+    db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+        .unwrap();
+    let inbox = db
+        .insert_mailbox(
+            account.id,
+            &MailboxRecord {
+                remote: "INBOX".to_owned(),
+                path: vec!["INBOX".to_owned()],
+                role: MailboxRole::Inbox,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox;
+    let raw = b"From: grace@example.org\r\nTo: ada@example.org\r\nSubject: Project invitation\r\n\
+        Message-ID: <planning@example.org>\r\nMIME-Version: 1.0\r\n\
+        Content-Type: multipart/alternative; boundary=meeting\r\n\r\n\
+        --meeting\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nPlease join us.\r\n\
+        --meeting\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST\r\n\r\n\
+        BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n\
+        BEGIN:VEVENT\r\nUID:planning@example.org\r\nSEQUENCE:1\r\nDTSTAMP:20291210T120000Z\r\n\
+        DTSTART:20300101T090000Z\r\nDTEND:20300101T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n\
+        SUMMARY:Planning session\r\nORGANIZER:mailto:grace@example.org\r\n\
+        ATTENDEE;RSVP=TRUE:mailto:ada@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n--meeting--\r\n";
+    let correspondent = |address: &str| Correspondent {
+        name: None,
+        address: address.to_owned(),
+    };
+    db.insert_messages(
+        inbox.id,
+        vec![NewMessage {
+            uid: 1,
+            subject: "Project invitation".to_owned(),
+            date: NEW_YEAR - HOUR,
+            from: Some(correspondent("grace@example.org")),
+            to: vec![correspondent("ada@example.org")],
+            raw: Some(raw.to_vec()),
+            ..NewMessage::default()
+        }],
+    )
+    .unwrap();
+    drop(db);
+    let mut app = start(dir, 1200.0, 800.0);
+    app.wait_for("role:header[Planning session]").unwrap();
+    app
+}
+
+fn choose_reply(app: &mut Headless, control: &str, title: &str, date: &str, choice: &str) {
+    let before = app.screen().dialogs().len();
+    app.press(control).unwrap();
+    app.wait_until("which meetings to answer", TIMEOUT, |screen| {
+        screen.dialogs().len() > before
+    })
+    .unwrap();
+    let screen = app.screen();
+    let question = screen.dialogs().last().unwrap();
+    assert_eq!(question.title.as_deref(), Some(title));
+    let description = question.message.as_deref().unwrap();
+    assert!(description.contains(date), "{description}");
+    app.answer_dialog(DialogAnswer::Press(choice.to_owned()))
+        .unwrap();
+}
+
+#[test]
+fn calendar_card_and_menu_reply_to_one_meeting_then_the_series() {
+    let dir = tempdir().unwrap();
+    let mut app = open_weekly_invitation(dir.path());
+    app.press("role:tab[Calendar]").unwrap();
+    let second = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 8, 2030/]";
+    app.wait_for(second).unwrap();
+    app.press(second).unwrap();
+    app.wait_for("role:button[Decline]").unwrap();
+    assert!(!has(&app, EDIT));
+    app.answer_dialogs_myself();
+    choose_reply(
+        &mut app,
+        "role:button[Decline]",
+        "Decline “Planning session”?",
+        "Tuesday, Jan 8, 2030 · 9:00 AM – 10:00 AM",
+        "This meeting only",
+    );
+    let declined = "role:button[/, Planning session, .*Declined, Tuesday, Jan 8, 2030/]";
+    app.wait_for(declined).unwrap();
+    app.press_key("escape").unwrap();
+    let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
+    app.wait_for(first).unwrap();
+    app.right_click(first).unwrap();
+    choose_reply(
+        &mut app,
+        "role:menuitemradio[Accept]",
+        "Accept “Planning session”?",
+        "Tuesday, Jan 1, 2030",
+        "Entire series",
+    );
+    app.wait_for("role:button[/, Planning session, .*Tuesday, Jan 15, 2030/]")
+        .unwrap();
+    app.wait_for_gone(first, TIMEOUT).unwrap();
+    app.wait_for(declined).unwrap();
+    drop(app);
+
+    let meetings = stored(dir.path());
+    let meeting = meetings.first().unwrap();
+    assert_eq!(
+        meeting.attendees.first().unwrap().status,
+        ParticipationStatus::Accepted
+    );
+    let change = meeting.overrides.first().unwrap();
+    assert_eq!(change.recurrence_id, at(7 * 24 + 9));
+    assert_eq!(
+        change.attendees.first().unwrap().status,
+        ParticipationStatus::Declined
+    );
+    let db = database(dir.path());
+    let sent = db.outbox(None).unwrap();
+    let mut ids: Vec<_> = sent
+        .iter()
+        .map(|entry| {
+            let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+            let body = fluxmail_engine::parse::body(fluxmail_proto::MessageId::new(0), &raw);
+            body.invitation.unwrap().recurrence_id.map(|id| id.seconds)
+        })
+        .collect();
+    ids.sort();
+    assert_eq!(ids, [None, Some(at(7 * 24 + 9).seconds)]);
+}
+
+#[test]
+fn cancelling_a_calendar_reply_on_a_phone_leaves_the_invitation_unanswered() {
+    let dir = tempdir().unwrap();
+    drop(open_weekly_invitation(dir.path()));
+    let mut cfg = config(dir.path(), 360.0, 640.0, "Asia/Shanghai");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let first = "role:button[/, Planning session, .*No reply yet, Tuesday, Jan 1, 2030/]";
+    app.wait_for(first).unwrap();
+    app.press(first).unwrap();
+    let control = "role:button[Tentative]";
+    app.wait_for(control).unwrap();
+    app.answer_dialogs_myself();
+    choose_reply(
+        &mut app,
+        control,
+        "Mark “Planning session” as tentative?",
+        "Tuesday, Jan 1, 2030 · 5:00 PM – 6:00 PM",
+        "Cancel",
+    );
+    app.wait_until("ready to answer again", TIMEOUT, |screen| {
+        screen.enabled(control) == Ok(true)
+    })
+    .unwrap();
+    drop(app);
+    let meetings = stored(dir.path());
+    let meeting = meetings.first().unwrap();
+    assert!(meeting.overrides.is_empty());
+    assert_eq!(
+        meeting.attendees.first().unwrap().status,
+        ParticipationStatus::NeedsAction
+    );
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
 #[test]
 fn an_invitation_says_whether_the_person_goes() {
     let dir = tempdir().unwrap();

@@ -5,9 +5,7 @@ mod zone;
 
 use std::rc::Rc;
 
-use fluxmail_proto::{
-    CalendarOccurrence, InvitationResponse, MessageId, Participant, ParticipationStatus,
-};
+use fluxmail_proto::{CalendarOccurrence, InvitationResponse, Participant};
 use jiff::civil::Date;
 use nsh_core::{element::ElementTarget, keymap::When as WhenKeys, prelude::*};
 
@@ -565,7 +563,6 @@ fn event_card(
     (first, keyboard): (ElementRef, bool),
 ) -> impl IntoElement {
     let key = opened.key();
-    let message = opened.event.message;
     let own = events::movable(planner, opened);
     let opened = Rc::clone(opened);
     let entry = computed(move || {
@@ -573,7 +570,6 @@ fn event_card(
             .with(|shown| shown.as_ref().and_then(|shown| shown.0.find(key).cloned()))
             .unwrap_or_else(|| Rc::clone(&opened))
     });
-    let asked = untracked(|| planner.answer(&entry.get().event).is_some());
     let arriving = stored(keyboard);
     view()
         .flex_shrink(1.0)
@@ -591,11 +587,13 @@ fn event_card(
                 card_contents(planner, &entry, own, first).into_element()
             }))
         }))
-        .child(
-            message
-                .filter(|_| !own && asked)
-                .map(|message| answers(planner, entry, message)),
-        )
+        .child(when(
+            move || {
+                let event = &entry.get().event;
+                !own && event.message.is_some() && planner.answer(event).is_some()
+            },
+            move || answers(planner, entry),
+        ))
 }
 
 fn card_contents(
@@ -904,26 +902,20 @@ fn person(participant: &Participant) -> String {
 }
 
 /// The answers an invitation takes, the one given picked.
-fn answers(planner: Planner, entry: Memo<Rc<Entry>>, message: MessageId) -> impl IntoElement {
+fn answers(planner: Planner, entry: Memo<Rc<Entry>>) -> impl IntoElement {
     let store = planner.store;
     let owner = Owner::current();
-    // The answer just sent, until the calendar has it too.
-    let sent = signal(None::<ParticipationStatus>);
-    let answered = computed(move || sent.get().or_else(|| planner.answer(&entry.get().event)));
+    // A series reply may leave this meeting's individual answer in place.
+    let answered = computed(move || planner.answer(&entry.get().event));
     let sending = signal(None::<InvitationResponse>);
     let respond = move |response: InvitationResponse| {
+        let occurrence = Rc::clone(&entry.get_untracked().event);
         sending.set(Some(response));
         store.run_operation(async move {
-            let went = moves::answer(store, message, response).await;
-            if !owner.is_live() {
-                return;
-            }
-            batch(|| {
+            moves::answer(store, occurrence, response).await;
+            if owner.is_live() {
                 sending.set(None);
-                if went {
-                    sent.set(Some(response.into()));
-                }
-            });
+            }
         });
     };
     ui::card_footer(

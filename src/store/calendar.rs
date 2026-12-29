@@ -2,7 +2,8 @@
 
 use fluxmail_proto::{
     Bytes, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
-    CalendarImport, CalendarOccurrence, Command, EventTime, KeywordHue, Query, Response,
+    CalendarImport, CalendarOccurrence, CalendarReplyScope, Command, EventTime, InvitationResponse,
+    KeywordHue, Query, Response,
 };
 use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
@@ -21,6 +22,26 @@ fn reminder_text(since_start: i64, all_day: bool) -> &'static str {
 }
 
 impl Store {
+    pub(crate) async fn respond_to_calendar_invitation(
+        self,
+        occurrence: CalendarOccurrence,
+        zone: Option<String>,
+        scope: CalendarReplyScope,
+        response: InvitationResponse,
+    ) -> Result<(), Message> {
+        self.send(Command::RespondToCalendarInvitation {
+            occurrence: Box::new(occurrence),
+            zone,
+            scope,
+            response,
+        })
+        .await
+        .map_err(|error| match error {
+            Message::Conflict | Message::NotFound => Message::Label("calendar.reply.changed"),
+            other => other,
+        })
+    }
+
     pub(crate) async fn calendar_reminder_target(
         self,
         token: String,

@@ -231,17 +231,20 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
     let Some(given) = planner.answer(event) else {
         return items.child(ui::menu_separator()).child(delete);
     };
+    let offered = Rc::clone(event);
     items
         .child(ui::menu_separator())
         .children(moves::ANSWERS.into_iter().map(move |(response, key)| {
             let chosen = given == response.into();
+            let offered = Rc::clone(&offered);
             ui::check_menu_item(
                 tr(key),
                 move || chosen,
                 move || {
                     if !chosen {
+                        let occurrence = Rc::clone(&offered);
                         store.run_operation(async move {
-                            moves::answer(store, message, response).await;
+                            moves::answer(store, occurrence, response).await;
                         });
                     }
                 },
