@@ -847,35 +847,41 @@ fn review_versions(app: &mut Headless) -> Result<(), String> {
 }
 
 #[test]
-fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() -> Result<(), String>
-{
+fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() {
     let dir = tempdir().unwrap();
     let (id, mut expected) = seed_versions(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    app.wait_for("id:organizer-rows >> text:/3 versions/")?;
-    review_versions(&mut app)?;
-    app.wait_for("text:/has passed. Using this version clears it/")?;
-    app.clear("label:Note")?;
-    app.type_text("label:Note", "Call Anna")?;
-    app.press("role:button[Next version]")?;
-    app.wait_for("Other version 2 of 2")?;
-    app.wait_for("text:/Check train/")?;
-    assert_eq!(app.screen().input_text("label:Note")?, Some("Call Anna"));
-    app.press("role:button[Previous version]")?;
-    app.wait_for("Other version 1 of 2")?;
-    app.press(USE_VERSION)?;
-    app.wait_for("text:/Call Anna/")?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("id:organizer-rows >> text:/3 versions/")
+        .unwrap();
+    review_versions(&mut app).unwrap();
+    app.wait_for("text:/has passed. Using this version clears it/")
+        .unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Call Anna").unwrap();
+    app.press("role:button[Next version]").unwrap();
+    app.wait_for("Other version 2 of 2").unwrap();
+    app.wait_for("text:/Check train/").unwrap();
     assert_eq!(
-        app.screen().input_text("label:Note")?,
+        app.screen().input_text("label:Note").unwrap(),
+        Some("Call Anna")
+    );
+    app.press("role:button[Previous version]").unwrap();
+    app.wait_for("Other version 1 of 2").unwrap();
+    app.press(USE_VERSION).unwrap();
+    app.wait_for("text:/Call Anna/").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Note").unwrap(),
         Some("Confirm lunch")
     );
     assert_eq!(
-        app.screen().input_text("label:Due date (YYYY-MM-DD)")?,
+        app.screen()
+            .input_text("label:Due date (YYYY-MM-DD)")
+            .unwrap(),
         Some("2030-03-17")
     );
-    save(&mut app)?;
+    save(&mut app).unwrap();
     drop(app);
     let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     let primary = expected.task.as_mut().unwrap();
@@ -884,83 +890,88 @@ fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() ->
     primary.remind_at = None;
     assert_eq!(db.message_record(id).unwrap(), Some(expected));
     assert_eq!(db.next_task_reminder().unwrap(), None);
-    Ok(())
 }
 
 #[test]
-fn receipt_versions_are_staged_until_save_and_never_change_the_follow_up() -> Result<(), String> {
+fn receipt_versions_are_staged_until_save_and_never_change_the_follow_up() {
     let dir = tempdir().unwrap();
     let (id, mut expected) = seed_versions(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    app.press("role:button[Receipts]")?;
-    app.wait_for("id:organizer-rows >> text:/2 versions.*USD 12.34/")?;
-    app.press("label:Select Conference")?;
-    app.wait_for("text:/USD 12.34/")?;
-    assert!(!app.screen().matches("text:/CNY 35.07/")?);
-    review_versions(&mut app)?;
-    app.wait_for("text:/Receipt number TX-2/")?;
-    app.wait_for("text:/CNY 35.07/")?;
-    app.press(REMOVE_VERSION)?;
-    app.wait_for("text:/Save to keep only the current version/")?;
-    app.press("role:button[Cancel]")?;
-    app.wait_for_gone(SAVE, GONE)?;
-    review_versions(&mut app)?;
-    app.press(USE_VERSION)?;
-    app.wait_for("text:/Receipt number TX-1/")?;
-    assert_eq!(app.screen().input_text("label:Amount")?, Some("35.07"));
-    save(&mut app)?;
-    app.wait_for("id:organizer-rows >> text:/2 versions.*CNY 35.07/")?;
-    review_versions(&mut app)?;
-    app.press(REMOVE_VERSION)?;
-    save(&mut app)?;
-    app.wait_for_gone("id:organizer-rows >> text:/2 versions/", GONE)?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:/2 versions.*USD 12.34/")
+        .unwrap();
+    app.press("label:Select Conference").unwrap();
+    app.wait_for("text:/USD 12.34/").unwrap();
+    assert!(!app.screen().matches("text:/CNY 35.07/").unwrap());
+    review_versions(&mut app).unwrap();
+    app.wait_for("text:/Receipt number TX-2/").unwrap();
+    app.wait_for("text:/CNY 35.07/").unwrap();
+    app.press(REMOVE_VERSION).unwrap();
+    app.wait_for("text:/Save to keep only the current version/")
+        .unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    review_versions(&mut app).unwrap();
+    app.press(USE_VERSION).unwrap();
+    app.wait_for("text:/Receipt number TX-1/").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Amount").unwrap(),
+        Some("35.07")
+    );
+    save(&mut app).unwrap();
+    app.wait_for("id:organizer-rows >> text:/2 versions.*CNY 35.07/")
+        .unwrap();
+    review_versions(&mut app).unwrap();
+    app.press(REMOVE_VERSION).unwrap();
+    save(&mut app).unwrap();
+    app.wait_for_gone("id:organizer-rows >> text:/2 versions/", GONE)
+        .unwrap();
     drop(app);
     let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     expected.expense = expected.other_expenses.pop();
     assert_eq!(db.message_record(id).unwrap(), Some(expected));
-    Ok(())
 }
 
 #[test]
-fn removing_all_follow_up_versions_requires_confirmation_and_preserves_receipts()
--> Result<(), String> {
+fn removing_all_follow_up_versions_requires_confirmation_and_preserves_receipts() {
     let dir = tempdir().unwrap();
     let (id, mut expected) = seed_versions(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    review_versions(&mut app)?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    review_versions(&mut app).unwrap();
     app.answer_dialogs_myself();
-    app.press("role:button[Remove all versions]")?;
+    app.press("role:button[Remove all versions]").unwrap();
     app.wait_until("confirm all follow-up versions", GONE, |screen| {
         !screen.dialogs().is_empty()
-    })?;
+    })
+    .unwrap();
     assert_eq!(
         app.pending_dialog().unwrap().title.as_deref(),
         Some("Remove all 3 follow-up versions for this message?")
     );
-    app.answer_dialog(DialogAnswer::Press("Remove all versions".to_owned()))?;
-    app.wait_for_gone(SAVE, GONE)?;
+    app.answer_dialog(DialogAnswer::Press("Remove all versions".to_owned()))
+        .unwrap();
+    app.wait_for_gone(SAVE, GONE).unwrap();
     drop(app);
     let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     expected.task = None;
     expected.other_tasks.clear();
     assert_eq!(db.message_record(id).unwrap(), Some(expected));
-    Ok(())
 }
 
 #[test]
-fn reviewing_versions_does_not_overwrite_a_concurrent_change() -> Result<(), String> {
+fn reviewing_versions_does_not_overwrite_a_concurrent_change() {
     let dir = tempdir().unwrap();
     let (id, mut newer) = seed_versions(dir.path());
     let mut app = desktop(dir.path());
-    app.wait_for(OPEN)?;
-    app.press(OPEN)?;
-    review_versions(&mut app)?;
-    app.press(USE_VERSION)?;
-    app.wait_for("text:/Call host/")?;
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    review_versions(&mut app).unwrap();
+    app.press(USE_VERSION).unwrap();
+    app.wait_for("text:/Call host/").unwrap();
 
     // Another label was merged while the editor was open.
     let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
@@ -968,12 +979,12 @@ fn reviewing_versions_does_not_overwrite_a_concurrent_change() -> Result<(), Str
     extra.note = "Arrange ticket".to_owned();
     newer.other_tasks.push(extra);
     db.set_message_record(id, &newer).unwrap();
-    app.press(SAVE)?;
-    app.wait_for("text:/This record changed elsewhere/")?;
+    app.press(SAVE).unwrap();
+    app.wait_for("text:/This record changed elsewhere/")
+        .unwrap();
     assert_eq!(
-        app.screen().input_text("label:Note")?,
+        app.screen().input_text("label:Note").unwrap(),
         Some("Confirm lunch")
     );
     assert_eq!(db.message_record(id).unwrap(), Some(newer));
-    Ok(())
 }

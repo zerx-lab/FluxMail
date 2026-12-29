@@ -482,7 +482,7 @@ fn advanced_search_validates_dates_reopens_and_saves_the_same_criteria() {
 }
 
 #[test]
-fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() -> Result<(), String> {
+fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
     {
@@ -496,33 +496,36 @@ fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() -> Resu
             .unwrap();
     }
     let mut app = desktop(dir.path());
-    app.wait_for(INBOX)?;
+    app.wait_for(INBOX).unwrap();
     let advanced = "role:button[Advanced search]";
     let when = "role:button[Date filter]";
     let date = "label:Start date";
-    app.press(advanced)?;
-    app.wait_for(when)?;
-    app.press(when)?;
-    app.press("role:menuitemradio[Date filed in folder]")?;
-    app.type_text(date, "2027-01-15")?;
-    app.type_text("label:End date", "2027-01-15")?;
-    app.press("role:button[Run search]")?;
-    app.wait_for("Advanced filters · on this device")?;
-    expect_message(&mut app, "Old document")?;
-    app.wait_for_gone("id:pane-mailbox >> text:Other document", GONE)?;
-    app.press(advanced)?;
-    app.wait_for("text:Date filed in folder")?;
-    assert_eq!(app.screen().input_text(date)?, Some("2027-01-15"));
-    app.press(when)?;
-    app.press("role:menuitemradio[Last 7 days]")?;
-    app.wait_for_gone(date, GONE)?;
+    app.press(advanced).unwrap();
+    app.wait_for(when).unwrap();
+    app.press(when).unwrap();
+    app.press("role:menuitemradio[Date filed in folder]")
+        .unwrap();
+    app.type_text(date, "2027-01-15").unwrap();
+    app.type_text("label:End date", "2027-01-15").unwrap();
+    app.press("role:button[Run search]").unwrap();
+    app.wait_for("Advanced filters · on this device").unwrap();
+    expect_message(&mut app, "Old document").unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:Other document", GONE)
+        .unwrap();
+    app.press(advanced).unwrap();
+    app.wait_for("text:Date filed in folder").unwrap();
+    assert_eq!(app.screen().input_text(date).unwrap(), Some("2027-01-15"));
+    app.press(when).unwrap();
+    app.press("role:menuitemradio[Last 7 days]").unwrap();
+    app.wait_for_gone(date, GONE).unwrap();
     app.type_text(
         "label:Save as smart folder (leave blank to search once)",
         "Weekly check",
-    )?;
-    app.press("role:button[Save and search]")?;
+    )
+    .unwrap();
+    app.press("role:button[Save and search]").unwrap();
     let row = "id:pane-sidebar >> role:button[Weekly check]";
-    app.wait_for(row)?;
+    app.wait_for(row).unwrap();
     let db = SqliteStorage::open(&path).unwrap();
     let saved = db.saved_searches().unwrap();
     assert_eq!(
@@ -532,11 +535,10 @@ fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() -> Resu
             ..Default::default()
         }
     );
-    app.right_click(row)?;
-    app.press("role:menuitem[Edit smart folder…]")?;
-    app.wait_for("text:Last 7 days")?;
-    assert!(!app.screen().matches(date)?);
-    Ok(())
+    app.right_click(row).unwrap();
+    app.press("role:menuitem[Edit smart folder…]").unwrap();
+    app.wait_for("text:Last 7 days").unwrap();
+    assert!(!app.screen().matches(date).unwrap());
 }
 
 #[test]

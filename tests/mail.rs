@@ -1485,38 +1485,38 @@ mod over_page_regressions {
     }
 
     #[test]
-    fn phone_calendar_has_room_for_settings_in_landscape() -> Result<(), String> {
+    fn phone_calendar_has_room_for_settings_in_landscape() {
         let dir = tempdir().unwrap();
-        let mut app = phone_with_mail(dir.path())?;
-        app.set_viewport(Size::new(px(590.0), px(360.0)))?;
-        app.press("role:tab[Calendar]")?;
-        app.wait_for("Nothing planned")?;
-        app.press("role:button[Date and calendars]")?;
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        app.set_viewport(Size::new(px(590.0), px(360.0))).unwrap();
+        app.press("role:tab[Calendar]").unwrap();
+        app.wait_for("Nothing planned").unwrap();
+        app.press("role:button[Date and calendars]").unwrap();
         let actions = "role:button[Actions for Personal]";
-        app.wait_for(actions)?;
-        app.scroll(actions, px(2000.0))?;
+        app.wait_for(actions).unwrap();
+        app.scroll(actions, px(2000.0)).unwrap();
         for selector in ["role:switch[Personal]", actions] {
-            let layout = app.screen().layout(selector)?.unwrap();
+            let layout = app.screen().layout(selector).unwrap().unwrap();
             assert!(!layout.clipped && !layout.hidden, "{selector}: {layout:?}");
             assert!(
                 layout.bounds.bottom() <= px(360.0),
                 "{selector}: {layout:?}"
             );
         }
-        app.scroll(actions, px(-2000.0))?;
+        app.scroll(actions, px(-2000.0)).unwrap();
         let day = "id:calendar-navigator >> role:button[/^Go to /] >> nth=0";
         let cell = bounds(app.screen(), day);
         assert!(
             cell.size.width >= px(48.0) && cell.size.height >= px(48.0),
             "{cell:?}"
         );
-        app.press(day)?;
-        app.wait_for_gone(actions, GONE)?;
-        app.press("role:button[Date and calendars]")?;
-        app.wait_for(actions)?;
-        app.scroll(actions, px(2000.0))?;
-        app.press(actions)?;
-        app.wait_for("Import .ics file…")
+        app.press(day).unwrap();
+        app.wait_for_gone(actions, GONE).unwrap();
+        app.press("role:button[Date and calendars]").unwrap();
+        app.wait_for(actions).unwrap();
+        app.scroll(actions, px(2000.0)).unwrap();
+        app.press(actions).unwrap();
+        app.wait_for("Import .ics file…").unwrap();
     }
 
     #[test]
