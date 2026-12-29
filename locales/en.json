@@ -1353,7 +1353,7 @@
   "data.import.not_mbox": "This isn’t an mbox or eml file.",
   "data.import.not_maildir": "This folder isn’t a Maildir. Choose one that has a “cur” or “new” folder in it.",
   "data.retention.title": "Automatic cleanup",
-  "data.retention.about": "Archive, trash or delete old mail in a folder. FluxMail checks every hour while it’s open. Snoozed, set-aside and pinned messages, and those waiting for a reply reminder, are left alone. For a message back from a snooze, days count from its return. In Trash, days count from when FluxMail moved the message there.",
+  "data.retention.about": "FluxMail checks hourly while open. It keeps snoozed, set-aside and pinned mail and messages awaiting reply reminders. A follow-up, receipt, linked event or offline-kept attachment under any label of the same account also protects the message. Age starts when snoozed mail returns or when FluxMail moves mail to Trash.",
   "data.retention.loading": "Loading cleanup rules",
   "data.retention.empty": "No folder is cleaned up automatically.",
   "data.retention.add": "Add cleanup rule…",

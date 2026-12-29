@@ -122,7 +122,7 @@ Open **Advanced search** or **Mail organizer** beside the search box in the mess
 | Repeat a routine | Use **Quick actions** in the message menu to combine read, star, pin and tag changes with archiving or snoozing. Undo is available. Before sending or scheduling, check warnings for empty subjects, possible missing files, common domain typos, many visible recipients and account changes on replies or forwards. |
 | Schedule a meeting | Create a local event linked to its message. Search visible calendars by year, set weekday or alternate-week repeats and limit the occurrence count. Phones offer Agenda and Day. Preview an `.ics` import up to 8 MiB before adding events to a local calendar. Existing UIDs are kept and unsupported events skipped. Desktop can export an event, series or local calendar. Local creation and import send no invitations. |
 
-Follow-ups and receipt records live on this device and move with their message. Permanently deleting the message or removing the account deletes its records. Settings backups exclude these records, original mail and local calendars. Save records, messages, files and calendars separately before switching devices.
+Follow-ups and receipt records live on this device and move with their message. Automatic cleanup skips mail linked to follow-ups, receipts, calendar events or attachments kept offline, including copies under other labels of the same account. Manually deleting the message permanently or removing the account deletes its records. Settings backups exclude these records, original mail and local calendars. Save records, messages, files and calendars separately before switching devices.
 
 ### Continue follow-ups and expenses on a new device
 

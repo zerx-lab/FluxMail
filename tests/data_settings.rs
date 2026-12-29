@@ -832,6 +832,37 @@ fn cleanup_is_confirmed_applied_changed_and_turned_off() {
 }
 
 #[test]
+fn cleanup_preview_and_execution_exclude_saved_follow_ups_and_receipts() {
+    let dir = tempdir().unwrap();
+    let id = seed_record(dir.path(), true);
+    let mut app = open(dir.path());
+    app.press(ADD_RULE).unwrap();
+    choose_folder(&mut app, "Receipts");
+    wait_for(&mut app, "Messages that match right now: 1");
+    app.on_dialog(|dialog| {
+        assert!(
+            dialog
+                .message
+                .as_deref()
+                .unwrap()
+                .starts_with("Messages moved to Trash now: 1.")
+        );
+        DialogAnswer::Press("Turn on cleanup".to_owned())
+    });
+    app.press(TURN_ON).unwrap();
+    app.wait_for_gone(TURN_ON, TIMEOUT).unwrap();
+    let db = storage(dir.path());
+    let row = db.summaries(&[id]).unwrap().remove(0);
+    assert_eq!(
+        db.mailbox(row.mailbox).unwrap().unwrap().mailbox.path,
+        ["Receipts"]
+    );
+    let record = db.message_record(id).unwrap().unwrap();
+    assert_eq!(record.task.unwrap().note, "In transit");
+    assert_eq!(record.expense.unwrap().number, "INV-123");
+}
+
+#[test]
 fn cleanup_does_not_count_a_message_put_by_for_later_or_just_back_from_a_snooze() {
     let dir = tempdir().unwrap();
     let folders = seed(dir.path());

@@ -431,6 +431,10 @@ impl Engine {
                 self.template_draft(&request).map(Response::TemplateDraft)
             }
             Query::ReplyReminders => self.reply_reminders().map(Response::ReplyReminders),
+            Query::RetentionPreview(policy) => {
+                let (count, more) = self.retention_preview(policy)?;
+                Ok(Response::RetentionPreview { count, more })
+            }
             Query::RetentionPolicies => self.retention_policies().map(Response::RetentionPolicies),
             Query::ExportMailbox {
                 mailbox,

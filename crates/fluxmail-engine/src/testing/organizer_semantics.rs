@@ -444,6 +444,11 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
     .unwrap();
     assert_eq!(db.organizer(&pending).unwrap().rows, 2);
     for status in [ExpenseStatus::Pending, ExpenseStatus::Ignored] {
+        assert_eq!(
+            db.protected_from_cleanup(&[primary, independent]).unwrap(),
+            vec![primary]
+        );
+        assert_eq!(db.protected_from_cleanup(&[copy]).unwrap(), vec![copy]);
         let page = db.organizer(&cleanup).unwrap();
         assert_eq!(page.rows, 1);
         assert_eq!(page.items[0].message.id, independent);
@@ -471,6 +476,11 @@ fn organizer_respects_a_protected_copy_under_another_label_in_the_same_account()
     }
     db.set_message_record(copy, &MessageRecord::default())
         .unwrap();
+    assert!(
+        db.protected_from_cleanup(&[primary, copy])
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(db.organizer(&cleanup).unwrap().rows, 2);
 }
 
@@ -490,6 +500,10 @@ fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
     let source = indexed_file(&mut db, copy);
     assert!(db.retain_attachment(&source, Some(b"file")).unwrap());
     let original = insert(&mut db, inbox, letter);
+    assert_eq!(
+        db.protected_from_cleanup(&[original]).unwrap(),
+        vec![original]
+    );
     let expenses = query(OrganizerView::Expenses(ExpenseFilter::Unreviewed));
     let page = db.organizer(&expenses).unwrap();
     assert_eq!(page.rows, 1);
@@ -499,6 +513,11 @@ fn organizer_finds_the_indexed_label_and_protects_its_offline_file() {
     indexed_file(&mut db, original);
     assert_eq!(db.organizer(&expenses).unwrap().rows, 1);
     assert!(db.retain_attachment(&source, None).unwrap());
+    assert!(
+        db.protected_from_cleanup(&[original, copy])
+            .unwrap()
+            .is_empty()
+    );
     let shown = db.organizer(&cleanup).unwrap();
     assert_eq!(shown.rows, 1);
     assert_eq!(shown.items[0].message.id, original);

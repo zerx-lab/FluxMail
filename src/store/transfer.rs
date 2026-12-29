@@ -8,7 +8,6 @@
 mod files;
 
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
     time::Duration,
@@ -16,8 +15,8 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, ArchiveFormat, BackupExport, BackupIssue, Bytes, Command, ExportReport, FailureKind,
-    ImportReport, MailboxId, MailboxRole, MessageFormat, MessageId, MessageSummary, Query,
-    RecordArchive, RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy, Search,
+    ImportReport, MailboxId, MailboxRole, MessageFormat, MessageId, Query, RecordArchive,
+    RecordImport, Response, RestoreReport, RetentionAction, RetentionPolicy, Search,
     SearchCriteria, SearchScope, ServerSettings,
 };
 use nsh_core::prelude::*;
@@ -32,8 +31,6 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How many matches one search page asks for.
 const MATCH_PAGE: u32 = 500;
-
-const DAY_SECS: u32 = 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferJob {
@@ -623,9 +620,7 @@ impl Store {
                 ..SearchCriteria::default()
             },
         };
-        let (messages, _) = self
-            .matching(mailbox, criteria, usize::MAX, |_| true)
-            .await?;
+        let messages = self.matching(mailbox, criteria).await?;
         if messages.is_empty() {
             return Err(Message::Label("data.export.none"));
         }
@@ -814,15 +809,12 @@ impl Store {
         })
     }
 
-    /// The folder's messages that match and that `keep` accepts, at most
-    /// about `cap`, and whether there may be more.
+    /// The messages that match a filtered folder export.
     async fn matching(
         self,
         mailbox: MailboxId,
         criteria: SearchCriteria,
-        cap: usize,
-        keep: impl Fn(&MessageSummary) -> bool,
-    ) -> Result<(Vec<MessageId>, bool), Message> {
+    ) -> Result<Vec<MessageId>, Message> {
         let mut found = Vec::new();
         let mut cursor = None;
         loop {
@@ -835,15 +827,10 @@ impl Store {
                     cursor,
                 })
                 .await?;
-            found.extend(
-                page.messages
-                    .iter()
-                    .filter(|message| keep(message))
-                    .map(|message| message.id),
-            );
+            found.extend(page.messages.iter().map(|message| message.id));
             cursor = page.next;
-            if cursor.is_none() || found.len() >= cap {
-                return Ok((found, cursor.is_some()));
+            if cursor.is_none() {
+                return Ok(found);
             }
         }
     }
@@ -922,49 +909,18 @@ impl Store {
         })
     }
 
-    /// How many messages the policy takes now, and whether there are more
-    /// than were counted. It takes what the engine's cleanup takes: nothing
-    /// put by for later, a message back from a snooze by the time it came
-    /// back, and in Trash by the time a message got there.
+    /// Preview with the same clock and protection rules used by the timer.
     pub(crate) async fn retention_matches(
         self,
         policy: RetentionPolicy,
     ) -> Result<(usize, bool), Message> {
-        let in_trash = self.mailboxes.with_untracked(|folders| {
-            folders
-                .iter()
-                .any(|folder| folder.id == policy.mailbox && folder.role == MailboxRole::Trash)
-        });
-        let age = policy.older_than_days.saturating_mul(DAY_SECS);
-        let cutoff = crate::ui::now_seconds()
-            .map(|now| now.saturating_sub(i64::from(age)).saturating_add(1));
-        let saved_before = cutoff.filter(|_| in_trash);
-        let awaiting_reply: HashSet<MessageId> = self.reply_reminders.with_untracked(|reminders| {
-            reminders
-                .iter()
-                .filter(|reminder| !reminder.fired)
-                .map(|reminder| reminder.message)
-                .collect()
-        });
-        let criteria = SearchCriteria {
-            older_than: saved_before.is_none().then_some(age),
-            saved_before,
-            unread: policy.only_read.then_some(false),
-            flagged: policy.skip_flagged.then_some(false),
-            ..SearchCriteria::default()
-        };
-        let (messages, more) = self
-            .matching(policy.mailbox, criteria, 1000, |message| {
-                message.snoozed_until.is_none()
-                    && message
-                        .returned_at
-                        .is_none_or(|at| cutoff.is_none_or(|cutoff| at < cutoff))
-                    && !message.set_aside
-                    && !message.pinned
-                    && !awaiting_reply.contains(&message.id)
-            })
-            .await?;
-        Ok((messages.len(), more))
+        match self.request(Query::RetentionPreview(policy)).await? {
+            Response::RetentionPreview { count, more } => Ok((
+                usize::try_from(count).map_err(|_| Message::MailOperation)?,
+                more,
+            )),
+            _ => Err(Message::MailOperation),
+        }
     }
 
     pub(crate) async fn set_retention(self, policy: RetentionPolicy) -> Result<(), Message> {

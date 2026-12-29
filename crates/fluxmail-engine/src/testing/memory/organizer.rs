@@ -27,6 +27,23 @@ fn candidate(stored: &StoredMessage) -> bool {
     has_term(&stored.summary.subject) || receipt_name(stored).is_some()
 }
 
+fn linked(data: &StorageData, stored: &StoredMessage) -> bool {
+    stored.record != MessageRecord::default()
+        || stored.parts.iter().any(|p| p.retained)
+        || data
+            .calendar_events
+            .iter()
+            .any(|event| event.message == Some(stored.summary.id))
+}
+
+pub(super) fn protected(data: &StorageData, stored: &StoredMessage) -> bool {
+    linked(data, stored)
+        || data
+            .messages
+            .iter()
+            .any(|other| same_server_message(stored, other) && linked(data, other))
+}
+
 fn safe_to_clean(data: &StorageData, stored: &StoredMessage) -> bool {
     let m = &stored.summary;
     m.flags.seen
@@ -38,15 +55,11 @@ fn safe_to_clean(data: &StorageData, stored: &StoredMessage) -> bool {
         && m.snoozed_until.is_none()
         && m.screening == Screening::Clear
         && m.tags.is_empty()
-        && stored.record == MessageRecord::default()
+        && !linked(data, stored)
         && !data
             .reminders
             .iter()
             .any(|reminder| reminder.message == m.id)
-        && !data
-            .calendar_events
-            .iter()
-            .any(|event| event.message == Some(m.id))
         && m.follow_up.is_none()
         && !matches!(
             data.role_of(stored),
@@ -63,7 +76,6 @@ fn safe_to_clean(data: &StorageData, stored: &StoredMessage) -> bool {
             .keywords
             .iter()
             .any(|k| k.eq_ignore_ascii_case("important") || k.eq_ignore_ascii_case("$important"))
-        && !stored.parts.iter().any(|p| p.retained)
 }
 
 fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {

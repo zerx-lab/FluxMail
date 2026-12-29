@@ -624,6 +624,8 @@ pub enum Query {
     ReplyReminders,
     /// The retention policies, by folder.
     RetentionPolicies,
+    /// A read-only run of the same selection used for scheduled cleanup.
+    RetentionPreview(RetentionPolicy),
     /// Writes every message of a folder to `path` through the host the
     /// engine runs in, a piece at a time, so that a folder larger than memory
     /// exports: [`ArchiveFormat::Mbox`](crate::ArchiveFormat) makes one mbox
@@ -792,6 +794,7 @@ pub enum Response {
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
     RetentionPolicies(Vec<RetentionPolicy>),
+    RetentionPreview { count: u32, more: bool },
     ExportMailbox(crate::ExportReport),
     ExportAccount(crate::ExportReport),
     ExportBackup(crate::BackupExport),

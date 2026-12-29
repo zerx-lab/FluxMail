@@ -349,16 +349,41 @@ fn expense_filter(filter: ExpenseFilter) -> String {
     }
 }
 
+fn linked(m: &str, record: &str) -> String {
+    format!(
+        "({record}.message_id IS NOT NULL
+            OR EXISTS (SELECT 1 FROM attachment_pins p WHERE p.message_id = {m}.id)
+            OR EXISTS (SELECT 1 FROM calendar_events ev WHERE ev.message_id = {m}.id))"
+    )
+}
+
+/// One lookup per cleanup page. A second label may hold the only record.
+pub(crate) fn protected(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> Result<Vec<MessageId>, StorageError> {
+    let sql = format!(
+        "SELECT m.id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         LEFT JOIN message_records r ON r.message_id = m.id
+         WHERE m.id IN (SELECT value FROM json_each(?)) AND ({} OR NOT ({}))",
+        linked("m", "r"),
+        no_other_copy(&linked("c", "cr"))
+    );
+    query(db, &sql, vec![encode(&ids)?.into()])?
+        .iter()
+        .map(|row| Ok(MessageId::new(column(row, "id")?)))
+        .collect()
+}
+
 fn safe_to_clean(m: &str, folder: &str, record: &str, reminder: &str) -> String {
+    let protected = linked(m, record);
     format!(
         "{m}.seen = 1 AND {m}.flagged = 0 AND {m}.pinned = 0 AND {m}.set_aside = 0
          AND {m}.draft = 0 AND {m}.pending = 0 AND {m}.snoozed_until IS NULL AND {m}.screening = 0
-         AND {m}.tags = '[]' AND {record}.message_id IS NULL AND {reminder}.message_id IS NULL
+         AND {m}.tags = '[]' AND NOT {protected} AND {reminder}.message_id IS NULL
          AND {m}.follow_up_due IS NULL AND {m}.follow_up_done IS NULL AND {m}.priority IS NOT 1
          AND {folder}.role NOT IN ('sent','important','junk','trash','drafts')
-         AND NOT EXISTS (SELECT 1 FROM json_each({m}.keywords) k WHERE lower(k.value) IN ('important','$important'))
-         AND NOT EXISTS (SELECT 1 FROM attachment_pins p WHERE p.message_id = {m}.id)
-         AND NOT EXISTS (SELECT 1 FROM calendar_events ev WHERE ev.message_id = {m}.id)"
+         AND NOT EXISTS (SELECT 1 FROM json_each({m}.keywords) k WHERE lower(k.value) IN ('important','$important'))"
     )
 }
 

@@ -252,6 +252,66 @@ fn what_the_person_put_by_for_later_is_left_alone() {
 }
 
 #[test]
+fn preview_and_automatic_deletion_keep_local_tasks_and_expenses_until_removed() {
+    use fluxmail_proto::{Expense, ExpenseStatus, MailTask, MessageRecord, TaskStatus};
+    let rig = Rig::new(server_with_mail());
+    let inbox = rig.mailbox("INBOX").id;
+    let mut storage = rig.fx.storage.clone();
+    let first = rig.id_of(inbox, "Old read");
+    let second = rig.id_of(inbox, "Old unread");
+    let policy = policy(inbox, 60, RetentionAction::Delete);
+    let preview = |count| {
+        assert_eq!(
+            rig.engine.query(Query::RetentionPreview(policy)).unwrap(),
+            Response::RetentionPreview { count, more: false }
+        )
+    };
+    preview(3);
+    storage
+        .set_message_record(
+            first,
+            &MessageRecord {
+                task: Some(MailTask {
+                    status: TaskStatus::Done,
+                    note: "Keep handover".to_owned(),
+                    due: None,
+                    remind_at: None,
+                }),
+                expense: None,
+            },
+        )
+        .unwrap();
+    storage
+        .set_message_record(
+            second,
+            &MessageRecord {
+                task: None,
+                expense: Some(Expense {
+                    status: ExpenseStatus::Reimbursed,
+                    note: "Travel".to_owned(),
+                    number: "AC123".to_owned(),
+                    currency: "CNY".to_owned(),
+                    hundredths: Some(5248),
+                }),
+            },
+        )
+        .unwrap();
+    preview(1);
+    set(&rig, policy).unwrap();
+    assert_eq!(
+        subjects(&rig, "INBOX"),
+        ["Old read", "Old unread", "Recent"]
+    );
+    preview(0);
+    storage
+        .set_message_record(first, &MessageRecord::default())
+        .unwrap();
+    preview(1);
+    set(&rig, policy).unwrap();
+    assert_eq!(subjects(&rig, "INBOX"), ["Old unread", "Recent"]);
+}
+
+#[test]
 fn the_days_of_a_message_back_from_a_snooze_count_from_its_return() {
     let rig = Rig::new(server_with_mail());
     let inbox = rig.mailbox("INBOX").id;

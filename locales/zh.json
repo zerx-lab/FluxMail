@@ -1502,7 +1502,7 @@
   "data.import.not_mbox": "这不是 mbox 或 eml 文件。",
   "data.import.not_maildir": "这个文件夹不是 Maildir，请选择含有“cur”或“new”文件夹的目录。",
   "data.retention.title": "自动清理",
-  "data.retention.about": "自动归档、移到废纸篓或删除文件夹里的旧邮件。FluxMail 打开时每小时检查一次。稍后处理、暂放、置顶的邮件和还在等回复提醒的邮件不会被清理。稍后处理的邮件回来后，从回来时开始计算天数。由 FluxMail 移到废纸篓的邮件，从移入时开始计算天数。",
+  "data.retention.about": "打开应用时每小时检查一次。稍后处理、暂放、置顶、等待回复提醒的邮件会保留。同一账户的任一标签下有待办、票据、关联日程或保留的离线附件时，也会保留邮件。稍后处理的邮件从返回时计算天数，由 FluxMail 移到废纸篓的邮件从移入时计算天数。",
   "data.retention.loading": "正在载入清理规则",
   "data.retention.empty": "没有自动清理的文件夹。",
   "data.retention.add": "添加清理规则…",

@@ -326,8 +326,14 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
         })
     });
     let matches = resource(
-        move || ready.get(),
-        move |policy, _| async move { store.retention_matches(policy).await },
+        move || {
+            Some((
+                ready.get()?,
+                store.mail_revision(),
+                store.attachment_revision(),
+            ))
+        },
+        move |(policy, _, _), _| async move { store.retention_matches(policy).await },
     );
     let ask = move |leave: Box<dyn FnOnce()>| {
         if saving.get_untracked() || asking.get_untracked() {
