@@ -917,6 +917,174 @@ fn an_event_from_mail_is_never_edited_but_can_be_deleted() {
 }
 
 #[test]
+fn reuse_event_copies_the_overnight_exception_and_its_reminders_without_the_series() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    personal(&mut db);
+    let team = db
+        .insert_calendar("Team", KeywordHue::Teal, CalendarKind::Local, None, true)
+        .unwrap()
+        .id;
+    let alarms = vec![
+        EventReminder { minutes_before: 5 },
+        EventReminder { minutes_before: 20 },
+    ];
+    let original = db
+        .insert_calendar_event(&CalendarEvent {
+            description: Some("Base description".to_owned()),
+            location: Some("Office".to_owned()),
+            overrides: vec![EventOverride {
+                recurrence_id: at(9),
+                start: Some(at(23)),
+                end: Some(at(25)),
+                summary: Some("Late support".to_owned()),
+                location: Some("Remote".to_owned()),
+                description: Some(String::new()),
+                reminders: Some(alarms.clone()),
+                attendees: Vec::new(),
+                message: None,
+                cancelled: false,
+            }],
+            ..series(team, "Weekly", 9, "FREQ=WEEKLY;COUNT=3")
+        })
+        .unwrap();
+    drop(db);
+    let mut app = open(dir.path());
+    let shifted = "role:button[/, Late support, Remote, Team, /] >> nth=0";
+    app.wait_for(shifted).unwrap();
+    app.press(shifted).unwrap();
+    app.wait_for("role:button[Use as template]").unwrap();
+    app.press("role:button[Use as template]").unwrap();
+    app.wait_for_gone("role:button[Use as template]", TIMEOUT)
+        .unwrap();
+    app.wait_for("role:button[Calendar: Team]").unwrap();
+    app.wait_for("role:button[Repeat: Does not repeat]")
+        .unwrap();
+    app.wait_for("role:button[Reminder: Custom]").unwrap();
+    assert!(!has(&app, "role:button[Delete]"));
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events.len(), 2);
+    assert!(events.contains(&original));
+    let copy = events.iter().find(|e| e.id != original.id).unwrap();
+    assert_ne!(copy.uid, original.uid);
+    assert_eq!(copy.calendar, team);
+    assert_eq!(copy.summary, "Late support");
+    assert_eq!(copy.location.as_deref(), Some("Remote"));
+    assert!(copy.description.is_none());
+    assert_eq!(copy.reminders, alarms);
+    assert_eq!(copy.start.seconds, at(47).seconds);
+    assert_eq!(copy.end.seconds, at(49).seconds);
+    assert!(copy.recurrence.is_none() && copy.exdates.is_empty() && copy.overrides.is_empty());
+}
+
+#[test]
+fn reuse_event_from_an_invitation_can_be_rescheduled_without_copying_people_or_mail() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let local = personal(&mut db);
+    let mail = invitations(&mut db, "Work", None);
+    let invitation = db
+        .insert_calendar_event(&CalendarEvent {
+            description: Some("Prepare a demo".to_owned()),
+            organizer: Some(person("ada@example.org", ParticipationStatus::Accepted)),
+            attendees: vec![person("bo@example.org", ParticipationStatus::NeedsAction)],
+            message: Some(fluxmail_proto::MessageId::new(42)),
+            ..hour_long(mail, "Kickoff", 9)
+        })
+        .unwrap();
+    db.insert_calendar_event(&hour_long(local, "Morning review", 24 + 9))
+        .unwrap();
+    drop(db);
+
+    let mut app = open(dir.path());
+    let original = "role:button[/, Kickoff, Work, /]";
+    app.wait_for(original).unwrap();
+    let reuse = |app: &mut Headless| {
+        app.right_click(original).unwrap();
+        app.press("role:menuitem[Use as template]").unwrap();
+        app.wait_for("role:button[Calendar: Personal]").unwrap();
+    };
+    reuse(&mut app);
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(SAVE, TIMEOUT).unwrap();
+    reuse(&mut app);
+    app.press("role:button[Find a time]").unwrap();
+    let slot = "role:button[Use Wednesday, Jan 2, 2030, 10:00 AM – 11:00 AM]";
+    app.wait_for(slot).unwrap();
+    app.press(slot).unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events.len(), 3);
+    assert!(events.contains(&invitation));
+    let copy = events
+        .iter()
+        .find(|e| e.calendar == local && e.summary == "Kickoff")
+        .unwrap();
+    assert_ne!(copy.uid, invitation.uid);
+    assert_eq!(copy.description.as_deref(), Some("Prepare a demo"));
+    assert!(copy.message.is_none() && copy.organizer.is_none() && copy.attendees.is_empty());
+    assert_eq!(copy.start.seconds, at(34).seconds);
+    assert_eq!(copy.end.seconds, at(35).seconds);
+    assert!(copy.reminders.is_empty());
+}
+
+#[test]
+fn reuse_event_on_a_phone_preserves_the_local_dates_of_a_multi_day_event() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let local = personal(&mut db);
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    let original = db
+        .insert_calendar_event(&CalendarEvent {
+            start: EventTime {
+                all_day: true,
+                ..at(0)
+            },
+            end: EventTime {
+                all_day: true,
+                ..at(48)
+            },
+            ..hour_long(local, "Show", 0)
+        })
+        .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "Pacific/Kiritimati");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let show = "role:button[/, Show, Personal, /] >> nth=0";
+    app.wait_for(show).unwrap();
+    app.press(show).unwrap();
+    let reuse = "role:button[Use as template]";
+    app.wait_for(reuse).unwrap();
+    let button = bounds(&app, reuse);
+    assert!(
+        button.right() <= px(360.0) && button.size.height >= px(48.0),
+        "{button:?}"
+    );
+    app.press(reuse).unwrap();
+    app.wait_for(SAVE).unwrap();
+    assert!(!has(&app, "role:button[Find a time]"));
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events.len(), 2);
+    let copy = events.iter().find(|e| e.id != original.id).unwrap();
+    assert!(copy.start.all_day && copy.end.all_day);
+    assert_eq!(copy.start.seconds, at(48).seconds);
+    assert_eq!(copy.end.seconds, at(96).seconds);
+}
+
+#[test]
 fn the_link_of_an_event_opens_and_a_doubtful_one_asks_first() {
     const CALL: &str = "https://meet.example.com/design";
     const PLAIN: &str = "http://meet.example.com/retro";

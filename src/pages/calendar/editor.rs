@@ -2,6 +2,7 @@
 //! and bring back events.
 
 mod free;
+pub(super) mod reuse;
 
 use std::rc::Rc;
 
@@ -42,6 +43,15 @@ pub(super) enum Edit {
         calendar: Option<CalendarId>,
         failed: Option<Message>,
     },
+    /// Only the visible details of one occurrence, on a new date.
+    Reuse {
+        when: When,
+        calendar: Option<CalendarId>,
+        title: String,
+        location: String,
+        description: String,
+        reminders: Vec<EventReminder>,
+    },
     /// The whole event, and the occurrence of it that was pressed.
     Event {
         event: Box<CalendarEvent>,
@@ -52,7 +62,7 @@ pub(super) enum Edit {
 impl Edit {
     fn event(&self) -> Option<&CalendarEvent> {
         match self {
-            Self::New { .. } => None,
+            Self::New { .. } | Self::Reuse { .. } => None,
             Self::Event { event, .. } => Some(event),
         }
     }
@@ -481,6 +491,11 @@ impl Fields {
                 when,
                 calendar: chosen,
                 ..
+            }
+            | Edit::Reuse {
+                when,
+                calendar: chosen,
+                ..
             } => {
                 let mut fields = Self {
                     title: String::new(),
@@ -494,6 +509,19 @@ impl Fields {
                     repeat: Repeat::Never,
                     count: String::new(),
                 };
+                if let Edit::Reuse {
+                    title,
+                    location,
+                    description,
+                    reminders,
+                    ..
+                } = edit
+                {
+                    fields.title.clone_from(title);
+                    fields.location.clone_from(location);
+                    fields.description.clone_from(description);
+                    fields.reminder = Reminder::from_list(reminders);
+                }
                 fields.take(*when);
                 fields
             }
@@ -808,11 +836,15 @@ impl Fields {
             reminders: match self.reminder {
                 Reminder::None => Vec::new(),
                 Reminder::Before(minutes_before) => vec![EventReminder { minutes_before }],
-                Reminder::Kept => event.map(|e| e.reminders.clone()).unwrap_or_default(),
+                Reminder::Kept => match edit {
+                    Edit::Reuse { reminders, .. } => reminders.clone(),
+                    _ => event.map(|e| e.reminders.clone()).unwrap_or_default(),
+                },
             },
             attendees: event.map(|e| e.attendees.clone()).unwrap_or_default(),
             message: match edit {
                 Edit::New { message, .. } => *message,
+                Edit::Reuse { .. } => None,
                 Edit::Event { event, .. } => event.message,
             },
         })
@@ -1022,7 +1054,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     };
     let (typed, failed) = match edit.as_ref() {
         Edit::New { title, failed, .. } => (title.clone(), failed.clone()),
-        Edit::Event { .. } => (opening.title.clone(), None),
+        Edit::Event { .. } | Edit::Reuse { .. } => (opening.title.clone(), None),
     };
     let title = signal(typed);
     let location = signal(opening.location.clone());
@@ -1209,7 +1241,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             });
         }
     };
-    let picked_time = signal(false);
+    let picked_time = signal(matches!(edit.as_ref(), Edit::Reuse { .. }));
     let submit = {
         let edit = Rc::clone(&edit);
         let series_base = Rc::clone(&series_base);
@@ -1289,7 +1321,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             instance: occurrence.instance,
             scope,
         }),
-        Edit::New { .. } => None,
+        Edit::New { .. } | Edit::Reuse { .. } => None,
     };
     let conflict = conflicts(planner, interval, own);
 
@@ -1340,6 +1372,10 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 }
             )
             .then(|| ui::note(tr("calendar.from_mail.hint"))),
+        )
+        .child(
+            matches!(edit.as_ref(), Edit::Reuse { .. })
+                .then(|| ui::note(tr("calendar.reuse.hint"))),
         )
         .child(
             ui::text_field("calendar.field.title", title)

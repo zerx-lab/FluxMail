@@ -640,6 +640,19 @@ fn card_contents(
                 .element_ref(&first)
                 .on_press(edit)
         }))
+        .child({
+            let occurrence = Rc::clone(&occurrence);
+            let reuse = ui::card_action(Icon::Copy, "calendar.reuse.action", None);
+            let reuse = if !own && occurrence.message.is_none() {
+                reuse.element_ref(&first)
+            } else {
+                reuse
+            };
+            reuse.on_press(move || {
+                planner.peeks.close_back();
+                editor::reuse::open(planner, &occurrence);
+            })
+        })
         .child((!own).then(|| {
             let occurrence = Rc::clone(&occurrence);
             ui::card_action(Icon::Trash, "calendar.delete", Some("backspace"))

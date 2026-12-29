@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use super::{
     Planner,
     drags::Hold,
-    editor::Scope,
+    editor::{Scope, reuse},
     layout::Bar,
     model::{self, Entry},
     moves,
@@ -148,6 +148,13 @@ pub(super) fn with_menu(
         }))
 }
 
+fn reuse_item(planner: Planner, event: &Rc<CalendarOccurrence>) -> nsh_base::MenuItemElement {
+    let event = Rc::clone(event);
+    ui::menu_item(Some(Icon::Copy), tr("calendar.reuse.action"), move || {
+        reuse::open(planner, &event);
+    })
+}
+
 /// The menu of an event of the person's own.
 fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
     let deletes = |key: &'static str, glyph: Option<Icon>, scope: Scope| {
@@ -168,6 +175,7 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
                 planner.open(Rc::clone(&edited));
             },
         ))
+        .child(reuse_item(planner, event))
         .child(event.message.map(|message| {
             ui::menu_item(Some(Icon::MailOpen), tr("calendar.open_mail"), move || {
                 moves::open_mail(planner, message, &linked)
@@ -207,14 +215,19 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         moves::discard(planner, Rc::clone(&deleted));
     });
     let Some(message) = event.message else {
-        return view().child(delete);
+        return view()
+            .child(reuse_item(planner, event))
+            .child(ui::menu_separator())
+            .child(delete);
     };
     let opened = Rc::clone(event);
-    let items = view().child(ui::menu_item(
-        Some(Icon::MailOpen),
-        tr("calendar.open_mail"),
-        move || moves::open_mail(planner, message, &opened),
-    ));
+    let items = view()
+        .child(ui::menu_item(
+            Some(Icon::MailOpen),
+            tr("calendar.open_mail"),
+            move || moves::open_mail(planner, message, &opened),
+        ))
+        .child(reuse_item(planner, event));
     let Some(given) = planner.answer(event) else {
         return items.child(ui::menu_separator()).child(delete);
     };
