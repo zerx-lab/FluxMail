@@ -599,6 +599,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Gives a group exactly the members `keys` ([`vcard::member_key`]s).
+    pub(super) fn set_contact_group_keys(
+        &self,
+        id: ContactId,
+        keys: Vec<String>,
+    ) -> Result<(), Error> {
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let group = visible_group(&*storage, id)?;
+        write_members(&mut *storage, group, keys, now)?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
     pub(super) fn rename_contact_group(&self, id: ContactId, name: &str) -> Result<(), Error> {
         let name = group_name(name)?;
         let now = self.shared.clock.now();

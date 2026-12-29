@@ -657,6 +657,36 @@ pub enum Query {
         #[serde(default)]
         secret_key_passphrase: Option<String>,
     },
+    /// Whether the settings changed on this device since `state`
+    /// ([`Event::SettingsApplied`]) was written.
+    SettingsEdited {
+        state: Option<Bytes>,
+        #[serde(default)]
+        left_out: Vec<EmailAddress>,
+    },
+    /// Merges this device's settings with the copy that the person's devices
+    /// share, setting by setting: what changed on one side since `state`
+    /// wins, and this device wins where both changed. Where there is no
+    /// `state` to tell, the two stay as they are. Changes nothing here: the
+    /// answer goes to the shared copy, then to [`Command::ApplySettings`].
+    ///
+    /// The shared copy never holds a password, a token, a secret key, or
+    /// what this device trusts (authorities, pins, verified keys). Automatic
+    /// replies and rules that send mail stay out as well: each device would
+    /// send its own. Rules and replies a mail server keeps are not in it,
+    /// because every device sees them there.
+    MergeSettings {
+        /// The shared copy; `None` when there is none yet.
+        cloud: Option<Bytes>,
+        state: Option<Bytes>,
+        /// Accounts of this device that are not shared. What the copy holds
+        /// of them stays as it is.
+        #[serde(default)]
+        left_out: Vec<EmailAddress>,
+        /// Accounts to take out of the shared copy.
+        #[serde(default)]
+        remove: Vec<EmailAddress>,
+    },
     /// Which folders announce new mail and which senders are marked.
     NewMailSettings,
     /// Translates text segments with the requested translation provider.
@@ -792,6 +822,8 @@ pub enum Response {
     RetentionPolicies(Vec<RetentionPolicy>),
     ExportMail(crate::ExportReport),
     ExportBackup(crate::BackupExport),
+    SettingsEdited(bool),
+    MergeSettings(crate::SettingsMerge),
     NewMailSettings(crate::NewMailSettings),
     SenderGroups(Vec<crate::SenderGroup>),
     ScopePage(crate::ScopePage),
@@ -1936,6 +1968,21 @@ pub enum Command {
         #[serde(default)]
         secret_key_passphrase: Option<String>,
     },
+    /// Brings this device up to `data`, the shared copy as
+    /// [`Query::MergeSettings`] made it, with the same `state` and
+    /// `left_out`. An account's server settings are never changed and no
+    /// account is removed; one that is not here is made only when `add`
+    /// names it, without credentials. Tags and keys are added, never
+    /// removed, and a proxy is only set where there is none. Answered with
+    /// [`Event::SettingsApplied`] besides the events of each change.
+    ApplySettings {
+        data: Bytes,
+        state: Option<Bytes>,
+        #[serde(default)]
+        left_out: Vec<EmailAddress>,
+        #[serde(default)]
+        add: Vec<EmailAddress>,
+    },
     /// Decides whether new mail in a folder is announced
     /// ([`Event::NewMail`]); `None` goes back to the default, which announces
     /// an inbox's and no other folder's. Answered with
@@ -2238,6 +2285,8 @@ pub enum Event {
     ExportProgress(crate::ExportProgress),
     /// What a restored backup did, after the events of its changes.
     BackupRestored(crate::RestoreReport),
+    /// [`Command::ApplySettings`] ended.
+    SettingsApplied(crate::SettingsApplied),
     /// The new mail settings after a change made here, replacing what was
     /// known.
     NewMailSettingsChanged(crate::NewMailSettings),
@@ -5300,6 +5349,33 @@ mod tests {
             logo: None,
         });
         round_trip(&Event::BackupRestored(RestoreReport::default()));
+        round_trip(&Query::SettingsEdited {
+            state: None,
+            left_out: Vec::new(),
+        });
+        round_trip(&Query::MergeSettings {
+            cloud: Some(Bytes(b"{}".to_vec())),
+            state: None,
+            left_out: vec![EmailAddress::parse("ada@example.com").unwrap()],
+            remove: Vec::new(),
+        });
+        round_trip(&Response::SettingsEdited(true));
+        round_trip(&Response::MergeSettings(crate::SettingsMerge {
+            data: Bytes(b"{}".to_vec()),
+            changed: true,
+            offered: vec![EmailAddress::parse("ada@example.com").unwrap()],
+            withdrawn: Vec::new(),
+        }));
+        round_trip(&Command::ApplySettings {
+            data: Bytes(b"{}".to_vec()),
+            state: Some(Bytes(b"{}".to_vec())),
+            left_out: Vec::new(),
+            add: vec![EmailAddress::parse("ada@example.com").unwrap()],
+        });
+        round_trip(&Event::SettingsApplied(crate::SettingsApplied {
+            state: Bytes(b"{}".to_vec()),
+            unfinished: true,
+        }));
         round_trip(&Event::MailImported(crate::ImportReport {
             account,
             mailbox: Some(mailbox),

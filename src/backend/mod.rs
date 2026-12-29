@@ -16,7 +16,7 @@ mod local;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use fluxmail_host::{read_certificates, read_smime_authorities};
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use local::{open_default, open_ephemeral};
+pub(crate) use local::{KEYCHAIN_SERVICE, open_default, open_ephemeral};
 
 #[cfg(target_arch = "wasm32")]
 compile_error!(

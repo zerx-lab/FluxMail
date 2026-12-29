@@ -61,6 +61,8 @@ pub(crate) use mail::{
 pub(crate) use mail_list::mail_list_surface;
 pub(crate) use mail_reader::mail_reader_surface;
 pub(crate) use notifications::notifications_settings_surface;
+#[cfg(test)]
+pub(crate) use settings::cloud_settings_surface;
 pub(crate) use settings::{
     certificate_review, export_dialog, over_pages, provide_export_dialog, provide_over_pages,
     settings_tab_surface,

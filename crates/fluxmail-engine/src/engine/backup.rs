@@ -25,7 +25,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use fluxmail_proto::{
     Account, AccountId, Auth, BackupExport, BackupIssue, BackupItem, BackupReason, Bytes,
-    CertificatePin, Contact, ContactFields, EmailAddress, Event, Failure, IdentityFields,
+    CertificatePin, Contact, ContactFields, EmailAddress, Event, Failure, Identity, IdentityFields,
     KeywordHue, MailboxId, NewAccount, NewProxy, NewProxyRoute, PinKind, Proxy, ProxyKind,
     ProxyLogin, ProxyMode, ProxyRoute, RestoreReport, RestoredAccount, RestoredAccountOutcome,
     RevocationPolicy, Rule, RuleAction, Search, SearchScope, SenderDecision, SenderPolicies,
@@ -45,6 +45,7 @@ use crate::{
 /// writes. A restore reads this version and every older one.
 const FORMAT: u32 = 1;
 
+mod sync;
 #[cfg(test)]
 mod tests;
 
@@ -332,15 +333,7 @@ impl Engine {
             } else {
                 all.iter()
                     .filter(|identity| identity.remote_id.is_none())
-                    .map(|identity| IdentityFields {
-                        name: identity.name.clone(),
-                        address: identity.address.clone(),
-                        reply_to: identity.reply_to.clone(),
-                        signature: identity.signature.clone(),
-                        signature_html: identity.signature_html.clone(),
-                        is_default: identity.is_default,
-                        signature_position: identity.signature_position,
-                    })
+                    .map(identity_backup)
                     .collect()
             };
             let junk_filter = storage.junk_filter(id, &[])?.enabled;
@@ -1283,6 +1276,18 @@ impl Engine {
                 .as_str()
                 .eq_ignore_ascii_case(address.as_str())
         }))
+    }
+}
+
+fn identity_backup(identity: &Identity) -> IdentityFields {
+    IdentityFields {
+        name: identity.name.clone(),
+        address: identity.address.clone(),
+        reply_to: identity.reply_to.clone(),
+        signature: identity.signature.clone(),
+        signature_html: identity.signature_html.clone(),
+        is_default: identity.is_default,
+        signature_position: identity.signature_position,
     }
 }
 

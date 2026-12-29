@@ -98,6 +98,11 @@ impl Engine {
         }
     }
 
+    /// Whether this device runs the account's rules.
+    pub(super) fn runs_rules_here(&self, account: AccountId) -> Result<bool, Error> {
+        Ok(self.rule_host(account, host)? == Host::Local)
+    }
+
     /// Replaces the account's rules; nothing changes when the host refuses
     /// any of them.
     pub(super) fn set_rules(&self, account: AccountId, rules: Vec<Rule>) -> Result<(), Error> {

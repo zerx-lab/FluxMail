@@ -17,6 +17,8 @@ mod attachment_security;
 mod attachment_transfer;
 mod backend;
 pub mod bridge;
+#[cfg(not(target_arch = "wasm32"))]
+mod cloud;
 mod commands;
 pub mod extensions;
 mod i18n;
@@ -146,8 +148,23 @@ pub fn test_root_with_extensions(setup: impl FnOnce(Extensions) + Send + 'static
     }))
 }
 
+macro_rules! capabilities {
+    ($more_hosts:literal) => {
+        concat!(
+            r#"{"application":true,"clipboard":true,"audio":true,"fs":{"read":["${cacheDir}/preview"]},"notifications":true,"picker":true,"openUrl":{"schemes":["https","http","tel"]},"network":{"hosts":["cnb.cool","*.cnb.cool","*.fluxmail.cn""#,
+            $more_hosts,
+            r#"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#
+        )
+    };
+}
+
+/// Capabilities declared by FluxMail (kept in sync with `nsh.json`). A
+/// development build also reaches the FluxMail service on this machine.
+#[cfg(debug_assertions)]
+pub const CAPABILITIES_JSON: &str = capabilities!(r#","127.0.0.1""#);
 /// Capabilities declared by FluxMail (kept in sync with `nsh.json`).
-pub const CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"audio":true,"fs":{"read":["${cacheDir}/preview"]},"notifications":true,"picker":true,"openUrl":{"schemes":["https","http","tel"]},"network":{"hosts":["cnb.cool","*.cnb.cool"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#;
+#[cfg(not(debug_assertions))]
+pub const CAPABILITIES_JSON: &str = capabilities!("");
 
 /// Configures any custom [`Root`] with FluxMail's theme tokens, translations,
 /// capabilities, and main window defaults.
@@ -191,15 +208,18 @@ pub struct AppProps {
 pub fn App(props: AppProps) -> impl IntoElement {
     #[cfg(not(target_arch = "wasm32"))]
     let open = if props.ephemeral.get_untracked() {
+        // A test or a preview is nobody's install and has no account.
         backend::open_ephemeral
     } else {
+        if let Some(url) = store::CLOUD_URL {
+            let source: std::rc::Rc<dyn store::CloudSource> =
+                std::rc::Rc::new(cloud::Hosted::new(url));
+            provide_context(source);
+        }
         backend::open_default
     };
     #[cfg(target_arch = "wasm32")]
-    let open = {
-        let _ = props.ephemeral;
-        backend::open_default
-    };
+    let open = { backend::open_default };
     app_shell(open, Some(props.children.get_untracked()), None)
 }
 
@@ -269,6 +289,10 @@ fn app_shell(
         prefs,
         store.notifications(),
     ));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(source) = use_context::<std::rc::Rc<dyn store::CloudSource>>() {
+        provide_context(store::Cloud::start(source, prefs));
+    }
     let residency = Residency::start(store, prefs, nav);
     provide_context(residency);
     let alerts = MailAlerts::start(store, prefs, nav);

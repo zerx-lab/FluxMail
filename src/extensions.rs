@@ -221,6 +221,8 @@ pub enum SurfaceId {
     SettingsNetwork,
     /// Backup, import, export and retention settings section.
     SettingsData,
+    /// FluxMail account and usage report settings section.
+    SettingsCloud,
     /// App version and self-update settings section.
     SettingsAbout,
     Tasks,
@@ -249,6 +251,7 @@ impl SurfaceId {
     pub const SETTINGS_SECURITY: Self = Self::SettingsSecurity;
     pub const SETTINGS_NETWORK: Self = Self::SettingsNetwork;
     pub const SETTINGS_DATA: Self = Self::SettingsData;
+    pub const SETTINGS_CLOUD: Self = Self::SettingsCloud;
     pub const SETTINGS_ABOUT: Self = Self::SettingsAbout;
     pub const TASKS: Self = Self::Tasks;
     pub const ADD_ACCOUNT: Self = Self::AddAccount;
@@ -277,6 +280,7 @@ impl SurfaceId {
             Self::SettingsSecurity => "settingsSecurity",
             Self::SettingsNetwork => "settingsNetwork",
             Self::SettingsData => "settingsData",
+            Self::SettingsCloud => "settingsCloud",
             Self::SettingsAbout => "settingsAbout",
             Self::Tasks => "tasks",
             Self::AddAccount => "addAccount",

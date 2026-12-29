@@ -32,6 +32,9 @@ const ENTRY_LIMIT: Option<usize> = if cfg!(target_os = "windows") {
     None
 };
 
+/// The keychain user of the FluxMail account's token.
+const CLOUD_USER: &str = "fluxmail-cloud";
+
 /// How the header of a split secret begins. A secret that itself begins so is
 /// split whatever its length, and never mistaken for a header.
 const HEADER: &str = "\u{1}fluxmail-parts:";
@@ -65,6 +68,21 @@ impl Keychain {
     /// machine's system keychain.
     pub fn memory() -> Self {
         Self::new("FluxMail", open_memory_store)
+    }
+
+    /// The token of the FluxMail account the app is signed in to. It is the
+    /// app's own, not one of the engine's secrets.
+    pub fn cloud_token(&self) -> Result<Option<String>, SecretsError> {
+        self.read(CLOUD_USER)
+    }
+
+    /// Keeps `token` for [`cloud_token`](Self::cloud_token), or forgets the
+    /// one there.
+    pub fn set_cloud_token(&self, token: Option<&str>) -> Result<(), SecretsError> {
+        match token {
+            Some(token) => self.write(CLOUD_USER, token),
+            None => self.remove(CLOUD_USER),
+        }
     }
 
     fn new(service: &'static str, open: OpenStore) -> Self {

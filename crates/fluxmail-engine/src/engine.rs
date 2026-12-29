@@ -442,6 +442,17 @@ impl Engine {
             } => self
                 .export_backup(secret_key_passphrase.as_deref())
                 .map(Response::ExportBackup),
+            Query::SettingsEdited { state, left_out } => self
+                .settings_edited(state.as_ref(), &left_out)
+                .map(Response::SettingsEdited),
+            Query::MergeSettings {
+                cloud,
+                state,
+                left_out,
+                remove,
+            } => self
+                .merge_settings(cloud.as_ref(), state.as_ref(), &left_out, &remove)
+                .map(Response::MergeSettings),
             Query::NewMailSettings => self.new_mail_settings().map(Response::NewMailSettings),
             Query::SenderGroups {
                 scope,
@@ -790,6 +801,12 @@ impl Engine {
                 self.stop_export(&path);
                 Ok(())
             }
+            Command::ApplySettings {
+                data,
+                state,
+                left_out,
+                add,
+            } => self.apply_settings(&data, state.as_ref(), &left_out, &add),
             Command::RestoreBackup {
                 data,
                 secret_key_passphrase,

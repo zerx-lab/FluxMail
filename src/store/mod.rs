@@ -22,6 +22,9 @@ mod attachments_tests;
 mod avatars;
 mod calendar;
 mod card_dav;
+mod cloud;
+#[cfg(test)]
+mod cloud_tests;
 mod columns;
 mod compose;
 #[cfg(test)]
@@ -86,6 +89,10 @@ pub(crate) use account_tools::{
 };
 pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use attachments::AttachmentBatch;
+pub(crate) use cloud::{
+    CLOUD_URL, Cloud, CloudAccount, CloudFailure, CloudSource, Credentials, Entry, LOCAL_CLOUD,
+    SharedCopy, Standing as CloudStanding, Usage,
+};
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{
     ComposeSender, Submission, next_compose_id, quote_offset_minutes, reserve_compose_ids,
@@ -955,7 +962,10 @@ impl Store {
             Event::MailImported(report) => self.mail_imported(report),
             Event::ExportProgress(progress) => self.export_progressed(&progress),
             Event::ContactsImported(report) => self.contacts_imported(report),
-            Event::TemplatesChanged(_) | Event::NewMailSettingsChanged(_) => {}
+            // Whoever sent the command listens for its end.
+            Event::TemplatesChanged(_)
+            | Event::NewMailSettingsChanged(_)
+            | Event::SettingsApplied(_) => {}
             Event::SenderPoliciesChanged(policies) => self.triage.set_policies(policies),
             Event::ScreenedSendersChanged => self.refresh_screened(),
         }

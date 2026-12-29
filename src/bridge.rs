@@ -1056,6 +1056,7 @@ impl FluxMailNav {
             Some("security") => SettingsSection::Security,
             Some("network") => SettingsSection::Network,
             Some("data") => SettingsSection::Data,
+            Some("cloud") => SettingsSection::Cloud,
             Some(ext) => SettingsSection::Extension(ExtensionId::new(ext)),
         };
         with_active_app(|app| app.nav.open_settings(target))

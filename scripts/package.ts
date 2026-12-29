@@ -187,6 +187,9 @@ try {
   if (!Bun.which("nsh")) fail("the nsh CLI is not on PATH: see https://nsh.dev/docs/installation");
   if (format && process.platform !== "linux") fail("--format is for Linux only");
   const host = hosts[process.platform] ?? fail(`no installer for ${process.platform}`);
+  if (!process.env.FLUXMAIL_CLOUD_URL) {
+    console.warn("warning: FLUXMAIL_CLOUD_URL is not set: this package has no FluxMail account, settings sync or statistics");
+  }
   console.log(`\n${await host()}`);
 } catch (error) {
   if (!(error instanceof Failure)) throw error;

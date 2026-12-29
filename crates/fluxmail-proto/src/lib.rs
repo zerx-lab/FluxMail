@@ -165,7 +165,8 @@ pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, 
 pub use transfer::{
     ArchiveFormat, BackupExport, BackupIssue, BackupItem, BackupReason, ExportFilter,
     ExportProgress, ExportReport, ExportRequest, ExportSource, ImportReport, MailboxNotify,
-    NewMailSettings, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    NewMailSettings, RestoreReport, RestoredAccount, RestoredAccountOutcome, SettingsApplied,
+    SettingsMerge,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

@@ -259,6 +259,32 @@ pub struct BackupExport {
     pub issues: Vec<BackupIssue>,
 }
 
+/// The settings of this device merged with the copy its person's devices
+/// share ([`Query::MergeSettings`](crate::Query::MergeSettings)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsMerge {
+    /// The shared copy as it should be now.
+    pub data: Bytes,
+    /// Whether that differs from the copy that was merged.
+    pub changed: bool,
+    /// Accounts of the shared copy that this device does not have.
+    pub offered: Vec<EmailAddress>,
+    /// Accounts of this device that another device took out of the shared
+    /// copy: they are to be left out from now on.
+    pub withdrawn: Vec<EmailAddress>,
+}
+
+/// What [`Command::ApplySettings`](crate::Command::ApplySettings) left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsApplied {
+    /// How the settings here and the shared copy stand to each other: the
+    /// next merge starts from it. Holds digests, no setting.
+    pub state: Bytes,
+    /// Something is still to be applied or shared, such as a rule whose
+    /// folder has not been synced yet: merge again later.
+    pub unfinished: bool,
+}
+
 /// What a restore did with one account of the backup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -4390,6 +4390,7 @@ dependencies = [
  "tempfile",
  "unicode-properties",
  "url",
+ "uuid",
  "whatlang",
  "xattr",
  "zip 2.6.1",

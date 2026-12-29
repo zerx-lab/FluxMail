@@ -14,7 +14,7 @@ use super::{Backend, BoxFuture, SharedBackend};
 const DATABASE_FILE: &str = "fluxmail.sqlite";
 
 /// The keychain service the app files its secrets under.
-const KEYCHAIN_SERVICE: &str = "FluxMail";
+pub(crate) const KEYCHAIN_SERVICE: &str = "FluxMail";
 
 /// Opens the backend of the platform's data directory.
 ///

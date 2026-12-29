@@ -347,6 +347,15 @@ enum AutoUpdate {
     Off,
 }
 
+/// Whether the app counts itself in FluxMail's anonymous statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum UsageReport {
+    #[default]
+    On,
+    Off,
+}
+
 /// What a swipe across a message row does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -484,6 +493,7 @@ struct Saved {
     folded_groups: BTreeSet<SidebarGroup>,
     calendar: CalendarLook,
     auto_update: AutoUpdate,
+    usage_report: UsageReport,
 }
 
 impl Saved {
@@ -521,6 +531,7 @@ pub(crate) struct Preferences {
     folded_groups: Signal<BTreeSet<SidebarGroup>>,
     calendar: Signal<CalendarLook>,
     auto_update: Signal<AutoUpdate>,
+    usage_report: Signal<UsageReport>,
     notifications: Option<super::Notifications>,
     save_failed: Stored<bool>,
 }
@@ -570,6 +581,7 @@ impl Preferences {
             folded_groups: signal(saved.folded_groups),
             calendar: signal(saved.calendar),
             auto_update: signal(saved.auto_update),
+            usage_report: signal(saved.usage_report),
             notifications: super::try_use_store().map(super::Store::notifications),
             save_failed: stored(false),
         }
@@ -691,6 +703,20 @@ impl Preferences {
     pub(super) fn set_auto_update(self, on: bool) {
         let value = if on { AutoUpdate::On } else { AutoUpdate::Off };
         self.change(self.auto_update, value);
+    }
+
+    /// Whether the anonymous usage report is sent.
+    pub(crate) fn usage_report(self) -> bool {
+        self.usage_report.get() == UsageReport::On
+    }
+
+    pub(super) fn set_usage_report(self, on: bool) {
+        let value = if on {
+            UsageReport::On
+        } else {
+            UsageReport::Off
+        };
+        self.change(self.usage_report, value);
     }
 
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
@@ -872,6 +898,7 @@ impl Preferences {
             folded_groups: self.folded_groups.get_untracked(),
             calendar: self.calendar.get_untracked(),
             auto_update: self.auto_update.get_untracked(),
+            usage_report: self.usage_report.get_untracked(),
         };
         let result = serde_json::to_string(&saved)
             .map_err(|error| error.to_string())

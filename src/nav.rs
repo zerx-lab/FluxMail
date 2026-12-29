@@ -542,6 +542,8 @@ pub(crate) enum SettingsSection {
     Network,
     /// Backups, import, export and how long mail is kept.
     Data,
+    /// The FluxMail account and the anonymous usage report.
+    Cloud,
     /// App version and self-update.
     About,
     /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
@@ -550,7 +552,7 @@ pub(crate) enum SettingsSection {
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 11] = [
+    pub(crate) const ALL: [SettingsSection; 12] = [
         SettingsSection::Accounts,
         SettingsSection::General,
         SettingsSection::Triage,
@@ -561,6 +563,7 @@ impl SettingsSection {
         SettingsSection::Network,
         SettingsSection::Data,
         SettingsSection::Translation,
+        SettingsSection::Cloud,
         SettingsSection::About,
     ];
 
@@ -568,6 +571,7 @@ impl SettingsSection {
     pub(crate) fn is_available(self) -> bool {
         match self {
             SettingsSection::General => is_desktop(),
+            SettingsSection::Cloud => crate::store::CLOUD_URL.is_some(),
             _ => true,
         }
     }
@@ -585,6 +589,7 @@ impl SettingsSection {
             SettingsSection::Security => Some("settings.security"),
             SettingsSection::Network => Some("settings.network"),
             SettingsSection::Data => Some("settings.data"),
+            SettingsSection::Cloud => Some("settings.cloud"),
             SettingsSection::About => Some("settings.about"),
             SettingsSection::Extension(_) => None,
         }
@@ -603,6 +608,7 @@ impl SettingsSection {
             SettingsSection::Security => UiLabel::Key("settings.security"),
             SettingsSection::Network => UiLabel::Key("settings.network"),
             SettingsSection::Data => UiLabel::Key("settings.data"),
+            SettingsSection::Cloud => UiLabel::Key("settings.cloud"),
             SettingsSection::About => UiLabel::Key("settings.about"),
             SettingsSection::Extension(id) => extensions
                 .settings_section(id)

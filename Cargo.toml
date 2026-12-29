@@ -184,6 +184,7 @@ fluxmail-proto.workspace = true
 fluxmail-rtf.workspace = true
 async-channel.workspace = true
 base64.workspace = true
+uuid = { version = "1", features = ["v4"] }
 serde.workspace = true
 serde_json.workspace = true
 jiff.workspace = true

@@ -31,7 +31,7 @@
     "picker": true,
     "windows": { "max": 3, "overlay": true },
     "openUrl": { "schemes": ["https", "http", "tel"] },
-    "network": { "hosts": ["cnb.cool", "*.cnb.cool"] },
+    "network": { "hosts": ["cnb.cool", "*.cnb.cool", "*.fluxmail.cn"] },
     "webview": { "hosts": [] }
   },
   "theme": "theme.json",
