@@ -95,7 +95,7 @@ pub(super) fn action(
         });
     };
     when(
-        move || undo.get() || visible.get() >= 2,
+        move || undo.get() || (!session.meeting.active() && visible.get() >= 2),
         move || {
             view().flex_row().justify_end().px_3().child(
                 ui::sized_button(ui::Variant::Ghost, ButtonSize::Sm, move || {

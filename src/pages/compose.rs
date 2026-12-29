@@ -7,6 +7,7 @@ mod delivery;
 mod editing;
 mod files;
 mod key_lookup;
+mod meeting;
 mod merge;
 mod options;
 mod preflight;
@@ -23,8 +24,8 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AttachmentContent, ComposeId, Correspondent, Draft, Event, NewAttachment, Priority, Protection,
-    QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    AttachmentContent, ComposeId, Correspondent, Draft, Event, NewAttachment, NewInvitation,
+    Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
 };
 use nsh_core::{element::create_root, file_dialog::FileDialog, prelude::*};
 
@@ -124,6 +125,7 @@ struct ComposeSnapshot {
     show_cc: bool,
     show_bcc: bool,
     subject: String,
+    meeting: Option<NewInvitation>,
     editor_mode: EditorMode,
     md_preview: bool,
     markdown: String,
@@ -707,6 +709,7 @@ impl ComposeSession {
                 show_cc: fields.show_cc.try_get()?,
                 show_bcc: fields.show_bcc.try_get()?,
                 subject: fields.subject.try_get()?,
+                meeting: fields.meeting.try_get()?,
                 editor_mode: self.editor_mode.try_get()?,
                 md_preview: self.md_preview.try_get()?,
                 markdown: fields.markdown.try_get()?,
@@ -1127,6 +1130,7 @@ impl FileProblem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Issue {
     NoRecipient,
+    Meeting(&'static str),
     InvalidAddress(&'static str),
     /// Named in a visible field, but gets a blind copy already.
     AlreadyBlind(SharedString),
@@ -1157,6 +1161,7 @@ impl Issue {
     fn text(&self) -> SharedString {
         match self {
             Self::NoRecipient => nsh_core::t!("compose.recipient_required"),
+            Self::Meeting(key) => nsh_core::t!(*key),
             Self::InvalidAddress(field) => {
                 nsh_core::t!("compose.recipient_invalid", field = nsh_core::t!(*field))
             }
@@ -1188,7 +1193,10 @@ impl Issue {
     fn about_recipients(&self) -> bool {
         matches!(
             self,
-            Self::NoRecipient | Self::InvalidAddress(_) | Self::AlreadyBlind(_)
+            Self::NoRecipient
+                | Self::InvalidAddress(_)
+                | Self::AlreadyBlind(_)
+                | Self::Meeting(meeting::BLIND | meeting::SELF | meeting::DUPLICATE)
         )
     }
 }
@@ -1206,6 +1214,7 @@ struct ComposeFields {
     show_cc: Signal<bool>,
     show_bcc: Signal<bool>,
     subject: Signal<String>,
+    meeting: Signal<Option<NewInvitation>>,
     rich_doc: RichDocSession,
     markdown: Signal<String>,
     attachments: Signal<Vec<AttachedFile>>,
@@ -1281,6 +1290,7 @@ impl ComposeFields {
             bcc_input: signal(String::new()),
             show_cc: signal(show_cc),
             show_bcc: signal(show_bcc),
+            meeting: signal(original.and_then(|draft| draft.invitation.clone())),
             subject: signal(
                 original
                     .map(|draft| draft.subject.clone())
@@ -1312,6 +1322,7 @@ impl ComposeFields {
             show_cc: signal(snap.show_cc),
             show_bcc: signal(snap.show_bcc),
             subject: signal(snap.subject.clone()),
+            meeting: signal(snap.meeting.clone()),
             rich_doc: snap.rich_doc.clone(),
             markdown: signal(snap.markdown.clone()),
             attachments: signal(snap.attachments.clone()),
@@ -1368,6 +1379,11 @@ impl ComposeFields {
         draft.cc = cc;
         draft.bcc = bcc;
         draft.subject = self.subject.get_untracked();
+        draft.invitation = self
+            .meeting
+            .get_untracked()
+            .map(|invitation| meeting::prepare(invitation, &draft, sender.address.as_str(), action))
+            .transpose()?;
         draft.priority = self.priority.get_untracked();
         draft.request_receipt = self.request_receipt.get_untracked();
         draft.protection = self.protection.get_untracked();
@@ -1624,12 +1640,22 @@ fn compose_editor_body(
     let picker = signal(None);
     let schedule_open = signal(false);
     let templates_open = signal(false);
+    let meeting = meeting::Control::new(
+        fields.meeting,
+        editing_busy,
+        quote.with_untracked(|quote| {
+            quote
+                .as_ref()
+                .is_none_or(|draft| draft.reply_of.is_none() && draft.forward_of.is_none())
+        }),
+    );
     let fields_for_submit = fields.clone();
     let session_for_submit = session.clone();
     // Undo needs a place that opens the composer again.
     let undo_place = cache.and_then(|cache| Some((cache.nav?, cache)));
     let submit: Rc<dyn Fn(Action)> = Rc::new(move |action: Action| {
         if busy.get_untracked()
+            || meeting.editing()
             || requoting.get_untracked()
             || picker.get_untracked().is_some()
             || importing.get_untracked()
@@ -1838,6 +1864,12 @@ fn compose_editor_body(
             }
             waiting.try_set(None);
 
+            if let Some(invite) = &draft.invitation
+                && let Err(problem) = meeting::check_time(invite, action)
+            {
+                stop(problem);
+                return;
+            }
             let protected = draft.protection.is_some();
             let result = store
                 .queue_composition(draft, submission, &sender, policy.as_ref())
@@ -1888,6 +1920,7 @@ fn compose_editor_body(
     let schedule_confirm =
         move |at, server_hold| schedule_submit(Action::Schedule { at, server_hold });
     let unavailable = move || editing_busy.get() || picker.get().is_some() || importing.get();
+    let letters_only = move || unavailable() || meeting.active();
 
     let attachments_sig = fields.attachments;
     let next_attachment_id = fields.next_attachment_id;
@@ -2170,6 +2203,7 @@ fn compose_editor_body(
                     .items_center()
                     .gap_2()
                     .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
+                    .child(meeting.add_button(false))
                     .child(
                         ui::sized_icon_label_button(
                             Variant::Ghost,
@@ -2177,7 +2211,7 @@ fn compose_editor_body(
                             Icon::FileText,
                             tr("compose.templates.open"),
                         )
-                        .disabled(unavailable)
+                        .disabled(letters_only)
                         .on_press(move || templates_open.set(true)),
                     )
                     .child(
@@ -2187,7 +2221,7 @@ fn compose_editor_body(
                             Icon::Users,
                             tr("compose.merge.open"),
                         )
-                        .disabled(unavailable)
+                        .disabled(letters_only)
                         .on_press(move || merge.show()),
                     )
                     .child(ui::filter_bar(
@@ -2270,19 +2304,20 @@ fn compose_editor_body(
                     })
                     .disabled(unavailable),
                 )
+                .child(meeting.add_button(true))
                 .child(
                     ui::menu_item(
                         Some(Icon::FileText),
                         tr("compose.templates.open"),
                         move || templates_open.set(true),
                     )
-                    .disabled(unavailable),
+                    .disabled(letters_only),
                 )
                 .child(
                     ui::menu_item(Some(Icon::Users), tr("compose.merge.open"), move || {
                         merge.show();
                     })
-                    .disabled(unavailable),
+                    .disabled(letters_only),
                 )
                 .child(ui::menu_separator())
                 .child(delivery::protection_submenu(
@@ -2421,6 +2456,7 @@ fn compose_editor_body(
             sender,
             RecipientSession {
                 quote,
+                meeting,
                 show_cc,
                 show_bcc,
                 busy: editing_busy,
@@ -2841,6 +2877,7 @@ fn compose_editor_body(
                     issue_row(true).into_element(),
                     security.row(false).into_element(),
                     subject_row().into_element(),
+                    meeting.row().into_element(),
                     attachment_bar().into_element(),
                     attachment_security_bar().into_element(),
                     options.notice(attached_size).into_element(),
@@ -2887,6 +2924,7 @@ fn compose_editor_body(
                             .child(recipient_rows())
                             .child(security.row(true))
                             .child(subject_row())
+                            .child(meeting.row())
                             .child(attachment_bar())
                             .child(attachment_security_bar())
                             .child(options.notice(attached_size))
@@ -2905,6 +2943,7 @@ fn compose_editor_body(
         .bg(ui::writing_surface)
         .child(layout)
         .child(schedule_dialog)
+        .child(meeting.dialog(store, mark_dirty))
         .child(template_dialog)
         .child(merge.dialog())
         .child(catalog)
@@ -3258,6 +3297,7 @@ mod tests {
             show_cc: false,
             show_bcc: false,
             subject: "Re: Observation request".to_owned(),
+            meeting: None,
             editor_mode: EditorMode::RichText,
             md_preview: false,
             markdown: String::new(),

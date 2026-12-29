@@ -8,6 +8,7 @@ const EXPOSED_RECIPIENTS: usize = 10;
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct Review {
+    meeting: Option<String>,
     empty_subject: bool,
     missing_file: bool,
     other_account: bool,
@@ -26,6 +27,10 @@ impl Review {
             .chain(&draft.cc)
             .find_map(|person| suspect_domain(&person.address));
         Self {
+            meeting: draft
+                .invitation
+                .as_ref()
+                .map(|invitation| super::meeting::review(draft, invitation)),
             empty_subject: draft.subject.trim().is_empty(),
             missing_file: !draft
                 .attachments
@@ -36,7 +41,8 @@ impl Review {
                 (source.reply_of.is_some() || source.forward_of.is_some())
                     && source.account != draft.account
             }),
-            exposed: (visible >= EXPOSED_RECIPIENTS).then_some(visible),
+            exposed: (draft.invitation.is_none() && visible >= EXPOSED_RECIPIENTS)
+                .then_some(visible),
             domain,
             blind_typo: draft
                 .bcc
@@ -57,6 +63,10 @@ impl Review {
         action: Action,
     ) -> bool {
         let mut items = Vec::new();
+        let invitation = self.meeting.is_some();
+        if let Some(meeting) = self.meeting {
+            items.push(meeting);
+        }
         if self.other_account {
             items.push(nsh_core::t!("compose.review.account"));
         }
@@ -86,13 +96,19 @@ impl Review {
         if self.empty_subject {
             items.push(nsh_core::t!("compose.review.subject"));
         }
-        let submit = if matches!(action, Action::Schedule { .. }) {
-            "compose.review.schedule"
+        let submit = match (invitation, matches!(action, Action::Schedule { .. })) {
+            (true, true) => "office.meeting.schedule",
+            (true, false) => "office.meeting.send",
+            (false, true) => "compose.review.schedule",
+            (false, false) => "compose.review.send",
+        };
+        let title = if invitation {
+            "office.meeting.review"
         } else {
-            "compose.review.send"
+            "compose.review.title"
         };
         match ui::confirm_text(
-            nsh_core::t!("compose.review.title", address = sender.address.clone()),
+            nsh_core::t!(title, address = sender.address.clone()),
             items.join("\n\n"),
             submit,
         )

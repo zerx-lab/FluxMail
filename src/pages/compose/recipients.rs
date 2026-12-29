@@ -282,7 +282,7 @@ impl Recipients {
                             },
                         ))
                         .child(when(
-                            move || !show_bcc.get(),
+                            move || !show_bcc.get() && !session.meeting.active(),
                             move || {
                                 ui::sized_button(
                                     ui::Variant::Ghost,
@@ -358,6 +358,7 @@ impl Recipients {
 #[derive(Clone, Copy)]
 pub(super) struct RecipientSession<E> {
     pub(super) quote: Signal<Option<std::rc::Rc<fluxmail_proto::Draft>>>,
+    pub(super) meeting: super::meeting::Control,
     pub(super) show_cc: Signal<bool>,
     pub(super) show_bcc: Signal<bool>,
     pub(super) busy: Signal<bool>,
