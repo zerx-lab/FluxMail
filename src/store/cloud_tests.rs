@@ -9,6 +9,7 @@ use std::{
 };
 
 use fluxmail_proto::Bytes;
+use nsh_core::platform::{Idiom, Os};
 use nsh_engine::{Clock, EngineConfig, Root};
 use nsh_testing::Headless;
 
@@ -19,6 +20,9 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 /// 22:00 in UTC+8, whose days the service counts.
 const START: Duration = Duration::from_secs(1_893_456_000 + 14 * 60 * 60);
 const SWITCH: &str = "role:switch[Send anonymous usage statistics]";
+const TO_REGISTER: &str = "role:button[New here? Create account]";
+const CHANGE_EMAIL: &str = "role:button[Change email address]";
+const CHANGE_PASSWORD: &str = "role:button[Change password]";
 
 #[derive(Default)]
 struct Service {
@@ -175,6 +179,7 @@ fn shared_by_another_device() -> SharedCopy {
 #[component]
 fn Settings() -> impl IntoElement {
     let log = signal(vec!["no reports".to_owned()]);
+    provide_context(Store::start(crate::backend::open_ephemeral));
     let prefs = Preferences::load();
     provide_context(prefs);
     provide_context(crate::extensions::Extensions::new());
@@ -184,6 +189,15 @@ fn Settings() -> impl IntoElement {
         .flex_1()
         .child(text(move || log.get().join("")))
         .child(pages::cloud_settings_surface())
+        .child(pages::about_settings_surface())
+}
+
+/// The whole app, with a service.
+#[component]
+fn WholeApp() -> impl IntoElement {
+    let source: Rc<dyn CloudSource> = Rc::new(Scripted(Rc::default(), signal(Vec::new())));
+    provide_context(source);
+    crate::app_shell(crate::backend::open_ephemeral, None, None)
 }
 
 /// The settings with a mail engine of their own, signed in to an account.
@@ -237,6 +251,56 @@ fn start_root(root: Root) -> Headless {
         ..EngineConfig::new(root.translations(crate::i18n::translations()))
     })
     .unwrap()
+}
+
+fn start_app(os: Os, idiom: Idiom) -> Headless {
+    let mut config = EngineConfig::new(crate::configure_root(Root::of::<WholeApp>()));
+    if idiom == Idiom::Desktop {
+        config.viewport = Size::new(px(1200.0), px(900.0));
+    }
+    config.environment.os = os;
+    config.environment.idiom = idiom;
+    Headless::start(config).unwrap()
+}
+
+#[test]
+fn a_desktop_has_the_account_with_the_mail_accounts_and_the_report_in_about() {
+    const FLUXMAIL: &str = "id:settings-accounts >> role:button[FluxMail account]";
+    let mut app = start_app(Os::MacOs, Idiom::Desktop);
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press_key("Meta+,").unwrap();
+    app.wait_for(FLUXMAIL).unwrap();
+    assert!(!app.screen().matches("role:tab[FluxMail account]").unwrap());
+
+    app.press(FLUXMAIL).unwrap();
+    app.wait_for(TO_REGISTER).unwrap();
+    assert!(app.screen().selected("role:tab[Accounts]").unwrap());
+    assert!(app.screen().selected(FLUXMAIL).unwrap());
+    assert!(!app.screen().matches(SWITCH).unwrap());
+
+    app.press("role:tab[About]").unwrap();
+    app.wait_for(SWITCH).unwrap();
+}
+
+#[test]
+fn a_phone_goes_back_from_the_account_to_the_mail_accounts() {
+    const FLUXMAIL: &str = "role:button[FluxMail account]";
+    let mut app = start_app(Os::Android, Idiom::Phone);
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("Accent color").unwrap();
+    app.back().unwrap();
+    app.wait_for("role:button[Accounts]").unwrap();
+    assert!(!app.screen().matches(FLUXMAIL).unwrap());
+
+    app.press("role:button[Accounts]").unwrap();
+    app.wait_for(FLUXMAIL).unwrap();
+    app.press(FLUXMAIL).unwrap();
+    app.wait_for(TO_REGISTER).unwrap();
+    app.back().unwrap();
+    app.wait_for_gone(TO_REGISTER, Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("role:button[Add account]").unwrap();
 }
 
 #[test]
@@ -297,49 +361,75 @@ fn settings_are_shared_on_request_and_account_by_account() {
 #[test]
 fn a_person_changes_the_email_address() {
     let mut app = start_root(Root::of::<Sharing>());
+    const PASSWORD: &str = "label:FluxMail password";
+    let save = format!("role:dialog >> {CHANGE_EMAIL}");
+    app.wait_for(CHANGE_EMAIL).unwrap();
+    app.press(CHANGE_EMAIL).unwrap();
     app.wait_for("label:New email address").unwrap();
+    assert!(!app.screen().enabled(&save).unwrap());
     app.type_text("label:New email address", "lovelace@example.org")
         .unwrap();
-    app.type_text("label:Your password", "wrong").unwrap();
-    app.press("role:button[Change email address]").unwrap();
+    app.type_text(PASSWORD, "wrong").unwrap();
+    app.press(&save).unwrap();
     app.wait_for("The password is wrong, or the new email address isn’t valid.")
         .unwrap();
-    app.clear("label:Your password").unwrap();
-    app.type_text("label:Your password", "correct horse")
+
+    // What was typed is not lost to Escape.
+    app.on_dialog(|_| nsh_testing::DialogAnswer::Press("Cancel".to_owned()));
+    app.press_key("Escape").unwrap();
+    app.wait_for("label:New email address").unwrap();
+
+    app.clear(PASSWORD).unwrap();
+    app.type_text(PASSWORD, "correct horse").unwrap();
+    app.press(&save).unwrap();
+    app.wait_for_gone("label:New email address", Duration::from_secs(5))
         .unwrap();
-    app.press("role:button[Change email address]").unwrap();
     app.wait_for("lovelace@example.org").unwrap();
 }
 
 #[test]
 fn a_person_registers_changes_the_password_and_signs_in_again() {
     let mut app = start();
-    app.wait_for("role:button[Create account]").unwrap();
+    app.wait_for("role:button[Sign in]").unwrap();
+    assert!(!app.screen().enabled("role:button[Sign in]").unwrap());
     let fill = |app: &mut Headless, label: &str, text: &str| {
         let field = format!("label:{label}");
         app.clear(&field).unwrap();
         app.type_text(&field, text).unwrap();
     };
     fill(&mut app, "Email address", " ada@example.org ");
+    // Return goes on to the password.
+    app.submit("label:Email address").unwrap();
+    app.press_key("x").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:FluxMail password").unwrap(),
+        Some("x")
+    );
     fill(&mut app, "FluxMail password", "correct horse");
     app.press("role:button[Sign in]").unwrap();
     app.wait_for("The email address or password is wrong.")
         .unwrap();
+    // Turning to the other form keeps what was typed, not the refusal.
+    app.press(TO_REGISTER).unwrap();
+    assert!(!app.shows("The email address or password is wrong."));
     app.press("role:button[Create account]").unwrap();
     app.wait_for("ada@example.org").unwrap();
 
+    let save = format!("role:dialog >> {CHANGE_PASSWORD}");
+    app.press(CHANGE_PASSWORD).unwrap();
+    app.wait_for("label:Current password").unwrap();
     fill(&mut app, "Current password", "wrong");
     fill(&mut app, "New password", "battery staple");
-    app.press("role:button[Change password]").unwrap();
+    app.press(&save).unwrap();
     app.wait_for("The current password is wrong, or the new one is shorter than 10 characters.")
         .unwrap();
     fill(&mut app, "Current password", "correct horse");
-    app.press("role:button[Change password]").unwrap();
+    app.press(&save).unwrap();
     app.wait_for("Password changed. Other devices are signed out.")
         .unwrap();
 
     app.press("role:button[Sign out]").unwrap();
-    app.wait_for("role:button[Create account]").unwrap();
+    app.wait_for(TO_REGISTER).unwrap();
     fill(&mut app, "Email address", "ada@example.org");
     fill(&mut app, "FluxMail password", "battery staple");
     app.press("role:button[Sign in]").unwrap();

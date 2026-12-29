@@ -468,8 +468,14 @@ pub(crate) fn disclosure_button(
     detail: impl Fn() -> String + 'static,
     open: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
-    styled(Variant::Outline, ButtonSize::Md)
-        .accessibility_label(move || Some(SharedString::from(title())))
+    // It looks like the cards around it, which have an edge only where
+    // fingers press.
+    let card = if is_desktop() {
+        styled(Variant::Ghost, ButtonSize::Md).bg(super::page::card_wash)
+    } else {
+        styled(Variant::Outline, ButtonSize::Md)
+    };
+    card.accessibility_label(move || Some(SharedString::from(title())))
         .expanded(move || Some(open()))
         .self_stretch()
         .justify_start()

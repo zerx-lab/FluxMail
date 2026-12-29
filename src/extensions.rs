@@ -221,9 +221,9 @@ pub enum SurfaceId {
     SettingsNetwork,
     /// Backup, import, export and retention settings section.
     SettingsData,
-    /// FluxMail account and usage report settings section.
+    /// FluxMail account, inside the accounts settings section.
     SettingsCloud,
-    /// App version and self-update settings section.
+    /// App version, self-update and usage report settings section.
     SettingsAbout,
     Tasks,
     /// Add-account wizard dialog surface.

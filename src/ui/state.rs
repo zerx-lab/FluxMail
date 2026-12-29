@@ -10,6 +10,7 @@ use nsh_core::{AccessibilityState, prelude::*};
 
 use super::{
     button::{Variant, button},
+    form::{hint_text, row_label},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, RISE_SM, pulse_ring, rise_in, spinner_animation},
     tokens::{HAIRLINE, PLACEHOLDER_MAX_WIDTH},
@@ -47,6 +48,15 @@ pub(crate) fn note(message: impl IntoReactive<SharedString>) -> impl IntoElement
 /// (the keys of the two texts).
 pub(crate) fn empty_state(title: &'static str, description: &'static str) -> impl IntoElement {
     surface().child(heading(title)).child(body(tr(description)))
+}
+
+/// An [`empty_state`] on a card that has more to it: two lines on the
+/// rows' edge, as tall as a row, so what can be done stays in sight.
+pub(crate) fn empty_line(title: &'static str, description: &'static str) -> impl IntoElement {
+    view()
+        .gap_0p5()
+        .child(row_label(tr(title)))
+        .child(hint_text(tr(description)))
 }
 
 /// What a pane shows while it has nothing to show: a glyph, a title and

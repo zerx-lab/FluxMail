@@ -13,6 +13,9 @@ use super::{
     tokens::{DISABLED_OPACITY, RING_WIDTH, small_radius, touch_target},
 };
 
+/// A color as the picker draws it.
+const SWATCH: Points = px(20.0);
+
 /// Every hue, in the server's preset order.
 pub(crate) const TAG_HUES: [KeywordHue; 25] = [
     KeywordHue::Red,
@@ -118,13 +121,31 @@ pub(crate) struct TagChip {
     pub(crate) color: AdaptiveColor,
 }
 
-/// A compact picker of hue swatches: one radio group, arrows move and pick,
-/// each swatch named by its color for screen readers.
+/// A compact picker of the hues.
 pub(crate) fn hue_swatches(
     label: &'static str,
     selected: impl Fn() -> KeywordHue + 'static,
     disabled: impl Fn() -> bool + Copy + 'static,
     on_select: impl Fn(KeywordHue) + 'static,
+) -> impl IntoElement {
+    swatches(
+        label,
+        TAG_HUES.map(|hue| (hue, hue_color(hue), hue_label(hue))),
+        selected,
+        disabled,
+        on_select,
+    )
+}
+
+/// A picker of colors, each an option's value, its color and its name's
+/// key: one radio group, arrows move and pick, each swatch named for screen
+/// readers.
+pub(crate) fn swatches<T: Copy + PartialEq + 'static, const N: usize>(
+    label: &'static str,
+    options: [(T, AdaptiveColor, &'static str); N],
+    selected: impl Fn() -> T + 'static,
+    disabled: impl Fn() -> bool + Copy + 'static,
+    on_select: impl Fn(T) + 'static,
 ) -> impl IntoElement {
     let selected = Rc::new(selected);
     let on_select = Rc::new(on_select);
@@ -134,18 +155,20 @@ pub(crate) fn hue_swatches(
     } else {
         touch_target()
     };
-    let items = TAG_HUES.into_iter().map(move |hue| {
+    // The colors, not the presses around them, keep the row's edges.
+    let overhang = px((SWATCH.0 - target.0) / 2.0);
+    let items = options.into_iter().map(move |(value, color, name)| {
         let picked = {
             let selected = Rc::clone(&selected);
-            move || selected() == hue
+            move || selected() == value
         };
         let on_select = Rc::clone(&on_select);
         let swatch = radio()
             .checked(picked.clone())
             .disabled(disabled)
             .disabled_style(|s| s.opacity(DISABLED_OPACITY))
-            .on_change(move |_: &bool| on_select(hue))
-            .accessibility_label(move || Some(SharedString::from(nsh_core::t!(hue_label(hue)))))
+            .on_change(move |_: &bool| on_select(value))
+            .accessibility_label(move || Some(SharedString::from(nsh_core::t!(name))))
             .flex_row()
             .items_center()
             .justify_center()
@@ -155,10 +178,10 @@ pub(crate) fn hue_swatches(
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
             .child(
                 view()
-                    .w(px(20.0))
-                    .h(px(20.0))
+                    .w(SWATCH)
+                    .h(SWATCH)
                     .rounded_full()
-                    .bg(hue_color(hue))
+                    .bg(color)
                     .border(px(2.0))
                     .border_color(move || {
                         if picked() {
@@ -174,6 +197,7 @@ pub(crate) fn hue_swatches(
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))
         .flex_row()
         .flex_wrap()
+        .mx(overhang)
         .gap_1()
         .children(items.collect::<Vec<_>>())
 }

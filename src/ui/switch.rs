@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use super::{
     account_tools::color_dot,
-    form::optional_hint,
+    form::{optional_hint, row_label},
     motion::settle,
     tokens::{
         DISABLED_OPACITY, RING_WIDTH, SWITCH_HEIGHT, SWITCH_INSET, SWITCH_WIDTH, THUMB_SIZE,
@@ -49,12 +49,7 @@ pub(crate) fn named_switch_row(
             .flex_1()
             .min_w(px(0.0))
             .gap_0p5()
-            .child(
-                text(label)
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
-            )
+            .child(row_label(label))
             .child(optional_hint(hint)),
     )
 }

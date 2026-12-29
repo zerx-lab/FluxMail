@@ -106,7 +106,7 @@ pub(super) fn property_value(
         .items_center()
         .flex_wrap()
         .gap_2()
-        .child(ui::caption(status))
+        .child(ui::note(status))
         .child(
             ui::icon_label_button(
                 Variant::Outline,

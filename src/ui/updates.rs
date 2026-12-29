@@ -69,6 +69,15 @@ pub(crate) enum UpdateTone {
     Bad,
 }
 
+/// What a version brings (tracked), to read and to copy from.
+pub(crate) fn release_notes(notes: impl Fn() -> String + 'static) -> impl IntoElement {
+    text(notes)
+        .text_sm()
+        .text_color(move || theme().foreground)
+        .text_pretty()
+        .selectable(true)
+}
+
 /// The line of a [`Standing`] (tracked), with a slim meter at its end during
 /// a download. Its words can be selected, an error's to pass it on.
 pub(crate) fn update_standing(standing: Memo<Standing>) -> impl IntoElement {

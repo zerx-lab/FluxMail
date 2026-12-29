@@ -46,37 +46,41 @@ fn appearance_settings_view() -> impl IntoElement {
 }
 
 fn theme_mode(prefs: Preferences) -> impl IntoElement {
-    ui::choice(
+    let row = ui::setting(tr("appearance.theme.title")).control(ui::theme_picker(
         "appearance.theme.title",
-        vec![
-            option(ThemeMode::System, "appearance.mode.system"),
-            option(ThemeMode::Light, "appearance.mode.light"),
-            option(ThemeMode::Dark, "appearance.mode.dark"),
-        ],
         move || prefs.theme_mode(),
-        move |mode| prefs.set_theme_mode(mode),
-    )
-    .stacked()
-    .row()
+        move |mode: ThemeMode| prefs.set_theme_mode(mode),
+    ));
+    if is_desktop() { row } else { row.stacked() }
+}
+
+/// A palette's name (a key).
+fn palette_label(palette: Palette) -> &'static str {
+    match palette {
+        Palette::Neutral => "appearance.palette.neutral",
+        Palette::Blue => "appearance.palette.blue",
+        Palette::Violet => "appearance.palette.violet",
+        Palette::Emerald => "appearance.palette.emerald",
+    }
 }
 
 fn palette(prefs: Preferences) -> impl IntoElement {
-    // Each option shows its own accent, from its theme file.
-    let swatched =
-        |palette: Palette, label| option(palette, label).swatch(app_theme(palette).primary);
-    ui::choice(
-        "appearance.palette.title",
-        vec![
-            swatched(Palette::Neutral, "appearance.palette.neutral"),
-            swatched(Palette::Blue, "appearance.palette.blue"),
-            swatched(Palette::Violet, "appearance.palette.violet"),
-            swatched(Palette::Emerald, "appearance.palette.emerald"),
-        ],
-        move || prefs.palette(),
-        move |palette| prefs.set_palette(palette),
-    )
-    .stacked()
-    .row()
+    let palettes = [
+        Palette::Neutral,
+        Palette::Blue,
+        Palette::Violet,
+        Palette::Emerald,
+    ];
+    ui::setting(tr("appearance.palette.title"))
+        .hint(move || nsh_core::t!(palette_label(prefs.palette())))
+        .control(ui::swatches(
+            "appearance.palette.title",
+            // Each shows its own accent, from its theme file.
+            palettes.map(|palette| (palette, app_theme(palette).primary, palette_label(palette))),
+            move || prefs.palette(),
+            || false,
+            move |palette| prefs.set_palette(palette),
+        ))
 }
 
 fn language(prefs: Preferences) -> impl IntoElement {

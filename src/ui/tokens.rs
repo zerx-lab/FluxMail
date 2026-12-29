@@ -13,6 +13,9 @@ pub(crate) const CONTENT_MAX_WIDTH: Points = px(560.0);
 /// The widest the welcome's column grows: a short form and its greeting.
 pub(crate) const WELCOME_MAX_WIDTH: Points = px(400.0);
 
+/// The widest a form of one short task grows, such as signing in.
+pub(crate) const TASK_MAX_WIDTH: Points = px(340.0);
+
 /// The widest an empty pane's explanation runs before it wraps.
 pub(crate) const PLACEHOLDER_MAX_WIDTH: Points = px(280.0);
 

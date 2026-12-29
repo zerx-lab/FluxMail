@@ -1,15 +1,14 @@
-//! About: the version that runs, where its update stands, and whether
-//! updates install by themselves.
+//! About: the version that runs, where its update stands, whether updates
+//! install by themselves, and the anonymous usage report.
 
-use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use crate::{
     extensions::{SurfaceId, ensure_extensions},
     i18n::tr,
     store::{
-        RELEASES_URL, Residency, Support, UpdateStatus, Updates, this_version, try_use_residency,
-        use_preferences,
+        Cloud, RELEASES_URL, Residency, Support, UpdateStatus, Updates, this_version,
+        try_use_residency, use_preferences,
     },
     ui::{self, Icon, Standing, UpdateTone, Variant},
 };
@@ -18,7 +17,7 @@ use crate::{
 const NOTES_LIMIT: usize = 6000;
 
 /// Standalone hot-swappable about settings surface.
-pub(super) fn about_settings_surface() -> impl IntoElement {
+pub(crate) fn about_settings_surface() -> impl IntoElement {
     ensure_extensions().render_surface(SurfaceId::SETTINGS_ABOUT, about_settings_view)
 }
 
@@ -26,20 +25,34 @@ fn about_settings_view() -> impl IntoElement {
     let version = || nsh_core::t!("update.version", version = this_version());
     let updating =
         try_use_residency().and_then(|residency| Some((residency, residency.updates()?)));
-    let form = match updating {
-        Some((residency, updates)) => update_rows(residency, updates, version),
-        None => ui::form().row(ui::setting(version)),
-    };
     view()
         .gap_6()
-        .child(ui::form_section(tr("about.title"), form))
+        .child(match updating {
+            Some((residency, updates)) => updating_app(residency, updates, version).into_element(),
+            None => ui::app_identity(version, None, view()).into_element(),
+        })
+        .child(use_context::<Cloud>().map(usage_report))
 }
 
-fn update_rows(
+fn usage_report(cloud: Cloud) -> AnyElement {
+    ui::form_section(
+        tr("cloud.usage.title"),
+        ui::form().row(ui::switch_row(
+            "cloud.usage.switch",
+            Some("cloud.usage.about"),
+            move || cloud.reports_usage(),
+            move |on| cloud.set_reports_usage(on),
+        )),
+    )
+}
+
+/// The app with where its update stands, whether updates install by
+/// themselves, and what the next one brings.
+fn updating_app(
     residency: Residency,
     updates: Updates,
     version: impl Fn() -> String + 'static,
-) -> ui::Form {
+) -> impl IntoElement {
     let prefs = use_preferences();
     let standing = computed(move || standing(updates));
     let supported = move || updates.support() != Support::None;
@@ -53,32 +66,28 @@ fn update_rows(
             .map(|notes| notes.trim().chars().take(NOTES_LIMIT).collect::<String>())
             .unwrap_or_default()
     };
-    ui::form()
-        .row(ui::update_standing(standing))
-        .row(ui::setting(version).control(when(supported, move || actions(residency, updates))))
-        .row_when(
+    view()
+        .gap_6()
+        .child(ui::app_identity(
+            version,
+            Some(ui::update_standing(standing).into_element()),
+            when(supported, move || actions(residency, updates)),
+        ))
+        .child(when(
             move || updates.support() == Support::Full,
             move || {
-                ui::switch_row(
+                ui::form().row(ui::switch_row(
                     "update.auto",
                     None,
                     move || prefs.auto_update(),
                     move |on| updates.set_automatic(on),
-                )
+                ))
             },
-        )
-        .row_when(
+        ))
+        .child(when(
             move || !notes().is_empty(),
-            move || {
-                ui::setting(tr("update.notes")).stacked().control(
-                    text(notes)
-                        .text_sm()
-                        .text_color(move || theme().foreground)
-                        .text_pretty()
-                        .selectable(true),
-                )
-            },
-        )
+            move || ui::form_section(tr("update.notes"), ui::form().row(ui::release_notes(notes))),
+        ))
 }
 
 /// The one button that takes the update further: looks for a version, or

@@ -12,7 +12,7 @@ use super::{
     pane::system_header,
     phone::under_bars,
     rows::group_heading,
-    tokens::{CONTENT_MAX_WIDTH, GUTTER, HAIRLINE, surface_radius},
+    tokens::{CONTENT_MAX_WIDTH, GUTTER, HAIRLINE, TASK_MAX_WIDTH, surface_radius},
 };
 use crate::i18n::tr;
 
@@ -68,6 +68,20 @@ impl<T: Fn() -> String + Copy + 'static> Page<T> {
     }
 }
 
+/// A column centered in the space there is, as wide as options read well.
+pub(crate) fn column() -> View {
+    view()
+        .w_full()
+        .max_w(px(CONTENT_MAX_WIDTH.0 * 1.25))
+        .self_center()
+}
+
+/// A narrow centered column for one short task, its fields and its button
+/// equally wide.
+pub(crate) fn task_column() -> View {
+    view().w_full().max_w(TASK_MAX_WIDTH).self_center()
+}
+
 /// `content` in a scrolling column centered in the space there is, as wide
 /// as reading stays comfortable.
 pub(crate) fn reading_column(content: impl IntoElement) -> impl IntoElement {
@@ -75,10 +89,7 @@ pub(crate) fn reading_column(content: impl IntoElement) -> impl IntoElement {
     under_bars(scroll().element_ref(&scroller), scroller)
         .flex_1()
         .child(
-            view()
-                .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH.0 * 1.25))
-                .self_center()
+            column()
                 .gap_6()
                 .p(GUTTER)
                 .pb_safe_area_plus(GUTTER)
@@ -113,12 +124,11 @@ fn page_header<T: Fn() -> String + Copy + 'static>(
 }
 
 /// The title of a page that has no header band (a settings section in the
-/// workbench): as large as every page's title, the page's header for screen
-/// readers.
+/// workbench): the largest text on it, the page's header for screen readers.
 pub(crate) fn page_title(title: impl IntoReactive<SharedString>) -> impl IntoElement {
     text(title)
         .role(AccessibilityRole::Header)
-        .text_lg()
+        .text_xl()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(move || theme().foreground)
 }
@@ -138,21 +148,23 @@ pub(crate) fn section(
         .into_element()
 }
 
-/// The card of a section or a form. On a desktop's white sheet a faint tint
-/// sets it apart and lets its controls stand out; where fingers press the
-/// page is tinted and the card is not.
+/// What sets a card apart on the desktops.
+pub(super) fn card_wash() -> AdaptiveColor {
+    theme().accent.opacity(0.75)
+}
+
+/// The card of a section or a form. On a desktop's white sheet a faint wash
+/// alone sets it apart, so the only edges on it are its controls'; the wash
+/// is see-through and shows on a dialog's panel as well. Where fingers
+/// press the page is tinted and the card is not.
 pub(super) fn card_surface() -> View {
-    let tinted = is_desktop();
-    view()
+    let card = view()
         .rounded(surface_radius)
-        .border_curve(BorderCurve::Continuous)
-        .border(HAIRLINE)
+        .border_curve(BorderCurve::Continuous);
+    if is_desktop() {
+        return card.bg(card_wash);
+    }
+    card.border(HAIRLINE)
         .border_color(move || theme().border)
-        .bg(move || {
-            if tinted {
-                theme().muted.opacity(0.6)
-            } else {
-                theme().card
-            }
-        })
+        .bg(move || theme().card)
 }

@@ -8,9 +8,12 @@ use std::rc::Rc;
 use nsh_base::{SliderValue, slider, theme};
 use nsh_core::prelude::*;
 
-use super::tokens::{
-    DISABLED_OPACITY, SELECT_WIDTH, SLIDER_RAIL, SLIDER_TRACK, THUMB_SIZE, TRACK_OPACITY,
-    control_height,
+use super::{
+    form::row_label,
+    tokens::{
+        DISABLED_OPACITY, SELECT_WIDTH, SLIDER_RAIL, SLIDER_TRACK, THUMB_SIZE, TRACK_OPACITY,
+        control_height,
+    },
 };
 use crate::i18n::tr;
 
@@ -62,11 +65,7 @@ impl IntoElement for SliderRow {
             on_change,
             disabled,
         } = self;
-        let caption = text(tr(label))
-            .flex_1()
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || theme().foreground);
+        let caption = row_label(tr(label)).flex_1();
         let shown = text(move || shown())
             .text_sm()
             .tabular_nums()

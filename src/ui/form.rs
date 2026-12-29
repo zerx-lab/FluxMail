@@ -14,12 +14,19 @@ use super::{
     tokens::{HAIRLINE, SELECT_WIDTH, form_row_height},
 };
 
+/// The least a label keeps beside its control: with a phone's select it
+/// just fits across a 390pt screen's card.
+const LABEL_WIDTH: f32 = 144.0;
+
 /// A row being described: its label, and what [`Setting`]'s methods add.
 pub(crate) struct Setting {
     label: Rc<dyn Fn() -> String>,
     hint: Option<Rc<dyn Fn() -> String>>,
     control: Option<AnyElement>,
     stacked: bool,
+    /// The width of a control that takes the whole line where it is alone
+    /// on it.
+    fills: Option<fn() -> Points>,
 }
 
 /// A row named `label` (tracked; a translated text is [`tr`](crate::i18n::tr)).
@@ -29,6 +36,7 @@ pub(crate) fn setting(label: impl Fn() -> String + 'static) -> Setting {
         hint: None,
         control: None,
         stacked: false,
+        fills: None,
     }
 }
 
@@ -48,14 +56,22 @@ impl Setting {
     }
 
     /// A select or a field at the row's end, at the width they all share.
-    pub(crate) fn field(self, field: impl IntoElement) -> Self {
-        let slot = view()
-            .when(is_desktop(), |slot| slot.w(SELECT_WIDTH))
-            .when(!is_desktop(), |slot| {
-                slot.w(move || px(168.0 * font_scale().max(1.0)))
-            })
-            .child(field);
-        self.control(slot)
+    /// Where the row is too narrow for both, it takes the whole line under
+    /// the label.
+    pub(crate) fn field(mut self, field: impl IntoElement) -> Self {
+        self.fills = Some(if is_desktop() {
+            || SELECT_WIDTH
+        } else {
+            || px(168.0 * font_scale().max(1.0))
+        });
+        self.control(field)
+    }
+
+    /// A field to type in, at the width the selects share. Where the row is
+    /// too narrow for both, it takes the whole line under the label.
+    pub(super) fn text_field(mut self, field: impl IntoElement) -> Self {
+        self.fills = Some(|| SELECT_WIDTH);
+        self.control(field)
     }
 
     /// Puts the control under the label, over the row's whole width.
@@ -72,15 +88,11 @@ impl IntoElement for Setting {
             hint,
             control,
             stacked,
+            fills,
         } = self;
         let labels = view()
             .gap_0p5()
-            .child(
-                text(move || label())
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
-            )
+            .child(row_label(move || label()))
             .child(hint.map(optional_hint));
         if stacked {
             return view().gap_2().child(labels).child(control).into_element();
@@ -89,28 +101,37 @@ impl IntoElement for Setting {
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap_x_4()
+            .gap_x(px(if is_desktop() { 16.0 } else { 12.0 }))
             .gap_y_2()
             .child(
                 labels
-                    .flex_grow(1.0)
+                    // A field beside it stays at its width; alone on its
+                    // line, the field has all the room.
+                    .flex_grow(if fills.is_some() { 10_000.0 } else { 1.0 })
                     .flex_shrink(1.0)
                     .min_w(px(0.0))
-                    .basis(move || px(144.0 * font_scale())),
+                    .basis(move || px(LABEL_WIDTH * font_scale())),
             )
             .child(control.map(|control| {
-                view()
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0))
-                    .max_w(relative(1.0))
-                    .child(control)
+                let slot = view().flex_shrink(1.0).min_w(px(0.0)).max_w(relative(1.0));
+                match fills {
+                    Some(width) => slot.basis(width).flex_grow(1.0),
+                    None => slot,
+                }
+                .child(control)
             }))
             .into_element()
     }
 }
 
+/// What a row sets. Regular weight: the titles over the cards lead, and a
+/// card of bold rows has no order.
+pub(super) fn row_label(label: impl IntoReactive<SharedString>) -> Text {
+    text(label).text_sm().text_color(move || theme().foreground)
+}
+
 /// The quiet line that explains a row, or stands under a card.
-pub(super) fn hint_text(hint: impl IntoReactive<SharedString>) -> Text {
+pub(crate) fn hint_text(hint: impl IntoReactive<SharedString>) -> Text {
     text(hint)
         .text_xs()
         .text_color(move || theme().muted_foreground)

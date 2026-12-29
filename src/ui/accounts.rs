@@ -7,15 +7,17 @@ use nsh_base::{text_view, theme};
 use nsh_core::prelude::*;
 
 use super::{
-    ButtonSize, Icon, IconSize, Setting, Variant, icon, provider_badge, setting,
-    sized_icon_label_button,
-    tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE, surface_radius},
+    ButtonSize, Icon, IconSize, Setting, Variant, app_mark, icon, page_title, provider_badge,
+    setting, sized_icon_label_button,
+    tokens::{ENVELOPE_AVATAR_SIZE, GUTTER, HAIRLINE},
 };
 use crate::{
     i18n::tr,
     store::{SignInStep, Store},
 };
 
+/// The accounts beside the one that shows, on the page's own sheet: a
+/// column under the page's title, a hairline, and the `detail`.
 pub(crate) fn inspector(
     sidebar: impl IntoElement,
     add: impl IntoElement,
@@ -25,43 +27,28 @@ pub(crate) fn inspector(
         .flex_1()
         .min_h(px(0.0))
         .flex_row()
-        .rounded(surface_radius)
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
-        .overflow_hidden()
         .child(
             view()
                 .w(relative(0.32))
-                .min_w(px(168.0))
+                .min_w(px(184.0))
                 .max_w(px(264.0))
                 .bg(move || theme().sidebar)
                 .border_r(HAIRLINE)
                 .border_color(move || theme().border)
                 .child(
                     view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .pt_2()
-                        .child(
-                            view()
-                                .px_2()
-                                .child(super::sidebar_heading(tr("accounts.list.title"), None)),
-                        )
-                        .child(
-                            scroll()
-                                .flex_1()
-                                .test_id("settings-accounts")
-                                .child(sidebar),
-                        ),
+                        .px(GUTTER)
+                        .pt(px(GUTTER.0 + PAGE_TITLE_DROP.0))
+                        .pb_2()
+                        .child(page_title(tr("accounts.list.title"))),
                 )
                 .child(
-                    view()
-                        .p_2()
-                        .border_t(HAIRLINE)
-                        .border_color(move || theme().border)
-                        .child(add),
-                ),
+                    scroll()
+                        .flex_1()
+                        .test_id("settings-accounts")
+                        .child(sidebar),
+                )
+                .child(view().flex_row().p_2().child(add)),
         )
         .child(view().flex_1().min_w(px(0.0)).child(detail))
 }
@@ -75,15 +62,48 @@ pub(crate) fn identity(
     mark: impl IntoElement,
     action: impl IntoElement,
 ) -> impl IntoElement {
+    let second = when(has_name, move || quiet_line(address));
+    let badge = provider_badge(address, ENVELOPE_AVATAR_SIZE);
+    head(badge, name, mark, second, action).py_5()
+}
+
+/// How far below a page's padding its title starts in the workbench.
+pub(crate) const PAGE_TITLE_DROP: Points = px(12.0);
+
+/// The FluxMail account's head: who is signed in or what it is called, a
+/// quiet line `about` it, and `action` at the end.
+pub(crate) fn service_identity(
+    name: impl IntoReactive<SharedString>,
+    about: impl IntoReactive<SharedString>,
+    action: impl IntoElement,
+) -> impl IntoElement {
+    head(
+        app_mark(ENVELOPE_AVATAR_SIZE),
+        name,
+        view(),
+        quiet_line(about),
+        action,
+    )
+}
+
+fn quiet_line(line: impl IntoReactive<SharedString>) -> Text {
+    text(line)
+        .text_xs()
+        .text_color(move || theme().muted_foreground)
+}
+
+fn head(
+    badge: impl IntoElement,
+    name: impl IntoReactive<SharedString>,
+    mark: impl IntoElement,
+    second: impl IntoElement,
+    action: impl IntoElement,
+) -> View {
     view()
         .flex_row()
         .items_start()
         .gap_3()
-        .py_5()
-        .mb_2()
-        .border_b(HAIRLINE)
-        .border_color(move || theme().border)
-        .child(provider_badge(address, ENVELOPE_AVATAR_SIZE))
+        .child(badge)
         .child(
             view()
                 .flex_1()
@@ -106,11 +126,7 @@ pub(crate) fn identity(
                         )
                         .child(mark),
                 )
-                .child(when(has_name, move || {
-                    text(address)
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                })),
+                .child(second),
         )
         .child(action)
 }

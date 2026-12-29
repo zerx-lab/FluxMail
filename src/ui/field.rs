@@ -48,6 +48,7 @@ pub(crate) struct TextField {
     masked: bool,
     code: bool,
     inline: bool,
+    handle: Option<ElementRef>,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
     on_submit: Option<Rc<dyn Fn()>>,
@@ -67,6 +68,7 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         masked: false,
         code: false,
         inline: false,
+        handle: None,
         disabled: None,
         on_edit: None,
         on_submit: None,
@@ -138,6 +140,13 @@ impl TextField {
         self
     }
 
+    /// The handle that moves the focus here, as Return in the field before
+    /// does.
+    pub(crate) fn handle(mut self, handle: ElementRef) -> Self {
+        self.handle = Some(handle);
+        self
+    }
+
     /// Locks editing and exposes the disabled state while busy.
     pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
         self.disabled = Some(Rc::new(disabled));
@@ -171,13 +180,18 @@ impl IntoElement for TextField {
             masked,
             code,
             inline,
+            handle,
             disabled,
             on_edit,
             on_submit,
         } = self;
         let readonly = disabled.clone();
         let can_edit = disabled.clone();
-        let control = input()
+        let control = match handle {
+            Some(handle) => input().element_ref(&handle),
+            None => input(),
+        };
+        let control = control
             .label(tr(label))
             .auto_focus(auto_focus)
             .multiline(multiline)
@@ -231,7 +245,7 @@ impl IntoElement for TextField {
             .duration(INSTANT_MS)
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
         if inline {
-            return setting(tr(label)).field(control).into_element();
+            return setting(tr(label)).text_field(control).into_element();
         }
         view()
             .gap_1()

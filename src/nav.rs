@@ -542,7 +542,8 @@ pub(crate) enum SettingsSection {
     Network,
     /// Backups, import, export and how long mail is kept.
     Data,
-    /// The FluxMail account and the anonymous usage report.
+    /// The FluxMail account, a place of the accounts' section
+    /// ([`Self::listed`]).
     Cloud,
     /// App version and self-update.
     About,
@@ -566,6 +567,15 @@ impl SettingsSection {
         SettingsSection::Cloud,
         SettingsSection::About,
     ];
+
+    /// The section that leads to `self` in the list of sections: itself,
+    /// but for one that shows inside another.
+    pub(crate) fn listed(self) -> Self {
+        match self {
+            SettingsSection::Cloud => SettingsSection::Accounts,
+            section => section,
+        }
+    }
 
     /// Whether `self` should be presented on the active platform.
     pub(crate) fn is_available(self) -> bool {

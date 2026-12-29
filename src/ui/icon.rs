@@ -125,6 +125,8 @@ pub enum Icon {
     Repeat,
     MapPin,
     SlidersHorizontal,
+    /// A letter i in a circle: what the app is.
+    Info,
     /// A globe: the network settings.
     Globe,
     /// Stacked disks: the mail data on this device.
@@ -189,6 +191,9 @@ fn paths(icon: Icon) -> &'static str {
             r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/>"#
         }
         Icon::Ban => r#"<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>"#,
+        Icon::Info => {
+            r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>"#
+        }
         Icon::Globe => {
             r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#
         }

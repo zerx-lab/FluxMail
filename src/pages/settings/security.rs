@@ -399,7 +399,7 @@ fn my_keys(scope: Scope) -> impl IntoElement {
             view()
                 .child(when(
                     move || mine.with(Vec::is_empty),
-                    || ui::empty_state("security.mine.empty", "security.mine.empty_hint"),
+                    || ui::empty_line("security.mine.empty", "security.mine.empty_hint"),
                 ))
                 .child(each(
                     move || mine.get(),
@@ -484,9 +484,7 @@ fn contact_keys(scope: Scope) -> impl IntoElement {
                         .otherwise(rows),
                     )
             })
-            .otherwise(|| {
-                ui::empty_state("security.contacts.empty", "security.contacts.empty_hint")
-            })
+            .otherwise(|| ui::empty_line("security.contacts.empty", "security.contacts.empty_hint"))
             .into_element()
         }))
         .child(

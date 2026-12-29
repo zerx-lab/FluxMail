@@ -1,5 +1,6 @@
-//! The settings' accounts section: add, configure and remove accounts, and
-//! see where each account's synchronization stands.
+//! The settings' accounts section: add, configure and remove accounts, see
+//! where each account's synchronization stands, and the way to the FluxMail
+//! account.
 //!
 //! It reads the store and sends commands through it; the list changes when
 //! the engine's events arrive, never when a button is pressed.
@@ -32,12 +33,13 @@ use self::{
 use super::{
     confirm_remove_account,
     server_settings::{credential_action, server_settings_dialog},
+    settings::cloud_settings_surface,
 };
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
-    nav::{AddStep, Nav, ensure_nav},
-    store::{Load, Store, describe, use_preferences, use_store},
+    nav::{AddStep, Nav, SettingsSection, ensure_nav},
+    store::{Cloud, Load, Store, describe, use_preferences, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -71,6 +73,13 @@ fn accounts_settings_view() -> impl IntoElement {
             .into_element(),
         Load::Ready => view()
             .gap_6()
+            // Before the accounts, whose cards fill screens.
+            .child(use_context::<Cloud>().map(|_| {
+                ui::group(
+                    ui::nav_row(Icon::Account, tr("settings.cloud"))
+                        .on_press(move || nav.open_settings(SettingsSection::Cloud)),
+                )
+            }))
             .child(account_list(store, nav))
             .child(extensions.render_slot(SlotId::SettingsAccountsAfter))
             .into_element(),
@@ -163,38 +172,95 @@ fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl Into
     sync_interval_menu(store, account, trigger)
 }
 
+/// The mark at the start of a row of the desktop inspector.
+const ACCOUNT_MARK: Points = px(18.0);
+
 fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let accounts = computed(move || store.accounts());
     let selected = computed(move || accounts.with(|items| nav.shown_settings_account(items)));
     let signatures = signal(false);
+    let has_fluxmail = use_context::<Cloud>().is_some();
+    let on_fluxmail =
+        computed(move || has_fluxmail && nav.settings_section() == SettingsSection::Cloud);
     let sidebar = ui::sidebar_places(move |places| {
-        places.pt_2().pb_2().gap_1().child(each(
-            move || accounts.get(),
-            |account: &Account| account.id,
-            move |account, _| {
-                let id = account.with_untracked(|a| a.id);
-                let address = move || account.with(|a| a.address.to_string());
-                let failed = move || {
-                    matches!(
-                        store.account_sync(id).map(|s| s.state),
-                        Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited
+        places
+            .pt_2()
+            .pb_2()
+            .gap_1()
+            .child(each(
+                move || accounts.get(),
+                |account: &Account| account.id,
+                move |account, _| {
+                    let id = account.with_untracked(|a| a.id);
+                    let address = move || account.with(|a| a.address.to_string());
+                    let failed = move || {
+                        matches!(
+                            store.account_sync(id).map(|s| s.state),
+                            Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited
+                        )
+                    };
+                    ui::sidebar_row_with_leading(
+                        ui::provider_badge(address, ACCOUNT_MARK),
+                        address,
+                        move || !on_fluxmail.get() && selected.get() == Some(id),
                     )
-                };
-                ui::sidebar_row_with_leading(
-                    ui::provider_badge(address, px(18.0)),
-                    address,
-                    move || selected.get() == Some(id),
-                )
-                .accessibility_label(move || Some(address().into()))
-                .accessibility_hint(move || {
-                    failed().then(|| nsh_core::t!("accounts.sync.failed").into())
-                })
-                .child(when(failed, ui::accounts::error_mark))
-                .on_press(move || nav.select_settings_account(Some(id)))
-            },
-        ))
+                    .accessibility_label(move || Some(address().into()))
+                    .accessibility_hint(move || {
+                        failed().then(|| nsh_core::t!("accounts.sync.failed").into())
+                    })
+                    .child(when(failed, ui::accounts::error_mark))
+                    .on_press(move || {
+                        batch(|| {
+                            nav.select_settings_account(Some(id));
+                            nav.select_settings_section(SettingsSection::Accounts);
+                        });
+                    })
+                },
+            ))
+            .child(has_fluxmail.then(|| {
+                view()
+                    .gap_1()
+                    .child(when(
+                        move || accounts.with(|items| !items.is_empty()),
+                        ui::row_divider,
+                    ))
+                    .child(
+                        ui::sidebar_row_with_leading(
+                            ui::app_mark(ACCOUNT_MARK),
+                            tr("settings.cloud"),
+                            move || on_fluxmail.get(),
+                        )
+                        .on_press(move || nav.select_settings_section(SettingsSection::Cloud)),
+                    )
+            }))
     });
-    let details = view()
+    let details = view().flex_1().min_h(px(0.0)).child(
+        when(
+            move || on_fluxmail.get(),
+            || {
+                scroll()
+                    .flex_1()
+                    .keyboard_taps(KeyboardTaps::Handled)
+                    .child(ui::column().p_5().child(cloud_settings_surface()))
+            },
+        )
+        .otherwise(move || account_details(store, selected, signatures)),
+    );
+    ui::accounts::inspector(
+        sidebar,
+        ui::icon_label_button(Variant::Ghost, Icon::Plus, tr("accounts.add"))
+            .on_press(move || nav.open_add_account(AddStep::Choose)),
+        details,
+    )
+}
+
+/// The selected mail account's information and its signatures.
+fn account_details(
+    store: Store,
+    selected: Memo<Option<AccountId>>,
+    signatures: Signal<bool>,
+) -> impl IntoElement {
+    view()
         .flex_1()
         .min_h(px(0.0))
         .child(when(
@@ -235,13 +301,7 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
                     .otherwise(move || account_info(store, account)),
                 )
             },
-        ));
-    ui::accounts::inspector(
-        sidebar,
-        ui::icon_label_button(Variant::Ghost, Icon::Plus, tr("accounts.add"))
-            .on_press(move || nav.open_add_account(AddStep::Choose)),
-        details,
-    )
+        ))
 }
 
 /// The color the person marked the account with, beside its name.
@@ -286,7 +346,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
         })
     };
     scroll().flex_1().child(
-        view()
+        ui::column()
             .px_5()
             .pb_5()
             .child(ui::accounts::identity(

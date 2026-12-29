@@ -64,25 +64,23 @@ pub(super) fn content(scope: Scope) -> impl IntoElement {
         .estimated_item_size(px(ROW_HEIGHT))
         .h(move || list_height(shown.with(Vec::len)))
     };
-    view()
-        .gap_3()
-        .child(ui::note(tr("security.remote.hint")))
-        .child(fed(rules, move || {
-            when(any, move || {
-                view()
-                    .gap_3()
-                    .child(search("security.remote.search", filter))
-                    .child(
-                        when(
-                            move || shown.with(Vec::is_empty),
-                            || ui::note(tr("security.no_match")),
-                        )
-                        .otherwise(rows),
+    fed(rules, move || {
+        when(any, move || {
+            view()
+                .gap_3()
+                .child(ui::note(tr("security.remote.hint")))
+                .child(search("security.remote.search", filter))
+                .child(
+                    when(
+                        move || shown.with(Vec::is_empty),
+                        || ui::note(tr("security.no_match")),
                     )
-            })
-            .otherwise(|| ui::empty_state("security.remote.empty", "security.remote.empty_hint"))
-            .into_element()
-        }))
+                    .otherwise(rows),
+                )
+        })
+        .otherwise(|| ui::empty_line("security.remote.empty", "security.remote.empty_hint"))
+        .into_element()
+    })
 }
 
 fn subject(rule: &RemoteContentRule) -> &str {
