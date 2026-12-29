@@ -228,6 +228,9 @@ pub(crate) struct Store {
     owner: Owner,
     notifications: Notifications,
     sync_failures: Stored<HashMap<AccountId, Message>>,
+    /// A retry or a completed sign-in dismisses the error notice before
+    /// the server has actually answered. Keep missing work separate.
+    awaiting_sync: Stored<HashSet<AccountId>>,
     authorizing: Signal<Vec<AccountId>>,
     /// The way into each sign-in under way, and where it stands.
     sign_ins: Stored<HashMap<AccountId, gmail::SignInControl>>,
@@ -326,6 +329,7 @@ impl Store {
             owner: Owner::current(),
             notifications: Notifications::new(),
             sync_failures: stored(HashMap::new()),
+            awaiting_sync: stored(HashSet::new()),
             authorizing: signal(Vec::new()),
             sign_ins: stored(HashMap::new()),
             sign_in_steps: signal(HashMap::new()),
@@ -707,6 +711,9 @@ impl Store {
             self.sync_failures.with(|known| {
                 known.retain(|account, _| sync.iter().any(|state| state.account == *account))
             });
+            self.awaiting_sync.with(|waiting| {
+                waiting.retain(|account| sync.iter().any(|state| state.account == *account))
+            });
             for state in &sync {
                 self.report_sync_failure(state);
             }
@@ -803,6 +810,7 @@ impl Store {
                     synced.remove(&id);
                 });
                 self.sync_failures.with(|known| known.remove(&id));
+                self.awaiting_sync.with(|waiting| waiting.remove(&id));
                 self.notifications.clear_sync(id);
                 // The account's invitation calendar disappeared with it.
                 self.calendar_revision
@@ -985,6 +993,8 @@ impl Store {
     fn report_sync_failure(self, state: &AccountSync) {
         match &state.state {
             SyncState::Failed(failure) => {
+                self.awaiting_sync
+                    .with(|waiting| waiting.insert(state.account));
                 let message = self.sync_message(state.account, failure);
                 if self
                     .sync_failures
@@ -1006,11 +1016,13 @@ impl Store {
                 }
             }
             SyncState::Idle | SyncState::NotConfigured => {
-                let recovered = self
-                    .sync_failures
-                    .with(|known| known.remove(&state.account))
-                    .is_some();
-                if recovered {
+                self.sync_failures
+                    .with(|known| known.remove(&state.account));
+                if state.state == SyncState::Idle
+                    && self
+                        .awaiting_sync
+                        .with(|waiting| waiting.remove(&state.account))
+                {
                     // Scans passed over what the server could not be asked.
                     self.attachment_revision
                         .update(|revision| *revision = revision.wrapping_add(1));

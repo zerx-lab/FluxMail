@@ -63,7 +63,11 @@ impl Center {
         let mut cached_only = if retry {
             Vec::new()
         } else {
-            self.store.refused_accounts()
+            self.store
+                .refused_accounts()
+                .into_iter()
+                .filter(|id| account.is_none_or(|scope| scope == *id))
+                .collect()
         };
         let mut unavailable = 0_u32;
         let mut restarted = false;
@@ -92,6 +96,9 @@ impl Center {
                 }
             };
             cached_only = page.cached_only;
+            if page.unavailable > 0 && !cached_only.is_empty() {
+                self.store.attachments_wait_for_sync(&cached_only);
+            }
             unavailable = unavailable.saturating_add(page.unavailable);
             self.unresolved.set(unavailable);
             pages = pages.saturating_add(1);

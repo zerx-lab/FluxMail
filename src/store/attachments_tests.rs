@@ -583,11 +583,26 @@ fn Fixture() -> impl IntoElement {
     on_host_event("online", move |_| {
         CATALOG.with_borrow_mut(|catalog| catalog.offline = false);
     });
+    on_host_event("retry-sync", move |_| store.retry_sync(ACCOUNT));
+    on_host_event("authorized", move |_| {
+        store.apply(Event::AuthorizationCompleted {
+            account: ACCOUNT,
+            provider: fluxmail_proto::OAuthProvider::Google,
+        });
+    });
+    on_host_event("other-idle", move |_| {
+        store.apply(Event::SyncStateChanged(AccountSync {
+            account: AccountId::new(2),
+            state: SyncState::Idle,
+            retry_at: None,
+        }));
+    });
     on_host_event("sync", move |outcome| {
         let failed = |kind| SyncState::Failed(Failure::new(kind, "scripted"));
         let state = match outcome.as_str().unwrap() {
             "refused" => failed(FailureKind::Unauthenticated),
             "offline" => failed(FailureKind::Unavailable),
+            "syncing" => SyncState::Syncing,
             _ => SyncState::Idle,
         };
         store.apply(Event::SyncStateChanged(AccountSync {
@@ -1359,6 +1374,65 @@ fn an_account_that_recovers_is_scanned_without_new_mail() {
     send(&mut app, "online").unwrap();
     app.send_host_event("sync", "idle".into()).unwrap();
     app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+#[test]
+fn manual_retry_and_authorization_wait_for_the_right_accounts_successful_sync() {
+    for (failure, recovery) in [("offline", "retry-sync"), ("refused", "authorized")] {
+        let letters: &[(i64, &[&str])] = &[(2, &["other.txt"]), (1, &["mine.txt"])];
+        let mut app = center(letters).unwrap();
+        send(&mut app, "shared-cache").unwrap();
+        app.wait_for_gone(&preview("other.txt"), GONE).unwrap();
+        app.send_host_event("sync", failure.into()).unwrap();
+        send(&mut app, "offline").unwrap();
+        app.send_host_event("mail", serde_json::to_string(letters).unwrap().into())
+            .unwrap();
+        app.wait_for(UNRESOLVED).unwrap();
+        send(&mut app, "online").unwrap();
+        send(&mut app, recovery).unwrap();
+        app.send_host_event("sync", "syncing".into()).unwrap();
+        send(&mut app, "other-idle").unwrap();
+        app.run_for(Duration::from_millis(500)).unwrap();
+        assert!(app.shows(UNRESOLVED));
+        app.send_host_event("sync", "idle".into()).unwrap();
+        app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_manual_retry_does_not_clear_missing_attachment_coverage() {
+    let mut app = center(&[(1, &["mine.txt"])]).unwrap();
+    app.send_host_event("sync", "offline".into()).unwrap();
+    send(&mut app, "offline").unwrap();
+    app.press("id:attachment-refresh").unwrap();
+    app.wait_for(UNRESOLVED).unwrap();
+    send(&mut app, "online").unwrap();
+    send(&mut app, "retry-sync").unwrap();
+    app.send_host_event("sync", "syncing".into()).unwrap();
+    app.send_host_event("sync", "offline".into()).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    assert!(app.shows(UNRESOLVED));
+    send(&mut app, "retry-sync").unwrap();
+    app.send_host_event("sync", "idle".into()).unwrap();
+    app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+#[test]
+fn a_failed_attachment_scan_between_successful_syncs_is_retried_once() {
+    let mut app = center(&[(1, &["mine.txt"])]).unwrap();
+    send(&mut app, "offline").unwrap();
+    app.press("id:attachment-refresh").unwrap();
+    app.wait_for(UNRESOLVED).unwrap();
+    send(&mut app, "online").unwrap();
+    app.send_host_event("sync", "idle".into()).unwrap();
+    app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    send(&mut app, "count-queries").unwrap();
+    app.send_host_event("sync", "syncing".into()).unwrap();
+    app.send_host_event("sync", "idle".into()).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 0, scans: 0").unwrap();
 }
 
 /// The scripted engine resolves everything once it is asked, so the note

@@ -74,6 +74,14 @@ impl Store {
         })
     }
 
+    /// A user-initiated metadata read can hit an offline account between
+    /// two successful syncs. No sync error will be reported in that case.
+    pub(crate) fn attachments_wait_for_sync(self, accounts: &[AccountId]) {
+        self.awaiting_sync.with(|waiting| {
+            waiting.extend(accounts.iter().copied());
+        });
+    }
+
     /// Whether a batch holds the way for the next one (tracked).
     pub(crate) fn saving_attachments(self) -> bool {
         self.attachment_saves
