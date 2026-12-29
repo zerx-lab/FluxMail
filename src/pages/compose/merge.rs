@@ -587,6 +587,7 @@ fn merge_summary(review: &ExternalRecipients) -> String {
 
 fn table_problem(error: TableError) -> String {
     match error {
+        TableError::TooManyCells => nsh_core::t!("office.table.cells", limit = csv::MAX_CELLS),
         TableError::Encoding => nsh_core::t!("compose.merge.table.encoding"),
         TableError::Empty => nsh_core::t!("compose.merge.table.empty"),
         TableError::NoRows => nsh_core::t!("compose.merge.table.no_rows"),

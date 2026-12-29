@@ -3944,6 +3944,7 @@
   "compose.merge.table.too_many": "表格有 %{count} 行，一次最多发送 %{limit} 封。",
   "compose.merge.table.too_large": "“%{name}”太大，无法作为收件人表格。",
   "compose.merge.table.encoding": "无法读取文件中的文字。请另存为 UTF-8 编码的 CSV。",
+  "office.table.cells": "表格最多可含 %{limit} 个单元格。请移除空列或拆分表格后再试。",
   "compose.merge.table.empty": "表格是空的。",
   "compose.merge.table.no_rows": "表格只有列名，没有收件人。",
   "compose.merge.table.open_quote": "第 %{line} 行的引号没有结束。",

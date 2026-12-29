@@ -3944,6 +3944,7 @@
   "compose.merge.table.too_many": "The table has %{count} rows. You can send up to %{limit} messages at a time.",
   "compose.merge.table.too_large": "“%{name}” is too large for a recipient table.",
   "compose.merge.table.encoding": "The file’s text can’t be read. Save it as CSV in UTF-8.",
+  "office.table.cells": "This table exceeds %{limit} cells. Remove unused columns or split the table and try again.",
   "compose.merge.table.empty": "The table is empty.",
   "compose.merge.table.no_rows": "The table has column names but no recipients.",
   "compose.merge.table.open_quote": "The quote on line %{line} is never closed.",
