@@ -1,3 +1,4 @@
+mod merge;
 mod review;
 mod roster;
 

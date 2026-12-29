@@ -714,6 +714,12 @@ pub enum Query {
     KeyPublications,
     /// The message templates, by name regardless of case.
     Templates,
+    /// A local group or a team viewed from one sending identity. No
+    /// message is created, and no remote directory lookup is performed.
+    ContactMergeReview {
+        #[debug(skip)]
+        source: crate::ContactMergeSource,
+    },
     /// A draft made of a template: its subject and bodies with the
     /// request's values filled in. Nothing is saved; the draft is sent back
     /// as [`Command::SendMessage`] or kept as a draft.
@@ -915,6 +921,7 @@ pub enum Response {
     Keyservers(Vec<Keyserver>),
     KeyPublications(Vec<KeyPublication>),
     Templates(Vec<Template>),
+    ContactMergeReview(#[debug(skip)] crate::ContactMergeReview),
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
     RetentionPolicies(Vec<RetentionPolicy>),
@@ -2137,6 +2144,14 @@ pub enum Command {
     /// nothing.
     SendMerge {
         request: MergeRequest,
+    },
+    /// Like [`Command::SendMerge`] with a mandatory contact-list review.
+    /// Separate so an older server cannot silently discard the checks.
+    SendContactMerge {
+        #[debug(skip)]
+        request: MergeRequest,
+        #[debug(skip)]
+        selection: Box<crate::ContactMergeSelection>,
     },
     /// Asks to be reminded to follow up on a sent message when `due` (Unix
     /// seconds, in the future) passes without an answer from anyone else in
@@ -5935,17 +5950,53 @@ mod tests {
             draft: template.draft.clone(),
         });
         round_trip(&Command::RemoveTemplate { id: template.id });
+        let merge = crate::MergeRequest {
+            template: template.id,
+            checked_attachments: template.draft.attachments.clone(),
+            account: AccountId::new(1),
+            identity: Some(IdentityId::new(2)),
+            expected_sender: Some("ada@example.org".into()),
+            compose: ComposeId(100),
+            rows: vec![MergeRow { to: ada, values }],
+        };
         round_trip(&Command::SendMerge {
-            request: crate::MergeRequest {
-                template: template.id,
-                checked_attachments: template.draft.attachments.clone(),
-                account: AccountId::new(1),
-                identity: Some(IdentityId::new(2)),
-                expected_sender: Some("ada@example.org".into()),
-                compose: ComposeId(100),
-                rows: vec![MergeRow { to: ada, values }],
-            },
+            request: merge.clone(),
         });
+        let scope = crate::ContactScope::Group(ContactId::new(8));
+        let lookup = Query::ContactMergeReview {
+            source: crate::ContactMergeSource {
+                account: merge.account,
+                identity: IdentityId::new(2),
+                sender: "ada@example.org".into(),
+                scope: scope.clone(),
+            },
+        };
+        round_trip(&lookup);
+        assert!(!format!("{lookup:?}").contains("ada@"));
+        let expected = Bytes(vec![7; 32]);
+        let result = Response::ContactMergeReview(crate::ContactMergeReview {
+            group_name: Some("Private".into()),
+            people: Vec::new(),
+            excluded: 2,
+            unresolved: 1,
+            version: expected.clone(),
+        });
+        round_trip(&result);
+        assert!(!format!("{result:?}").contains("Private"));
+        let command = Command::SendContactMerge {
+            request: merge,
+            selection: Box::new(crate::ContactMergeSelection {
+                scope,
+                expected,
+                ids: vec![ContactId::new(1)],
+                columns: BTreeMap::from([("name".into(), crate::ContactMergeField::Name)]),
+                subject: template.draft.subject.clone(),
+                text: template.draft.text.clone(),
+                html: template.draft.html.clone(),
+            }),
+        };
+        round_trip(&command);
+        assert!(!format!("{command:?}").contains("ada@"));
         round_trip(&Event::TemplatesChanged(vec![template]));
         // A request without values or identity, as an older client writes it.
         let bare: TemplateRequest =

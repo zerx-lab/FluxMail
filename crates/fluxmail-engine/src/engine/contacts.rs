@@ -26,11 +26,13 @@ use crate::{
 
 mod discovery;
 mod import;
+mod merge;
 mod queries;
 mod review;
 mod roster;
 mod sync;
 
+pub(super) use merge::MergeCheck;
 pub(crate) use sync::{Claim, Claims, start_sync, sync_account};
 
 /// How many messages one history scan step reads.

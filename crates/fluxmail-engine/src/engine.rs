@@ -480,6 +480,9 @@ impl Engine {
             Query::SavedSearches => self.saved_searches().map(Response::SavedSearches),
             Query::Tags => self.tags().map(Response::Tags),
             Query::Templates => self.templates().map(Response::Templates),
+            Query::ContactMergeReview { source } => self
+                .contact_merge_review(&source)
+                .map(Response::ContactMergeReview),
             Query::TemplateDraft { request } => {
                 self.template_draft(&request).map(Response::TemplateDraft)
             }
@@ -892,7 +895,10 @@ impl Engine {
             Command::AddTemplate { name, draft } => self.add_template(&name, draft),
             Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, draft),
             Command::RemoveTemplate { id } => self.remove_template(id),
-            Command::SendMerge { request } => self.send_merge(request),
+            Command::SendMerge { request } => self.send_merge(request, None),
+            Command::SendContactMerge { request, selection } => {
+                self.send_merge(request, Some(*selection))
+            }
             Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),
             Command::CancelReplyReminder { message } => self.cancel_reply_reminder(message),
             Command::SetRetention { policy } => self.set_retention(policy),

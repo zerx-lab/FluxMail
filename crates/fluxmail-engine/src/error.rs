@@ -208,6 +208,8 @@ pub enum Error {
     ContactNotFound(ContactId),
     #[error("contact {0} changed or was removed")]
     ContactChanged(ContactId),
+    #[error("the sender, template or reviewed contact list changed")]
+    ContactMergeChanged,
     #[error("conflicting vCard IDs or the reviewed address book changed")]
     ContactImportConflict,
     #[error(
@@ -319,6 +321,7 @@ impl From<Error> for Failure {
             | Error::TagExists(_)
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)
+            | Error::ContactMergeChanged
             | Error::ContactImportConflict
             | Error::RecordChanged
             | Error::AttachmentCacheChanged

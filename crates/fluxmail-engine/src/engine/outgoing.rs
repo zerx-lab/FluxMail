@@ -446,10 +446,11 @@ impl Engine {
         &self,
         account: AccountId,
         drafts: impl IntoIterator<Item = Draft>,
+        mut check: Option<super::contacts::MergeCheck>,
     ) -> Result<(), Error> {
         let mut queued = false;
         let result = drafts.into_iter().try_for_each(|draft| {
-            self.store_draft(draft, None, OutboxKind::Send, None, None)?;
+            self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
             queued = true;
             Ok(())
         });
@@ -545,7 +546,7 @@ impl Engine {
         engine_header: Option<DraftHeader>,
     ) -> Result<(), Error> {
         let account = draft.account;
-        self.store_draft(draft, replaces, kind, hold, engine_header)?;
+        self.store_draft(draft, replaces, kind, hold, engine_header, None)?;
         announce_queued(&self.shared, account)
     }
 
@@ -557,6 +558,7 @@ impl Engine {
         kind: OutboxKind,
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
+        merge: Option<&mut super::contacts::MergeCheck>,
     ) -> Result<(), Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
@@ -831,7 +833,7 @@ impl Engine {
                 &resolve,
             )?
         };
-        store_copies(
+        let (_, storage) = store_copies(
             &self.shared,
             NewOutbox {
                 compose: draft.compose,
@@ -886,10 +888,16 @@ impl Engine {
                 {
                     return Err(sender_changed());
                 }
+                if let Some(check) = &merge {
+                    check.check(storage)?;
+                }
                 Ok(None)
             },
-        )
-        .map(|_| ())
+        )?;
+        if let Some(check) = merge {
+            check.queued(&storage);
+        }
+        Ok(())
     }
 
     /// What the server holds of an account whose mailbox is gone.

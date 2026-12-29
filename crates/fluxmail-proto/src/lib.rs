@@ -109,7 +109,8 @@ pub use compose::{
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
-    ContactGroup, ContactGroupReview, ContactId, ContactImport, ContactImportReview, ContactPage,
+    ContactGroup, ContactGroupReview, ContactId, ContactImport, ContactImportReview,
+    ContactMergeField, ContactMergeReview, ContactMergeSelection, ContactMergeSource, ContactPage,
     ContactPageRequest, ContactPhone, ContactPhoto, ContactRosterAction, ContactRosterReview,
     ContactRosterRow, ContactScope, ContactSort, ContactSource, ContactSummary, ContactTeam,
     ContactUrl,

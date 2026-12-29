@@ -19,7 +19,7 @@ use crate::{Error, StorageError};
 const MAX_NAME_CHARS: usize = 256;
 
 /// How many messages one mail merge may queue.
-const MAX_MERGE_ROWS: usize = 1000;
+const MAX_MERGE_ROWS: usize = fluxmail_proto::ContactMergeReview::MAX_ROWS;
 
 impl Engine {
     pub(super) fn templates(&self) -> Result<Vec<Template>, Error> {
@@ -75,35 +75,48 @@ impl Engine {
     }
 
     /// Queues one message per row, as [`Engine::send_message`] queues one.
-    pub(super) fn send_merge(&self, request: MergeRequest) -> Result<(), Error> {
-        let MergeRequest {
-            template,
-            checked_attachments,
-            account,
-            identity,
-            expected_sender,
-            compose,
-            rows,
-        } = request;
-        if rows.is_empty() {
+    pub(super) fn send_merge(
+        &self,
+        request: MergeRequest,
+        selection: Option<fluxmail_proto::ContactMergeSelection>,
+    ) -> Result<(), Error> {
+        if request.rows.is_empty() {
             return Err(invalid("a mail merge needs at least one row"));
         }
-        if rows.len() > MAX_MERGE_ROWS {
+        if request.rows.len() > MAX_MERGE_ROWS {
             return Err(invalid(&format!(
                 "a mail merge may have {MAX_MERGE_ROWS} rows at most"
             )));
         }
-        for row in &rows {
+        for row in &request.rows {
             validate_address(&row.to.address)?;
         }
-        let (template, identity) = self.load(template, account, identity)?;
+        let (template, identity) =
+            self.load(request.template, request.account, request.identity)?;
         // The template can change between approval and dispatch. Compare
         // against the same owned draft used for every row, before queuing any.
-        if template.attachments != checked_attachments {
+        if template.attachments != request.checked_attachments {
             return Err(invalid(
                 "the template attachments changed; check them again",
             ));
         }
+        let check = match selection {
+            Some(selection) => Some(super::contacts::MergeCheck::new(
+                &self.shared.lock()?,
+                &request,
+                selection,
+                &template,
+            )?),
+            None => None,
+        };
+        let MergeRequest {
+            account,
+            expected_sender,
+            compose,
+            rows,
+            checked_attachments,
+            ..
+        } = request;
         drop(checked_attachments);
         // Every row's compose id is known before the first is queued.
         let overflow = u64::try_from(rows.len())
@@ -125,7 +138,7 @@ impl Engine {
             draft.expected_sender.clone_from(&expected_sender);
             draft
         });
-        self.send_all(account, drafts)
+        self.send_all(account, drafts, check)
     }
 
     /// The template, and the identity a draft of it for `account` is sent

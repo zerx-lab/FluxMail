@@ -31,6 +31,9 @@ use crate::{
 
 struct StorageState {
     store: Box<dyn Storage>,
+    /// Advances once per writable lock, including sync writes whose event
+    /// is intentionally delayed until the end of the round.
+    write_revision: u64,
     /// At most one Undo offer. The same lock serializes deletion, expiry,
     /// import and restoration of this event.
     calendar_undo: Option<Box<CalendarDeletion>>,
@@ -413,6 +416,7 @@ impl Shared {
             withheld: Mutex::new(withheld),
             storage: Mutex::new(StorageState {
                 store: services.storage,
+                write_revision: 0,
                 calendar_undo: None,
                 attachment_revision: None,
             }),
@@ -910,6 +914,10 @@ pub(crate) struct Locked<'a> {
 }
 
 impl Locked<'_> {
+    pub(crate) fn write_revision(&self) -> u64 {
+        self.storage.write_revision
+    }
+
     pub(crate) fn calendar_undo(&mut self) -> &mut Option<Box<CalendarDeletion>> {
         &mut self.storage.calendar_undo
     }
@@ -1129,6 +1137,7 @@ impl DerefMut for Locked<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if !self.mutated {
             self.mutated = true;
+            self.storage.write_revision = self.storage.write_revision.wrapping_add(1);
             if self.storage.attachment_revision.is_none() {
                 self.storage.attachment_revision = self.storage.revision();
             }

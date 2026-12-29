@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::{ContactState, Engine, Error, Storage, StoredContact, VCard, new_uid, normalize};
 use crate::{ContactRosterWrite, StorageError, engine::outgoing::validate_address};
 
-fn key(address: &str) -> Option<String> {
+pub(super) fn key(address: &str) -> Option<String> {
     let address = address.trim();
     validate_address(address).ok()?;
     let (local, domain) = address.rsplit_once('@')?;

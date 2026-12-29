@@ -391,6 +391,72 @@ pub struct ContactPage {
     pub duplicate_addresses: Vec<Vec<String>>,
 }
 
+/// One physical team or local group, as seen from the selected sender.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMergeSource {
+    pub account: AccountId,
+    pub identity: crate::IdentityId,
+    pub sender: String,
+    pub scope: ContactScope,
+}
+
+/// An in-memory mailing list. Only this sender's book and local contacts
+/// are eligible. The version also covers the original group's member keys.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMergeReview {
+    pub group_name: Option<String>,
+    pub people: Vec<ContactSummary>,
+    /// Group members of another account or a book not yet established.
+    pub excluded: u32,
+    /// Member keys that no longer resolve to exactly one saved contact.
+    pub unresolved: u32,
+    pub version: Bytes,
+}
+
+impl ContactMergeReview {
+    pub const MAX_ROWS: usize = 1_000;
+}
+
+/// Only these fields may be used in a template filled from the directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactMergeField {
+    Name,
+    Email,
+    Organization,
+    Department,
+    Title,
+}
+
+impl ContactMergeField {
+    /// For a contact with multiple addresses, only the one chosen to
+    /// receive this message may appear in the message.
+    pub fn value<'a>(self, person: &'a ContactSummary, address: &'a str) -> &'a str {
+        match self {
+            Self::Name => &person.name,
+            Self::Email => address,
+            Self::Organization => &person.organization,
+            Self::Department => &person.department,
+            Self::Title => &person.title,
+        }
+        .trim()
+    }
+}
+
+/// The review behind a single attempt. IDs are in request order, including
+/// on a retry of just the rows which did not enter the outbox.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMergeSelection {
+    pub scope: ContactScope,
+    pub expected: Bytes,
+    pub ids: Vec<ContactId>,
+    pub columns: std::collections::BTreeMap<String, ContactMergeField>,
+    /// The reviewed template text. Attachments travel in MergeRequest.
+    pub subject: String,
+    pub text: Option<String>,
+    pub html: Option<String>,
+}
+
 /// What an import of vCard text did, contacts and groups together. A card
 /// this device holds unchanged counts as neither.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
