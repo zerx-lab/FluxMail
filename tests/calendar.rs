@@ -2509,6 +2509,44 @@ fn the_calendar_comes_back_as_it_was_left() {
 }
 
 #[test]
+fn calendar_file_preview_can_be_cancelled_and_a_second_import_keeps_the_original() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source.ics");
+    std::fs::write(&path,"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:review@office\r\nSUMMARY:Review\r\nDTSTART:20300101T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").unwrap();
+    let mut app = open(dir.path());
+    app.on_open_dialog(vec![path]).unwrap();
+    let import = |app: &mut Headless| {
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    for action in ["Cancel", "Import new events"] {
+        let before = app.screen().dialogs().len();
+        import(&mut app);
+        app.wait_until("a review before inserting", TIMEOUT, |screen| {
+            screen.dialogs().len() > before
+        })
+        .unwrap();
+        assert!(stored(dir.path()).is_empty());
+        app.answer_dialog(DialogAnswer::Press(action.to_owned()))
+            .unwrap();
+    }
+    app.wait_for(REVIEW).unwrap();
+    import(&mut app);
+    app.wait_for("No events added. 1 already present, 0 invalid or unsupported.")
+        .unwrap();
+    let target = dir.path().join("export.ics");
+    app.on_save_dialog(Some(target.clone())).unwrap();
+    app.press("role:button[Actions for Personal]").unwrap();
+    app.press("Export calendar…").unwrap();
+    app.wait_for("Calendar file saved").unwrap();
+    let text = std::fs::read_to_string(target).unwrap();
+    assert_eq!(text.matches("UID:review@office").count(), 1);
+    drop(app);
+    assert_eq!(stored(dir.path()).len(), 1);
+}
+
+#[test]
 fn biweekly_meetings_validate_the_count_and_keep_it_through_a_series_edit() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());

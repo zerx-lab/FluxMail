@@ -1,8 +1,8 @@
 //! Calendars and their events: queries, commands, and reminders.
 
 use fluxmail_proto::{
-    Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarOccurrence,
-    Command, EventTime, KeywordHue, Query, Response,
+    Bytes, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
+    CalendarImport, CalendarOccurrence, Command, EventTime, KeywordHue, Query, Response,
 };
 use nsh_core::notifications::{Notification, NotificationPermission};
 use nsh_core::prelude::*;
@@ -92,6 +92,50 @@ impl Store {
 
     pub(crate) async fn delete_calendar(self, id: CalendarId) -> Result<(), Message> {
         self.send(Command::DeleteCalendar { id }).await
+    }
+
+    pub(crate) async fn calendar_import_preview(
+        self,
+        calendar: CalendarId,
+        data: Bytes,
+    ) -> Result<CalendarImport, Message> {
+        match self
+            .request(Query::CalendarImportPreview { calendar, data })
+            .await?
+        {
+            Response::CalendarImportPreview(report) => Ok(report),
+            _ => Err(Message::Internal(
+                "expected calendar import preview".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn import_calendar(
+        self,
+        calendar: CalendarId,
+        data: Bytes,
+        expected: CalendarImport,
+    ) -> Result<(), Message> {
+        self.send(Command::ImportCalendar {
+            calendar,
+            data,
+            expected,
+        })
+        .await
+    }
+
+    pub(crate) async fn calendar_export(
+        self,
+        calendar: CalendarId,
+        event: Option<CalendarEventId>,
+    ) -> Result<Bytes, Message> {
+        match self
+            .request(Query::CalendarExport { calendar, event })
+            .await?
+        {
+            Response::CalendarExport(data) => Ok(data),
+            _ => Err(Message::Internal("expected iCalendar data".to_owned())),
+        }
     }
 
     /// Announces a calendar reminder in the app and, when permitted, as a

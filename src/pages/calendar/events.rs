@@ -157,6 +157,7 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         })
     };
     let edited = Rc::clone(event);
+    let (calendar, id) = (event.calendar, event.event);
     let items = view()
         .child(ui::menu_item(
             Some(Icon::Pencil),
@@ -166,6 +167,17 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
                 planner.open(Rc::clone(&edited));
             },
         ))
+        .child(super::files::can_save().then(|| {
+            ui::menu_item(
+                Some(Icon::Download),
+                tr(if event.recurring {
+                    "calendar.file.series"
+                } else {
+                    "calendar.file.event"
+                }),
+                move || super::files::export(planner.store, calendar, Some(id)),
+            )
+        }))
         .child(ui::menu_separator());
     if event.recurring {
         items

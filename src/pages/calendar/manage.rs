@@ -84,6 +84,24 @@ pub(super) fn sidebar(planner: Planner) -> impl IntoElement {
                                         })));
                                     },
                                 ))
+                                .child(ui::menu_item(
+                                    Some(Icon::Plus),
+                                    tr("calendar.file.import"),
+                                    move || super::files::import(store, calendar.get_untracked()),
+                                ))
+                                .child(super::files::can_save().then(|| {
+                                    ui::menu_item(
+                                        Some(Icon::Download),
+                                        tr("calendar.file.export"),
+                                        move || {
+                                            super::files::export(
+                                                store,
+                                                calendar.get_untracked().id,
+                                                None,
+                                            )
+                                        },
+                                    )
+                                }))
                                 .child(
                                     ui::danger_menu_item(
                                         Some(Icon::Trash),

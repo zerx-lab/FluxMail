@@ -7,6 +7,7 @@ mod cursor;
 mod drags;
 mod editor;
 mod events;
+mod files;
 mod hours;
 mod layout;
 mod manage;
