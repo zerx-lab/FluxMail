@@ -217,6 +217,14 @@ pub(super) fn size(bytes: u64, unknown: u32) -> String {
 pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> String {
     let m = &row.message;
     let mut parts = Vec::new();
+    let others = match section {
+        Section::Tasks => row.record.other_tasks.len(),
+        Section::Expenses => row.record.other_expenses.len(),
+        _ => 0,
+    };
+    if others > 0 {
+        parts.push(nsh_core::t!("organizer.copies.count", count = others + 1));
+    }
     if section == Section::Subscriptions
         && let Some(at) = row.unsubscribe_requested_at
     {

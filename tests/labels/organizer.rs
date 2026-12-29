@@ -782,3 +782,198 @@ fn keyboard_on_a_phone_opens_the_selected_organizer_page_and_back_returns_to_mai
     app.wait_for_gone(ROWS, GONE).unwrap();
     app.wait_for("label:Search mail").unwrap();
 }
+
+fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::MessageRecord) {
+    use fluxmail_proto::{Expense, ExpenseStatus, MailTask, MessageRecord, TaskStatus};
+    let mut db = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
+    let who = account(&mut db, "ada@example.org", false);
+    let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+    let id = db
+        .insert_messages(inbox, vec![message(1, "Conference")])
+        .unwrap()
+        .added
+        .remove(0)
+        .id;
+    let current = MailTask {
+        status: TaskStatus::Open,
+        due: Some(2_100_000_000),
+        remind_at: None,
+        note: "Call host".to_owned(),
+    };
+    let record = MessageRecord {
+        other_tasks: vec![
+            MailTask {
+                status: TaskStatus::Waiting,
+                due: Some(1_900_015_200),
+                remind_at: Some(1000),
+                note: "Confirm lunch".to_owned(),
+            },
+            MailTask {
+                remind_at: Some(2_000_000_000),
+                note: "Check train".to_owned(),
+                ..current.clone()
+            },
+        ],
+        task: Some(current),
+        expense: Some(Expense {
+            status: ExpenseStatus::Pending,
+            hundredths: Some(1234),
+            currency: "USD".to_owned(),
+            number: "TX-1".to_owned(),
+            note: "Hotel".to_owned(),
+        }),
+        other_expenses: vec![Expense {
+            status: ExpenseStatus::Submitted,
+            hundredths: Some(3507),
+            currency: "CNY".to_owned(),
+            number: "TX-2".to_owned(),
+            note: "Lunch".to_owned(),
+        }],
+    };
+    db.set_message_record(id, &record).unwrap();
+    (id, record)
+}
+
+const VERSION_ROW: &str = "id:organizer-rows >> text:Conference";
+const USE_VERSION: &str = "role:button[Use this version]";
+const REMOVE_VERSION: &str = "role:button[Remove this version]";
+
+fn review_versions(app: &mut Headless) -> Result<(), String> {
+    app.wait_for(VERSION_ROW)?;
+    app.press(VERSION_ROW)?;
+    app.wait_for(SAVE)?;
+    app.scroll("id:record-editor", px(5000.0))?;
+    app.wait_for(USE_VERSION)
+}
+
+#[test]
+fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() -> Result<(), String>
+{
+    let dir = tempdir().unwrap();
+    let (id, mut expected) = seed_versions(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    app.wait_for("id:organizer-rows >> text:/3 versions/")?;
+    review_versions(&mut app)?;
+    app.wait_for("text:/has passed. Using this version clears it/")?;
+    app.clear("label:Note")?;
+    app.type_text("label:Note", "Call Anna")?;
+    app.press("role:button[Next version]")?;
+    app.wait_for("Other version 2 of 2")?;
+    app.wait_for("text:/Check train/")?;
+    assert_eq!(app.screen().input_text("label:Note")?, Some("Call Anna"));
+    app.press("role:button[Previous version]")?;
+    app.wait_for("Other version 1 of 2")?;
+    app.press(USE_VERSION)?;
+    app.wait_for("text:/Call Anna/")?;
+    assert_eq!(
+        app.screen().input_text("label:Note")?,
+        Some("Confirm lunch")
+    );
+    assert_eq!(
+        app.screen().input_text("label:Due date (YYYY-MM-DD)")?,
+        Some("2030-03-17")
+    );
+    save(&mut app)?;
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let primary = expected.task.as_mut().unwrap();
+    primary.note = "Call Anna".to_owned();
+    std::mem::swap(primary, expected.other_tasks.first_mut().unwrap());
+    primary.remind_at = None;
+    assert_eq!(db.message_record(id).unwrap(), Some(expected));
+    assert_eq!(db.next_task_reminder().unwrap(), None);
+    Ok(())
+}
+
+#[test]
+fn receipt_versions_are_staged_until_save_and_never_change_the_follow_up() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let (id, mut expected) = seed_versions(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    app.press("role:button[Receipts]")?;
+    app.wait_for("id:organizer-rows >> text:/2 versions.*USD 12.34/")?;
+    app.press("label:Select Conference")?;
+    app.wait_for("text:/USD 12.34/")?;
+    assert!(!app.screen().matches("text:/CNY 35.07/")?);
+    review_versions(&mut app)?;
+    app.wait_for("text:/Receipt number TX-2/")?;
+    app.wait_for("text:/CNY 35.07/")?;
+    app.press(REMOVE_VERSION)?;
+    app.wait_for("text:/Save to keep only the current version/")?;
+    app.press("role:button[Cancel]")?;
+    app.wait_for_gone(SAVE, GONE)?;
+    review_versions(&mut app)?;
+    app.press(USE_VERSION)?;
+    app.wait_for("text:/Receipt number TX-1/")?;
+    assert_eq!(app.screen().input_text("label:Amount")?, Some("35.07"));
+    save(&mut app)?;
+    app.wait_for("id:organizer-rows >> text:/2 versions.*CNY 35.07/")?;
+    review_versions(&mut app)?;
+    app.press(REMOVE_VERSION)?;
+    save(&mut app)?;
+    app.wait_for_gone("id:organizer-rows >> text:/2 versions/", GONE)?;
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    expected.expense = expected.other_expenses.pop();
+    assert_eq!(db.message_record(id).unwrap(), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn removing_all_follow_up_versions_requires_confirmation_and_preserves_receipts()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let (id, mut expected) = seed_versions(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    review_versions(&mut app)?;
+    app.answer_dialogs_myself();
+    app.press("role:button[Remove all versions]")?;
+    app.wait_until("confirm all follow-up versions", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })?;
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Remove all 3 follow-up versions for this message?")
+    );
+    app.answer_dialog(DialogAnswer::Press("Remove all versions".to_owned()))?;
+    app.wait_for_gone(SAVE, GONE)?;
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    expected.task = None;
+    expected.other_tasks.clear();
+    assert_eq!(db.message_record(id).unwrap(), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn reviewing_versions_does_not_overwrite_a_concurrent_change() -> Result<(), String> {
+    let dir = tempdir().unwrap();
+    let (id, mut newer) = seed_versions(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN)?;
+    app.press(OPEN)?;
+    review_versions(&mut app)?;
+    app.press(USE_VERSION)?;
+    app.wait_for("text:/Call host/")?;
+
+    // Another label was merged while the editor was open.
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut extra = newer.task.clone().unwrap();
+    extra.note = "Arrange ticket".to_owned();
+    newer.other_tasks.push(extra);
+    db.set_message_record(id, &newer).unwrap();
+    app.press(SAVE)?;
+    app.wait_for("text:/This record changed elsewhere/")?;
+    assert_eq!(
+        app.screen().input_text("label:Note")?,
+        Some("Confirm lunch")
+    );
+    assert_eq!(db.message_record(id).unwrap(), Some(newer));
+    Ok(())
+}

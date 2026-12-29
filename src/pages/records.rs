@@ -1,6 +1,8 @@
 //! Local notes on one message, shared by the reader, list and organizer.
 //! Editors hold a snapshot, never a live list row that could be recycled.
 
+mod copies;
+
 use std::rc::Rc;
 
 use fluxmail_proto::{
@@ -267,26 +269,40 @@ struct Fields {
 
 impl Fields {
     fn new(kind: Kind, base: &MessageRecord) -> Self {
-        let task = base.task.as_ref();
-        let expense = base.expense.as_ref();
-        let note = match kind {
-            Kind::Task => task.map(|t| t.note.clone()),
-            Kind::Expense => expense.map(|e| e.note.clone()),
+        let fields = Self {
+            task: signal(TaskStatus::Open),
+            due: signal(String::new()),
+            alarm: signal(None),
+            expense: signal(ExpenseStatus::Pending),
+            number: signal(String::new()),
+            amount: signal(String::new()),
+            currency: signal(String::new()),
+            note: signal(String::new()),
         };
-        Self {
-            task: signal(task.map_or(TaskStatus::Open, |t| t.status)),
-            due: signal(task.and_then(|t| t.due).map(date_text).unwrap_or_default()),
-            alarm: signal(task.and_then(|task| task.remind_at)),
-            expense: signal(expense.map_or(ExpenseStatus::Pending, |e| e.status)),
-            number: signal(expense.map(|e| e.number.clone()).unwrap_or_default()),
-            amount: signal(
-                expense
-                    .and_then(|e| e.hundredths)
-                    .map(amount_text)
-                    .unwrap_or_default(),
-            ),
-            currency: signal(expense.map(|e| e.currency.clone()).unwrap_or_default()),
-            note: signal(note.unwrap_or_default()),
+        fields.load(kind, base);
+        fields
+    }
+
+    fn load(self, kind: Kind, base: &MessageRecord) {
+        match kind {
+            Kind::Task => {
+                if let Some(task) = &base.task {
+                    self.task.set(task.status);
+                    self.due.set(task.due.map(date_text).unwrap_or_default());
+                    self.alarm.set(task.remind_at);
+                    self.note.set(task.note.clone());
+                }
+            }
+            Kind::Expense => {
+                if let Some(expense) = &base.expense {
+                    self.expense.set(expense.status);
+                    self.number.set(expense.number.clone());
+                    self.amount
+                        .set(expense.hundredths.map(amount_text).unwrap_or_default());
+                    self.currency.set(expense.currency.clone());
+                    self.note.set(expense.note.clone());
+                }
+            }
         }
     }
 
@@ -301,8 +317,14 @@ impl Fields {
             return Err(Message::Label("organizer.note_limit"));
         }
         match (kind, remove) {
-            (Kind::Task, true) => record.task = None,
-            (Kind::Expense, true) => record.expense = None,
+            (Kind::Task, true) => {
+                record.task = None;
+                record.other_tasks.clear();
+            }
+            (Kind::Expense, true) => {
+                record.expense = None;
+                record.other_expenses.clear();
+            }
             (Kind::Task, false) => {
                 let due = due_date(
                     &self.due.get_untracked(),
@@ -368,13 +390,22 @@ fn form(
     };
     let subject = request.subject;
     let fields = Fields::new(kind, &record);
+    let others = copies::count(kind, &record);
+    // Keep the original CAS snapshot separate from edits, including any
+    // alternatives the user has removed or promoted in this dialog.
+    let draft = signal(record.clone());
+    let remove_label = if others > 0 {
+        "organizer.copies.remove_all"
+    } else {
+        "organizer.remove"
+    };
     let error = signal(None::<Message>);
     let submit = Rc::new(move |remove| {
         if busy.get_untracked() {
             return;
         }
         let before = record.clone();
-        let updated = match fields.record(before.clone(), kind, remove) {
+        let updated = match fields.record(draft.get_untracked(), kind, remove) {
             Ok(value) => value,
             Err(problem) => {
                 error.set(Some(problem));
@@ -385,13 +416,15 @@ fn form(
         error.set(None);
         store.run_operation(async move {
             if remove {
-                match ui::confirm_destructive(
-                    nsh_core::t!("organizer.remove.title"),
-                    "organizer.remove.detail",
-                    "organizer.remove",
-                )
-                .await
-                {
+                let (title, detail) = if others > 0 {
+                    copies::removal(kind, others + 1)
+                } else {
+                    (
+                        nsh_core::t!("organizer.remove.title"),
+                        "organizer.remove.detail",
+                    )
+                };
+                match ui::confirm_destructive(title, detail, remove_label).await {
                     Ok(true) => {}
                     answer => {
                         busy.try_set(false);
@@ -489,6 +522,7 @@ fn form(
         .min_h(px(0.0))
         .child(
             scroll()
+                .test_id("record-editor")
                 .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))
                 .style_when(|| !ui::is_compact(), |s| s.max_h(px(480.0)))
                 .child(
@@ -504,12 +538,16 @@ fn form(
                             })
                             .truncate(),
                         )
+                        .child((others > 0).then(|| copies::notice(kind)))
                         .child(options)
                         .child(
                             ui::text_field("organizer.note", fields.note)
                                 .optional()
                                 .multiline()
                                 .disabled(locked),
+                        )
+                        .child(
+                            (others > 0).then(|| copies::review(kind, draft, fields, busy, error)),
                         )
                         .child(ui::caption(tr("organizer.private"))),
                 ),
@@ -531,7 +569,7 @@ fn form(
                 .flex_wrap()
                 .gap_2()
                 .child(old.then(|| {
-                    ui::button(Variant::Ghost, tr("organizer.remove"))
+                    ui::button(Variant::Ghost, tr(remove_label))
                         .disabled(busy)
                         .on_press(move || remove(true))
                 }))
