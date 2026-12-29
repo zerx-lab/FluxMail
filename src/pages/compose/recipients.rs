@@ -15,7 +15,7 @@ use nsh_core::{keymap::When, prelude::*};
 use crate::{
     i18n::tr,
     pages::people::{display_header, display_mailbox_address, person_card_with_trigger},
-    recipient::recipient_address,
+    recipient::{delimiters, recipient_address, split_display_address, tokens},
     store::{ComposeSender, ContactSuggestion, Store},
     ui::{self, ButtonSize},
 };
@@ -397,72 +397,6 @@ fn mailbox_key(address: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(address)
     }
-}
-
-fn delimiters(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut angle = false;
-    input.char_indices().filter(move |&(_, ch)| {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' && quoted {
-            escaped = true;
-        } else if ch == '"' {
-            quoted = !quoted;
-        } else if !quoted {
-            match ch {
-                '<' => angle = true,
-                '>' => angle = false,
-                ',' | ';' | '，' | '；' | '\n' | '\r' if !angle => return true,
-                _ => {}
-            }
-        }
-        false
-    })
-}
-
-fn tokens(input: &str) -> impl Iterator<Item = &str> {
-    let mut start = 0;
-    delimiters(input)
-        .chain(std::iter::once((input.len(), '\0')))
-        .filter_map(move |(end, ch)| {
-            let token = input.get(start..end).map(str::trim);
-            start = end + ch.len_utf8();
-            token.filter(|token| !token.is_empty())
-        })
-}
-
-fn split_display_address(token: &str) -> Option<(Option<&str>, &str)> {
-    let mut quoted = false;
-    let mut escaped = false;
-    for (index, ch) in token.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if quoted && ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            quoted = !quoted;
-        } else if !quoted {
-            match ch {
-                '<' => {
-                    let address = token.get(index + 1..)?.strip_suffix('>')?.trim();
-                    let name = token.get(..index)?.trim();
-                    let name = name
-                        .strip_prefix('"')
-                        .and_then(|name| name.strip_suffix('"'))
-                        .unwrap_or(name);
-                    if name.chars().any(char::is_control) {
-                        return None;
-                    }
-                    return Some(((!name.is_empty()).then_some(name), address));
-                }
-                '>' => return None,
-                _ => {}
-            }
-        }
-    }
-    (!quoted).then_some((None, token))
 }
 
 pub(super) fn parse_recipient_tokens(

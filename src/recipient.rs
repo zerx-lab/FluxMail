@@ -21,6 +21,74 @@ pub(crate) fn recipient_address(address: &str) -> Option<EmailAddress> {
     }
 }
 
+/// Separators in a pasted list, excluding those inside quotes or angle brackets.
+pub(crate) fn delimiters(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut angle = false;
+    input.char_indices().filter(move |&(_, ch)| {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quoted {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted {
+            match ch {
+                '<' => angle = true,
+                '>' => angle = false,
+                ',' | ';' | '，' | '；' | '\n' | '\r' if !angle => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+}
+
+pub(crate) fn tokens(input: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    delimiters(input)
+        .chain(std::iter::once((input.len(), '\0')))
+        .filter_map(move |(end, ch)| {
+            let token = input.get(start..end).map(str::trim);
+            start = end + ch.len_utf8();
+            token.filter(|token| !token.is_empty())
+        })
+}
+
+/// Split a single token. The caller validates the mailbox separately.
+pub(crate) fn split_display_address(token: &str) -> Option<(Option<&str>, &str)> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in token.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        } else if !quoted {
+            match ch {
+                '<' => {
+                    let address = token.get(index + 1..)?.strip_suffix('>')?.trim();
+                    let name = token.get(..index)?.trim();
+                    let name = name
+                        .strip_prefix('"')
+                        .and_then(|name| name.strip_suffix('"'))
+                        .unwrap_or(name);
+                    if name.chars().any(char::is_control) {
+                        return None;
+                    }
+                    return Some(((!name.is_empty()).then_some(name), address));
+                }
+                '>' => return None,
+                _ => {}
+            }
+        }
+    }
+    (!quoted).then_some((None, token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
