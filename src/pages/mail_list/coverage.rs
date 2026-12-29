@@ -61,6 +61,15 @@ fn partial(list: MailList) -> bool {
     list.with_page(|page| page.is_some_and(|page| matches!(page.remote, RemoteSearch::Failed(_))))
 }
 
+fn waiting_for_mail(list: MailList) -> bool {
+    list.sync.with(|report| report.first_sync)
+        && list.with_page(|page| {
+            page.is_some_and(|page| {
+                page.source.query().is_some() && page.remote != RemoteSearch::Complete
+            })
+        })
+}
+
 /// Nonempty searches keep their rows. Only limitations that affect the
 /// query merit the space above them, even when a filter hides all rows.
 fn gaps(list: MailList) -> Option<String> {
@@ -74,6 +83,9 @@ fn gaps(list: MailList) -> Option<String> {
                 || criteria.attachment_type.is_some(),
         )
     })?;
+    if waiting_for_mail(list) {
+        return Some(nsh_core::t!("search.coverage.first_sync"));
+    }
     let held = list.coverage.current()?;
     let mut lines = Vec::new();
     if needs_index && held.indexed < held.messages {
@@ -148,6 +160,8 @@ pub(super) fn empty(store: Store, list: MailList) -> impl IntoElement {
         move || {
             if !available.get() {
                 nsh_core::t!("search.coverage.unavailable")
+            } else if waiting_for_mail(list) {
+                nsh_core::t!("mail.syncing")
             } else if partial(list) {
                 nsh_core::t!("search.coverage.no_available_matches")
             } else {
@@ -160,9 +174,11 @@ pub(super) fn empty(store: Store, list: MailList) -> impl IntoElement {
             }
             if list.with_page(|page| page.is_some_and(|page| page.remote == RemoteSearch::Complete))
             {
-                return nsh_core::t!("mail.smart.empty");
+                return nsh_core::t!("search.coverage.change_terms");
             }
-            let explanation = if partial(list) {
+            let explanation = if waiting_for_mail(list) {
+                nsh_core::t!("search.coverage.first_sync")
+            } else if partial(list) {
                 nsh_core::t!("search.coverage.retry")
             } else if saved() {
                 nsh_core::t!("mail.advanced.local")

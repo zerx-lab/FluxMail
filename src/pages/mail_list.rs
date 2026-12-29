@@ -2430,7 +2430,7 @@ fn empty_results(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
                     hint: "mail.sync_paused_hint",
                 };
             }
-            Some(Behind::Syncing) if store.first_sync_runs(account) => {
+            Some(Behind::Syncing) if list.sync.with(|report| report.first_sync) => {
                 return Placeholder::Loading("mail.fetching");
             }
             Some(Behind::Incomplete) => {

@@ -7,7 +7,7 @@ use fluxmail_proto::{
     AccountId, LocalMailCoverage, SavedSearchId, Search, SearchCriteria, SearchScope,
 };
 use nsh_core::prelude::*;
-use std::rc::Rc;
+use std::{collections::HashMap, rc::Rc};
 
 use crate::{
     i18n::tr,
@@ -41,6 +41,35 @@ impl AccountScope {
             Self::Account(id) => SearchScope::Account(id),
         }
     }
+}
+
+/// Keep the short name for distinct accounts. Namesakes need the same
+/// identifying address on the selected field and in the menu.
+fn account_options(store: Store) -> Vec<(AccountId, String)> {
+    let accounts = store.accounts();
+    let mut occurrences = HashMap::new();
+    for entry in &accounts {
+        *occurrences
+            .entry(entry.label().trim().to_ascii_lowercase())
+            .or_insert(0_u32) += 1;
+    }
+    accounts
+        .iter()
+        .map(|entry| {
+            let name = entry.label().trim();
+            let repeated = occurrences
+                .get(&name.to_ascii_lowercase())
+                .is_some_and(|count| *count > 1);
+            let label = if name.is_empty() || name.eq_ignore_ascii_case(entry.address.as_str()) {
+                entry.address.to_string()
+            } else if repeated {
+                format!("{name} · {}", entry.address)
+            } else {
+                name.to_owned()
+            };
+            (entry.id, label)
+        })
+        .collect()
 }
 
 pub(super) fn dialog(
@@ -92,6 +121,14 @@ pub(super) fn dialog(
         SearchScope::All => AccountScope::All,
         SearchScope::Mailbox(_) | SearchScope::Role(_) => AccountScope::Keep,
     });
+    let options = computed(move || account_options(store));
+    let available = computed(move || match account.get().scope(initial_scope) {
+        SearchScope::Account(id) => {
+            options.with(|options| options.iter().any(|(known, _)| id == *known))
+        }
+        SearchScope::Mailbox(id) => store.folder_account(id).is_some(),
+        SearchScope::All | SearchScope::Role(_) => true,
+    });
     let busy = signal(false);
     let issue = signal(None::<Message>);
     let owner = Owner::current();
@@ -115,7 +152,7 @@ pub(super) fn dialog(
         }
     };
     let save = Rc::new(move || {
-        if busy.get_untracked() {
+        if busy.get_untracked() || !available.get_untracked() {
             return;
         }
         let trimmed = name.get_untracked().trim().to_owned();
@@ -248,43 +285,49 @@ pub(super) fn dialog(
         .disabled(busy)
     }));
     let account_label = move || {
+        if !available.get() {
+            return SharedString::from(nsh_core::t!("search.coverage.unavailable"));
+        }
         let picked = match account.get() {
             AccountScope::Keep => nsh_core::t!("mail.smart.keep_scope"),
             AccountScope::All => nsh_core::t!("mail.all_accounts"),
-            AccountScope::Account(id) => store
-                .accounts()
-                .into_iter()
-                .find(|account| account.id == id)
-                .map_or_else(
-                    || nsh_core::t!("mail.all_accounts"),
-                    |account| account.label().to_owned(),
-                ),
+            AccountScope::Account(id) => options.with(|options| {
+                options
+                    .iter()
+                    .find(|(known, _)| *known == id)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| nsh_core::t!("search.coverage.unavailable"))
+            }),
         };
         SharedString::from(picked)
     };
-    let account_menu = ui::menu(
-        ui::dropdown_field_trigger(account_label, tr("mail.smart.account"), move || !busy.get()),
-        false,
-    )
-    .child(
-        ui::check_menu_item(
-            tr("mail.all_accounts"),
-            move || account.get() == AccountScope::All,
-            move || account.set(AccountScope::All),
+    let account_menu = dynamic(move || {
+        ui::menu(
+            ui::dropdown_field_trigger(account_label, tr("mail.smart.account"), move || {
+                !busy.get()
+            }),
+            false,
         )
-        .disabled(busy),
-    )
-    .children(store.accounts().into_iter().map(move |option| {
-        let id = option.id;
-        let label = option.label().to_owned();
-        ui::check_menu_item(
-            move || label.clone(),
-            move || account.get() == AccountScope::Account(id),
-            move || account.set(AccountScope::Account(id)),
+        .child(
+            ui::check_menu_item(
+                tr("mail.all_accounts"),
+                move || account.get() == AccountScope::All,
+                move || account.set(AccountScope::All),
+            )
+            .disabled(busy),
         )
-        .disabled(busy)
-    }));
-    let counts = Coverage::new(store, move || Some(account.get().scope(initial_scope)));
+        .children(options.get().into_iter().map(move |(id, label)| {
+            ui::check_menu_item(
+                move || label.clone(),
+                move || account.get() == AccountScope::Account(id),
+                move || account.set(AccountScope::Account(id)),
+            )
+            .disabled(busy)
+        }))
+    });
+    let counts = Coverage::new(store, move || {
+        available.get().then(|| account.get().scope(initial_scope))
+    });
     let disabled_busy = move || busy.get();
     let content = view()
         .style_when(ui::is_compact, |s| s.flex_1())
@@ -356,7 +399,13 @@ pub(super) fn dialog(
                                 .gap_1p5()
                                 .child(ui::caption(tr("mail.smart.account")))
                                 .child(account_menu)
-                                .child(ui::note(move || counts.text())),
+                                .child(ui::note(move || {
+                                    if available.get() {
+                                        counts.text()
+                                    } else {
+                                        nsh_core::t!("search.coverage.choose_scope")
+                                    }
+                                })),
                         )
                         .child(
                             ui::text_field("mail.advanced.body", body)
@@ -447,7 +496,9 @@ pub(super) fn dialog(
                         }
                     })
                     .disabled(move || {
-                        busy.get() || (!finding && name.with(|name| name.trim().is_empty()))
+                        busy.get()
+                            || !available.get()
+                            || (!finding && name.with(|name| name.trim().is_empty()))
                     })
                     .on_press(submit_button),
                 ),

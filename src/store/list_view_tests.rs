@@ -166,9 +166,10 @@ fn ListApp() -> impl IntoElement {
     on_host_event("remove-other", move |_| {
         store.apply(Event::AccountRemoved { id: OTHER });
     });
-    on_host_event("two-accounts", move |same_name| {
+    on_host_event("two-accounts", move |scenario| {
         SYNC_FIXTURE.set(Some(store));
-        let second = if same_name.as_bool() == Some(true) {
+        let first_sync = scenario.as_str() == Some("first-sync");
+        let second = if first_sync || scenario.as_bool() == Some(true) {
             "Ada"
         } else {
             "Ben"
@@ -186,7 +187,11 @@ fn ListApp() -> impl IntoElement {
             }));
             store.apply(Event::SyncStateChanged(AccountSync {
                 account: id,
-                state: SyncState::Idle,
+                state: if first_sync && id == ACCOUNT {
+                    SyncState::Syncing
+                } else {
+                    SyncState::Idle
+                },
                 retry_at: None,
             }));
         }
@@ -593,6 +598,117 @@ fn saved_sky(app: &mut Headless, scope: SearchScope, subject: &str, remote: bool
         }),
     )
     .unwrap();
+}
+
+const FIRST_SYNC: &str = "text:/More matches may appear as the first sync finishes/";
+
+#[test]
+fn advanced_search_waits_only_for_first_syncs_in_its_scope() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!("first-sync"))
+        .unwrap();
+    app.type_text("label:Search mail", "Elsewhere").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("On this device · all accounts").unwrap();
+    app.wait_for(FIRST_SYNC).unwrap();
+    app.wait_for("text:/Local copies in this scope: 1/")
+        .unwrap();
+    assert!(!app.shows("No matching messages"));
+    let choose = |app: &mut Headless, address: &str| {
+        app.press("role:button[Advanced search]").unwrap();
+        app.wait_for("role:button[Run search]").unwrap();
+        app.press("role:button[Account]").unwrap();
+        app.press(&format!("role:menuitemradio[Ada · {address}]"))
+            .unwrap();
+        app.press("role:button[Run search]").unwrap();
+        app.wait_for(&format!("On this device · {address}"))
+            .unwrap();
+    };
+    choose(&mut app, "ben@example.org");
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Local copies in this scope: 0/")
+        .unwrap();
+    assert!(!app.screen().matches(FIRST_SYNC).unwrap());
+    choose(&mut app, "ada@example.org");
+    app.wait_for(FIRST_SYNC).unwrap();
+    app.wait_for("text:/Local copies in this scope: 1/")
+        .unwrap();
+    assert!(!app.shows("No matching messages"));
+    worker(&mut app, ACCOUNT, SyncState::Idle, None);
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for_gone(FIRST_SYNC, GONE).unwrap();
+    worker(&mut app, ACCOUNT, SyncState::Syncing, None);
+    app.wait(SETTLED).unwrap();
+    assert!(app.shows("No matching messages"));
+    assert!(!app.screen().matches(FIRST_SYNC).unwrap());
+}
+
+#[test]
+fn phone_smart_folders_keep_rows_and_explain_their_own_initial_sync() {
+    let dir = tempdir().unwrap();
+    let mut app = start_for(
+        dir.path(),
+        Some(NewMessage {
+            uid: 1,
+            subject: SUBJECT.to_owned(),
+            ..Default::default()
+        }),
+        Idiom::Phone,
+    );
+    app.wait_for("label:Search mail").unwrap();
+    app.send_host_event("two-accounts", json!("first-sync"))
+        .unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", false);
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for("text:Dome schedule").unwrap();
+    app.wait_for("id:search-limits").unwrap();
+    app.wait_for(FIRST_SYNC).unwrap();
+    saved_sky(&mut app, SearchScope::Account(OTHER), "Dome", false);
+    app.wait_for("On this device · ben@example.org").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for_gone(FIRST_SYNC, GONE).unwrap();
+    app.wait_for_gone("text:Dome schedule", GONE).unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Other", false);
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for(FIRST_SYNC).unwrap();
+    assert!(!app.shows("No matching messages"));
+    worker(&mut app, ACCOUNT, failed(FailureKind::Unavailable), None);
+    app.wait_for("id:mail-sync-problems >> role:button[Retry sync for ada@example.org]")
+        .unwrap();
+    app.wait_for_gone(FIRST_SYNC, GONE).unwrap();
+}
+
+#[test]
+fn removing_the_account_in_advanced_search_requires_an_explicit_new_scope() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(true)).unwrap();
+    app.press("role:button[Advanced search]").unwrap();
+    let run = "role:button[Run search]";
+    app.wait_for(run).unwrap();
+    app.type_text("label:Subject", "Dome").unwrap();
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[Ada · ben@example.org]")
+        .unwrap();
+    app.wait_for("text:/Local copies in this scope: 0/")
+        .unwrap();
+    app.send_host_event("remove-other", json!(null)).unwrap();
+    app.wait_for("Choose an available account or folder for this search.")
+        .unwrap();
+    assert!(!app.screen().enabled(run).unwrap());
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Dome")
+    );
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[Ada]").unwrap();
+    app.wait_for("text:/Local copies in this scope: 1/")
+        .unwrap();
+    app.press(run).unwrap();
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
 }
 
 #[test]

@@ -69,6 +69,8 @@
   "search.coverage.no_available_matches": "已搜索的邮件中没有匹配项",
   "search.coverage.retry": "连接恢复后可以重新搜索服务器。",
   "search.coverage.unindexed": "尚有 %{count} 封邮件的正文未索引。",
+  "search.coverage.first_sync": "首次同步尚未完成，后续可能找到更多匹配的邮件。",
+  "search.coverage.change_terms": "请尝试更换搜索条件或账户。",
   "calendar.open_local": "打开本地日历",
   "organizer.task.alarm": "待办提醒",
   "organizer.task.alarm_at": "提醒于 %{time}",

@@ -38,6 +38,7 @@ struct Problem {
 pub(super) struct Report {
     problems: Vec<Problem>,
     running: bool,
+    pub(super) first_sync: bool,
     /// None requests all accounts together. A partial refresh never sends
     /// that command: it would wake paused or signed-out workers as well.
     requests: Vec<Option<AccountId>>,
@@ -96,6 +97,9 @@ impl Report {
             }
         }
         if report.running {
+            // The active search can cover a different account than the
+            // sidebar. A failure in a second account does not end this sync.
+            report.first_sync = store.first_sync_runs(account);
             // Avoid repeatedly waking healthy workers during a long sync.
             report.requests = retries;
         } else if report.problems.is_empty() && !report.requests.is_empty() {
