@@ -210,6 +210,38 @@ fn a_checked_search_rechecks_the_account_after_selecting_a_folder() {
 }
 
 #[test]
+fn checked_imap_search_cannot_store_an_answer_after_changing_servers() {
+    for chained in [false, true] {
+        let rig = seeded();
+        rig.fx.server.offer(|features| features.searchres = chained);
+        rig.fx.server.deliver_raw(
+            "INBOX",
+            &message("private", "Tue, 05 Mar 2024 10:10:00 +0000"),
+            unseen(),
+        );
+        let mut storage = rig.fx.storage.clone();
+        let owner = rig.account;
+        rig.fx.server.drop_on(move |call| {
+            if matches!(call, Call::SearchFetch { .. } | Call::FetchUids(_)) {
+                storage.set_account_settings(owner, &changed()).unwrap();
+            }
+            false
+        });
+        let result = checked(&rig, request(&rig), address(), settings());
+        assert!(matches!(
+            result.remote,
+            RemoteSearch::Failed(Failure {
+                kind: FailureKind::Conflict,
+                ..
+            })
+        ));
+        assert_eq!(subjects(&result), ["stored 2", "stored 1", "stored 0"]);
+        let inbox = rig.mailbox("INBOX").id;
+        assert_eq!(rig.messages(inbox).len(), 3, "chained={chained}");
+    }
+}
+
+#[test]
 fn a_checked_search_that_times_out_reconnecting_does_not_replay_its_terms() {
     let rig = timed_search();
     let release = rig.fx.server.hold_next_connect();

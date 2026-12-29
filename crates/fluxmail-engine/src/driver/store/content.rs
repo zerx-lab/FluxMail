@@ -426,6 +426,9 @@ fn search(
             Err(error) => return Err(error.into()),
         };
         let mut storage = ctx.lock()?;
+        if let Some(approval) = approval {
+            approval.check_in(ctx, &*storage)?;
+        }
         if storage.mailbox(mailbox)?.is_none() {
             continue;
         }

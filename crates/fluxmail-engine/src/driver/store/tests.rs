@@ -4997,6 +4997,49 @@ fn a_checked_store_search_stops_before_the_next_folder_when_the_first_times_out(
 }
 
 #[test]
+fn checked_store_search_cannot_store_an_answer_after_the_delegated_mailbox_changes() {
+    use crate::driver::{SearchApproval, SearchTarget};
+
+    let rig = Rig::new(Placement::Direct);
+    let settings = ServerSettings::Graph(GraphSettings::default());
+    let mut storage = rig.fixture.storage.clone();
+    let account = rig.account;
+    storage.set_account_settings(account, &settings).unwrap();
+    let approval = SearchApproval::new(Arc::new(SearchTarget {
+        account,
+        address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+        settings,
+    }));
+    let criteria = SearchCriteria {
+        subject: Some("report".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::DuringSearch(Box::new(move || {
+            let other = ServerSettings::Graph(GraphSettings {
+                mailbox: Some(fluxmail_proto::EmailAddress::parse("team@example.com").unwrap()),
+            });
+            storage.set_account_settings(account, &other).unwrap();
+        })),
+        Action::Search("in", criteria.clone(), vec![item("private", 1)]),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let request = Request::Search {
+        approval: Some(approval),
+        mailboxes: vec![inbox],
+        criteria,
+        limit: 10,
+    };
+    let result = rig.driver(&script).serve(&rig.ctx(), &request);
+    script.assert_done();
+    assert!(!holds(&rig, inbox, "private"));
+    assert!(matches!(result, Err(Error::SearchTargetChanged)));
+}
+
+#[test]
 fn a_throttled_search_answers_with_what_it_found() {
     let rig = Rig::new(Placement::Direct);
     let quota = || RemoteError::new(RemoteErrorKind::RateLimited, "quota");

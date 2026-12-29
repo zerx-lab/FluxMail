@@ -435,7 +435,13 @@ impl SearchApproval {
     /// Recheck the active account immediately before submitting terms.
     /// A login, opening a folder or a previous search can take a while.
     pub(crate) fn check(&self, ctx: &Ctx<'_>) -> Result<(), Error> {
-        if self.target.account != ctx.account || !self.target.current(ctx.shared, &*ctx.lock()?)? {
+        self.check_in(ctx, &*ctx.lock()?)
+    }
+
+    /// A response can race a switch to another server or delegated mailbox.
+    /// Verify its destination under the same lock that will save its hits.
+    pub(crate) fn check_in(&self, ctx: &Ctx<'_>, storage: &dyn Storage) -> Result<(), Error> {
+        if self.target.account != ctx.account || !self.target.current(ctx.shared, storage)? {
             return Err(Error::SearchTargetChanged);
         }
         // Even acquiring the storage lock can outlive the caller.

@@ -711,7 +711,15 @@ fn search(
         if stored.uid_validity != Some(hits.uid_validity) {
             continue;
         }
-        store_hits(session, ctx, stored, hits, &mut found, &mut refused)?;
+        store_hits(
+            session,
+            ctx,
+            stored,
+            hits,
+            &mut found,
+            &mut refused,
+            approval,
+        )?;
     }
     if let Some(refused) = refused
         && !searched
@@ -744,6 +752,7 @@ fn store_hits(
     hits: Hits,
     found: &mut Vec<MessageSummary>,
     refused: &mut Option<RemoteError>,
+    approval: Option<&SearchApproval>,
 ) -> Result<(), Error> {
     let mailbox = stored.mailbox.id;
     let Hits {
@@ -782,6 +791,9 @@ fn store_hits(
             {
                 Vec::new()
             } else {
+                if let Some(approval) = approval {
+                    approval.check(ctx)?;
+                }
                 session
                     .fetch_uids(&missing)?
                     .iter()
@@ -791,6 +803,9 @@ fn store_hits(
         }
     };
     let mut storage = ctx.lock()?;
+    if let Some(approval) = approval {
+        approval.check_in(ctx, &*storage)?;
+    }
     found.extend(storage.summaries(&known_ids)?);
     if !fetched.is_empty() {
         let inserted = storage.insert_messages(mailbox, fetched)?;
