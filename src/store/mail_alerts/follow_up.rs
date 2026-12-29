@@ -10,7 +10,10 @@ use nsh_core::{
 };
 
 use super::MailAlerts;
-use crate::store::{AlertScope, Message, notifications::FollowUpNotice};
+use crate::store::{
+    AlertScope, Message,
+    notifications::{FollowUpNotice, FollowUpSource},
+};
 
 struct Due {
     reminder: ReplyReminder,
@@ -38,12 +41,44 @@ impl MailAlerts {
                     .insert(reminder.message, Due { reminder, shown });
             }
         });
+        self.close_prior_replies(|reminder| {
+            self.follow_ups.with(|state| {
+                state
+                    .replies
+                    .get(&reminder.message)
+                    .is_none_or(|due| due.reminder != *reminder)
+            })
+        });
         self.clear_answered();
+    }
+
+    /// The system may still be showing a notification from a previous
+    /// launch. Before the store applies this event, its old snapshot tells
+    /// us which reply deadlines just expired. Never close a task by id.
+    fn close_prior_replies(self, gone: impl Fn(&ReplyReminder) -> bool) {
+        let prior: Vec<_> = self.store.reply_reminders.with_untracked(|known| {
+            known
+                .iter()
+                .filter(|r| r.fired && gone(r))
+                .map(|r| FollowUpNotice {
+                    message: r.message,
+                    at: r.due,
+                    source: FollowUpSource::Reply,
+                })
+                .collect()
+        });
+        for item in prior {
+            // Current notices are handled by clear_answered. A combined
+            // notice remains active for the task, even after a reply.
+            if !self.store.notifications.has_follow_up(item) {
+                close_notification(item.system_id());
+            }
+        }
     }
 
     fn clear_answered(self) {
         self.store.notifications.clear_follow_ups(|item| {
-            item.reply
+            item.source == FollowUpSource::Reply
                 && self.follow_ups.with(|state| {
                     state
                         .replies
@@ -54,12 +89,26 @@ impl MailAlerts {
     }
 
     pub(super) fn forget_reply_account(self, account: AccountId) {
-        self.follow_ups.with(|state| {
-            state
-                .replies
-                .retain(|_, due| due.reminder.account != account);
+        let mut removed: Vec<_> = self.store.reply_reminders.with_untracked(|reminders| {
+            reminders
+                .iter()
+                .filter(|r| r.account == account)
+                .map(|r| r.message)
+                .collect()
         });
-        self.clear_answered();
+        // A late press must look up the current message rather than use a
+        // summary cached before this account was removed.
+        self.summaries.with(|cache| {
+            cache.by_id.retain(|id, mail| {
+                if mail.account == account {
+                    removed.push(*id);
+                    return false;
+                }
+                true
+            });
+            cache.order.retain(|id| cache.by_id.contains_key(id));
+        });
+        self.forget_follow_ups(&removed);
     }
 
     pub(super) fn forget_follow_ups(self, ids: &[MessageId]) {
@@ -69,6 +118,7 @@ impl MailAlerts {
             }
         });
         let ids: HashSet<_> = ids.iter().copied().collect();
+        self.close_prior_replies(|r| ids.contains(&r.message));
         self.store
             .notifications
             .clear_follow_ups(|item| ids.contains(&item.message));
@@ -121,7 +171,7 @@ impl MailAlerts {
                         FollowUpNotice {
                             message,
                             at: reminder.due,
-                            reply: true,
+                            source: FollowUpSource::Reply,
                         },
                         subject,
                     );
@@ -136,12 +186,14 @@ impl MailAlerts {
                 due.reminder.due == at && std::mem::replace(&mut due.shown, true)
             })
         });
-        if !shown {
+        if shown {
+            self.store.notifications.keep_task(message, at);
+        } else {
             self.present_follow_up(
                 FollowUpNotice {
                     message,
                     at,
-                    reply: false,
+                    source: FollowUpSource::Task,
                 },
                 Some(subject),
             );
@@ -171,9 +223,9 @@ impl MailAlerts {
             // screen. The actionable in-app notice remains available.
             if notification_permission().await == NotificationPermission::Granted
                 && self.permits_system_reminders()
-                && notices.has_follow_up(item)
+                && let Some(item) = notices.pending_follow_up(item)
             {
-                let id = format!("task:{}:{}", item.message.get(), item.at);
+                let id = item.system_id();
                 let (title, body) = item.labels();
                 let _ = show_notification(Notification::new(
                     id,
@@ -187,7 +239,10 @@ impl MailAlerts {
 }
 
 pub(super) fn pressed(id: &str) -> Option<(MessageId, i64)> {
-    let (message, at) = id.strip_prefix("task:")?.split_once(':')?;
+    let (message, at) = id
+        .strip_prefix("task:")
+        .or_else(|| id.strip_prefix("reply:"))?
+        .split_once(':')?;
     let message = message.parse::<i64>().ok()?;
     let at = at.parse::<i64>().ok()?;
     (message > 0 && at > 0).then_some((MessageId::new(message), at))

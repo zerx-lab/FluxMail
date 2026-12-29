@@ -27,7 +27,7 @@ pub(crate) fn provide_surface_shown(shown: impl Fn() -> bool + 'static) {
     provide_context(SurfaceShown(computed(shown)));
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Notice {
     pub(crate) id: u64,
     pub(crate) title: &'static str,
@@ -42,7 +42,7 @@ pub(crate) struct Notice {
     outbox: Option<OutboxId>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct CalendarNotice {
     pub(crate) token: String,
     pub(crate) end: i64,
@@ -52,12 +52,29 @@ pub(crate) struct CalendarNotice {
 pub(crate) struct FollowUpNotice {
     pub(crate) message: MessageId,
     pub(super) at: i64,
-    pub(super) reply: bool,
+    pub(super) source: FollowUpSource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FollowUpSource {
+    Task,
+    Reply,
+    /// The reply notification was already shown when the task rang.
+    /// Keep its system id but let the independent task outlive a reply.
+    Both,
 }
 
 impl FollowUpNotice {
+    pub(super) fn system_id(self) -> String {
+        let prefix = match self.source {
+            FollowUpSource::Task => "task",
+            FollowUpSource::Reply | FollowUpSource::Both => "reply",
+        };
+        format!("{prefix}:{}:{}", self.message.get(), self.at)
+    }
+
     pub(super) fn labels(self) -> (&'static str, &'static str) {
-        if self.reply {
+        if self.source == FollowUpSource::Reply {
             ("organizer.reply.alarm", "organizer.reply.due_now")
         } else {
             ("organizer.task.alarm", "organizer.task.due_now")
@@ -239,15 +256,58 @@ impl Notifications {
     }
 
     pub(super) fn has_follow_up(self, item: FollowUpNotice) -> bool {
-        self.queue
-            .with_untracked(|queue| queue.iter().any(|notice| notice.task == Some(item)))
+        self.pending_follow_up(item).is_some()
+    }
+
+    pub(super) fn pending_follow_up(self, item: FollowUpNotice) -> Option<FollowUpNotice> {
+        self.queue.with_untracked(|queue| {
+            queue
+                .iter()
+                .filter_map(|notice| notice.task)
+                .find(|pending| pending.message == item.message && pending.at == item.at)
+        })
+    }
+
+    pub(super) fn keep_task(self, message: MessageId, at: i64) {
+        let reply = FollowUpNotice {
+            message,
+            at,
+            source: FollowUpSource::Reply,
+        };
+        if !self.has_follow_up(reply) {
+            return;
+        }
+        self.queue.update(|queue| {
+            if let Some(item) = queue.iter_mut().find(|notice| notice.task == Some(reply)) {
+                let both = FollowUpNotice {
+                    source: FollowUpSource::Both,
+                    ..reply
+                };
+                let (title, body) = both.labels();
+                let notice = Rc::make_mut(item);
+                notice.task = Some(both);
+                notice.title = title;
+                notice.message = Message::Label(body);
+            }
+        });
     }
 
     pub(super) fn clear_follow_ups(self, gone: impl Fn(FollowUpNotice) -> bool) {
         let remove = |notice: &Rc<Notice>| notice.task.is_some_and(&gone);
         if self.queue.with_untracked(|queue| queue.iter().any(remove)) {
-            self.queue
-                .update(|queue| queue.retain(|notice| !remove(notice)));
+            let mut withdrawn = Vec::new();
+            self.queue.update(|queue| {
+                queue.retain(|notice| {
+                    if let Some(item) = notice.task.filter(|item| gone(*item)) {
+                        withdrawn.push(item);
+                        return false;
+                    }
+                    true
+                })
+            });
+            for item in withdrawn {
+                close_notification(item.system_id());
+            }
         }
     }
 
@@ -522,7 +582,19 @@ impl Notifications {
     }
 
     pub(crate) fn dismiss(self, id: u64) {
-        self.queue.update(|q| q.retain(|notice| notice.id != id));
+        let mut reminder = None;
+        self.queue.update(|q| {
+            q.retain(|notice| {
+                if notice.id == id {
+                    reminder = notice.task;
+                    return false;
+                }
+                true
+            })
+        });
+        if let Some(item) = reminder {
+            close_notification(item.system_id());
+        }
     }
 
     /// NSH draws native dialogs above their window's overlays. Move the one
