@@ -5,6 +5,7 @@
 use fluxmail_proto::{
     AccountId, CalendarEvent, CalendarKind, CalendarOccurrence, CalendarReplyScope, EventStatus,
     EventTime, EventZone, Identity, Invitation, InvitationMethod, InvitationResponse, MessageId,
+    Participant,
 };
 use jiff::{Timestamp, tz::TimeZone};
 
@@ -88,17 +89,15 @@ impl Target {
     /// the series can also have a sequence of its own.
     pub(super) fn select(&self, invitation: &mut Invitation) -> Result<(), Error> {
         let item = &self.occurrence;
-        let same_organizer = invitation
-            .organizer
-            .as_ref()
-            .zip(item.organizer.as_ref())
-            .is_some_and(|(from, shown)| compose::same_address(&from.address, &shown.address));
+        let organizer = item.organizer.as_ref().ok_or(Error::CalendarChanged)?;
+        let same_organizer =
+            |from: &Participant| compose::same_address(&from.address, &organizer.address);
         if invitation.method != InvitationMethod::Request
             || invitation.uid != item.uid
             || invitation.state.cancelled
             || invitation.state.superseded
             || invitation.state.refused
-            || !same_organizer
+            || !invitation.organizer.as_ref().is_some_and(same_organizer)
         {
             return Err(Error::CalendarChanged);
         }
@@ -135,6 +134,12 @@ impl Target {
             if !names_instance(id) {
                 return Err(Error::CalendarChanged);
             }
+            // A detached update may just name a new time. Only a missing
+            // attendee list inherits the series. The displayed occurrence
+            // merges both lists and could select an uninvited default alias.
+            if invitation.attendees.is_empty() {
+                invitation.attendees.clone_from(&self.event.attendees);
+            }
         } else {
             if self.event.recurrence.is_none() {
                 return Err(Error::CalendarChanged);
@@ -144,11 +149,20 @@ impl Target {
                 .iter()
                 .find(|exception| exception.recurrence_id.as_ref().is_some_and(names_instance))
             {
-                if exception.uid != item.uid || invites::withdraws(exception) {
+                if exception.uid != item.uid
+                    || invites::withdraws(exception)
+                    || exception
+                        .organizer
+                        .as_ref()
+                        .is_some_and(|from| !same_organizer(from))
+                {
                     return Err(Error::CalendarChanged);
                 }
                 invitation.sequence = exception.sequence;
                 invitation.stamp = exception.stamp;
+                if !exception.attendees.is_empty() {
+                    invitation.attendees.clone_from(&exception.attendees);
+                }
             }
             invitation.recurrence_id = Some(match change {
                 Some(change) => change.recurrence_id.clone(),
@@ -181,7 +195,6 @@ impl Target {
             &end.or(start).unwrap_or(&self.event.end).zone,
         )?);
         invitation.summary = Some(item.summary.clone());
-        invitation.attendees.clone_from(&item.attendees);
         Ok(())
     }
 
