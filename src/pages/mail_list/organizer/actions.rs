@@ -38,7 +38,12 @@ impl Center {
         if self.stopped() {
             return Ok(false);
         }
-        if !rows.iter().all(|shown| latest.items.contains(shown)) {
+        if !rows.iter().all(|shown| {
+            latest
+                .items
+                .iter()
+                .any(|row| model::same_record(shown, row))
+        }) {
             self.refresh();
             return Err(Message::Label(match kind {
                 Kind::Expense => "organizer.matches.changed",

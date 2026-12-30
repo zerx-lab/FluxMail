@@ -219,6 +219,27 @@ pub(super) fn task(row: &OrganizerItem) -> (TaskStatus, Option<i64>) {
     records::team::effective(row)
 }
 
+/// Background indexing can fill two unknown cache fields between the
+/// review and the save picker. Neither is part of a follow-up or receipt
+/// output. Keep every other field, including the matched file, in the
+/// comparison. An existing value changing or disappearing is still stale.
+pub(super) fn same_record(reviewed: &OrganizerItem, latest: &OrganizerItem) -> bool {
+    if reviewed.message.id != latest.message.id {
+        return false;
+    }
+    if reviewed == latest {
+        return true;
+    }
+    let mut checked = latest.clone();
+    if reviewed.message.preview.is_none() {
+        checked.message.preview = None;
+    }
+    if reviewed.message.has_attachments.is_none() {
+        checked.message.has_attachments = None;
+    }
+    reviewed == &checked
+}
+
 pub(super) fn progress(task: &MailTask) -> Option<String> {
     (!task.steps.is_empty()).then(|| {
         nsh_core::t!(

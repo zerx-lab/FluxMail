@@ -92,6 +92,47 @@ fn page(id: i64, more: bool) -> OrganizerPage {
 }
 
 #[test]
+fn organizer_rechecks_ignore_only_newly_indexed_cache_fields() {
+    let mut reviewed = page(7, false).items.remove(0);
+    reviewed.message.preview = None;
+    reviewed.message.has_attachments = None;
+    let mut indexed = reviewed.clone();
+    indexed.message.preview = Some("Newly indexed".into());
+    indexed.message.has_attachments = Some(false);
+    assert!(model::same_record(&reviewed, &indexed));
+    assert!(!model::same_record(&indexed, &reviewed));
+    let mut changed = indexed.clone();
+    changed.message.preview = Some("Replacement".into());
+    assert!(!model::same_record(&indexed, &changed));
+    changed = indexed.clone();
+    changed.message.has_attachments = Some(true);
+    assert!(!model::same_record(&indexed, &changed));
+    let changes: [fn(&mut OrganizerItem); 6] = [
+        |item| item.message.account = AccountId::new(2),
+        |item| item.message.subject.push('!'),
+        |item| item.file = Some("new.pdf".into()),
+        |item| item.expense_matches += 1,
+        |item| item.record.task.as_mut().unwrap().note.push('!'),
+        |item| {
+            item.record
+                .task
+                .as_mut()
+                .unwrap()
+                .steps
+                .push(fluxmail_proto::TaskStep {
+                    title: "New action".into(),
+                    ..Default::default()
+                })
+        },
+    ];
+    for edit in changes {
+        let mut edited = indexed.clone();
+        edit(&mut edited);
+        assert!(!model::same_record(&reviewed, &edited));
+    }
+}
+
+#[test]
 fn project_reports_refuse_partial_failed_repeated_and_cross_account_pages() {
     let report = report();
     let head = || {
