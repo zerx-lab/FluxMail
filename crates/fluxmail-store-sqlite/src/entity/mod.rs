@@ -27,6 +27,7 @@ pub mod calendar;
 pub mod calendar_event;
 pub mod calendar_parking;
 pub mod calendar_reminder_fire;
+pub mod calendar_source_link;
 pub mod card_dav_setting;
 pub mod certificate_pin;
 pub mod contact;

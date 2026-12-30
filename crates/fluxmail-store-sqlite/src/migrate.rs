@@ -722,7 +722,24 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "ALTER TABLE invitations ADD COLUMN organizer_proof TEXT;",
     CALENDAR_PARKING_STEP,
     DELEGATED_MARKS_STEP,
+    CALENDAR_SOURCE_LINKS_STEP,
 ];
+
+/// No historical mail can be inferred from a meeting UID. Only a switch
+/// with the original server message still present can populate this table.
+const CALENDAR_SOURCE_LINKS_STEP: &str = "CREATE TABLE calendar_source_links (
+        event_id INTEGER NOT NULL REFERENCES calendar_events (id) ON DELETE CASCADE,
+        old_message_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        opened TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        remote_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        link TEXT,
+        PRIMARY KEY (event_id, old_message_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX calendar_source_links_by_mailbox ON calendar_source_links (account_id, opened);";
 
 /// Keep calendar/event ids, deferred reminders and organizer evidence intact
 /// across mailbox switches. Existing data belongs to the current scope (0).

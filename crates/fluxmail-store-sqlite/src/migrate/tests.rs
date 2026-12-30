@@ -572,6 +572,55 @@ fn contact_migration_recovers_details_and_group_members_from_saved_cards() {
 }
 
 #[test]
+fn calendar_source_links_never_guess_old_mail_and_expire_with_the_event() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CALENDAR_SOURCE_LINKS_STEP)
+        .unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.org');
+         INSERT INTO calendars (id, name, color, kind, account_id, enabled, read_only)
+             VALUES (2, 'Meetings', 'blue', 'invitations', 1, 1, 1);
+         INSERT INTO calendar_events
+             (id, calendar_id, uid, summary, start_json, end_json, start_seconds, end_seconds,
+              exdates, overrides, status, organizer, attendees, reminders, message_id, created, updated)
+             VALUES (3, 2, 'weekly', 'Review', '{}', '{}', 100, 200,
+                     '[]', '[]', 'confirmed', 'null', '[]', '[]', 7, 1, 1);",
+    ).unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM calendar_source_links", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 0);
+    let plan: String = db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT event_id FROM calendar_source_links
+         WHERE account_id = 1 AND opened = 'team'",
+            [],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("calendar_source_links_by_mailbox"), "{plan}");
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    db.execute_batch(
+        "INSERT INTO calendar_source_links (event_id, old_message_id, account_id, opened,
+              folder, remote_id, sender, date)
+         SELECT id, message_id, 1, 'team', 'inbox', 'm7', 'guest@example.org', 50
+             FROM calendar_events WHERE id = 3;",
+    )
+    .unwrap();
+    assert_eq!(count(), 1);
+    db.execute("DELETE FROM calendar_events WHERE id = 3", [])
+        .unwrap();
+    assert_eq!(count(), 0);
+}
+
+#[test]
 fn department_migration_indexes_saved_units_without_overwriting_local_edits() {
     let mut db = Connection::open_in_memory().unwrap();
     let step = MIGRATIONS
