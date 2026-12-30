@@ -279,43 +279,9 @@ fn hours_text(hours: (u16, u16)) -> String {
     }
 }
 
-/// A short wall-clock range can appear reversed, or appear twice on the
-/// same date. Disambiguate those choices before the user selects one.
 fn clock_change(when: When) -> Option<String> {
-    let zone = ui::local_zone();
-    let local = |seconds| {
-        Some(
-            jiff::Timestamp::from_second(seconds)
-                .ok()?
-                .to_zoned_datetime(zone.clone()),
-        )
-    };
-    let first = local(when.start)?;
-    let last = local(when.end)?;
-    if first.offset() == last.offset()
-        && zone
-            .to_ambiguous_timestamp(first.datetime())
-            .unambiguous()
-            .is_ok()
-        && zone
-            .to_ambiguous_timestamp(last.datetime())
-            .unambiguous()
-            .is_ok()
-    {
-        return None;
-    }
-    let with_offset = |time: &jiff::ZonedDateTime| {
-        nsh_core::t!(
-            "calendar.zone.offset",
-            time = ui::wall_time(time.time()),
-            offset = time.strftime("%:z").to_string()
-        )
-    };
-    Some(nsh_core::t!(
-        "calendar.range",
-        start = with_offset(&first),
-        end = with_offset(&last)
-    ))
+    let (start, end) = ui::clock_change_times(when.start, when.end)?;
+    Some(nsh_core::t!("calendar.range", start = start, end = end))
 }
 
 fn choices<T: Copy + PartialEq + 'static>(

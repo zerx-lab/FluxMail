@@ -115,10 +115,13 @@ pub(super) fn preview(invite: &NewInvitation) -> String {
         };
         return format!("{days} · {}", nsh_core::t!("calendar.all_day"));
     }
+    let (from, until) = ui::clock_change_times(start, end)
+        .unwrap_or_else(|| (ui::day_time(start), ui::day_time(end)));
     let until = if first == last {
-        ui::day_time(end)
+        until
     } else {
-        format!("{last} {}", ui::day_time(end))
+        format!("{last} {until}")
     };
-    format!("{first} {} – {until} · {}", ui::day_time(start), zone())
+    let range = nsh_core::t!("calendar.range", start = from, end = until);
+    format!("{first} {range} · {}", zone())
 }

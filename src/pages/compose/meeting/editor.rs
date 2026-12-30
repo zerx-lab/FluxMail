@@ -212,7 +212,17 @@ pub(super) fn dialog(
             if all_day.get() {
                 nsh_core::t!("office.meeting.inclusive")
             } else {
-                nsh_core::t!("office.meeting.zone", zone = time::zone())
+                let zone = nsh_core::t!("office.meeting.zone", zone = time::zone());
+                if let Some((from, until)) = start
+                    .get()
+                    .zip(end.get())
+                    .and_then(|(a, b)| ui::clock_change_times(a, b))
+                {
+                    let range = nsh_core::t!("calendar.range", start = from, end = until);
+                    format!("{zone} · {range}")
+                } else {
+                    zone
+                }
             }
         }))
         .child(super::conflicts::notice(

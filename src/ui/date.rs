@@ -287,6 +287,30 @@ pub(crate) fn day_time(seconds: i64) -> String {
     zoned(seconds, local_zone()).map_or_else(String::new, |at| time_of_day(&at))
 }
 
+/// Name both offsets when crossing a clock change, or when either end
+/// could refer to two different instants on the same local day.
+pub(crate) fn clock_change_times(start: i64, end: i64) -> Option<(String, String)> {
+    let zone = local_zone();
+    let first = zoned(start, zone.clone())?;
+    let last = zoned(end, zone.clone())?;
+    let clear = |at: &ZonedDateTime| {
+        zone.to_ambiguous_timestamp(at.datetime())
+            .unambiguous()
+            .is_ok()
+    };
+    if first.offset() == last.offset() && clear(&first) && clear(&last) {
+        return None;
+    }
+    let label = |at: &ZonedDateTime| {
+        nsh_core::t!(
+            "calendar.zone.offset",
+            time = time_of_day(at),
+            offset = at.strftime("%:z").to_string()
+        )
+    };
+    Some((label(&first), label(&last)))
+}
+
 /// A message's date above it: the full date and the time of day.
 pub(crate) fn message_date(seconds: i64) -> Option<SharedString> {
     let at = zoned(seconds, local_zone())?;

@@ -64,6 +64,41 @@ fn answer(app: &mut Headless, label: &str) {
 }
 
 #[test]
+fn invitation_preview_and_review_name_both_offsets_across_the_clock_change() {
+    for (day, hour, range) in [
+        (68, 5, "1:00 AM (UTC-05:00) – 3:00 AM (UTC-04:00)"),
+        (306, 4, "1:00 AM (UTC-04:00) – 1:00 AM (UTC-05:00)"),
+        (306, 5, "1:00 AM (UTC-05:00) – 2:00 AM (UTC-05:00)"),
+    ] {
+        let (dir, _) = seeded();
+        let mut cfg = config(dir.path());
+        cfg.environment.locale_settings.time_zone = TimeZone::parse("America/New_York").unwrap();
+        cfg.clock =
+            Clock::manual(UNIX_EPOCH + Duration::from_secs(NOW + day * 86400 + hour * 3600));
+        let mut app = start_config(cfg);
+        app.type_text(SUBJECT, "Night shift").unwrap();
+        app.type_text(BODY, "Roster").unwrap();
+        app.type_text(TO, "grace@example.org,").unwrap();
+        app.press(ADD).unwrap();
+        app.wait_for(LOCATION).unwrap();
+        let times = format!(
+            "text:/UTC{}.*UTC{}/",
+            if hour == 4 { "-04:00" } else { "-05:00" },
+            if day == 68 { "-04:00" } else { "-05:00" }
+        );
+        app.wait_for(&times).unwrap();
+        app.press(APPLY).unwrap();
+        app.wait_for(EDIT).unwrap();
+        app.wait_for(&times).unwrap();
+        app.answer_dialogs_myself();
+        let review = alert(&mut app, SEND);
+        assert!(review.contains(range), "{review}");
+        answer(&mut app, "Cancel");
+        assert_eq!(queued(dir.path()), 0);
+    }
+}
+
+#[test]
 fn invite_reviews_the_final_roster_and_external_domains_after_a_tab_switch() {
     let (dir, _) = seeded();
     configure_domains(dir.path());
