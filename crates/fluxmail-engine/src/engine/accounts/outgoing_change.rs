@@ -116,7 +116,7 @@ fn affected(
     }
     // Opening another JMAP mailbox has its own stricter check. It waits for
     // an empty queue, except for explicitly abandoned server submissions.
-    if opens_other_mailbox(previous, settings) {
+    if opens_other_mailbox(storage, account.id, previous, settings)? {
         return Ok(Vec::new());
     }
     let change = Change::between(previous, settings, account.address.as_str());

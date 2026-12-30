@@ -370,8 +370,9 @@ pub struct JmapSettings {
     pub auth: Auth,
     /// The JMAP account to open when the server offers several mail
     /// accounts: a shared or delegated one (`isPersonal` false), or a
-    /// personal one that is not the primary. `None` opens the primary mail
-    /// account.
+    /// personal one that is not the primary. `None` chooses the primary on
+    /// first use. The local cache remains bound to that mailbox until the
+    /// person explicitly switches, even if the server changes its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
 }

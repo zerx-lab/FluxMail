@@ -219,7 +219,7 @@ impl Engine {
         outgoing_change::check(&*storage, &account, settings, review)?;
         let previous = account.settings;
         if let Some(previous) = &previous
-            && opens_other_mailbox(previous, settings)
+            && opens_other_mailbox(&*storage, id, previous, settings)?
         {
             return self.switch_mailbox(storage, id, previous, settings, abandon);
         }
@@ -287,6 +287,7 @@ impl Engine {
         // have done with one that is gone.
         if let ServerSettings::Jmap(previous) = previous
             && let Some(opened) = &previous.account_id
+            && storage.opened_mailbox(id)?.is_none()
         {
             let name = driver::jmap::mailbox_name(previous, opened);
             storage.set_opened_mailbox(id, &name)?;
@@ -518,15 +519,29 @@ fn without_oauth_secret(settings: &ServerSettings) -> Cow<'_, ServerSettings> {
     }
 }
 
-/// Whether `next` opens another mailbox of the JMAP login than `previous`.
-/// One named and the server's preferred one count as two: which one the
-/// server prefers can change, and only it knows.
-fn opens_other_mailbox(previous: &ServerSettings, next: &ServerSettings) -> bool {
-    matches!(
-        (previous, next),
-        (ServerSettings::Jmap(previous), ServerSettings::Jmap(next))
-            if next.account_id != previous.account_id
-    )
+/// Folder and message ids are local to a login on one JMAP server. A
+/// different login using the very same account id must also start fresh.
+fn opens_other_mailbox(
+    storage: &dyn crate::Storage,
+    id: AccountId,
+    previous: &ServerSettings,
+    next: &ServerSettings,
+) -> Result<bool, StorageError> {
+    let (ServerSettings::Jmap(previous), ServerSettings::Jmap(next)) = (previous, next) else {
+        return Ok(false);
+    };
+    if driver::jmap::same_mailbox(previous, next) {
+        return Ok(false);
+    }
+    // Choosing the default instead of a named id (or vice versa) always
+    // follows the mailbox switch flow. An unconnected account without a
+    // remote cache still uses the normal outgoing-server review on edits.
+    Ok(next.account_id != previous.account_id
+        || storage.opened_mailbox(id)?.is_some()
+        || storage
+            .mailboxes(Some(id))?
+            .iter()
+            .any(|folder| !folder.local))
 }
 
 /// The display name as stored: trimmed, bounded, free of control characters

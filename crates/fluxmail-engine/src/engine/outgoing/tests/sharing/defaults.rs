@@ -95,6 +95,48 @@ fn a_changed_default_keeps_the_first_mailbox_for_replay_flags_sync_and_body() {
 }
 
 #[test]
+fn a_different_login_or_server_cannot_reuse_the_same_jmap_account_id() {
+    for change_login in [true, false] {
+        let (server, harness) = two_mailboxes("A1");
+        let before = inbox(&harness);
+        let mut next = opening("A1");
+        let ServerSettings::Jmap(settings) = &mut next else {
+            panic!("expected a JMAP account");
+        };
+        if change_login {
+            settings.username = "new-login@example.com".to_owned();
+        } else {
+            settings.session_url = "https://second.example.com/jmap".to_owned();
+        }
+        let configure = || {
+            harness.engine.execute(Command::ConfigureAccount {
+                id: harness.account,
+                settings: next.clone(),
+                secret: Some("app password".to_owned()),
+            })
+        };
+        // Pending changes are for the old mailbox. A matching remote id
+        // under another login cannot authorize replay there.
+        let change = queue_change(&harness);
+        assert!(matches!(
+            configure(),
+            Err(Error::MailboxInUse { waiting: 1 })
+        ));
+        assert_eq!(subjects(&harness, before), ["mine"]);
+        harness.fixture.storage.clone().finish_op(change).unwrap();
+        server
+            .state()
+            .mail
+            .insert("A1".to_owned(), vec![item("new mailbox")]);
+        configure().unwrap();
+        assert_eq!(finished(&harness), SyncState::Idle);
+        assert_ne!(inbox(&harness), before);
+        assert!(subjects(&harness, before).is_empty());
+        assert_eq!(only_message(&harness).subject, "new mailbox");
+    }
+}
+
+#[test]
 fn a_lost_first_mailbox_needs_an_explicit_choice_of_the_new_default() {
     let (server, harness) = changed_default();
     let before = inbox(&harness);
