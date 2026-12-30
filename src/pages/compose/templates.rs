@@ -1,5 +1,7 @@
 //! Save, manage and apply reusable message content without losing a draft silently.
 
+mod office;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use fluxmail_proto::{
@@ -62,12 +64,30 @@ impl<E: Fn()> Context<E> {
                     .iter()
                     .any(|file| file.origin == AttachmentOrigin::Added)
             })
-            || match self.editor_mode.get_untracked() {
-                EditorMode::RichText => !fields.rich_doc.is_empty(),
-                EditorMode::Markdown => fields
-                    .markdown
-                    .with_untracked(|markdown| !markdown.is_empty()),
-            }
+            || self.has_entered_body()
+    }
+
+    fn has_entered_body(&self) -> bool {
+        match self.editor_mode.get_untracked() {
+            EditorMode::RichText => !self.fields.rich_doc.is_empty(),
+            EditorMode::Markdown => self
+                .fields
+                .markdown
+                .with_untracked(|value| !value.is_empty()),
+        }
+    }
+
+    fn apply_text(&self, subject: String, text: Option<&str>, html: Option<&str>) {
+        let fields = &self.fields;
+        if !subject.trim().is_empty() {
+            self.tab_title.set(Some(subject.trim().to_owned().into()));
+            fields.subject.set(subject);
+        }
+        fields.rich_doc.load_template_body(text, html);
+        if self.editor_mode.get_untracked() == EditorMode::Markdown {
+            fields.markdown.set(fields.rich_doc.to_markdown());
+        }
+        self.selection_rev.update(|rev| *rev = rev.wrapping_add(1));
     }
 
     /// Takes the body and files of a filled template. A template without
@@ -95,18 +115,7 @@ impl<E: Fn()> Context<E> {
                     input.set(String::new());
                 }
             }
-            let subject = draft.subject.trim();
-            if !subject.is_empty() {
-                self.tab_title.set(Some(subject.to_owned().into()));
-                fields.subject.set(draft.subject);
-            }
-            fields
-                .rich_doc
-                .load_template_body(draft.text.as_deref(), draft.html.as_deref());
-            if self.editor_mode.get_untracked() == EditorMode::Markdown {
-                fields.markdown.set(fields.rich_doc.to_markdown());
-            }
-            self.selection_rev.update(|rev| *rev = rev.wrapping_add(1));
+            self.apply_text(draft.subject, draft.text.as_deref(), draft.html.as_deref());
             if !draft.attachments.is_empty()
                 || fields.attachments.with_untracked(|files| {
                     files
@@ -143,6 +152,8 @@ enum Panel {
     Save,
     Rename(TemplateId),
     Fill(TemplateId),
+    Office(office::Kind),
+    Preview(office::Kind),
 }
 
 /// What is typed into the forms, by where it belongs.
@@ -151,12 +162,14 @@ enum Typed {
     /// The name of a new template, or the new name of one.
     Name(Option<TemplateId>),
     Value(TemplateId, String),
+    Office(office::Kind, &'static str),
 }
 
 impl Typed {
     fn is_of(&self, panel: Panel) -> bool {
         match (self, panel) {
             (Self::Name(None), Panel::Save) => true,
+            (Self::Office(kind, _), Panel::Office(shown)) => *kind == shown,
             (Self::Name(Some(id)), Panel::Rename(shown))
             | (Self::Value(id, _), Panel::Fill(shown)) => *id == shown,
             _ => false,
@@ -167,6 +180,7 @@ impl Typed {
 #[derive(Clone, Copy)]
 struct Dialog<E: 'static> {
     context: Stored<Context<E>>,
+    sender: Stored<super::ComposeSender>,
     /// Lives as long as the dialog. The buttons that start a task may go
     /// while it runs, as those of a deleted template do.
     owner: Owner,
@@ -205,6 +219,7 @@ pub(super) fn dialog(
     when(open, move || {
         let dialog = Dialog {
             context,
+            sender: stored(context.with(|ctx| ctx.fields.sender.get_untracked())),
             owner: Owner::current(),
             open,
             panel: signal(Panel::Browse),
@@ -215,6 +230,7 @@ pub(super) fn dialog(
             issue: signal(None),
         };
         let store = context.with(|context| context.store);
+        store.notifications().defer_sync();
         let subscription = store.subscribe_events(move |event| {
             if let Event::TemplatesChanged(templates) = event {
                 dialog.entries.set(Some(templates.clone()));
@@ -229,6 +245,22 @@ pub(super) fn dialog(
 impl<E: Fn() + Copy + 'static> Dialog<E> {
     fn store(self) -> Store {
         self.context.with(|context| context.store)
+    }
+
+    /// A confirmation sheet or a template read can outlive the mailbox
+    /// the writer reviewed. Leave the draft untouched if it did.
+    fn check_sender(self) -> bool {
+        if !self.owner.is_live() {
+            return false;
+        }
+        let current = self.context.with(|ctx| ctx.fields.sender.get_untracked());
+        if self.sender.with(|sender| *sender == current) && self.store().sender_current(&current) {
+            return true;
+        }
+        self.busy.set(false);
+        self.issue
+            .set(Some(Error::Label("compose.mailbox.changed")));
+        false
     }
 
     fn spawn(self, task: impl Future<Output = ()> + 'static) {
@@ -283,15 +315,19 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
         if self.busy.get_untracked() {
             return;
         }
-        if self.panel.get_untracked() == Panel::Browse {
-            self.open.set(false);
-        } else {
-            self.show(Panel::Browse);
+        match self.panel.get_untracked() {
+            Panel::Browse => self.open.set(false),
+            Panel::Preview(kind) => self.show(Panel::Office(kind)),
+            _ => self.show(Panel::Browse),
         }
     }
 
     fn render(self) -> impl IntoElement {
-        let title = tr("compose.templates.title");
+        let title = move || match self.panel.get() {
+            Panel::Office(kind) => tr(kind.name())(),
+            Panel::Preview(_) => tr("office.forms.preview")(),
+            _ => tr("compose.templates.title")(),
+        };
         let placement = if ui::is_compact() {
             ModalPlacement::Fill
         } else {
@@ -313,6 +349,8 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
                         Panel::Save => self.name_form(None).into_element(),
                         Panel::Rename(id) => self.name_form(Some(id)).into_element(),
                         Panel::Fill(id) => self.fill_form(id).into_element(),
+                        Panel::Office(kind) => self.office_fields(kind).into_element(),
+                        Panel::Preview(kind) => self.office_preview(kind).into_element(),
                     })
                 }))
                 .child(when(
@@ -341,6 +379,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
         };
         view()
             .min_h(px(0.0))
+            .child(self.office_choices())
             .child(
                 when(
                     move || !loaded.get(),
@@ -503,7 +542,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
                 .unwrap_or_default()
         });
         let save = move || {
-            if self.busy.get_untracked() {
+            if self.busy.get_untracked() || (rename.is_none() && !self.check_sender()) {
                 return;
             }
             let name = name.get_untracked();
@@ -610,6 +649,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
             )
             .await
             {
+                Ok(true) if update && !self.check_sender() => return,
                 Ok(true) if update => match self.context.with(|context| context.template_draft()) {
                     Ok(draft) => store
                         .save_template(Some(id), name, draft)
@@ -678,7 +718,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
     }
 
     fn apply(self, id: TemplateId, values: BTreeMap<String, String>) {
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked() || !self.check_sender() {
             return;
         }
         self.busy.set(true);
@@ -706,6 +746,9 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
                     }
                 }
             }
+            if !self.check_sender() {
+                return;
+            }
             let request = self.context.with(|context| {
                 let sender = context.fields.sender.get_untracked();
                 TemplateRequest {
@@ -717,6 +760,9 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
                 }
             });
             let result = store.template_draft(request).await;
+            if !self.check_sender() {
+                return;
+            }
             self.busy.set(false);
             match result {
                 Ok(draft) => {

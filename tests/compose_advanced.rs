@@ -1,5 +1,8 @@
 #![cfg(test)]
 
+#[path = "compose_advanced/office.rs"]
+mod office;
+
 #[path = "compose_advanced/teams.rs"]
 mod teams;
 
