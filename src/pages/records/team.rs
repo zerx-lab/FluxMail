@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use fluxmail_proto::{
     AccountId, MailTask, MessageRecord, MessageSummary, OrganizerItem, ReplyReminder,
-    TaskLabelField, TaskStatus,
+    TaskLabelField, TaskStatus, TaskStep,
 };
 use nsh_core::prelude::*;
 
@@ -81,7 +81,11 @@ pub(in crate::pages) fn read(value: Signal<String>) -> Result<String, Message> {
 }
 
 pub(in crate::pages) fn read_owner(value: Signal<String>) -> Result<String, Message> {
-    read(value).map_err(|_| Message::Label("organizer.team.step_owner_invalid"))
+    let name = read(value).map_err(|_| Message::Label("organizer.team.step_owner_invalid"))?;
+    if !name.is_empty() && !TaskStep::has_visible_text(&name) {
+        return Err(Message::Label("office.nudge.unknown"));
+    }
+    Ok(name)
 }
 
 pub(in crate::pages) fn field(

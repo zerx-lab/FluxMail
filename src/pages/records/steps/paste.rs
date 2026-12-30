@@ -63,7 +63,11 @@ fn parse(input: &str, existing: &[TaskStep]) -> Result<Vec<TaskStep>, Issue> {
             person: owner.trim().to_owned(),
             done,
         };
-        if owner.contains('\t') || !step.is_valid() {
+        if owner.contains('\t')
+            || !step.is_valid()
+            || !TaskStep::has_visible_text(&step.title)
+            || (!step.person.is_empty() && !TaskStep::has_visible_text(&step.person))
+        {
             return Err(Issue::Invalid(line));
         }
         // Never overwrite an existing completion, even if the pasted
@@ -202,6 +206,23 @@ mod tests {
                 ("-1", "", false)
             ]
         );
+    }
+
+    #[test]
+    fn invisible_titles_and_owners_reject_the_batch_without_stripping_real_names() {
+        for bad in [
+            "\u{200b}\tLee",
+            "Book room\t\u{feff}",
+            "Review\t\u{200b} \u{2060}",
+        ] {
+            assert_eq!(
+                parse(&format!("Check\t林\n{bad}\nSend"), &[]),
+                Err(Issue::Invalid(2))
+            );
+        }
+        let parsed = parse("核对日期\tعلی\u{200c}رضا\nConfirm\t", &[]).unwrap();
+        assert_eq!(parsed.first().unwrap().person, "علی\u{200c}رضا");
+        assert!(parsed.last().unwrap().person.is_empty());
     }
 
     #[test]

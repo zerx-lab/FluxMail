@@ -183,3 +183,90 @@ fn short_lists_keep_filters_optional_and_discard_does_not_keep_a_partial_draft()
     assert!(!app.screen().matches(SEARCH).unwrap());
     assert_eq!(stored(dir.path(), id).steps, original);
 }
+
+#[test]
+fn invisible_action_text_cannot_replace_a_title_or_owner_or_partially_append_a_table() {
+    let dir = tempdir().unwrap();
+    let original = owned("Confirm dates", "Alice", false);
+    let id = setup(dir.path(), vec![original.clone()]);
+    let mut app = desktop(dir.path());
+    edit_task(&mut app);
+    press(&mut app, CHANGE);
+    let owner = "id:record-action-editor >> label:Action owner";
+    app.wait_for(owner).unwrap();
+    app.clear(owner).unwrap();
+    app.type_text(owner, "\u{200b}").unwrap();
+    press(&mut app, KEEP);
+    app.wait_for("Unreadable owner label").unwrap();
+    app.clear(owner).unwrap();
+    let name = "علی\u{200c}رضا";
+    app.type_text(owner, name).unwrap();
+    app.clear(TITLE).unwrap();
+    app.type_text(TITLE, "\u{200b}").unwrap();
+    press(&mut app, KEEP);
+    app.wait_for("Enter the action on one line, up to 240 characters.")
+        .unwrap();
+    app.clear(TITLE).unwrap();
+    app.type_text(TITLE, "核对会议日期").unwrap();
+    press(&mut app, KEEP);
+    app.wait_for("核对会议日期").unwrap();
+    let paste = "role:button[Paste from clipboard]";
+    let append = "role:button[Add to list]";
+    press(&mut app, "role:button[Add list…]");
+    app.set_clipboard(Some("Book room\t李\nSend minutes\t\u{200b}".into()));
+    press(&mut app, paste);
+    app.wait_for("text:/Check line 2/").unwrap();
+    assert_eq!(app.screen().enabled(append), Ok(false));
+    app.press_key("escape").unwrap();
+    app.wait_for("Actions done · 0/1").unwrap();
+    press(&mut app, APPLY);
+    assert_eq!(stored(dir.path(), id).steps, [original]);
+    press(&mut app, SAVE);
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    drop(app);
+    assert_eq!(
+        stored(dir.path(), id).steps,
+        [owned("核对会议日期", name, false)]
+    );
+}
+
+#[test]
+fn old_unreadable_action_fields_stay_distinct_from_unassigned_and_allow_other_edits() {
+    let dir = tempdir().unwrap();
+    let hidden = "\u{200b}";
+    let id = setup(
+        dir.path(),
+        vec![
+            owned("Confirm dates", hidden, false),
+            owned(hidden, "Lee", false),
+        ],
+    );
+    let mut app = desktop(dir.path());
+    edit_task(&mut app);
+    app.wait_for("Unreadable owner label").unwrap();
+    app.wait_for("Untitled action").unwrap();
+    press(&mut app, "role:button[Find and filter actions]");
+    status(&mut app, "Open, no owner");
+    app.wait_for(EMPTY).unwrap();
+    press(&mut app, CLEAR);
+    press(&mut app, CHANGE);
+    app.type_text(TITLE, " again").unwrap();
+    press(&mut app, KEEP);
+    app.wait_for("Confirm dates again").unwrap();
+    press(&mut app, "role:button[Edit action 2, Untitled action]");
+    app.clear("id:record-action-editor >> label:Action owner")
+        .unwrap();
+    press(&mut app, KEEP);
+    app.wait_for("Untitled action").unwrap();
+    press(&mut app, APPLY);
+    press(&mut app, SAVE);
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    drop(app);
+    assert_eq!(
+        stored(dir.path(), id).steps,
+        [
+            owned("Confirm dates again", hidden, false),
+            action(hidden, false),
+        ]
+    );
+}

@@ -14,6 +14,14 @@ enum Page {
     Paste,
 }
 
+fn display_title(step: &TaskStep) -> String {
+    if TaskStep::has_visible_text(&step.title) {
+        step.title.clone()
+    } else {
+        nsh_core::t!("office.nudge.untitled")
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Editor {
     store: Store,
@@ -278,7 +286,7 @@ impl Editor {
         let name = move |key| {
             self.rows.with(|rows| {
                 rows.get(index).map_or_else(String::new, |item| {
-                    nsh_core::t!(key, index = index + 1, name = &item.title)
+                    nsh_core::t!(key, index = index + 1, name = display_title(item))
                 })
             })
         };
@@ -323,18 +331,22 @@ impl Editor {
                     .flex_1()
                     .gap_1()
                     .child(ui::note(move || {
-                        self.rows.with(|rows| {
-                            rows.get(index)
-                                .map(|step| step.title.clone())
-                                .unwrap_or_default()
-                        })
+                        self.rows
+                            .with(|rows| rows.get(index).map(display_title).unwrap_or_default())
                     }))
                     .child(dynamic(move || {
                         let step = self.rows.with(|rows| rows.get(index).cloned())?;
                         let person = step.person;
                         (!person.is_empty()).then(|| {
                             ui::caption(move || {
-                                nsh_core::t!("organizer.team.action_owner_line", owner = &person)
+                                if TaskStep::has_visible_text(&person) {
+                                    nsh_core::t!(
+                                        "organizer.team.action_owner_line",
+                                        owner = &person
+                                    )
+                                } else {
+                                    nsh_core::t!("office.nudge.unknown")
+                                }
                             })
                             .into_element()
                         })
@@ -348,16 +360,22 @@ impl Editor {
             .rows
             .with_untracked(|rows| index.and_then(|i| rows.get(i)).cloned())
             .unwrap_or_default();
-        let title = signal(old.title);
-        let person = signal(old.person);
+        let title = signal(old.title.clone());
+        let person = signal(old.person.clone());
         let done = signal(old.done);
         let problem = signal(None::<Message>);
         let save = move || {
-            let person = match team::read_owner(person) {
-                Ok(name) => name,
-                Err(error) => {
-                    problem.set(Some(error));
-                    return;
+            // A pre-existing unreadable field may be left untouched while
+            // fixing the other field. Never rewrite it to an empty label.
+            let person = if person.with_untracked(|value| *value == old.person) {
+                old.person.clone()
+            } else {
+                match team::read_owner(person) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        problem.set(Some(error));
+                        return;
+                    }
                 }
             };
             let item = TaskStep {
@@ -365,7 +383,9 @@ impl Editor {
                 person,
                 done: done.get_untracked(),
             };
-            if !item.is_valid() {
+            if !item.is_valid()
+                || (item.title != old.title && !TaskStep::has_visible_text(&item.title))
+            {
                 problem.set(Some(Message::Invalid(nsh_core::t!(
                     "office.action.invalid",
                     limit = TaskStep::MAX_TITLE
