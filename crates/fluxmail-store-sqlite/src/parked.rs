@@ -13,7 +13,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 use crate::convert::decode;
 use crate::db::{column, exec, query, write};
 use crate::entity::message_link::OWN;
-use crate::marks::key_sql;
+use crate::marks::{key_sql, mute_joined};
 use crate::messages::summaries_in_order;
 use crate::organizer;
 
@@ -49,12 +49,13 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
         db,
         &format!(
             "INSERT INTO parked_messages (account_id, opened, folder, remote_id, link, sender,
-                 date, snoozed_until, returned_at, tags, reminder_due, reminder_fired, record, unsubscribe_requested_at)
+                 date, snoozed_until, returned_at, tags, reminder_due, reminder_fired, record, unsubscribe_requested_at,
+                 pinned, set_aside, muted, screening)
              SELECT a.id, a.opened_mailbox, b.remote, m.remote_id,
                  (SELECT min(l.link) FROM message_links AS l
                   WHERE l.message_id = m.id AND l.kind = {OWN}),
                  {}, m.date, m.snoozed_until, m.returned_at, m.tags, r.due, coalesce(r.fired, 0),
-                 local.record, u.requested_at
+                 local.record, u.requested_at, m.pinned, m.set_aside, m.muted, m.screening
              FROM accounts AS a
              JOIN mailboxes AS b ON b.account_id = a.id AND b.local = 0
              JOIN messages AS m ON m.mailbox_id = b.id
@@ -64,12 +65,25 @@ pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), 
              WHERE a.id = ? AND a.opened_mailbox IS NOT NULL
                AND (m.snoozed_until IS NOT NULL OR m.returned_at IS NOT NULL
                     OR m.tags <> '[]' OR r.message_id IS NOT NULL OR local.message_id IS NOT NULL
-                    OR u.message_id IS NOT NULL)
+                    OR u.message_id IS NOT NULL
+                    OR m.pinned = 1 OR m.set_aside = 1 OR m.muted = 1 OR m.screening <> 0)
              ORDER BY m.id",
             key_sql("m.sender_address")
         ),
         vec![account.get().into()],
     )?;
+    // A switch cascades through the folders after opened_mailbox is
+    // cleared. Do not let the normal deletion trigger keep a second,
+    // unscoped copy of the marks just parked. Local folders stay open.
+    if previous.is_some() {
+        exec(
+            db,
+            "UPDATE messages SET pinned = 0, set_aside = 0, muted = 0, screening = 0
+             WHERE mailbox_id IN (SELECT id FROM mailboxes WHERE account_id = ? AND local = 0)
+               AND (pinned = 1 OR set_aside = 1 OR muted = 1 OR screening <> 0)",
+            vec![account.get().into()],
+        )?;
+    }
     exec(
         db,
         "UPDATE accounts SET opened_mailbox = NULL WHERE id = ?",
@@ -101,7 +115,9 @@ pub(crate) fn restore(
          LEFT JOIN message_records AS r ON r.message_id = m.id
          LEFT JOIN unsubscribe_requests AS u ON u.message_id = m.id
          WHERE p.account_id = ? AND b.account_id = p.account_id AND b.local = 0
-           AND m.pending = 0 AND m.date = p.date AND {} = p.sender",
+           AND m.pending = 0 AND m.date = p.date AND {} = p.sender
+           AND (p.remote_id IS NULL OR m.remote_id IS NULL OR m.remote_id = p.remote_id
+                OR (p.pinned = 0 AND p.set_aside = 0 AND p.muted = 0 AND p.screening = 0))",
         key_sql("m.sender_address")
     );
     // Most rounds find nothing: they take no write lock.
@@ -145,6 +161,10 @@ pub(crate) fn restore(
             exec(
                 txn,
                 "UPDATE messages SET
+                     pinned = max(messages.pinned, p.pinned),
+                     set_aside = max(messages.set_aside, p.set_aside),
+                     muted = max(messages.muted, p.muted),
+                     screening = max(messages.screening, p.screening),
                      snoozed_until = coalesce(messages.snoozed_until, p.snoozed_until),
                      returned_at = coalesce(messages.returned_at, p.returned_at),
                      tags = (SELECT json_group_array(id) FROM (
@@ -179,6 +199,9 @@ pub(crate) fn restore(
             )?;
             changed.insert(message);
         }
+        // A reply can have joined this conversation before the sync
+        // round restored its original muted message.
+        mute_joined(txn, &changed.iter().copied().collect(), &mut changed)?;
         let changed: Vec<i64> = changed.into_iter().collect();
         summaries_in_order(txn, &changed)
     })

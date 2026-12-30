@@ -721,6 +721,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // There is no safe way to infer local authorship from existing iTIP mail.
     "ALTER TABLE invitations ADD COLUMN organizer_proof TEXT;",
     CALENDAR_PARKING_STEP,
+    DELEGATED_MARKS_STEP,
 ];
 
 /// Keep calendar/event ids, deferred reminders and organizer evidence intact
@@ -755,6 +756,25 @@ const CALENDAR_PARKING_STEP: &str = "CREATE TABLE calendar_parking (
            attendees, sent_by, stamp, sender, organizer_proof FROM invitations;
     DROP TABLE invitations;
     ALTER TABLE scoped_invitations RENAME TO invitations;";
+
+/// Keep deleted-copy marks within the JMAP mailbox that owned the copy.
+/// A pre-migration row has no reliable owning mailbox. Leave it unscoped:
+/// ordinary accounts can reclaim it, but no delegate may guess it belongs
+/// to that mailbox. Active messages already have their own mark columns.
+const DELEGATED_MARKS_STEP: &str = "ALTER TABLE kept_marks ADD COLUMN opened TEXT;
+    CREATE TRIGGER kept_marks_scope AFTER INSERT ON kept_marks
+    WHEN new.opened IS NULL AND EXISTS (
+        SELECT 1 FROM accounts WHERE id = new.account_id AND opened_mailbox IS NOT NULL
+    )
+    BEGIN
+        UPDATE kept_marks SET opened =
+            (SELECT opened_mailbox FROM accounts WHERE id = new.account_id)
+        WHERE id = new.id;
+    END;
+    ALTER TABLE parked_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE parked_messages ADD COLUMN set_aside INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE parked_messages ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE parked_messages ADD COLUMN screening INTEGER NOT NULL DEFAULT 0;";
 
 /// Make directory queries independent of the size of photos and notes.
 const CONTACT_DIRECTORY_STEP: &str = "ALTER TABLE contacts ADD COLUMN department TEXT;

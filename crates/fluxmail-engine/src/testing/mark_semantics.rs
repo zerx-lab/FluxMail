@@ -396,6 +396,9 @@ mod organizer;
 #[path = "parked_semantics.rs"]
 mod parked;
 
+#[path = "delegated_marks.rs"]
+mod delegated_marks;
+
 #[path = "removal_semantics.rs"]
 mod removal;
 

@@ -187,9 +187,16 @@ struct MessageName {
 
 struct KeptMarks {
     name: MessageName,
+    opened: Option<String>,
     /// The conversation it was in.
     thread: ThreadId,
     marks: Marks,
+}
+
+impl KeptMarks {
+    fn current(&self, opened: &HashMap<AccountId, String>) -> bool {
+        self.opened.as_ref() == opened.get(&self.name.account)
+    }
 }
 
 /// What is kept of a message of a mailbox its account switched away from.
@@ -206,6 +213,7 @@ struct Parked {
     returned_at: Option<i64>,
     tags: Vec<TagId>,
     reminder: Option<ReplyReminder>,
+    marks: Marks,
     record: fluxmail_proto::MessageRecord,
     unsubscribe_requested_at: Option<i64>,
 }
@@ -218,7 +226,10 @@ impl Parked {
             && message.summary.date == self.date
             && sender_of(&message.summary) == self.sender
             && (same(&message.remote_id, &self.remote_id)
-                || same(&message.links.message_id, &self.message_id))
+                || (same(&message.links.message_id, &self.message_id)
+                    && (self.marks == Marks::default()
+                        || self.remote_id.is_none()
+                        || message.remote_id.is_none())))
     }
 }
 
@@ -288,6 +299,13 @@ impl StoredMessage {
             muted: self.summary.muted,
             screening: self.screening,
         }
+    }
+
+    fn set_marks(&mut self, marks: Marks) {
+        self.summary.pinned = marks.pinned;
+        self.summary.set_aside = marks.set_aside;
+        self.summary.muted = marks.muted;
+        self.screening = marks.screening;
     }
 }
 
@@ -660,6 +678,7 @@ impl StorageData {
             });
             if !carried {
                 self.kept_marks.push(KeptMarks {
+                    opened: self.opened.get(&name.account).cloned(),
                     name,
                     thread: old.summary.thread,
                     marks,
@@ -695,10 +714,7 @@ impl StorageData {
         };
         let before = message.marks();
         let after = before.or(marks);
-        message.summary.pinned = after.pinned;
-        message.summary.set_aside = after.set_aside;
-        message.summary.muted = after.muted;
-        message.screening = after.screening;
+        message.set_marks(after);
         self.show_screening();
         after != before
     }
@@ -706,7 +722,7 @@ impl StorageData {
     /// Takes what is kept of the dropped message `name`.
     fn take_kept(&mut self, name: &MessageName) -> Vec<KeptMarks> {
         self.kept_marks
-            .extract_if(.., |kept| kept.name == *name)
+            .extract_if(.., |kept| kept.name == *name && kept.current(&self.opened))
             .collect()
     }
 
@@ -1310,12 +1326,13 @@ impl MemoryStorage {
     /// Changes what is kept of dropped copies of the messages.
     fn change_kept(&self, ids: &[MessageId], change: impl Fn(&mut Marks)) {
         let mut data = locked(&self.0);
+        let data = &mut *data;
         let names: Vec<MessageName> = ids
             .iter()
             .filter_map(|&id| data.location(id)?.0.name())
             .collect();
         for kept in &mut data.kept_marks {
-            if names.contains(&kept.name) {
+            if kept.current(&data.opened) && names.contains(&kept.name) {
                 change(&mut kept.marks);
             }
         }
@@ -2472,7 +2489,7 @@ impl Storage for MemoryStorage {
                 marks = data
                     .kept_marks
                     .iter()
-                    .filter(|kept| kept.name == name)
+                    .filter(|kept| kept.name == name && kept.current(&data.opened))
                     .fold(marks, |marks, kept| marks.or(kept.marks));
                 marks = Marks {
                     muted: marks.muted,
@@ -2533,8 +2550,9 @@ impl Storage for MemoryStorage {
                 .map(|(message, _)| message.summary.thread)
                 .filter(|_| !named);
             if let Some(now) = now {
+                let data = &mut *data;
                 for kept in &mut data.kept_marks {
-                    if kept.thread == thread {
+                    if kept.thread == thread && kept.current(&data.opened) {
                         kept.thread = now;
                     }
                 }
@@ -2835,12 +2853,14 @@ impl Storage for MemoryStorage {
             let unmuted: HashSet<ThreadId> = data
                 .kept_marks
                 .iter()
+                .filter(|kept| kept.current(&data.opened))
                 .filter(|kept| named.contains(&(kept.name.account, kept.name.message_id.clone())))
                 .map(|kept| kept.thread)
                 .chain(threads.iter().copied())
                 .collect();
+            let data = &mut *data;
             for kept in &mut data.kept_marks {
-                if unmuted.contains(&kept.thread) {
+                if unmuted.contains(&kept.thread) && kept.current(&data.opened) {
                     kept.marks.muted = false;
                 }
             }
@@ -2865,11 +2885,18 @@ impl Storage for MemoryStorage {
         to: Screening,
         senders: Option<&[String]>,
     ) -> Result<Vec<MessageSummary>, StorageError> {
-        for kept in &mut locked(&self.0).kept_marks {
-            if kept.marks.screening == from
-                && senders.is_none_or(|senders| senders.contains(&kept.name.sender))
-            {
-                kept.marks.screening = to;
+        {
+            let mut data = locked(&self.0);
+            let rescreen = |sender: &String, marks: &mut Marks| {
+                if marks.screening == from && senders.is_none_or(|list| list.contains(sender)) {
+                    marks.screening = to;
+                }
+            };
+            for kept in &mut data.kept_marks {
+                rescreen(&kept.name.sender, &mut kept.marks);
+            }
+            for parked in &mut data.parked {
+                rescreen(&parked.sender, &mut parked.marks);
             }
         }
         let ids = self.ids_where(|_, message| {
@@ -5021,11 +5048,12 @@ impl Storage for MemoryStorage {
                     if mailbox.mailbox.account != id || mailbox.local {
                         continue;
                     }
-                    for message in &data.messages {
+                    for message in &mut data.messages {
                         let summary = &message.summary;
                         if summary.mailbox != mailbox.mailbox.id {
                             continue;
                         }
+                        let marks = message.marks();
                         let reminder = data
                             .reminders
                             .iter()
@@ -5034,6 +5062,7 @@ impl Storage for MemoryStorage {
                         if summary.snoozed_until.is_none()
                             && summary.returned_at.is_none()
                             && summary.tags.is_empty()
+                            && marks == Marks::default()
                             && reminder.is_none()
                             && message.record == fluxmail_proto::MessageRecord::default()
                             && message.unsubscribe_requested_at.is_none()
@@ -5052,9 +5081,12 @@ impl Storage for MemoryStorage {
                             returned_at: summary.returned_at,
                             tags: summary.tags.clone(),
                             reminder,
+                            marks,
                             record: message.record.clone(),
                             unsubscribe_requested_at: message.unsubscribe_requested_at,
                         });
+                        // The folder drop must not also produce unscoped marks.
+                        message.set_marks(Marks::default());
                     }
                 }
             }
@@ -5134,6 +5166,7 @@ impl Storage for MemoryStorage {
                         .or_insert(at);
                 }
             }
+            message.set_marks(message.marks().or(parked.marks));
             let summary = &mut message.summary;
             changed.insert(summary.id);
             summary.snoozed_until = summary.snoozed_until.or(parked.snoozed_until);
@@ -5161,6 +5194,9 @@ impl Storage for MemoryStorage {
         }
         data.parked = left;
         if !changed.is_empty() {
+            data.show_screening();
+            let batch: Vec<_> = changed.iter().copied().collect();
+            data.mute_joined(&batch, &mut changed);
             data.writes += 1;
         }
         Ok(data

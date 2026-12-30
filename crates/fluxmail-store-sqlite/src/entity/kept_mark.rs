@@ -11,6 +11,10 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
     pub account_id: i64,
+    /// The JMAP mailbox open when the copy disappeared. NULL for ordinary
+    /// accounts and legacy marks that cannot be attributed to a delegate.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub opened: Option<String>,
     /// The Message-ID. With the sender and the date it names the message.
     #[sea_orm(column_type = "Text")]
     pub link: String,

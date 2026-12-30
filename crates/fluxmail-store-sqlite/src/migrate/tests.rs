@@ -121,6 +121,56 @@ fn imap_settings() -> ServerSettings {
 }
 
 #[test]
+fn mark_upgrade_preserves_unscoped_rows_without_assigning_them_to_a_delegate() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|sql| *sql == DELEGATED_MARKS_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address, opened_mailbox)
+             VALUES (1, 'Ada', 'ada@example.org', 'team'), (2, 'Li', 'li@example.org', NULL);
+         INSERT INTO kept_marks
+             (account_id, link, sender, date, thread, pinned, set_aside, muted, screening)
+             VALUES (1, 'old', 'eve@example.org', 3, 1, 1, 1, 1, 0),
+                    (2, 'old', 'eve@example.org', 3, 2, 1, 1, 1, 0);
+         INSERT INTO parked_messages
+             (account_id, opened, folder, remote_id, sender, date, tags, reminder_due, reminder_fired)
+             VALUES (1, 'other', 'Inbox', 'm1', 'eve@example.org', 3, '[]', 8000, 1);",
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    db.execute_batch(
+        "INSERT INTO kept_marks
+             (account_id, link, sender, date, thread, pinned, set_aside, muted, screening)
+             VALUES (1, 'new', 'eve@example.org', 6, 3, 1, 1, 1, 0),
+                    (2, 'new', 'eve@example.org', 6, 4, 1, 1, 1, 0);",
+    )
+    .unwrap();
+    let scoped = db
+        .prepare("SELECT opened FROM kept_marks WHERE set_aside = 1 ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(scoped, [None, None, Some("team".to_owned()), None]);
+    assert_eq!(
+        db.query_row(
+            "SELECT reminder_due FROM parked_messages
+             WHERE opened = 'other' AND reminder_fired = 1
+               AND pinned = 0 AND set_aside = 0 AND muted = 0 AND screening = 0",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        8000
+    );
+}
+
+#[test]
 fn calendar_parking_upgrade_preserves_the_current_mailbox_and_all_invitation_fields() {
     let step = MIGRATIONS
         .iter()

@@ -38,6 +38,14 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub record: Option<String>,
     pub unsubscribe_requested_at: Option<i64>,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub pinned: bool,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub set_aside: bool,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub muted: bool,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub screening: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

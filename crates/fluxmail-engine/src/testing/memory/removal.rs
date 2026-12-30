@@ -64,7 +64,10 @@ pub(super) fn data(
         add_record(&mut data, &row.record)?;
         data.reminders +=
             u64::from(row.snoozed_until.is_some()) + u64::from(row.reminder.is_some());
-        data.has_annotations |= !row.tags.is_empty()
+        data.has_annotations |= row.marks.pinned
+            || row.marks.set_aside
+            || row.marks.muted
+            || !row.tags.is_empty()
             || row.returned_at.is_some()
             || row.unsubscribe_requested_at.is_some();
     }
