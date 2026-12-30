@@ -12641,6 +12641,7 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
                 rsvp: false,
             }],
             replace_attendees: false,
+            inherit_answers: true,
             invited_addresses: vec!["ada@example.org".to_owned()],
             message: Some(MessageId::new(6)),
         }],

@@ -22,6 +22,7 @@ use std::str::FromStr;
 
 use fluxmail_proto::{
     CalendarEvent, CalendarOccurrence, EventOverride, EventTime, EventZone, Participant,
+    ParticipationStatus,
 };
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time, Weekday};
@@ -901,7 +902,7 @@ fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
     if change.replace_attendees {
         item.attendees.clone_from(&change.attendees);
     } else {
-        apply_attendees(&mut item.attendees, &change.attendees);
+        apply_attendees(&mut item.attendees, change);
     }
     if !change.invited_addresses.is_empty() {
         let invited: HashSet<_> = change
@@ -916,7 +917,8 @@ fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
 
 /// Puts the attendees an instance has of its own in the place of the event's
 /// with the same address, and adds the others.
-fn apply_attendees(held: &mut Vec<Participant>, own: &[Participant]) {
+fn apply_attendees(held: &mut Vec<Participant>, change: &EventOverride) {
+    let own = &change.attendees;
     if own.is_empty() {
         return;
     }
@@ -930,7 +932,21 @@ fn apply_attendees(held: &mut Vec<Participant>, own: &[Participant]) {
         let address = key(person);
         if let Some(&place) = places.get(&address) {
             if let Some(known) = held.get_mut(place) {
-                known.clone_from(person);
+                if change.inherit_answers {
+                    // A bundled list may use the IDN spelling of the same
+                    // address. Keep the series display address stable. The
+                    // reply itself uses the original invitation's spelling.
+                    known.role = person.role;
+                    known.rsvp = person.rsvp;
+                    if person.name.is_some() {
+                        known.name.clone_from(&person.name);
+                    }
+                    if person.status != ParticipationStatus::NeedsAction {
+                        known.status = person.status;
+                    }
+                } else {
+                    known.clone_from(person);
+                }
             }
         } else {
             places.insert(address, held.len());
@@ -1082,6 +1098,7 @@ mod tests {
             cancelled: false,
             attendees: Vec::new(),
             replace_attendees: false,
+            inherit_answers: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1096,6 +1113,7 @@ mod tests {
             cancelled: true,
             attendees: Vec::new(),
             replace_attendees: false,
+            inherit_answers: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1383,6 +1401,7 @@ mod tests {
             cancelled: false,
             attendees: Vec::new(),
             replace_attendees: false,
+            inherit_answers: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1409,6 +1428,7 @@ mod tests {
             cancelled: false,
             attendees: Vec::new(),
             replace_attendees: false,
+            inherit_answers: false,
             invited_addresses: Vec::new(),
             message: None,
         });
@@ -1488,6 +1508,7 @@ mod tests {
                 cancelled: n % 2 == 0,
                 attendees: Vec::new(),
                 replace_attendees: false,
+                inherit_answers: false,
                 invited_addresses: Vec::new(),
                 message: None,
             })

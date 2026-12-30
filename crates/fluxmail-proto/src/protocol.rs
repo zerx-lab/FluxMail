@@ -5536,6 +5536,7 @@ mod tests {
                 cancelled: false,
                 attendees: Vec::new(),
                 replace_attendees: false,
+                inherit_answers: true,
                 invited_addresses: vec!["ada@example.org".to_owned()],
                 message: Some(MessageId::new(5)),
             }],
@@ -5549,9 +5550,11 @@ mod tests {
         };
         let mut old = serde_json::to_value(event.overrides.first().unwrap()).unwrap();
         old.as_object_mut().unwrap().remove("invited_addresses");
+        old.as_object_mut().unwrap().remove("inherit_answers");
         let restored: EventOverride = serde_json::from_value(old).unwrap();
         assert!(restored.invited_addresses.is_empty());
         assert!(!restored.replace_attendees);
+        assert!(!restored.inherit_answers);
         assert_eq!(restored.message, Some(MessageId::new(5)));
         round_trip(&EventOverride {
             replace_attendees: true,

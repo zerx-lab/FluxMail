@@ -743,6 +743,7 @@ impl Fields {
                     cancelled: false,
                     attendees: self.attendees.as_ref().clone(),
                     replace_attendees: true,
+                    inherit_answers: false,
                     invited_addresses: Vec::new(),
                     message: None,
                 });

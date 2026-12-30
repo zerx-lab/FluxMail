@@ -73,6 +73,7 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
             cancelled: change.status == Some(EventStatus::Cancelled),
             attendees: normalize_attendees(change.attendees),
             replace_attendees,
+            inherit_answers: false,
             invited_addresses: Vec::new(),
             message: None,
         });

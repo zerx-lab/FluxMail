@@ -284,6 +284,11 @@ pub struct EventOverride {
     /// nobody. Older records and iTIP replies remain incremental changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace_attendees: bool,
+    /// An exception sent with the series may specify its own participants
+    /// and roles while inheriting answers for matching, unanswered guests.
+    /// A separate request never infers an answer from the series.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_answers: bool,
     /// The addresses explicitly invited by the organizer's request for this
     /// instance. Empty on a status-only change or an older record, which
     /// inherits the series list. Individual replies never replace the list.

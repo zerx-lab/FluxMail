@@ -289,11 +289,13 @@ impl Engine {
                 };
                 if !same_instance(&roster.recurrence_id, &instance)
                     || !roster.invited_addresses.is_empty()
+                    || roster.inherit_answers
                 {
                     return Err(invalid("the participant list does not match this instance"));
                 }
                 change.attendees = normalize_attendees(roster.attendees.clone());
                 change.replace_attendees = true;
+                change.inherit_answers = false;
                 change.invited_addresses.clear();
             }
             let duration = end.seconds.saturating_sub(draft.start.seconds);
@@ -568,6 +570,7 @@ fn unchanged(recurrence_id: EventTime) -> EventOverride {
         cancelled: false,
         attendees: Vec::new(),
         replace_attendees: false,
+        inherit_answers: false,
         invited_addresses: Vec::new(),
         message: None,
     }
@@ -919,18 +922,23 @@ fn put_override(
         change.cancelled = true;
         return;
     }
-    // The organizer's explicit list and the individual status changes are
-    // independent. A bundled attendee without an answer inherits the series
-    // status but is still on this meeting's list.
+    // Keep a bundled REQUEST's actual roles, names and RSVP flags. Only the
+    // unanswered status follows the series. A separate REQUEST can ask for
+    // a new answer and must keep its own NeedsAction.
     let mut invited_addresses = Vec::new();
     let mut attendees = Vec::new();
+    let mut inherit_answers = false;
     for person in &invitation.attendees {
         let address = invites::address_key(&person.address);
-        if person.status != ParticipationStatus::NeedsAction
-            || inherited.is_none_or(|series| !series.contains(&address))
+        if person.status == ParticipationStatus::NeedsAction
+            && inherited.is_some_and(|series| series.contains(&address))
         {
-            attendees.push(person.clone());
+            if invitation.method != InvitationMethod::Request {
+                continue;
+            }
+            inherit_answers = true;
         }
+        attendees.push(person.clone());
         if invitation.method == InvitationMethod::Request {
             invited_addresses.push(person.address.trim().to_ascii_lowercase());
         }
@@ -946,6 +954,7 @@ fn put_override(
         cancelled,
         attendees,
         replace_attendees: false,
+        inherit_answers,
         invited_addresses,
         message,
     };

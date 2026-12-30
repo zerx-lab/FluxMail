@@ -351,6 +351,81 @@ fn a_moved_meeting_replies_from_its_invited_alias_or_inherits_a_missing_list() {
 }
 
 #[test]
+fn bundled_meetings_keep_their_own_roles_while_following_series_answers() {
+    use ParticipationStatus::{Accepted, Declined, NeedsAction, Tentative};
+
+    for (wire_role, role) in [
+        ("NON-PARTICIPANT", ParticipantRole::NonParticipant),
+        ("OPT-PARTICIPANT", ParticipantRole::Optional),
+    ] {
+        let inbox = Inbox::open();
+        let series = event(0, 1, "20261216T09", WEEKLY);
+        let moved = event(0, 2, "20261223T14", SECOND_WEEK).replace(
+            &format!("PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{BOB}"),
+            &format!("CN=Project guest;ROLE={wire_role};RSVP=FALSE:mailto:{BOB}"),
+        );
+        inbox.read(GRACE, &ics("REQUEST", &[series, moved]));
+        let guest = || {
+            second_week(&inbox.shown())
+                .attendees
+                .iter()
+                .find(|guest| guest.address == BOB)
+                .cloned()
+                .unwrap()
+        };
+        let moved_guest = Participant {
+            address: BOB.to_owned(),
+            name: Some("Project guest".to_owned()),
+            role,
+            status: NeedsAction,
+            rsvp: false,
+        };
+        assert_eq!(guest(), moved_guest);
+        let reply = |stamp, status, week| {
+            inbox.read(BOB, &ics("REPLY", &[answer(stamp, &[(BOB, status)], week)]));
+        };
+        reply(3, "DECLINED", "");
+        assert_eq!(
+            guest(),
+            Participant {
+                status: Declined,
+                ..moved_guest.clone()
+            }
+        );
+        reply(4, "ACCEPTED", SECOND_WEEK);
+        reply(5, "TENTATIVE", "");
+        assert_eq!(inbox.standing(BOB), [Tentative, Accepted, Tentative]);
+        assert_eq!(
+            guest(),
+            Participant {
+                status: Accepted,
+                ..moved_guest
+            }
+        );
+        assert!(outbox(&inbox.engine).is_empty());
+    }
+}
+
+#[test]
+fn a_separate_updated_invitation_can_request_a_new_answer_after_a_decline() {
+    use ParticipationStatus::{Declined, NeedsAction};
+
+    let inbox = Inbox::open();
+    let series = with_status(&event(0, 1, "20261216T09", WEEKLY), BOB, "DECLINED");
+    inbox.read(GRACE, &ics("REQUEST", &[series]));
+    let moved = event(1, 2, "20261223T14", SECOND_WEEK);
+    inbox.read(GRACE, &ics("REQUEST", &[moved]));
+    assert_eq!(inbox.standing(BOB), [Declined, NeedsAction, Declined]);
+    assert!(
+        second_week(&inbox.shown())
+            .attendees
+            .iter()
+            .any(|guest| guest.address == BOB && guest.rsvp)
+    );
+    assert!(outbox(&inbox.engine).is_empty());
+}
+
+#[test]
 fn an_explicit_meeting_list_selects_the_right_alias_for_reminders() {
     use InvitationResponse::{Accepted, Declined};
 
