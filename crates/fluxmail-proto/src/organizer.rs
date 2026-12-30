@@ -311,6 +311,11 @@ pub struct RecordImport {
 #[serde(rename_all = "snake_case")]
 pub enum TaskFilter {
     Active,
+    /// Open or waiting primary task with at least one unfinished step.
+    OpenSteps,
+    /// Open or waiting primary task with an unfinished step that has no
+    /// owner of its own, regardless of the person on the task.
+    UnassignedSteps,
     /// Open or waiting, due at or before the supplied second.
     DueBy(i64),
     /// Open or waiting, due in (after, through]. Both times use Unix
@@ -596,6 +601,30 @@ pub const RECEIPT_TERMS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_step_filters_round_trip_in_personal_and_team_views() {
+        for (filter, key) in [
+            (TaskFilter::OpenSteps, "open_steps"),
+            (TaskFilter::UnassignedSteps, "unassigned_steps"),
+        ] {
+            assert_eq!(serde_json::to_value(filter).unwrap(), key);
+            for view in [
+                OrganizerView::Tasks(filter),
+                OrganizerView::TeamTasks {
+                    filter,
+                    project: Some("Launch".into()),
+                    person: Some("Chair".into()),
+                },
+            ] {
+                let encoded = serde_json::to_string(&view).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<OrganizerView>(&encoded).unwrap(),
+                    view
+                );
+            }
+        }
+    }
 
     #[test]
     fn organizer_cleanup_presets_and_combined_conditions_use_the_same_units() {

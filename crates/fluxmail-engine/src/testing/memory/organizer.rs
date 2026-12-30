@@ -145,6 +145,13 @@ fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
     let order = |at: Option<i64>| at.map_or(-i64::MAX, i64::saturating_neg);
     match filter {
         TaskFilter::Active => active.then(|| order(due)),
+        TaskFilter::OpenSteps => (active && task?.has_open_steps()).then(|| order(due)),
+        TaskFilter::UnassignedSteps => (active
+            && task?
+                .steps
+                .iter()
+                .any(|step| !step.done && step.person.is_empty()))
+        .then(|| order(due)),
         TaskFilter::DueBy(end) => (active && due? <= end).then(|| order(due)),
         TaskFilter::DueWithin { after, through } => {
             (active && due? > after && due? <= through).then(|| order(due))

@@ -533,6 +533,143 @@ fn organizer_searches_action_items_on_the_current_follow_up_before_paging() {
     assert_eq!(db.organizer(&request).unwrap().rows, 0);
 }
 
+fn check_step_pages(db: &impl Storage, mut request: OrganizerQuery, expected: &[MessageId]) {
+    let count = u32::try_from(expected.len()).unwrap();
+    request.limit = 1;
+    for (index, id) in expected.iter().enumerate() {
+        let page = db.organizer(&request).unwrap();
+        assert_eq!((page.rows, page.messages), (count, count));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items.first().unwrap().message.id, *id);
+        assert_eq!(page.next.is_some(), index + 1 < expected.len());
+        request.after = page.next;
+    }
+}
+
+#[test]
+fn organizer_step_filters_use_only_unfinished_items_on_active_primary_tasks() {
+    use fluxmail_proto::TaskStep;
+
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let action = |person: &str, done| TaskStep {
+        title: "Prepare figures".into(),
+        person: person.into(),
+        done,
+    };
+    let mut save = |uid, status, due, person: &str, steps| {
+        let id = insert(&mut db, inbox, mail(uid, "Review", &[]));
+        let record = MessageRecord {
+            task: Some(MailTask {
+                person: person.into(),
+                steps,
+                due,
+                ..task(status)
+            }),
+            other_tasks: vec![MailTask {
+                steps: vec![action("", false)],
+                ..task(TaskStatus::Open)
+            }],
+            ..Default::default()
+        };
+        db.set_message_record(id, &record).unwrap();
+        id
+    };
+    // An empty task owner or a completed action without an owner should
+    // not make the remaining assigned action look unassigned.
+    let assigned = save(
+        1,
+        TaskStatus::Open,
+        Some(1500),
+        "",
+        vec![action("", true), action("Amy", false)],
+    );
+    let waiting = save(
+        2,
+        TaskStatus::Waiting,
+        None,
+        "Chair",
+        vec![action("", false)],
+    );
+    let undated = save(3, TaskStatus::Open, None, "Chair", vec![action("", false)]);
+    save(4, TaskStatus::Open, None, "", vec![]);
+    save(5, TaskStatus::Waiting, None, "", vec![action("", true)]);
+    save(6, TaskStatus::Done, None, "", vec![action("", false)]);
+    let implicit = insert(&mut db, inbox, mail(7, "Reminder only", &[]));
+    for message in [waiting, implicit] {
+        db.put_reply_reminder(&ReplyReminder {
+            message,
+            account: who,
+            due: 1200,
+            fired: false,
+        })
+        .unwrap();
+    }
+    let tasks = |filter| query(OrganizerView::Tasks(filter));
+    check_step_pages(
+        &db,
+        tasks(TaskFilter::OpenSteps),
+        &[waiting, assigned, undated],
+    );
+    check_step_pages(&db, tasks(TaskFilter::UnassignedSteps), &[waiting, undated]);
+}
+
+#[test]
+fn organizer_step_filters_apply_team_labels_and_search_before_counting_and_paging() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let another = db
+        .insert_account(&NewAccount {
+            display_name: "Second".into(),
+            address: EmailAddress::parse("other@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let other = folder(&mut db, another, MailboxRole::Inbox);
+    let mut save = |folder, uid, project: &str, person: &str, title: &str, owner: &str| {
+        let id = insert(&mut db, folder, mail(uid, "Meeting", &[]));
+        let record = MessageRecord {
+            task: Some(MailTask {
+                project: project.into(),
+                person: person.into(),
+                steps: [title, "Publish"]
+                    .map(|title| fluxmail_proto::TaskStep {
+                        title: title.into(),
+                        person: owner.into(),
+                        done: false,
+                    })
+                    .into(),
+                ..task(TaskStatus::Open)
+            }),
+            ..Default::default()
+        };
+        db.set_message_record(id, &record).unwrap();
+        id
+    };
+    let first = save(inbox, 1, "Launch", "Sam", "成本核验", "");
+    let second = save(inbox, 2, "Launch", "Sam", "核验日期", "");
+    let third = save(inbox, 3, "Launch", "Sam", "核验文案", "Lee");
+    save(inbox, 4, "Launch", "Sam", "Labels", "");
+    save(inbox, 5, "Launch", "Sam Lee", "核验", "");
+    save(inbox, 6, "Other", "Sam", "核验", "");
+    save(other, 7, "Launch", "Sam", "核验", "");
+    let team = |filter| {
+        let mut request = query(OrganizerView::TeamTasks {
+            filter,
+            project: Some(" LAUNCH ".into()),
+            person: Some(" sam ".into()),
+        });
+        request.text = "核验".into();
+        assert_eq!(db.organizer(&request).unwrap().rows, 0);
+        request.account = Some(who);
+        request
+    };
+    check_step_pages(&db, team(TaskFilter::OpenSteps), &[third, second, first]);
+    check_step_pages(&db, team(TaskFilter::UnassignedSteps), &[second, first]);
+}
+
 #[test]
 fn project_week_counts_each_message_once_before_paging_and_never_guesses_completion_time() {
     use fluxmail_proto::OrganizerPage;

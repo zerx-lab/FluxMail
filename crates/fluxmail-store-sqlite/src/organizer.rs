@@ -499,6 +499,20 @@ fn matching_file(alias: &str) -> String {
 fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
     match filter {
         TaskFilter::Active => format!("{TASK} IN ('open','waiting')"),
+        TaskFilter::OpenSteps | TaskFilter::UnassignedSteps => {
+            // Apply both conditions to one step. An unassigned completed
+            // action must not qualify another action that has an owner.
+            let owner = if filter == TaskFilter::UnassignedSteps {
+                " AND coalesce(json_extract(action.value,'$.person'),'') = ''"
+            } else {
+                ""
+            };
+            format!(
+                "json_extract(r.record,'$.task.status') IN ('open','waiting')
+                 AND EXISTS (SELECT 1 FROM json_each(r.record,'$.task.steps') AS action
+                    WHERE coalesce(json_extract(action.value,'$.done'),0) = 0{owner})"
+            )
+        }
         TaskFilter::DueBy(at) => {
             values.push(at.into());
             format!("{TASK} IN ('open','waiting') AND {DUE} <= ?")
@@ -890,6 +904,8 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
         OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => match filter {
             TaskFilter::Deferred => "coalesce(-m.snoozed_until,-9223372036854775807)".to_owned(),
             TaskFilter::Active
+            | TaskFilter::OpenSteps
+            | TaskFilter::UnassignedSteps
             | TaskFilter::DueBy(_)
             | TaskFilter::DueWithin { .. }
             | TaskFilter::DueAfter(_)
