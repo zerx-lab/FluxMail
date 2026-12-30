@@ -220,10 +220,19 @@ fn a_phone_reaches_every_tool_from_the_accounts_card() -> Outcome {
     app.press("role:button[Accounts]")?;
     app.wait_for(EDIT)?;
     app.wait_for(RECEIPTS)?;
+    // Let the unreachable account fail while its recovery controls are on
+    // screen. The background toast must not intercept the Advanced button.
+    app.wait_for_within("Sync failed", TIMEOUT)?;
+    assert!(!app.screen().matches("Couldn’t sync mail")?);
     app.press(TOOLS)?;
     app.wait_for("role:button[Mail signing (DKIM)]")?;
     app.press("role:button[Mail signing (DKIM)]")?;
     app.wait_for("role:button[Start signing]")?;
     app.back()?;
-    app.wait_for("role:button[Mail signing (DKIM)]")
+    app.wait_for("role:button[Mail signing (DKIM)]")?;
+    app.back()?;
+    app.wait_for(TOOLS)?;
+    app.back()?;
+    app.wait_for("role:button[Accounts]")?;
+    app.wait_for("Couldn’t sync mail")
 }

@@ -460,6 +460,10 @@ enum AccountDialog {
 /// A recovery action opens just the affected account on phones and tablets.
 /// If it goes away, return to the list without picking another account.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
+    // Each mobile card already shows its sync status and how to fix it.
+    // A second, floating error can cover Advanced or the credential repair.
+    // Keep it queued until the user leaves this page.
+    store.notifications().defer_sync();
     effect(move || {
         if let Some(id) = nav.settings_account()
             && !store.account_ids().contains(&id)
