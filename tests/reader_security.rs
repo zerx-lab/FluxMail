@@ -643,9 +643,26 @@ fn an_ignored_receipt_sends_nothing_and_is_not_asked_for_again() {
         stored[0].keywords
     );
 
+    // Exercise the receipt bar itself after a restart. A fresh request
+    // from the same sender must still appear. Sender verification may
+    // wait on DNS and tells us nothing about the receipt decision.
+    let other = WANTS_RECEIPT.replace("The lens is clean.", "Check the mirror.");
+    open(dir.path())
+        .insert_messages(inbox, vec![message(2, "Mirror", "", &other)])
+        .unwrap();
     let mut app = desktop(dir.path());
-    app.wait_for_within(MARK, CHECK).unwrap();
+    app.wait_for("id:pane-mailbox >> text:Mirror").unwrap();
+    app.press("id:pane-mailbox >> text:Mirror").unwrap();
+    app.wait_for("id:pane-reader >> text:Check the mirror.")
+        .unwrap();
+    app.wait_for(RECEIPT).unwrap();
+    app.press("id:pane-mailbox >> text:Lens").unwrap();
+    app.wait_for("id:pane-reader >> text:The lens is clean.")
+        .unwrap();
+    app.wait_for_gone(RECEIPT, GONE).unwrap();
     assert_eq!(app.screen().count(RECEIPT).unwrap(), 0);
+    drop(app);
+    assert!(outbox(dir.path()).is_empty());
 }
 
 #[test]
