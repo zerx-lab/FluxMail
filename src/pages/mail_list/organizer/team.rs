@@ -290,15 +290,9 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
                     return;
                 }
                 state.start();
-                // Keep the editor's original target until the last write,
-                // including the asynchronous page check before the first.
-                state.editing_team.set(None);
+                close();
                 state.store.run_operation(async move {
-                    let result = schedule::save_for(state, edits, Some(target)).await;
-                    if state.owner.is_live() {
-                        selected.set(None);
-                    }
-                    state.finish(result);
+                    state.finish(schedule::save(state, edits).await);
                 });
             }
         }

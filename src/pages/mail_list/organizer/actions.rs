@@ -1,6 +1,6 @@
 //! Explicit selection and revalidation for batch operations.
 
-use super::{Center, Filter, Kind, Section, export, model, schedule};
+use super::{Center, Filter, Kind, Section, export, model, schedule, scope};
 use crate::{
     mail_security::format_file_size,
     pages::mail_list::batch::{self as operations, Action},
@@ -13,7 +13,12 @@ use std::{collections::HashSet, rc::Rc};
 
 impl Center {
     pub(super) fn start(self) {
+        self.start_for(self.guard.selected.get_untracked());
+    }
+
+    pub(super) fn start_for(self, targets: scope::Targets) {
         batch(|| {
+            self.guard.running.set(Some(targets));
             self.busy.set(true);
             self.stop.set(false);
             self.issue.set(None);
@@ -22,7 +27,7 @@ impl Center {
     }
 
     pub(super) fn stopped(self) -> bool {
-        !self.owner.is_live() || self.stop.get_untracked()
+        !self.owner.is_live() || self.stop.get_untracked() || !self.guard.valid(self.store)
     }
 
     /// A save picker or confirmation can outlive the selection it was
@@ -60,8 +65,16 @@ impl Center {
             }
             return;
         }
+        let valid = self.guard.valid(self.store);
         batch(|| {
+            self.guard.running.set(None);
             self.busy.set(false);
+            if !valid {
+                self.summary.set(String::new());
+                self.issue.set(Some(scope::notice(self)));
+                self.refresh();
+                return;
+            }
             match result {
                 Ok(true) => {
                     self.chosen.set(HashSet::new());
@@ -94,7 +107,8 @@ pub(super) fn clear_cache(state: Center) {
     } else {
         nsh_core::t!("organizer.cache.detail")
     };
-    state.start();
+    let ids = account.map_or_else(|| state.store.account_ids(), |id| vec![id]);
+    state.start_for(scope::Targets::capture(state.store, ids));
     state.store.run_operation(async move {
         let result = async {
             if !ui::confirm_destructive_text(
@@ -288,10 +302,10 @@ async fn update_tasks(
             .filter(|r| r.message.set_aside)
             .map(|r| r.message.id)
             .collect::<Vec<_>>();
-        if !snoozed.is_empty() {
+        if !snoozed.is_empty() && !state.stopped() {
             store.snooze(snoozed, None).await?;
         }
-        if !aside.is_empty() {
+        if !aside.is_empty() && !state.stopped() {
             store.set_aside(aside, false).await?;
         }
         return Ok(true);

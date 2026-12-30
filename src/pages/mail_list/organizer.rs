@@ -9,6 +9,7 @@ mod model;
 mod progress;
 mod receipts;
 mod schedule;
+mod scope;
 mod steps;
 mod team;
 mod views;
@@ -76,7 +77,7 @@ struct Center {
     handoff: Signal<Option<handoff::Selection>>,
     customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
-    undo_target: Signal<Option<team::Target>>,
+    guard: scope::Guard,
     cache: Signal<Option<(Option<AccountId>, AttachmentCache)>>,
     feedback: Signal<HashMap<MessageId, (String, bool)>>,
     summary: Signal<String>,
@@ -125,7 +126,7 @@ impl Center {
             handoff: signal(None),
             customizing: signal(false),
             task_undo: signal(Rc::new(Vec::new())),
-            undo_target: signal(None),
+            guard: scope::Guard::new(),
             cache: signal(None),
             feedback: signal(HashMap::new()),
             summary: signal(String::new()),
@@ -187,7 +188,7 @@ impl Center {
     fn switch_account(self, id: Option<AccountId>) {
         if self.account.get_untracked() != id {
             self.task_undo.set(Rc::new(Vec::new()));
-            self.undo_target.set(None);
+            self.guard.undo.set(scope::Targets::default());
             self.team.set(team::Values::default());
             if self.view_source.with_untracked(Option::is_some) {
                 self.clear_filter();
@@ -337,6 +338,7 @@ fn panel(state: Center) -> impl IntoElement {
     // clear through nested forms, then restore pending sync notices.
     store.notifications().defer_sync();
     let busy = state.busy;
+    scope::watch(state);
     // A restore or a delegated mailbox switch can keep the same numeric
     // account id. Never carry typed or saved criteria into the new mailbox.
     let outdated = computed(move || {
@@ -363,26 +365,13 @@ fn panel(state: Center) -> impl IntoElement {
                 state.scheduling.set(None);
                 state.handoff.set(None);
                 state.task_undo.set(Rc::new(Vec::new()));
-                state.undo_target.set(None);
+                state.guard.undo.set(scope::Targets::default());
                 state.clear_filter();
                 state.filter.set(Filter::Active);
                 // The same numeric account and an already-empty search can
                 // otherwise leave the resource key unchanged after reset.
                 state.refresh();
                 state.issue.set(Some(team::CHANGED));
-            });
-        }
-    });
-    // An undo receipt may belong to another mailbox in a unified list.
-    // Expiring it must not discard unrelated input in the open editor.
-    effect(move || {
-        if state
-            .undo_target
-            .with(|target| target.as_ref().is_some_and(|target| !target.current(store)))
-        {
-            batch(|| {
-                state.task_undo.set(Rc::new(Vec::new()));
-                state.undo_target.set(None);
             });
         }
     });

@@ -5,7 +5,7 @@ mod editor;
 
 pub(super) use editor::{button, dialog};
 
-use super::{Center, Section, model, team};
+use super::{Center, Section, model, scope};
 use crate::{
     store::Message,
     ui::{self, ButtonSize, Variant},
@@ -243,35 +243,10 @@ pub(super) fn label_edits(rows: &[OrganizerItem], values: &super::team::Values) 
         .collect()
 }
 
-async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Message> {
-    save_for(state, edits, None).await
-}
-
-// The signal is cleared on a real mailbox change. Checking it alongside
-// the live key also catches a switch away and back during an await.
-fn check_target(
-    state: Center,
-    expected: Option<&team::Target>,
-    current: Signal<Option<team::Target>>,
-) -> Result<(), Message> {
-    if let Some(target) = expected
-        && (!target.current(state.store)
-            || !current.with_untracked(|active| active.as_ref() == Some(target)))
-    {
-        return Err(team::CHANGED);
-    }
-    Ok(())
-}
-
-pub(super) async fn save_for(
-    state: Center,
-    edits: Vec<Edit>,
-    target: Option<team::Target>,
-) -> Result<bool, Message> {
+pub(super) async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Message> {
     if state.stopped() {
         return Ok(false);
     }
-    check_target(state, target.as_ref(), state.team_target)?;
     // Do not substitute rows if the selection moved while a picker was
     // open. A fresh page also catches changed server flags or reply dates,
     // which are outside the private record's compare-and-swap.
@@ -303,7 +278,6 @@ pub(super) async fn save_for(
         if state.stopped() {
             break;
         }
-        check_target(state, target.as_ref(), state.team_target)?;
         if !current.items.iter().any(|row| edit.matches(row)) {
             continue;
         }
@@ -317,12 +291,14 @@ pub(super) async fn save_for(
             Err(error) => problem = Some(error),
         }
     }
-    if state.owner.is_live() {
-        check_target(state, target.as_ref(), state.team_target)?;
+    if state.owner.is_live() && state.guard.valid(state.store) {
         let count = saved.len();
         if count > 0 {
             batch(|| {
-                state.undo_target.set(target);
+                state.guard.undo.set(scope::Targets::capture(
+                    state.store,
+                    saved.iter().map(|edit| edit.account),
+                ));
                 state.task_undo.set(Rc::new(saved));
             });
         }
@@ -369,19 +345,14 @@ pub(super) fn undo_button(state: Center) -> impl IntoElement {
             return;
         }
         let edits = state.task_undo.get_untracked();
-        let target = state.undo_target.get_untracked();
-        state.start();
+        state.start_for(state.guard.undo.get_untracked());
         state.store.run_operation(async move {
-            state.finish(undo(state, &edits, target.as_ref()).await);
+            state.finish(undo(state, &edits).await);
         });
     })
 }
 
-async fn undo(
-    state: Center,
-    edits: &[Edit],
-    target: Option<&team::Target>,
-) -> Result<bool, Message> {
+async fn undo(state: Center, edits: &[Edit]) -> Result<bool, Message> {
     let mut restored = 0;
     let mut expired = 0;
     let mut retry = Vec::new();
@@ -391,7 +362,6 @@ async fn undo(
             retry.push(edit.clone());
             continue;
         }
-        check_target(state, target, state.undo_target)?;
         let (original, missed) = edit.restore(ui::now_seconds().ok_or(BAD_DATE)?);
         match state
             .store
@@ -409,11 +379,11 @@ async fn undo(
             }
         }
     }
-    if state.owner.is_live() {
-        check_target(state, target, state.undo_target)?;
-        if retry.is_empty() {
-            state.undo_target.set(None);
-        }
+    if state.owner.is_live() && state.guard.valid(state.store) {
+        state.guard.undo.set(scope::Targets::capture(
+            state.store,
+            retry.iter().map(|edit| edit.account),
+        ));
         state.task_undo.set(Rc::new(retry));
         report(
             state,

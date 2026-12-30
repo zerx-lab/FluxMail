@@ -476,6 +476,7 @@
   "organizer.partial": "Some messages couldn’t be updated. Review the remaining messages.",
   "organizer.unavailable": "This action is unavailable. Check account settings and folder permissions.",
   "organizer.changed_selection": "The selected mail changed. Review the refreshed list and try again.",
+  "organizer.scope_changed": "The mailbox changed. Review the current mail and select again.",
   "organizer.cache": "All accounts · %{clear} temporary · %{kept} kept offline",
   "organizer.cache.scope.single": "%{address} · %{clear} temporary · %{kept} kept offline",
   "organizer.cache.scope.detail": "Only temporary copies in all folders of %{address} will be cleared. Reopening may require a connection. Other accounts, offline-kept files, original messages and saved files stay.",

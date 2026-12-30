@@ -482,12 +482,16 @@ impl Notifications {
             return None;
         }
         let defer = self.sync_deferrals.get() > 0;
+        // The reader can finish loading behind a form. Keep its error
+        // queued until the reader's retry button is visible again.
+        let defer_reader = defer && dialog.is_some();
         let defer_outbox =
             dialog.is_some_and(|id| self.outbox_deferrals.with(|list| list.contains(&id)));
         self.queue.with(|q| {
             q.iter()
                 .find(|n| {
                     (!defer || n.sync_account.is_none())
+                        && (!defer_reader || n.title != "mail.reader.failed")
                         && (!defer_outbox || n.outbox.is_none())
                         && (dialog.is_none() || (n.task.is_none() && n.calendar.is_none()))
                 })

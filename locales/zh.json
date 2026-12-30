@@ -476,6 +476,7 @@
   "organizer.partial": "部分邮件无法处理。请核对剩余邮件。",
   "organizer.unavailable": "无法执行此操作。请检查账户设置和文件夹权限。",
   "organizer.changed_selection": "所选邮件已发生变化。请重新核对后再试。",
+  "organizer.scope_changed": "邮箱已切换，请核对当前邮箱的邮件后重新选择。",
   "organizer.cache": "全部账户的附件缓存 · 可清理 %{clear} · 离线保留 %{kept}",
   "organizer.cache.scope.single": "%{address} · 可清理 %{clear} · 离线保留 %{kept}",
   "organizer.cache.scope.detail": "只清理 %{address} 的临时附件缓存，包含此账户所有文件夹。再次查看时可能需要联网。其他账户、离线保留的附件、原邮件和已另存的文件不受影响。",

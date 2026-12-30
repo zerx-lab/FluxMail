@@ -168,3 +168,182 @@ fn delegated_bulk_labels_recheck_the_mailbox_after_reloading_the_selection() {
         "Sky"
     );
 }
+
+const SELECT: &str = "id:organizer-page";
+const HANDOFF: &str = "role:button[Handoff]";
+const COPY: &str = "role:button[Copy checklist]";
+const REVIEW_MAIL: &str = "The mailbox changed. Review the current mail and select again.";
+
+#[test]
+fn delegated_handoff_keeps_an_unrelated_account_change_but_drops_the_old_review_on_switch() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(SELECT).unwrap();
+    app.press(HANDOFF).unwrap();
+    app.wait_for(COPY).unwrap();
+    let mut other = mailbox("unrelated", "Ada");
+    other.id = OTHER;
+    other.address = EmailAddress::parse("another@example.org").unwrap();
+    app.send_host_event("project-mailbox", json!(other))
+        .unwrap();
+    update(&mut app, "first", "Ada renamed");
+    assert!(app.screen().enabled(COPY).unwrap());
+    app.set_clipboard(Some("Keep this".to_owned()));
+    app.answer_dialogs_myself();
+    app.press(COPY).unwrap();
+    app.wait_until("confirm the old handoff", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
+    update(&mut app, "second", "Ada renamed");
+    update(&mut app, "first", "Ada");
+    app.answer_dialog(DialogAnswer::Press("Copy checklist".to_owned()))
+        .unwrap();
+    app.wait_for_gone(COPY, GONE).unwrap();
+    app.wait_for(CHANGED).unwrap();
+    app.wait_until("review ended", GONE, |s| s.enabled(SELECT) == Ok(true))
+        .unwrap();
+    assert!(!app.screen().matches(HANDOFF).unwrap());
+    assert_eq!(app.screen().clipboard(), Some("Keep this"));
+}
+
+#[test]
+fn delegated_csv_never_overwrites_a_file_after_switching_during_the_last_page_check() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    let file = dir.path().join("tasks.csv");
+    std::fs::write(&file, "Other mailbox").unwrap();
+    app.press(SELECT).unwrap();
+    app.on_save_dialog(Some(file.clone())).unwrap();
+    app.send_host_event("switch-during-project-review", json!(null))
+        .unwrap();
+    app.press("role:button[Export CSV…]").unwrap();
+    app.wait_for(CHANGED).unwrap();
+    app.wait_until("export ended", GONE, |s| s.enabled(SELECT) == Ok(true))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "Other mailbox");
+    assert!(!app.screen().matches(HANDOFF).unwrap());
+}
+
+#[test]
+fn delegated_status_changes_and_their_undo_stay_with_the_original_mailbox() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    let complete = "role:button[Mark complete]";
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let before = db.message_record(MESSAGE).unwrap();
+    app.press(SELECT).unwrap();
+    app.send_host_event("switch-during-project-review", json!(null))
+        .unwrap();
+    app.press(complete).unwrap();
+    app.wait_for(CHANGED).unwrap();
+    app.wait_until("no completion in the new mailbox", GONE, |s| {
+        s.enabled(SELECT) == Ok(true)
+    })
+    .unwrap();
+    assert_eq!(db.message_record(MESSAGE).unwrap(), before);
+    assert!(!app.screen().matches(UNDO).unwrap());
+    update(&mut app, "first", "Ada");
+    app.press(SELECT).unwrap();
+    app.press(complete).unwrap();
+    app.wait_for(UNDO).unwrap();
+    update(&mut app, "first", "Ada renamed");
+    assert!(app.screen().enabled(UNDO).unwrap());
+    update(&mut app, "second", "Ada renamed");
+    app.wait_for_gone(UNDO, GONE).unwrap();
+    update(&mut app, "first", "Ada");
+    assert!(!app.screen().matches(UNDO).unwrap());
+    assert_eq!(
+        db.message_record(MESSAGE)
+            .unwrap()
+            .unwrap()
+            .task
+            .unwrap()
+            .status,
+        fluxmail_proto::TaskStatus::Done
+    );
+}
+
+#[test]
+fn delegated_receipt_claims_and_native_status_confirmations_expire_on_switch() {
+    use fluxmail_proto::{Expense, ExpenseStatus};
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let mut row = db.message_record(MESSAGE).unwrap().unwrap();
+    row.expense = Some(Expense {
+        status: ExpenseStatus::Pending,
+        number: "A-77".to_owned(),
+        currency: "EUR".to_owned(),
+        hundredths: Some(1234),
+        note: String::new(),
+    });
+    db.set_message_record(MESSAGE, &row).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:/A-77/").unwrap();
+    app.press(SELECT).unwrap();
+    let claim = "role:button[Expense claim]";
+    app.press(claim).unwrap();
+    app.wait_for(COPY).unwrap();
+    update(&mut app, "first", "Ada renamed");
+    assert!(app.screen().enabled(COPY).unwrap());
+    update(&mut app, "second", "Ada renamed");
+    app.wait_for_gone(COPY, GONE).unwrap();
+    app.wait_for(REVIEW_MAIL).unwrap();
+    app.wait_for(ROW).unwrap();
+    assert!(!app.screen().matches(claim).unwrap());
+    update(&mut app, "first", "Ada");
+    app.press(SELECT).unwrap();
+    app.answer_dialogs_myself();
+    app.press("label:Update selected receipt status").unwrap();
+    app.press("role:menuitem[Submitted]").unwrap();
+    app.wait_until("confirm the old receipt", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
+    update(&mut app, "second", "Ada");
+    update(&mut app, "first", "Ada");
+    app.answer_dialog(DialogAnswer::Press("Update status".to_owned()))
+        .unwrap();
+    app.wait_until("status change ended", GONE, |s| {
+        s.enabled(SELECT) == Ok(true)
+    })
+    .unwrap();
+    app.wait_for(REVIEW_MAIL).unwrap();
+    assert_eq!(db.message_record(MESSAGE).unwrap(), Some(row));
+    assert!(db.outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_local_follow_up_can_be_completed_offline_before_the_reader_notice_returns() {
+    let dir = tempdir().unwrap();
+    // This account has no server settings and the body is not cached.
+    let mut app = start(dir.path());
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    db.set_message_record(
+        MESSAGE,
+        &MessageRecord {
+            task: Some(MailTask::default()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let notice = "role:button[Dismiss notification]";
+    app.wait_for("Couldn’t load message").unwrap();
+    app.wait_for(notice).unwrap();
+    app.press("role:button[Mail organizer]").unwrap();
+    app.wait_for(ROW).unwrap();
+    app.wait_for_gone(notice, GONE).unwrap();
+    app.press(SELECT).unwrap();
+    app.press("role:button[Mark complete]").unwrap();
+    app.wait_for(UNDO).unwrap();
+    assert_eq!(
+        db.message_record(MESSAGE)
+            .unwrap()
+            .unwrap()
+            .task
+            .unwrap()
+            .status,
+        fluxmail_proto::TaskStatus::Done
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(UNDO, GONE).unwrap();
+    app.wait_for(notice).unwrap();
+    assert!(app.screen().shows("Couldn’t load message"));
+}
