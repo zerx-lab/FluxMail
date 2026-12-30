@@ -4,7 +4,7 @@
 use fluxmail_proto::OrganizerItem;
 use nsh_core::{element::blocking, prelude::*};
 
-use super::{Center, Kind, model, receipts};
+use super::{Center, Kind, model, receipts, steps};
 use crate::{
     pages::records,
     store::{Message, Store, write_private},
@@ -75,12 +75,14 @@ fn table(store: Store, kind: Kind, rows: &[OrganizerItem]) -> Result<Vec<u8>, Me
         .then_some(["organizer.team.project", "organizer.team.person"])
         .into_iter()
         .flatten();
+    let actions = kind == Kind::Task && steps::present(rows);
     writer
         .write_record(
             common
                 .into_iter()
                 .chain(fields)
                 .chain(labels)
+                .chain(actions.then_some(steps::COLUMNS).into_iter().flatten())
                 .map(|key| nsh_core::t!(key)),
         )
         .map_err(failed)?;
@@ -136,8 +138,19 @@ fn table(store: Store, kind: Kind, rows: &[OrganizerItem]) -> Result<Vec<u8>, Me
             })
             .into_iter()
             .flatten();
+        let details = actions
+            .then(|| steps::fields(row.record.task.as_ref()))
+            .into_iter()
+            .flatten();
         writer
-            .write_record(common.into_iter().chain(fields).chain(labels).map(cell))
+            .write_record(
+                common
+                    .into_iter()
+                    .chain(fields)
+                    .chain(labels)
+                    .chain(details)
+                    .map(cell),
+            )
             .map_err(failed)?;
     }
     writer
@@ -171,6 +184,7 @@ pub(super) async fn selected(
 ) -> Result<bool, Message> {
     let store = state.store;
     let review = (kind == Kind::Expense).then(|| receipts::Review::of(rows));
+    let actions = kind == Kind::Task && steps::present(rows);
     if !is_desktop() {
         let (title, detail, failed) = if let Some(review) = review {
             (
@@ -196,7 +210,11 @@ pub(super) async fn selected(
                 format!(
                     "{} {}",
                     nsh_core::t!("organizer.task.copy_hint"),
-                    nsh_core::t!("organizer.team.csv_hint")
+                    nsh_core::t!(if actions {
+                        "organizer.steps.csv_hint"
+                    } else {
+                        "organizer.team.csv_hint"
+                    })
                 ),
                 "organizer.task.copy_failed",
             )
@@ -230,7 +248,11 @@ pub(super) async fn selected(
         return Ok(false);
     }
     let path = file_dialog()
-        .title(nsh_core::t!("organizer.export"))
+        .title(nsh_core::t!(if actions {
+            "organizer.steps.csv_export"
+        } else {
+            "organizer.export"
+        }))
         .file_name(match kind {
             Kind::Expense => "expenses.csv",
             Kind::Task => "follow-ups.csv",

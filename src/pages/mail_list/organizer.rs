@@ -9,6 +9,7 @@ mod model;
 mod progress;
 mod receipts;
 mod schedule;
+mod steps;
 mod team;
 mod views;
 
