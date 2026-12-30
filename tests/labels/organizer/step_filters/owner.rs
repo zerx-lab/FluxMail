@@ -232,3 +232,94 @@ fn phone_open_actions_match_an_unfinished_owner_exactly_and_reset_on_leaving() {
         Some(PROJECT)
     );
 }
+
+#[test]
+fn switching_owner_accounts_then_reviewing_the_project_week_uses_its_own_scope() {
+    let dir = tempdir().unwrap();
+    let mut db = seed_owners(dir.path(), true);
+    // Ben has the same project and contact and a deadline this week.
+    // Only the account boundary keeps this task out of Ada's report.
+    let mut other = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Other follow-up")
+        .unwrap();
+    let task = other.record.task.as_mut().unwrap();
+    task.due = Some(i64::try_from(MORNING).unwrap());
+    task.remind_at = None;
+    db.set_message_record(other.message.id, &other.record)
+        .unwrap();
+    drop(db);
+
+    let mut app = desktop(dir.path());
+    open_filter(&mut app);
+    press(&mut app, ACCOUNT);
+    press(&mut app, BEN);
+    app.type_text(OWNER, "Ben only").unwrap();
+    press(&mut app, APPLY_FILTER);
+    app.wait_for_gone(HOTEL, GONE).unwrap();
+    app.type_text(ORGANIZER_TERM, "Review budget").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for(OTHER).unwrap();
+    press(&mut app, DETAILS);
+    press(&mut app, ACCOUNT);
+    press(&mut app, ADA);
+    assert_eq!(app.screen().input_text(OWNER).unwrap(), Some(""));
+    app.type_text(OWNER, "Lee Chen").unwrap();
+    app.type_text("label:Project", PROJECT).unwrap();
+    app.type_text("label:Owner or contact", "@Tanya").unwrap();
+    press(&mut app, APPLY_FILTER);
+    app.wait_for("text:Open actions").unwrap();
+    app.wait_for(TRAIN).unwrap();
+    app.wait_for_gone(OTHER, GONE).unwrap();
+    assert_eq!(app.screen().input_text(ORGANIZER_TERM).unwrap(), Some(""));
+    assert!(!app.screen().matches(HOTEL).unwrap());
+
+    // Train is Lee Chen's only action and outside the week. Hotel is in
+    // the week, assigned to Lee, and not in the current search results.
+    app.type_text(ORGANIZER_TERM, "Train receipt").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for(TRAIN).unwrap();
+    press(&mut app, PROGRESS);
+    app.wait_for("text:/Action owner, search and status filters don’t apply/")
+        .unwrap();
+    assert!(!app.screen().matches(OWNER).unwrap());
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some(PROJECT)
+    );
+    assert_eq!(
+        app.screen().input_text("label:Owner or contact").unwrap(),
+        Some("@Tanya")
+    );
+    press(&mut app, REVIEW_WEEK);
+    app.wait_for("id:weekly-review >> text:/Local follow-ups · 1/")
+        .unwrap();
+    app.answer_dialogs_myself();
+    press(&mut app, REVIEW_COPY);
+    app.wait_until("copy project report", GONE, |s| !s.dialogs().is_empty())
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Copy report".into()))
+        .unwrap();
+    app.wait_for("Project report copied.").unwrap();
+    let report = app.screen().clipboard().unwrap();
+    assert!(report.contains("Hotel receipt") && report.contains("@Tanya"));
+    for private in [
+        "Train receipt",
+        "Lee Chen",
+        "Other follow-up",
+        "Ben only",
+        "Review budget",
+        "Check the booking",
+    ] {
+        assert!(
+            !report.contains(private),
+            "unexpected {private} in {report}"
+        );
+    }
+    assert_eq!(
+        app.screen().input_text(ORGANIZER_TERM).unwrap(),
+        Some("Train receipt")
+    );
+    app.wait_for(TRAIN).unwrap();
+    assert!(!app.screen().matches(HOTEL).unwrap());
+}
