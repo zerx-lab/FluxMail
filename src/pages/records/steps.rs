@@ -1,6 +1,7 @@
 //! A checklist is part of one local record. The inner form edits a copy,
 //! so both cancelling it and cancelling the outer follow-up leave storage alone.
 
+mod filter;
 mod paste;
 
 use super::{AccountId, MailTask, Message, Store, TaskLabelField, TaskStep, Variant, team, tr, ui};
@@ -19,6 +20,7 @@ struct Editor {
     account: AccountId,
     page: Signal<Page>,
     rows: Signal<Vec<TaskStep>>,
+    filters: filter::Filters,
     cursor: Signal<usize>,
     removed: Signal<Option<(usize, TaskStep)>>,
 }
@@ -55,6 +57,7 @@ pub(super) fn review(
                 account,
                 page: signal(Page::List),
                 rows: signal(steps.get_untracked()),
+                filters: filter::Filters::new(),
                 cursor: signal(0),
                 removed: signal(None),
             };
@@ -118,7 +121,11 @@ impl Editor {
     }
 
     fn list(self, cancel: impl Fn() + 'static, apply: impl Fn() + 'static) -> impl IntoElement {
+        let visible = self.filters.visible(self.rows);
+        let list = element_ref();
+        self.filters.track(list);
         let header = ui::dialog_body()
+            .pb_2()
             .gap_2()
             .child(ui::note(tr("office.action.hint")))
             .child(
@@ -137,11 +144,12 @@ impl Editor {
                             .disabled(move || self.full())
                             .on_press(move || self.page.set(Page::Paste)),
                     )
+                    .child(self.filters.toggle(self.rows))
                     .child(when(
                         move || self.removed.with(Option::is_some),
                         move || {
                             ui::button(Variant::Ghost, tr("office.action.undo"))
-                                .on_press(move || self.undo())
+                                .on_press(move || self.undo(visible, list))
                         },
                     )),
             )
@@ -160,37 +168,41 @@ impl Editor {
                 scroll()
                     .min_h(px(0.0))
                     .max_h(percentage(40.0))
+                    .keyboard_taps(KeyboardTaps::Handled)
                     .child(header),
             )
-            .child(
-                when(
-                    move || self.rows.with(Vec::is_empty),
-                    || {
-                        view()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .px_5()
-                            .justify_center()
-                            .child(ui::note(tr("office.action.empty")))
-                    },
-                )
-                .otherwise(move || self.items()),
-            )
+            .child(self.filters.controls(self.rows))
+            .child(self.items(visible, list))
             .child(
                 view()
                     .px_5()
                     .py_2()
                     .gap_1()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(ui::caption(move || {
+                                self.rows.with(|rows| {
+                                    nsh_core::t!(
+                                        "organizer.steps.progress",
+                                        done = rows.iter().filter(|step| step.done).count(),
+                                        total = rows.len()
+                                    )
+                                })
+                            }))
+                            .child(self.filters.results(visible)),
+                    )
                     .child(ui::caption(move || {
-                        self.rows.with(|rows| {
-                            nsh_core::t!(
-                                "organizer.steps.progress",
-                                done = rows.iter().filter(|step| step.done).count(),
-                                total = rows.len()
-                            )
-                        })
-                    }))
-                    .child(ui::caption(tr("office.action.local"))),
+                        if self.filters.active() {
+                            nsh_core::t!("office.action_filter.local")
+                        } else {
+                            nsh_core::t!("office.action.local")
+                        }
+                    })),
             )
             .child(ui::dialog_footer(
                 view()
@@ -206,7 +218,7 @@ impl Editor {
             ))
     }
 
-    fn undo(self) {
+    fn undo(self, visible: Memo<Vec<usize>>, list: ElementRef) {
         if let Some((index, item)) = self.removed.get_untracked() {
             batch(|| {
                 self.rows
@@ -214,89 +226,121 @@ impl Editor {
                 self.cursor.set(index);
                 self.removed.set(None);
             });
+            if let Some(at) = visible
+                .with_untracked(|indices| indices.iter().position(|&i| i == index))
+                .and_then(|at| u32::try_from(at).ok())
+            {
+                list.scroll_to_index(at, percentage(0.5), px(0.0), false);
+            }
         }
     }
 
-    fn items(self) -> impl IntoElement {
-        // Rows never have their own state. Change membership in the edit
-        // form, then mount a fresh list at the affected position.
+    fn items(self, visible: Memo<Vec<usize>>, list: ElementRef) -> impl IntoElement {
+        // If an edit removed the action from this view, resume at the
+        // next match, or the previous match when the edit was at the end.
+        let cursor = self.cursor.get_untracked();
+        let initial = visible.with_untracked(|indices| {
+            indices
+                .partition_point(|&i| i < cursor)
+                .min(indices.len().saturating_sub(1))
+        });
         nsh_core::element::list(
-            move || self.rows.with(Vec::len),
+            move || visible.with(Vec::len),
             move |at| {
-                let name = move |key| {
-                    let pos = at.index();
-                    self.rows.with(|rows| {
-                        rows.get(pos).map_or_else(String::new, |item| {
-                            nsh_core::t!(key, index = pos + 1, name = &item.title)
-                        })
-                    })
-                };
-                let check = ui::selection_box(
-                    "action-check",
-                    move || name("office.action.check"),
-                    move || {
-                        self.rows
-                            .with(|rows| rows.get(at.index()).is_some_and(|step| step.done))
-                    },
-                    || false,
-                    move || {
-                        self.rows.update(|rows| {
-                            if let Some(step) = rows.get_mut(at.index()) {
-                                step.done = !step.done;
-                            }
-                        })
-                    },
-                );
-                let edit = ui::button(Variant::Ghost, tr("office.action.modify"))
-                    .accessibility_label(move || {
-                        Some(SharedString::from(name("office.action.change")))
-                    })
-                    .on_press(move || {
-                        let index = at.index();
-                        self.cursor.set(index);
-                        self.page.set(Page::Edit(Some(index)));
-                    });
-                view()
-                    .px_4()
-                    .py_2()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(check)
-                    .child(
-                        view()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .gap_1()
-                            .child(ui::note(move || {
-                                self.rows.with(|rows| {
-                                    rows.get(at.index())
-                                        .map(|step| step.title.clone())
-                                        .unwrap_or_default()
-                                })
-                            }))
-                            .child(dynamic(move || {
-                                let step = self.rows.with(|rows| rows.get(at.index()).cloned())?;
-                                let person = step.person;
-                                (!person.is_empty()).then(|| {
-                                    ui::caption(move || {
-                                        nsh_core::t!(
-                                            "organizer.team.action_owner_line",
-                                            owner = &person
-                                        )
-                                    })
-                                    .into_element()
-                                })
-                            })),
-                    )
-                    .child(edit)
+                dynamic(move || {
+                    let index = visible.with(|indices| indices.get(at.index()).copied())?;
+                    Some(self.item(index, visible))
+                })
             },
         )
-        .initial_scroll_index(self.cursor.get_untracked())
+        .keys(move || visible.get())
+        .empty(view().px_5().py_2().child(ui::note(move || {
+            if self.rows.with(Vec::is_empty) {
+                nsh_core::t!("office.action.empty")
+            } else {
+                nsh_core::t!("office.action_filter.none")
+            }
+        })))
+        .element_ref(&list)
+        .initial_scroll_index(initial)
         .estimated_item_size(px(70.0))
+        .keyboard_taps(KeyboardTaps::Handled)
         .test_id("action-items")
         .flex_1()
         .min_h(px(0.0))
+    }
+
+    fn item(self, index: usize, visible: Memo<Vec<usize>>) -> impl IntoElement {
+        let current = move || {
+            self.page.get_untracked() == Page::List
+                && visible.with_untracked(|indices| indices.contains(&index))
+        };
+        let name = move |key| {
+            self.rows.with(|rows| {
+                rows.get(index).map_or_else(String::new, |item| {
+                    nsh_core::t!(key, index = index + 1, name = &item.title)
+                })
+            })
+        };
+        let check = ui::selection_box(
+            "action-check",
+            move || name("office.action.check"),
+            move || {
+                self.rows
+                    .with(|rows| rows.get(index).is_some_and(|step| step.done))
+            },
+            || false,
+            move || {
+                if !current() {
+                    return;
+                }
+                self.rows.update(|rows| {
+                    if let Some(step) = rows.get_mut(index) {
+                        step.done = !step.done;
+                    }
+                })
+            },
+        );
+        let edit = ui::button(Variant::Ghost, tr("office.action.modify"))
+            .accessibility_label(move || Some(SharedString::from(name("office.action.change"))))
+            .on_press(move || {
+                if !current() {
+                    return;
+                }
+                self.cursor.set(index);
+                self.page.set(Page::Edit(Some(index)));
+            });
+        view()
+            .px_4()
+            .py_2()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(check)
+            .child(
+                view()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .gap_1()
+                    .child(ui::note(move || {
+                        self.rows.with(|rows| {
+                            rows.get(index)
+                                .map(|step| step.title.clone())
+                                .unwrap_or_default()
+                        })
+                    }))
+                    .child(dynamic(move || {
+                        let step = self.rows.with(|rows| rows.get(index).cloned())?;
+                        let person = step.person;
+                        (!person.is_empty()).then(|| {
+                            ui::caption(move || {
+                                nsh_core::t!("organizer.team.action_owner_line", owner = &person)
+                            })
+                            .into_element()
+                        })
+                    })),
+            )
+            .child(edit)
     }
 
     fn edit(self, index: Option<usize>, back: impl Fn() + Copy + 'static) -> impl IntoElement {
