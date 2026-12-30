@@ -1796,6 +1796,45 @@ fn parked_records_are_counted_once_and_kept_out_of_the_file_and_clipboard() {
 }
 
 #[test]
+fn record_exports_wait_for_a_known_default_jmap_mailbox_before_copy_or_save() {
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        let id = seed_record(dir.path(), true);
+        let mut db = storage(dir.path());
+        let account = db.message_location(id).unwrap().unwrap().account;
+        db.set_account_settings(
+            account,
+            &ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+                session_url: "https://127.0.0.1:1/jmap".to_owned(),
+                username: "office".to_owned(),
+                auth: Auth::Password,
+                account_id: None,
+            }),
+        )
+        .unwrap();
+        drop(db);
+        let mut app = if phone {
+            open_phone(dir.path()).0
+        } else {
+            open(dir.path())
+        };
+        let action = if phone { COPY_RECORDS } else { SAVE_RECORDS };
+        app.wait_for(action).unwrap();
+        if phone {
+            app.scroll(action, px(5000.0)).unwrap();
+        }
+        app.set_clipboard(Some("Private clipboard".to_owned()));
+        app.press(action).unwrap();
+        app.press("role:menuitem[ada@example.org]").unwrap();
+        app.wait_for("text:/identify the default JMAP mailbox/")
+            .unwrap();
+        assert_eq!(app.screen().clipboard(), Some("Private clipboard"));
+        assert!(app.screen().file_requests().is_empty());
+        assert!(app.screen().dialogs().is_empty());
+    }
+}
+
+#[test]
 fn an_all_parked_record_export_does_not_say_the_account_has_no_records() {
     let dir = tempdir().unwrap();
     seed_parked_record(dir.path(), false);

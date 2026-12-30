@@ -584,6 +584,9 @@ impl Store {
             Err(error) if error.kind == FailureKind::InvalidInput => {
                 Err(Message::Label("data.records.copy.limit"))
             }
+            Err(error) if error.kind == FailureKind::Conflict => {
+                Err(Message::Label("data.records.wait_mailbox"))
+            }
             Err(error) => Err(describe(&error)),
         }
     }
@@ -601,6 +604,9 @@ impl Store {
             Ok(_) => Err(Message::MailOperation),
             Err(error) if error.kind == FailureKind::InvalidInput => {
                 Err(Message::Label("data.records.limit"))
+            }
+            Err(error) if error.kind == FailureKind::Conflict => {
+                Err(Message::Label("data.records.wait_mailbox"))
             }
             Err(error) => Err(describe(&error)),
         }
@@ -683,6 +689,9 @@ impl Store {
             Ok(Response::RecordImportPreview(preview)) => Ok((data, preview)),
             Ok(_) => Err(Message::MailOperation),
             Err(error) if error.kind == FailureKind::InvalidInput => Err(Message::Label(invalid)),
+            Err(error) if error.kind == FailureKind::Conflict => {
+                Err(Message::Label("data.records.wait_mailbox"))
+            }
             Err(error) => Err(describe(&error)),
         }
     }
