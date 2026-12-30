@@ -20,6 +20,7 @@ mod moves;
 mod navigator;
 mod peek;
 mod reminder;
+mod scope;
 mod search;
 mod team;
 mod year;
@@ -45,8 +46,8 @@ use crate::{
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
     store::{
-        CalendarLook, Load, Message, PendingReply, Preferences, Store, calendar_addresses,
-        calendar_answer, use_preferences, use_store,
+        CalendarLook, CalendarScope, Load, Message, PendingReply, Preferences, Store,
+        calendar_addresses, calendar_answer, use_preferences, use_store,
     },
     ui::{self, ButtonSize, Icon, Turn, Variant},
 };
@@ -103,6 +104,7 @@ pub(crate) struct Planner {
     /// The present, to the minute.
     now: Memo<i64>,
     calendars: Signal<Rc<Vec<Calendar>>>,
+    mailboxes: Memo<CalendarScope>,
     /// The addresses each account is invited by, in the order the engine
     /// looks for the one that answers.
     addresses: Signal<Rc<Vec<(AccountId, String)>>>,
@@ -147,8 +149,9 @@ pub(crate) fn provide_planner() -> Planner {
         let minute = signal(0);
         let phone_period = signal(Period::Agenda);
         let daily = daily::State::new();
+        let store = use_store();
         let planner = Planner {
-            store: use_store(),
+            store,
             preferences,
             period: computed(move || {
                 if daily.open.get() {
@@ -167,6 +170,7 @@ pub(crate) fn provide_planner() -> Planner {
             minute,
             now: computed(move || model::at_minute(today.get(), minute.get()).unwrap_or_default()),
             calendars: signal(Rc::new(Vec::new())),
+            mailboxes: computed(move || store.calendar_scope()),
             addresses: signal(Rc::new(Vec::new())),
             undoes: stored(None),
             awaiting: stored(None),
@@ -186,6 +190,7 @@ pub(crate) fn provide_planner() -> Planner {
             scrolled: stored(None),
             stepped: signal(Step::STILL),
         };
+        planner.watch_mailboxes();
         provide_context(planner);
         planner
     })
@@ -563,6 +568,7 @@ impl Planner {
     /// Reads the whole event of `occurrence`, then edits it.
     fn open(self, occurrence: Rc<CalendarOccurrence>) {
         let store = self.store;
+        let current = self.calendar_guard(occurrence.calendar);
         if untracked(|| self.editing()) {
             return;
         }
@@ -570,7 +576,8 @@ impl Planner {
         self.opening.set(request);
         store.run_operation(async move {
             let loaded = store.calendar_event(occurrence.event).await;
-            if self.opening.try_get() != Some(request) || untracked(|| self.editing()) {
+            if self.opening.try_get() != Some(request) || !current() || untracked(|| self.editing())
+            {
                 return;
             }
             match loaded {
@@ -733,8 +740,10 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
         move |revision, _| async move { store.calendars().await.map(|rows| (revision, rows)) },
     );
     effect(move || {
-        if let Some((revision, calendars)) = calendars.get() {
-            planner.calendars.set(Rc::new(calendars));
+        if let Some((revision, calendars)) = calendars.get()
+            && revision == store.calendar_revision()
+        {
+            planner.show_calendars(calendars);
             calendars_shown.set(Some(revision));
             if let Some(creation) = planner.awaiting.replace(None) {
                 untracked(|| planner.begin(creation));
@@ -744,10 +753,23 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     // An invitation may be to any address the account sends from.
     let identities = resource(
         move || ready().then(|| store.calendar_revision()),
-        move |_, _| async move { store.identities().await },
+        move |_, _| {
+            let read = planner.mailboxes.get_untracked();
+            async move { store.identities().await.map(|rows| (read, rows)) }
+        },
     );
     effect(move || {
-        let addresses = calendar_addresses(store.accounts(), identities.get().unwrap_or_default());
+        let addresses = calendar_addresses(
+            store.accounts(),
+            identities
+                .get()
+                .map(|(read, mut rows)| {
+                    let now = planner.mailboxes.get();
+                    rows.retain(|row| read.unchanged(&now, Some(row.account)));
+                    rows
+                })
+                .unwrap_or_default(),
+        );
         if planner.addresses.with_untracked(|held| **held != addresses) {
             planner.addresses.set(Rc::new(addresses));
         }
@@ -774,17 +796,22 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     // their color and whether they can change. In particular, never show
     // an empty agenda for a hidden calendar while its switch still says
     // "on": a second press would then hide it again.
-    let latest = signal(None::<Shown>);
+    let latest = signal(None);
     effect(move || {
         if let Some((revision, schedule)) = events.get()
             && calendars_shown.get() == Some(revision)
+            && revision == store.calendar_revision()
         {
-            latest.set(Some(Shown(schedule)));
+            latest.set(Some((planner.mailboxes.get_untracked(), Shown(schedule))));
         }
+    });
+    let current = computed(move || {
+        let (read, loaded) = latest.get()?;
+        Some(planner.visible_days(&read, &loaded))
     });
     let schedule = computed(move || {
         let shown = Range::shown(planner.period.get(), planner.anchor.get());
-        latest
+        current
             .get()
             .filter(|schedule| schedule.0.range.covers(shown))
             .filter(|_| planner.calendars.with(|calendars| !calendars.is_empty()))

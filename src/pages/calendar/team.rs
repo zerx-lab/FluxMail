@@ -44,6 +44,9 @@ pub(super) enum Request {
 }
 
 fn open(planner: Planner, event: &Rc<CalendarOccurrence>, purpose: Purpose) {
+    if !planner.calendar_guard(event.calendar)() {
+        return;
+    }
     batch(|| {
         planner.put_away();
         planner.reminder.set(None);
@@ -331,12 +334,12 @@ fn dialog(planner: Planner, event: Rc<CalendarOccurrence>, purpose: Purpose) -> 
     };
     let load = {
         let event = Rc::clone(&event);
+        let current = planner.calendar_guard(event.calendar);
         move || {
             let event = Rc::clone(&event);
             async move {
-                review(planner.store, &event, purpose == Purpose::Invite)
-                    .await
-                    .map(Rc::new)
+                let data = review(planner.store, &event, purpose == Purpose::Invite).await?;
+                current().then(|| Rc::new(data)).ok_or(CHANGED)
             }
         }
     };
@@ -525,6 +528,7 @@ fn form(
     let store = planner.store;
     let nav = ensure_nav();
     let owner = Owner::current();
+    let current = planner.calendar_guard(event.calendar);
     let title = moves::titled(&clean(&event.summary));
     let busy = signal(false);
     let error = signal(None::<Message>);
@@ -727,7 +731,7 @@ fn form(
         busy.set(true);
         store.run_operation(async move {
             let prepared = async {
-                if review(store, &event, invite).await? != *snapshot {
+                if review(store, &event, invite).await? != *snapshot || !current() {
                     return Err(CHANGED);
                 }
                 let mut files = Vec::new();
@@ -750,6 +754,10 @@ fn form(
                 return;
             }
             busy.set(false);
+            if !current() || !store.sender_current(&from) {
+                error.set(Some(CHANGED));
+                return;
+            }
             match prepared {
                 Ok(files) => batch(|| {
                     planner.meeting_mail.set(None);

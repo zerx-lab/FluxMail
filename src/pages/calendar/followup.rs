@@ -42,17 +42,23 @@ fn action(
     let records = Records::ensure();
     let nav = ensure_nav();
     let store = planner.store;
+    let same_calendar = planner.calendar_guard(event.calendar);
     Some(move || {
         let event = Rc::clone(&event);
+        let read = planner.mailboxes.get_untracked();
         let request = planner.opening.get_untracked().wrapping_add(1);
         planner.opening.set(request);
         let current = move || {
             planner.opening.try_get() == Some(request)
+                && same_calendar()
                 && untracked(|| planner.in_front(nav) && (!card || planner.peeks.shows(key)))
         };
         store.run_operation(async move {
             let checked = async {
                 let first = source(store, &event).await?;
+                if !read.current(store, Some(first.account)) {
+                    return Err(CHANGED);
+                }
                 if !event.recurring {
                     return Ok(Some(first));
                 }
@@ -62,7 +68,8 @@ fn action(
                 // A detached update can change the source for one date
                 // while the choice is open. Never switch records silently.
                 let latest = source(store, &event).await?;
-                if first.account != latest.account
+                if !read.current(store, Some(latest.account))
+                    || first.account != latest.account
                     || first.from != latest.from
                     || first.subject != latest.subject
                     || first.date != latest.date

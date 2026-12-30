@@ -54,8 +54,12 @@ pub(super) async fn answer(
     planner: Planner,
     occurrence: Rc<CalendarOccurrence>,
     response: InvitationResponse,
+    current: impl Fn() -> bool,
 ) {
-    if let Err(error) = answer_selected(planner, &occurrence, response).await {
+    if current()
+        && let Err(error) = answer_selected(planner, &occurrence, response, &current).await
+        && current()
+    {
         planner
             .store
             .report("mail.reader.invitation.reply_failed", error);
@@ -66,6 +70,7 @@ async fn answer_selected(
     planner: Planner,
     occurrence: &CalendarOccurrence,
     response: InvitationResponse,
+    current: impl Fn() -> bool,
 ) -> Result<(), Message> {
     let store = planner.store;
     let zone = ui::local_zone().iana_name().map(str::to_owned);
@@ -76,6 +81,9 @@ async fn answer_selected(
             .await?
             .filter(|event| event.uid == occurrence.uid && event.calendar == occurrence.calendar)
             .ok_or(Message::Label("calendar.reply.changed"))?;
+        if !current() {
+            return Ok(());
+        }
         // A separately invited week can arrive without the series.
         if let Some(message) = event.message.filter(|_| event.recurrence.is_some()) {
             let name = titled(&occurrence.summary);
@@ -108,17 +116,23 @@ async fn answer_selected(
             };
         }
     }
-    if let Some(original) = store
+    if !current() {
+        return Ok(());
+    }
+    let original = store
         .respond_to_calendar_invitation(occurrence.clone(), zone, scope, response)
-        .await?
-    {
+        .await?;
+    if !current() {
+        return Ok(());
+    }
+    if let Some(original) = original {
         if ui::confirm_text(
             nsh_core::t!("calendar.reply.unsupported"),
             nsh_core::t!("calendar.reply.original_hint"),
             "calendar.reply.open_original",
         )
         .await?
-            && planner.anchor.try_get().is_some()
+            && current()
         {
             open_mail(planner, original, occurrence);
         }
@@ -270,18 +284,28 @@ pub(super) fn remove(
 /// agreed: only the mail can bring it back.
 pub(super) fn discard(planner: Planner, occurrence: Rc<CalendarOccurrence>) {
     let store = planner.store;
+    let current = planner.calendar_guard(occurrence.calendar);
     planner.put_away();
     store.run_operation(async move {
-        if let Err(error) = discard_agreed(store, &occurrence).await {
+        if let Err(error) = discard_agreed(store, &occurrence, current).await
+            && current()
+        {
             store.report("calendar.delete_failed", error);
         }
     });
 }
 
-async fn discard_agreed(store: Store, occurrence: &CalendarOccurrence) -> Result<(), Message> {
+async fn discard_agreed(
+    store: Store,
+    occurrence: &CalendarOccurrence,
+    current: impl Fn() -> bool,
+) -> Result<(), Message> {
     let Some(event) = store.calendar_event(occurrence.event).await? else {
         return Ok(());
     };
+    if !current() || event.calendar != occurrence.calendar || event.uid != occurrence.uid {
+        return Ok(());
+    }
     let series = event.recurrence.is_some();
     let agreed = ui::confirm_destructive(
         nsh_core::t!(
@@ -296,7 +320,7 @@ async fn discard_agreed(store: Store, occurrence: &CalendarOccurrence) -> Result
         "calendar.delete",
     )
     .await?;
-    if !agreed {
+    if !agreed || !current() {
         return Ok(());
     }
     // Without its series, a single instance is an event of its own.

@@ -23,6 +23,10 @@ use crate::recipient::mailbox_key;
 pub(crate) struct CalendarScope(Rc<HashMap<AccountId, u64>>);
 
 impl CalendarScope {
+    pub(crate) fn unchanged(&self, next: &Self, account: Option<AccountId>) -> bool {
+        account.is_none_or(|id| self.0.get(&id) == next.0.get(&id))
+    }
+
     pub(crate) fn current(&self, store: Store, account: Option<AccountId>) -> bool {
         account.is_none_or(|id| {
             self.0.get(&id).copied().unwrap_or_default() == store.sender_epoch(id)

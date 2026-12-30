@@ -223,9 +223,12 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
 /// the person is asked for one, and deleting it.
 fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
     let store = planner.store;
+    let current = planner.calendar_guard(event.calendar);
     let deleted = Rc::clone(event);
     let delete = ui::danger_menu_item(Some(Icon::Trash), tr("calendar.delete"), move || {
-        moves::discard(planner, Rc::clone(&deleted));
+        if current() {
+            moves::discard(planner, Rc::clone(&deleted));
+        }
     });
     let Some(message) = event.message else {
         return view()
@@ -240,7 +243,11 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         .child(ui::menu_item(
             Some(Icon::MailOpen),
             tr("calendar.open_mail"),
-            move || moves::open_mail(planner, message, &opened),
+            move || {
+                if current() {
+                    moves::open_mail(planner, message, &opened);
+                }
+            },
         ))
         .child(super::followup::item(planner, event))
         .child(reuse_item(planner, event))
@@ -266,10 +273,10 @@ fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
             };
             let offered = Rc::clone(&offered);
             ui::check_menu_item(tr(key), chosen, move || {
-                if !untracked(chosen) {
+                if current() && !untracked(chosen) {
                     let occurrence = Rc::clone(&offered);
                     store.run_operation(async move {
-                        moves::answer(planner, occurrence, response).await;
+                        moves::answer(planner, occurrence, response, current).await;
                     });
                 }
             })

@@ -88,7 +88,7 @@ pub(super) fn dialog(planner: Planner) -> impl IntoElement {
                 store.calendar_revision(),
             ))
         },
-        move |(range, _), _| async move {
+        move |(range, revision), _| async move {
             let (from, to) = range
                 .instants()
                 .ok_or(Message::Label("calendar.load_failed"))?;
@@ -104,11 +104,14 @@ pub(super) fn dialog(planner: Planner) -> impl IntoElement {
                 })
                 .collect::<Vec<_>>();
             local.sort_by_key(|(start, _)| *start);
-            Ok::<_, Message>(Rc::new(
-                local
-                    .into_iter()
-                    .map(|(_, event)| Hit::new(event))
-                    .collect::<Vec<_>>(),
+            Ok::<_, Message>((
+                revision,
+                Rc::new(
+                    local
+                        .into_iter()
+                        .map(|(_, event)| Hit::new(event))
+                        .collect::<Vec<_>>(),
+                ),
             ))
         },
     );
@@ -121,7 +124,8 @@ pub(super) fn dialog(planner: Planner) -> impl IntoElement {
         Rc::new(
             source
                 .get()
-                .map(|entries| {
+                .filter(|(revision, _)| *revision == store.calendar_revision())
+                .map(|(_, entries)| {
                     entries
                         .iter()
                         .filter(|entry| terms.iter().all(|term| entry.words.contains(term)))

@@ -10,14 +10,14 @@ use super::{Planner, editor, model::When, moves, peek};
 use crate::{
     i18n::tr,
     nav::ensure_nav,
-    store::{Load, Message},
+    store::{CalendarScope, Load, Message},
     ui::{self, ButtonSize, ModalPlacement, Variant},
 };
 
 #[derive(PartialEq)]
 pub(super) struct Reminder {
     token: String,
-    item: Rc<CalendarOccurrence>,
+    pub(super) item: Rc<CalendarOccurrence>,
     own: bool,
 }
 
@@ -25,14 +25,28 @@ pub(super) fn overlay(planner: Planner) -> impl IntoElement {
     let nav = ensure_nav();
     let store = planner.store;
     let requests = stored(0_u64);
+    let pending = stored(None::<(String, CalendarScope)>);
     effect(move || {
         let request = requests.with(|serial| {
             *serial = serial.wrapping_add(1);
             *serial
         });
         let Some(token) = nav.pending_calendar_reminder() else {
+            pending.replace(None);
             return;
         };
+        // Keep the first source while a form is blocking the window or a
+        // revision restarts the lookup. A switch back cannot renew consent.
+        let read = pending.with(|held| {
+            if let Some((prior, scope)) = held
+                && *prior == token
+            {
+                return scope.clone();
+            }
+            let scope = planner.mailboxes.get_untracked();
+            *held = Some((token.clone(), scope.clone()));
+            scope
+        });
         if store.load() != Load::Ready
             || planner.editing()
             || store.notifications().open_dialogs() > 0
@@ -51,11 +65,15 @@ pub(super) fn overlay(planner: Planner) -> impl IntoElement {
                     .iter()
                     .find(|calendar| calendar.id == item.calendar && calendar.enabled)
                     .ok_or(Message::Label("calendar.alert.expired"))?;
+                if !read.current(store, calendar.account) {
+                    return Err(Message::Label("calendar.alert.expired"));
+                }
                 let own = !calendar.read_only;
+                let account = calendar.account;
                 let (date, _) = When::of(&item)
                     .days()
                     .ok_or(Message::Label("calendar.alert.expired"))?;
-                Ok::<_, Message>((calendars, item, own, date))
+                Ok::<_, Message>((calendars, item, own, account, date))
             }
             .await;
             if requests.try_with(|serial| *serial) != Some(request)
@@ -64,13 +82,19 @@ pub(super) fn overlay(planner: Planner) -> impl IntoElement {
                 return;
             }
             match loaded {
-                Ok((calendars, item, own, date)) => nav.show_calendar(move || {
+                Ok((mut calendars, item, own, account, date)) => nav.show_calendar(move || {
                     if nav.pending_calendar_reminder().is_some() || planner.editing() {
                         return;
                     }
+                    if !read.current(store, account) {
+                        store.notifications().dismiss_calendar(&token);
+                        return;
+                    }
+                    let now = planner.mailboxes.get_untracked();
+                    calendars.retain(|c| read.unchanged(&now, c.account));
                     batch(|| {
                         store.notifications().dismiss_calendar(&token);
-                        planner.calendars.set(Rc::new(calendars));
+                        planner.show_calendars(calendars);
                         planner.go_to(date);
                         planner.reminder.set(Some(Rc::new(Reminder {
                             token,

@@ -1,9 +1,12 @@
 //! Which days the calendar shows and which events fall on them. Days are
 //! the system zone's; a whole-day event keeps its date in every zone.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    rc::Rc,
+};
 
-use fluxmail_proto::CalendarOccurrence;
+use fluxmail_proto::{CalendarId, CalendarOccurrence};
 use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
 
@@ -712,6 +715,23 @@ impl Schedule {
 
     pub(super) fn day(&self, date: Date) -> &[Rc<Entry>] {
         self.days.get(&date).map_or(&[], Vec::as_slice)
+    }
+
+    /// Remove retired invitations immediately while a new range is loading.
+    /// Keep the same entries and row order for every unaffected calendar.
+    pub(super) fn visible(self: &Rc<Self>, ids: &HashSet<CalendarId>) -> Rc<Self> {
+        let keep = |entry: &Rc<Entry>| ids.contains(&entry.event.calendar);
+        if self.days.values().flatten().all(keep) {
+            return Rc::clone(self);
+        }
+        let mut days = self.days.clone();
+        for rows in days.values_mut() {
+            rows.retain(keep);
+        }
+        Rc::new(Self {
+            range: self.range,
+            days,
+        })
     }
 
     /// The event `key` as this schedule has it.

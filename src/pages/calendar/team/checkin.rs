@@ -61,6 +61,7 @@ impl CheckIn {
     ) -> impl IntoElement {
         let store = planner.store;
         let owner = Owner::current();
+        let current = planner.calendar_guard(event.calendar);
         let title = moves::titled(&clean(&event.summary));
         let sender = signal(match self.senders.as_slice() {
             [only] => Some(*only),
@@ -146,7 +147,11 @@ impl CheckIn {
             error.set(None);
             store.run_operation(async move {
                 let prepare = async {
-                    if review(store, &event, false).await? != *snapshot || !owner.is_live() {
+                    if review(store, &event, false).await? != *snapshot
+                        || !owner.is_live()
+                        || !current()
+                        || !store.sender_current(&from)
+                    {
                         return Err(CHANGED);
                     }
                     let now = ui::now_seconds()
@@ -178,7 +183,7 @@ impl CheckIn {
                         "calendar.team.checkin.another",
                     )
                     .await?;
-                    if !another || !owner.is_live() {
+                    if !another || !owner.is_live() || !current() {
                         return Ok(None);
                     }
                     // A reply may have arrived while the warning was open.
@@ -195,6 +200,10 @@ impl CheckIn {
                     return;
                 }
                 busy.set(false);
+                if !current() || !store.sender_current(&from) {
+                    error.set(Some(CHANGED));
+                    return;
+                }
                 match prepare {
                     Ok(Some(now)) => batch(|| {
                         let subject =

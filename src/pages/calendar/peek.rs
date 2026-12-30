@@ -3,9 +3,9 @@
 
 mod zone;
 
-use std::rc::Rc;
+use std::{collections::HashSet, rc::Rc};
 
-use fluxmail_proto::{CalendarOccurrence, InvitationResponse, Participant};
+use fluxmail_proto::{CalendarId, CalendarOccurrence, InvitationResponse, Participant};
 use jiff::civil::Date;
 use nsh_core::{element::ElementTarget, keymap::When as WhenKeys, prelude::*};
 
@@ -85,6 +85,23 @@ impl Peeks {
             lost: signal(false),
             title: signal(String::new()),
             calendar: signal(None),
+        }
+    }
+
+    pub(super) fn retire(self, removed: &HashSet<CalendarId>) {
+        let affected = |card: &Card| matches!(&card.0.peek, Peek::Event(entry) if removed.contains(&entry.event.calendar));
+        self.pressed.with(|card| {
+            if card.as_ref().is_some_and(affected) {
+                *card = None;
+            }
+        });
+        if self
+            .last
+            .with_untracked(|card| card.as_ref().is_some_and(affected))
+        {
+            self.lost.set(true);
+            self.open.set(None);
+            self.last.set(None);
         }
     }
 
@@ -926,12 +943,13 @@ fn answers(planner: Planner, entry: Memo<Rc<Entry>>) -> impl IntoElement {
             .collect::<Vec<_>>()
     });
     let recurring = entry.get_untracked().event.recurring;
+    let current = planner.calendar_guard(entry.get_untracked().event.calendar);
     let sending = signal(None::<InvitationResponse>);
     let respond = move |response: InvitationResponse| {
         let occurrence = Rc::clone(&entry.get_untracked().event);
         sending.set(Some(response));
         store.run_operation(async move {
-            moves::answer(planner, occurrence, response).await;
+            moves::answer(planner, occurrence, response, current).await;
             if owner.is_live() {
                 sending.set(None);
             }
