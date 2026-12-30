@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "organizer/action_items.rs"]
+mod action_items;
+
 const OPEN: &str = "role:button[Mail organizer]";
 const SAVE: &str = "role:button[Save record]";
 const ROWS: &str = "id:organizer-rows";

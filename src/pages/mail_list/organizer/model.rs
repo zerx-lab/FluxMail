@@ -1,8 +1,8 @@
 //! Filter vocabulary and row presentation for the local organizer.
 
 use fluxmail_proto::{
-    CleanupFilter, ExpenseFilter, ExpenseStatus, OrganizerItem, OrganizerView, SubscriptionFilter,
-    SubscriptionKey, TaskFilter, TaskStatus, UnsubscribeHint,
+    CleanupFilter, ExpenseFilter, ExpenseStatus, MailTask, OrganizerItem, OrganizerView,
+    SubscriptionFilter, SubscriptionKey, TaskFilter, TaskStatus, UnsubscribeHint,
 };
 
 use crate::{mail_security::format_file_size, pages::records, ui};
@@ -219,6 +219,16 @@ pub(super) fn task(row: &OrganizerItem) -> (TaskStatus, Option<i64>) {
     records::team::effective(row)
 }
 
+pub(super) fn progress(task: &MailTask) -> Option<String> {
+    (!task.steps.is_empty()).then(|| {
+        nsh_core::t!(
+            "organizer.steps.progress",
+            done = task.completed_steps(),
+            total = task.steps.len()
+        )
+    })
+}
+
 pub(super) fn overdue(row: &OrganizerItem, now: i64) -> bool {
     let (status, due) = task(row);
     status != TaskStatus::Done && due.is_some_and(|at| at <= now)
@@ -259,6 +269,7 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
             let (status, due) = task(row);
             parts.push(nsh_core::t!(records::task_label(status)));
             if let Some(task) = &row.record.task {
+                parts.extend(progress(task));
                 parts.extend(records::team::person(task));
             }
             if row.reminder.as_ref().is_some_and(|r| r.fired) {

@@ -194,6 +194,23 @@ pub(super) async fn set_status(
     rows: Vec<OrganizerItem>,
     status: TaskStatus,
 ) -> Result<bool, Message> {
+    if status == TaskStatus::Done {
+        let count = rows
+            .iter()
+            .filter(|row| {
+                row.record
+                    .task
+                    .as_ref()
+                    .is_some_and(MailTask::has_open_steps)
+            })
+            .count();
+        if count > 0 {
+            return Err(Message::Invalid(nsh_core::t!(
+                "organizer.steps.blocked",
+                count = count
+            )));
+        }
+    }
     let mut edits = Vec::new();
     for row in rows {
         let mut task = Edit::task(&row);
@@ -262,6 +279,23 @@ pub(super) async fn save_for(
         .store
         .organizer_page(untracked(|| state.query()))
         .await?;
+    if state.stopped() {
+        return Ok(false);
+    }
+    // An action can have been added since selection. Reject a stale
+    // completion before changing even the first of the other follow-ups.
+    if edits.iter().any(|edit| {
+        edit.effective.0 != TaskStatus::Done
+            && edit
+                .after
+                .task
+                .as_ref()
+                .is_some_and(|task| task.status == TaskStatus::Done)
+            && !current.items.iter().any(|row| edit.matches(row))
+    }) {
+        state.refresh();
+        return Err(Message::Label("organizer.changed_selection"));
+    }
     let total = edits.len();
     let mut saved = Vec::new();
     let mut problem = None;
