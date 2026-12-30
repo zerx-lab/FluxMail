@@ -12,6 +12,7 @@ mod options;
 mod preflight;
 mod recipients;
 mod security;
+mod sender;
 mod templates;
 
 use std::{
@@ -1138,6 +1139,7 @@ enum Issue {
     AlreadyBlind(SharedString),
     /// The account or selected address changed while the editor was open.
     SenderMissing,
+    MailboxChanged,
     ChooseQuoteSender,
     /// Every file of the last pick that could not be attached, or the one
     /// that could not be sent.
@@ -1171,6 +1173,7 @@ impl Issue {
                 nsh_core::t!("compose.recipient_blind", address = address)
             }
             Self::SenderMissing => nsh_core::t!("compose.files.sender_missing"),
+            Self::MailboxChanged => nsh_core::t!("compose.mailbox.changed"),
             Self::ChooseQuoteSender => nsh_core::t!("compose.quote.choose_sender"),
             Self::Files(problems) => problems
                 .iter()
@@ -1196,6 +1199,7 @@ impl Issue {
         matches!(
             self,
             Self::NoRecipient
+                | Self::MailboxChanged
                 | Self::InvalidAddress(_)
                 | Self::AlreadyBlind(_)
                 | Self::Meeting(meeting::BLIND | meeting::SELF | meeting::DUPLICATE)
@@ -1609,6 +1613,10 @@ fn compose_editor_body(
     let quote = fields.quote;
     let cache = session.cache;
     let senders = sender_choices(store, prepared.senders);
+    let sender = fields.sender;
+    // The selected sender belongs to the writer's snapshot. Refreshing
+    // the menu must never make a new delegated mailbox the active sender.
+    let retired = computed(move || sender.with(|from| !store.sender_current(from)));
 
     // The writer sends the attachments although they could not be checked.
     // It holds until the message is edited or gets another file.
@@ -1655,13 +1663,18 @@ fn compose_editor_body(
     let templates_open = signal(false);
     let receipts = match &*session.request.borrow() {
         ComposeRequest::Edit(edited) => match &edited.source {
-            crate::nav::ReviewSource::Receipts(rows) => {
-                Some((edited.draft.account, stored(Rc::clone(rows))))
-            }
+            crate::nav::ReviewSource::Receipts(rows) => Some((
+                edited.draft.account,
+                edited.mailbox,
+                stored(Rc::clone(rows)),
+            )),
             _ => None,
         },
         _ => None,
     };
+    let originals_unavailable =
+        move || receipts.is_some_and(|(id, epoch, _)| store.sender_epoch(id) != epoch);
+    let receipts = receipts.map(|(id, _, sources)| (id, sources));
     let meeting = meeting::Control::new(
         fields.meeting,
         editing_busy,
@@ -1678,6 +1691,7 @@ fn compose_editor_body(
     let undo_place = cache.and_then(|cache| Some((cache.nav?, cache)));
     let submit: Rc<dyn Fn(Action)> = Rc::new(move |action: Action| {
         if busy.get_untracked()
+            || retired.get_untracked()
             || meeting.editing()
             || requoting.get_untracked()
             || picker.get_untracked().is_some()
@@ -1948,7 +1962,8 @@ fn compose_editor_body(
     let schedule_submit = Rc::clone(&submit);
     let schedule_confirm =
         move |at, server_hold| schedule_submit(Action::Schedule { at, server_hold });
-    let unavailable = move || editing_busy.get() || picker.get().is_some() || importing.get();
+    let unavailable =
+        move || retired.get() || editing_busy.get() || picker.get().is_some() || importing.get();
     let letters_only = move || unavailable() || meeting.active();
 
     let attachments_sig = fields.attachments;
@@ -1970,13 +1985,25 @@ fn compose_editor_body(
         });
     }
     let open_catalog = move |source| {
-        if !untracked(unavailable) {
+        if !untracked(unavailable)
+            && (source != files::Catalog::Receipts || !untracked(originals_unavailable))
+        {
             batch(|| {
                 importing.set(true);
                 catalog_open.set(Some(source));
             });
         }
     };
+    effect(move || {
+        if let Some(source) = catalog_open.get()
+            && (retired.get() || source == files::Catalog::Receipts && originals_unavailable())
+        {
+            batch(|| {
+                catalog_open.set(None);
+                importing.set(false);
+            });
+        }
+    });
     let catalog = files::picker(catalog_open, &session, &fields, send_uninspected, receipts);
     let attach_files = move || {
         if busy.get_untracked() || requoting.get_untracked() || importing.get_untracked() {
@@ -2155,7 +2182,7 @@ fn compose_editor_body(
                             move || open_catalog(files::Catalog::Receipts),
                         )
                         .test_id("compose-claim-files")
-                        .disabled(unavailable)
+                        .disabled(move || unavailable() || originals_unavailable())
                     }))
                     .child(
                         ui::menu_item(
@@ -2400,9 +2427,8 @@ fn compose_editor_body(
             .map(|unsigned| (Rc::clone(&edited.draft), unsigned)),
         _ => None,
     });
-    let sender = fields.sender;
     let choosing_sender = computed(move || {
-        quote.with(|draft| draft.as_deref().is_some_and(Store::quote_needs_sender))
+        retired.get() || quote.with(|draft| draft.as_deref().is_some_and(Store::quote_needs_sender))
     });
     let change_sender = move |next: ComposeSender| {
         let refreshed = resigned.with(|quotes| {
@@ -2429,24 +2455,40 @@ fn compose_editor_body(
     };
     let select_sender = move |next: ComposeSender| {
         if editing_busy.get_untracked()
+            || !store.sender_current(&next)
             || !choosing_sender.get_untracked() && sender.with_untracked(|current| *current == next)
         {
             return;
         }
-        let sources = attachments_sig.with_untracked(|files| files::source_summary(files));
-        if sources.is_none() && requote.is_none() {
+        let rebind = retired.get_untracked();
+        let (sources, count) =
+            attachments_sig.with_untracked(|files| (files::source_summary(files), files.len()));
+        if !rebind && sources.is_none() && requote.is_none() {
             change_sender(next);
             return;
         }
         let held = Held::new(requoting);
         spawn(async move {
             let _held = held;
-            if let Some(sources) = sources
+            if rebind {
+                if !sender::rebind(store, &next, count, sources.as_deref()).await {
+                    return;
+                }
+            } else if let Some(sources) = sources
                 && !files::confirm_sender(store, &next, sources).await
             {
                 return;
             }
+            let current = || store.sender_current(&next) && (rebind || !retired.get_untracked());
+            if !current() {
+                return;
+            }
             let Some((message, kind)) = requote else {
+                if rebind {
+                    // Saving under a new target must not replace or
+                    // discard a draft from the old mailbox.
+                    store.adopt_draft(compose, None);
+                }
                 change_sender(next);
                 return;
             };
@@ -2457,8 +2499,14 @@ fn compose_editor_body(
                 store.quoted_draft(request).await
             }
             .await;
+            if !current() {
+                return;
+            }
             match result {
                 Ok(mut refreshed) => batch(|| {
+                    if rebind {
+                        store.adopt_draft(compose, None);
+                    }
                     // Only the signature was requested above. The choice is
                     // explicit even when it happens to be the sole default.
                     if Store::quote_needs_sender(&refreshed) {
@@ -2476,6 +2524,7 @@ fn compose_editor_body(
     let sender_row = move || {
         dynamic(move || {
             sender_header_row(
+                store,
                 sender,
                 senders.get(),
                 choosing_sender.get(),
@@ -2860,6 +2909,9 @@ fn compose_editor_body(
         )
     };
     let visible_issue = computed(move || {
+        if retired.get() {
+            return Some(Issue::MailboxChanged);
+        }
         issue
             .get()
             .or_else(|| choosing_sender.get().then_some(Issue::ChooseQuoteSender))
@@ -3021,6 +3073,7 @@ fn sender_choices(store: Store, initial: Vec<ComposeSender>) -> Signal<Vec<Compo
 
 /// Full-row clickable dropdown for choosing the sender account/identity.
 fn sender_header_row(
+    store: Store,
     selected: Signal<ComposeSender>,
     senders: Vec<ComposeSender>,
     choosing: bool,
@@ -3036,11 +3089,32 @@ fn sender_header_row(
     };
     let trigger =
         ui::dropdown_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
-    let control = ui::menu(trigger, false).children(senders.into_iter().map(|sender| {
+    let mut counts = HashMap::new();
+    let choices = senders
+        .into_iter()
+        .filter(|s| store.sender_current(s))
+        .collect::<Vec<_>>();
+    for choice in &choices {
+        *counts
+            .entry(choice.address.to_ascii_lowercase())
+            .or_insert(0_usize) += 1;
+    }
+    let control = ui::menu(trigger, false).children(choices.into_iter().map(|sender| {
         let choice = sender.clone();
-        let addr = sender.address.clone();
+        let address = sender.address.as_str();
+        let label = if counts
+            .get(&address.to_ascii_lowercase())
+            .is_some_and(|n| *n > 1)
+        {
+            format!(
+                "{address} · {}",
+                store.folder_account_address(sender.account)
+            )
+        } else {
+            address.to_owned()
+        };
         ui::check_menu_item(
-            move || addr.to_string(),
+            move || label.clone(),
             move || !choosing && selected.with(|current| *current == choice),
             move || {
                 if !busy.get_untracked() {
@@ -3155,8 +3229,9 @@ fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str
 #[cfg(test)]
 mod tests {
     use fluxmail_proto::{
-        AccountId, Bytes, Event, Failure, FailureKind, IdentityId, MessageId, PartId, Query,
-        Response, Template, TemplateDraft, TemplateId,
+        Account, AccountId, Bytes, EmailAddress, Event, Failure, FailureKind, GmailSettings,
+        Identity, IdentityId, MessageId, PartId, Query, Response, ServerSettings, Template,
+        TemplateDraft, TemplateId,
     };
 
     use super::*;
@@ -3181,7 +3256,33 @@ mod tests {
     impl Backend for GatedQuoteBackend {
         fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
             match query {
-                Query::Accounts => Box::pin(async { Ok(Response::Accounts(Vec::new())) }),
+                Query::Accounts => Box::pin(async {
+                    Ok(Response::Accounts(vec![Account {
+                        id: AccountId::new(1),
+                        display_name: "Ada".to_owned(),
+                        address: EmailAddress::parse("ada@example.org").unwrap(),
+                        settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+                        sync_interval_secs: None,
+                    }]))
+                }),
+                Query::Identities => Box::pin(async {
+                    let identity = |id, address: &str| Identity {
+                        id: IdentityId::new(id),
+                        account: AccountId::new(1),
+                        name: "Ada".to_owned(),
+                        address: EmailAddress::parse(address).unwrap(),
+                        reply_to: None,
+                        signature: String::new(),
+                        signature_html: None,
+                        is_default: id == 1,
+                        remote_id: None,
+                        signature_position: Default::default(),
+                    };
+                    Ok(Response::Identities(vec![
+                        identity(1, "ada@example.org"),
+                        identity(2, "alias@example.org"),
+                    ]))
+                }),
                 Query::Mailboxes => Box::pin(async { Ok(Response::Mailboxes(Vec::new())) }),
                 Query::SyncStates => Box::pin(async { Ok(Response::SyncStates(Vec::new())) }),
                 Query::Outbox => Box::pin(async { Ok(Response::Outbox(Vec::new())) }),
@@ -3374,7 +3475,9 @@ mod tests {
         let shown = signal(true);
         view()
             .child(when(
-                move || shown.get(),
+                // As in the workbench, mount a restored editor only after
+                // its account snapshot is available to the From menu.
+                move || shown.get() && matches!(store.load(), crate::store::Load::Ready),
                 move || {
                     let session = ComposeSession::start(
                         store,
@@ -3414,7 +3517,9 @@ mod tests {
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("label:Choose sending account").unwrap();
         app.press("label:Choose sending account").unwrap();
-        app.press("alias@example.org").unwrap();
+        app.wait_for("role:menuitemradio[alias@example.org]")
+            .unwrap();
+        app.press("role:menuitemradio[alias@example.org]").unwrap();
         assert!(
             !app.screen().enabled("role:button[Send]").unwrap(),
             "Send must wait while the sender requote is running"

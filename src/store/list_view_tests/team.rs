@@ -1,6 +1,8 @@
 //! A JMAP mailbox switch updates only the UI store. Keep the original
 //! SQLite row deliberately unchanged, so its CAS alone cannot reject edits.
 
+mod sender;
+
 use std::sync::atomic::AtomicBool;
 
 use fluxmail_proto::{Auth, JmapSettings, MailTask, MessageRecord};
