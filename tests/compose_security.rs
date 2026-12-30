@@ -4,6 +4,8 @@
 //! account and the mail merge, seen from the outside: the screen and what the
 //! outbox holds.
 
+#[path = "compose_security/directory.rs"]
+mod directory;
 #[path = "compose_security/meeting.rs"]
 mod meeting;
 

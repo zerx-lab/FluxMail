@@ -640,12 +640,28 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn contact_merge_review(
+        self,
+        source: fluxmail_proto::ContactMergeSource,
+    ) -> Result<fluxmail_proto::ContactMergeReview, Message> {
+        match self.request(Query::ContactMergeReview { source }).await? {
+            Response::ContactMergeReview(review)
+                if !review.version.0.is_empty()
+                    && review.people.len() <= fluxmail_proto::ContactMergeReview::MAX_ROWS =>
+            {
+                Ok(review)
+            }
+            _ => Err(Message::Internal("expected a contact merge review".into())),
+        }
+    }
+
     /// Queues one message per row. A failure may leave the rows before the
     /// refused one queued.
     pub(crate) async fn send_merge(
         self,
         request: MergeRequest,
         reviewed: &RecipientPolicy,
+        selection: Option<fluxmail_proto::ContactMergeSelection>,
     ) -> Result<(), Message> {
         if let Some(address) = &request.expected_sender
             && !self.compose_senders().await?.iter().any(|sender| {
@@ -657,7 +673,21 @@ impl Store {
             return Err(Message::Label("compose.merge.retry_sender.unavailable"));
         }
         self.check_recipient_policy(request.account, reviewed)?;
-        self.send(Command::SendMerge { request }).await
+        match selection {
+            Some(selection) => self
+                .send(Command::SendContactMerge {
+                    request,
+                    selection: Box::new(selection),
+                })
+                .await
+                .map_err(|error| match error {
+                    Message::Conflict | Message::NotFound => {
+                        Message::Label("contacts.team.merge_changed")
+                    }
+                    other => other,
+                }),
+            None => self.send(Command::SendMerge { request }).await,
+        }
     }
 
     /// The outbox as the engine has it now, ahead of events still arriving.

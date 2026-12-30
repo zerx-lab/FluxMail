@@ -2,6 +2,7 @@
 //! It is a task of its own beside the draft being written, which it neither
 //! reads nor changes; only the sender is shared.
 
+mod directory;
 mod plan;
 mod run;
 mod steps;
@@ -26,13 +27,16 @@ use self::{
 use super::{files, templates::placeholders};
 
 /// The most rows the engine takes in one merge.
-const MAX_ROWS: usize = 1000;
+const MAX_ROWS: usize = fluxmail_proto::ContactMergeReview::MAX_ROWS;
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Step {
     Template,
     Table,
+    Team,
+    Groups,
+    People,
     Columns,
     Preview,
     Confirm,
@@ -56,6 +60,7 @@ pub(super) struct Merge {
     /// The name of the file the table came from, when it came from one.
     source: Signal<Option<String>>,
     table: Signal<Option<Rc<Table>>>,
+    directory: directory::Directory,
     mapping: Signal<Mapping>,
     plan: Signal<Rc<Plan>>,
     shown: Signal<usize>,
@@ -87,6 +92,7 @@ impl Merge {
             pasted: signal(String::new()),
             source: signal(None),
             table: signal(None),
+            directory: directory::Directory::new(),
             mapping: signal(Mapping::default()),
             plan: signal(Rc::new(Plan::default())),
             shown: signal(0),
@@ -147,6 +153,8 @@ impl Merge {
         batch(|| {
             self.step.set(Step::Template);
             self.run.set(None);
+            self.directory.reset();
+            self.plan.set(Rc::new(Plan::default()));
             self.table.set(None);
             self.source.set(None);
             self.pasted.set(String::new());
@@ -199,6 +207,11 @@ impl Merge {
 
     fn go(self, step: Step) {
         batch(|| {
+            if step == Step::Table && self.directory.active() {
+                self.directory.reset();
+                self.table.set(None);
+                self.plan.set(Rc::new(Plan::default()));
+            }
             self.issue.set(None);
             self.step.set(step);
         });
@@ -224,6 +237,7 @@ impl Merge {
             }
         };
         batch(|| {
+            self.directory.reset();
             self.mapping.set(Mapping::guess(&table, self.names()));
             self.table.set(Some(Rc::new(table)));
             // The file takes the place of what was pasted.
@@ -324,7 +338,7 @@ impl Merge {
             return;
         };
         let sender = self.sender.get_untracked();
-        self.check_files(Run::new(MergeRequest {
+        self.review_before_files(Run::new(MergeRequest {
             template,
             checked_attachments: Vec::new(),
             account: sender.account,
@@ -344,6 +358,10 @@ impl Merge {
         let Some(run) = self.run.get_untracked() else {
             return;
         };
+        if self.directory.active() {
+            self.review_before_files(run);
+            return;
+        }
         let sender = self.sender.get_untracked();
         if run.uses_sender(&sender) {
             self.check_files(run);
@@ -498,6 +516,13 @@ impl Merge {
 
     fn hand_over(self, mut run: Run, checked: Option<Template>, policy: RecipientPolicy) {
         let rows = run.unqueued();
+        let selection = match self.merge_selection(&rows, checked.as_ref()) {
+            Ok(selection) => selection,
+            Err(error) => {
+                self.directory_problem(error);
+                return;
+            }
+        };
         let first = reserve_compose_ids(rows.len().try_into().unwrap_or(u64::MAX));
         let mut request = run.hand_over(&rows, first);
         // Move the inspected snapshot into this attempt only. A retry checks
@@ -516,7 +541,7 @@ impl Merge {
             let result = match self.store.current_outbox().await {
                 Ok(outbox) => {
                     self.edit_run(|run| run.follow(&rows, first, &outbox));
-                    self.store.send_merge(request, &policy).await
+                    self.store.send_merge(request, &policy, selection).await
                 }
                 Err(error) => Err(error),
             };
