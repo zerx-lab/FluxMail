@@ -347,3 +347,107 @@ fn a_local_follow_up_can_be_completed_offline_before_the_reader_notice_returns()
     app.wait_for(notice).unwrap();
     assert!(app.screen().shows("Couldn’t load message"));
 }
+
+const SKY: &str = "id:organizer-rows >> text:sky.example.org";
+const TRAVEL: &str = "id:organizer-rows >> text:travel.example.org";
+const TRAVEL_ISSUE: &str = "id:organizer-rows >> text:Travel update";
+const SELECTED: &str = "1 selected on page";
+
+fn newsletter(list: &str, subject: &str) -> NewMessage {
+    NewMessage {
+        uid: 1,
+        subject: subject.to_owned(),
+        from: Some(fluxmail_proto::Correspondent {
+            name: None,
+            address: "news@example.org".to_owned(),
+        }),
+        date: 1_700_000_000,
+        flags: MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        },
+        list_id: Some(list.to_owned()),
+        ..NewMessage::default()
+    }
+}
+
+fn subscriptions(data: &Path) -> Headless {
+    let mut app = start_with(data, Some(newsletter("sky.example.org", SUBJECT)));
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+    update(&mut app, "first", "Ada");
+    let mut db = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
+    let (other, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: "Ada".into(),
+            address: EmailAddress::parse("another@example.org").unwrap(),
+        })
+        .unwrap();
+    let inbox = db
+        .insert_mailbox(
+            other.id,
+            &MailboxRecord {
+                remote: "INBOX".to_owned(),
+                path: vec!["INBOX".to_owned()],
+                role: MailboxRole::Inbox,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap();
+    db.insert_messages(
+        inbox.mailbox.id,
+        vec![newsletter("travel.example.org", "Travel update")],
+    )
+    .unwrap();
+    app.send_host_event("project-mailbox", json!(other))
+        .unwrap();
+    app.press("role:button[Mail organizer]").unwrap();
+    app.press("role:button[Subscriptions]").unwrap();
+    app.wait_for(TRAVEL).unwrap();
+    app.wait_for(SKY).unwrap();
+    app.press("label:Select sky.example.org").unwrap();
+    app.wait_for(SELECTED).unwrap();
+    app
+}
+
+#[test]
+fn a_delegated_subscription_keeps_its_selection_on_rename_but_closes_on_switch() {
+    let dir = tempdir().unwrap();
+    let mut app = subscriptions(dir.path());
+    app.press(SKY).unwrap();
+    app.wait_for(ROW).unwrap();
+    update(&mut app, "first", "Ada renamed");
+    app.press_key("escape").unwrap();
+    app.wait_for(SKY).unwrap();
+    app.wait_for(SELECTED).unwrap();
+    app.press(SKY).unwrap();
+    app.wait_for(ROW).unwrap();
+    update(&mut app, "second", "Ada renamed");
+    app.wait_for(REVIEW_MAIL).unwrap();
+    app.wait_for(SKY).unwrap();
+    update(&mut app, "first", "Ada");
+    assert!(!app.screen().shows(SELECTED));
+    assert!(!app.screen().matches(ROW).unwrap());
+    assert!(app.screen().dialogs().is_empty());
+}
+
+#[test]
+fn switching_a_hidden_subscription_selection_preserves_the_other_accounts_open_issue() {
+    let dir = tempdir().unwrap();
+    let mut app = subscriptions(dir.path());
+    app.press(TRAVEL).unwrap();
+    app.wait_for(TRAVEL_ISSUE).unwrap();
+    app.press("label:Select Travel update").unwrap();
+    app.wait_for(SELECTED).unwrap();
+    update(&mut app, "second", "Ada");
+    update(&mut app, "first", "Ada");
+    app.wait_for(TRAVEL_ISSUE).unwrap();
+    app.wait_for(SELECTED).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for(SKY).unwrap();
+    app.wait_for(REVIEW_MAIL).unwrap();
+    assert!(!app.screen().shows(SELECTED));
+    assert!(app.screen().dialogs().is_empty());
+}

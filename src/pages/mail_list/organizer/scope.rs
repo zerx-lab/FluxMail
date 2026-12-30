@@ -30,7 +30,7 @@ impl Targets {
         Self(keys)
     }
 
-    fn current(&self, store: Store) -> bool {
+    pub(super) fn current(&self, store: Store) -> bool {
         self.0.iter().all(|(id, expected)| {
             expected.is_some() && store.task_scope(*id).as_ref() == expected.as_ref()
         })
@@ -84,19 +84,50 @@ pub(super) fn watch(state: Center) {
             return;
         }
         let accounts = selected.get();
+        // Back restored the original targets before the grouped page has
+        // finished loading. Keep them until the rows have been reviewed.
+        if accounts.is_empty() && state.chosen.with(|ids| !ids.is_empty()) {
+            return;
+        }
         guard
             .selected
             .set(untracked(|| Targets::capture(store, accounts)));
     });
     effect(move || {
-        if !guard.selected.with(|keys| keys.current(store)) {
+        let lost_source = state.group.with(|group| {
+            group
+                .as_ref()
+                .is_some_and(|detail| !detail.source.current(store))
+        });
+        if lost_source || !guard.selected.with(|keys| keys.current(store)) {
             batch(|| {
                 guard.selected.set(Targets::default());
                 state.handoff.set(None);
                 state.scheduling.set(None);
-                state.reset_rows();
+                if lost_source {
+                    state.group.set(None);
+                    state.clear_filter();
+                } else {
+                    state.reset_rows();
+                }
                 state.refresh();
                 state.issue.set(Some(notice(state)));
+            });
+        }
+    });
+    // A switch in another selected account invalidates the grouped
+    // selection, but the currently open subscription can stay on screen.
+    effect(move || {
+        if state.group.with(|group| {
+            group
+                .as_ref()
+                .and_then(|detail| detail.selection.as_ref())
+                .is_some_and(|(keys, _)| !keys.current(store))
+        }) {
+            state.group.update(|group| {
+                if let Some(detail) = group {
+                    detail.selection = None;
+                }
             });
         }
     });

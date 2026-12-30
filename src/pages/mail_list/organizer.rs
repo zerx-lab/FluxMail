@@ -42,10 +42,13 @@ const PAGE: u32 = 50;
 #[derive(Clone, PartialEq)]
 struct ListDetail {
     view: OrganizerView,
+    source: scope::Targets,
     draft: String,
     term: String,
     cursors: Vec<OrganizerCursor>,
-    chosen: HashSet<MessageId>,
+    // The grouped page can include other accounts. None means the old
+    // selection expired while reading this subscription.
+    selection: Option<(scope::Targets, HashSet<MessageId>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -276,7 +279,14 @@ impl Center {
                 self.draft.set(detail.draft);
                 self.term.set(detail.term);
                 self.cursors.set(detail.cursors);
-                self.chosen.set(detail.chosen);
+                if let Some((targets, ids)) = detail.selection
+                    && targets.current(self.store)
+                {
+                    self.guard.selected.set(targets);
+                    self.chosen.set(ids);
+                } else {
+                    self.issue.set(Some(scope::notice(self)));
+                }
                 self.refresh();
             });
         } else {
@@ -304,10 +314,14 @@ impl Center {
             Section::Subscriptions if self.group.get_untracked().is_none() => batch(|| {
                 self.group.set(Some(ListDetail {
                     view: model::list_key(item),
+                    source: scope::Targets::capture(self.store, [item.message.account]),
                     draft: self.draft.get_untracked(),
                     term: self.term.get_untracked(),
                     cursors: self.cursors.get_untracked(),
-                    chosen: self.chosen.get_untracked(),
+                    selection: Some((
+                        self.guard.selected.get_untracked(),
+                        self.chosen.get_untracked(),
+                    )),
                 }));
                 self.clear_filter();
             }),
