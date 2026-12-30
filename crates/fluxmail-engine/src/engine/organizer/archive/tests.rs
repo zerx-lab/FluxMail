@@ -727,7 +727,10 @@ fn parked_record_counts_are_review_only_and_exclude_private_work_from_other_mail
         (archive.written, archive.skipped, archive.parked),
         (0, 0, 1)
     );
-    assert_eq!(exported_parts(&engine, who), [archive.clone()]);
+    assert_eq!(
+        exported_parts(&engine, who).as_slice(),
+        std::slice::from_ref(&archive)
+    );
     let json = std::str::from_utf8(&archive.data).unwrap();
     let fingerprint = db.account(who).unwrap().unwrap().mailbox_fingerprint();
     assert_eq!(archive.mailbox.as_deref(), Some(fingerprint.as_str()));

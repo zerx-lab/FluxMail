@@ -128,7 +128,7 @@ fn mark_upgrade_preserves_unscoped_rows_without_assigning_them_to_a_delegate() {
         .unwrap();
     let mut db = Connection::open_in_memory().unwrap();
     db.pragma_update(None, "foreign_keys", "ON").unwrap();
-    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
     db.execute_batch(
         "INSERT INTO accounts (id, display_name, address, opened_mailbox)
              VALUES (1, 'Ada', 'ada@example.org', 'team'), (2, 'Li', 'li@example.org', NULL);
@@ -178,7 +178,7 @@ fn calendar_parking_upgrade_preserves_the_current_mailbox_and_all_invitation_fie
         .unwrap();
     let mut db = Connection::open_in_memory().unwrap();
     db.pragma_update(None, "foreign_keys", "ON").unwrap();
-    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
     db.execute_batch(
         r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
               VALUES (1, 'Ada', 'ada@example.org', 'shared');

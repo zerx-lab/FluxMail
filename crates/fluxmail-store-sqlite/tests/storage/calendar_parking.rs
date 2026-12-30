@@ -145,7 +145,10 @@ fn parked_invitation_ids_answers_proofs_and_reminders_follow_the_actual_mailbox(
     // The account is online again but the server has not yet said which
     // mailbox it opened. Loading calendars meanwhile creates an empty one.
     let placeholder = calendar(&mut db, who, "Default");
-    assert_eq!(db.calendar_events(0, 9_000).unwrap(), [local.clone()]);
+    assert_eq!(
+        db.calendar_events(0, 9_000).unwrap().as_slice(),
+        std::slice::from_ref(&local)
+    );
     assert!(db.set_opened_mailbox(who, "A").unwrap());
     assert!(!db.set_opened_mailbox(who, "A").unwrap());
     assert!(!db.calendars().unwrap().contains(&placeholder));

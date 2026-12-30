@@ -107,7 +107,10 @@ fn returning_never_replaces_new_invitation_records_or_merges_organizer_proofs() 
     let new_calendar = calendar(&mut db, id);
     let new_proof = remember(&mut db, id, 2);
     assert!(!db.set_opened_mailbox(id, "A").unwrap());
-    assert_eq!(db.calendars().unwrap(), [new_calendar.clone()]);
+    assert_eq!(
+        db.calendars().unwrap().as_slice(),
+        std::slice::from_ref(&new_calendar)
+    );
     assert_eq!(
         db.invitation_proof(id, "same@example.org", "").unwrap(),
         Some(new_proof)
