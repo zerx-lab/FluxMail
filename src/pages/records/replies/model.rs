@@ -94,6 +94,7 @@ pub(super) async fn load(store: Store, sent: Rc<MessageSummary>) -> Result<Rc<Re
         .filter(|_| matching.next().is_none())
         .map(|identity| ComposeSender {
             account: sent.account,
+            mailbox: store.sender_epoch(sent.account),
             identity: identity.id,
             address: identity.address.as_str().to_owned().into(),
         });

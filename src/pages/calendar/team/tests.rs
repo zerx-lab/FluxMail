@@ -79,6 +79,7 @@ fn idn_spellings_select_the_invited_alias_once_without_inviting_ourselves() {
     let account = AccountId::new(1);
     let sender = ComposeSender {
         account,
+        mailbox: 0,
         identity: IdentityId::new(2),
         address: "ada@xn--bcher-kva.de".into(),
     };
@@ -119,6 +120,7 @@ fn time_suggestions_require_an_active_invited_identity_and_an_external_organizer
             roster: people::roster(event, &own),
             senders: vec![ComposeSender {
                 account,
+                mailbox: 0,
                 identity: IdentityId::new(2),
                 address: "my.alias@example.org".into(),
             }],
@@ -217,6 +219,7 @@ fn attendance_check_ins_only_offer_unanswered_rsvps_for_the_organizers_account()
             roster: people::roster(event, &own),
             senders: vec![ComposeSender {
                 account,
+                mailbox: 0,
                 identity: IdentityId::new(2),
                 address: "Chair@example.org".into(),
             }],
@@ -260,11 +263,13 @@ fn meeting_mail_needs_a_choice_for_a_retired_alias_or_multiple_matching_identiti
     let mut senders = vec![
         ComposeSender {
             account,
+            mailbox: 0,
             identity: IdentityId::new(1),
             address: "ada@example.org".into(),
         },
         ComposeSender {
             account: AccountId::new(2),
+            mailbox: 0,
             identity: IdentityId::new(2),
             address: "my.alias@example.org".into(),
         },
@@ -275,6 +280,7 @@ fn meeting_mail_needs_a_choice_for_a_retired_alias_or_multiple_matching_identiti
     assert_eq!(suggest(&event, &senders), None);
     senders.push(ComposeSender {
         account,
+        mailbox: 0,
         identity: IdentityId::new(3),
         address: "my.alias@example.org".into(),
     });

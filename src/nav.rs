@@ -48,7 +48,7 @@ pub(crate) fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
     }
 }
 
-fn authored_draft(sender: ComposeSender) -> Draft {
+fn authored_draft(sender: &ComposeSender) -> Draft {
     Draft {
         identity: Some(sender.identity),
         expected_sender: Some(sender.address.to_string()),
@@ -77,6 +77,8 @@ pub(crate) struct ReceiptSource {
 /// A message to resume in the full editor, including a local handoff.
 #[derive(PartialEq, Eq)]
 pub(crate) struct EditedDraft {
+    /// The local mailbox generation reviewed before opening the editor.
+    pub(crate) mailbox: u64,
     /// Everything but the files and what was written: its texts hold only
     /// the message it quotes.
     pub(crate) draft: Rc<Draft>,
@@ -1404,10 +1406,10 @@ impl Nav {
             to,
             subject,
             attachments: files,
-            ..authored_draft(sender)
+            ..authored_draft(&sender)
         };
         let compose = draft.compose;
-        self.review_draft(draft, text);
+        self.review_draft(draft, text, sender.mailbox);
         compose
     }
 
@@ -1425,6 +1427,7 @@ impl Nav {
             matches!(request, ComposeRequest::Edit(edit)
                 if edit.source == ReviewSource::FollowUp(message)
                     && edit.draft.account == sender.account
+                    && edit.mailbox == sender.mailbox
                     && edit.draft.identity == Some(sender.identity)
                     && edit.draft.to.first().is_some_and(|to| to.address == address))
         };
@@ -1449,9 +1452,9 @@ impl Nav {
                 name: None,
                 address,
             }],
-            ..authored_draft(sender)
+            ..authored_draft(&sender)
         };
-        self.open_review(draft, text, ReviewSource::FollowUp(message));
+        self.open_review(draft, text, sender.mailbox, ReviewSource::FollowUp(message));
     }
 
     /// No addresses or original files are inferred from a claim.
@@ -1466,9 +1469,9 @@ impl Nav {
         let draft = Draft {
             subject,
             attachments: files,
-            ..authored_draft(sender)
+            ..authored_draft(&sender)
         };
-        self.open_review(draft, text, ReviewSource::Receipts(sources));
+        self.open_review(draft, text, sender.mailbox, ReviewSource::Receipts(sources));
     }
 
     /// A reviewed directory selection goes to exactly one address field.
@@ -1479,13 +1482,13 @@ impl Nav {
         recipients: Vec<Correspondent>,
         blind: bool,
     ) {
-        let mut draft = authored_draft(sender);
+        let mut draft = authored_draft(&sender);
         if blind {
             draft.bcc = recipients;
         } else {
             draft.to = recipients;
         }
-        self.review_draft(draft, String::new());
+        self.review_draft(draft, String::new(), sender.mailbox);
     }
 
     /// Invite people to an independent meeting, never update or cancel a
@@ -1497,7 +1500,7 @@ impl Nav {
         mut invitation: fluxmail_proto::NewInvitation,
         source: (fluxmail_proto::CalendarEventId, i64),
     ) {
-        let mut draft = authored_draft(sender);
+        let mut draft = authored_draft(&sender);
         for person in &invitation.attendees {
             let recipients = match person.role {
                 fluxmail_proto::ParticipantRole::Optional => &mut draft.cc,
@@ -1519,21 +1522,23 @@ impl Nav {
         self.open_review(
             draft,
             String::new(),
+            sender.mailbox,
             ReviewSource::Meeting(source.0, source.1),
         );
     }
 
     /// Preserve the reviewed recipients, selected identity, quote and the
     /// writer's unsaved text when moving into the full editor.
-    pub(crate) fn review_draft(self, draft: Draft, text: String) {
-        self.open_review(draft, text, ReviewSource::Letter);
+    pub(crate) fn review_draft(self, draft: Draft, text: String, mailbox: u64) {
+        self.open_review(draft, text, mailbox, ReviewSource::Letter);
     }
 
-    fn open_review(self, mut draft: Draft, text: String, source: ReviewSource) {
+    fn open_review(self, mut draft: Draft, text: String, mailbox: u64, source: ReviewSource) {
         let files = std::mem::take(&mut draft.attachments);
         self.open_compose_as(
             draft.compose,
             ComposeRequest::Edit(Rc::new(EditedDraft {
+                mailbox,
                 draft: Rc::new(draft),
                 unsigned: None,
                 files,

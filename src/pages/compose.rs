@@ -989,6 +989,7 @@ async fn prepare_request(
                     &mut senders,
                     ComposeSender {
                         account: edited.draft.account,
+                        mailbox: edited.mailbox,
                         identity,
                         address: address.clone().into(),
                     },
@@ -3306,11 +3307,13 @@ mod tests {
         let account = AccountId::new(1);
         let ada = ComposeSender {
             account,
+            mailbox: 0,
             identity: IdentityId::new(1),
             address: SharedString::from("ada@example.org"),
         };
         let alias = ComposeSender {
             account,
+            mailbox: 0,
             identity: IdentityId::new(2),
             address: SharedString::from("alias@example.org"),
         };

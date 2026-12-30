@@ -229,6 +229,7 @@ mod tests {
     fn only_a_unique_safe_sender_is_suggested_for_the_reviewed_book() {
         let sender = |id, account| ComposeSender {
             account: AccountId::new(account),
+            mailbox: 0,
             identity: IdentityId::new(id),
             address: format!("alias{id}@example.org").into(),
         };

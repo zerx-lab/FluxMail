@@ -391,6 +391,7 @@ mod tests {
         let mut run = run(3);
         let mut sender = ComposeSender {
             account: AccountId::new(1),
+            mailbox: 0,
             identity: fluxmail_proto::IdentityId::new(1),
             address: "ada@example.org".into(),
         };

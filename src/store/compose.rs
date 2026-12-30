@@ -109,11 +109,35 @@ pub(crate) enum Submission {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ComposeSender {
     pub(crate) account: AccountId,
+    /// Local to this session. A delegated mailbox may change without a
+    /// change to either the identity id or its address, even on a switch back.
+    pub(crate) mailbox: u64,
     pub(crate) identity: IdentityId,
     pub(crate) address: SharedString,
 }
 
 impl Store {
+    pub(super) fn retire_senders(self, account: AccountId) {
+        self.sender_epochs.update(|epochs| {
+            let epoch = epochs.entry(account).or_default();
+            *epoch = epoch.wrapping_add(1);
+        });
+    }
+
+    pub(crate) fn sender_epoch(self, account: AccountId) -> u64 {
+        self.sender_epochs
+            .with(|epochs| epochs.get(&account).copied().unwrap_or_default())
+    }
+
+    pub(crate) fn sender_current(self, sender: &ComposeSender) -> bool {
+        self.sender_epoch(sender.account) == sender.mailbox
+            && self.accounts.with(|accounts| {
+                accounts
+                    .iter()
+                    .any(|a| a.id == sender.account && a.settings.is_some())
+            })
+    }
+
     /// Configured accounts in account order, with each account's default first.
     pub(crate) async fn compose_senders(self) -> Result<Vec<ComposeSender>, Message> {
         let mut identities = self.identities().await?;
@@ -128,6 +152,7 @@ impl Store {
                         .filter(move |identity| identity.account == account.id)
                         .map(|identity| ComposeSender {
                             account: identity.account,
+                            mailbox: self.sender_epoch(identity.account),
                             identity: identity.id,
                             address: Arc::<str>::from(identity.address.as_str()).into(),
                         })
@@ -159,6 +184,7 @@ impl Store {
         self,
         mut draft: Draft,
     ) -> Result<(Draft, ComposeSender), Message> {
+        let mailbox = self.sender_epoch(draft.account);
         let identity = self
             .identities()
             .await?
@@ -179,6 +205,7 @@ impl Store {
         draft.expected_sender = Some(identity.address.to_string());
         let sender = ComposeSender {
             account: draft.account,
+            mailbox,
             identity: identity.id,
             address: Arc::<str>::from(identity.address.as_str()).into(),
         };
@@ -228,6 +255,9 @@ impl Store {
         };
         // Looking up the saved draft can yield. Check the actual mailbox and
         // the reviewed domain list at the last point before submitting.
+        if sender.account != draft.account || !self.sender_current(sender) {
+            return Err(Message::Label("compose.mailbox.changed"));
+        }
         if submission != Submission::SaveDraft {
             self.check_recipient_policy(
                 draft.account,

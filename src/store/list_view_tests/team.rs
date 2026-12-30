@@ -1,6 +1,8 @@
 //! A JMAP mailbox switch updates only the UI store. Keep the original
 //! SQLite row deliberately unchanged, so its CAS alone cannot reject edits.
 
+use std::sync::atomic::AtomicBool;
+
 use fluxmail_proto::{Auth, JmapSettings, MailTask, MessageRecord};
 
 use super::*;
@@ -19,6 +21,10 @@ thread_local! {
     static SWITCH: Cell<Option<Store>> = const { Cell::new(None) };
 }
 
+// Only the submission test sets this. The headless driver and the host
+// event callback that exercises the store run on different threads.
+static CHECKED_SENDER: AtomicBool = AtomicBool::new(false);
+
 fn mailbox(delegation: &str, name: &str) -> Account {
     Account {
         id: ACCOUNT,
@@ -35,6 +41,12 @@ fn mailbox(delegation: &str, name: &str) -> Account {
 }
 
 pub(super) fn fixture(store: Store) {
+    on_host_event("check-sender", move |_| {
+        store.run_operation(async move {
+            check_sender(store).await;
+            CHECKED_SENDER.store(true, Ordering::SeqCst);
+        });
+    });
     on_host_event("project-mailbox", move |data| {
         store.apply(Event::AccountUpdated(
             serde_json::from_value(data.clone()).unwrap(),
@@ -450,4 +462,71 @@ fn switching_a_hidden_subscription_selection_preserves_the_other_accounts_open_i
     app.wait_for(REVIEW_MAIL).unwrap();
     assert!(!app.screen().shows(SELECTED));
     assert!(app.screen().dialogs().is_empty());
+}
+
+async fn check_sender(store: Store) {
+    let sender = store
+        .compose_senders()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    store.apply(Event::AccountUpdated(mailbox("first", "Ada renamed")));
+    let mut other = mailbox("other", "Ada");
+    other.id = OTHER;
+    store.apply(Event::AccountUpdated(other));
+    assert!(store.sender_current(&sender));
+    store.apply(Event::AccountUpdated(mailbox("second", "Ada")));
+    assert!(!store.sender_current(&sender));
+    store.apply(Event::AccountUpdated(mailbox("first", "Ada")));
+    assert!(!store.sender_current(&sender));
+
+    // The current domain review and even a return to the exact account
+    // settings cannot grant the old writer access to a new session.
+    let policy = store.recipient_policy(ACCOUNT).unwrap();
+    for how in [
+        Submission::SaveDraft,
+        Submission::Send,
+        Submission::SendWithUndo,
+        Submission::Later {
+            at: 2_000_000_000,
+            server_hold: false,
+        },
+    ] {
+        let draft = crate::nav::new_draft(next_compose_id(), sender.account);
+        assert!(matches!(
+            store
+                .queue_composition(draft, how, &sender, Some(&policy))
+                .await,
+            Err(Message::Label("compose.mailbox.changed"))
+        ));
+    }
+    let fresh = store
+        .compose_senders()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(store.sender_current(&fresh));
+    assert_eq!(fresh.identity, sender.identity);
+    assert_eq!(fresh.address, sender.address);
+    assert_ne!(fresh.mailbox, sender.mailbox);
+    store.apply(Event::AccountRemoved { id: ACCOUNT });
+    store.apply(Event::AccountAdded(mailbox("first", "Ada")));
+    assert!(!store.sender_current(&fresh));
+}
+
+#[test]
+fn a_reviewed_sender_cannot_save_send_or_schedule_after_a_mailbox_switch_or_return() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    update(&mut app, "first", "Ada");
+    CHECKED_SENDER.store(false, Ordering::SeqCst);
+    app.send_host_event("check-sender", json!(null)).unwrap();
+    app.wait_until("all submission routes checked", GONE, |_| {
+        CHECKED_SENDER.load(Ordering::SeqCst)
+    })
+    .unwrap();
 }

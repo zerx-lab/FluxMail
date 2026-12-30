@@ -109,6 +109,7 @@ async fn taken_apart(
         })
     });
     Ok(Rc::new(EditedDraft {
+        mailbox: sender.mailbox,
         draft: Rc::new(draft),
         source: crate::nav::ReviewSource::Letter,
         unsigned,

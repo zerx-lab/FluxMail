@@ -251,6 +251,7 @@ pub(crate) struct Store {
     certificate_check: Signal<Option<CertificateCheck>>,
     load: Signal<Load>,
     accounts: Signal<Vec<Account>>,
+    sender_epochs: Signal<HashMap<AccountId, u64>>,
     mailboxes: Signal<Vec<Mailbox>>,
     /// One older page per account worker, shared by the list and history dialog.
     history_reads: Signal<HashMap<AccountId, MailboxId>>,
@@ -354,6 +355,7 @@ impl Store {
             certificate_check: signal(None),
             load: signal(Load::Loading),
             accounts: signal(Vec::new()),
+            sender_epochs: signal(HashMap::new()),
             mailboxes: signal(Vec::new()),
             history_reads: signal(HashMap::new()),
             sync: signal(Vec::new()),
@@ -672,7 +674,16 @@ impl Store {
         let events = backend.subscribe();
         match backend.request(Query::Accounts).await {
             Ok(Response::Accounts(accounts)) => {
-                self.accounts.set(accounts);
+                batch(|| {
+                    self.accounts.with_untracked(|known| {
+                        for old in known {
+                            if !mailbox_scope::MailboxKey::of(old).present(&accounts) {
+                                self.retire_senders(old.id);
+                            }
+                        }
+                    });
+                    self.accounts.set(accounts);
+                });
                 self.prune_attachment_filters();
                 self.prune_task_views();
                 self.prune_organization_domains();
@@ -796,6 +807,17 @@ impl Store {
                 {
                     self.first_setup.set(None);
                 }
+                if self.accounts.with_untracked(|accounts| {
+                    accounts
+                        .iter()
+                        .find(|a| a.id == account.id)
+                        .is_some_and(|old| {
+                            mailbox_scope::MailboxKey::of(old)
+                                != mailbox_scope::MailboxKey::of(&account)
+                        })
+                }) {
+                    self.retire_senders(account.id);
+                }
                 // Another server's folders are yet to be read.
                 if self.accounts.with(|accounts| {
                     accounts
@@ -817,6 +839,7 @@ impl Store {
                 self.prune_organization_domains();
             }),
             Event::AccountRemoved { id } => batch(|| {
+                self.retire_senders(id);
                 // A message of another account can be loading: the engine
                 // answers for those that went with this one.
                 self.body_cache.with(BodyCache::forget_read);
