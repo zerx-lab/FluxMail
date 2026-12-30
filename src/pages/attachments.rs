@@ -1041,6 +1041,11 @@ fn center(
     effect(move || {
         if !active.get() {
             cursor.release(|_| false);
+            // A touch can leave the search focused. Its Escape binding
+            // would clear the query behind the dialog instead of closing it.
+            if !is_desktop() {
+                search.blur();
+            }
         }
     });
     let chosen = computed(move || status.selected.get() > 0);
