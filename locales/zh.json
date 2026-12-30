@@ -312,6 +312,7 @@
   "calendar.team.daily.meetings": "已显示的日历",
   "calendar.team.daily.until": "持续到 %{time}",
   "calendar.team.daily.continues": "%{meeting}，持续到 %{date} %{time}",
+  "calendar.team.daily.ends": "%{meeting}，结束于 %{date} %{time}",
   "calendar.team.daily.remaining": "今天稍后到期的邮件待办",
   "calendar.team.daily.due": "当天到期的邮件待办",
   "calendar.team.daily.overdue": "已逾期的邮件待办",

@@ -312,6 +312,7 @@
   "calendar.team.daily.meetings": "Visible calendars",
   "calendar.team.daily.until": "Until %{time}",
   "calendar.team.daily.continues": "%{meeting}, continues on %{date} until %{time}",
+  "calendar.team.daily.ends": "%{meeting}, ends on %{date} at %{time}",
   "calendar.team.daily.remaining": "Mail due later today",
   "calendar.team.daily.due": "Mail due this day",
   "calendar.team.daily.overdue": "Overdue mail tasks",

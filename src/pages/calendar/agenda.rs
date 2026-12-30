@@ -31,7 +31,13 @@ pub(super) fn agenda(planner: Planner, schedule: Memo<Option<Shown>>) -> impl In
                 .map(|day| model::add_days(first, day))
                 .map(|date| Day {
                     date,
-                    entries: schedule.lines(date).cloned().collect(),
+                    // A short overnight event normally appears only on the
+                    // day it starts. Keep it when that day is off the page.
+                    entries: if date == first {
+                        schedule.day(date).to_vec()
+                    } else {
+                        schedule.lines(date).cloned().collect()
+                    },
                 })
                 .filter(|day| !day.entries.is_empty())
                 .collect::<Vec<_>>();
@@ -141,23 +147,42 @@ pub(super) fn line(
     cleanup(move || planner.peeks.forget(anchor));
     let look = events::look(planner, entry);
     let text = events::text(planner, entry, Some(date));
-    let text = if date > untracked(entry).last_line() {
-        computed(move || {
-            let mut label = text.get();
-            let time = ui::day_time(entry().event.end);
-            label.hours = nsh_core::t!("calendar.team.daily.until", time = &time).into();
+    let text = computed(move || {
+        let mut label = text.get();
+        let entry = entry();
+        if date <= entry.last_line() {
+            return label;
+        }
+        let time = ui::day_time(entry.event.end);
+        // A spring clock change can put a whole civil day between
+        // the two ends of an event shorter than 24 hours.
+        let end = model::date_in(entry.event.end, ui::local_zone()).unwrap_or(entry.last);
+        let until = if end == date {
             label.name = nsh_core::t!(
                 "calendar.team.daily.continues",
                 meeting = label.name,
                 date = model::day_title(date),
-                time = time
+                time = &time
             )
             .into();
-            label
-        })
-    } else {
-        text
-    };
+            time
+        } else {
+            label.name = nsh_core::t!(
+                "calendar.team.daily.ends",
+                meeting = label.name,
+                date = model::day_title(end),
+                time = &time
+            )
+            .into();
+            nsh_core::t!(
+                "calendar.zone.date",
+                date = model::short_weekday(end),
+                time = time
+            )
+        };
+        label.hours = nsh_core::t!("calendar.team.daily.until", time = until).into();
+        label
+    });
     events::with_menu(
         planner,
         entry,

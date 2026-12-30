@@ -6145,3 +6145,67 @@ fn day_plan_distinguishes_reply_and_server_deadlines_from_the_saved_local_date()
     let record = db.message_record(server).unwrap().unwrap();
     assert_eq!(record.task.unwrap().due, Some(NEW_YEAR + 2 * DAY - 1));
 }
+
+fn phone_agenda(dir: &Path, zone: &str, now: i64) -> Headless {
+    let mut cfg = config(dir, 360.0, 640.0, zone);
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(now.unsigned_abs()));
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app
+}
+
+#[test]
+fn phone_agenda_opens_the_ongoing_shift_but_skips_a_midnight_end_and_duplicates() {
+    let dir = tempdir().unwrap();
+    let calendar = offer_calendar(dir.path(), false);
+    let mut db = database(dir.path());
+    db.insert_calendar_event(&hour_long(calendar, "Old shift", -1))
+        .unwrap();
+    for (name, start) in [("Night shift", -1), ("Next shift", 23)] {
+        db.insert_calendar_event(&CalendarEvent {
+            end: at(start + 2),
+            ..hour_long(calendar, name, start)
+        })
+        .unwrap();
+    }
+    drop(db);
+    let mut app = phone_agenda(dir.path(), "UTC", NEW_YEAR + HOUR / 2);
+    let shift = "role:button[/, Night shift, .*continues on Tuesday, Jan 1, 2030 until 1:00 AM/]";
+    app.wait_for(shift).unwrap();
+    app.wait_for("text:Until 1:00 AM").unwrap();
+    app.wait_for("role:button[/, Next shift, /]").unwrap();
+    assert_eq!(app.screen().count("role:button[/, Next shift, /]"), Ok(1));
+    assert!(!has(&app, "role:button[/, Old shift, /]"));
+    app.press(shift).unwrap();
+    app.wait_for(EDIT).unwrap();
+}
+
+#[test]
+fn the_agenda_names_the_actual_end_after_a_short_spring_day() {
+    let dir = tempdir().unwrap();
+    let calendar = offer_calendar(dir.path(), false);
+    let mut db = database(dir.path());
+    // Sat 23:45 EST to Mon 00:15 EDT takes only 23.5 hours.
+    let midnight = NEW_YEAR + 68 * DAY + 5 * HOUR;
+    db.insert_calendar_event(&CalendarEvent {
+        start: EventTime {
+            seconds: midnight - 15 * 60,
+            ..at(0)
+        },
+        end: EventTime {
+            seconds: midnight + 23 * HOUR + 15 * 60,
+            ..at(0)
+        },
+        ..hour_long(calendar, "Spring shift", 0)
+    })
+    .unwrap();
+    drop(db);
+    let mut app = phone_agenda(dir.path(), "America/New_York", midnight);
+    app.wait_for("role:button[/, Spring shift, .*ends on Monday, Mar 11, 2030 at 12:15 AM/]")
+        .unwrap();
+    app.wait_for("text:Until Mon, 12:15 AM").unwrap();
+    assert!(!has(&app, "text:Until 12:15 AM"));
+}
