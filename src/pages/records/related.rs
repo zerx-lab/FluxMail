@@ -391,6 +391,7 @@ fn rows(page: Rc<OrganizerPage>, message: MessageId, notes: Signal<bool>) -> imp
                         if let Some(task) = &row.record.task {
                             parts.extend(team::project(task));
                             parts.extend(team::person(task));
+                            parts.extend(super::team::progress(task));
                         }
                         parts.join(" · ")
                     })

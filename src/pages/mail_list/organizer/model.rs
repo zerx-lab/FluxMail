@@ -1,13 +1,14 @@
 //! Filter vocabulary and row presentation for the local organizer.
 
 use fluxmail_proto::{
-    CleanupFilter, ExpenseFilter, ExpenseStatus, MailTask, OrganizerItem, OrganizerView,
-    SubscriptionFilter, SubscriptionKey, TaskFilter, TaskStatus, UnsubscribeHint,
+    CleanupFilter, ExpenseFilter, ExpenseStatus, OrganizerItem, OrganizerView, SubscriptionFilter,
+    SubscriptionKey, TaskFilter, TaskStatus, UnsubscribeHint,
 };
 
 use crate::{mail_security::format_file_size, pages::records, ui};
 
 pub(super) use crate::commands::OrganizerSection as Section;
+pub(super) use records::team::progress;
 
 impl Section {
     pub(super) fn label(self) -> &'static str {
@@ -238,16 +239,6 @@ pub(super) fn same_record(reviewed: &OrganizerItem, latest: &OrganizerItem) -> b
         checked.message.has_attachments = None;
     }
     reviewed == &checked
-}
-
-pub(super) fn progress(task: &MailTask) -> Option<String> {
-    (!task.steps.is_empty()).then(|| {
-        nsh_core::t!(
-            "organizer.steps.progress",
-            done = task.completed_steps(),
-            total = task.steps.len()
-        )
-    })
 }
 
 pub(super) fn overdue(row: &OrganizerItem, now: i64) -> bool {

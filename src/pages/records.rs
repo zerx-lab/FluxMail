@@ -6,13 +6,14 @@ mod intake;
 mod matches;
 mod related;
 mod replies;
+mod steps;
 pub(super) mod team;
 
 use std::rc::Rc;
 
 use fluxmail_proto::{
     AccountId, Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary,
-    TaskLabelField, TaskStatus,
+    TaskLabelField, TaskStatus, TaskStep,
 };
 use jiff::{Timestamp, civil::Date};
 use nsh_core::prelude::*;
@@ -303,6 +304,7 @@ struct Fields {
     task: Signal<TaskStatus>,
     project: Signal<String>,
     person: Signal<String>,
+    steps: Signal<Vec<TaskStep>>,
     due: Signal<String>,
     alarm: Signal<Option<i64>>,
     expense: Signal<ExpenseStatus>,
@@ -318,6 +320,7 @@ impl Fields {
             task: signal(TaskStatus::Open),
             project: signal(String::new()),
             person: signal(String::new()),
+            steps: signal(Vec::new()),
             due: signal(String::new()),
             alarm: signal(None),
             expense: signal(ExpenseStatus::Pending),
@@ -337,6 +340,7 @@ impl Fields {
                     self.task.set(task.status);
                     self.project.set(task.project.clone());
                     self.person.set(task.person.clone());
+                    self.steps.set(task.steps.clone());
                     self.due.set(task.due.map(date_text).unwrap_or_default());
                     self.alarm.set(task.remind_at);
                     self.note.set(task.note.clone());
@@ -392,19 +396,19 @@ impl Fields {
                         return Err(Message::Label("organizer.task.past"));
                     }
                 }
-                record.task = Some(MailTask {
+                let task = MailTask {
                     status,
                     remind_at,
                     due,
                     note,
                     project: team::read(self.project)?,
                     person: team::read(self.person)?,
-                    steps: record
-                        .task
-                        .as_ref()
-                        .map(|task| task.steps.clone())
-                        .unwrap_or_default(),
-                });
+                    steps: self.steps.get_untracked(),
+                };
+                if status == TaskStatus::Done && task.has_open_steps() {
+                    return Err(Message::Label("office.action.unfinished"));
+                }
+                record.task = Some(task);
             }
             (Kind::Expense, false) => {
                 let number = self.number.get_untracked().trim().to_owned();
@@ -507,6 +511,9 @@ fn form(
     let (related_button, related_dialog) = (kind == Kind::Task)
         .then(|| related::review(store, request.account, id, fields, busy))
         .unzip();
+    let (steps_button, steps_dialog) = (kind == Kind::Task)
+        .then(|| steps::review(store, request.account, fields.steps, busy, error))
+        .unzip();
     let options = match kind {
         Kind::Task => view()
             .gap_3()
@@ -532,6 +539,7 @@ fn form(
             ))
             .child(related_button)
             .child(ui::caption(tr("organizer.team.local")))
+            .child(steps_button)
             .child(
                 ui::text_field("organizer.task.due", fields.due)
                     .optional()
@@ -662,6 +670,7 @@ fn form(
                 ),
         ))
         .child(related_dialog)
+        .child(steps_dialog)
 }
 
 #[cfg(test)]

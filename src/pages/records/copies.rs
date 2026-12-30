@@ -48,6 +48,7 @@ fn details(kind: Kind, record: &MessageRecord, index: usize) -> Option<String> {
             lines.push(nsh_core::t!(task_label(task.status)));
             lines.extend(super::team::project(task));
             lines.extend(super::team::person(task));
+            lines.extend(super::team::progress(task));
             if let Some(date) = task.due.and_then(ui::message_date) {
                 lines.push(nsh_core::t!("organizer.due", date = date));
             }

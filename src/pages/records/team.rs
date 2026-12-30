@@ -43,6 +43,16 @@ pub(in crate::pages) fn effective(row: &OrganizerItem) -> (TaskStatus, Option<i6
     (status, due)
 }
 
+pub(in crate::pages) fn progress(task: &MailTask) -> Option<String> {
+    (!task.steps.is_empty()).then(|| {
+        nsh_core::t!(
+            "organizer.steps.progress",
+            done = task.completed_steps(),
+            total = task.steps.len()
+        )
+    })
+}
+
 pub(in crate::pages) fn person(task: &MailTask) -> Option<String> {
     let key = if task.status == TaskStatus::Waiting {
         "organizer.team.waiting_line"
