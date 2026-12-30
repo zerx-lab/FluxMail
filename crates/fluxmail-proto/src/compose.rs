@@ -93,6 +93,11 @@ pub struct Draft {
     /// change. When supplied, a different sender must not be substituted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sender: Option<String>,
+    /// The mailbox the writer reviewed, including the delegated target
+    /// even when the same account and From address can open another one.
+    /// See [`Account::mailbox_fingerprint`](crate::Account::mailbox_fingerprint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_mailbox: Option<String>,
     pub to: Vec<crate::Correspondent>,
     pub cc: Vec<crate::Correspondent>,
     pub bcc: Vec<crate::Correspondent>,

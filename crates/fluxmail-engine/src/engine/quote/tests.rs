@@ -4,6 +4,7 @@ use fluxmail_proto::{
     SignaturePosition,
 };
 
+use crate::Storage;
 use crate::engine::rig::{self, Rig};
 use crate::testing::unseen;
 
@@ -78,6 +79,17 @@ fn a_reply_goes_to_the_sender_and_quotes_the_text() {
 
     let draft = quote(&rig, id, QuoteKind::Reply);
 
+    assert_eq!(
+        draft.expected_mailbox,
+        Some(
+            rig.fx
+                .storage
+                .account(rig.account)
+                .unwrap()
+                .unwrap()
+                .mailbox_fingerprint()
+        )
+    );
     assert_eq!(addresses(&draft.to), ["bob@example.org"]);
     assert!(draft.cc.is_empty());
     assert_eq!(draft.subject, "Re: Plans");

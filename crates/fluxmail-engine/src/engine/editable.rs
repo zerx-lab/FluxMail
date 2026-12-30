@@ -19,7 +19,8 @@ use fluxmail_proto::{
 use super::Engine;
 use super::keys;
 use super::outgoing::{
-    check_available_draft, check_editable, check_replacement, html_signature, text_signature,
+    check_available_draft, check_editable, check_replacement, configured, html_signature,
+    text_signature,
 };
 use crate::compose::quote::{split_html, split_text, unsigned};
 use crate::compose::{self, Delivery, HIDDEN_SUBJECT};
@@ -28,6 +29,7 @@ use crate::{CryptoError, Error, OutboxEntry, Storage, parse};
 /// The message to take apart.
 struct Written {
     account: AccountId,
+    mailbox: String,
     raw: Vec<u8>,
     /// Its outbox entry; `None` for a saved draft.
     entry: Option<OutboxEntry>,
@@ -52,6 +54,7 @@ impl Engine {
     ) -> Result<EditableDraft, Error> {
         let Written {
             account,
+            mailbox,
             raw,
             entry,
             replaces,
@@ -199,6 +202,7 @@ impl Engine {
                 account,
                 identity: Some(identity.id),
                 expected_sender: Some(sender.to_string()),
+                expected_mailbox: Some(mailbox),
                 to: as_written(head.to),
                 cc: as_written(head.cc),
                 bcc: as_written(bcc),
@@ -248,17 +252,21 @@ impl Engine {
     fn written(&self, source: DraftSource) -> Result<Written, Error> {
         match source {
             DraftSource::Message(id) => {
-                let account = {
+                let (account, mailbox) = {
                     let storage = self.shared.lock()?;
                     let account = storage
                         .message_location(id)?
                         .ok_or(Error::MessageNotFound(id))?
                         .account;
                     check_available_draft(&*storage, account, Some(id))?;
-                    account
+                    (
+                        account,
+                        configured(&*storage, account)?.mailbox_fingerprint(),
+                    )
                 };
                 Ok(Written {
                     account,
+                    mailbox,
                     raw: self.message_source(id)?.raw.0,
                     entry: None,
                     replaces: Some(id),
@@ -276,6 +284,7 @@ impl Engine {
                     .filter(|_| check_replacement(&*storage, account, entry.replaces).is_ok());
                 Ok(Written {
                     account,
+                    mailbox: configured(&*storage, account)?.mailbox_fingerprint(),
                     raw,
                     replaces,
                     entry: Some(entry),

@@ -1880,6 +1880,7 @@ fn send_mail(rig: &Rig) {
                 account: rig.account,
                 identity: None,
                 expected_sender: None,
+                expected_mailbox: None,
                 to: vec![crate::testing::person(None, "grace@example.org")],
                 cc: Vec::new(),
                 bcc: Vec::new(),

@@ -140,6 +140,22 @@ impl Store {
             })
     }
 
+    /// Capture the approved destination for the engine's final check. UI
+    /// generations alone cannot see a switch whose event is still in flight.
+    pub(crate) fn sender_fingerprint(self, sender: &ComposeSender) -> Result<String, Message> {
+        if self.sender_epoch(sender.account) == sender.mailbox
+            && let Some(mailbox) = self.accounts.with_untracked(|accounts| {
+                accounts
+                    .iter()
+                    .find(|a| a.id == sender.account && a.settings.is_some())
+                    .map(fluxmail_proto::Account::mailbox_fingerprint)
+            })
+        {
+            return Ok(mailbox);
+        }
+        Err(Message::Label("compose.mailbox.changed"))
+    }
+
     /// Configured accounts in account order, with each account's default first.
     pub(crate) async fn compose_senders(self) -> Result<Vec<ComposeSender>, Message> {
         let mut identities = self.identities().await?;
@@ -257,9 +273,10 @@ impl Store {
         };
         // Looking up the saved draft can yield. Check the actual mailbox and
         // the reviewed domain list at the last point before submitting.
-        if sender.account != draft.account || !self.sender_current(sender) {
+        if sender.account != draft.account {
             return Err(Message::Label("compose.mailbox.changed"));
         }
+        draft.expected_mailbox = Some(self.sender_fingerprint(sender)?);
         if submission != Submission::SaveDraft {
             self.check_recipient_policy(
                 draft.account,
@@ -691,16 +708,14 @@ impl Store {
     /// leave some messages in the outbox. Preflight checks never queue any.
     pub(crate) async fn send_merge(
         self,
-        request: MergeRequest,
+        mut request: MergeRequest,
         reviewed: &RecipientPolicy,
         selection: Option<fluxmail_proto::ContactMergeSelection>,
         sender: &ComposeSender,
         submitting: impl FnOnce(),
     ) -> Result<merge::Submission, Message> {
         let senders = self.compose_senders().await?;
-        if !self.sender_current(sender) {
-            return Err(Message::Label("compose.mailbox.changed"));
-        }
+        request.expected_mailbox = Some(self.sender_fingerprint(sender)?);
         if sender.account != request.account
             || Some(sender.identity) != request.identity
             || Some(sender.address.as_str()) != request.expected_sender.as_deref()

@@ -201,6 +201,7 @@ impl Engine {
         Ok(Draft {
             compose: request.compose,
             account: account.id,
+            expected_mailbox: Some(account.mailbox_fingerprint()),
             identity: identity.as_ref().map(|writer| writer.id),
             // An unresolved author must not silently become the default.
             expected_sender: identity

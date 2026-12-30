@@ -420,6 +420,7 @@ fn a_changed_template_cannot_queue_unchecked_files_for_any_row() {
             account: rig.account,
             identity: None,
             expected_sender: None,
+            expected_mailbox: None,
             compose: ComposeId(100),
             rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
         },
@@ -442,6 +443,7 @@ fn merge_receipt_preflight_refusal_is_empty_and_malformed_tokens_cannot_send() {
         account: rig.account,
         identity: None,
         expected_sender: None,
+        expected_mailbox: None,
         compose: ComposeId(8),
         rows: vec![row("ann@example.org", &[])],
     };
@@ -511,6 +513,7 @@ fn merge_receipt_survives_final_announcement_failure_and_a_delivery_before_readb
                 account: rig.account,
                 identity: None,
                 expected_sender: None,
+                expected_mailbox: None,
                 compose: ComposeId(100),
                 rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
             },
@@ -590,6 +593,37 @@ fn a_worker_can_finish_the_first_merge_row_before_the_next_row_fails() {
 }
 
 #[test]
+fn a_mail_merge_keeps_the_reviewed_mailbox_on_each_row() {
+    let (rig, _) = Rig::sending(rig::server());
+    add(&rig, "welcome", &greeting()).unwrap();
+    let mut previous = rig.fx.storage.account(rig.account).unwrap().unwrap();
+    previous.settings = Some(fluxmail_proto::ServerSettings::Graph(Default::default()));
+    let error = rig
+        .engine
+        .execute(Command::SendMerge {
+            receipt: Some(Bytes(vec![7; MergeRequest::RECEIPT_BYTES])),
+            request: MergeRequest {
+                template: templates(&rig).first().unwrap().id,
+                checked_attachments: Vec::new(),
+                account: rig.account,
+                identity: None,
+                expected_sender: Some(previous.address.to_string()),
+                expected_mailbox: Some(previous.mailbox_fingerprint()),
+                compose: ComposeId(100),
+                rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
+            },
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::OutgoingServerChanged), "{error}");
+    assert!(outbox(&rig).is_empty());
+    assert!(
+        std::iter::from_fn(|| rig.events.try_recv().ok()).any(|event| matches!(event,
+            Event::MergeQueued { queued, rows: 2, .. } if queued.is_empty()
+        ))
+    );
+}
+
+#[test]
 fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
     let (rig, _) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();
@@ -604,6 +638,7 @@ fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
                 account: rig.account,
                 identity: None,
                 expected_sender: Some("stale@example.org".to_owned()),
+                expected_mailbox: None,
                 compose: ComposeId(100),
                 rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
             },
@@ -628,6 +663,7 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
                 account: rig.account,
                 identity: None,
                 expected_sender: None,
+                expected_mailbox: None,
                 compose: ComposeId(100),
                 rows: vec![
                     row("ann@example.org", &[("name", "Ann"), ("code", "1")]),
@@ -698,6 +734,7 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
                 account: rig.account,
                 identity: None,
                 expected_sender: None,
+                expected_mailbox: None,
                 compose: ComposeId(100),
                 rows: (0..ROWS)
                     .map(|at| row(&format!("reader{at}@example.org"), &[("name", "Ann")]))
@@ -728,6 +765,7 @@ fn a_mail_merge_that_cannot_run_as_a_whole_queues_nothing() {
                 account: rig.account,
                 identity: None,
                 expected_sender: None,
+                expected_mailbox: None,
                 compose: ComposeId(compose),
                 rows,
             },

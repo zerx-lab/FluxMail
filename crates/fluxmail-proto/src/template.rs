@@ -90,6 +90,11 @@ pub struct MergeRequest {
     /// The sender the writer approved for every row of this merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sender: Option<String>,
+    /// The mailbox the writer reviewed, including the delegated target
+    /// even when the same account and From address can open another one.
+    /// See [`Account::mailbox_fingerprint`](crate::Account::mailbox_fingerprint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_mailbox: Option<String>,
     /// The compose id of the first row's message; the message of row `n`
     /// has this plus `n`, so each outbox entry can be told apart.
     pub compose: ComposeId,

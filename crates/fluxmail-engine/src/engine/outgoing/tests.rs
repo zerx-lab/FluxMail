@@ -272,6 +272,7 @@ fn draft(account: AccountId) -> Draft {
         account,
         identity: None,
         expected_sender: None,
+        expected_mailbox: None,
         to: vec![person(None, "recipient@example.com")],
         cc: Vec::new(),
         bcc: vec![person(None, "blind@example.org")],
@@ -1226,6 +1227,68 @@ fn jmap_account() -> (Fixture, AccountId) {
             .unwrap();
     }
     (fixture, account)
+}
+
+#[test]
+fn a_reviewed_mailbox_switch_before_dispatch_refuses_save_send_undo_and_later() {
+    let (fx, account) = jmap_account();
+    let mut storage = fx.storage.clone();
+    let before = storage.account(account).unwrap().unwrap();
+    let mut reviewed = draft(account);
+    reviewed.expected_sender = Some(before.address.to_string());
+    reviewed.expected_mailbox = Some(before.mailbox_fingerprint());
+    let mut target = jmap_settings();
+    if let ServerSettings::Jmap(jmap) = &mut target {
+        jmap.account_id = Some("shared-finance".into());
+    }
+    // The engine already sees the new account details, while the client
+    // still has the old snapshot, including exactly the same From address.
+    storage
+        .set_account_settings(account, &target)
+        .unwrap()
+        .unwrap();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    for command in [
+        Command::SaveDraft {
+            draft: reviewed.clone(),
+            replaces: None,
+        },
+        Command::SendMessage {
+            draft: reviewed.clone(),
+            replaces: None,
+        },
+        Command::SendWithUndo {
+            draft: reviewed.clone(),
+            replaces: None,
+            seconds: 15,
+        },
+        Command::SendLater {
+            draft: reviewed.clone(),
+            replaces: None,
+            at: fx.clock.now() + 90,
+            server_hold: false,
+        },
+    ] {
+        let err = engine.execute(command).unwrap_err();
+        assert!(matches!(err, Error::OutgoingServerChanged), "{err}");
+        assert!(storage.outbox(Some(account)).unwrap().is_empty());
+    }
+    // The same draft is accepted once its actual destination is reviewed.
+    reviewed.expected_mailbox = Some(
+        storage
+            .account(account)
+            .unwrap()
+            .unwrap()
+            .mailbox_fingerprint(),
+    );
+    engine
+        .execute(Command::SendWithUndo {
+            draft: reviewed,
+            replaces: None,
+            seconds: 30,
+        })
+        .unwrap();
+    assert_eq!(storage.outbox(Some(account)).unwrap().len(), 1);
 }
 
 /// One round of the outbox against the scripted store.

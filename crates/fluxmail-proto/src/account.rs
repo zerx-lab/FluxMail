@@ -2,7 +2,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{EmailAddress, ServerSettings};
+use sha2::{Digest, Sha256};
+
+use crate::{EmailAddress, Endpoint, ServerSettings};
 
 /// An account's identity, assigned by the engine that stores it. Opaque to
 /// clients: compare and send it back, never derive meaning from its value.
@@ -55,6 +57,59 @@ impl Account {
         } else {
             &self.display_name
         }
+    }
+
+    fn fingerprint_server(add: &mut impl FnMut(&str), incoming: &Endpoint, username: &str) {
+        add(&incoming.host.to_ascii_lowercase());
+        add(&incoming.port.to_string());
+        add(match incoming.security {
+            crate::Security::Tls => "tls",
+            crate::Security::StartTls => "starttls",
+            crate::Security::Plain => "plain",
+        });
+        add(username);
+    }
+
+    /// Which mailbox this account opens, including a delegated target. Pair
+    /// with the account id. This is a consistency check, never authorization.
+    /// It excludes display names, tokens, passwords and other login secrets.
+    /// The length-prefixed format also identifies existing device preferences.
+    pub fn mailbox_fingerprint(&self) -> String {
+        // An application data restore can reuse a numeric id. A delegated
+        // mailbox can also change under the same sign-in. No credentials or
+        // extra plain-text account addresses in the preference file.
+        let mut hash = Sha256::new();
+        let mut add = |part: &str| {
+            // A web client and a native host must agree on length width.
+            hash.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
+            hash.update(part.as_bytes());
+        };
+        add(self.address.as_str());
+        match &self.settings {
+            Some(ServerSettings::Jmap(s)) => {
+                add("jmap");
+                add(&s.session_url);
+                add(&s.username);
+                add(s.account_id.as_deref().unwrap_or_default());
+            }
+            Some(ServerSettings::Graph(s)) => {
+                add("graph");
+                if let Some(address) = &s.mailbox {
+                    add(address.as_str());
+                }
+            }
+            Some(ServerSettings::Imap(s)) => {
+                add("imap");
+                Self::fingerprint_server(&mut add, &s.incoming, &s.username);
+            }
+            Some(ServerSettings::Pop3(s)) => {
+                add("pop3");
+                Self::fingerprint_server(&mut add, &s.incoming, &s.username);
+            }
+            Some(ServerSettings::Gmail(_)) => add("gmail"),
+            None => {}
+        }
+        format!("{:x}", hash.finalize())
     }
 }
 
@@ -142,6 +197,42 @@ pub struct JmapAccount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_fingerprint_is_stable_across_clients_but_distinguishes_delegates() {
+        let mut target = crate::JmapSettings {
+            session_url: "https://mail.example.org/session".into(),
+            username: "ada".into(),
+            auth: crate::Auth::Password,
+            account_id: Some("operations".into()),
+        };
+        let mut account = Account {
+            id: AccountId::new(47),
+            display_name: String::new(),
+            address: EmailAddress::parse("ada@example.com").unwrap(),
+            settings: Some(ServerSettings::Jmap(target.clone())),
+            sync_interval_secs: None,
+        };
+        let key = account.mailbox_fingerprint();
+        assert_eq!(
+            key,
+            "abe31a8f2678b41c417aad70525466a4baec18457171a6453e9d642911d77806"
+        );
+        account.display_name = "Ada".into();
+        account.sync_interval_secs = Some(90);
+        target.auth = crate::Auth::Token;
+        account.settings = Some(ServerSettings::Jmap(target.clone()));
+        assert_eq!(account.mailbox_fingerprint(), key);
+        target.account_id = Some("orders".into());
+        account.settings = Some(ServerSettings::Jmap(target));
+        assert_ne!(account.mailbox_fingerprint(), key);
+        account.settings = Some(ServerSettings::Graph(crate::GraphSettings::default()));
+        let own = account.mailbox_fingerprint();
+        account.settings = Some(ServerSettings::Graph(crate::GraphSettings {
+            mailbox: Some(EmailAddress::parse("help@example.org").unwrap()),
+        }));
+        assert_ne!(account.mailbox_fingerprint(), own);
+    }
 
     #[test]
     fn label_falls_back_to_the_address() {

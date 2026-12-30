@@ -424,6 +424,7 @@ mod tests {
                 account: AccountId::new(1),
                 identity: None,
                 expected_sender: None,
+                expected_mailbox: None,
                 compose: ComposeId(0),
                 rows: vec![row; count],
             },

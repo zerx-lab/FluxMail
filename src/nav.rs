@@ -26,6 +26,7 @@ pub(crate) fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
         account,
         identity: None,
         expected_sender: None,
+        expected_mailbox: None,
         to: Vec::new(),
         cc: Vec::new(),
         bcc: Vec::new(),

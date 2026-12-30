@@ -161,6 +161,17 @@ fn a_saved_message_is_edited_with_everything_it_was_written_with() {
 
     let edited = edit(&engine, DraftSource::Message(saved)).unwrap();
 
+    assert_eq!(
+        edited.draft.expected_mailbox,
+        Some(
+            fixture
+                .storage
+                .account(account)
+                .unwrap()
+                .unwrap()
+                .mailbox_fingerprint()
+        )
+    );
     assert_eq!(edited.replaces, Some(saved));
     assert_eq!(edited.html, written.html);
     assert_eq!(edited.text, "Hello there");
@@ -391,6 +402,17 @@ fn a_waiting_message_is_edited_with_the_recipients_it_hides() {
 
     let edited = edit(&engine, DraftSource::Outbox(id)).unwrap();
 
+    assert_eq!(
+        edited.draft.expected_mailbox,
+        Some(
+            fixture
+                .storage
+                .account(account)
+                .unwrap()
+                .unwrap()
+                .mailbox_fingerprint()
+        )
+    );
     assert_eq!(edited.draft.to, written.to);
     assert_eq!(edited.draft.bcc, written.bcc);
     assert_eq!(edited.draft.attachments, written.attachments);

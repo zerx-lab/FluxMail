@@ -570,6 +570,9 @@ impl Engine {
         let (identity, reply, can_reuse, original_settings) = {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
+            // The settings event can still be on its way to the editor.
+            // Check the reviewed destination before reading private content.
+            check_mailbox(&account, draft.expected_mailbox.as_deref())?;
             check_available_draft(&*storage, draft.account, replaces)?;
             if sending {
                 check_delivery_options(&account, &draft, known)?;
@@ -888,18 +891,16 @@ impl Engine {
             &sources,
             meeting,
             |storage| {
+                let current = configured(&**storage, draft.account)?;
+                check_mailbox(&current, draft.expected_mailbox.as_deref())?;
                 if let Some(previous) = &original_settings
-                    && super::accounts::destination_changed(
-                        previous,
-                        &configured(&**storage, draft.account)?,
-                        kind,
-                    )
+                    && super::accounts::destination_changed(previous, &current, kind)
                 {
                     return Err(Error::OutgoingServerChanged);
                 }
                 // Loading files and signing can outlive a change of
                 // identity. Check under the lock that covers insertion.
-                if sending
+                if (sending || draft.expected_sender.is_some())
                     && storage.identity(identity.id)?.is_none_or(|current| {
                         current.account != draft.account
                             || current.address != identity.address
@@ -1846,6 +1847,13 @@ fn sign_html(
 
 fn invalid(message: &str) -> Error {
     Error::OutgoingInvalid(message.to_owned())
+}
+
+fn check_mailbox(account: &Account, expected: Option<&str>) -> Result<(), Error> {
+    if expected.is_some_and(|selected| selected != account.mailbox_fingerprint()) {
+        return Err(Error::OutgoingServerChanged);
+    }
+    Ok(())
 }
 
 fn sender_changed() -> Error {

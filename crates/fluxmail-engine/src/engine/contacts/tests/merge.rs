@@ -102,6 +102,7 @@ fn attempt(rig: &Rig, source: &ContactMergeSource) -> (MergeRequest, ContactMerg
             account: source.account,
             identity: Some(source.identity),
             expected_sender: Some(source.sender.clone()),
+            expected_mailbox: None,
             compose: ComposeId(600),
             rows,
         },

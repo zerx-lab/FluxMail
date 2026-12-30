@@ -844,7 +844,16 @@ impl MailServer {
     )]
     async fn send_message(&self, Parameters(args): Parameters<SendMessage>) -> Answer {
         let reply_of = args.reply_to_message_id.map(MessageId::new);
+        // Keep the mailbox that was open before resolving the identity or
+        // reading files. A delegated account may retain the same From address.
+        let accounts = ask!(self, Query::Accounts, Accounts);
         let identity = self.sender(args.from.as_deref(), reply_of).await?;
+        let mailbox = accounts
+            .iter()
+            .find(|account| account.id == identity.account && account.settings.is_some())
+            .ok_or("the sending account changed; review it again")?
+            .mailbox_fingerprint();
+        drop(accounts);
         let attachments = if args.attachments.is_empty() {
             Vec::new()
         } else {
@@ -860,6 +869,7 @@ impl MailServer {
             account: identity.account,
             identity: Some(identity.id),
             expected_sender: Some(identity.address.to_string()),
+            expected_mailbox: Some(mailbox),
             to: recipients(&args.to)?,
             cc: recipients(&args.cc)?,
             bcc: recipients(&args.bcc)?,

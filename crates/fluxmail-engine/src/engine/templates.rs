@@ -149,6 +149,7 @@ impl Engine {
         let MergeRequest {
             account,
             expected_sender,
+            expected_mailbox,
             compose,
             rows,
             checked_attachments,
@@ -173,6 +174,7 @@ impl Engine {
                 &row.values,
             );
             draft.expected_sender.clone_from(&expected_sender);
+            draft.expected_mailbox.clone_from(&expected_mailbox);
             draft
         });
         self.send_all(account, drafts, check, queued)
@@ -242,6 +244,7 @@ fn fill_draft(
         account,
         identity,
         expected_sender: None,
+        expected_mailbox: None,
         to,
         cc,
         bcc,

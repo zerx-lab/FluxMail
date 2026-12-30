@@ -2940,6 +2940,7 @@ mod tests {
             account: AccountId::new(7),
             identity: None,
             expected_sender: None,
+            expected_mailbox: None,
             to: vec![person("bob@example.org")],
             cc: Vec::new(),
             bcc: vec![person("eve@example.org")],
@@ -5896,6 +5897,7 @@ mod tests {
         round_trip(&Command::SendMessage {
             draft: Draft {
                 expected_sender: Some("ada@example.org".into()),
+                expected_mailbox: Some("reviewed-mailbox".into()),
                 attachments: vec![NewAttachment {
                     name: "original.eml".to_owned(),
                     mime_type: "message/rfc822".to_owned(),
@@ -5994,6 +5996,7 @@ mod tests {
             account: AccountId::new(1),
             identity: Some(IdentityId::new(2)),
             expected_sender: Some("ada@example.org".into()),
+            expected_mailbox: None,
             compose: ComposeId(100),
             rows: vec![MergeRow { to: ada, values }],
         };
@@ -6009,7 +6012,10 @@ mod tests {
         );
         let token = Bytes(vec![5; MergeRequest::RECEIPT_BYTES]);
         round_trip(&Command::SendMerge {
-            request: merge.clone(),
+            request: crate::MergeRequest {
+                expected_mailbox: Some("reviewed-mailbox".into()),
+                ..merge.clone()
+            },
             receipt: Some(token.clone()),
         });
         round_trip(&Event::MergeQueued {

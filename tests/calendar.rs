@@ -5040,6 +5040,7 @@ mod meeting_submission {
             account: account.id,
             identity: Some(from.id),
             expected_sender: Some(from.address.as_str().to_owned()),
+            expected_mailbox: None,
             to: guests
                 .iter()
                 .map(|address| Correspondent {

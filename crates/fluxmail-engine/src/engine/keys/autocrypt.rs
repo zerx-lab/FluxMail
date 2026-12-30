@@ -369,6 +369,7 @@ fn setup_draft(account: AccountId, address: &str, message: &str) -> Draft {
         account,
         identity: None,
         expected_sender: None,
+        expected_mailbox: None,
         to: vec![Correspondent {
             name: None,
             address: address.to_owned(),

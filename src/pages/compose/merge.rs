@@ -353,6 +353,7 @@ impl Merge {
                 account: sender.account,
                 identity: Some(sender.identity),
                 expected_sender: Some(sender.address.to_string()),
+                expected_mailbox: None,
                 // Numbered as its rows are handed over.
                 compose: ComposeId(0),
                 rows: self.plan.get_untracked().rows.clone(),

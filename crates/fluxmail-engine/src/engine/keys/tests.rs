@@ -2530,6 +2530,7 @@ fn smime_draft(account: AccountId) -> fluxmail_proto::Draft {
         account,
         identity: None,
         expected_sender: None,
+        expected_mailbox: None,
         to: vec![person(None, "bob@example.com")],
         cc: Vec::new(),
         bcc: vec![
