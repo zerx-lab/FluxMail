@@ -202,7 +202,7 @@ fn phone_action_editor_reuses_rows_without_toggling_a_neighbor_or_losing_the_ala
     drop(app);
     let task = stored(dir.path(), id);
     expected.last_mut().unwrap().done = true;
-    expected.get_mut(48).unwrap().title = "Budget check".into();
+    expected.iter_mut().rev().nth(1).unwrap().title = "Budget check".into();
     assert_eq!(task.steps, expected);
     assert_eq!(task.remind_at, Some(1_900_000_000));
     assert_eq!(task.status, TaskStatus::Open);
