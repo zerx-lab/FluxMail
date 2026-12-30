@@ -181,22 +181,26 @@ impl Label {
         editing: bool,
     ) -> impl IntoElement {
         let label = match (field, editing) {
-            (TaskLabelField::Project, false) => "organizer.team.no_project",
-            (TaskLabelField::Person, false) => "organizer.team.no_person",
-            (TaskLabelField::Project, true) => "organizer.team.clear_project",
-            (TaskLabelField::Person, true) => "organizer.team.clear_person",
+            (TaskLabelField::Project, false) => Some("organizer.team.no_project"),
+            (TaskLabelField::Person, false) => Some("organizer.team.no_person"),
+            (TaskLabelField::Project, true) => Some("organizer.team.clear_project"),
+            (TaskLabelField::Person, true) => Some("organizer.team.clear_person"),
+            // A separate list filter already covers unassigned actions.
+            (TaskLabelField::StepOwner, _) => None,
         };
         view()
             .gap_1()
             .child(team::field(state.store, id, field, self.name, move || {
                 self.unset.get()
             }))
-            .child(ui::switch_row(
-                label,
-                None,
-                move || self.unset.get(),
-                move |value| self.unset.set(value),
-            ))
+            .child(label.map(|label| {
+                ui::switch_row(
+                    label,
+                    None,
+                    move || self.unset.get(),
+                    move |value| self.unset.set(value),
+                )
+            }))
     }
 }
 

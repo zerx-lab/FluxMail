@@ -167,7 +167,7 @@ fn phone_unassigned_actions_refresh_after_assigning_and_open_actions_stay_in_sav
     press(&mut app, HOTEL);
     press(&mut app, "id:record-actions");
     press(&mut app, "role:button[Edit action 1, Confirm rates]");
-    let owner = "id:record-action-editor >> label:Owner or contact";
+    let owner = "id:record-action-editor >> label:Action owner";
     app.wait_for(owner).unwrap();
     app.type_text(owner, "Alex").unwrap();
     press(&mut app, "role:button[Keep changes]");

@@ -36,12 +36,14 @@ pub enum TaskStatus {
     Done,
 }
 
-/// The two local, reusable fields of a task. Neither is an address book.
+/// Reusable private labels from the active version of a local follow-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskLabelField {
     Project,
     Person,
+    /// Names on individual steps, independent of the task's own person.
+    StepOwner,
 }
 
 /// One action in a local follow-up, sharing its due date and reminder.
@@ -463,6 +465,14 @@ pub enum OrganizerView {
         project: Option<String>,
         person: Option<String>,
     },
+    /// One account only. As in TeamTasks with OpenSteps, additionally
+    /// requiring an unfinished step with this exact nonempty owner label.
+    /// The optional person still matches the follow-up, not its steps.
+    StepTasks {
+        project: Option<String>,
+        person: Option<String>,
+        owner: String,
+    },
     /// An explicit selection from one account. Also includes ordinary
     /// messages with no local or server follow-up yet. An empty selection or
     /// missing account never expands to every message.
@@ -502,6 +512,16 @@ pub struct OrganizerQuery {
 }
 
 impl OrganizerQuery {
+    /// A missing owner or account must never widen a step lookup to all
+    /// open steps. Direct storage queries apply the same restriction.
+    pub fn step_owner_is_scoped(&self) -> bool {
+        let OrganizerView::StepTasks { owner, .. } = &self.view else {
+            return true;
+        };
+        let owner = owner.trim();
+        self.account.is_some() && !owner.is_empty() && MailTask::valid_label(owner)
+    }
+
     /// An incomplete project report must never become a cross-account
     /// query or include another project's private notes.
     pub fn task_week_is_scoped(&self) -> bool {
@@ -601,6 +621,41 @@ pub const RECEIPT_TERMS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_owner_lookups_have_an_explicit_view_and_require_the_owner_on_the_wire() {
+        let view = OrganizerView::StepTasks {
+            project: None,
+            person: None,
+            owner: "Lea".into(),
+        };
+        let encoded = serde_json::to_string(&view).unwrap();
+        let parse = serde_json::from_str::<OrganizerView>;
+        assert_eq!(
+            parse(r#"{"type":"step_tasks","data":{"owner":"Lea"}}"#).unwrap(),
+            view
+        );
+        assert_eq!(parse(&encoded).unwrap(), view);
+        assert!(parse(r#"{"type":"step_tasks","data":{"person":"Lea"}}"#).is_err());
+        assert!(parse(r#"{"type":"step_tasks","data":{"owner":null}}"#).is_err());
+        assert_eq!(
+            parse(r#"{"type":"team_tasks","data":{"filter":"open_steps","person":"Lea"}}"#)
+                .unwrap(),
+            OrganizerView::TeamTasks {
+                filter: TaskFilter::OpenSteps,
+                project: None,
+                person: Some("Lea".into()),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(TaskLabelField::StepOwner).unwrap(),
+            "step_owner"
+        );
+        assert_eq!(
+            serde_json::from_str::<TaskLabelField>(r#""step_owner""#).unwrap(),
+            TaskLabelField::StepOwner
+        );
+    }
 
     #[test]
     fn unfinished_step_filters_round_trip_in_personal_and_team_views() {

@@ -22,7 +22,15 @@ impl Engine {
             ));
         }
         query.text = query.text.trim().to_owned();
+        if !query.step_owner_is_scoped() {
+            return Err(Error::InvalidSearch(
+                "invalid step owner or missing account".to_owned(),
+            ));
+        }
         if let OrganizerView::TeamTasks {
+            project, person, ..
+        }
+        | OrganizerView::StepTasks {
             project, person, ..
         } = &mut query.view
         {
@@ -574,6 +582,69 @@ mod tests {
         assert!(matches!(query(" LEE "), Ok(Response::TaskLabels(labels)) if labels == ["Lee"]));
         assert!(matches!(query("Budget"), Ok(Response::TaskLabels(labels)) if labels.is_empty()));
         assert!(matches!(query("A\nB"), Err(Error::InvalidSearch(_))));
+    }
+
+    #[test]
+    fn step_owner_queries_require_an_account_and_valid_labels() {
+        use fluxmail_proto::{Query, Response, TaskStep};
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Plan", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let record = MessageRecord {
+            task: Some(MailTask {
+                person: "Chair".into(),
+                project: "Budget".into(),
+                steps: vec![TaskStep {
+                    title: "Book room".into(),
+                    person: "Lea".into(),
+                    done: false,
+                }],
+                ..MailTask::default()
+            }),
+            ..MessageRecord::default()
+        };
+        engine
+            .set_message_record(id, &MessageRecord::default(), &record)
+            .unwrap();
+        let labels = engine.query(Query::TaskLabels {
+            account,
+            field: TaskLabelField::StepOwner,
+            text: " lE ".into(),
+        });
+        assert!(matches!(labels, Ok(Response::TaskLabels(names)) if names == ["Lea"]));
+        let find = |account, owner: &str, project: &str, person: &str| {
+            engine.query(Query::Organizer(OrganizerQuery {
+                account,
+                view: OrganizerView::StepTasks {
+                    owner: owner.into(),
+                    project: Some(project.into()),
+                    person: Some(person.into()),
+                },
+                text: String::new(),
+                dated: None,
+                after: None,
+                limit: 5,
+            }))
+        };
+        let here = Some(account);
+        assert!(matches!(
+            find(here, " LEA ", " Budget ", " Chair "),
+            Ok(Response::Organizer(page)) if page.rows == 1
+        ));
+        for result in [
+            find(None, "Lea", "", ""),
+            find(here, "  ", "", ""),
+            find(here, "A\nB", "", ""),
+            find(here, &"a".repeat(121), "", ""),
+            find(here, "Lea", "A\nB", ""),
+            find(here, "Lea", "", "A\nB"),
+        ] {
+            assert!(matches!(result, Err(Error::InvalidSearch(_))));
+        }
     }
 
     #[test]

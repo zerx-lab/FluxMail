@@ -94,7 +94,7 @@ fn actions_only_persist_with_the_parent_and_all_must_finish_before_closing() {
     app.wait_for("Enter the action on one line, up to 240 characters.")
         .unwrap();
     app.type_text(TITLE, "  Confirm dates  ").unwrap();
-    app.type_text("id:record-action-editor >> label:Owner or contact", " Lee ")
+    app.type_text("id:record-action-editor >> label:Action owner", " Lee ")
         .unwrap();
     press(&mut app, KEEP);
     app.wait_for("Owner · Lee").unwrap();

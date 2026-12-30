@@ -280,7 +280,10 @@ impl Editor {
                                 let person = step.person;
                                 (!person.is_empty()).then(|| {
                                     ui::caption(move || {
-                                        nsh_core::t!("organizer.team.owner_line", person = &person)
+                                        nsh_core::t!(
+                                            "organizer.team.action_owner_line",
+                                            owner = &person
+                                        )
                                     })
                                     .into_element()
                                 })
@@ -306,7 +309,7 @@ impl Editor {
         let done = signal(old.done);
         let problem = signal(None::<Message>);
         let save = move || {
-            let person = match team::read(person) {
+            let person = match team::read_owner(person) {
                 Ok(name) => name,
                 Err(error) => {
                     problem.set(Some(error));
@@ -371,7 +374,7 @@ impl Editor {
                             .child(team::field(
                                 self.store,
                                 self.account,
-                                TaskLabelField::Person,
+                                TaskLabelField::StepOwner,
                                 person,
                                 || false,
                             ))

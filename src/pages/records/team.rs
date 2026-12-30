@@ -80,6 +80,10 @@ pub(in crate::pages) fn read(value: Signal<String>) -> Result<String, Message> {
     Ok(name)
 }
 
+pub(in crate::pages) fn read_owner(value: Signal<String>) -> Result<String, Message> {
+    read(value).map_err(|_| Message::Label("organizer.team.step_owner_invalid"))
+}
+
 pub(in crate::pages) fn field(
     store: Store,
     account: AccountId,
@@ -116,6 +120,10 @@ fn input(
     let (name, choose) = match field {
         TaskLabelField::Project => ("organizer.team.project", "organizer.team.pick_project"),
         TaskLabelField::Person => ("organizer.team.person", "organizer.team.pick_person"),
+        TaskLabelField::StepOwner => (
+            "organizer.team.step_owner",
+            "organizer.team.pick_step_owner",
+        ),
     };
     // An existing or promoted value should not hide all other choices.
     // Only text entered directly into this field narrows the menu.

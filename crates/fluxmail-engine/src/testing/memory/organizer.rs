@@ -112,7 +112,7 @@ fn safe_to_clean(data: &StorageData, stored: &StoredMessage) -> bool {
             .any(|k| k.eq_ignore_ascii_case("important") || k.eq_ignore_ascii_case("$important"))
 }
 
-fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
+fn rank(row: &OrganizerItem, view: &OrganizerView) -> Option<i64> {
     let m = &row.message;
     let task = row.record.task.as_ref();
     let reminder = row.reminder.as_ref();
@@ -143,6 +143,19 @@ fn rank(row: &OrganizerItem, filter: TaskFilter) -> Option<i64> {
         });
     let active = matches!(status, Some(TaskStatus::Open | TaskStatus::Waiting));
     let order = |at: Option<i64>| at.map_or(-i64::MAX, i64::saturating_neg);
+    let filter = match view {
+        OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => *filter,
+        OrganizerView::StepTasks { owner, .. } => {
+            let owner = owner.trim();
+            return (active
+                && task?
+                    .steps
+                    .iter()
+                    .any(|step| !step.done && step.person.eq_ignore_ascii_case(owner)))
+            .then(|| order(due));
+        }
+        _ => return None,
+    };
     match filter {
         TaskFilter::Active => active.then(|| order(due)),
         TaskFilter::OpenSteps => (active && task?.has_open_steps()).then(|| order(due)),
@@ -196,15 +209,20 @@ pub(super) fn task_labels(
         let Some(task) = &row.record.task else {
             continue;
         };
-        let label = match field {
-            TaskLabelField::Project => &task.project,
-            TaskLabelField::Person => &task.person,
-        };
-        if !label.is_empty() && label.to_ascii_lowercase().contains(&text) {
-            recent.push((row.summary.date, row.summary.id, label));
+        let mut add = |label| recent.push((row.summary.date, row.summary.id, label));
+        match field {
+            TaskLabelField::Project => add(&task.project),
+            TaskLabelField::Person => add(&task.person),
+            TaskLabelField::StepOwner => {
+                for step in &task.steps {
+                    add(&step.person);
+                }
+            }
         }
     }
-    recent.sort_unstable_by_key(|(date, id, _)| std::cmp::Reverse((*date, *id)));
+    recent.retain(|(_, _, label)| !label.is_empty() && label.to_ascii_lowercase().contains(&text));
+    // Preserve the order of the steps within one message.
+    recent.sort_by_key(|(date, id, _)| std::cmp::Reverse((*date, *id)));
     let mut seen = std::collections::HashSet::new();
     recent
         .into_iter()
@@ -215,7 +233,7 @@ pub(super) fn task_labels(
 }
 
 pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPage {
-    if !request.task_week_is_scoped() {
+    if !request.task_week_is_scoped() || !request.step_owner_is_scoped() {
         return OrganizerPage::default();
     }
     let selected = if let OrganizerView::SelectedTasks(ids) = &request.view {
@@ -299,6 +317,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             || match &request.view {
                 OrganizerView::Tasks(_)
                 | OrganizerView::TeamTasks { .. }
+                | OrganizerView::StepTasks { .. }
                 | OrganizerView::SelectedTasks(_) => stored.record.task.as_ref().is_some_and(|t| {
                     contains(&t.note)
                         || contains(&t.project)
@@ -428,8 +447,13 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 m.date
             }
             OrganizerView::SelectedTasks(_) => m.date,
-            OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => {
+            OrganizerView::Tasks(_)
+            | OrganizerView::TeamTasks { .. }
+            | OrganizerView::StepTasks { .. } => {
                 if let OrganizerView::TeamTasks {
+                    project, person, ..
+                }
+                | OrganizerView::StepTasks {
                     project, person, ..
                 } = &request.view
                 {
@@ -446,7 +470,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                         continue;
                     }
                 }
-                let Some(key) = rank(&row, *filter) else {
+                let Some(key) = rank(&row, &request.view) else {
                     continue;
                 };
                 key

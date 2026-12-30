@@ -25,25 +25,32 @@ pub(crate) fn task_labels(
     field: TaskLabelField,
     text: &str,
 ) -> Result<Vec<String>, StorageError> {
-    let field = match field {
-        TaskLabelField::Project => "project",
-        TaskLabelField::Person => "person",
+    let (label, ordinal, steps) = match field {
+        TaskLabelField::Project => ("json_extract(r.record,'$.task.project')", "0", ""),
+        TaskLabelField::Person => ("json_extract(r.record,'$.task.person')", "0", ""),
+        TaskLabelField::StepOwner => (
+            "json_extract(action.value,'$.person')",
+            "action.key",
+            "JOIN json_each(r.record,'$.task.steps') AS action
+             ON json_type(action.value,'$.person') = 'text'",
+        ),
     };
     // Read only the active value. Prefer the spelling on the newest mail,
     // and narrow before limiting, including for literal '%' and '_'.
     let sql = format!(
         "WITH labels AS (
-            SELECT json_extract(r.record,'$.task.{field}') AS label, m.date, m.id
+            SELECT {label} AS label, m.date, m.id, {ordinal} AS ordinal
             FROM message_records r JOIN messages m ON m.id = r.message_id
             JOIN mailboxes b ON b.id = m.mailbox_id
+            {steps}
             WHERE b.account_id = ? AND m.draft = 0
               AND b.role NOT IN ('junk','trash','drafts')
         ), matching AS (
-            SELECT label, date, id,
-                   row_number() OVER (PARTITION BY lower(label) ORDER BY date DESC, id DESC) AS position
+            SELECT label, date, id, ordinal,
+                   row_number() OVER (PARTITION BY lower(label) ORDER BY date DESC, id DESC, ordinal) AS position
             FROM labels WHERE label <> '' AND instr(lower(label), ?) > 0
         )
-        SELECT label FROM matching WHERE position = 1 ORDER BY date DESC, id DESC LIMIT 20"
+        SELECT label FROM matching WHERE position = 1 ORDER BY date DESC, id DESC, ordinal LIMIT 20"
     );
     query(
         db,
@@ -496,23 +503,30 @@ fn matching_file(alias: &str) -> String {
     )
 }
 
+/// Keep both predicates on the same step. A finished action must never
+/// qualify another action with a different owner.
+fn open_step(owner: Option<&str>, values: &mut Vec<Value>) -> String {
+    let condition = match owner {
+        None => "",
+        Some("") => " AND coalesce(json_extract(action.value,'$.person'),'') = ''",
+        Some(person) => {
+            values.push(person.trim().to_ascii_lowercase().into());
+            " AND json_type(action.value,'$.person') = 'text'
+              AND lower(json_extract(action.value,'$.person')) = ?"
+        }
+    };
+    format!(
+        "json_extract(r.record,'$.task.status') IN ('open','waiting')
+         AND EXISTS (SELECT 1 FROM json_each(r.record,'$.task.steps') AS action
+            WHERE coalesce(json_extract(action.value,'$.done'),0) = 0{condition})"
+    )
+}
+
 fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
     match filter {
         TaskFilter::Active => format!("{TASK} IN ('open','waiting')"),
-        TaskFilter::OpenSteps | TaskFilter::UnassignedSteps => {
-            // Apply both conditions to one step. An unassigned completed
-            // action must not qualify another action that has an owner.
-            let owner = if filter == TaskFilter::UnassignedSteps {
-                " AND coalesce(json_extract(action.value,'$.person'),'') = ''"
-            } else {
-                ""
-            };
-            format!(
-                "json_extract(r.record,'$.task.status') IN ('open','waiting')
-                 AND EXISTS (SELECT 1 FROM json_each(r.record,'$.task.steps') AS action
-                    WHERE coalesce(json_extract(action.value,'$.done'),0) = 0{owner})"
-            )
-        }
+        TaskFilter::OpenSteps => open_step(None, values),
+        TaskFilter::UnassignedSteps => open_step(Some(""), values),
         TaskFilter::DueBy(at) => {
             values.push(at.into());
             format!("{TASK} IN ('open','waiting') AND {DUE} <= ?")
@@ -801,6 +815,7 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
         let record = match &request.view {
             OrganizerView::Tasks(_)
             | OrganizerView::TeamTasks { .. }
+            | OrganizerView::StepTasks { .. }
             | OrganizerView::SelectedTasks(_) => {
                 " OR instr(lower(json_extract(r.record, '$.task.note')),needle)
                   OR instr(lower(json_extract(r.record, '$.task.project')),needle)
@@ -854,7 +869,12 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
                 ]);
             }
         }
-        OrganizerView::Tasks(filter) => tests.push(task_filter(*filter, &mut values)),
+        OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => {
+            tests.push(task_filter(*filter, &mut values));
+        }
+        OrganizerView::StepTasks { owner, .. } => {
+            tests.push(open_step(Some(owner), &mut values));
+        }
         OrganizerView::SelectedTasks(ids) => {
             if request.account.is_none()
                 || ids.is_empty()
@@ -866,26 +886,6 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
                 values.extend(ids.iter().map(|id| Value::from(id.get())));
             }
         }
-        OrganizerView::TeamTasks {
-            filter,
-            project,
-            person,
-        } => {
-            if request.account.is_none() {
-                tests.push("0".to_owned());
-            }
-            tests.push(task_filter(*filter, &mut values));
-            for (field, label) in [("project", project), ("person", person)] {
-                if let Some(label) = label {
-                    // Only the active version contributes to this account's
-                    // totals. An unset label includes old and implicit tasks.
-                    tests.push(format!(
-                        "lower(coalesce(json_extract(r.record, '$.task.{field}'),'')) = ?"
-                    ));
-                    values.push(label.trim().to_ascii_lowercase().into());
-                }
-            }
-        }
         OrganizerView::Cleanup(filter) => {
             tests.push(preferred);
             tests.push(cleanup_filter(*filter, &mut values));
@@ -894,13 +894,36 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             tests.push(expense_filter(*filter, request, &mut values));
         }
     }
+    if let OrganizerView::TeamTasks {
+        project, person, ..
+    }
+    | OrganizerView::StepTasks {
+        project, person, ..
+    } = &request.view
+    {
+        if request.account.is_none() {
+            tests.push("0".to_owned());
+        }
+        for (field, label) in [("project", project), ("person", person)] {
+            if let Some(label) = label {
+                // Only the active version contributes to this account's
+                // totals. An unset label includes old and implicit tasks.
+                tests.push(format!(
+                    "lower(coalesce(json_extract(r.record, '$.task.{field}'),'')) = ?"
+                ));
+                values.push(label.trim().to_ascii_lowercase().into());
+            }
+        }
+    }
     (tests.join(" AND "), values)
 }
 
 fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
     let (conditions, mut values) = criteria(request);
+    let due = || format!("coalesce(-({DUE}),-9223372036854775807)");
     let sort = match request.view {
         OrganizerView::Cleanup(_) => "m.size".to_owned(),
+        OrganizerView::StepTasks { .. } => due(),
         OrganizerView::Tasks(filter) | OrganizerView::TeamTasks { filter, .. } => match filter {
             TaskFilter::Deferred => "coalesce(-m.snoozed_until,-9223372036854775807)".to_owned(),
             TaskFilter::Active
@@ -909,9 +932,7 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
             | TaskFilter::DueBy(_)
             | TaskFilter::DueWithin { .. }
             | TaskFilter::DueAfter(_)
-            | TaskFilter::Waiting => {
-                format!("coalesce(-({DUE}),-9223372036854775807)")
-            }
+            | TaskFilter::Waiting => due(),
             TaskFilter::Starred
             | TaskFilter::Undated
             | TaskFilter::Done
@@ -958,7 +979,7 @@ pub(crate) fn page(
     db: &impl ConnectionTrait,
     request: &OrganizerQuery,
 ) -> Result<OrganizerPage, StorageError> {
-    if !request.task_week_is_scoped() {
+    if !request.task_week_is_scoped() || !request.step_owner_is_scoped() {
         return Ok(OrganizerPage::default());
     }
     let (ranked, mut values) = ranked(request);

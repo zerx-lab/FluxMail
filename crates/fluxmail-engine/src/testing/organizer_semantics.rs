@@ -671,6 +671,231 @@ fn organizer_step_filters_apply_team_labels_and_search_before_counting_and_pagin
 }
 
 #[test]
+fn organizer_step_owner_matches_the_same_unfinished_action_before_counting_and_paging() {
+    use fluxmail_proto::TaskStep;
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let another = db
+        .insert_account(&NewAccount {
+            display_name: "Other".into(),
+            address: EmailAddress::parse("other@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let other = folder(&mut db, another, MailboxRole::Inbox);
+    let title = "核验";
+    let owner = "O'Lea_%";
+    let action = |person: &str, done| TaskStep {
+        title: title.into(),
+        person: person.into(),
+        done,
+    };
+    let work = |steps| MailTask {
+        project: "Launch".into(),
+        person: "Chair".into(),
+        steps,
+        ..task(TaskStatus::Open)
+    };
+    let owned = || work(vec![action(owner, false)]);
+    let mut save = |folder, uid, primary| {
+        let id = insert(&mut db, folder, mail(uid, "Review", &[]));
+        let record = MessageRecord {
+            task: Some(primary),
+            other_tasks: vec![owned()],
+            ..Default::default()
+        };
+        db.set_message_record(id, &record).unwrap();
+        id
+    };
+    let first = save(inbox, 1, owned());
+    let second = save(
+        inbox,
+        2,
+        work(vec![action("o'LEA_%", false), action(owner, false)]),
+    );
+    let urgent = save(
+        inbox,
+        3,
+        MailTask {
+            status: TaskStatus::Waiting,
+            due: Some(1000),
+            ..owned()
+        },
+    );
+    let last = save(
+        inbox,
+        4,
+        MailTask {
+            due: None,
+            ..owned()
+        },
+    );
+    save(
+        inbox,
+        5,
+        work(vec![action(owner, true), action("Other", false)]),
+    );
+    save(
+        inbox,
+        6,
+        MailTask {
+            status: TaskStatus::Done,
+            ..owned()
+        },
+    );
+    save(inbox, 7, work(vec![action("O'Lea_Extra", false)]));
+    save(
+        inbox,
+        8,
+        MailTask {
+            project: "Different".into(),
+            ..owned()
+        },
+    );
+    save(
+        inbox,
+        9,
+        MailTask {
+            person: "Alternate".into(),
+            ..owned()
+        },
+    );
+    save(
+        inbox,
+        10,
+        MailTask {
+            steps: vec![TaskStep {
+                title: "Publish".into(),
+                ..action(owner, false)
+            }],
+            ..owned()
+        },
+    );
+    save(inbox, 11, work(vec![action("", false)]));
+    save(
+        inbox,
+        12,
+        MailTask {
+            person: owner.into(),
+            note: owner.into(),
+            steps: vec![TaskStep {
+                title: owner.into(),
+                ..action("", false)
+            }],
+            ..owned()
+        },
+    );
+    save(other, 1, owned());
+    let view = |owner: &str| OrganizerView::StepTasks {
+        project: Some(" launch ".into()),
+        person: Some(" CHAIR ".into()),
+        owner: owner.into(),
+    };
+    let mut request = query(view(" o'LeA_% "));
+    request.text = title.into();
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+    request.account = Some(who);
+    check_step_pages(&db, request.clone(), &[urgent, second, first, last]);
+    request.text.clear();
+    for invalid in [
+        "",
+        " ",
+        "Chi",
+        "Chair",
+        "person",
+        "核验",
+        "O'Lea",
+        "' OR 1=1 --",
+        "A\nB",
+    ] {
+        request.view = view(invalid);
+        assert_eq!(db.organizer(&request).unwrap().rows, 0, "{invalid:?}");
+    }
+    // A task label, note, title or inactive version must never impersonate
+    // the owner of an open action, even without project or person filters.
+    request.view = OrganizerView::StepTasks {
+        project: None,
+        person: None,
+        owner: owner.into(),
+    };
+    assert_eq!(db.organizer(&request).unwrap().rows, 7);
+}
+
+#[test]
+fn organizer_step_owner_suggestions_keep_current_labels_in_mail_and_action_order() {
+    use fluxmail_proto::{TaskLabelField::StepOwner, TaskStep};
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let another = db
+        .insert_account(&NewAccount {
+            display_name: "Other".into(),
+            address: EmailAddress::parse("other@example.org").unwrap(),
+        })
+        .unwrap()
+        .id;
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let other = folder(&mut db, another, MailboxRole::Inbox);
+    let trash = folder(&mut db, who, MailboxRole::Trash);
+    let drafts = folder(&mut db, who, MailboxRole::Drafts);
+    let step = |person: &str| TaskStep {
+        title: "Minutes".into(),
+        person: person.into(),
+        done: true,
+    };
+    let mut save = |folder, uid, date, owners: &[&str]| {
+        let mut letter = mail(uid, "Review", &[]);
+        letter.date = date;
+        let id = insert(&mut db, folder, letter);
+        db.set_message_record(
+            id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    person: "Chair".into(),
+                    steps: owners.iter().map(|owner| step(owner)).collect(),
+                    ..task(TaskStatus::Done)
+                }),
+                other_tasks: vec![MailTask {
+                    steps: vec![step("Historical")],
+                    ..task(TaskStatus::Waiting)
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    save(inbox, 1, 400, &["Lea", "Amy", "AMY", "", "Bo"]);
+    save(inbox, 2, 400, &["Pat"]);
+    save(inbox, 3, 300, &["LEA", "Older_%"]);
+    save(other, 1, 500, &["Another"]);
+    save(trash, 1, 600, &["Trashed"]);
+    save(drafts, 1, 700, &["Draft"]);
+    for uid in 4..=27 {
+        save(inbox, uid, 300 + i64::from(uid), &[&format!("New {uid}")]);
+    }
+    let labels = db.task_labels(who, StepOwner, "").unwrap();
+    let expected = ["Pat", "Lea", "Amy", "Bo"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((12..=27).rev().map(|uid| format!("New {uid}")))
+        .collect::<Vec<_>>();
+    assert_eq!(labels, expected);
+    assert_eq!(db.task_labels(who, StepOwner, " % ").unwrap(), ["Older_%"]);
+    assert_eq!(db.task_labels(who, StepOwner, " lEA ").unwrap(), ["Lea"]);
+    assert_eq!(db.task_labels(another, StepOwner, "").unwrap(), ["Another"]);
+    for ignored in [
+        "Chair",
+        "Historical",
+        "Minutes",
+        "Another",
+        "Trashed",
+        "Draft",
+    ] {
+        assert!(db.task_labels(who, StepOwner, ignored).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn project_week_counts_each_message_once_before_paging_and_never_guesses_completion_time() {
     use fluxmail_proto::OrganizerPage;
 
