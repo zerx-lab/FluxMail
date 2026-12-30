@@ -11,6 +11,7 @@ use super::{Message, Picker, Store, Variant, check, state_counts, tr, ui};
 #[derive(Clone, PartialEq)]
 struct Batch {
     account: AccountId,
+    epoch: u64,
     address: String,
     parts: Rc<Vec<RecordArchive>>,
     index: usize,
@@ -28,8 +29,10 @@ impl Copies {
         let active = signal(None::<Batch>);
         effect(move || {
             let stale = active.with(|v| {
-                v.as_ref()
-                    .is_some_and(|b| store.folder_account_address(b.account) != b.address)
+                v.as_ref().is_some_and(|b| {
+                    store.sender_epoch(b.account) != b.epoch
+                        || store.folder_account_address(b.account) != b.address
+                })
             });
             if stale {
                 active.set(None);
@@ -38,9 +41,14 @@ impl Copies {
         Self { store, active }
     }
 
-    pub(super) async fn choose(self, account: AccountId, address: String) -> Result<(), Message> {
+    pub(super) async fn choose(
+        self,
+        account: AccountId,
+        epoch: u64,
+        address: String,
+    ) -> Result<(), Message> {
         self.active.try_set(None);
-        let parts = self.store.record_parts(account).await?;
+        let parts = self.store.record_parts(account, epoch).await?;
         check(parts.first().ok_or(Message::MailOperation)?)?;
         if self.active.try_get().is_none() {
             return Ok(());
@@ -50,6 +58,7 @@ impl Copies {
         }
         let batch = Batch {
             account,
+            epoch,
             address,
             parts: Rc::new(parts),
             index: 0,
@@ -87,11 +96,19 @@ impl Copies {
                 count = part.skipped
             ));
         }
+        if part.parked > 0 {
+            lines.push(nsh_core::t!("data.records.parked", count = part.parked));
+        }
         lines.push(nsh_core::t!("data.records.copy.warning"));
         if !ui::confirm_text(title, lines.join("\n"), "data.records.copy.confirm").await? {
             return Ok(());
         }
-        if self.store.record_parts(batch.account).await?.as_slice() != batch.parts.as_slice()
+        if self
+            .store
+            .record_parts(batch.account, batch.epoch)
+            .await?
+            .as_slice()
+            != batch.parts.as_slice()
             || self.store.folder_account_address(batch.account) != batch.address
         {
             self.active.try_set(None);

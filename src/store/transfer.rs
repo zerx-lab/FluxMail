@@ -544,12 +544,42 @@ impl Store {
         });
     }
 
+    fn check_record_source(
+        self,
+        account: AccountId,
+        epoch: u64,
+        archive: &RecordArchive,
+    ) -> Result<(), Message> {
+        let current = self.sender_epoch(account) == epoch
+            && self.accounts.with_untracked(|accounts| {
+                accounts.iter().any(|a| {
+                    a.id == account
+                        && archive
+                            .mailbox
+                            .as_ref()
+                            .is_none_or(|mailbox| *mailbox == a.mailbox_fingerprint())
+                })
+            });
+        if !current {
+            return Err(Message::Label("data.records.source_changed"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn record_parts(
         self,
         account: AccountId,
+        epoch: u64,
     ) -> Result<Vec<RecordArchive>, Message> {
         match self.query_raw(Query::RecordArchiveParts(account)).await {
-            Ok(Response::RecordArchiveParts(parts)) if !parts.is_empty() => Ok(parts),
+            Ok(Response::RecordArchiveParts(parts)) if !parts.is_empty() => {
+                let first = parts.first().ok_or(Message::MailOperation)?;
+                self.check_record_source(account, epoch, first)?;
+                if parts.iter().any(|part| part.mailbox != first.mailbox) {
+                    return Err(Message::Label("data.records.source_changed"));
+                }
+                Ok(parts)
+            }
             Ok(_) => Err(Message::MailOperation),
             Err(error) if error.kind == FailureKind::InvalidInput => {
                 Err(Message::Label("data.records.copy.limit"))
@@ -558,9 +588,16 @@ impl Store {
         }
     }
 
-    pub(crate) async fn record_archive(self, account: AccountId) -> Result<RecordArchive, Message> {
+    pub(crate) async fn record_archive(
+        self,
+        account: AccountId,
+        epoch: u64,
+    ) -> Result<RecordArchive, Message> {
         match self.query_raw(Query::RecordArchive(account)).await {
-            Ok(Response::RecordArchive(archive)) => Ok(archive),
+            Ok(Response::RecordArchive(archive)) => {
+                self.check_record_source(account, epoch, &archive)?;
+                Ok(archive)
+            }
             Ok(_) => Err(Message::MailOperation),
             Err(error) if error.kind == FailureKind::InvalidInput => {
                 Err(Message::Label("data.records.limit"))
@@ -575,9 +612,10 @@ impl Store {
     pub(crate) async fn verify_record_archive(
         self,
         account: AccountId,
+        epoch: u64,
         reviewed: &RecordArchive,
     ) -> Result<(), Message> {
-        if &self.record_archive(account).await? != reviewed {
+        if &self.record_archive(account, epoch).await? != reviewed {
             return Err(Message::Label("data.records.state.export_changed"));
         }
         Ok(())
@@ -586,6 +624,7 @@ impl Store {
     pub(crate) fn save_record_archive(
         self,
         account: AccountId,
+        epoch: u64,
         path: PathBuf,
         archive: RecordArchive,
     ) {
@@ -593,7 +632,7 @@ impl Store {
             TransferJob::Records,
             SharedString::default(),
             move |_| async move {
-                self.verify_record_archive(account, &archive).await?;
+                self.verify_record_archive(account, epoch, &archive).await?;
                 let target = path.clone();
                 disk(move || files::write_private(&target, &archive.data)).await?;
                 Ok(Some(TransferOutcome::RecordsSaved {

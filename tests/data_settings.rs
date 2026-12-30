@@ -1709,6 +1709,106 @@ fn seed_record(dir: &Path, source: bool) -> fluxmail_proto::MessageId {
     id
 }
 
+fn seed_parked_record(dir: &Path, include_local: bool) {
+    let local = seed_record(dir, true);
+    let mut db = storage(dir);
+    let account = db.message_location(local).unwrap().unwrap().account;
+    let inbox = db
+        .mailboxes(Some(account))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.mailbox.role == MailboxRole::Inbox)
+        .unwrap()
+        .mailbox
+        .id;
+    db.set_opened_mailbox(account, "previous-team").unwrap();
+    let id = db
+        .insert_messages(inbox, vec![message("Do not disclose", true)])
+        .unwrap()
+        .added
+        .first()
+        .unwrap()
+        .id;
+    let mut record = db.message_record(local).unwrap().unwrap();
+    record.task.as_mut().unwrap().note = "PRIVATE TEAM MINUTES".to_owned();
+    record.expense.as_mut().unwrap().number = "PRIVATE-EXPENSE".to_owned();
+    db.set_message_record(id, &record).unwrap();
+    if !include_local {
+        db.set_message_record(local, &Default::default()).unwrap();
+    }
+    let settings = db.account(account).unwrap().unwrap().settings.unwrap();
+    db.switch_mailbox(account, &settings, &[]).unwrap().unwrap();
+    db.set_opened_mailbox(account, "current-team").unwrap();
+    assert_eq!(db.parked_record_count(account).unwrap(), 1);
+}
+
+#[test]
+fn parked_records_are_counted_once_and_kept_out_of_the_file_and_clipboard() {
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        seed_parked_record(dir.path(), true);
+        let path = dir.path().join("checked.json");
+        let mut app = if phone {
+            open_phone(dir.path()).0
+        } else {
+            open(dir.path())
+        };
+        let action = if phone { COPY_RECORDS } else { SAVE_RECORDS };
+        app.wait_for(action).unwrap();
+        if phone {
+            app.scroll(action, px(5000.0)).unwrap();
+        } else {
+            app.on_save_dialog(Some(path.clone())).unwrap();
+        }
+        app.answer_dialogs_myself();
+        app.press(action).unwrap();
+        app.press("role:menuitem[ada@example.org]").unwrap();
+        app.wait_until("review parked count", TIMEOUT, |screen| {
+            !screen.dialogs().is_empty()
+        })
+        .unwrap();
+        let prompt = app.pending_dialog().unwrap();
+        let detail = prompt.message.as_deref().unwrap();
+        assert!(detail.contains("Waiting for original mail · 1"), "{detail}");
+        assert!(detail.contains("actions") && !detail.contains("PRIVATE"));
+        let answer = if phone {
+            "Copy records"
+        } else {
+            "Choose location"
+        };
+        app.answer_dialog(DialogAnswer::Press(answer.to_owned()))
+            .unwrap();
+        let json = if phone {
+            app.wait_until("copy active record", TIMEOUT, |screen| {
+                screen.clipboard().is_some_and(|s| s.contains("INV-123"))
+            })
+            .unwrap();
+            app.screen().clipboard().unwrap().to_owned()
+        } else {
+            wait_for(&mut app, "Records exported · Messages included 1");
+            fs::read_to_string(&path).unwrap()
+        };
+        assert!(json.contains("In transit"));
+        for excluded in ["PRIVATE", "previous-team", "current-team", "parked"] {
+            assert!(!json.contains(excluded));
+        }
+    }
+}
+
+#[test]
+fn an_all_parked_record_export_does_not_say_the_account_has_no_records() {
+    let dir = tempdir().unwrap();
+    seed_parked_record(dir.path(), false);
+    let mut app = open(dir.path());
+    app.wait_for(SAVE_RECORDS).unwrap();
+    app.press(SAVE_RECORDS).unwrap();
+    app.press("role:menuitem[ada@example.org]").unwrap();
+    app.wait_for("text:/Other records are waiting for their original mail/")
+        .unwrap();
+    assert!(app.screen().file_requests().is_empty());
+    assert!(app.screen().dialogs().is_empty());
+}
+
 #[test]
 fn private_records_move_to_another_device_only_after_preview_and_do_not_overwrite() {
     let source = tempdir().unwrap();

@@ -44,6 +44,7 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                         let trigger = ui::menu_button(ButtonSize::Md, tr(key), tr(key));
                         Some(ui::menu(trigger, true).children(accounts.into_iter().map(
                             move |account| {
+                                let epoch = store.sender_epoch(account.id);
                                 let address = account.address.to_string();
                                 let label = address.clone();
                                 ui::menu_item(
@@ -51,9 +52,18 @@ pub(super) fn section(store: Store) -> impl IntoElement {
                                     move || label.clone(),
                                     move || {
                                         if file {
-                                            picker.run(save(store, account.id, address.clone()));
+                                            picker.run(save(
+                                                store,
+                                                account.id,
+                                                epoch,
+                                                address.clone(),
+                                            ));
                                         } else {
-                                            picker.run(copies.choose(account.id, address.clone()));
+                                            picker.run(copies.choose(
+                                                account.id,
+                                                epoch,
+                                                address.clone(),
+                                            ));
                                         }
                                     },
                                 )
@@ -79,7 +89,9 @@ pub(super) fn section(store: Store) -> impl IntoElement {
 
 fn check(archive: &RecordArchive) -> Result<(), Message> {
     if archive.written == 0 {
-        return Err(Message::Label(if archive.skipped == 0 {
+        return Err(Message::Label(if archive.parked > 0 {
+            "data.records.parked_only"
+        } else if archive.skipped == 0 {
             "data.records.empty"
         } else {
             "data.records.unlinked"
@@ -88,8 +100,13 @@ fn check(archive: &RecordArchive) -> Result<(), Message> {
     Ok(())
 }
 
-async fn save(store: Store, account: AccountId, address: String) -> Result<(), Message> {
-    let archive = store.record_archive(account).await?;
+async fn save(
+    store: Store,
+    account: AccountId,
+    epoch: u64,
+    address: String,
+) -> Result<(), Message> {
+    let archive = store.record_archive(account, epoch).await?;
     check(&archive)?;
     if !ui::confirm_text(
         nsh_core::t!("data.records.export_title", address = address),
@@ -109,7 +126,7 @@ async fn save(store: Store, account: AccountId, address: String) -> Result<(), M
         .await
         .map_err(Message::Unavailable)?;
     if let Some(path) = path {
-        store.save_record_archive(account, path, archive);
+        store.save_record_archive(account, epoch, path, archive);
     }
     Ok(())
 }
@@ -124,15 +141,19 @@ pub(super) fn state_counts(counts: RecordStateCounts) -> String {
 }
 
 fn export_text(archive: &RecordArchive) -> String {
-    let detail = nsh_core::t!(
+    let mut lines = Vec::new();
+    if archive.states != RecordStateCounts::default() {
+        lines.push(state_counts(archive.states));
+    }
+    if archive.parked > 0 {
+        lines.push(nsh_core::t!("data.records.parked", count = archive.parked));
+    }
+    lines.push(nsh_core::t!(
         "data.records.export_detail",
         written = archive.written,
         skipped = archive.skipped
-    );
-    if archive.states == RecordStateCounts::default() {
-        return detail;
-    }
-    format!("{}\n{detail}", state_counts(archive.states))
+    ));
+    lines.join("\n")
 }
 
 fn preview_text(plan: &RecordImport) -> String {
