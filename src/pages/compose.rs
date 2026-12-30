@@ -1009,8 +1009,10 @@ async fn prepare_request(
         ComposeRequest::ReplyAll(message, body) => (message, QuoteKind::ReplyAll, body),
         ComposeRequest::Forward(message) => (message, QuoteKind::ForwardInline, None),
     };
+    let current = store.draft_read();
     let request = quote_request(store, message, kind, compose).await?;
     let quote = store.quoted_draft(request).await?;
+    current(&quote)?;
     let (quote, senders) = if Store::quote_needs_sender(&quote) {
         // Keep the original account first in the menu, without picking it.
         let mut senders = store.compose_senders().await?;
@@ -1022,6 +1024,7 @@ async fn prepare_request(
         put_sender_first(&mut senders, sender);
         (quote, senders)
     };
+    current(&quote)?;
     Ok(Prepared {
         senders,
         quote: Some(Rc::new(quote)),
@@ -1894,9 +1897,13 @@ fn compose_editor_body(
                 stop(Issue::SchedulePast);
                 return;
             }
+            if !store.sender_current(&sender) {
+                stop(Issue::MailboxChanged);
+                return;
+            }
             // One still being saved would arrive after the message is gone.
             wait_for(Wait::Draft);
-            if store.withdraw_draft_saves(compose).await {
+            if store.withdraw_draft_saves(compose, &sender).await {
                 if let Some(cache) = cache {
                     cache.mark_dirty(compose.0);
                 }
@@ -2494,9 +2501,12 @@ fn compose_editor_body(
             };
             let signature = next.identity;
             let result = async {
+                let check_source = store.draft_read();
                 let mut request = quote_request(store, message, kind, compose).await?;
                 request.signature_identity = Some(signature);
-                store.quoted_draft(request).await
+                let draft = store.quoted_draft(request).await?;
+                check_source(&draft)?;
+                Ok::<_, Message>(draft)
             }
             .await;
             if !current() {

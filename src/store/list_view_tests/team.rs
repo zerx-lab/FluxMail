@@ -1,6 +1,7 @@
 //! A JMAP mailbox switch updates only the UI store. Keep the original
 //! SQLite row deliberately unchanged, so its CAS alone cannot reject edits.
 
+pub(super) mod reading;
 mod sender;
 
 use std::sync::atomic::AtomicBool;
@@ -43,6 +44,7 @@ fn mailbox(delegation: &str, name: &str) -> Account {
 }
 
 pub(super) fn fixture(store: Store) {
+    reading::fixture(store);
     on_host_event("check-sender", move |_| {
         store.run_operation(async move {
             check_sender(store).await;

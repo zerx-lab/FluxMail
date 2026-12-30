@@ -39,7 +39,11 @@ pub(crate) fn edit_draft(store: Store, nav: Nav, id: MessageId) {
 /// ID it owns, so remounting must not adopt the original ID again.
 fn open_edited(store: Store, nav: Nav, edited: Rc<EditedDraft>) {
     let compose = next_compose_id();
-    store.adopt_draft(compose, edited.replaces);
+    // Once TakeBackOutgoing succeeded, this editor can be the only copy.
+    // Keep all of its contents, but never replace a different mailbox's draft.
+    if store.sender_epoch(edited.draft.account) == edited.mailbox {
+        store.adopt_draft(compose, edited.replaces);
+    }
     nav.open_compose_as(compose, ComposeRequest::Edit(edited));
 }
 
@@ -77,6 +81,7 @@ async fn taken_apart(
     source: DraftSource,
     unsaved: bool,
 ) -> Result<Rc<EditedDraft>, Message> {
+    let current = store.draft_read();
     let EditableDraft {
         mut draft,
         text,
@@ -84,6 +89,7 @@ async fn taken_apart(
         replaces,
         unsigned,
     } = store.editable_draft(source).await?;
+    current(&draft)?;
     if html
         .as_deref()
         .is_some_and(|html| !RichDocSession::holds(html))
@@ -91,6 +97,7 @@ async fn taken_apart(
         return Err(Message::Label("compose.edit.format"));
     }
     let senders = store.compose_senders().await?;
+    current(&draft)?;
     let Some(sender) = senders
         .iter()
         .find(|sender| sender.account == draft.account && Some(sender.identity) == draft.identity)
@@ -190,7 +197,9 @@ pub(super) fn offer_undo(store: Store, nav: Nav, cache: ComposeTabCache, session
                     }
                 }
                 let next = next_compose_id();
-                store.pass_draft_on(sent, next);
+                if store.sender_current(&snapshot.sender) {
+                    store.pass_draft_on(sent, next);
+                }
                 snapshot.dirty.set(true);
                 batch(|| {
                     nav.open_compose_as(next, request);

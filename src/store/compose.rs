@@ -185,16 +185,45 @@ impl Store {
         draft.identity.is_none() && draft.expected_sender.is_some()
     }
 
+    /// The account owning a message is only known after reading it. Keep
+    /// the sparse set of changed generations for this read, not the whole
+    /// account list. Even an A → B → A switch invalidates an earlier read.
+    pub(crate) fn draft_read(self) -> impl Fn(&Draft) -> Result<(), Message> {
+        let epochs = self.sender_epochs.get_untracked();
+        move |draft| {
+            let epoch = epochs.get(&draft.account).copied().unwrap_or_default();
+            if self.sender_epoch(draft.account) != epoch
+                || draft.expected_mailbox.as_ref().is_some_and(|expected| {
+                    !self.accounts.with_untracked(|accounts| {
+                        accounts.iter().any(|account| {
+                            account.id == draft.account
+                                && account.mailbox_fingerprint() == *expected
+                        })
+                    })
+                })
+            {
+                return Err(Message::Label("compose.mailbox.source_changed"));
+            }
+            Ok(())
+        }
+    }
+
     /// Quick replies have no sender or recipient picker.
     pub(crate) async fn prepare_quote(
         self,
         request: QuoteRequest,
     ) -> Result<(Draft, ComposeSender), Message> {
+        let current = self.draft_read();
         let draft = self.quoted_draft(request).await?;
+        current(&draft)?;
         if Self::quote_needs_sender(&draft) {
             return Err(Message::Label("compose.quote.open_editor"));
         }
-        self.resolve_quote(draft).await
+        let (mut draft, sender) = self.resolve_quote(draft).await?;
+        current(&draft)?;
+        // A quick reply can go directly to SendWithUndo.
+        draft.expected_mailbox = Some(self.sender_fingerprint(&sender)?);
+        Ok((draft, sender))
     }
 
     /// Resolves the exact sender, which may be an alias.
@@ -495,16 +524,27 @@ impl Store {
     /// Takes back the draft saves of `compose` that have not reached the
     /// mailbox, and waits for one already on its way. Returns whether any was
     /// taken back, so what it held is saved nowhere.
-    pub(crate) async fn withdraw_draft_saves(self, compose: ComposeId) -> bool {
+    pub(crate) async fn withdraw_draft_saves(
+        self,
+        compose: ComposeId,
+        sender: &ComposeSender,
+    ) -> bool {
         let (changed, changes) = async_channel::bounded(1);
+        let account = sender.account;
         let subscription = self.subscribe_events(move |event| {
-            if matches!(event, Event::OutboxChanged(_)) {
+            if matches!(event, Event::OutboxChanged(_))
+                || matches!(event, Event::AccountRemoved { id } if *id == account)
+                || matches!(event, Event::AccountUpdated(a) | Event::AccountAdded(a) if a.id == account)
+            {
                 // Full means a change is already waiting to be looked at.
                 changed.try_send(()).ok();
             }
         });
         let mut withdrawn = false;
         while let Ok(outbox) = self.current_outbox().await {
+            if !self.sender_current(sender) {
+                break;
+            }
             let Some(save) = outbox
                 .iter()
                 .find(|item| item.compose == compose && item.kind == OutboxKind::SaveDraft)

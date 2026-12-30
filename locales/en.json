@@ -973,6 +973,7 @@
   "compose.files.center": "From Attachment Center",
   "compose.files.sender_missing": "The selected sender is no longer available. Check the account and address before continuing.",
   "compose.mailbox.changed": "The sending mailbox changed. Your edits and files are still here. Choose a sender again before saving or sending.",
+  "compose.mailbox.source_changed": "The mailbox changed while the message was loading. Check the original message before trying again.",
   "compose.mailbox.title": "Keep this draft in the selected mailbox?",
   "compose.mailbox.target": "From  %{sender}\nAccount  %{account}",
   "compose.mailbox.shared": "Shared mailbox  %{address}",
