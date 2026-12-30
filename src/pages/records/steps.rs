@@ -1,6 +1,8 @@
 //! A checklist is part of one local record. The inner form edits a copy,
 //! so both cancelling it and cancelling the outer follow-up leave storage alone.
 
+mod paste;
+
 use super::{AccountId, MailTask, Message, Store, TaskLabelField, TaskStep, Variant, team, tr, ui};
 use nsh_core::{geometry::percentage, prelude::*};
 
@@ -8,6 +10,7 @@ use nsh_core::{geometry::percentage, prelude::*};
 enum Page {
     List,
     Edit(Option<usize>),
+    Paste,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +86,7 @@ pub(super) fn review(
                     untracked(|| match page {
                         Page::List => editor.list(close, apply).into_element(),
                         Page::Edit(index) => editor.edit(index, close).into_element(),
+                        Page::Paste => editor.paste(close).into_element(),
                     })
                 }));
             ui::modal(
@@ -103,6 +107,7 @@ impl Page {
             Self::List => "office.action.title",
             Self::Edit(None) => "office.action.add",
             Self::Edit(Some(_)) => "office.action.edit",
+            Self::Paste => "office.paste.title",
         }
     }
 }
@@ -126,6 +131,11 @@ impl Editor {
                         ui::button(Variant::Outline, tr("office.action.add"))
                             .disabled(move || self.full())
                             .on_press(move || self.page.set(Page::Edit(None))),
+                    )
+                    .child(
+                        ui::button(Variant::Outline, tr("office.paste.open"))
+                            .disabled(move || self.full())
+                            .on_press(move || self.page.set(Page::Paste)),
                     )
                     .child(when(
                         move || self.removed.with(Option::is_some),

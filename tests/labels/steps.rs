@@ -164,6 +164,61 @@ fn a_cancelled_follow_up_drops_staged_actions_and_removal_can_be_undone() {
 }
 
 #[test]
+fn paste_actions_reads_once_and_preserves_existing_work_until_the_follow_up_is_saved() {
+    let dir = tempdir().unwrap();
+    let id = setup(dir.path(), vec![action("Hold", false)]);
+    let mut app = desktop(dir.path());
+    edit_task(&mut app);
+    let open = "role:button[Add list…]";
+    let apply = "role:button[Add to list]";
+    let paste = "role:button[Paste from clipboard]";
+    let input = "label:Action list";
+    app.set_clipboard(Some("Draft\tJo\n- [x] Hold".into()));
+    press(&mut app, open);
+    app.wait_for(paste).unwrap();
+    assert_eq!(app.screen().input_text(input).unwrap(), Some(""));
+    press(&mut app, paste);
+    app.wait_for("text:/Line 2 repeats an action/").unwrap();
+    assert_eq!(app.screen().enabled(apply), Ok(false));
+    app.press_key("escape").unwrap();
+    app.wait_for("Actions done · 0/1").unwrap();
+    assert!(!app.screen().matches("Owner · Jo").unwrap());
+    app.set_clipboard(Some(
+        "• [X] Confirm dates\tLee\n- Reserve room\t小乔".into(),
+    ));
+    press(&mut app, open);
+    press(&mut app, paste);
+    app.wait_for("text:/2 actions, 1 completed/").unwrap();
+    app.set_clipboard(Some("Unreviewed".into()));
+    press(&mut app, apply);
+    app.wait_for("Actions done · 1/3").unwrap();
+    app.wait_for("Owner · 小乔").unwrap();
+    assert!(!app.screen().matches("Unreviewed").unwrap());
+    press(&mut app, APPLY);
+    assert_eq!(stored(dir.path(), id).steps, [action("Hold", false)]);
+    press(&mut app, SAVE);
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    drop(app);
+    let task = stored(dir.path(), id);
+    assert_eq!(
+        task.steps,
+        [
+            action("Hold", false),
+            TaskStep {
+                person: "Lee".into(),
+                ..action("Confirm dates", true)
+            },
+            TaskStep {
+                person: "小乔".into(),
+                ..action("Reserve room", false)
+            },
+        ]
+    );
+    assert_eq!(task.person, "Chair");
+    assert_eq!(task.note, "Private");
+}
+
+#[test]
 fn phone_action_editor_reuses_rows_without_toggling_a_neighbor_or_losing_the_alarm() {
     let dir = tempdir().unwrap();
     let mut expected: Vec<_> = (1..=MailTask::MAX_STEPS)
