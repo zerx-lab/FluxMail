@@ -180,40 +180,12 @@ fn removal_excludes_personal_cards_and_local_calendars_and_counts_pending_deleti
     ] {
         db.insert_contact(&card(Some(who), name, state)).unwrap();
     }
-    let time = |seconds| EventTime {
-        seconds,
-        zone: EventZone::Utc,
-        all_day: false,
-    };
     for (kind, owner) in [
         (CalendarKind::Local, None),
         (CalendarKind::Invitations, Some(who)),
         (CalendarKind::Invitations, Some(other.id)),
     ] {
-        let calendar = db
-            .insert_calendar("Meetings", KeywordHue::Blue, kind, owner, false)
-            .unwrap();
-        db.insert_calendar_event(&CalendarEvent {
-            id: CalendarEventId::new(0),
-            calendar: calendar.id,
-            uid: "team".into(),
-            summary: "Meeting".into(),
-            description: None,
-            location: None,
-            start: time(3000),
-            end: time(3600),
-            recurrence: Some("FREQ=WEEKLY".into()),
-            exdates: vec![],
-            overrides: vec![],
-            status: EventStatus::Confirmed,
-            organizer: None,
-            attendees: vec![],
-            reminders: vec![],
-            message: None,
-            created: 1,
-            updated: 2,
-        })
-        .unwrap();
+        meeting(&mut db, kind, owner);
     }
     let data = db
         .account_removal_data(&db.account(who).unwrap().unwrap())
@@ -226,4 +198,63 @@ fn removal_excludes_personal_cards_and_local_calendars_and_counts_pending_deleti
     assert!(db.contact(other_card).unwrap().is_some());
     assert_eq!(db.calendars().unwrap().len(), 2);
     assert_eq!(db.calendar_events(0, 4000).unwrap().len(), 2);
+}
+
+fn meeting(db: &mut impl Storage, kind: CalendarKind, owner: Option<AccountId>) -> CalendarEvent {
+    let time = |seconds| EventTime {
+        seconds,
+        zone: EventZone::Utc,
+        all_day: false,
+    };
+    let calendar = db
+        .insert_calendar("Meetings", KeywordHue::Blue, kind, owner, false)
+        .unwrap();
+    db.insert_calendar_event(&CalendarEvent {
+        id: CalendarEventId::new(0),
+        calendar: calendar.id,
+        uid: "team".into(),
+        summary: "Meeting".into(),
+        description: None,
+        location: None,
+        start: time(3000),
+        end: time(3600),
+        recurrence: Some("FREQ=WEEKLY".into()),
+        exdates: vec![],
+        overrides: vec![],
+        status: EventStatus::Confirmed,
+        organizer: None,
+        attendees: vec![],
+        reminders: vec![],
+        message: None,
+        created: 1,
+        updated: 2,
+    })
+    .unwrap()
+}
+
+#[test]
+fn removal_counts_the_active_and_parked_invitation_calendars_once_each() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let address = db.account(who).unwrap().unwrap();
+    db.set_opened_mailbox(who, "personal").unwrap();
+    let private = meeting(&mut db, CalendarKind::Invitations, Some(who));
+    assert!(db.set_opened_mailbox(who, "team").unwrap());
+    let shared = meeting(&mut db, CalendarKind::Invitations, Some(who));
+    assert_eq!(private.uid, shared.uid);
+    assert_ne!(private.calendar, shared.calendar);
+    let local = meeting(&mut db, CalendarKind::Local, None);
+    for (name, open, closed) in [
+        ("team", &shared, &private),
+        ("personal", &private, &shared),
+        ("team", &shared, &private),
+    ] {
+        db.set_opened_mailbox(who, name).unwrap();
+        assert_eq!(db.calendar_event(open.id).unwrap().as_ref(), Some(open));
+        assert!(db.calendar_event(closed.id).unwrap().is_none());
+        let data = db.account_removal_data(&address).unwrap().0;
+        assert_eq!((data.invitation_calendars, data.invitations), (2, 2));
+    }
+    assert!(db.delete_account(who).unwrap());
+    assert_eq!(db.calendar_events(0, 4000).unwrap(), [local]);
 }

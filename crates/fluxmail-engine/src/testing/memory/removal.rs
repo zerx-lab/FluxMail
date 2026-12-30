@@ -90,5 +90,10 @@ pub(super) fn data(
             .filter(|event| owned.contains(&event.calendar))
             .count(),
     )?;
+    for held in db.parked_calendars.iter().filter(|held| held.account == id) {
+        let (calendars, meetings) = held.counts();
+        data.invitation_calendars += count(calendars)?;
+        data.invitations += count(meetings)?;
+    }
     Ok((data, newest))
 }

@@ -23,6 +23,12 @@ pub(super) struct ParkedCalendar {
     proofs: HashMap<InvitationKey, InvitationProof>,
 }
 
+impl ParkedCalendar {
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.calendars.len(), self.meetings.len())
+    }
+}
+
 fn belongs(calendar: &Calendar, account: AccountId) -> bool {
     calendar.kind == CalendarKind::Invitations && calendar.account == Some(account)
 }
