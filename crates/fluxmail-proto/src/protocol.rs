@@ -605,6 +605,13 @@ pub enum Query {
         #[serde(default)]
         include_location: bool,
     },
+    /// The identity of a locally authored, fully accepted meeting, if its
+    /// version, time and guests still match. No addresses or mail needed.
+    CalendarOrganizer {
+        account: AccountId,
+        event: CalendarEventId,
+        instance: i64,
+    },
     /// Instances of the events of enabled calendars between `from` and `to`
     /// (seconds since the Unix epoch), with recurring events expanded.
     /// `zone` is the IANA zone floating times are read in; `None` reads them
@@ -904,6 +911,7 @@ pub enum Response {
     CalendarImportPreview(crate::CalendarImport),
     CalendarExport(Bytes),
     CalendarShare(Bytes),
+    CalendarOrganizer(Option<IdentityId>),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
     CalendarReminder(Option<Box<CalendarOccurrence>>),
@@ -5532,6 +5540,13 @@ mod tests {
             zone: Some("Europe/Berlin".to_owned()),
         });
         round_trip(&Query::CalendarEvent { id: event.id });
+        round_trip(&Query::CalendarOrganizer {
+            account: AccountId::new(2),
+            event: event.id,
+            instance: time.seconds,
+        });
+        round_trip(&Response::CalendarOrganizer(None));
+        round_trip(&Response::CalendarOrganizer(Some(IdentityId::new(5))));
         round_trip(&Query::CalendarReminder {
             token: "notice".to_owned(),
         });

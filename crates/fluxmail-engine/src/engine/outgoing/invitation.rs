@@ -4,6 +4,7 @@
 
 mod calendar;
 pub(super) mod dispatch;
+pub(super) mod organizer;
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, Invitation, InvitationMethod, InvitationResponse,
@@ -452,6 +453,7 @@ impl Engine {
             },
             Vec::new(),
             &[],
+            None,
             |storage| {
                 if let Some(target) = &target {
                     target.check(storage, account, message, &identity, &invitation)?;
@@ -576,8 +578,9 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
         return Ok(());
     }
     let now = ctx.shared.clock.now();
+    let submitted = organizer::submitted(entry, &invitation, now);
     let mut storage = ctx.lock()?;
-    remember(
+    let record = remember(
         &mut storage,
         ctx.account,
         None,
@@ -585,5 +588,8 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
         &Mailed::by(&entry.envelope.from),
         now,
     )?;
+    if let (Some(record), Some(proof)) = (record, submitted) {
+        organizer::confirm(&mut storage, &record, proof)?;
+    }
     Ok(())
 }

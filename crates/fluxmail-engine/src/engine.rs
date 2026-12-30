@@ -367,6 +367,13 @@ impl Engine {
             } => self
                 .calendar_share(&occurrence, zone.as_deref(), include_location)
                 .map(Response::CalendarShare),
+            Query::CalendarOrganizer {
+                account,
+                event,
+                instance,
+            } => self
+                .calendar_organizer(account, event, instance)
+                .map(Response::CalendarOrganizer),
             Query::CalendarEvents { from, to, zone } => self
                 .calendar_events(from, to, zone)
                 .map(Response::CalendarEvents),

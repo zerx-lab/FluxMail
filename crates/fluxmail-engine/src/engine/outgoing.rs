@@ -833,6 +833,24 @@ impl Engine {
                 &resolve,
             )?
         };
+        // Only a new, authored request can establish who organized the
+        // meeting. Ordinary calendar attachments and explicit UIDs cannot.
+        let meeting = if sending
+            && draft
+                .invitation
+                .as_ref()
+                .is_some_and(|new| new.uid.is_none())
+            && draft.reply_of.is_none()
+            && draft.forward_of.is_none()
+            && outgoing.bcc.is_empty()
+            && copies.is_empty()
+        {
+            prepared.as_ref().and_then(|request| {
+                invitation::organizer::queued(draft.account, identity.id, request)
+            })
+        } else {
+            None
+        };
         let (_, storage) = store_copies(
             &self.shared,
             NewOutbox {
@@ -866,6 +884,7 @@ impl Engine {
             },
             copies,
             &sources,
+            meeting,
             |storage| {
                 if let Some(previous) = &original_settings
                     && super::accounts::destination_changed(
@@ -1393,7 +1412,7 @@ pub(super) fn enqueue(shared: &Arc<Shared>, new: NewOutbox) -> Result<(), Error>
 /// [`enqueue`], for a caller that has more to do with the entry.
 pub(super) fn enqueue_entry(shared: &Arc<Shared>, new: NewOutbox) -> Result<OutboxId, Error> {
     let account = new.account;
-    let (id, _) = store_copies(shared, new, Vec::new(), &[], |_| Ok(None))?;
+    let (id, _) = store_copies(shared, new, Vec::new(), &[], None, |_| Ok(None))?;
     announce_queued(shared, account)?;
     Ok(id)
 }
@@ -1414,6 +1433,7 @@ fn store_copies<'a>(
     mut new: NewOutbox,
     mut copies: Vec<NewCopy>,
     sources: &[fluxmail_proto::AttachmentRef],
+    meeting: Option<crate::InvitationProof>,
     check: impl FnOnce(&Locked<'_>) -> Result<Option<crate::InvitationDispatch>, Error>,
 ) -> Result<(OutboxId, Locked<'a>), Error> {
     let account = new.account;
@@ -1472,7 +1492,7 @@ fn store_copies<'a>(
         Some(reply) => reply.replacement(&storage, account)?,
         None => None,
     };
-    let entry = storage.enqueue_outbox_work(new, copies, dispatch, supersedes, None)?;
+    let entry = storage.enqueue_outbox_work(new, copies, dispatch, supersedes, meeting)?;
     // Link under the same lock as enqueue: even a worker already draining
     // this account cannot claim the message before the links are recorded.
     if !sources.is_empty()

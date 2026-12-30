@@ -20,6 +20,7 @@ use crate::{Clock, InvitationRecord, Storage};
 mod calendar;
 mod dispatch;
 mod editable;
+mod organizer;
 
 /// A message from `from` carrying `ics` as the calendar alternative of a
 /// `multipart/alternative`, as Google and Exchange send invitations.

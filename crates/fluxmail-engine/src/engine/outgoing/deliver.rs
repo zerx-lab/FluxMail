@@ -7,7 +7,7 @@ use fluxmail_proto::{
     MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
 };
 
-use super::invitation::{dispatch, remember_sent_invitation};
+use super::invitation::{dispatch, organizer, remember_sent_invitation};
 use super::relay::{Failed, Relay, Route};
 use super::{
     MDN_SENT, announce_outbox, answer_lost, cannot_hide_recipients, configured, delivers_copies,
@@ -358,7 +358,10 @@ fn deliver(
         .any(|copy| matches!(copy.state, CopyState::Waiting | CopyState::Held { .. }));
     // The recipients still to go may have been given up: no submission has
     // recorded what the others were sent.
-    if entry.reached && entry.phase.accepted() {
+    // Also replay a local meeting if the process stopped between acceptance
+    // and recording the organizer, or a server hold has just expired.
+    if (entry.reached && entry.phase.accepted()) || organizer::ready(entry, ctx.shared.clock.now())
+    {
         remember_sent_invitation(ctx, entry)?;
     }
     // The account may have moved to another server since the send.
@@ -2467,7 +2470,7 @@ fn mark_submitted(
             .send(ctx.account, crate::shared::Control::PushFlags);
     }
     drop(storage);
-    remember_sent_invitation(ctx, entry)
+    remember_sent_invitation(ctx, &current)
 }
 
 /// The wait after a rate limit that does not say how long it lasts, and after
