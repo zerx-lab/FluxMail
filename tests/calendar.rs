@@ -5981,13 +5981,16 @@ fn phone_day_plan_pages_real_tasks_and_never_reuses_a_cursor_in_another_mailbox(
     let dir = tempdir().unwrap();
     let mut db = database(dir.path());
     personal(&mut db);
-    let titles: Vec<_> = (1..=26).map(|n| format!("Shipment {n:02}")).collect();
+    let titles: Vec<_> = (1..=27).map(|n| format!("Shipment {n:02}")).collect();
     let tasks: Vec<_> = titles
         .iter()
         .zip(1_i64..)
-        .map(|(title, n)| (title.as_str(), NEW_YEAR + 60 * n, Open))
+        .map(|(title, n)| {
+            let minutes = if n == 1 { n } else { n + 10 };
+            (title.as_str(), NEW_YEAR + 60 * minutes, Open)
+        })
         .collect();
-    daily_mail(&mut db, "ada@example.org", &tasks);
+    let ids = daily_mail(&mut db, "ada@example.org", &tasks);
     daily_mail(
         &mut db,
         "sam@example.org",
@@ -6002,13 +6005,19 @@ fn phone_day_plan_pages_real_tasks_and_never_reuses_a_cursor_in_another_mailbox(
     app.press("role:tab[Calendar]").unwrap();
     press_option(&mut app, "role:button[Date and calendars]");
     press_option(&mut app, "role:button[Day plan]");
-    app.wait_for("Mail due later today · 27").unwrap();
+    app.wait_for("Mail due later today · 28").unwrap();
     app.wait_for("text:Shipment 01").unwrap();
     app.scroll("text:Shipment 01", px(10_000.0)).unwrap();
     app.wait_for("text:Shipment 25").unwrap();
     assert!(!has(&app, "text:Shipment 26"));
-    press_option(&mut app, "role:button[Next page]");
+    // The first delivery becomes overdue. The next one moves onto this
+    // page, and the person reading its end must not jump back to the top.
+    app.fast_forward(Duration::from_secs(60)).unwrap();
     app.wait_for("text:Shipment 26").unwrap();
+    app.wait_for("Overdue mail tasks · 1").unwrap();
+    assert!(!has(&app, "text:Shipment 27"));
+    press_option(&mut app, "role:button[Next page]");
+    app.wait_for("text:Shipment 27").unwrap();
     app.wait_for("text:Separate account").unwrap();
     assert!(!has(&app, "text:Shipment 25"));
     press_option(
@@ -6017,17 +6026,29 @@ fn phone_day_plan_pages_real_tasks_and_never_reuses_a_cursor_in_another_mailbox(
     );
     app.press("role:menuitemradio[ada@example.org]").unwrap();
     app.wait_for("Mail due later today · 26").unwrap();
-    app.wait_for("text:Shipment 01").unwrap();
-    app.scroll("text:Shipment 01", px(10_000.0)).unwrap();
+    app.wait_for("text:Shipment 02").unwrap();
+    app.scroll("text:Shipment 02", px(10_000.0)).unwrap();
     press_option(&mut app, "role:button[Next page]");
-    app.wait_for("text:Shipment 26").unwrap();
+    app.wait_for("text:Shipment 27").unwrap();
     assert!(!has(&app, "text:Separate account"));
     press_option(&mut app, "role:button[Previous page]");
-    app.wait_for("text:Shipment 01").unwrap();
+    app.wait_for("text:Shipment 02").unwrap();
+    app.scroll("text:Shipment 02", px(10_000.0)).unwrap();
+    press_option(&mut app, "role:button[Next page]");
+    app.wait_for("text:Shipment 27").unwrap();
+    // Deleting the only message on page two must return to the real first
+    // page after a refresh, not claim this mailbox has no more tasks.
+    database(dir.path())
+        .delete_messages(&[*ids.last().unwrap()])
+        .unwrap();
+    app.fast_forward(Duration::from_secs(60)).unwrap();
+    app.wait_for("Mail due later today · 25").unwrap();
+    app.wait_for("text:Shipment 02").unwrap();
+    assert!(!has(&app, "text:Shipment 27"));
     press_option(&mut app, "role:button[Close day plan]");
     press_option(&mut app, "role:button[Date and calendars]");
     press_option(&mut app, "role:button[Day plan]");
-    app.wait_for("Mail due later today · 27").unwrap();
+    app.wait_for("Mail due later today · 26").unwrap();
     app.wait_for("role:button[Mail tasks · All local mail accounts]")
         .unwrap();
 }

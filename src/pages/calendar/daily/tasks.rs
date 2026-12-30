@@ -92,7 +92,6 @@ struct Scope {
     mailboxes: Rc<Vec<Rc<Mailbox>>>,
     account: Option<AccountId>,
     bounds: Bounds,
-    revision: u64,
 }
 
 impl Scope {
@@ -133,6 +132,7 @@ struct Request {
     scope: Rc<Scope>,
     filter: TaskFilter,
     cursors: Vec<OrganizerCursor>,
+    revision: u64,
 }
 
 #[derive(Clone, PartialEq)]
@@ -208,12 +208,31 @@ impl Pager {
                 scope,
                 filter,
                 cursors,
+                revision: store.mail_revision(),
             })
         });
         let pages = resource(
             move || Some((request.get()?, self.refresh.get())),
             move |(request, _), _| async move { request.read(store).await },
         );
+        // Forget the cursor when leaving a mailbox or date. A background
+        // refresh of that same page may instead remove its very last row.
+        effect(move || {
+            let Some(active) = self.active.get() else {
+                return;
+            };
+            let wanted = request.get();
+            if wanted.as_ref().is_none_or(|q| q.scope != active.scope)
+                || (!active.cursors.is_empty()
+                    && !pages.loading()
+                    && pages.error().is_none()
+                    && pages.get().is_some_and(|page| {
+                        Some(&page.request) == wanted.as_ref() && page.tasks.is_empty()
+                    }))
+            {
+                self.active.set(None);
+            }
+        });
         computed(move || {
             let Some(expected) = request.get() else {
                 return Vec::new();
@@ -223,9 +242,12 @@ impl Pager {
                 .get()
                 .is_some_and(|at| (bounds.first..=bounds.last).contains(&at));
             let mut rows = vec![Row::Tasks(group, today, None)];
-            if pages.error().is_some() {
+            let page = pages.get();
+            if !pages.loading() && pages.error().is_some() {
                 rows.push(Row::Retry(group));
-            } else if let Some(page) = pages.get().filter(|page| page.request == expected) {
+            } else if !pages.loading()
+                && let Some(page) = page.as_ref().filter(|page| page.request == expected)
+            {
                 rows = vec![Row::Tasks(group, today, Some(page.total))];
                 if page.total == 0 {
                     rows.push(Row::Note(match group {
@@ -240,9 +262,22 @@ impl Pager {
                         .map(|task| Row::Task(group, task)),
                 );
                 if !expected.cursors.is_empty() || page.next.is_some() {
-                    rows.push(Row::Turn(group, Turn(page)));
+                    rows.push(Row::Turn(group, Turn(Rc::clone(page))));
                 }
             } else {
+                // Replacing 25 rows with one spinner clamps the scroll
+                // position to the top. Keep the same slots while checking
+                // the same page, never a previous subject or action. A
+                // changed account, delegation or date keeps no slots.
+                if let Some(old) = page.filter(|old| {
+                    old.request.scope == expected.scope && old.request.cursors == expected.cursors
+                }) {
+                    rows.extend(
+                        old.tasks
+                            .iter()
+                            .map(|task| Row::Checking(group, task.message)),
+                    );
+                }
                 rows.push(Row::Loading(group));
             }
             rows
@@ -313,7 +348,6 @@ impl Tasks {
                 account,
                 bounds: Bounds::of(planner.anchor.get(), &ui::local_zone())
                     .ok_or("calendar.team.daily.no_date")?,
-                revision: store.mail_revision(),
             }))
         });
         let now = planner.daily.now;
