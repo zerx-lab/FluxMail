@@ -118,22 +118,55 @@ pub(crate) fn save(
     id: MessageId,
     record: &MessageRecord,
 ) -> Result<bool, StorageError> {
+    write(db, |txn| save_in(txn, id, record))
+}
+
+fn save_in(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    record: &MessageRecord,
+) -> Result<bool, StorageError> {
+    if *record == MessageRecord::default() {
+        let exists = !query(
+            db,
+            "SELECT id FROM messages WHERE id = ?",
+            vec![id.get().into()],
+        )?
+        .is_empty();
+        exec(
+            db,
+            "DELETE FROM message_records WHERE message_id = ?",
+            vec![id.get().into()],
+        )?;
+        return Ok(exists);
+    }
+    put(db, id, record)
+}
+
+pub(crate) fn replace_records(
+    db: &DatabaseConnection,
+    updates: &[(MessageId, MessageRecord, MessageRecord)],
+) -> Result<bool, StorageError> {
+    if updates.is_empty() {
+        return Ok(false);
+    }
     write(db, |txn| {
-        if *record == MessageRecord::default() {
-            let exists = !query(
-                txn,
-                "SELECT id FROM messages WHERE id = ?",
-                vec![id.get().into()],
-            )?
-            .is_empty();
-            exec(
-                txn,
-                "DELETE FROM message_records WHERE message_id = ?",
-                vec![id.get().into()],
-            )?;
-            return Ok(exists);
+        // A normal conflict returns false. Check every row before writing
+        // because any Ok result commits the transaction.
+        let mut seen = std::collections::HashSet::with_capacity(updates.len());
+        for (id, expected, _) in updates {
+            if !seen.insert(*id) || record(txn, *id)?.as_ref() != Some(expected) {
+                return Ok(false);
+            }
         }
-        put(txn, id, record)
+        for (id, expected, replacement) in updates {
+            if expected != replacement && !save_in(txn, *id, replacement)? {
+                return Err(StorageError::backend(std::io::Error::other(
+                    "a verified message record could not be saved",
+                )));
+            }
+        }
+        Ok(true)
     })
 }
 
@@ -1148,4 +1181,76 @@ pub(crate) fn merge_record(
         put(db, to, &held)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use fluxmail_engine::{NewMessage, Storage};
+    use fluxmail_proto::{EmailAddress, MailTask, MailboxRole, MessageRecord, NewAccount};
+
+    use crate::SqliteStorage;
+    use crate::db::exec;
+
+    #[test]
+    fn replacing_message_records_rolls_back_a_late_database_failure() {
+        let mut db = SqliteStorage::open_in_memory().unwrap();
+        let account = db
+            .insert_account(&NewAccount {
+                address: EmailAddress::parse("ada@example.org").unwrap(),
+                display_name: String::new(),
+            })
+            .unwrap();
+        let folder = db
+            .create_local_mailbox(account.id, vec!["Work".into()], MailboxRole::Other)
+            .unwrap();
+        let inserted = db
+            .insert_messages(
+                folder.mailbox.id,
+                vec![
+                    NewMessage {
+                        subject: "New".into(),
+                        ..NewMessage::default()
+                    },
+                    NewMessage {
+                        subject: "Old".into(),
+                        ..NewMessage::default()
+                    },
+                ],
+            )
+            .unwrap();
+        let [first, second] = inserted.added.as_slice() else {
+            panic!("expected two messages");
+        };
+        let empty = MessageRecord::default();
+        let alarm = MessageRecord {
+            task: Some(MailTask {
+                remind_at: Some(1200),
+                ..MailTask::default()
+            }),
+            ..MessageRecord::default()
+        };
+        db.set_message_record(second.id, &alarm).unwrap();
+        // Fail after the first INSERT, where returning Ok(false) instead
+        // of rolling back would leave two copies of the alarm.
+        db.worker
+            .run(|connection| {
+                exec(
+                    connection,
+                    "CREATE TEMP TRIGGER fail_record_removal BEFORE DELETE ON message_records
+                 BEGIN SELECT raise(ABORT, 'record write failed'); END",
+                    vec![],
+                )
+            })
+            .unwrap();
+        assert!(
+            db.replace_message_records(&[
+                (first.id, empty.clone(), alarm.clone()),
+                (second.id, alarm.clone(), empty.clone()),
+            ])
+            .is_err()
+        );
+        assert_eq!(db.message_record(first.id).unwrap(), Some(empty));
+        assert_eq!(db.message_record(second.id).unwrap(), Some(alarm));
+        assert_eq!(db.next_task_reminder().unwrap(), Some((second.id, 1200)));
+    }
 }

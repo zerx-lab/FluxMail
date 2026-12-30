@@ -80,7 +80,7 @@ use fluxmail_proto::{
     SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId,
     ThreadId, ThreadSummary, TrustedCertificate,
 };
-use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
+use fluxmail_proto::{CorrespondenceCursor, MessageRecord, ScopeCounts, ScopePick};
 use rusqlite::Connection;
 
 pub use migrate::SchemaMode;
@@ -1312,6 +1312,15 @@ impl Storage for SqliteStorage {
     ) -> Result<bool, StorageError> {
         let record = record.clone();
         self.worker.run(move |db| organizer::save(db, id, &record))
+    }
+
+    fn replace_message_records(
+        &mut self,
+        updates: &[(MessageId, MessageRecord, MessageRecord)],
+    ) -> Result<bool, StorageError> {
+        let updates = updates.to_vec();
+        self.worker
+            .run(move |db| organizer::replace_records(db, &updates))
     }
 
     fn subscription_target(

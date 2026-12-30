@@ -39,7 +39,7 @@ use crate::{
     StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, Uid, accepted, contact_search_text,
     partial, undelivered,
 };
-use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
+use fluxmail_proto::{CorrespondenceCursor, MessageRecord, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 
 #[derive(Clone, Default)]
@@ -4433,6 +4433,39 @@ impl Storage for MemoryStorage {
             return Ok(false);
         };
         row.record = record.clone();
+        Ok(true)
+    }
+
+    fn replace_message_records(
+        &mut self,
+        updates: &[(MessageId, MessageRecord, MessageRecord)],
+    ) -> Result<bool, StorageError> {
+        let mut pending: HashMap<_, _> = updates
+            .iter()
+            .map(|(id, before, after)| (*id, (before, after)))
+            .collect();
+        if pending.is_empty() || pending.len() != updates.len() {
+            return Ok(false);
+        }
+        let mut data = locked(&self.0);
+        let mut ready = Vec::with_capacity(updates.len());
+        for row in &mut data.messages {
+            let Some((before, after)) = pending.remove(&row.summary.id) else {
+                continue;
+            };
+            if &row.record != before {
+                return Ok(false);
+            }
+            if before != after {
+                ready.push((&mut row.record, after));
+            }
+        }
+        if !pending.is_empty() {
+            return Ok(false);
+        }
+        for (record, after) in ready {
+            record.clone_from(after);
+        }
         Ok(true)
     }
 

@@ -15,7 +15,7 @@ use fluxmail_proto::{
     SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, Sensitivity,
     ServerSettings, Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate, Vacation,
 };
-use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
+use fluxmail_proto::{CorrespondenceCursor, MessageRecord, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 use serde::{Deserialize, Serialize};
 
@@ -1153,6 +1153,14 @@ pub trait Storage: Send {
         &mut self,
         message: MessageId,
         record: &fluxmail_proto::MessageRecord,
+    ) -> Result<bool, StorageError>;
+
+    /// Replace complete records atomically. Each tuple holds the message,
+    /// its expected record and its replacement. An empty batch, repeated
+    /// id, missing message or stale record returns false without any writes.
+    fn replace_message_records(
+        &mut self,
+        updates: &[(MessageId, MessageRecord, MessageRecord)],
     ) -> Result<bool, StorageError>;
 
     /// Capture the list and the open mailbox together before making a

@@ -1271,6 +1271,108 @@ fn organizer_matches_whole_receipt_numbers_by_account_before_filtering_or_paging
 }
 
 #[test]
+fn replacing_message_records_rejects_the_whole_batch_on_any_conflict() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let first = insert(&mut db, inbox, mail(1, "Notes", &[]));
+    let second = insert(&mut db, inbox, mail(2, "Quote", &[]));
+    let empty = MessageRecord::default();
+    let before = MessageRecord {
+        task: Some(MailTask {
+            remind_at: Some(1200),
+            ..task(TaskStatus::Open)
+        }),
+        ..MessageRecord::default()
+    };
+    let after = MessageRecord {
+        task: Some(MailTask {
+            remind_at: Some(1100),
+            ..task(TaskStatus::Waiting)
+        }),
+        ..MessageRecord::default()
+    };
+    let updated_elsewhere = MessageRecord {
+        other_expenses: vec![expense(ExpenseStatus::Pending)],
+        ..before.clone()
+    };
+    db.set_message_record(first, &before).unwrap();
+    db.set_message_record(second, &updated_elsewhere).unwrap();
+    assert!(!db.replace_message_records(&[]).unwrap());
+    let start = (first, before.clone(), after.clone());
+    for last in [
+        // The primary task is identical but a different part of the record changed.
+        (second, before.clone(), empty.clone()),
+        (MessageId::new(i64::MAX), empty.clone(), after.clone()),
+        start.clone(),
+        // The second edit would match the result of the first if applied in order.
+        (first, after.clone(), empty.clone()),
+    ] {
+        assert!(!db.replace_message_records(&[start.clone(), last]).unwrap());
+        assert_eq!(db.message_record(first).unwrap(), Some(before.clone()));
+        assert_eq!(
+            db.message_record(second).unwrap(),
+            Some(updated_elsewhere.clone())
+        );
+        assert_eq!(db.next_task_reminder().unwrap(), Some((first, 1200)));
+    }
+}
+
+#[test]
+fn replacing_message_records_inserts_edits_and_clears_reminders_together() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let first = insert(&mut db, inbox, mail(1, "Plan", &[]));
+    let second = insert(&mut db, inbox, mail(2, "Budget", &[]));
+    let third = insert(&mut db, inbox, mail(3, "Minutes", &[]));
+    let empty = MessageRecord::default();
+    let old = MessageRecord {
+        task: Some(MailTask {
+            remind_at: Some(1000),
+            ..task(TaskStatus::Waiting)
+        }),
+        expense: Some(expense(ExpenseStatus::Pending)),
+        ..MessageRecord::default()
+    };
+    let revised = MessageRecord {
+        task: Some(MailTask {
+            remind_at: Some(1150),
+            ..task(TaskStatus::Open)
+        }),
+        other_tasks: vec![task(TaskStatus::Done)],
+        ..old.clone()
+    };
+    let new = MessageRecord {
+        task: Some(MailTask {
+            remind_at: Some(1100),
+            ..task(TaskStatus::Open)
+        }),
+        ..MessageRecord::default()
+    };
+    for id in [first, second] {
+        db.set_message_record(id, &old).unwrap();
+    }
+    assert!(
+        db.replace_message_records(&[
+            (first, old.clone(), empty.clone()),
+            (second, old, revised.clone()),
+            (third, empty.clone(), new.clone()),
+        ])
+        .unwrap()
+    );
+    assert_eq!(db.message_record(first).unwrap(), Some(empty.clone()));
+    assert_eq!(db.message_record(second).unwrap(), Some(revised.clone()));
+    assert_eq!(db.message_record(third).unwrap(), Some(new.clone()));
+    assert_eq!(db.next_task_reminder().unwrap(), Some((third, 1100)));
+    assert!(
+        db.replace_message_records(&[(second, revised.clone(), revised), (third, new, empty),])
+            .unwrap()
+    );
+    assert_eq!(db.next_task_reminder().unwrap(), Some((second, 1150)));
+}
+
+#[test]
 fn organizer_records_follow_moves_merge_on_collision_and_leave_with_the_message() {
     let mut db = empty_storage();
     let who = account(&mut db);
