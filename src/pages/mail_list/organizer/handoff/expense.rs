@@ -1,11 +1,9 @@
 //! Only the fields in the reviewed reimbursement statement are shared.
 //! The full personal export contains extra data and must stay separate.
 
-use fluxmail_proto::{
-    AccountId, AttachmentContent, Bytes, ExpenseStatus, NewAttachment, OrganizerItem,
-};
+use fluxmail_proto::{AccountId, ExpenseStatus, NewAttachment, OrganizerItem};
 
-use super::super::{export::cell, receipts::Review};
+use super::super::receipts::Review;
 use super::{line, records, team};
 use crate::store::Message;
 
@@ -104,11 +102,8 @@ pub(super) fn statement(rows: &[OrganizerItem], notes: bool) -> String {
 
 pub(super) fn spreadsheet(rows: &[OrganizerItem], notes: bool) -> Result<NewAttachment, Message> {
     validate(rows)?;
-    let mut csv = csv::WriterBuilder::new()
-        .terminator(csv::Terminator::CRLF)
-        .from_writer(vec![0xef, 0xbb, 0xbf]);
-    let failed = |error: csv::Error| Message::Internal(error.to_string());
-    csv.write_record(
+    super::checked_sheet(
+        "office.claim.file",
         [
             "organizer.csv.date",
             "organizer.expense.number",
@@ -116,26 +111,11 @@ pub(super) fn spreadsheet(rows: &[OrganizerItem], notes: bool) -> Result<NewAtta
             "organizer.expense.amount",
         ]
         .into_iter()
-        .chain(notes.then_some("organizer.note"))
-        .map(|key| nsh_core::t!(key)),
-    )
-    .map_err(failed)?;
-    for row in lines(rows, notes) {
-        csv.write_record(
+        .chain(notes.then_some("organizer.note")),
+        lines(rows, notes).map(|row| {
             [row.date, row.number, row.currency, row.amount]
                 .into_iter()
                 .chain(row.note)
-                .map(cell),
-        )
-        .map_err(failed)?;
-    }
-    let data = csv
-        .into_inner()
-        .map_err(|error| Message::Internal(error.to_string()))?;
-    Ok(NewAttachment {
-        name: nsh_core::t!("office.claim.file"),
-        mime_type: "text/csv".to_owned(),
-        content_id: None,
-        content: AttachmentContent::Bytes(Bytes(data)),
-    })
+        }),
+    )
 }

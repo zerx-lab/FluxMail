@@ -6,7 +6,9 @@ mod owners;
 
 use std::rc::Rc;
 
-use fluxmail_proto::{AccountId, OrganizerItem, TaskStatus};
+use fluxmail_proto::{
+    AccountId, AttachmentContent, Bytes, NewAttachment, OrganizerItem, TaskStatus,
+};
 use nsh_core::prelude::*;
 
 use super::{Center, Kind, Section, model, steps, team};
@@ -105,6 +107,34 @@ pub(super) fn line(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A draft attachment is built only from the fields in its own review.
+/// Normalize every cell, including action titles and source subjects.
+fn checked_sheet<R: IntoIterator<Item = String>>(
+    file: &'static str,
+    columns: impl IntoIterator<Item = &'static str>,
+    rows: impl IntoIterator<Item = R>,
+) -> Result<NewAttachment, Message> {
+    let mut csv = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(vec![0xef, 0xbb, 0xbf]);
+    let failed = |error: csv::Error| Message::Internal(error.to_string());
+    csv.write_record(columns.into_iter().map(|key| nsh_core::t!(key)))
+        .map_err(failed)?;
+    for row in rows {
+        csv.write_record(row.into_iter().map(super::export::cell))
+            .map_err(failed)?;
+    }
+    let data = csv
+        .into_inner()
+        .map_err(|error| Message::Internal(error.to_string()))?;
+    Ok(NewAttachment {
+        name: nsh_core::t!(file),
+        mime_type: "text/csv".to_owned(),
+        content_id: None,
+        content: AttachmentContent::Bytes(Bytes(data)),
+    })
 }
 
 /// Choices apply only to this review. Action owners may be private even
@@ -420,9 +450,14 @@ fn form(
     let options = signal(Include::default());
     let attach = signal(false);
     let rows = stored(rows);
+    let action_list = owner.map(|owner| {
+        computed(move || {
+            rows.with(|rows| owner.with(|owner| Rc::new(owner.checklist(rows, subjects.get()))))
+        })
+    });
     let body = computed(move || {
-        if let Some(owner) = owner {
-            return rows.with(|rows| owner.with(|owner| owner.text(rows, subjects.get())));
+        if let Some(items) = action_list {
+            return items.with(|items| items.text());
         }
         rows.with(|rows| match kind {
             Kind::Task => {
@@ -453,7 +488,10 @@ fn form(
         };
         let text = body.get_untracked();
         let subject = nsh_core::t!(subject_key);
-        let csv = expense && attach.get_untracked() && matches!(action, Action::Draft(_));
+        let csv = (expense || action_list.is_some())
+            && attach.get_untracked()
+            && matches!(action, Action::Draft(_));
+        let reviewed = action_list.map(|items| items.get_untracked());
         state.start();
         store.run_operation(async move {
             let result = prepare(state, kind, &rows, &action, review, &text).await;
@@ -474,7 +512,11 @@ fn form(
                         .set(nsh_core::t!("organizer.team.handoff_copied")),
                     Action::Draft(sender) => {
                         let files = if csv {
-                            match expense::spreadsheet(&rows, include.notes) {
+                            let result = match reviewed {
+                                Some(items) => items.spreadsheet(),
+                                None => expense::spreadsheet(&rows, include.notes),
+                            };
+                            match result {
                                 Ok(file) => vec![file],
                                 Err(error) => {
                                     state.issue.set(Some(error));
@@ -546,10 +588,15 @@ fn form(
                     .child(
                         (has_actions && owner.is_none()).then(|| action_switch(options, disabled)),
                     )
-                    .child(expense.then(|| {
+                    .child((expense || owner.is_some()).then(|| {
+                        let (label, hint) = if expense {
+                            ("office.claim.attach", "office.claim.attach_hint")
+                        } else {
+                            ("office.nudge.attach", "office.nudge.attach_hint")
+                        };
                         ui::switch_row(
-                            "office.claim.attach",
-                            Some("office.claim.attach_hint"),
+                            label,
+                            Some(hint),
                             move || attach.get(),
                             move |value| attach.set(value),
                         )

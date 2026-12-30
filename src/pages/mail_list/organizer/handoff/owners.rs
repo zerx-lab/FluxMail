@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use fluxmail_proto::{MailTask, OrganizerItem, OrganizerView, TaskStatus};
+use fluxmail_proto::{MailTask, NewAttachment, OrganizerItem, OrganizerView, TaskStatus};
 use nsh_core::prelude::*;
 
 use super::{ButtonSize, Message, Variant, line, model, records, tr, ui};
@@ -37,44 +37,91 @@ impl Owner {
 
     /// Build from an allowlist. The regular handoff contains notes, task
     /// labels and project-level progress that do not belong in this one.
-    pub(super) fn text(&self, rows: &[OrganizerItem], subjects: bool) -> String {
-        let mut lines = Vec::with_capacity(self.count);
+    pub(super) fn checklist(&self, rows: &[OrganizerItem], subjects: bool) -> Checklist {
+        let mut items = Vec::with_capacity(self.count);
         for row in rows {
             let Some(task) = active(row) else {
                 continue;
             };
-            let deadline = model::task(row)
+            let due = model::task(row)
                 .1
-                .map_or_else(tr("organizer.team.handoff_no_date"), |due| {
-                    nsh_core::t!("organizer.due", date = records::date_text(due))
-                });
+                .map(records::date_text)
+                .unwrap_or_default();
+            let subject = subjects.then(|| line(&model::title(row, false)));
             for step in task
                 .steps
                 .iter()
                 .filter(|s| !s.done && s.person == self.label)
             {
                 let title = line(&step.title);
-                let mut item = nsh_core::t!(
-                    "office.nudge.item",
-                    number = lines.len() + 1,
-                    title = if title.is_empty() {
+                items.push(Item {
+                    title: if title.is_empty() {
                         nsh_core::t!("office.nudge.untitled")
                     } else {
                         title
                     },
-                    due = &deadline
-                );
-                if subjects {
-                    let subject = line(&model::title(row, false));
-                    if !subject.is_empty() {
-                        item.push_str("\n    ");
-                        item.push_str(&nsh_core::t!("office.nudge.source", subject = subject));
-                    }
-                }
-                lines.push(item);
+                    due: due.clone(),
+                    subject: subject.clone(),
+                });
             }
         }
+        Checklist { items, subjects }
+    }
+}
+
+#[derive(PartialEq)]
+struct Item {
+    title: String,
+    due: String,
+    subject: Option<String>,
+}
+
+/// The message body and optional attachment share the reviewed snapshot.
+/// It has no access to the owner's label, notes or any sibling action.
+#[derive(PartialEq)]
+pub(super) struct Checklist {
+    items: Vec<Item>,
+    subjects: bool,
+}
+
+impl Checklist {
+    pub(super) fn text(&self) -> String {
+        let mut lines = Vec::with_capacity(self.items.len());
+        for row in &self.items {
+            let deadline = if row.due.is_empty() {
+                nsh_core::t!("organizer.team.handoff_no_date")
+            } else {
+                nsh_core::t!("organizer.due", date = &row.due)
+            };
+            let mut item = nsh_core::t!(
+                "office.nudge.item",
+                number = lines.len() + 1,
+                title = &row.title,
+                due = &deadline
+            );
+            if let Some(subject) = &row.subject
+                && !subject.is_empty()
+            {
+                item.push_str("\n    ");
+                item.push_str(&nsh_core::t!("office.nudge.source", subject = subject));
+            }
+            lines.push(item);
+        }
         lines.join("\n\n")
+    }
+
+    pub(super) fn spreadsheet(&self) -> Result<NewAttachment, Message> {
+        super::checked_sheet(
+            "office.nudge.file",
+            ["office.nudge.action_column", "office.nudge.due_column"]
+                .into_iter()
+                .chain(self.subjects.then_some("office.nudge.source_column")),
+            self.items.iter().map(|row| {
+                [row.title.clone(), row.due.clone()]
+                    .into_iter()
+                    .chain(row.subject.clone())
+            }),
+        )
     }
 }
 

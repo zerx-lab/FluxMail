@@ -10,11 +10,15 @@ fn press(app: &mut Headless, name: &str) {
     app.press(name).unwrap();
 }
 
-fn select_lee(app: &mut Headless) {
+fn select_lee(app: &mut Headless, choose_account: bool) {
     press(app, OPEN);
     press(app, FILTER_MENU);
     press(app, "role:menuitemradio[Open actions]");
     press(app, FILTER_OWNER);
+    if choose_account {
+        press(app, PROJECT_ACCOUNT);
+        press(app, "role:menuitemradio[ada@example.org]");
+    }
     app.wait_for("label:Action owner").unwrap();
     app.type_text("label:Action owner", "LeE@example.org")
         .unwrap();
@@ -26,7 +30,7 @@ fn select_lee(app: &mut Headless) {
 }
 
 fn filter_lee(app: &mut Headless) {
-    select_lee(app);
+    select_lee(app, false);
     press(app, HANDOFF);
 }
 
@@ -138,7 +142,7 @@ fn filtered_export_requires_reviewing_the_full_record_before_writing() {
     let dir = tempdir().unwrap();
     let _db = seed_owners(dir.path(), false);
     let mut app = desktop(dir.path());
-    select_lee(&mut app);
+    select_lee(&mut app, false);
     app.answer_dialogs_myself();
     let export = "role:button[Export CSV…]";
     let file = dir.path().join("private.csv");
@@ -203,4 +207,103 @@ fn phone_unassigned_filter_warns_about_owners_before_copying_full_records() {
     })
     .unwrap();
     assert_eq!(app.screen().clipboard(), Some("Existing text"));
+}
+
+fn draft_bytes(app: &mut Headless, db: &SqliteStorage) -> Vec<u8> {
+    app.wait_for("role:button[From ada@example.org]").unwrap();
+    press(app, OPEN_DRAFT);
+    app.wait_for("label:Subject").unwrap();
+    assert!(db.outbox(None).unwrap().is_empty());
+    press(app, "role:button[Save draft]");
+    app.wait_for("Draft saved").unwrap();
+    let queued = db.outbox(None).unwrap();
+    assert_eq!(queued.len(), 1);
+    let draft = queued.first().unwrap();
+    assert_eq!(draft.item.kind, fluxmail_proto::OutboxKind::SaveDraft);
+    assert!(draft.item.to.is_empty() && draft.envelope.recipients.is_empty());
+    db.outbox_raw(draft.item.id).unwrap().unwrap()
+}
+
+#[test]
+fn owner_spreadsheet_matches_the_preview_and_only_adds_source_subjects_by_choice() {
+    for subjects in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut db = seed_owners(dir.path(), true);
+        let mut hotel = waiting_tasks(&db)
+            .into_iter()
+            .find(|row| row.message.subject == "Hotel receipt")
+            .unwrap();
+        hotel
+            .record
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .push(step("=SUM(1,2)", "lee@example.org", false));
+        db.set_message_record(hotel.message.id, &hotel.record)
+            .unwrap();
+        let mut app = desktop(dir.path());
+        select_lee(&mut app, true);
+        press(&mut app, HANDOFF);
+        app.wait_for("role:button[From ada@example.org]").unwrap();
+        press(&mut app, SPREADSHEET);
+        if subjects {
+            press(&mut app, SUBJECTS);
+        }
+        let bytes = draft_bytes(&mut app, &db);
+        let mail = mail_parser::MessageParser::default().parse(&bytes).unwrap();
+        assert_eq!(mail.attachments().count(), 1);
+        let file = mail.attachments().next().unwrap();
+        let data = String::from_utf8(file.decoded().into_owned()).unwrap();
+        let body = mail.body_text(0).unwrap();
+        let mut csv = csv::Reader::from_reader(data.as_bytes());
+        let headers = csv.headers().unwrap();
+        assert_eq!(headers.get(0), Some("Action"));
+        assert_eq!(headers.get(1), Some("Due date"));
+        assert_eq!(headers.get(2), subjects.then_some("Source subject"));
+        let rows = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (title, due, source) in [
+            ("Book a room", "2030-01-02", "Hotel receipt"),
+            ("'=SUM(1,2)", "2030-01-02", "Hotel receipt"),
+            ("Collect tickets", "2030-01-03", "Train receipt"),
+        ] {
+            let row = rows.iter().find(|r| r.get(0) == Some(title)).unwrap();
+            assert_eq!(row.get(1), Some(due));
+            assert_eq!(row.get(2), subjects.then_some(source));
+            assert!(body.contains(title.trim_start_matches('\'')) && body.contains(due));
+            assert_eq!(body.contains(source), subjects);
+        }
+        for secret in [
+            "@example.org",
+            "Check budget",
+            "Paid invoice",
+            "Pick up keys",
+            "Private travel",
+            "Check the booking",
+            "TX-12",
+        ] {
+            assert!(!data.contains(secret) && !body.contains(secret), "{secret}");
+        }
+    }
+}
+
+#[test]
+fn changing_action_owner_resets_the_attachment_and_subject_choices() {
+    let dir = tempdir().unwrap();
+    let db = seed_owners(dir.path(), true);
+    let mut app = desktop(dir.path());
+    begin_review(&mut app);
+    choose(&mut app, LEE);
+    app.wait_for("role:button[From ada@example.org]").unwrap();
+    press(&mut app, SPREADSHEET);
+    press(&mut app, SUBJECTS);
+    press(&mut app, CHANGE);
+    choose(&mut app, UNASSIGNED);
+    let bytes = draft_bytes(&mut app, &db);
+    let mail = mail_parser::MessageParser::default().parse(&bytes).unwrap();
+    assert_eq!(mail.attachments().count(), 0);
+    let text = mail.body_text(0).unwrap();
+    assert!(text.contains("Pick up keys"));
+    assert!(!text.contains("Hotel receipt") && !text.contains("Book a room"));
 }

@@ -12,6 +12,7 @@ const LEE: &str = "role:button[Follow up with lee@example.org]";
 const UNASSIGNED: &str = "role:button[Review unassigned actions]";
 const CHANGE: &str = "role:button[Change owner]";
 const SUBJECTS: &str = "role:switch[Include source subjects]";
+const SPREADSHEET: &str = "role:switch[Attach actions as CSV]";
 const FULL: &str = "role:button[Show full handoff]";
 
 fn step(title: &str, person: &str, done: bool) -> TaskStep {
@@ -184,6 +185,7 @@ fn owner_draft_uses_only_their_open_actions_and_effective_dates_across_mail() {
     let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
     let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
     assert!(message.cc().is_none() && message.bcc().is_none());
+    assert_eq!(message.attachments().count(), 0);
     let text = message
         .body_text(0)
         .unwrap()
