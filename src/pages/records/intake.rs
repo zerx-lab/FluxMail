@@ -118,6 +118,7 @@ struct Outcome {
 #[derive(Clone, Copy)]
 struct Form {
     owner: Owner,
+    records: Records,
     account: AccountId,
     rows: Stored<Rows>,
     project: Signal<String>,
@@ -143,7 +144,7 @@ impl Form {
     }
 
     fn change(self, store: Store, undo: bool) {
-        if self.busy.get_untracked() || store.folder_account_address(self.account).is_empty() {
+        if self.busy.get_untracked() || !untracked(|| self.records.matches_mailbox()) {
             return;
         }
         let edits = if undo {
@@ -186,7 +187,7 @@ impl Form {
             let mut error = None;
             let mut changed = 0;
             for (index, edit) in edits.iter().enumerate() {
-                if !self.owner.is_live() {
+                if !self.owner.is_live() || !self.records.matches_mailbox() {
                     return;
                 }
                 if self.stop.get_untracked() {
@@ -373,7 +374,7 @@ pub(super) fn dialog(
             if reviewing.get_untracked() {
                 reviewing.set(false);
             } else {
-                records.0.try_set(None);
+                records.current.try_set(None);
             }
         }
     };
@@ -407,6 +408,7 @@ pub(super) fn dialog(
             Some(untracked(|| {
                 Form {
                     owner: Owner::current(),
+                    records,
                     account,
                     rows: stored(rows),
                     project: signal(String::new()),

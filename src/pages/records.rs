@@ -21,7 +21,7 @@ use nsh_core::prelude::*;
 use super::message_actions::Targets;
 use crate::{
     i18n::tr,
-    store::{Message, Store, use_store},
+    store::{Message, Store, task_views::MailboxKey, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -55,25 +55,77 @@ enum Editor {
     Replies(Rc<MessageSummary>),
 }
 
+impl Editor {
+    fn account(&self) -> Option<AccountId> {
+        Some(match self {
+            Self::Single(request) => request.account,
+            Self::Intake(messages) => messages.first()?.account,
+            Self::Replies(sent) => sent.account,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(super) struct Records(Signal<Option<Editor>>);
+pub(super) struct Records {
+    store: Store,
+    current: Signal<Option<(MailboxKey, Editor)>>,
+}
 
 impl Records {
     pub(super) fn ensure() -> Self {
         use_context::<Self>().unwrap_or_else(|| {
-            let state = Self(signal(None));
+            let state = Self {
+                store: use_store(),
+                current: signal(None),
+            };
+            // A delegated mailbox may change under the same sign-in.
+            // Invalidate the whole form, including any nested checklist,
+            // even if the user later switches back to the first mailbox.
+            effect(move || {
+                if state.current.with(Option::is_some) && !state.matches_mailbox() {
+                    state.current.set(None);
+                    state.store.report(
+                        "office.record.closed",
+                        Message::Label("office.record.changed"),
+                    );
+                }
+            });
             provide_context(state);
             state
         })
     }
 
+    fn show(self, editor: Editor) {
+        let key = untracked(|| editor.account().and_then(|id| self.store.task_scope(id)));
+        if let Some(key) = key {
+            self.current.set(Some((key, editor)));
+        } else {
+            self.store.report(
+                "office.record.closed",
+                Message::Label("office.record.changed"),
+            );
+        }
+    }
+
+    fn matches_mailbox(self) -> bool {
+        self.current.with(|session| {
+            session.as_ref().is_some_and(|(key, editor)| {
+                editor
+                    .account()
+                    .and_then(|id| self.store.task_scope(id))
+                    .as_ref()
+                    == Some(key)
+            })
+        })
+    }
+
     pub(super) fn open(self, kind: Kind, message: &MessageSummary) {
-        self.0.set(Some(Editor::Single(Request {
+        self.show(Editor::Single(Request {
             message: message.id,
             account: message.account,
             subject: message.subject.clone(),
             kind,
-        })));
+        }));
     }
 }
 
@@ -116,7 +168,7 @@ pub(super) fn actions(targets: Targets) -> impl IntoElement {
                 move || {
                     let targets = messages();
                     if targets.len() > 1 {
-                        state.0.set(Some(Editor::Intake(Rc::new(targets))));
+                        state.show(Editor::Intake(Rc::new(targets)));
                     }
                 },
             )
@@ -128,7 +180,7 @@ pub(crate) fn record_dialog() -> impl IntoElement {
     let store = use_store();
     let state = Records::ensure();
     dynamic(move || {
-        let editor = state.0.get()?;
+        let (_, editor) = state.current.get()?;
         Some(untracked(|| {
             ui::defer_form_sync();
             let request = match editor {
@@ -152,7 +204,7 @@ pub(crate) fn record_dialog() -> impl IntoElement {
             let busy = signal(false);
             let close = move || {
                 if !busy.get_untracked() {
-                    state.0.try_set(None);
+                    state.current.try_set(None);
                 }
             };
             let title = request.kind.title();
@@ -175,7 +227,7 @@ pub(crate) fn record_dialog() -> impl IntoElement {
                             )
                             .into_element(),
                         Some(Ok(record)) => untracked(|| {
-                            form(store, request.clone(), record, busy, close).into_element()
+                            form(state, request.clone(), record, busy, close).into_element()
                         }),
                     })
                 }));
@@ -436,12 +488,13 @@ impl Fields {
 }
 
 fn form(
-    store: Store,
+    state: Records,
     request: Request,
     record: MessageRecord,
     busy: Signal<bool>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let store = state.store;
     let kind = request.kind;
     let id = request.message;
     let old = match kind {
@@ -461,7 +514,7 @@ fn form(
     };
     let error = signal(None::<Message>);
     let submit = Rc::new(move |remove| {
-        if busy.get_untracked() {
+        if busy.get_untracked() || !untracked(|| state.matches_mailbox()) {
             return;
         }
         let before = record.clone();
@@ -493,7 +546,13 @@ fn form(
                     }
                 }
             }
+            if busy.try_get() != Some(true) || !state.matches_mailbox() {
+                return;
+            }
             let result = store.save_record(id, before, updated).await;
+            if busy.try_get().is_none() {
+                return;
+            }
             busy.try_set(false);
             match result {
                 Ok(()) => close(),

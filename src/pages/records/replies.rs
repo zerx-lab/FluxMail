@@ -31,7 +31,7 @@ pub(super) fn action(store: Store, state: Records, targets: Targets) -> impl Int
                     if let [mail] = targets().as_slice()
                         && eligible(store, mail)
                     {
-                        state.0.set(Some(Editor::Replies(Rc::new(mail.clone()))));
+                        state.show(Editor::Replies(Rc::new(mail.clone())));
                     }
                 },
             )
@@ -89,8 +89,9 @@ impl Panel {
             let current = model::load(self.store, Rc::clone(&sent)).await;
             // The original dialog may have been closed or replaced.
             if self.busy.try_get() != Some(true)
-                || !self.state.0.with_untracked(|editor| {
-                    matches!(editor, Some(Editor::Replies(active)) if Rc::ptr_eq(active, &sent))
+                || !self.state.matches_mailbox()
+                || !self.state.current.with_untracked(|editor| {
+                    matches!(editor, Some((_, Editor::Replies(active))) if Rc::ptr_eq(active, &sent))
                 })
             {
                 return;
@@ -108,7 +109,7 @@ impl Panel {
                 }
             };
             if let Some(arrival) = who.mail {
-                self.state.0.set(None);
+                self.state.current.set(None);
                 self.nav.open_message(Some(arrival.mailbox), arrival.id);
                 return;
             }
@@ -117,7 +118,7 @@ impl Panel {
                     .set(Some(Message::Label("office.replies.missing")));
                 return;
             };
-            self.state.0.set(None);
+            self.state.current.set(None);
             self.nav.open_recipient_follow_up(
                 sent.id,
                 sender,
@@ -316,7 +317,7 @@ pub(super) fn dialog(
         || Some(()),
         move |(), _| model::load(store, panel.sent.get()),
     );
-    let close = move || state.0.set(None);
+    let close = move || state.current.set(None);
     let title = tr("office.replies.title");
     let refresh = ui::button(Variant::Outline, tr("office.replies.refresh"))
         .disabled(move || panel.busy.get() || loaded.loading())

@@ -1,6 +1,7 @@
 //! The mail list's header and empty states over the real engine, with sync
 //! states told and page reads held back as a slow server would.
 
+mod records;
 mod server;
 mod team;
 

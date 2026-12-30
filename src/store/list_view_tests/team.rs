@@ -51,7 +51,7 @@ pub(super) fn before_page() {
     }
 }
 
-fn update(app: &mut Headless, delegation: &str, name: &str) {
+pub(super) fn update(app: &mut Headless, delegation: &str, name: &str) {
     app.send_host_event("project-mailbox", json!(mailbox(delegation, name)))
         .unwrap();
 }

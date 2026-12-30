@@ -528,6 +528,8 @@
   "office.action.discard": "Discard edits",
   "office.action.apply": "Apply actions",
   "office.action.local": "After applying, save the follow-up to keep your changes.",
+  "office.record.closed": "Mailbox changed",
+  "office.record.changed": "The previous mailbox’s editor has closed. Select messages in the current mailbox to continue.",
   "organizer.steps.include": "Include actions and owners",
   "organizer.steps.clipboard": "This copy includes open and completed action items and their owners.",
   "organizer.steps.item": "%{number}. %{status} · %{title}",

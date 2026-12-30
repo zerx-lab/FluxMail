@@ -528,6 +528,8 @@
   "office.action.discard": "放弃修改",
   "office.action.apply": "应用行动项",
   "office.action.local": "应用后还需保存待办，才能保留这些修改。",
+  "office.record.closed": "邮箱已切换",
+  "office.record.changed": "已关闭原邮箱的编辑窗口。请在当前邮箱重新选择邮件。",
   "organizer.steps.include": "附上行动项及负责人",
   "organizer.steps.clipboard": "本次复制包含未完成和已完成的行动项及其负责人。",
   "organizer.steps.item": "%{number}. %{status} · %{title}",
