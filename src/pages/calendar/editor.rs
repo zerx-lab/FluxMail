@@ -591,18 +591,46 @@ impl Fields {
 
     /// What the person changed since `base`, over the event as it is in
     /// `latest`.
-    fn rebased(&self, base: &Self, latest: &Self) -> Self {
+    fn rebased(&self, base: &Self, latest: &Self) -> Result<Self, &'static str> {
+        // Unlike a switch of scope, a refresh keeps edits to the guest list,
+        // alerts and rule. Don't lose an answer or combine unrelated edits to
+        // the same list or recurrence rule.
+        fn reconcile<T: PartialEq>(mine: T, old: T, next: T) -> Result<T, &'static str> {
+            if mine == old {
+                Ok(next)
+            } else if next == old || next == mine {
+                Ok(mine)
+            } else {
+                Err("calendar.team.changed")
+            }
+        }
+        let (repeat, count) = reconcile(
+            (self.repeat, &self.count),
+            (base.repeat, &base.count),
+            (latest.repeat, &latest.count),
+        )?;
         let carried = self.clone().carried(base, latest, Some);
         // An end changed on its own is what the person chose: it does not move
         // along with a start that changed elsewhere.
         let end_alone =
             self.end != base.end && (self.start, self.all_day) == (base.start, base.all_day);
-        Self {
+        Ok(Self {
             end: if end_alone { self.end } else { carried.end },
             calendar: kept(self.calendar, &base.calendar, &latest.calendar),
-            repeat: kept(self.repeat, &base.repeat, &latest.repeat),
+            attendees: Rc::clone(reconcile(
+                &self.attendees,
+                &base.attendees,
+                &latest.attendees,
+            )?),
+            reminders: Rc::clone(reconcile(
+                &self.reminders,
+                &base.reminders,
+                &latest.reminders,
+            )?),
+            repeat,
+            count: count.clone(),
             ..carried
-        }
+        })
     }
 
     /// Its end once it starts at `start`, as long as it is.
@@ -935,7 +963,7 @@ async fn over_latest(
         Fields::new(&edit, None)
     };
     mine.rebased(base, &latest)
-        .draft(&edit, &latest, scope)
+        .and_then(|fields| fields.draft(&edit, &latest, scope))
         .map_err(Message::Label)
 }
 
@@ -1856,4 +1884,68 @@ fn choice_field(
             }))
             .children(items.into_iter().map(move |item| item.disabled(disabled))),
         )
+}
+
+#[test]
+fn rebasing_keeps_guest_alert_and_count_edits_without_overwriting_a_new_answer() {
+    use fluxmail_proto::ParticipantRole;
+
+    let guest = Participant {
+        address: "pat@example.org".into(),
+        name: None,
+        role: ParticipantRole::Required,
+        status: ParticipationStatus::NeedsAction,
+        rsvp: true,
+    };
+    let base = Fields {
+        title: "Design sync".into(),
+        location: String::new(),
+        description: String::new(),
+        attendees: Rc::new(vec![guest.clone()]),
+        start: None,
+        end: None,
+        all_day: false,
+        calendar: None,
+        reminders: Rc::default(),
+        repeat: Repeat::Weekly,
+        count: "3".into(),
+    };
+    let mine = Fields {
+        attendees: Rc::new(vec![Participant {
+            role: ParticipantRole::Optional,
+            ..guest.clone()
+        }]),
+        reminders: Rc::new(vec![EventReminder { minutes_before: 15 }]),
+        count: "5".into(),
+        ..base.clone()
+    };
+    let renamed = Fields {
+        title: "Product sync".into(),
+        ..base.clone()
+    };
+    let expected = Fields {
+        title: renamed.title.clone(),
+        ..mine.clone()
+    };
+    assert!(mine.rebased(&base, &renamed).unwrap() == expected);
+    assert!(renamed.rebased(&base, &mine).unwrap() == expected);
+    let answered = Fields {
+        attendees: Rc::new(vec![Participant {
+            status: ParticipationStatus::Accepted,
+            ..guest
+        }]),
+        ..base.clone()
+    };
+    assert!(matches!(
+        mine.rebased(&base, &answered),
+        Err("calendar.team.changed")
+    ));
+    let rescheduled = Fields {
+        repeat: Repeat::Monthly,
+        ..base.clone()
+    };
+    assert!(matches!(
+        mine.rebased(&base, &rescheduled),
+        Err("calendar.team.changed")
+    ));
 }
