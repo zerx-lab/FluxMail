@@ -679,6 +679,8 @@
   "office.nudge.all": "Show full handoff",
   "office.nudge.subject": "Open action items",
   "office.nudge.hint": "This list includes the group’s open actions and due dates. Review the draft and enter the recipients yourself.",
+  "office.nudge.filtered_hint": "This checklist only includes open actions and due dates for the filtered group. Check namesakes before entering recipients. Clear the owner or unassigned filter for a full handoff.",
+  "office.nudge.variants": "These owner labels differ only in capitalization. Check the spelling and choose one group to follow up with.",
   "office.nudge.subjects": "Include source subjects",
   "office.nudge.private": "Subjects may mention other people or confidential projects.",
   "office.nudge.item": "%{number}. %{title} (%{due})",

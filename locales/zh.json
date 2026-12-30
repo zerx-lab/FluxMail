@@ -679,6 +679,8 @@
   "office.nudge.all": "查看完整交接清单",
   "office.nudge.subject": "未完成的行动项",
   "office.nudge.hint": "只列出本组的行动内容和截止日期。草稿收件人留空，请核对内容并手动填写。",
+  "office.nudge.filtered_hint": "清单只包含当前筛选组的未完成行动和截止日期。同名标签会合并，请核对后自行填写收件人。需要完整交接时，先清除负责人或未分配筛选。",
+  "office.nudge.variants": "这些负责人标签只有大小写不同。请核对拼写，选择本次要跟进的一组。",
   "office.nudge.subjects": "附上来源邮件主题",
   "office.nudge.private": "邮件主题可能提到其他人或保密项目。",
   "office.nudge.item": "%{number}. %{title}（%{due}）",

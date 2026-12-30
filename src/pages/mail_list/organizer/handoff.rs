@@ -22,6 +22,7 @@ use crate::{
 pub(super) struct Selection {
     kind: Kind,
     rows: Rc<Vec<OrganizerItem>>,
+    groups: owners::Groups,
 }
 
 fn subject(kind: Kind) -> &'static str {
@@ -45,10 +46,16 @@ pub(super) fn button(
             Section::Expenses => (Kind::Expense, expense::validate(&rows)),
             _ => return,
         };
-        match checked {
-            Ok(_) => state.handoff.set(Some(Selection {
+        match checked.and_then(|_| {
+            owners::Groups::for_view(
+                untracked(|| state.query().view),
+                if kind == Kind::Task { &rows } else { &[] },
+            )
+        }) {
+            Ok(groups) => state.handoff.set(Some(Selection {
                 kind,
                 rows: Rc::new(rows),
+                groups,
             })),
             Err(issue) => state.issue.set(Some(issue)),
         }
@@ -71,14 +78,14 @@ pub(super) fn button(
 
 pub(super) fn dialog(state: Center) -> impl IntoElement {
     dynamic(move || {
-        let Selection { kind, rows } = state.handoff.get()?;
+        let Selection { kind, rows, groups } = state.handoff.get()?;
         let id = team::account(&rows).ok()?;
         state.store.notifications().defer_sync();
-        let scope = owners::Scope::new(if kind == Kind::Task { &rows } else { &[] });
+        let scope = owners::Scope::new(groups);
         let picked = signal(None::<ComposeSender>);
         Some(dynamic(move || {
             if scope.picking.get() {
-                return untracked(|| scope.picker().into_element());
+                return untracked(|| scope.picker(move || state.handoff.set(None)).into_element());
             }
             let owner = scope.selected.get();
             // Re-enter the review with private fields off, but keep any
@@ -512,6 +519,8 @@ fn form(
                     .child(ui::caption(move || store.folder_account_address(id)).truncate())
                     .child(ui::note(tr(if expense {
                         "office.claim.hint"
+                    } else if scope.filtered {
+                        "office.nudge.filtered_hint"
                     } else if owner.is_some() {
                         "office.nudge.hint"
                     } else {

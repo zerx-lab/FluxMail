@@ -1,6 +1,9 @@
 //! One owner's checklist is narrower than a handoff, even when the two
 //! views use the same selection and the owner looks like an email address.
 
+#[path = "by_owner/filtered.rs"]
+mod filtered;
+
 use super::*;
 
 const BY_OWNER: &str = "role:button[Follow up by owner]";

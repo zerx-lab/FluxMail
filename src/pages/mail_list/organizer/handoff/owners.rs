@@ -1,12 +1,12 @@
 //! A separate, opt-in handoff for one action owner. Never treat the local
 //! label as an address, or interpolate it into the mail or clipboard text.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
-use fluxmail_proto::{MailTask, OrganizerItem, TaskStatus};
+use fluxmail_proto::{MailTask, OrganizerItem, OrganizerView, TaskFilter, TaskStatus};
 use nsh_core::prelude::*;
 
-use super::{ButtonSize, Variant, line, model, records, tr, ui};
+use super::{ButtonSize, Message, Variant, line, model, records, tr, ui};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Owner {
@@ -85,40 +85,76 @@ fn active(row: &OrganizerItem) -> Option<&MailTask> {
         .filter(|task| task.status != TaskStatus::Done)
 }
 
-fn owners(rows: &[OrganizerItem]) -> Vec<Owner> {
-    // Exact labels only. A similar spelling, an address book entry or the
-    // parent task's contact is not evidence of an assignment.
-    let mut counts = BTreeMap::new();
-    for step in rows
-        .iter()
-        .filter_map(active)
-        .flat_map(|t| &t.steps)
-        .filter(|s| !s.done)
-    {
-        *counts.entry(step.person.as_str()).or_insert(0) += 1;
-    }
-    counts
-        .into_iter()
-        .map(|(label, count)| Owner {
-            label: label.to_owned(),
-            count,
+#[derive(Clone, PartialEq)]
+pub(super) struct Groups {
+    owners: Rc<Vec<Owner>>,
+    filtered: bool,
+}
+
+impl Groups {
+    /// The inbox filter finds all case variants. A handoff keeps exact
+    /// spellings separate and asks which group to share if more than one
+    /// matched. Never fall back to handing off the entire parent task.
+    pub(super) fn for_view(view: OrganizerView, rows: &[OrganizerItem]) -> Result<Self, Message> {
+        let limit = match &view {
+            OrganizerView::StepTasks { owner, .. } => Some(owner.trim()),
+            OrganizerView::Tasks(TaskFilter::UnassignedSteps)
+            | OrganizerView::TeamTasks {
+                filter: TaskFilter::UnassignedSteps,
+                ..
+            } => Some(""),
+            _ => None,
+        };
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            let mut matched = false;
+            for step in active(row)
+                .into_iter()
+                .flat_map(|t| &t.steps)
+                .filter(|s| !s.done)
+            {
+                if limit.is_none_or(|label| step.person.eq_ignore_ascii_case(label)) {
+                    *counts.entry(step.person.as_str()).or_insert(0) += 1;
+                    matched = true;
+                }
+            }
+            if limit.is_some() && !matched {
+                return Err(Message::Label("organizer.changed_selection"));
+            }
+        }
+        let owners = counts
+            .into_iter()
+            .map(|(label, count)| Owner {
+                label: label.to_owned(),
+                count,
+            })
+            .collect();
+        Ok(Self {
+            owners: Rc::new(owners),
+            filtered: limit.is_some(),
         })
-        .collect()
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Scope {
-    owners: Stored<Vec<Owner>>,
+    owners: Stored<Rc<Vec<Owner>>>,
+    pub(super) filtered: bool,
     pub(super) selected: Signal<Option<Owner>>,
     pub(super) picking: Signal<bool>,
 }
 
 impl Scope {
-    pub(super) fn new(rows: &[OrganizerItem]) -> Self {
+    pub(super) fn new(groups: Groups) -> Self {
+        let initial = match groups.owners.as_slice() {
+            [only] if groups.filtered => Some(only.clone()),
+            _ => None,
+        };
         Self {
-            owners: stored(owners(rows)),
-            selected: signal(None),
-            picking: signal(false),
+            owners: stored(groups.owners),
+            filtered: groups.filtered,
+            picking: signal(groups.filtered && initial.is_none()),
+            selected: signal(initial),
         }
     }
 
@@ -126,8 +162,14 @@ impl Scope {
         self.owners.with(|owners| !owners.is_empty())
     }
 
-    pub(super) fn picker(self) -> impl IntoElement {
-        let close = move || self.picking.set(false);
+    pub(super) fn picker(self, cancel: impl Fn() + Copy + 'static) -> impl IntoElement {
+        let close = move || {
+            if self.filtered && self.selected.with_untracked(Option::is_none) {
+                cancel();
+            } else {
+                self.picking.set(false);
+            }
+        };
         let search = signal(String::new());
         let visible = computed(move || {
             let needle = search.get().trim().to_lowercase();
@@ -204,7 +246,11 @@ impl Scope {
                     .flex_1()
                     .min_h(px(0.0))
                     .gap_2()
-                    .child(ui::note(tr("office.nudge.match")))
+                    .child(ui::note(tr(if self.filtered {
+                        "office.nudge.variants"
+                    } else {
+                        "office.nudge.match"
+                    })))
                     .child(ui::text_field("office.nudge.search", search))
                     .child(when(
                         move || visible.with(Vec::is_empty),
@@ -246,24 +292,26 @@ impl Scope {
             .gap_2()
             .child(ui::caption(name))
             .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        ui::sized_button(
-                            Variant::Outline,
-                            ButtonSize::Sm,
-                            tr("office.nudge.change"),
-                        )
-                        .disabled(disabled)
-                        .on_press(move || self.picking.set(true)),
-                    )
-                    .child(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("office.nudge.all"))
+                (!self.filtered || self.owners.with(|owners| owners.len() > 1)).then(|| {
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            ui::sized_button(
+                                Variant::Outline,
+                                ButtonSize::Sm,
+                                tr("office.nudge.change"),
+                            )
                             .disabled(disabled)
-                            .on_press(move || self.selected.set(None)),
-                    ),
+                            .on_press(move || self.picking.set(true)),
+                        )
+                        .child((!self.filtered).then(|| {
+                            ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("office.nudge.all"))
+                                .disabled(disabled)
+                                .on_press(move || self.selected.set(None))
+                        }))
+                }),
             )
             .child(
                 ui::switch_row(
