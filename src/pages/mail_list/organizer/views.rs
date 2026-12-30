@@ -14,6 +14,8 @@ use crate::{
 fn filter(period: Period) -> Filter {
     match period {
         Period::Active => Filter::Active,
+        Period::OpenSteps => Filter::OpenSteps,
+        Period::UnassignedSteps => Filter::UnassignedSteps,
         Period::Overdue => Filter::Overdue,
         Period::Today => Filter::Today,
         Period::Future => Filter::Future,
@@ -31,6 +33,8 @@ fn capture(state: Center) -> Option<Filters> {
     }
     let period = match state.filter.get() {
         Filter::Active => Period::Active,
+        Filter::OpenSteps => Period::OpenSteps,
+        Filter::UnassignedSteps => Period::UnassignedSteps,
         Filter::Overdue => Period::Overdue,
         Filter::Today => Period::Today,
         Filter::Future => Period::Future,

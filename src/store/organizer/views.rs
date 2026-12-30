@@ -16,6 +16,8 @@ pub(crate) const CHANGED: &str = "organizer.team.views_changed";
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Period {
     Active,
+    OpenSteps,
+    UnassignedSteps,
     Overdue,
     Today,
     Future,

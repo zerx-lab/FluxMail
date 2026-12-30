@@ -33,6 +33,8 @@ impl Section {
         match self {
             Self::Tasks => vec![
                 Filter::Active,
+                Filter::OpenSteps,
+                Filter::UnassignedSteps,
                 Filter::Overdue,
                 Filter::Today,
                 Filter::Future,
@@ -83,6 +85,8 @@ impl Section {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Filter {
     Active,
+    OpenSteps,
+    UnassignedSteps,
     Overdue,
     Today,
     Future,
@@ -111,6 +115,8 @@ impl Filter {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Active => "organizer.active",
+            Self::OpenSteps => "office.step_filter.open",
+            Self::UnassignedSteps => "office.step_filter.unassigned",
             Self::Overdue => "organizer.overdue",
             Self::Today => "organizer.deadline.today",
             Self::Future => "organizer.deadline.future",
@@ -144,6 +150,8 @@ impl Filter {
     pub(super) fn view(self, now: i64, through: i64) -> OrganizerView {
         match self {
             Self::Active => OrganizerView::Tasks(TaskFilter::Active),
+            Self::OpenSteps => OrganizerView::Tasks(TaskFilter::OpenSteps),
+            Self::UnassignedSteps => OrganizerView::Tasks(TaskFilter::UnassignedSteps),
             Self::Overdue => OrganizerView::Tasks(TaskFilter::DueBy(now)),
             Self::Today | Self::Future => OrganizerView::Tasks(if self == Self::Today {
                 TaskFilter::DueWithin {

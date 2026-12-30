@@ -541,6 +541,8 @@ fn panel(state: Center) -> impl IntoElement {
                                     return limits.summary();
                                 }
                                 let key = match state.filter.get() {
+                                    Filter::OpenSteps => "office.step_filter.open_hint",
+                                    Filter::UnassignedSteps => "office.step_filter.unassigned_hint",
                                     Filter::Subscriptions(Some(
                                         fluxmail_proto::SubscriptionFilter::LaterMail,
                                     )) => "organizer.lists.later_hint",

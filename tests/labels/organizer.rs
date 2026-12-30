@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "organizer/action_items.rs"]
 mod action_items;
+#[path = "organizer/step_filters.rs"]
+mod step_filters;
 
 const OPEN: &str = "role:button[Mail organizer]";
 const SAVE: &str = "role:button[Save record]";
