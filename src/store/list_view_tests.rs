@@ -73,6 +73,9 @@ impl Backend for HoldingBackend {
         if matches!(&query, Query::Organizer(_)) {
             team::before_page();
         }
+        if matches!(&query, Query::ValidateAttachments { files } if files.len() == 2) {
+            team::attachments::before_commit();
+        }
         let remote = match &query {
             Query::SearchChecked {
                 search,

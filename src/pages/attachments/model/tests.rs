@@ -358,7 +358,7 @@ fn showing_more_names_the_first_new_file_and_finds_every_row_again() {
 fn another_order_keeps_the_choices_and_another_search_does_not() {
     let question = |query: &str, sort| {
         (
-            Vec::new(),
+            Mailboxes::new(),
             AttachmentFilter {
                 query: query.into(),
                 sort,
@@ -374,5 +374,25 @@ fn another_order_keeps_the_choices_and_another_search_does_not() {
     assert!(display.ask(question("plan", ui::attachments::Sort::Largest)));
     assert_eq!(display.choices.selection.count, 1);
     assert!(display.ask(question("plane", ui::attachments::Sort::Largest)));
+    assert_eq!(display.choices.selection.count, 0);
+}
+
+#[test]
+fn unified_selection_survives_an_added_account_but_not_removal_or_a_new_delegation() {
+    let first = AccountId::new(1);
+    let other = AccountId::new(2);
+    let mut display = Display::default();
+    let ask = |display: &mut Display, accounts| {
+        assert!(display.ask((accounts, AttachmentFilter::default())));
+        display.replace(vec![group(1, &["plan.pdf"])]);
+    };
+    ask(&mut display, Mailboxes::from([(first, 0)]));
+    display.select(MessageId::new(1), None);
+    ask(&mut display, Mailboxes::from([(first, 0), (other, 0)]));
+    assert_eq!(display.choices.selection.count, 1);
+    ask(&mut display, Mailboxes::from([(first, 0)]));
+    assert_eq!(display.choices.selection.count, 0);
+    display.select(MessageId::new(1), None);
+    ask(&mut display, Mailboxes::from([(first, 2)]));
     assert_eq!(display.choices.selection.count, 0);
 }

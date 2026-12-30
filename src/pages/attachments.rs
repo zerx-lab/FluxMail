@@ -475,7 +475,11 @@ fn center(
     // cancel both requests and clear all displayed names immediately.
     let scope = computed(move || {
         let selected = account.get();
-        let members = selected.map_or_else(|| store.account_ids(), |id| vec![id]);
+        let members = selected
+            .map_or_else(|| store.account_ids(), |id| vec![id])
+            .into_iter()
+            .map(|id| (id, store.sender_epoch(id)))
+            .collect::<model::Mailboxes>();
         (selected, members)
     });
     // Manual searches can be compared across accounts. A saved set of
@@ -553,14 +557,20 @@ fn center(
             if previous.with(|old| old.as_ref() != Some(&scope)) {
                 // Adding an account can expand the list without invalidating
                 // an ongoing transfer. Switching or losing its scope cannot.
-                if previous.with(|old| {
-                    old.as_ref().is_some_and(|(selected, members)| {
-                        *selected != account || members.iter().any(|id| !scope.1.contains(id))
-                    })
-                }) {
-                    center.retention.dismiss();
-                    center.transfer.cancel();
-                }
+                previous.with(|old| {
+                    if let Some((selected, members)) = old {
+                        if *selected != account || model::replaced(members, &scope.1) {
+                            center.retention.dismiss();
+                        }
+                        // An existing transfer checks mailbox epochs per file,
+                        // so a change in one mailbox can spare unrelated files.
+                        if *selected != account
+                            || members.keys().any(|id| !scope.1.contains_key(id))
+                        {
+                            center.transfer.cancel();
+                        }
+                    }
+                });
                 previous.replace(Some(scope));
                 center.unresolved.set(0);
                 scanned.replace(false);
@@ -590,9 +600,9 @@ fn center(
         move |(question, (account, ids), (_, more)), _| {
             // Another account's mail must not linger, even dimmed.
             let foreign = display.with_untracked(|d| {
-                d.question
-                    .as_ref()
-                    .is_some_and(|(accounts, filter)| *accounts != ids || filter.account != account)
+                d.question.as_ref().is_some_and(|(accounts, filter)| {
+                    model::replaced(accounts, &ids) || filter.account != account
+                })
             });
             let changed = foreign || prior.with(|old| *old != question);
             // The text as written, terms like `from:` included. Everything
@@ -664,7 +674,15 @@ fn center(
                     // Unlike saving, never send or retain a partial selection
                     // without letting the user confirm the surviving files.
                     match center.gather().await {
-                        Some((files, 0)) if !files.is_empty() => {
+                        Some((files, 0))
+                            if !files.is_empty()
+                                && display
+                                    .with_untracked(|d| d.question.as_ref() == Some(&question))
+                                && question
+                                    .0
+                                    .iter()
+                                    .all(|(&id, &epoch)| store.sender_epoch(id) == epoch) =>
+                        {
                             if let Pending::Retain(keep) = operation {
                                 center.retention.start(files, keep);
                             } else {
