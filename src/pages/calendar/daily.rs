@@ -12,7 +12,7 @@ use fluxmail_proto::{Account, MessageId, ServerSettings};
 use jiff::civil::Date;
 use nsh_core::prelude::*;
 
-use self::tasks::{Group, Mailbox, Task, Tasks, Turn};
+use self::tasks::{Deadline, Group, Mailbox, Task, Tasks, Turn};
 use super::{
     Planner, Shown, agenda,
     model::{Entry, Key},
@@ -379,6 +379,11 @@ fn render(planner: Planner, records: Records, tasks: Tasks, row: Row) -> AnyElem
 }
 
 fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> impl IntoElement {
+    let (edit, source) = match task.deadline {
+        Deadline::Local => ("calendar.team.daily.edit", "calendar.team.daily.detail"),
+        Deadline::Reply => ("calendar.team.daily.local", "calendar.team.daily.reply"),
+        Deadline::Server => ("calendar.team.daily.local", "calendar.team.daily.server"),
+    };
     let task = stored(task);
     let title = move || {
         task.with(|task| {
@@ -401,7 +406,7 @@ fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> i
                 time
             };
             let status = nsh_core::t!(records::task_label(task.status));
-            nsh_core::t!("calendar.team.daily.detail", status = status, time = time)
+            nsh_core::t!(source, status = status, time = time)
         })
     };
     let owner = Owner::current();
@@ -452,7 +457,7 @@ fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> i
             ui::organizer_row(title, context, detail, || false, move || late)
                 .accessibility_label(move || {
                     Some(SharedString::from(nsh_core::t!(
-                        "calendar.team.daily.edit",
+                        edit,
                         title = title(),
                         account = context(),
                         detail = detail()

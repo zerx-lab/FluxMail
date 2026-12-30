@@ -68,12 +68,20 @@ pub(super) struct Mailbox {
     pub(super) label: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Deadline {
+    Local,
+    Reply,
+    Server,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Task {
     pub(super) mailbox: Rc<Mailbox>,
     pub(super) message: MessageId,
     pub(super) subject: String,
     pub(super) due: i64,
+    pub(super) deadline: Deadline,
     pub(super) status: TaskStatus,
 }
 
@@ -90,6 +98,21 @@ struct Scope {
 impl Scope {
     fn task(&self, item: OrganizerItem) -> Option<Rc<Task>> {
         let (status, due) = records::team::effective(&item);
+        // Mirror the precedence in effective(). A local follow-up without
+        // its own date still inherits a reply reminder or a mailbox flag.
+        let deadline = if item
+            .record
+            .task
+            .as_ref()
+            .and_then(|task| task.due)
+            .is_some()
+        {
+            Deadline::Local
+        } else if item.reminder.is_some() {
+            Deadline::Reply
+        } else {
+            Deadline::Server
+        };
         let mailbox = self
             .mailboxes
             .iter()
@@ -99,6 +122,7 @@ impl Scope {
             message: item.message.id,
             subject: item.message.subject,
             due: due?,
+            deadline,
             status,
         }))
     }

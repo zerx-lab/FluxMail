@@ -6031,3 +6031,95 @@ fn phone_day_plan_pages_real_tasks_and_never_reuses_a_cursor_in_another_mailbox(
     app.wait_for("role:button[Mail tasks · All local mail accounts]")
         .unwrap();
 }
+
+#[test]
+fn day_plan_distinguishes_reply_and_server_deadlines_from_the_saved_local_date() {
+    use fluxmail_engine::{MailboxRecord, NewMessage};
+    use fluxmail_proto::{FollowUp, MailboxRole, MessageRecord, ReplyReminder, TaskStatus};
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    personal(&mut db);
+    let ids = daily_mail(
+        &mut db,
+        "ada@example.org",
+        &[
+            ("Proposal", NEW_YEAR + 11 * HOUR, TaskStatus::Open),
+            ("Travel", NEW_YEAR + HOUR, TaskStatus::Open),
+        ],
+    );
+    let &[local, server] = ids.as_slice() else {
+        panic!("Expected two deliveries");
+    };
+    assert!(
+        db.set_message_record(server, &MessageRecord::default())
+            .unwrap()
+    );
+    let account = db.accounts().unwrap().first().unwrap().id;
+    let sent = db
+        .insert_mailbox(
+            account,
+            &MailboxRecord {
+                remote: "Sent".into(),
+                path: vec!["Sent".into()],
+                role: MailboxRole::Sent,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox;
+    let reply = db.insert_messages(sent.id, vec![NewMessage {
+        uid: 1,
+        subject: "Quote".into(),
+        date: NEW_YEAR - DAY,
+        raw: Some(b"From: ada@example.org\r\nTo: team@example.org\r\nSubject: Quote\r\n\r\nPlease reply.\r\n".to_vec()),
+        ..NewMessage::default()
+    }]).unwrap().added.first().unwrap().id;
+    let flag = Some(FollowUp {
+        due: Some(NEW_YEAR + 9 * HOUR),
+        completed: None,
+    });
+    let stored_flags = db
+        .set_follow_ups(&[(local, flag), (server, flag), (reply, flag)])
+        .unwrap();
+    assert_eq!(stored_flags.len(), 3);
+    let alarm = ReplyReminder {
+        message: reply,
+        account,
+        due: NEW_YEAR + 10 * HOUR,
+        fired: false,
+    };
+    db.put_reply_reminder(&alarm).unwrap();
+    drop(db);
+
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Day plan]");
+    app.wait_for("Mail due later today · 3").unwrap();
+    app.wait_for("text:Server follow-up · 9:00 AM · To do")
+        .unwrap();
+    app.wait_for("text:Reply reminder · 10:00 AM · Waiting for reply")
+        .unwrap();
+    app.wait_for("text:To do · Due 11:00 AM").unwrap();
+    app.press("role:button[/^Edit local follow-up for Travel .*Server follow-up/]")
+        .unwrap();
+    app.wait_for(SAVE_FOLLOW_UP).unwrap();
+    let due = "label:Due date (YYYY-MM-DD)";
+    assert_eq!(app.screen().input_text(due).unwrap(), Some(""));
+    app.type_text(due, "2030-01-02").unwrap();
+    app.press(SAVE_FOLLOW_UP).unwrap();
+    app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
+    app.wait_for("Mail due later today · 2").unwrap();
+    assert!(!has(&app, "text:Travel"));
+    drop(app);
+
+    let db = database(dir.path());
+    assert_eq!(db.reply_reminders().unwrap(), [alarm]);
+    let messages = db.summaries(&[local, server, reply]).unwrap();
+    assert_eq!(messages.len(), 3);
+    assert!(messages.iter().all(|m| m.follow_up == flag));
+    let record = db.message_record(server).unwrap().unwrap();
+    assert_eq!(record.task.unwrap().due, Some(NEW_YEAR + 2 * DAY - 1));
+}
