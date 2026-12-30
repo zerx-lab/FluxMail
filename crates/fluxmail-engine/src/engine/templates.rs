@@ -79,6 +79,43 @@ impl Engine {
         &self,
         request: MergeRequest,
         selection: Option<fluxmail_proto::ContactMergeSelection>,
+        receipt: Option<fluxmail_proto::Bytes>,
+    ) -> Result<(), Error> {
+        if receipt
+            .as_ref()
+            .is_some_and(|token| token.0.len() != MergeRequest::RECEIPT_BYTES)
+        {
+            return Err(invalid("invalid mail merge receipt identifier"));
+        }
+        let account = request.account;
+        let identity = request.identity;
+        let first = request.compose;
+        let rows = u32::try_from(request.rows.len()).unwrap_or(u32::MAX);
+        let mut queued = Vec::new();
+        let result = self.queue_merge(request, selection, &mut queued);
+        if let Some(receipt) = receipt {
+            // A failed command may have committed any prefix, including all
+            // the rows. Report it independently of the final outbox read.
+            let announced = self.shared.lock().map(|storage| {
+                storage.publish(Event::MergeQueued {
+                    receipt,
+                    account,
+                    identity,
+                    first,
+                    rows,
+                    queued,
+                });
+            });
+            return result.and(announced);
+        }
+        result
+    }
+
+    fn queue_merge(
+        &self,
+        request: MergeRequest,
+        selection: Option<fluxmail_proto::ContactMergeSelection>,
+        queued: &mut Vec<fluxmail_proto::OutboxId>,
     ) -> Result<(), Error> {
         if request.rows.is_empty() {
             return Err(invalid("a mail merge needs at least one row"));
@@ -138,7 +175,7 @@ impl Engine {
             draft.expected_sender.clone_from(&expected_sender);
             draft
         });
-        self.send_all(account, drafts, check)
+        self.send_all(account, drafts, check, queued)
     }
 
     /// The template, and the identity a draft of it for `account` is sent

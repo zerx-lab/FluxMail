@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use fluxmail_proto::{
-    AttachmentContent, Command, ComposeId, Correspondent, Event, FailureKind, IdentityFields,
-    MergeRequest, MergeRow, NewAttachment, OutboxItem, Query, Response, Template, TemplateDraft,
-    TemplateId, TemplateRequest,
+    AttachmentContent, Bytes, Command, ComposeId, Correspondent, Event, FailureKind,
+    IdentityFields, MergeRequest, MergeRow, NewAttachment, OutboxItem, Query, Response, Template,
+    TemplateDraft, TemplateId, TemplateRequest,
 };
 
 use super::{Context, fill};
@@ -413,6 +413,7 @@ fn a_changed_template_cannot_queue_unchecked_files_for_any_row() {
         })
         .unwrap();
     let result = rig.engine.execute(Command::SendMerge {
+        receipt: None,
         request: MergeRequest {
             template: approved.id,
             checked_attachments: approved.draft.attachments,
@@ -431,6 +432,164 @@ fn a_changed_template_cannot_queue_unchecked_files_for_any_row() {
 }
 
 #[test]
+fn merge_receipt_preflight_refusal_is_empty_and_malformed_tokens_cannot_send() {
+    let (rig, sent) = Rig::sending(rig::server());
+    add(&rig, "Welcome", &greeting()).unwrap();
+    let template = templates(&rig)[0].id;
+    let mut request = MergeRequest {
+        template,
+        checked_attachments: vec![],
+        account: rig.account,
+        identity: None,
+        expected_sender: None,
+        compose: ComposeId(8),
+        rows: vec![row("ann@example.org", &[])],
+    };
+    for size in [
+        0,
+        MergeRequest::RECEIPT_BYTES - 1,
+        MergeRequest::RECEIPT_BYTES + 1,
+    ] {
+        assert!(matches!(
+            rig.engine.execute(Command::SendMerge {
+                request: request.clone(),
+                receipt: Some(Bytes(vec![7; size])),
+            }),
+            Err(Error::InvalidTemplate(_))
+        ));
+    }
+    assert!(
+        !rig.drain()
+            .iter()
+            .any(|event| matches!(event, Event::MergeQueued { .. }))
+    );
+    request.template = TemplateId::new(999);
+    let receipt = Bytes(vec![8; MergeRequest::RECEIPT_BYTES]);
+    assert!(matches!(
+        rig.engine.execute(Command::SendMerge {
+            request,
+            receipt: Some(receipt.clone()),
+        }),
+        Err(Error::TemplateNotFound(_))
+    ));
+    assert_eq!(
+        rig.drain()
+            .into_iter()
+            .filter(|event| matches!(event, Event::MergeQueued { .. }))
+            .collect::<Vec<_>>(),
+        [Event::MergeQueued {
+            receipt,
+            account: rig.account,
+            identity: None,
+            first: ComposeId(8),
+            rows: 1,
+            queued: Vec::new(),
+        },]
+    );
+    assert!(outbox(&rig).is_empty());
+    assert!(sent.all().is_empty());
+}
+
+#[test]
+fn merge_receipt_survives_final_announcement_failure_and_a_delivery_before_readback() {
+    for fail_at_end in [false, true] {
+        let (rig, sent) = Rig::sending(rig::server());
+        add(&rig, "Welcome", &greeting()).unwrap();
+        let template = templates(&rig)[0].id;
+        let events = rig.engine.subscribe();
+        let receipt = Bytes(vec![9; MergeRequest::RECEIPT_BYTES]);
+        if fail_at_end {
+            rig.fx.storage.fail_next_outbox_read();
+        } else {
+            rig.fx.storage.refuse_next_enqueue(ComposeId(101));
+        }
+        let result = rig.engine.execute(Command::SendMerge {
+            receipt: Some(receipt.clone()),
+            request: MergeRequest {
+                template,
+                checked_attachments: Vec::new(),
+                account: rig.account,
+                identity: None,
+                expected_sender: None,
+                compose: ComposeId(100),
+                rows: vec![row("ann@example.org", &[]), row("ben@example.org", &[])],
+            },
+        });
+        assert!(result.is_err());
+        // Drain through the scripted worker *before* reading either the
+        // queue or the events, as when the UI was busy until now.
+        rig.sync();
+        assert!(outbox(&rig).is_empty());
+        let delivered = sent.all().len();
+        assert_eq!(delivered, if fail_at_end { 2 } else { 1 });
+        let events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        let sent_ids = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::MessageSent { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent_ids.len(), delivered);
+        assert_eq!(
+            events
+                .into_iter()
+                .filter(|event| matches!(event, Event::MergeQueued { .. }))
+                .collect::<Vec<_>>(),
+            [Event::MergeQueued {
+                receipt,
+                account: rig.account,
+                identity: None,
+                first: ComposeId(100),
+                rows: 2,
+                queued: sent_ids,
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_worker_can_finish_the_first_merge_row_before_the_next_row_fails() {
+    let (rig, sent) = Rig::sending(rig::server());
+    add(&rig, "Welcome", &greeting()).unwrap();
+    let template = templates(&rig)[0].id;
+    let events = rig.engine.subscribe();
+    let drafts = [100, 101].into_iter().map(|number| {
+        if number == 101 {
+            // send_all has not woken the worker yet. An independent sync
+            // round can nevertheless claim and finish the first message.
+            rig.sync();
+            assert!(outbox(&rig).is_empty());
+            assert_eq!(sent.all().len(), 1);
+            rig.fx.storage.refuse_next_enqueue(ComposeId(number));
+        }
+        rig.engine
+            .template_draft(&TemplateRequest {
+                template,
+                account: rig.account,
+                compose: ComposeId(number),
+                identity: None,
+                values: BTreeMap::new(),
+            })
+            .unwrap()
+    });
+    let mut queued = Vec::new();
+    assert!(
+        rig.engine
+            .send_all(rig.account, drafts, None, &mut queued)
+            .is_err()
+    );
+    let delivered = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::MessageSent { id, .. } => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(queued, [delivered]);
+    assert!(outbox(&rig).is_empty());
+}
+
+#[test]
 fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
     let (rig, _) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();
@@ -438,6 +597,7 @@ fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
     let error = rig
         .engine
         .execute(Command::SendMerge {
+            receipt: None,
             request: MergeRequest {
                 template,
                 checked_attachments: Vec::new(),
@@ -461,6 +621,7 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
 
     rig.engine
         .execute(Command::SendMerge {
+            receipt: None,
             request: MergeRequest {
                 template,
                 checked_attachments: Vec::new(),
@@ -530,6 +691,7 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
 
     rig.engine
         .execute(Command::SendMerge {
+            receipt: None,
             request: MergeRequest {
                 template,
                 checked_attachments: Vec::new(),
@@ -559,6 +721,7 @@ fn a_mail_merge_that_cannot_run_as_a_whole_queues_nothing() {
     let template = templates(&rig)[0].id;
     let merge = |template, compose: u64, rows| {
         rig.engine.execute(Command::SendMerge {
+            receipt: None,
             request: MergeRequest {
                 template,
                 checked_attachments: Vec::new(),

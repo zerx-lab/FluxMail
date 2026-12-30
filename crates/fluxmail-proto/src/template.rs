@@ -95,3 +95,8 @@ pub struct MergeRequest {
     pub compose: ComposeId,
     pub rows: Vec<MergeRow>,
 }
+
+impl MergeRequest {
+    /// Length of the client's random identifier for a single queue attempt.
+    pub const RECEIPT_BYTES: usize = 16;
+}

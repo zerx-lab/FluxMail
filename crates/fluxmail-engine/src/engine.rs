@@ -902,10 +902,12 @@ impl Engine {
             Command::AddTemplate { name, draft } => self.add_template(&name, draft),
             Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, draft),
             Command::RemoveTemplate { id } => self.remove_template(id),
-            Command::SendMerge { request } => self.send_merge(request, None),
-            Command::SendContactMerge { request, selection } => {
-                self.send_merge(request, Some(*selection))
-            }
+            Command::SendMerge { request, receipt } => self.send_merge(request, None, receipt),
+            Command::SendContactMerge {
+                request,
+                selection,
+                receipt,
+            } => self.send_merge(request, Some(*selection), receipt),
             Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),
             Command::CancelReplyReminder { message } => self.cancel_reply_reminder(message),
             Command::SetRetention { policy } => self.set_retention(policy),

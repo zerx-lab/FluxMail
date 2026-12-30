@@ -133,6 +133,10 @@ struct StorageData {
     fail_history_write: bool,
     #[cfg(test)]
     fail_part_prune: bool,
+    #[cfg(test)]
+    refuse_compose: Option<fluxmail_proto::ComposeId>,
+    #[cfg(test)]
+    fail_outbox_read: bool,
 }
 
 /// The marks of a message. The screening is the one stored, which only counts
@@ -1411,6 +1415,16 @@ impl MemoryStorage {
     #[cfg(test)]
     pub(crate) fn fail_next_part_prune(&self) {
         locked(&self.0).fail_part_prune = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refuse_next_enqueue(&self, compose: fluxmail_proto::ComposeId) {
+        locked(&self.0).refuse_compose = Some(compose);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_outbox_read(&self) {
+        locked(&self.0).fail_outbox_read = true;
     }
 }
 
@@ -5507,6 +5521,11 @@ impl Storage for MemoryStorage {
         meeting: Option<crate::InvitationProof>,
     ) -> Result<OutboxEntry, StorageError> {
         let mut data = locked(&self.0);
+        #[cfg(test)]
+        if data.refuse_compose == Some(new.compose) {
+            data.refuse_compose = None;
+            return Err(failure("refused test message"));
+        }
         if !data.account_exists(new.account) {
             return Err(failure("no such account"));
         }
@@ -5577,6 +5596,10 @@ impl Storage for MemoryStorage {
     }
 
     fn outbox(&self, account: Option<AccountId>) -> Result<Vec<OutboxEntry>, StorageError> {
+        #[cfg(test)]
+        if account.is_none() && std::mem::take(&mut locked(&self.0).fail_outbox_read) {
+            return Err(failure("could not read the outbox"));
+        }
         let mut found: Vec<OutboxEntry> = locked(&self.0)
             .outbox
             .iter()

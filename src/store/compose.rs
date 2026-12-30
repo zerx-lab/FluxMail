@@ -683,6 +683,7 @@ impl Store {
                 .send(Command::SendContactMerge {
                     request,
                     selection: Box::new(selection),
+                    receipt: None,
                 })
                 .await
                 .map_err(|error| match error {
@@ -691,7 +692,13 @@ impl Store {
                     }
                     other => other,
                 }),
-            None => self.send(Command::SendMerge { request }).await,
+            None => {
+                self.send(Command::SendMerge {
+                    request,
+                    receipt: None,
+                })
+                .await
+            }
         }
     }
 

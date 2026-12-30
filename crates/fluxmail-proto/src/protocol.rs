@@ -2152,6 +2152,12 @@ pub enum Command {
     /// nothing.
     SendMerge {
         request: MergeRequest,
+        /// Fresh random bytes for this attempt, never addresses, credentials
+        /// or mail data. If supplied, expect [`Event::MergeQueued`] even on
+        /// refusal. Its absence is not evidence that nothing was queued.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[debug(skip)]
+        receipt: Option<Bytes>,
     },
     /// Like [`Command::SendMerge`] with a mandatory contact-list review.
     /// Separate so an older server cannot silently discard the checks.
@@ -2160,6 +2166,10 @@ pub enum Command {
         request: MergeRequest,
         #[debug(skip)]
         selection: Box<crate::ContactMergeSelection>,
+        /// As in [`Command::SendMerge`]. Must be [`MergeRequest::RECEIPT_BYTES`] long.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[debug(skip)]
+        receipt: Option<Bytes>,
     },
     /// Asks to be reminded to follow up on a sent message when `due` (Unix
     /// seconds, in the future) passes without an answer from anyone else in
@@ -2387,6 +2397,19 @@ pub enum Event {
     },
     /// The whole outbox, replacing what was known of it.
     OutboxChanged(Vec<OutboxItem>),
+    /// The exact prefix committed for this merge attempt, in request order.
+    /// Published once for a valid receipt, including an empty prefix when
+    /// preflight fails. Only rows after this prefix are safe to submit again.
+    /// Queued messages may already have left the outbox.
+    MergeQueued {
+        #[debug(skip)]
+        receipt: Bytes,
+        account: AccountId,
+        identity: Option<IdentityId>,
+        first: crate::ComposeId,
+        rows: u32,
+        queued: Vec<OutboxId>,
+    },
     /// A queued message was sent and has left the outbox.
     MessageSent {
         id: OutboxId,
@@ -5974,8 +5997,28 @@ mod tests {
             compose: ComposeId(100),
             rows: vec![MergeRow { to: ada, values }],
         };
+        let legacy = Command::SendMerge {
+            request: merge.clone(),
+            receipt: None,
+        };
+        round_trip(&legacy);
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("\"receipt\"")
+        );
+        let token = Bytes(vec![5; MergeRequest::RECEIPT_BYTES]);
         round_trip(&Command::SendMerge {
             request: merge.clone(),
+            receipt: Some(token.clone()),
+        });
+        round_trip(&Event::MergeQueued {
+            receipt: token.clone(),
+            account: merge.account,
+            identity: merge.identity,
+            first: merge.compose,
+            rows: 1,
+            queued: vec![OutboxId::new(71)],
         });
         let scope = crate::ContactScope::Group(ContactId::new(8));
         let lookup = Query::ContactMergeReview {
@@ -6000,6 +6043,7 @@ mod tests {
         assert!(!format!("{result:?}").contains("Private"));
         let command = Command::SendContactMerge {
             request: merge,
+            receipt: Some(token),
             selection: Box::new(crate::ContactMergeSelection {
                 scope,
                 expected,

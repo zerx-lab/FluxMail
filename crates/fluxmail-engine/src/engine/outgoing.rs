@@ -447,14 +447,16 @@ impl Engine {
         account: AccountId,
         drafts: impl IntoIterator<Item = Draft>,
         mut check: Option<super::contacts::MergeCheck>,
+        queued: &mut Vec<OutboxId>,
     ) -> Result<(), Error> {
-        let mut queued = false;
         let result = drafts.into_iter().try_for_each(|draft| {
-            self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
-            queued = true;
+            let id = self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
+            // Record the committed prefix even when the final announcement
+            // fails, or a worker has already filed and removed this entry.
+            queued.push(id);
             Ok(())
         });
-        if queued {
+        if !queued.is_empty() {
             announce_queued(&self.shared, account)?;
         }
         result
@@ -559,7 +561,7 @@ impl Engine {
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
         merge: Option<&mut super::contacts::MergeCheck>,
-    ) -> Result<(), Error> {
+    ) -> Result<OutboxId, Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
             .shared
@@ -851,7 +853,7 @@ impl Engine {
         } else {
             None
         };
-        let (_, storage) = store_copies(
+        let (id, storage) = store_copies(
             &self.shared,
             NewOutbox {
                 compose: draft.compose,
@@ -916,7 +918,7 @@ impl Engine {
         if let Some(check) = merge {
             check.queued(&storage);
         }
-        Ok(())
+        Ok(id)
     }
 
     /// What the server holds of an account whose mailbox is gone.

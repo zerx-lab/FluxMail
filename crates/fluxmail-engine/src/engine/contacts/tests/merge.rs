@@ -121,7 +121,53 @@ fn queue(rig: &Rig, request: MergeRequest, selection: ContactMergeSelection) -> 
     rig.engine.execute(Command::SendContactMerge {
         request,
         selection: Box::new(selection),
+        receipt: None,
     })
+}
+
+#[test]
+fn contact_merge_receipt_names_the_identity_and_exact_committed_prefix() {
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    storage
+        .insert_contact(&employee(1, "Ada", "ada@example.org"))
+        .unwrap();
+    storage
+        .insert_contact(&employee(2, "Bea", "bea@example.org"))
+        .unwrap();
+    let source = source(&rig);
+    let (request, selection) = attempt(&rig, &source);
+    let receipt = Bytes(vec![3; MergeRequest::RECEIPT_BYTES]);
+    storage.refuse_next_enqueue(ComposeId(601));
+    assert!(
+        rig.engine
+            .execute(Command::SendContactMerge {
+                request,
+                selection: Box::new(selection),
+                receipt: Some(receipt.clone()),
+            })
+            .is_err()
+    );
+    let queued = storage.outbox(None).unwrap();
+    assert_eq!(queued.len(), 1);
+    let item = &queued.first().unwrap().item;
+    assert_eq!(item.compose, ComposeId(600));
+    let reports: Vec<_> = rig
+        .drain()
+        .into_iter()
+        .filter(|event| matches!(event, Event::MergeQueued { .. }))
+        .collect();
+    assert_eq!(
+        reports,
+        [Event::MergeQueued {
+            receipt,
+            account: source.account,
+            identity: Some(source.identity),
+            first: ComposeId(600),
+            rows: 2,
+            queued: vec![item.id],
+        }]
+    );
 }
 
 #[test]
@@ -359,10 +405,17 @@ fn contact_merge_rechecks_between_rows_before_a_delayed_sync_event_and_stops_at_
             draft.bcc.clear();
             draft
         });
-    let outcome = rig.engine.send_all(rig.account, rows, Some(check));
+    let mut ids = Vec::new();
+    let outcome = rig
+        .engine
+        .send_all(rig.account, rows, Some(check), &mut ids);
     assert!(matches!(outcome, Err(Error::ContactMergeChanged)));
     let queued = storage.outbox(None).unwrap();
     assert_eq!(queued.len(), 2);
+    assert_eq!(
+        ids,
+        queued.iter().map(|entry| entry.item.id).collect::<Vec<_>>()
+    );
     assert!(queued.iter().all(|entry| {
         !entry
             .envelope

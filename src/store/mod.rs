@@ -908,6 +908,7 @@ impl Store {
                 });
             }),
             Event::OutboxChanged(outbox) => self.update_outbox(outbox),
+            Event::MergeQueued { .. } => {}
             Event::PendingOperationsChanged {
                 account,
                 operations,
