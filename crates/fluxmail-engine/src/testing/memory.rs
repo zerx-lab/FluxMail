@@ -4507,6 +4507,22 @@ impl Storage for MemoryStorage {
             .collect())
     }
 
+    fn parked_record_count(&self, account: AccountId) -> Result<u32, StorageError> {
+        let data = locked(&self.0);
+        let count = data
+            .parked
+            .iter()
+            .filter(|p| {
+                p.account == account
+                    && (p.record != fluxmail_proto::MessageRecord::default()
+                        || p.snoozed_until.is_some()
+                        || p.marks.set_aside
+                        || p.reminder.as_ref().is_some_and(|r| !r.fired))
+            })
+            .count();
+        u32::try_from(count).map_err(StorageError::backend)
+    }
+
     fn record_sources(
         &self,
         account: AccountId,

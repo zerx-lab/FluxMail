@@ -27,6 +27,12 @@ struct Archive {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jmap_mailbox: Option<String>,
     entries: Vec<Entry>,
+    // Local review information. Do not include a count or an identifier
+    // from another mailbox in a file, copied part or imported plan.
+    #[serde(skip)]
+    parked: u32,
+    #[serde(skip)]
+    mailbox: Option<String>,
 }
 
 // The same login can open multiple JMAP mailboxes. Store only the
@@ -161,6 +167,8 @@ impl Archive {
             data: Bytes(data),
             written: count(self.entries.len())?,
             skipped,
+            parked: self.parked,
+            mailbox: self.mailbox.clone(),
             states: RecordStateCounts::of(self.entries.iter().map(|entry| entry.state)),
         })
     }
@@ -236,7 +244,7 @@ impl Engine {
     }
 
     fn collect_records(&self, account: AccountId) -> Result<(Archive, u32), Error> {
-        let (jmap_mailbox, address, folders, sources, candidates) = {
+        let (jmap_mailbox, address, mailbox, parked, folders, sources, candidates) = {
             let storage = self.shared.lock()?;
             let who = storage
                 .account(account)?
@@ -258,7 +266,9 @@ impl Engine {
             let candidates = candidate_sources(&*storage, account, &ids)?;
             (
                 mailbox(&who).map(str::to_owned),
-                who.address,
+                who.address.clone(),
+                Some(who.mailbox_fingerprint()),
+                storage.parked_record_count(account)?,
                 folders,
                 sources,
                 candidates,
@@ -310,6 +320,8 @@ impl Engine {
                 address,
                 jmap_mailbox,
                 entries,
+                parked,
+                mailbox,
             },
             skipped,
         ))

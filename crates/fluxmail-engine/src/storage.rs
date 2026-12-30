@@ -1188,6 +1188,10 @@ pub trait Storage: Send {
         cutoff: i64,
     ) -> Result<Vec<MessageId>, StorageError>;
 
+    /// Count suspended rows with transferable state, without reading or
+    /// returning content from another mailbox. One row per parked copy.
+    fn parked_record_count(&self, account: AccountId) -> Result<u32, StorageError>;
+
     /// Fetch only the metadata used to transfer records. Without a filter,
     /// return the account's records, snoozes, set-aside marks and pending
     /// reply reminders. With a filter, include mail

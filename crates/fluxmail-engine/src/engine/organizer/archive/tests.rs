@@ -704,6 +704,39 @@ fn reject_settings_wrong_versions_oversized_archives_and_invalid_fields() {
 }
 
 #[test]
+fn parked_record_counts_are_review_only_and_exclude_private_work_from_other_mailboxes() {
+    let fx = Fixture::new();
+    fx.clock.set(1_000);
+    let who = fx.account(ADDRESS).id;
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "private@vendor", 100);
+    let mut db = fx.storage.clone();
+    db.set_opened_mailbox(who, "private").unwrap();
+    db.set_message_record(id, &record(1_500)).unwrap();
+    let settings = ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+        session_url: "https://mail.example.org/session".into(),
+        username: "staff".into(),
+        auth: fluxmail_proto::Auth::Password,
+        account_id: Some("team".into()),
+    });
+    db.switch_mailbox(who, &settings, &[]).unwrap().unwrap();
+    db.set_opened_mailbox(who, "team").unwrap();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let archive = engine.record_archive(who).unwrap();
+    assert_eq!(
+        (archive.written, archive.skipped, archive.parked),
+        (0, 0, 1)
+    );
+    assert_eq!(exported_parts(&engine, who), [archive.clone()]);
+    let json = std::str::from_utf8(&archive.data).unwrap();
+    let fingerprint = db.account(who).unwrap().unwrap().mailbox_fingerprint();
+    assert_eq!(archive.mailbox.as_deref(), Some(fingerprint.as_str()));
+    for private in ["parked", "private@vendor", "R12", "Follow up", &fingerprint] {
+        assert!(!json.contains(private));
+    }
+}
+
+#[test]
 fn an_archive_does_not_follow_a_login_to_another_shared_jmap_mailbox() {
     let fx = Fixture::new();
     fx.clock.set(1000);

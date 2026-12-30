@@ -266,6 +266,13 @@ pub struct RecordArchive {
     pub data: Bytes,
     pub written: u32,
     pub skipped: u32,
+    /// Rows belonging to suspended mail or waiting for the original
+    /// message to return. These are neither exported nor counted as skips.
+    #[serde(default)]
+    pub parked: u32,
+    /// Binds the review to the open mailbox. Never added to the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<String>,
     #[serde(default)]
     pub states: RecordStateCounts,
 }

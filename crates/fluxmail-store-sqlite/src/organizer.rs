@@ -228,6 +228,25 @@ pub(crate) fn record_subscription_request(
     Ok(true)
 }
 
+/// Match the transferable states in `sources`. A pinned or muted message
+/// alone has nothing in a record export, even when its mailbox is closed.
+pub(crate) fn parked_record_count(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+) -> Result<u32, StorageError> {
+    let rows = query(
+        db,
+        "SELECT count(*) AS n FROM parked_messages WHERE account_id = ? AND
+            (record IS NOT NULL OR snoozed_until IS NOT NULL OR set_aside = 1
+             OR (reminder_due IS NOT NULL AND reminder_fired = 0))",
+        vec![account.get().into()],
+    )?;
+    rows.first()
+        .map(|row| u32::try_from(column::<i64>(row, "n")?).map_err(StorageError::backend))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
 pub(crate) fn sources(
     db: &impl ConnectionTrait,
     account: AccountId,

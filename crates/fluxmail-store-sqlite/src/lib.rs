@@ -1352,6 +1352,11 @@ impl Storage for SqliteStorage {
             .run(move |db| organizer::protected(db, &ids, policy, cutoff))
     }
 
+    fn parked_record_count(&self, account: AccountId) -> Result<u32, StorageError> {
+        self.worker
+            .run(move |db| organizer::parked_record_count(db, account))
+    }
+
     fn record_sources(
         &self,
         account: AccountId,
