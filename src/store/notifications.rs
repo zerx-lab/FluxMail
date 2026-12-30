@@ -36,6 +36,8 @@ pub(crate) struct Notice {
     pub(crate) sync_account: Option<AccountId>,
     pub(crate) task: Option<FollowUpNotice>,
     pub(crate) calendar: Option<CalendarNotice>,
+    /// Also identifies invitation notices without an actionable token.
+    calendar_account: Option<AccountId>,
     /// A sync the app started by itself failed: answers go before it.
     background_sync: bool,
     /// The outbox entry that failed.
@@ -240,6 +242,7 @@ impl Notifications {
             sync_account: None,
             task: None,
             calendar: None,
+            calendar_account: None,
             background_sync: false,
             outbox: None,
         }
@@ -319,19 +322,31 @@ impl Notifications {
 
     pub(super) fn calendar(
         self,
-        token: String,
+        account: Option<AccountId>,
+        token: Option<String>,
         end: i64,
         subject: SharedString,
         body: &'static str,
     ) {
-        self.enqueue_answer(Notice {
-            calendar: Some(CalendarNotice { token, end }),
+        let notice = Notice {
+            calendar_account: account,
+            calendar: token.map(|token| CalendarNotice { token, end }),
             ..self.notice(
                 "notifications.calendar",
                 Some(subject),
                 Message::Label(body),
             )
-        });
+        };
+        if notice.calendar.is_some() {
+            self.enqueue_answer(notice);
+        } else {
+            self.enqueue(notice);
+        }
+    }
+
+    pub(super) fn clear_calendar_account(self, account: AccountId) {
+        self.queue
+            .update(|queue| queue.retain(|notice| notice.calendar_account != Some(account)));
     }
 
     /// Opening a system notification also acknowledges its in-app copy.

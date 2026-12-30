@@ -124,6 +124,7 @@ impl Store {
             let epoch = epochs.entry(account).or_default();
             *epoch = epoch.wrapping_add(1);
         });
+        self.retire_invitation_calendar(account);
     }
 
     pub(crate) fn sender_epoch(self, account: AccountId) -> u64 {

@@ -70,6 +70,9 @@ impl Backend for HoldingBackend {
         if let Some(answer) = team::reading::response(&query) {
             return Box::pin(async move { Ok(answer) });
         }
+        if let Some(answer) = team::calendar::response(&query) {
+            return Box::pin(async move { Ok(answer) });
+        }
         if matches!(&query, Query::Organizer(_)) {
             team::before_page();
         }

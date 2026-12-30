@@ -275,6 +275,7 @@ pub(crate) struct Store {
     attachment_saves: attachments::AttachmentSaves,
     contacts_revision: Signal<u64>,
     calendar_revision: Signal<u64>,
+    pending_calendar_alerts: Stored<Vec<(calendar::CalendarScope, calendar::Alert)>>,
     check_in_drafts: Stored<calendar::CheckInDrafts>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
@@ -376,6 +377,7 @@ impl Store {
             attachment_saves: attachments::AttachmentSaves::new(),
             contacts_revision: signal(0),
             calendar_revision: signal(0),
+            pending_calendar_alerts: stored(Vec::new()),
             check_in_drafts: stored(calendar::CheckInDrafts::default()),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
@@ -868,11 +870,6 @@ impl Store {
                 self.sync_failures.with(|known| known.remove(&id));
                 self.awaiting_sync.with(|waiting| waiting.remove(&id));
                 self.notifications.clear_sync(id);
-                self.check_in_drafts
-                    .with(|drafts| drafts.remove_account(id));
-                // The account's invitation calendar disappeared with it.
-                self.calendar_revision
-                    .update(|rev| *rev = rev.wrapping_add(1));
                 self.pending_failures.with(|known| known.remove(&id));
                 self.pending_operations
                     .update(|known| known.retain(|operation| operation.account != id));
@@ -975,6 +972,7 @@ impl Store {
                     .update(|rev| *rev = rev.wrapping_add(1));
             }
             Event::CalendarReminder {
+                calendar,
                 token,
                 start,
                 end,
@@ -982,7 +980,15 @@ impl Store {
                 summary,
                 location,
                 ..
-            } => self.calendar_reminder(token, start, end, all_day, summary, location),
+            } => self.calendar_reminder(calendar::Alert {
+                calendar,
+                token,
+                start,
+                end,
+                all_day,
+                summary,
+                location,
+            }),
             Event::SenderLogoChanged { domain, logo } => self.set_logo(domain, logo.as_ref()),
             Event::SiteIconChanged { domain, icon } => self.set_icon(domain, icon.as_ref()),
             // Process completion in the ordered event stream, before a new

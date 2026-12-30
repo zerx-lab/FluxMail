@@ -1,6 +1,9 @@
 //! Calendars and their events: queries, commands, and reminders.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
 
 use fluxmail_proto::{
     AccountId, Bytes, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
@@ -13,6 +16,32 @@ use nsh_core::prelude::*;
 
 use super::{Message, Store};
 use crate::recipient::mailbox_key;
+
+/// An invitation can be read before its account is known. Compare only the
+/// eventual owner's generation, including on a switch away and back.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct CalendarScope(Rc<HashMap<AccountId, u64>>);
+
+impl CalendarScope {
+    pub(crate) fn current(&self, store: Store, account: Option<AccountId>) -> bool {
+        account.is_none_or(|id| {
+            self.0.get(&id).copied().unwrap_or_default() == store.sender_epoch(id)
+                && store
+                    .accounts
+                    .with(|accounts| accounts.iter().any(|a| a.id == id))
+        })
+    }
+}
+
+pub(super) struct Alert {
+    pub(super) calendar: CalendarId,
+    pub(super) token: Option<String>,
+    pub(super) start: i64,
+    pub(super) end: i64,
+    pub(super) all_day: bool,
+    pub(super) summary: String,
+    pub(super) location: Option<String>,
+}
 
 /// A recent draft is a reason to review existing work, not evidence of a
 /// delivery. Keep just enough to find the same writer during this session.
@@ -196,6 +225,18 @@ impl Message {
 }
 
 impl Store {
+    pub(crate) fn calendar_scope(self) -> CalendarScope {
+        CalendarScope(Rc::new(self.sender_epochs.get()))
+    }
+
+    pub(super) fn retire_invitation_calendar(self, account: AccountId) {
+        self.check_in_drafts
+            .with(|drafts| drafts.remove_account(account));
+        self.notifications.clear_calendar_account(account);
+        self.calendar_revision
+            .update(|rev| *rev = rev.wrapping_add(1));
+    }
+
     pub(crate) fn recent_check_in(
         self,
         account: AccountId,
@@ -472,28 +513,51 @@ impl Store {
     /// Announces a calendar reminder in the app and, when permitted, as a
     /// system notification. `start` is when the occurrence starts here; a
     /// reminder missed while the app was closed comes after it.
-    pub(super) fn calendar_reminder(
-        self,
-        token: Option<String>,
-        start: i64,
-        end: i64,
-        all_day: bool,
-        summary: String,
-        location: Option<String>,
-    ) {
+    /// A reminder names a calendar, not its mailbox. Resolve a burst together
+    /// even when the calendar page has never been opened.
+    pub(super) fn calendar_reminder(self, alert: Alert) {
+        let scope = untracked(|| self.calendar_scope());
+        let first = self.pending_calendar_alerts.with(|pending| {
+            pending.push((scope, alert));
+            pending.len() == 1
+        });
+        if !first {
+            return;
+        }
+        self.run_operation(async move {
+            let alerts = self.pending_calendar_alerts.replace(Vec::new());
+            let calendars = match self.calendars().await {
+                Ok(rows) => rows,
+                Err(error) => return self.report("calendar.load_failed", error),
+            };
+            for (scope, alert) in alerts {
+                if let Some(calendar) = calendars
+                    .iter()
+                    .find(|c| c.id == alert.calendar && c.enabled)
+                    && scope.current(self, calendar.account)
+                {
+                    self.show_calendar_alert(alert, scope, calendar.account);
+                }
+            }
+        });
+    }
+
+    fn show_calendar_alert(self, alert: Alert, scope: CalendarScope, account: Option<AccountId>) {
+        let Alert {
+            token,
+            start,
+            end,
+            all_day,
+            summary,
+            location,
+            ..
+        } = alert;
         let subject: SharedString = summary.into();
         let since_start = crate::ui::now_seconds().map_or(0, |now| now.saturating_sub(start));
         let body_key = reminder_text(since_start, all_day);
         let id = format!("calendar:{}", token.as_deref().unwrap_or_default());
-        if let Some(token) = token {
-            self.notifications.calendar(token, end, subject, body_key);
-        } else {
-            self.notifications.push(
-                "notifications.calendar",
-                Some(subject),
-                Message::Label(body_key),
-            );
-        }
+        self.notifications
+            .calendar(account, token, end, subject, body_key);
         let mut body = nsh_core::t!(body_key);
         if let Some(location) = location.filter(|location| !location.trim().is_empty()) {
             body.push_str(" · ");
@@ -502,7 +566,7 @@ impl Store {
         let title = nsh_core::t!("notifications.calendar");
         spawn(async move {
             let permission = notification_permission().await;
-            if permission == NotificationPermission::Granted {
+            if permission == NotificationPermission::Granted && scope.current(self, account) {
                 let _ = show_notification(Notification::new(id, title, body)).await;
             }
         });

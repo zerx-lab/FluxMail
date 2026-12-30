@@ -2,6 +2,7 @@
 //! SQLite row deliberately unchanged, so its CAS alone cannot reject edits.
 
 pub(super) mod attachments;
+pub(super) mod calendar;
 pub(super) mod reading;
 mod sender;
 
@@ -46,6 +47,7 @@ fn mailbox(delegation: &str, name: &str) -> Account {
 
 pub(super) fn fixture(store: Store) {
     attachments::fixture(store);
+    calendar::fixture(store);
     reading::fixture(store);
     on_host_event("check-sender", move |_| {
         store.run_operation(async move {
