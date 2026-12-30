@@ -195,6 +195,7 @@ impl PartialEq for UndoOffer {
 pub(crate) struct Notifications {
     queue: Signal<VecDeque<Rc<Notice>>>,
     sync_deferrals: Signal<usize>,
+    outbox_deferrals: Signal<Vec<u64>>,
     movement: Signal<Option<Rc<MoveReceipt>>>,
     offer: Signal<Option<(u64, Rc<UndoOffer>)>>,
     done: Signal<Option<(u64, SharedString)>>,
@@ -208,6 +209,7 @@ impl Notifications {
         Self {
             queue: signal(VecDeque::new()),
             sync_deferrals: signal(0),
+            outbox_deferrals: signal(Vec::new()),
             movement: signal(None),
             offer: signal(None),
             done: signal(None),
@@ -453,6 +455,24 @@ impl Notifications {
         });
     }
 
+    /// A dialog reviewing the unqueued part of a merge must keep its
+    /// controls clear of delivery failures from the queued part. Leave the
+    /// notices in their queue, including on a switch to another surface.
+    pub(crate) fn defer_outbox(self) {
+        let Some(dialog) = self.dialogs.with_untracked(|stack| stack.last().copied()) else {
+            return;
+        };
+        self.outbox_deferrals.update(|list| list.push(dialog));
+        cleanup(move || {
+            if let Some(mut list) = self.outbox_deferrals.try_get()
+                && let Some(at) = list.iter().position(|id| *id == dialog)
+            {
+                list.remove(at);
+                self.outbox_deferrals.try_set(list);
+            }
+        });
+    }
+
     pub(crate) fn top_dialog(self) -> Option<u64> {
         self.dialogs.with(|dialogs| dialogs.last().copied())
     }
@@ -462,10 +482,13 @@ impl Notifications {
             return None;
         }
         let defer = self.sync_deferrals.get() > 0;
+        let defer_outbox =
+            dialog.is_some_and(|id| self.outbox_deferrals.with(|list| list.contains(&id)));
         self.queue.with(|q| {
             q.iter()
                 .find(|n| {
                     (!defer || n.sync_account.is_none())
+                        && (!defer_outbox || n.outbox.is_none())
                         && (dialog.is_none() || (n.task.is_none() && n.calendar.is_none()))
                 })
                 .cloned()

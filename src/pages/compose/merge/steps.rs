@@ -86,6 +86,7 @@ impl Merge {
             // These steps scroll by themselves.
             Step::Template => self.template_step(fill),
             Step::Results => self.results_step(fill),
+            Step::RetryPeople => self.retry_people_step(fill),
             Step::Team | Step::Groups | Step::People => self.directory_step(step, fill),
             _ => scroll()
                 .when(fill, |body| body.flex_1().min_h(px(0.0)))
@@ -612,7 +613,7 @@ impl Merge {
             .into_element()
     }
 
-    fn draft_is_encrypted(self) -> bool {
+    pub(super) fn draft_is_encrypted(self) -> bool {
         self.protection
             .get_untracked()
             .is_some_and(|option| option.encrypt)
@@ -766,6 +767,7 @@ impl Merge {
     fn footer(self, step: Step) -> impl IntoElement {
         let back = match step {
             Step::Template | Step::Results => None,
+            Step::RetryPeople => Some(Step::Results),
             Step::Table => Some(Step::Template),
             Step::Team | Step::Groups => Some(Step::Table),
             Step::People => Some(self.directory.previous()),
@@ -798,6 +800,7 @@ impl Merge {
                 when(self.busy, || ui::loading_banner("contacts.loading")).into_element()
             }
             Step::People => self.use_contacts_button(),
+            Step::RetryPeople => self.retry_people_button(),
             Step::Columns => next("compose.merge.preview.open")
                 .disabled(move || !self.mapping.with(Mapping::complete))
                 .on_press(move || self.prepare())

@@ -3,6 +3,7 @@
 
 mod book;
 mod picker;
+mod retry;
 
 use std::rc::Rc;
 
@@ -27,6 +28,7 @@ pub(super) struct Directory {
     book: Signal<Option<Rc<Book>>>,
     chosen: Signal<Chosen>,
     reviewed: Signal<Option<Rc<Reviewed>>>,
+    retry: Signal<Option<Rc<retry::Retry>>>,
 }
 
 impl Directory {
@@ -35,6 +37,7 @@ impl Directory {
             book: signal(None),
             chosen: signal(Chosen::default()),
             reviewed: signal(None),
+            retry: signal(None),
         }
     }
 
@@ -42,6 +45,7 @@ impl Directory {
         self.book.set(None);
         self.chosen.set(Chosen::default());
         self.reviewed.set(None);
+        self.retry.set(None);
     }
 
     pub fn active(self) -> bool {
@@ -193,6 +197,9 @@ impl Merge {
         checked: Option<&Template>,
     ) -> Result<Option<ContactMergeSelection>, Message> {
         let Some(reviewed) = self.directory.reviewed.get_untracked() else {
+            if self.step.get_untracked() == Step::RetryPeople {
+                return Err(Message::Conflict);
+            }
             return Ok(None);
         };
         let template = checked.ok_or(Message::Conflict)?;
@@ -203,13 +210,23 @@ impl Merge {
         {
             return Err(Message::Conflict);
         }
-        self.mapping
+        let mut selection = self
+            .mapping
             .with_untracked(|mapping| {
                 reviewed
                     .book
                     .selection(&reviewed.ids, rows, mapping, template)
             })
-            .map(Some)
-            .ok_or(Message::Conflict)
+            .ok_or(Message::Conflict)?;
+        if self.step.get_untracked() == Step::RetryPeople {
+            let retry = self
+                .directory
+                .retry
+                .get_untracked()
+                .filter(|retry| retry.eligible == rows)
+                .ok_or(Message::Conflict)?;
+            selection.expected = retry.expected.clone();
+        }
+        Ok(Some(selection))
     }
 }

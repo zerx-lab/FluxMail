@@ -273,3 +273,144 @@ fn directory_merge_phone_uses_a_local_group_and_back_does_not_turn_it_into_csv()
     assert!(!app.screen().enabled(NEXT).unwrap());
     assert_eq!(queued(dir.path()), 0);
 }
+
+const RETRY_UNQUEUED: &str = "role:button[Retry messages not queued]";
+const RETRY_READY: &str = "role:button[Retry unchanged (1)]";
+const RETRY_NONE: &str = "role:button[Retry unchanged (0)]";
+
+fn external_merge_review(app: &mut Headless, button: &str, include_dee: bool, answer: &str) {
+    let before = app.screen().dialogs().len();
+    app.press(button).unwrap();
+    app.wait_until("review the current external recipients", GONE, |s| {
+        s.dialogs().len() > before
+    })
+    .unwrap();
+    let prompt = app.pending_dialog().unwrap();
+    let text = prompt.message.as_deref().unwrap();
+    assert!(text.contains("client.org"));
+    assert_eq!(text.contains("other.org"), include_dee);
+    app.answer_dialog(DialogAnswer::Press(answer.into()))
+        .unwrap();
+}
+
+/// Refuse exactly the second row of three in this test's temporary database.
+/// Bea stays in the outbox and only Cal and Dee can be retried.
+fn interrupted_merge(path: &Path, external: bool) -> (Headless, ContactId) {
+    if external {
+        configure_domains(path);
+    }
+    directory_template(path);
+    employee(path, "Bea", &["bea@example.org"]);
+    employee(path, "Cal", &["cal@client.org"]);
+    let dee = employee(path, "Dee", &["dee@other.org"]);
+    let db = rusqlite::Connection::open(path.join("fluxmail.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_cal BEFORE INSERT ON outbox WHEN NEW.subject = 'Shift for Cal'
+         BEGIN SELECT RAISE(ABORT, 'simulated queue failure'); END;",
+    )
+    .unwrap();
+    let mut app = start(path);
+    // Dismiss only the fixture's startup sync failure so the delivery
+    // failure that follows is the first visible notice in the queue.
+    app.wait_for("Couldn’t sync mail").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("Couldn’t sync mail", GONE).unwrap();
+    open_lab(&mut app);
+    app.press("role:button[Select unique matches (3)]").unwrap();
+    let selected = "role:button[Use contacts (3)]";
+    app.wait_for(selected).unwrap();
+    app.press(selected).unwrap();
+    app.wait_for(PREVIEW).unwrap();
+    app.press(PREVIEW).unwrap();
+    app.wait_for("Shift for Bea").unwrap();
+    app.press(NEXT).unwrap();
+    let send = "role:button[Send 3]";
+    if external {
+        app.answer_dialogs_myself();
+        external_merge_review(&mut app, send, true, "Send anyway");
+    } else {
+        app.press(send).unwrap();
+    }
+    app.wait_for(RETRY_UNQUEUED).unwrap();
+    app.wait_for("label:Cancel message to bea@example.org")
+        .unwrap();
+    app.wait_for("Send failed").unwrap();
+    assert_eq!(queued(path), 1);
+    db.execute_batch("DROP TRIGGER refuse_cal;").unwrap();
+    (app, dee)
+}
+
+#[test]
+fn directory_merge_retry_rechecks_pending_people_and_external_domains_without_resending() {
+    let (dir, _) = seeded();
+    let path = dir.path();
+    let (mut app, dee) = interrupted_merge(path, true);
+    let mut db = storage(path);
+    let mut card = db.contact(dee).unwrap().unwrap();
+    card.contact.fields.department = Some("Field".into());
+    assert!(db.update_contact(&card).unwrap());
+    employee(path, "Emi", &["emi@example.org"]);
+    app.press(RETRY_UNQUEUED).unwrap();
+    app.wait_for(RETRY_READY).unwrap();
+    app.wait_for_gone("Send failed", GONE).unwrap();
+    app.wait_for("Cal <cal@client.org>").unwrap();
+    app.wait_for("Skipped · No longer available in this list")
+        .unwrap();
+    assert!(!app.screen().shows("emi@example.org"));
+    app.press("role:button[Back]").unwrap();
+    app.wait_for(RETRY_UNQUEUED).unwrap();
+    app.wait_for("Send failed").unwrap();
+    app.wait_for("Shift for Bea").unwrap();
+    assert_eq!(queued(path), 1);
+    app.press(RETRY_UNQUEUED).unwrap();
+    app.wait_for(RETRY_READY).unwrap();
+
+    // A change during this second review needs a fresh explicit approval.
+    employee(path, "Fay", &["fay@example.org"]);
+    app.press(RETRY_READY).unwrap();
+    app.wait_for(CHANGED).unwrap();
+    assert_eq!(queued(path), 1);
+    external_merge_review(&mut app, RETRY_READY, false, "Cancel");
+    assert_eq!(queued(path), 1);
+    external_merge_review(&mut app, RETRY_READY, false, "Send anyway");
+    app.wait_for("label:Cancel message to cal@client.org")
+        .unwrap();
+    app.wait_for("Send failed").unwrap();
+    app.wait_for(RETRY_UNQUEUED).unwrap();
+    app.press(RETRY_UNQUEUED).unwrap();
+    app.wait_for(RETRY_NONE).unwrap();
+    assert!(!app.screen().enabled(RETRY_NONE).unwrap());
+    let messages = queued_text(path);
+    assert_eq!(messages.len(), 2);
+    for address in ["bea@example.org", "cal@client.org"] {
+        assert_eq!(
+            messages.iter().filter(|raw| raw.contains(address)).count(),
+            1
+        );
+    }
+    assert!(messages.iter().all(|raw| !raw.contains("dee@other.org")));
+}
+
+#[test]
+fn directory_merge_retry_holds_changed_template_fields_and_new_mailbox_owners() {
+    let (dir, _) = seeded();
+    let path = dir.path();
+    let (mut app, dee) = interrupted_merge(path, false);
+    let mut db = storage(path);
+    let mut card = db.contact(dee).unwrap().unwrap();
+    card.contact.fields.title = "Director".into();
+    assert!(db.update_contact(&card).unwrap());
+    employee(path, "Emi", &["CAL@client.org"]);
+    app.press(RETRY_UNQUEUED).unwrap();
+    app.wait_for(RETRY_NONE).unwrap();
+    app.wait_for("Skipped · Contact details changed").unwrap();
+    app.wait_for("Skipped · The people sharing this address changed")
+        .unwrap();
+    assert!(!app.screen().enabled(RETRY_NONE).unwrap());
+    app.wait_for_gone("Send failed", GONE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(RETRY_NONE, GONE).unwrap();
+    app.wait_for("Send failed").unwrap();
+    app.wait_for("Shift for Bea").unwrap();
+    assert_eq!(queued(path), 1);
+}

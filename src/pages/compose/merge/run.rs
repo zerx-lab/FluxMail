@@ -73,6 +73,8 @@ pub(super) struct Run {
     /// What was asked for, with every row.
     request: Rc<MergeRequest>,
     pub(super) outcomes: Vec<Outcome>,
+    /// The latest attempt may have skipped some unqueued rows after review.
+    attempt: Vec<usize>,
     /// The row each message handed over is of.
     composes: HashMap<ComposeId, usize>,
     /// What the outbox held of others before the rows were handed over.
@@ -88,6 +90,7 @@ impl Run {
     pub(super) fn new(request: MergeRequest) -> Self {
         Self {
             outcomes: vec![Outcome::NotQueued; request.rows.len()],
+            attempt: Vec::new(),
             request: Rc::new(request),
             composes: HashMap::new(),
             others: HashSet::new(),
@@ -137,6 +140,7 @@ impl Run {
 
     /// The request that hands over `rows` alone, numbered from `first`.
     pub(super) fn hand_over(&mut self, rows: &[usize], first: ComposeId) -> MergeRequest {
+        self.attempt = rows.to_vec();
         for at in rows {
             if let Some(outcome) = self.outcomes.get_mut(*at) {
                 *outcome = Outcome::Pending;
@@ -262,11 +266,18 @@ impl Run {
     /// Settles the rows never seen in the outbox once the engine answered.
     /// Rows are queued in order: when it `refused` one, those before the last
     /// one seen went out in between, and those after it were never queued.
+    /// Only observations from rows in this attempt establish this boundary.
     pub(super) fn settle(&mut self, refused: bool) {
         let queued = if refused {
-            self.outcomes
+            self.attempt
                 .iter()
-                .rposition(|outcome| *outcome != Outcome::Pending)
+                .copied()
+                .rev()
+                .find(|at| {
+                    self.outcomes
+                        .get(*at)
+                        .is_some_and(|value| *value != Outcome::Pending)
+                })
                 .map_or(0, |last| last + 1)
         } else {
             self.outcomes.len()
@@ -380,6 +391,26 @@ mod tests {
                 Outcome::Queued(OutboxId::new(51)),
             ]
         );
+    }
+
+    #[test]
+    fn skipped_and_previously_queued_rows_cannot_mark_a_refused_retry_as_sent() {
+        let mut run = run(5);
+        run.settle(true);
+        run.hand_over(&[0, 2, 4], ComposeId(20));
+        run.follow(&[0, 2, 4], ComposeId(20), &[]);
+        run.observe(&[item(21, OutboxState::Queued)]);
+        run.settle(true);
+        assert_eq!(run.unqueued(), [1, 3, 4]);
+
+        // A new refusal before row 1 must not be hidden by the queued row
+        // 2 from last time, nor by row 4 held back after the latest review.
+        run.hand_over(&[1, 3], ComposeId(30));
+        run.follow(&[1, 3], ComposeId(30), &[item(21, OutboxState::Queued)]);
+        run.observe(&[item(21, OutboxState::Queued)]);
+        run.settle(true);
+        assert_eq!(run.unqueued(), [1, 3, 4]);
+        assert_eq!(run.cancelable(2), Some(OutboxId::new(21)));
     }
 
     #[test]

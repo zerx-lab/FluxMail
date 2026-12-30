@@ -41,6 +41,7 @@ enum Step {
     Preview,
     Confirm,
     Results,
+    RetryPeople,
 }
 
 #[derive(Clone, Copy)]
@@ -181,7 +182,7 @@ impl Merge {
         });
         batch(|| {
             self.templates.set(Some(templates));
-            if stale && !self.busy.get_untracked() && self.step.get_untracked() != Step::Results {
+            if stale && !self.busy.get_untracked() && !self.has_results() {
                 self.template.set(None);
                 self.step.set(Step::Template);
             }
@@ -359,7 +360,7 @@ impl Merge {
             return;
         };
         if self.directory.active() {
-            self.review_before_files(run);
+            self.review_retry();
             return;
         }
         let sender = self.sender.get_untracked();
@@ -399,10 +400,22 @@ impl Merge {
             .with_untracked(|all| all.as_ref()?.iter().find(|t| t.id == id).cloned())
     }
 
+    fn has_results(self) -> bool {
+        matches!(self.step.get_untracked(), Step::Results | Step::RetryPeople)
+    }
+
     /// Hands the run over once the template's files may go out. Nothing
     /// checked them when they were attached or saved.
     fn check_files(self, run: Run) {
         let checked = self.stored_template();
+        if self.step.get_untracked() == Step::RetryPeople
+            && (checked.is_none() || checked != self.template.get_untracked())
+        {
+            self.issue.set(Some(
+                nsh_core::t!("contacts.team.merge_retry_template").into(),
+            ));
+            return;
+        }
         let mut files = checked
             .as_ref()
             .map(|template| template.draft.attachments.clone())
@@ -417,7 +430,7 @@ impl Merge {
             let allowed = files::may_send(&mut files, self.store, self.extensions).await;
             self.busy.set(false);
             // Rows of a run shown already may have changed meanwhile.
-            let shown = self.step.get_untracked() == Step::Results;
+            let shown = self.has_results();
             let run = if shown {
                 self.run.get_untracked().unwrap_or(run)
             } else {
@@ -457,8 +470,10 @@ impl Merge {
             ));
             return;
         };
-        let rows = run.unqueued();
+        let rows = self.attempt_rows(&run);
         if rows.is_empty() {
+            self.issue
+                .set(Some(nsh_core::t!("office.review.merge_changed").into()));
             return;
         }
         let review = policy.review(
@@ -490,7 +505,7 @@ impl Merge {
                 Err(error) => self.issue.set(Some(error.text().into())),
                 Ok(false) => {}
                 Ok(true) => {
-                    let current = if self.step.get_untracked() == Step::Results {
+                    let current = if self.has_results() {
                         self.run.get_untracked().unwrap_or(run)
                     } else {
                         run
@@ -498,7 +513,7 @@ impl Merge {
                     if !same_template
                         || self.sender.get_untracked() != sender
                         || !current.uses_sender(&sender)
-                        || current.unqueued() != rows
+                        || self.attempt_rows(&current) != rows
                         || self
                             .store
                             .check_recipient_policy(sender.account, &policy)
@@ -515,7 +530,12 @@ impl Merge {
     }
 
     fn hand_over(self, mut run: Run, checked: Option<Template>, policy: RecipientPolicy) {
-        let rows = run.unqueued();
+        let rows = self.attempt_rows(&run);
+        if rows.is_empty() {
+            self.issue
+                .set(Some(nsh_core::t!("office.review.merge_changed").into()));
+            return;
+        }
         let selection = match self.merge_selection(&rows, checked.as_ref()) {
             Ok(selection) => selection,
             Err(error) => {
