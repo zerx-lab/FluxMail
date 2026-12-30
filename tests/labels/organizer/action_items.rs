@@ -214,3 +214,253 @@ fn phone_csv_announces_action_items_and_owners_before_copying() {
     assert!(csv.contains("Owner · Lee") && csv.contains("Completed · Book room"));
     assert!(!csv.contains("Old action") && !csv.contains("Train receipt"));
 }
+
+const ACTIONS: &str = "role:switch[Include actions and owners]";
+const NOTES: &str = "role:switch[Include private follow-up notes]";
+
+fn check_shared(text: &str, actions: bool, notes: bool) {
+    for detail in [
+        "To do · Confirm rates",
+        "Completed · Book room",
+        "Owner · Lee",
+    ] {
+        assert_eq!(text.contains(detail), actions, "{detail} in {text}");
+    }
+    assert_eq!(text.contains("=Check the booking"), notes);
+    assert!(text.contains("Hotel receipt"));
+    for private in [
+        "Old action",
+        "Train receipt",
+        "TX-12",
+        "observatory@example.org",
+    ] {
+        assert!(!text.contains(private), "unexpected {private} in {text}");
+    }
+}
+
+#[test]
+fn phone_handoff_reviews_actions_independently_of_notes_and_resets_after_each_copy() {
+    let dir = tempdir().unwrap();
+    with_actions(dir.path(), false);
+    let mut app = phone(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL_PICK).unwrap();
+    app.press(HOTEL_PICK).unwrap();
+    app.answer_dialogs_myself();
+    for (index, (actions, notes)) in [(true, false), (false, true), (true, true), (false, false)]
+        .into_iter()
+        .enumerate()
+    {
+        app.press(HANDOFF).unwrap();
+        app.wait_for(ACTIONS).unwrap();
+        assert!(!app.screen().matches("text:/Confirm rates/").unwrap());
+        if actions {
+            app.press(ACTIONS).unwrap();
+            app.wait_for("text:/To do · Confirm rates/").unwrap();
+        }
+        if notes {
+            app.press(NOTES).unwrap();
+        }
+        app.press(COPY_LIST).unwrap();
+        app.wait_until("check action disclosure", GONE, |s| {
+            s.dialogs().len() == index + 1
+        })
+        .unwrap();
+        let prompt = app.pending_dialog().unwrap().message.as_deref().unwrap();
+        assert_eq!(prompt.contains("open and completed action items"), actions);
+        assert_eq!(prompt.contains("includes private notes"), notes);
+        app.answer_dialog(DialogAnswer::Press("Copy checklist".into()))
+            .unwrap();
+        app.wait_for_gone(ACTIONS, GONE).unwrap();
+        app.wait_for("Checklist copied.").unwrap();
+        let text = app.screen().clipboard().unwrap();
+        assert!(text.contains("Actions done · 1/2"));
+        check_shared(text, actions, notes);
+    }
+}
+
+fn week_for_only_account(app: &mut Headless) {
+    app.wait_for(super::PROGRESS).unwrap();
+    app.press(super::PROGRESS).unwrap();
+    app.wait_for(REVIEW_WEEK).unwrap();
+    app.type_text("label:Project", "Travel %_2026").unwrap();
+    app.press(REVIEW_WEEK).unwrap();
+    app.wait_for(ACTIONS).unwrap();
+}
+
+#[test]
+fn weekly_csv_includes_action_columns_only_on_request_and_keeps_note_consent_separate() {
+    let dir = tempdir().unwrap();
+    with_actions(dir.path(), false);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    for (actions, notes) in [(true, false), (false, true), (false, false)] {
+        week_for_only_account(&mut app);
+        if actions {
+            app.press(ACTIONS).unwrap();
+            app.wait_for("id:weekly-items >> text:/Completed · Book room/")
+                .unwrap();
+        }
+        if notes {
+            app.press(NOTES).unwrap();
+        }
+        let file = dir.path().join(format!("review-{actions}-{notes}.csv"));
+        app.on_save_dialog(Some(file.clone())).unwrap();
+        app.press(REVIEW_CSV).unwrap();
+        app.wait_for_gone(ACTIONS, GONE).unwrap();
+        app.wait_for("Project follow-ups exported · 1").unwrap();
+        let content = std::fs::read_to_string(file).unwrap();
+        check_shared(&content, actions, notes);
+        let mut csv = csv::Reader::from_reader(content.as_bytes());
+        let columns = csv.headers().unwrap();
+        assert_eq!(
+            columns
+                .iter()
+                .any(|column| column == "Action items and owners"),
+            actions
+        );
+        assert_eq!(columns.iter().any(|column| column == "Note"), notes);
+        let records = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(records.len(), 1);
+        if actions {
+            let row = records.first().unwrap();
+            assert_eq!(row.get(8), Some("1"));
+            assert_eq!(row.get(9), Some("2"));
+        }
+    }
+}
+
+#[test]
+fn phone_weekly_copy_rechecks_actions_after_privacy_confirmation() {
+    let dir = tempdir().unwrap();
+    let mut db = with_actions(dir.path(), false);
+    let mut app = phone(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    week_for_only_account(&mut app);
+    app.press(ACTIONS).unwrap();
+    app.answer_dialogs_myself();
+    app.press(REVIEW_COPY).unwrap();
+    app.wait_until("review the actions in the clipboard", GONE, |s| {
+        s.dialogs().len() == 1
+    })
+    .unwrap();
+    let detail = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    assert!(detail.contains("open and completed action items"));
+    let mut row = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let action = row.record.task.as_mut().unwrap().steps.first_mut().unwrap();
+    action.done = true;
+    db.set_message_record(row.message.id, &row.record).unwrap();
+    app.answer_dialog(DialogAnswer::Press("Copy report".into()))
+        .unwrap();
+    app.wait_for("text:/The mailbox, week or matching tasks changed/")
+        .unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+}
+
+#[test]
+fn action_owners_appear_in_edited_work_drafts_only_as_text_never_as_recipients() {
+    for weekly in [false, true] {
+        let dir = tempdir().unwrap();
+        seed_handoff_alias(dir.path());
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let id = set_actions(&mut db, "Hotel receipt", false);
+        let mut record = db.message_record(id).unwrap().unwrap();
+        record
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .first_mut()
+            .unwrap()
+            .person = "lee@example.org".into();
+        db.set_message_record(id, &record).unwrap();
+        let mut app = desktop(dir.path());
+        if weekly {
+            app.wait_for(OPEN).unwrap();
+            app.press(OPEN).unwrap();
+            choose_week(&mut app);
+            let sender = "role:button[From ada@example.org]";
+            app.wait_for(sender).unwrap();
+            app.press(sender).unwrap();
+            app.press("role:menuitemradio[support@example.org]")
+                .unwrap();
+        } else {
+            review_from_support(&mut app);
+        }
+        app.wait_for(ACTIONS).unwrap();
+        app.press(ACTIONS).unwrap();
+        app.press(OPEN_DRAFT).unwrap();
+        app.wait_for("label:Subject").unwrap();
+        assert!(db.outbox(None).unwrap().is_empty());
+        app.type_text("label:Message", "Edited for review.")
+            .unwrap();
+        app.press("role:button[Save draft]").unwrap();
+        app.wait_for("Draft saved").unwrap();
+        let outbox = db.outbox(None).unwrap();
+        assert_eq!(outbox.len(), 1);
+        let draft = outbox.first().unwrap();
+        assert_eq!(draft.item.kind, fluxmail_proto::OutboxKind::SaveDraft);
+        assert_eq!(draft.envelope.from, "support@example.org");
+        assert!(draft.envelope.recipients.is_empty());
+        let raw = db.outbox_raw(draft.item.id).unwrap().unwrap();
+        let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert!(message.cc().is_none() && message.bcc().is_none());
+        let text = message
+            .body_text(0)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "Edited for review.",
+            "Confirm rates",
+            "lee@example.org",
+            "Book room",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+        assert!(!text.contains("Old action") && !text.contains("=Check the booking"));
+    }
+}
+
+#[test]
+fn handoff_rejects_an_extra_action_added_after_the_review_without_touching_the_clipboard() {
+    let dir = tempdir().unwrap();
+    let mut db = with_actions(dir.path(), false);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL_PICK).unwrap();
+    app.press(HOTEL_PICK).unwrap();
+    app.press(HANDOFF).unwrap();
+    app.wait_for(ACTIONS).unwrap();
+    app.press(ACTIONS).unwrap();
+    app.wait_for("text:/To do · Confirm rates/").unwrap();
+    app.set_clipboard(Some("Original clipboard".into()));
+    app.answer_dialogs_myself();
+    app.press(COPY_LIST).unwrap();
+    app.wait_until("before copying the handoff", GONE, |s| {
+        s.dialogs().len() == 1
+    })
+    .unwrap();
+    let mut row = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    row.record.task.as_mut().unwrap().steps.push(TaskStep {
+        title: "Internal discussion".into(),
+        person: "Payroll".into(),
+        done: false,
+    });
+    db.set_message_record(row.message.id, &row.record).unwrap();
+    app.answer_dialog(DialogAnswer::Press("Copy checklist".into()))
+        .unwrap();
+    app.wait_for("text:/The selected mail changed/").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("Original clipboard"));
+}

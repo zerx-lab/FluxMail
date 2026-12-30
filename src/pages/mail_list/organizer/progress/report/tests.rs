@@ -206,6 +206,55 @@ fn project_week_requests_the_full_report_bound_and_verifies_an_unrelated_mail_re
 }
 
 #[test]
+fn a_weekly_report_can_finish_indexing_but_never_include_an_unreviewed_action() {
+    let report = report();
+    let mut original = full_page(52);
+    let mail = &mut original.items.last_mut().unwrap().message;
+    mail.preview = None;
+    mail.has_attachments = None;
+    let mut updated = original.clone();
+    let last = updated.items.last_mut().unwrap();
+    last.message.preview = Some("Filled by the index".into());
+    last.message.has_attachments = Some(false);
+    assert!(same_rows(&original.items, &updated.items));
+    let mut read = Read::default();
+    assert_eq!(
+        read.accept(&report, Ok(original.clone()), true),
+        Ok(Step::Verify)
+    );
+    assert_eq!(
+        read.accept(&report, Ok(updated.clone()), false),
+        Ok(Step::Complete)
+    );
+    let mut edited = updated.clone();
+    edited
+        .items
+        .last_mut()
+        .unwrap()
+        .record
+        .task
+        .as_mut()
+        .unwrap()
+        .steps
+        .push(fluxmail_proto::TaskStep {
+            title: "Confidential action".into(),
+            done: true,
+            ..Default::default()
+        });
+    assert!(!same_rows(&original.items, &edited.items));
+    let mut changed = Read::default();
+    assert_eq!(
+        changed.accept(&report, Ok(original.clone()), true),
+        Ok(Step::Verify)
+    );
+    assert_eq!(changed.accept(&report, Ok(edited), false), Err(CHANGED));
+    updated.items.reverse();
+    assert!(!same_rows(&original.items, &updated.items));
+    updated.items.pop();
+    assert!(!same_rows(&original.items, &updated.items));
+}
+
+#[test]
 fn project_week_never_combines_revisions_or_accepts_a_changed_verification() {
     let report = report();
     let mut read = Read::default();

@@ -507,6 +507,8 @@
   "organizer.task.done": "Completed",
   "organizer.task.due": "Due date (YYYY-MM-DD)",
   "organizer.task.hint": "The due date sets the order. A reminder alerts you once on this device, even if you reopen the app later. Completing the task cancels it.",
+  "organizer.steps.include": "Include actions and owners",
+  "organizer.steps.clipboard": "This copy includes open and completed action items and their owners.",
   "organizer.steps.item": "%{number}. %{status} · %{title}",
   "organizer.steps.csv_done": "Actions completed",
   "organizer.steps.csv_total": "Total actions",

@@ -10,7 +10,7 @@ use fluxmail_proto::{
 };
 use jiff::{Span, civil::Date, tz::TimeZone};
 
-use super::super::{export, handoff, model};
+use super::super::{export, handoff, model, steps};
 use crate::{
     pages::records,
     store::{ComposeSender, Message, Store, task_views::MailboxKey},
@@ -141,7 +141,7 @@ impl Report {
         )
     }
 
-    pub(super) fn preview(&self, rows: &[OrganizerItem], notes: bool) -> Preview {
+    pub(super) fn preview(&self, rows: &[OrganizerItem], include: handoff::Include) -> Preview {
         let mut mail = 0;
         let mut due = 0;
         for row in rows {
@@ -149,7 +149,7 @@ impl Report {
             mail += usize::from(dated);
             due += usize::from(deadline);
         }
-        let (status, items) = handoff::checklist(rows, notes);
+        let (status, items) = handoff::checklist(rows, include);
         let mut header = vec![self.subject()];
         if let Some(name) = &self.person {
             header.push(nsh_core::t!(
@@ -171,7 +171,11 @@ impl Report {
         }
     }
 
-    pub(super) fn csv(&self, rows: &[OrganizerItem], notes: bool) -> Result<Vec<u8>, Message> {
+    pub(super) fn csv(
+        &self,
+        rows: &[OrganizerItem],
+        include: handoff::Include,
+    ) -> Result<Vec<u8>, Message> {
         let mut writer = csv::WriterBuilder::new()
             .terminator(csv::Terminator::CRLF)
             .from_writer(vec![0xef, 0xbb, 0xbf]);
@@ -186,8 +190,11 @@ impl Report {
             "organizer.team.progress_basis",
             "organizer.team.progress_csv_status",
         ];
-        if notes {
+        if include.notes {
             columns.push("organizer.note");
+        }
+        if include.actions {
+            columns.extend(steps::COLUMNS);
         }
         writer
             .write_record(columns.into_iter().map(|key| nsh_core::t!(key)))
@@ -211,8 +218,11 @@ impl Report {
                 nsh_core::t!(basis),
                 nsh_core::t!(records::task_label(status)),
             ];
-            if notes {
+            if include.notes {
                 fields.push(handoff::line(&task.note));
+            }
+            if include.actions {
+                fields.extend(steps::fields(Some(task)));
             }
             writer
                 .write_record(fields.into_iter().map(export::cell))
@@ -241,6 +251,16 @@ enum Step {
     Next(OrganizerCursor),
     Verify,
     Complete,
+}
+
+/// The report includes every row in the reviewed order, even when the
+/// preview list is virtualized. Never append new actions on a re-read.
+pub(super) fn same_rows(reviewed: &[OrganizerItem], latest: &[OrganizerItem]) -> bool {
+    reviewed.len() == latest.len()
+        && reviewed
+            .iter()
+            .zip(latest)
+            .all(|(old, new)| model::same_record(old, new))
 }
 
 #[derive(Default)]
@@ -274,7 +294,7 @@ impl Read {
         if self
             .verify
             .as_ref()
-            .is_some_and(|prior| prior != &self.pages.items)
+            .is_some_and(|prior| !same_rows(prior, &self.pages.items))
         {
             return Err(CHANGED);
         }

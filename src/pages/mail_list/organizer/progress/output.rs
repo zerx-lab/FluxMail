@@ -7,9 +7,9 @@ use fluxmail_proto::OrganizerItem;
 use nsh_core::{element::blocking, prelude::*};
 
 use super::{
-    super::{export, handoff},
+    super::{export, handoff, steps},
     Form,
-    report::{CHANGED, Preview, Report},
+    report::{CHANGED, Preview, Report, same_rows},
 };
 use crate::{
     i18n::tr,
@@ -30,7 +30,7 @@ struct Review {
     report: Stored<Report>,
     rows: Stored<Rc<Vec<OrganizerItem>>>,
     preview: Memo<Rc<Preview>>,
-    notes: Signal<bool>,
+    options: Signal<handoff::Include>,
     error: Signal<Option<Message>>,
 }
 
@@ -49,9 +49,9 @@ pub(super) fn review(form: Form, request: Report) -> impl IntoElement {
         if let Some(rows) = rows.filter(|rows| !rows.is_empty()) {
             return untracked(|| {
                 let rows = stored(rows);
-                let notes = signal(false);
+                let options = signal(handoff::Include::default());
                 let preview = computed(move || {
-                    Rc::new(report.with(|r| rows.with(|rows| r.preview(rows, notes.get()))))
+                    Rc::new(report.with(|r| rows.with(|rows| r.preview(rows, options.get()))))
                 });
                 Review {
                     form,
@@ -59,7 +59,7 @@ pub(super) fn review(form: Form, request: Report) -> impl IntoElement {
                     report,
                     rows,
                     preview,
-                    notes,
+                    options,
                     error: signal(None),
                 }
                 .body()
@@ -97,7 +97,7 @@ impl Review {
         self.error.set(None);
         self.form.busy.set(true);
         let store = self.form.state.store;
-        let include = self.notes.get_untracked();
+        let include = self.options.get_untracked();
         let report = self.report.get();
         let rows = self.rows.get();
         let text = self.preview.with_untracked(|preview| preview.text());
@@ -146,7 +146,7 @@ impl Review {
         action: &Action,
         report: &Report,
         rows: &[OrganizerItem],
-        notes: bool,
+        include: handoff::Include,
         text: &str,
     ) -> Result<bool, Message> {
         let store = self.form.state.store;
@@ -175,12 +175,7 @@ impl Review {
                         "organizer.team.progress_copy",
                     )
                 };
-                let detail = if notes {
-                    "organizer.team.handoff_private"
-                } else {
-                    "organizer.team.handoff_clipboard"
-                };
-                if !ui::confirm_text(nsh_core::t!(title), nsh_core::t!(detail), button).await? {
+                if !ui::confirm_text(nsh_core::t!(title), include.clipboard(), button).await? {
                     return Ok(false);
                 }
             }
@@ -193,7 +188,7 @@ impl Review {
             Action::Draft(sender) => Some(sender),
             Action::Copy | Action::Csv => None,
         };
-        if report.load(store, sender).await?.as_slice() != rows
+        if !same_rows(rows, report.load(store, sender).await?.as_slice())
             || !self.active()
             || !report.available(store)
         {
@@ -203,7 +198,7 @@ impl Review {
             Action::Draft(_) => return Ok(true),
             Action::Copy => text.to_owned(),
             Action::Csv => {
-                let data = report.csv(rows, notes)?;
+                let data = report.csv(rows, include)?;
                 if let Some(path) = destination {
                     blocking(move || write_private(&path, &data))
                         .await
@@ -234,6 +229,7 @@ impl Review {
                     .is_some_and(|task| !task.note.trim().is_empty())
             })
         });
+        let has_actions = self.rows.with(|rows| steps::present(rows));
         let (from, choices) = handoff::sender_picker(store, account, disabled);
         let output = move |label, action: fn() -> Action| {
             ui::sized_button(Variant::Outline, ButtonSize::Sm, tr(label))
@@ -263,11 +259,16 @@ impl Review {
                                 ui::switch_row(
                                     "organizer.team.handoff_notes",
                                     None,
-                                    move || self.notes.get(),
-                                    move |value| self.notes.set(value),
+                                    move || self.options.get().notes,
+                                    move |value| {
+                                        self.options.update(|options| options.notes = value)
+                                    },
                                 )
                                 .disabled(disabled)
-                            })),
+                            }))
+                            .child(
+                                has_actions.then(|| handoff::action_switch(self.options, disabled)),
+                            ),
                     ),
             )
             .child(

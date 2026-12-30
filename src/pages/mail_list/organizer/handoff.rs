@@ -8,7 +8,7 @@ use std::rc::Rc;
 use fluxmail_proto::{AccountId, OrganizerItem, TaskStatus};
 use nsh_core::prelude::*;
 
-use super::{Center, Kind, Section, model, team};
+use super::{Center, Kind, Section, model, steps, team};
 use crate::{
     i18n::tr,
     mail_security::clean_invisible_text,
@@ -86,7 +86,43 @@ pub(super) fn line(text: &str) -> String {
         .join(" ")
 }
 
-pub(super) fn checklist(rows: &[OrganizerItem], notes: bool) -> (String, Vec<String>) {
+/// Choices apply only to this review. Action owners may be private even
+/// when the message and the parent follow-up are safe to share.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Include {
+    pub(super) notes: bool,
+    pub(super) actions: bool,
+}
+
+impl Include {
+    pub(super) fn clipboard(self) -> String {
+        let mut detail = nsh_core::t!(if self.notes {
+            "organizer.team.handoff_private"
+        } else {
+            "organizer.team.handoff_clipboard"
+        });
+        if self.actions {
+            detail.push_str("\n\n");
+            detail.push_str(&nsh_core::t!("organizer.steps.clipboard"));
+        }
+        detail
+    }
+}
+
+pub(super) fn action_switch(
+    include: Signal<Include>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> impl IntoElement {
+    ui::switch_row(
+        "organizer.steps.include",
+        None,
+        move || include.get().actions,
+        move |value| include.update(|options| options.actions = value),
+    )
+    .disabled(disabled)
+}
+
+pub(super) fn checklist(rows: &[OrganizerItem], include: Include) -> (String, Vec<String>) {
     let (mut open, mut waiting, mut done) = (0, 0, 0);
     let mut items = Vec::with_capacity(rows.len());
     for (index, row) in rows.iter().enumerate() {
@@ -106,6 +142,7 @@ pub(super) fn checklist(rows: &[OrganizerItem], notes: bool) -> (String, Vec<Str
         if let Some(task) = &row.record.task {
             parts.extend(records::team::project(task).map(|value| line(&value)));
             parts.extend(records::team::person(task).map(|value| line(&value)));
+            parts.extend(model::progress(task));
         }
         parts.push(if let Some(due) = due {
             nsh_core::t!("organizer.due", date = records::date_text(due))
@@ -119,7 +156,18 @@ pub(super) fn checklist(rows: &[OrganizerItem], notes: bool) -> (String, Vec<Str
             date = records::date_text(row.message.date),
             details = parts.join(" · ")
         );
-        if notes && let Some(task) = &row.record.task {
+        if include.actions
+            && let Some(task) = &row.record.task
+            && !task.steps.is_empty()
+        {
+            for action in steps::details(task).lines() {
+                item.push_str("\n    ");
+                item.push_str(action);
+            }
+        }
+        if include.notes
+            && let Some(task) = &row.record.task
+        {
             let note = line(&task.note);
             if !note.is_empty() {
                 item.push('\n');
@@ -157,7 +205,7 @@ async fn prepare(
     kind: Kind,
     rows: &[OrganizerItem],
     action: &Action,
-    notes: bool,
+    include: Include,
     text: &str,
 ) -> Result<bool, Message> {
     let id = team::account(rows)?;
@@ -169,18 +217,16 @@ async fn prepare(
     };
     match action {
         Action::Copy => {
-            let detail = match (expense, notes) {
-                (true, true) => "office.claim.private",
-                (true, false) => "office.claim.clipboard",
-                (false, true) => "organizer.team.handoff_private",
-                (false, false) => "organizer.team.handoff_clipboard",
+            let mut detail = match (expense, include.notes) {
+                (true, true) => nsh_core::t!("office.claim.private"),
+                (true, false) => nsh_core::t!("office.claim.clipboard"),
+                (false, _) => include.clipboard(),
             };
             let title = if expense {
                 "office.claim.confirm"
             } else {
                 "organizer.team.handoff_confirm"
             };
-            let mut detail = nsh_core::t!(detail);
             if let Some(warning) = warning {
                 detail.push_str(&format!("\n\n{warning}"));
             }
@@ -317,16 +363,17 @@ fn form(
             .as_ref()
             .is_some_and(|r| !r.note.trim().is_empty()),
     });
-    let notes = signal(false);
+    let has_actions = !expense && steps::present(&rows);
+    let options = signal(Include::default());
     let attach = signal(false);
     let rows = stored(rows);
     let body = computed(move || {
         rows.with(|rows| match kind {
             Kind::Task => {
-                let (counts, items) = checklist(rows, notes.get());
+                let (counts, items) = checklist(rows, options.get());
                 format!("{counts}\n\n{}", items.join("\n\n"))
             }
-            Kind::Expense => expense::statement(rows, notes.get()),
+            Kind::Expense => expense::statement(rows, options.get().notes),
         })
     });
     let close = move || {
@@ -340,7 +387,7 @@ fn form(
             return;
         }
         let rows = rows.get();
-        let include = notes.get_untracked();
+        let include = options.get_untracked();
         let text = body.get_untracked();
         let subject = nsh_core::t!(subject(kind));
         let csv = expense && attach.get_untracked() && matches!(action, Action::Draft(_));
@@ -364,7 +411,7 @@ fn form(
                         .set(nsh_core::t!("organizer.team.handoff_copied")),
                     Action::Draft(sender) => {
                         let files = if csv {
-                            match expense::spreadsheet(&rows, include) {
+                            match expense::spreadsheet(&rows, include.notes) {
                                 Ok(file) => vec![file],
                                 Err(error) => {
                                     state.issue.set(Some(error));
@@ -381,7 +428,7 @@ fn form(
                                 subject,
                                 text,
                                 files,
-                                expense::sources(&rows, include),
+                                expense::sources(&rows, include.notes),
                             );
                         } else {
                             state
@@ -422,11 +469,12 @@ fn form(
                                 "organizer.team.handoff_notes"
                             },
                             None,
-                            move || notes.get(),
-                            move |value| notes.set(value),
+                            move || options.get().notes,
+                            move |value| options.update(|p| p.notes = value),
                         )
                         .disabled(disabled)
                     }))
+                    .child(has_actions.then(|| action_switch(options, disabled)))
                     .child(expense.then(|| {
                         ui::switch_row(
                             "office.claim.attach",
