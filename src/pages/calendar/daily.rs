@@ -12,7 +12,7 @@ use fluxmail_proto::{Account, MessageId, ServerSettings};
 use jiff::civil::Date;
 use nsh_core::prelude::*;
 
-use self::tasks::{Deadline, Group, Mailbox, Task, Tasks, Turn};
+use self::tasks::{Deadline, Group, Mailbox, Target, Task, Tasks, Turn};
 use super::{
     Planner, Shown, agenda,
     model::{Entry, Key},
@@ -34,7 +34,7 @@ const TASK_HEIGHT: Points = px(80.0);
 #[derive(Clone, Copy)]
 pub(super) struct State {
     pub(super) open: Signal<bool>,
-    selected: Signal<Option<MailboxKey>>,
+    selected: Signal<Option<Target>>,
     now: Signal<Option<i64>>,
 }
 
@@ -81,7 +81,7 @@ pub(super) fn button(planner: Planner) -> impl IntoElement {
     ui::keyed_button(OPEN, "p").on_press(move || toggle(planner))
 }
 
-fn mailbox(account: &Account) -> Rc<Mailbox> {
+fn mailbox(account: &Account, epoch: u64) -> Rc<Mailbox> {
     let address = &account.address;
     let label = if let Some(ServerSettings::Graph(graph)) = &account.settings
         && let Some(other) = &graph.mailbox
@@ -92,23 +92,41 @@ fn mailbox(account: &Account) -> Rc<Mailbox> {
     };
     Rc::new(Mailbox {
         account: account.id,
-        key: MailboxKey::of(account),
+        key: Target {
+            mailbox: MailboxKey::of(account),
+            epoch,
+        },
         label,
     })
+}
+
+// Only the explicit "All" choice has no target. A missing or retired
+// selection must never widen the task query to other mailboxes.
+fn selected_mailbox(
+    items: &[Rc<Mailbox>],
+    selected: Option<&Target>,
+) -> Result<Option<Rc<Mailbox>>, &'static str> {
+    selected
+        .map(|key| {
+            items
+                .iter()
+                .find(|item| &item.key == key)
+                .cloned()
+                .ok_or("calendar.team.daily.changed")
+        })
+        .transpose()
 }
 
 fn account_menu(planner: Planner, accounts: Memo<Rc<Vec<Rc<Mailbox>>>>) -> impl IntoElement {
     let selected = planner.daily.selected;
     let label = move || {
-        let Some(key) = selected.get() else {
-            return nsh_core::t!(ALL);
-        };
-        accounts.with(|items| {
-            items
-                .iter()
-                .find(|item| item.key == key)
-                .map_or_else(|| nsh_core::t!(SELECT), |item| item.label.clone())
-        })
+        accounts.with(
+            |items| match selected_mailbox(items, selected.get().as_ref()) {
+                Ok(None) => nsh_core::t!(ALL),
+                Ok(Some(item)) => item.label.clone(),
+                Err(_) => nsh_core::t!(SELECT),
+            },
+        )
     };
     dynamic(move || {
         let items = accounts.get();
@@ -219,7 +237,7 @@ pub(super) fn plan(planner: Planner, schedule: Memo<Option<Shown>>) -> impl Into
                 .store
                 .accounts()
                 .iter()
-                .map(mailbox)
+                .map(|account| mailbox(account, planner.store.sender_epoch(account.id)))
                 .collect::<Vec<_>>(),
         )
     });
@@ -434,8 +452,9 @@ fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> i
                     if message.id == task.message
                         && message.account == task.mailbox.account
                         && message.subject == task.subject
+                        && store.sender_epoch(message.account) == task.mailbox.key.epoch
                         && store.task_scope(message.account).as_ref()
-                            == Some(&task.mailbox.key) =>
+                            == Some(&task.mailbox.key.mailbox) =>
                 {
                     planner.put_away();
                     if read {

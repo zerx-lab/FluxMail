@@ -61,10 +61,18 @@ impl Bounds {
     }
 }
 
+/// Switching back to an earlier delegated mailbox restores its key, but
+/// not the generation that authorized a selection or an in-flight action.
+#[derive(Clone, PartialEq)]
+pub(super) struct Target {
+    pub(super) mailbox: MailboxKey,
+    pub(super) epoch: u64,
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct Mailbox {
     pub(super) account: AccountId,
-    pub(super) key: MailboxKey,
+    pub(super) key: Target,
     pub(super) label: String,
 }
 
@@ -331,12 +339,11 @@ impl Tasks {
         let store = planner.store;
         let scope = computed(move || {
             let all = mailboxes.get();
-            let (mailboxes, account) = if let Some(key) = planner.daily.selected.get() {
-                let one = all
-                    .iter()
-                    .find(|m| m.key == key)
-                    .ok_or("calendar.team.daily.changed")?;
-                (Rc::new(vec![Rc::clone(one)]), Some(one.account))
+            let (mailboxes, account) = if let Some(one) =
+                super::selected_mailbox(&all, planner.daily.selected.get().as_ref())?
+            {
+                let account = one.account;
+                (Rc::new(vec![one]), Some(account))
             } else {
                 (all, None)
             };

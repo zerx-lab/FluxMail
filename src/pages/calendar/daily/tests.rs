@@ -4,7 +4,7 @@ use fluxmail_proto::{
 use jiff::{civil::Date, tz::TimeZone};
 
 use super::{
-    mailbox,
+    mailbox, selected_mailbox,
     tasks::{Bounds, Group},
 };
 
@@ -65,9 +65,28 @@ fn a_day_plan_mailbox_key_tracks_the_delegated_mailbox_behind_one_sign_in() {
         })),
         sync_interval_secs: None,
     };
-    let first = mailbox(&account("press"));
-    let other = mailbox(&account("support"));
+    let first = mailbox(&account("press"), 0);
+    let other = mailbox(&account("support"), 0);
     assert_eq!(first.account, other.account);
     assert_eq!(first.label, "ada@example.org");
     assert!(first.key != other.key);
+    let returned = mailbox(&account("press"), 2);
+    assert!(first.key.mailbox == returned.key.mailbox);
+    let unrelated = mailbox(
+        &Account {
+            id: AccountId::new(37),
+            address: EmailAddress::parse("unrelated@example.org").unwrap(),
+            ..account("sales")
+        },
+        0,
+    );
+    for current in [other, returned] {
+        let visible = [current.clone(), unrelated.clone()];
+        assert!(matches!(
+            selected_mailbox(&visible, Some(&first.key)),
+            Err("calendar.team.daily.changed")
+        ));
+        assert!(selected_mailbox(&visible, None).unwrap().is_none());
+        assert!(selected_mailbox(&visible, Some(&current.key)).unwrap() == Some(current));
+    }
 }
