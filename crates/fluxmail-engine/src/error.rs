@@ -240,6 +240,8 @@ pub enum Error {
     InvalidRecord(String),
     #[error("the local message record changed while it was being edited")]
     RecordChanged,
+    #[error("sync the JMAP account once to identify its mailbox before transferring records")]
+    RecordMailboxUnknown,
     #[error("the attachment cache changed since it was reviewed")]
     AttachmentCacheChanged,
     #[error("the destination calendar changed")]
@@ -324,6 +326,7 @@ impl From<Error> for Failure {
             | Error::ContactMergeChanged
             | Error::ContactImportConflict
             | Error::RecordChanged
+            | Error::RecordMailboxUnknown
             | Error::AttachmentCacheChanged
             | Error::CalendarChanged
             | Error::ContactSyncConflict

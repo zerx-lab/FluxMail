@@ -740,6 +740,85 @@ fn parked_record_counts_are_review_only_and_exclude_private_work_from_other_mail
 }
 
 #[test]
+fn default_jmap_record_transfers_match_the_actual_mailbox_on_both_devices() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account(ADDRESS).id;
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "same@office", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let mut db = fx.storage.clone();
+    let settings = fluxmail_proto::JmapSettings {
+        session_url: "https://private-host.example.org/jmap".to_owned(),
+        username: "office-login".to_owned(),
+        auth: fluxmail_proto::Auth::Password,
+        account_id: None,
+    };
+    let preferred = ServerSettings::Jmap(settings.clone());
+    let name = |id| crate::driver::jmap::mailbox_name(&settings, id);
+    db.set_account_settings(who, &preferred).unwrap();
+    db.set_message_record(id, &record(1500)).unwrap();
+    assert!(matches!(
+        engine.record_archive(who),
+        Err(Error::RecordMailboxUnknown)
+    ));
+    assert!(matches!(
+        engine.query(Query::RecordArchiveParts(who)),
+        Err(Error::RecordMailboxUnknown)
+    ));
+    db.set_opened_mailbox(who, &name("personal")).unwrap();
+    let archive = engine.record_archive(who).unwrap();
+    assert_eq!(
+        exported_parts(&engine, who).as_slice(),
+        std::slice::from_ref(&archive)
+    );
+    let data = archive.data;
+    let text = std::str::from_utf8(&data).unwrap();
+    assert!(!text.contains("private-host") && !text.contains("office-login"));
+    let mut old = Archive::parse(&data).unwrap();
+    assert_eq!(old.jmap_mailbox.as_deref(), Some("personal"));
+    old.jmap_mailbox = None;
+    db.set_message_record(id, &MessageRecord::default())
+        .unwrap();
+    // A legacy file without a mailbox id cannot identify a delegate.
+    let legacy = engine
+        .record_import_preview(old.encode(0).unwrap().data)
+        .unwrap();
+    assert!(legacy.account.is_none() && legacy.additions.is_empty());
+    let expected = engine.record_import_preview(data.clone()).unwrap();
+    assert_eq!(expected.additions.len(), 1);
+    // Even identical headers do not transfer records to a different
+    // mailbox. This also applies to a change after preview.
+    db.set_opened_mailbox(who, &name("department")).unwrap();
+    let other = engine.record_import_preview(data.clone()).unwrap();
+    assert!(other.account.is_none() && other.additions.is_empty());
+    assert!(matches!(
+        engine.import_records(data.clone(), expected.clone()),
+        Err(Error::RecordChanged)
+    ));
+    assert_eq!(
+        db.message_record(id).unwrap(),
+        Some(MessageRecord::default())
+    );
+    // A named selection of the original account is equivalent.
+    db.set_opened_mailbox(who, &name("personal")).unwrap();
+    db.set_account_settings(
+        who,
+        &ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+            account_id: Some("personal".to_owned()),
+            ..settings
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.record_import_preview(data.clone()).unwrap(),
+        expected
+    );
+    engine.import_records(data, expected).unwrap();
+    assert_eq!(engine.message_record(id).unwrap(), record(1500));
+}
+
+#[test]
 fn an_archive_does_not_follow_a_login_to_another_shared_jmap_mailbox() {
     let fx = Fixture::new();
     fx.clock.set(1000);

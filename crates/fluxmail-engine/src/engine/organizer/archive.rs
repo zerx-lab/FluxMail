@@ -35,12 +35,25 @@ struct Archive {
     mailbox: Option<String>,
 }
 
-// The same login can open multiple JMAP mailboxes. Store only the
-// explicitly selected mailbox ID, never the session URL or username.
-fn mailbox(account: &fluxmail_proto::Account) -> Option<&str> {
+// Different devices can have different defaults for the very same login.
+// Reuse the archive's existing mailbox ID field, never the internal key
+// (which also contains the session URL and the username).
+fn mailbox(
+    storage: &dyn Storage,
+    account: &fluxmail_proto::Account,
+) -> Result<Option<String>, Error> {
     match &account.settings {
-        Some(ServerSettings::Jmap(settings)) => settings.account_id.as_deref(),
-        _ => None,
+        Some(ServerSettings::Jmap(settings)) => {
+            let selected = match &settings.account_id {
+                Some(named) => Some(named.clone()),
+                None => crate::driver::jmap::selected(storage, account.id, settings)?,
+            };
+            selected
+                .filter(|id| !id.is_empty())
+                .map(Some)
+                .ok_or(Error::RecordMailboxUnknown)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -265,7 +278,7 @@ impl Engine {
                 .collect();
             let candidates = candidate_sources(&*storage, account, &ids)?;
             (
-                mailbox(&who).map(str::to_owned),
+                mailbox(&*storage, &who)?,
                 who.address.clone(),
                 Some(who.mailbox_fingerprint()),
                 storage.parked_record_count(account)?,
@@ -511,11 +524,15 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     let mut matching = storage
         .accounts()?
         .into_iter()
-        .filter(|a| a.address == file.address && mailbox(a) == file.jmap_mailbox.as_deref());
-    let account = matching
-        .next()
-        .filter(|_| matching.next().is_none())
-        .map(|a| a.id);
+        .filter(|a| a.address == file.address);
+    let account = if let Some(who) = matching.next()
+        && matching.next().is_none()
+        && mailbox(storage, &who)? == file.jmap_mailbox
+    {
+        Some(who.id)
+    } else {
+        None
+    };
     let mut preview = RecordImport {
         address: file.address,
         account,
