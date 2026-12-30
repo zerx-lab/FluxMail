@@ -154,8 +154,12 @@ impl Edit {
 
     fn restore(&self, now: i64) -> (MessageRecord, bool) {
         let mut record = self.before.clone();
+        // An unchanged alarm may be due but still waiting for the reminder
+        // worker. Preserve it. If it already fired the saved record no
+        // longer matches `self.after`, so the engine rejects the stale undo.
         if let Some(task) = &mut record.task
             && task.remind_at.is_some_and(|at| at <= now)
+            && task.remind_at != self.after.task.as_ref().and_then(|after| after.remind_at)
         {
             task.remind_at = None;
             return (record, true);
@@ -536,6 +540,41 @@ mod tests {
             result(DateEdit::Clear, DateEdit::Keep).unwrap(),
             follow_up(None, Some(110))
         );
+    }
+
+    #[test]
+    fn undoing_an_assignment_or_completion_keeps_an_unconsumed_alarm_when_due() {
+        let step = fluxmail_proto::TaskStep {
+            title: "Check quote".into(),
+            person: "Lea".into(),
+            done: false,
+        };
+        let record = |step| MessageRecord {
+            task: Some(MailTask {
+                steps: vec![step],
+                ..follow_up(Some(150), Some(110))
+            }),
+            ..Default::default()
+        };
+        let before = record(step.clone());
+        for changed in [
+            fluxmail_proto::TaskStep {
+                person: "Kai".into(),
+                ..step.clone()
+            },
+            fluxmail_proto::TaskStep { done: true, ..step },
+        ] {
+            let edit = Edit {
+                id: MessageId::new(1),
+                account: AccountId::new(1),
+                before: before.clone(),
+                after: record(changed),
+                effective: (TaskStatus::Waiting, Some(150)),
+            };
+            for now in [110, 160] {
+                assert_eq!(edit.restore(now), (before.clone(), false));
+            }
+        }
     }
 
     #[test]
