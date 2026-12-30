@@ -20,6 +20,9 @@ use crate::{
 pub(super) const CHANGED: Message = Message::Label("organizer.team.progress_changed");
 const INCOMPLETE: Message = Message::Label("organizer.team.progress_incomplete");
 const LIMIT: u32 = 500;
+/// Local preview indexing and other mailboxes can update several times
+/// while opening a report. Never keep the dialog waiting indefinitely.
+const MAX_RECHECKS: u8 = 4;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Week {
@@ -267,6 +270,7 @@ pub(super) fn same_rows(reviewed: &[OrganizerItem], latest: &[OrganizerItem]) ->
 struct Read {
     pages: Pages,
     verify: Option<Vec<OrganizerItem>>,
+    rechecks: u8,
 }
 
 impl Read {
@@ -278,15 +282,11 @@ impl Read {
     ) -> Result<Step, Message> {
         let continuing = self.pages.total.is_some();
         let next = self.pages.accept(report, result)?;
-        if changed {
-            // The revision is global. Another account may have synced.
-            // Verify a single atomic result once, requiring identical rows
-            // and a stable second read. Never splice different revisions.
-            if continuing || next.is_some() || self.verify.is_some() {
-                return Err(CHANGED);
-            }
-            self.verify = Some(std::mem::take(&mut self.pages).items);
-            return Ok(Step::Verify);
+        // A global update may be unrelated. Only restart a complete
+        // atomic read, compare every revision, and still require a
+        // final stable read. Never splice pages across revisions.
+        if changed && (continuing || next.is_some() || self.rechecks == MAX_RECHECKS) {
+            return Err(CHANGED);
         }
         if let Some(cursor) = next {
             return Ok(Step::Next(cursor));
@@ -297,6 +297,11 @@ impl Read {
             .is_some_and(|prior| !same_rows(prior, &self.pages.items))
         {
             return Err(CHANGED);
+        }
+        if changed {
+            self.verify = Some(std::mem::take(&mut self.pages).items);
+            self.rechecks += 1;
+            return Ok(Step::Verify);
         }
         Ok(Step::Complete)
     }

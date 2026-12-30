@@ -174,7 +174,7 @@ fn full_page(count: u32) -> OrganizerPage {
 }
 
 #[test]
-fn project_week_requests_the_full_report_bound_and_verifies_an_unrelated_mail_revision_once() {
+fn project_week_requests_the_full_report_bound_and_limits_unrelated_rechecks() {
     let report = report();
     assert_eq!(report.query().limit, 500);
     let mut read = Read::default();
@@ -198,7 +198,14 @@ fn project_week_requests_the_full_report_bound_and_verifies_an_unrelated_mail_re
         Ok(Step::Complete)
     );
     assert_eq!(stable.pages.items.len(), 52);
-    // A second race is not retried forever, even with the same count.
+    // A burst may outlast the first verification, but an unending stream
+    // of updates still aborts even if every complete snapshot was equal.
+    for _ in 1..MAX_RECHECKS {
+        assert_eq!(
+            pending.accept(&report, Ok(full_page(52)), true),
+            Ok(Step::Verify)
+        );
+    }
     assert_eq!(
         pending.accept(&report, Ok(full_page(52)), true),
         Err(CHANGED)
@@ -252,6 +259,55 @@ fn a_weekly_report_can_finish_indexing_but_never_include_an_unreviewed_action() 
     assert!(!same_rows(&original.items, &updated.items));
     updated.items.pop();
     assert!(!same_rows(&original.items, &updated.items));
+}
+
+#[test]
+fn project_week_waits_for_a_stable_snapshot_through_indexing_bursts() {
+    let report = report();
+    let mut original = full_page(52);
+    let message = &mut original.items.last_mut().unwrap().message;
+    message.preview = None;
+    message.has_attachments = None;
+    let mut read = Read::default();
+    assert_eq!(
+        read.accept(&report, Ok(original.clone()), true),
+        Ok(Step::Verify)
+    );
+    original.items.last_mut().unwrap().message.preview = Some("Preview".into());
+    assert_eq!(
+        read.accept(&report, Ok(original.clone()), true),
+        Ok(Step::Verify)
+    );
+    original.items.last_mut().unwrap().message.has_attachments = Some(false);
+    assert_eq!(
+        read.accept(&report, Ok(original.clone()), true),
+        Ok(Step::Verify)
+    );
+    assert_eq!(
+        read.accept(&report, Ok(original), false),
+        Ok(Step::Complete)
+    );
+}
+
+#[test]
+fn project_week_rejects_an_edit_during_a_burst() {
+    let report = report();
+    let mut edited = Read::default();
+    assert_eq!(
+        edited.accept(&report, Ok(full_page(52)), true),
+        Ok(Step::Verify)
+    );
+    let mut row_change = full_page(52);
+    row_change
+        .items
+        .last_mut()
+        .unwrap()
+        .record
+        .task
+        .as_mut()
+        .unwrap()
+        .person = "New contact".into();
+    assert_eq!(edited.accept(&report, Ok(row_change), true), Err(CHANGED));
 }
 
 #[test]
