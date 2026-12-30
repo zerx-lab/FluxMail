@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-use fluxmail_proto::{AccountId, MailTask, OrganizerItem, TaskLabelField, TaskStatus};
+use fluxmail_proto::{
+    AccountId, MailTask, MessageRecord, MessageSummary, OrganizerItem, ReplyReminder,
+    TaskLabelField, TaskStatus,
+};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -20,9 +23,16 @@ pub(in crate::pages) fn project(task: &MailTask) -> Option<String> {
 /// Follow the same precedence when listing an existing follow-up and
 /// creating its local record from a message selection.
 pub(in crate::pages) fn effective(row: &OrganizerItem) -> (TaskStatus, Option<i64>) {
-    let own = row.record.task.as_ref();
-    let follow = row.message.follow_up.as_ref();
-    let reminder = row.reminder.as_ref();
+    effective_for(&row.message, &row.record, row.reminder.as_ref())
+}
+
+pub(in crate::pages) fn effective_for(
+    message: &MessageSummary,
+    record: &MessageRecord,
+    reminder: Option<&ReplyReminder>,
+) -> (TaskStatus, Option<i64>) {
+    let own = record.task.as_ref();
+    let follow = message.follow_up.as_ref();
     let due = own
         .and_then(|r| r.due)
         .or_else(|| reminder.map(|r| r.due))

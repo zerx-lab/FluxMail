@@ -5,8 +5,8 @@
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, MessageId, OrganizerCursor, OrganizerItem, OrganizerQuery, OrganizerView,
-    TaskFilter, TaskStatus,
+    AccountId, MailboxId, MessageId, MessageRecord, MessageSummary, OrganizerCursor, OrganizerItem,
+    OrganizerQuery, OrganizerView, ReplyReminder, TaskFilter, TaskStatus,
 };
 use jiff::{civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -87,6 +87,8 @@ pub(super) enum Deadline {
 pub(super) struct Task {
     pub(super) mailbox: Rc<Mailbox>,
     pub(super) message: MessageId,
+    folder: MailboxId,
+    date: i64,
     pub(super) subject: String,
     pub(super) due: i64,
     pub(super) deadline: Deadline,
@@ -104,34 +106,54 @@ struct Scope {
 
 impl Scope {
     fn task(&self, item: OrganizerItem) -> Option<Rc<Task>> {
-        let (status, due) = records::team::effective(&item);
-        // Mirror the precedence in effective(). A local follow-up without
-        // its own date still inherits a reply reminder or a mailbox flag.
-        let deadline = if item
-            .record
-            .task
-            .as_ref()
-            .and_then(|task| task.due)
-            .is_some()
-        {
-            Deadline::Local
-        } else if item.reminder.is_some() {
-            Deadline::Reply
-        } else {
-            Deadline::Server
-        };
         let mailbox = self
             .mailboxes
             .iter()
             .find(|m| m.account == item.message.account)?;
-        Some(Rc::new(Task {
+        Task::of(mailbox, &item.message, &item.record, item.reminder.as_ref()).map(Rc::new)
+    }
+}
+
+impl Task {
+    fn of(
+        mailbox: &Rc<Mailbox>,
+        message: &MessageSummary,
+        record: &MessageRecord,
+        reminder: Option<&ReplyReminder>,
+    ) -> Option<Self> {
+        let (status, due) = records::team::effective_for(message, record, reminder);
+        // Mirror the precedence in effective(). A local follow-up without
+        // its own date still inherits a reply reminder or a mailbox flag.
+        let deadline = if record.task.as_ref().and_then(|task| task.due).is_some() {
+            Deadline::Local
+        } else if reminder.is_some() {
+            Deadline::Reply
+        } else {
+            Deadline::Server
+        };
+        Some(Self {
             mailbox: Rc::clone(mailbox),
-            message: item.message.id,
-            subject: item.message.subject,
+            message: message.id,
+            folder: message.mailbox,
+            date: message.date,
+            subject: message.subject.clone(),
             due: due?,
             deadline,
             status,
-        }))
+        })
+    }
+
+    /// A background read can still show this row. Recheck the source and
+    /// effective task, without rejecting a newly indexed body or preview.
+    pub(super) async fn resolve(&self, store: Store) -> Result<Option<MessageSummary>, Message> {
+        let record = store.message_record(self.message).await?;
+        let message = store.message_summary(self.message).await?;
+        let reminder = store.reply_reminder(self.message);
+        let current = message.account == self.mailbox.account
+            && store.sender_epoch(message.account) == self.mailbox.key.epoch
+            && store.task_scope(message.account).as_ref() == Some(&self.mailbox.key.mailbox)
+            && Self::of(&self.mailbox, &message, &record, reminder.as_ref()).as_ref() == Some(self);
+        Ok(current.then_some(message))
     }
 }
 
@@ -152,6 +174,12 @@ struct Page {
 }
 
 impl Request {
+    /// Indexing a message can advance the mail revision without changing
+    /// what this page asks for. Keep its rows mounted through that read.
+    fn same_page(&self, other: &Self) -> bool {
+        self.scope == other.scope && self.filter == other.filter && self.cursors == other.cursors
+    }
+
     async fn read(self, store: Store) -> Result<Rc<Page>, Message> {
         let page = store
             .organizer_page(OrganizerQuery {
@@ -253,8 +281,10 @@ impl Pager {
             let page = pages.get();
             if !pages.loading() && pages.error().is_some() {
                 rows.push(Row::Retry(group));
-            } else if !pages.loading()
-                && let Some(page) = page.as_ref().filter(|page| page.request == expected)
+            } else if pages.error().is_none()
+                && let Some(page) = page
+                    .as_ref()
+                    .filter(|page| page.request.same_page(&expected))
             {
                 rows = vec![Row::Tasks(group, today, Some(page.total))];
                 if page.total == 0 {
@@ -274,8 +304,8 @@ impl Pager {
                 }
             } else {
                 // Replacing 25 rows with one spinner clamps the scroll
-                // position to the top. Keep the same slots while checking
-                // the same page, never a previous subject or action. A
+                // position to the top. A changed deadline window can keep
+                // the slots, but never previous subjects or actions. A
                 // changed account, delegation or date keeps no slots.
                 if let Some(old) = page.filter(|old| {
                     old.request.scope == expected.scope && old.request.cursors == expected.cursors

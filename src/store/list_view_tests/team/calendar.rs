@@ -3,7 +3,8 @@
 use super::*;
 use fluxmail_proto::{
     Calendar, CalendarEventId, CalendarId, CalendarKind, CalendarOccurrence, ComposeId,
-    EventStatus, KeywordHue, Participant, ParticipantRole, ParticipationStatus,
+    EventStatus, KeywordHue, OrganizerView, Participant, ParticipantRole, ParticipationStatus,
+    TaskFilter,
 };
 
 const ALPHA: &str = "Private budget meeting";
@@ -23,6 +24,8 @@ thread_local! {
     static RESTORED: Cell<bool> = const { Cell::new(false) };
     static START: Cell<i64> = const { Cell::new(0) };
     static SERIES: Cell<bool> = const { Cell::new(false) };
+    static REFRESH_ON_OPEN: Cell<bool> = const { Cell::new(false) };
+    static WAITING_FOR_REFRESH: Cell<Option<Sender<()>>> = const { Cell::new(None) };
 }
 
 static REPLIES: AtomicU32 = AtomicU32::new(0);
@@ -135,6 +138,23 @@ pub(in crate::store::list_view_tests) fn response(
 ) -> Option<BoxFuture<Result<Response, Failure>>> {
     let store = OWNER.get()?;
     let answer = match query {
+        // Make the same page refresh between pressing the row and reading
+        // the selected message. The fresh page itself remains in flight.
+        Query::MessageSummary { id } if *id == MESSAGE && REFRESH_ON_OPEN.replace(false) => {
+            let (wake, wait) = async_channel::bounded(1);
+            WAITING_FOR_REFRESH.set(Some(wake));
+            store.renew_mail();
+            return Some(Box::pin(async move {
+                while wait.recv().await.is_ok() {}
+                store.query_raw(Query::MessageSummary { id: MESSAGE }).await
+            }));
+        }
+        Query::Organizer(request)
+            if matches!(request.view, OrganizerView::Tasks(TaskFilter::DueBy(_)))
+                && WAITING_FOR_REFRESH.take().is_some() =>
+        {
+            return Some(Box::pin(std::future::pending()));
+        }
         Query::CalendarEvent { id } if SERIES.get() && *id == CalendarEventId::new(1) => {
             Response::CalendarEvent(Some(Box::new(series())))
         }
@@ -185,6 +205,9 @@ fn check_history(store: Store) {
 }
 
 pub(super) fn fixture(store: Store) {
+    on_host_event("refresh-during-day-task-open", |_| {
+        REFRESH_ON_OPEN.set(true)
+    });
     on_host_event("recurring-invitation", move |_| {
         SERIES.set(true);
         store.apply(Event::CalendarEventsChanged);
@@ -474,4 +497,56 @@ fn a_series_confirmation_from_the_previous_mailbox_cannot_send_a_reply() {
         REPLIES.load(Ordering::SeqCst) == 1
     })
     .unwrap();
+}
+
+const TASK: &str = "role:button[/^Edit follow-up for Dome schedule /]";
+const SAVE_TASK: &str = "role:button[Save record]";
+
+fn day_task(data: &Path) -> Headless {
+    let mut app = setup(data);
+    SqliteStorage::open(&data.join("fluxmail.sqlite"))
+        .unwrap()
+        .set_message_record(
+            MESSAGE,
+            &MessageRecord {
+                task: Some(MailTask {
+                    due: Some(1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:button[Day plan]").unwrap();
+    app.press("role:button[Day plan]").unwrap();
+    app.wait_for(TASK).unwrap();
+    app
+}
+
+#[test]
+fn a_background_refresh_of_the_same_day_page_never_cancels_a_task_press() {
+    let dir = tempdir().unwrap();
+    let mut app = day_task(dir.path());
+    app.send_host_event("refresh-during-day-task-open", json!(null))
+        .unwrap();
+    app.press(TASK).unwrap();
+    app.wait_for(SAVE_TASK).unwrap();
+    assert!(app.shows(SUBJECT));
+}
+
+#[test]
+fn a_removed_follow_up_cannot_be_reopened_from_a_cached_day_page() {
+    let dir = tempdir().unwrap();
+    let mut app = day_task(dir.path());
+    // Simulate an edit before its event reaches this window.
+    SqliteStorage::open(&dir.path().join("fluxmail.sqlite"))
+        .unwrap()
+        .set_message_record(MESSAGE, &MessageRecord::default())
+        .unwrap();
+    app.press(TASK).unwrap();
+    app.wait_for("The mailbox or message changed. Check the selected account and try again.")
+        .unwrap();
+    app.wait_for("No overdue mail tasks.").unwrap();
+    assert!(!app.screen().matches(SAVE_TASK).unwrap());
 }

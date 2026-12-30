@@ -353,9 +353,14 @@ fn render(planner: Planner, records: Records, tasks: Tasks, row: Row) -> AnyElem
             };
             heading(title, count.map(|n| n.to_string()))
         }
-        Row::Task(group, task) => {
-            task_row(planner, records, task, group == Group::Late).into_element()
-        }
+        Row::Task(group, task) => task_row(
+            planner,
+            records,
+            tasks.pager(group),
+            task,
+            group == Group::Late,
+        )
+        .into_element(),
         Row::Checking(..) => view().h(TASK_HEIGHT).into_element(),
         Row::Retry(group) => view()
             .px_4()
@@ -400,7 +405,13 @@ fn render(planner: Planner, records: Records, tasks: Tasks, row: Row) -> AnyElem
     }
 }
 
-fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> impl IntoElement {
+fn task_row(
+    planner: Planner,
+    records: Records,
+    pager: tasks::Pager,
+    task: Rc<Task>,
+    late: bool,
+) -> impl IntoElement {
     let (edit, source) = match task.deadline {
         Deadline::Local => ("calendar.team.daily.edit", "calendar.team.daily.detail"),
         Deadline::Reply => ("calendar.team.daily.local", "calendar.team.daily.reply"),
@@ -440,7 +451,7 @@ fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> i
         let request = planner.opening.get_untracked().wrapping_add(1);
         planner.opening.set(request);
         store.run_operation(async move {
-            let message = store.message_summary(task.message).await;
+            let message = task.resolve(store).await;
             if !owner.is_live()
                 || planner.opening.try_get() != Some(request)
                 || !untracked(|| planner.in_front(nav))
@@ -448,14 +459,7 @@ fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> i
                 return;
             }
             match message {
-                Ok(message)
-                    if message.id == task.message
-                        && message.account == task.mailbox.account
-                        && message.subject == task.subject
-                        && store.sender_epoch(message.account) == task.mailbox.key.epoch
-                        && store.task_scope(message.account).as_ref()
-                            == Some(&task.mailbox.key.mailbox) =>
-                {
+                Ok(Some(message)) => {
                     planner.put_away();
                     if read {
                         nav.open_reader(message.id, label.into());
@@ -463,10 +467,13 @@ fn task_row(planner: Planner, records: Records, task: Rc<Task>, late: bool) -> i
                         records.open(Kind::Task, &message);
                     }
                 }
-                Ok(_) | Err(Message::NotFound) => store.report(
-                    "calendar.team.daily.failed",
-                    Message::Label("calendar.team.daily.changed"),
-                ),
+                Ok(None) | Err(Message::NotFound) => {
+                    pager.retry();
+                    store.report(
+                        "calendar.team.daily.failed",
+                        Message::Label("calendar.team.daily.changed"),
+                    );
+                }
                 Err(error) => store.report("calendar.team.daily.failed", error),
             }
         });
