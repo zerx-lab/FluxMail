@@ -4,6 +4,7 @@
 
 pub(crate) mod calendar_sources;
 mod calendars;
+pub(crate) use calendars::opened;
 
 use std::collections::{BTreeSet, HashMap};
 

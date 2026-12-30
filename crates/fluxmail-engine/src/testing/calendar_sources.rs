@@ -92,7 +92,9 @@ fn series(
 fn calendar_sources_return_per_mailbox_folder_and_version_without_touching_follow_ups() {
     let mut db = empty_storage();
     let who = account(&mut db);
+    assert_eq!(db.opened_mailbox(who).unwrap(), None);
     db.set_opened_mailbox(who, "personal").unwrap();
+    assert_eq!(db.opened_mailbox(who).unwrap().as_deref(), Some("personal"));
     let inbox = folder(&mut db, who, MailboxRole::Inbox);
     let main = insert(&mut db, inbox, item(1, "master"));
     let separate = insert(&mut db, inbox, item(2, "update"));
@@ -107,6 +109,7 @@ fn calendar_sources_return_per_mailbox_folder_and_version_without_touching_follo
     };
     db.set_message_record(separate, &saved).unwrap();
     switch(&mut db, who, "team");
+    assert_eq!(db.opened_mailbox(who).unwrap().as_deref(), Some("team"));
     let inbox = folder(&mut db, who, MailboxRole::Inbox);
     insert(&mut db, inbox, item(1, "master"));
     assert!(!db.restore_calendar_sources(who).unwrap());

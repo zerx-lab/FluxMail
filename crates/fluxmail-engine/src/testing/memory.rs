@@ -5119,6 +5119,10 @@ impl Storage for MemoryStorage {
         }))
     }
 
+    fn opened_mailbox(&self, id: AccountId) -> Result<Option<String>, StorageError> {
+        Ok(locked(&self.0).opened.get(&id).cloned())
+    }
+
     fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<bool, StorageError> {
         Ok(locked(&self.0).opened_calendars(id, opened))
     }

@@ -8,7 +8,7 @@ use sea_orm::ConnectionTrait;
 
 use crate::db::{column, exec, query};
 
-pub(super) fn opened(
+pub(crate) fn opened(
     db: &impl ConnectionTrait,
     account: AccountId,
 ) -> Result<Option<String>, StorageError> {

@@ -140,6 +140,10 @@ pub trait Storage: Send {
         abandoned: &[OutboxId],
     ) -> Result<Option<MailboxSwitched>, StorageError>;
 
+    /// The server, login and mailbox last recorded for this local cache,
+    /// even when the server has since selected another default.
+    fn opened_mailbox(&self, id: AccountId) -> Result<Option<String>, StorageError>;
+
     /// Notes which mailbox the account has open. `opened` names it across
     /// every server and login, also when the settings leave the choice to
     /// the server. Restores only this exact mailbox's parked invitations
