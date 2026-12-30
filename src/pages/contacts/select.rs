@@ -644,10 +644,22 @@ pub(super) fn controls(
     let starred = computed(move || saved.with(|ids| all_favorite(store, ids)));
     let no_address = computed(move || chosen.with(|rows| unaddressed(rows)));
     let creating = signal(None::<Vec<ContactSummary>>);
-    let new_group = move || {
+    let group_disabled = move || {
+        selection.busy.get()
+            || selection.stale.get()
+            || chosen.with(|rows| rows.is_empty() || rows.len() != count.get())
+    };
+    let open_group = move |create: bool| {
+        if untracked(group_disabled) {
+            return;
+        }
         let people = chosen.get_untracked();
-        if !selection.held() && !people.is_empty() && people.len() == count.get_untracked() {
+        // The first group starts here too. Never offer to add only part of
+        // the selection to an existing group.
+        if create || no_group(book, &people) {
             creating.set(Some(people));
+        } else {
+            commands.join_group(people.into(), true);
         }
     };
     effect(move || {
@@ -843,7 +855,7 @@ pub(super) fn controls(
                 ))
                 .on_close(move || {
                     if create.replace(false) {
-                        new_group();
+                        open_group(true);
                     }
                 })
                 .child(
@@ -854,7 +866,7 @@ pub(super) fn controls(
                             create.replace(true);
                         },
                     )
-                    .disabled(move || selection.stale.get()),
+                    .disabled(group_disabled),
                 )
                 .child(
                     ui::menu_item(Some(Icon::Copy), tr("book.batch.copy"), move || {
@@ -941,10 +953,8 @@ pub(super) fn controls(
                     }))
                     .child(
                         ui::header_button(Icon::Folder, "book.batch.add_to_group", || false)
-                            .disabled(move || chosen.with(|rows| no_group(book, rows)))
-                            .on_press(move || {
-                                commands.join_group(chosen.get_untracked().into(), true);
-                            }),
+                            .disabled(group_disabled)
+                            .on_press(move || open_group(false)),
                     )
                     .child(
                         ui::header_button(Icon::Trash, "book.batch.delete", || false)
