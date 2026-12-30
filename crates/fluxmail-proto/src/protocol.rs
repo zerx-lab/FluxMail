@@ -1224,6 +1224,13 @@ pub enum Command {
         expected: Box<crate::OrganizerItem>,
         task: Option<crate::MailTask>,
     },
+    /// Update only the reviewed open actions in a single account. Reject
+    /// the entire selection if any of the source records changed.
+    ChangeTaskSteps {
+        account: AccountId,
+        selections: Vec<crate::TaskStepSelection>,
+        change: crate::TaskStepChange,
+    },
     ImportRecords {
         data: Bytes,
         expected: crate::RecordImport,

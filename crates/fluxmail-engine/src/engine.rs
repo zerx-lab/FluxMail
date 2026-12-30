@@ -796,6 +796,11 @@ impl Engine {
                 record,
             } => self.set_message_record(message, &expected, &record),
             Command::SetSelectedTask { expected, task } => self.set_selected_task(&expected, task),
+            Command::ChangeTaskSteps {
+                account,
+                selections,
+                change,
+            } => self.change_task_steps(account, selections, &change),
             Command::ImportRecords { data, expected } => self.import_records(data, expected),
             Command::ClearAttachmentCache => self.clear_attachment_cache(None, None),
             Command::ClearAttachmentCacheChecked { account, expected } => {

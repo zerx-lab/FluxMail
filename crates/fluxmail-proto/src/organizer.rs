@@ -67,6 +67,58 @@ impl TaskStep {
     }
 }
 
+/// A change to explicitly selected open actions. Completing the last
+/// action still leaves the parent follow-up and its reminders alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStepChange {
+    Assign(String),
+    Complete,
+}
+
+/// The action positions refer to this exact, reviewed version of the
+/// message. A filtered list position is never sent to the engine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStepSelection {
+    pub expected: OrganizerItem,
+    /// Zero-based, strictly increasing positions in the original array.
+    pub indices: Vec<u32>,
+}
+
+impl TaskStepSelection {
+    pub const MAX_MESSAGES: usize = 50;
+
+    /// Shared by the engine and the local undo snapshot.
+    pub fn edited_task(&self, change: &TaskStepChange) -> Option<MailTask> {
+        let mut task = self.expected.record.task.clone()?;
+        if task.status == TaskStatus::Done
+            || self.indices.is_empty()
+            || self.indices.len() > task.steps.len()
+            || task.steps.len() > MailTask::MAX_STEPS
+        {
+            return None;
+        }
+        if let TaskStepChange::Assign(name) = change
+            && (name.is_empty() || !MailTask::valid_label(name))
+        {
+            return None;
+        }
+        let mut previous = None;
+        for &index in &self.indices {
+            let action = task.steps.get_mut(usize::try_from(index).ok()?)?;
+            if action.done || previous.is_some_and(|last| last >= index) {
+                return None;
+            }
+            previous = Some(index);
+            match change {
+                TaskStepChange::Assign(name) => action.person.clone_from(name),
+                TaskStepChange::Complete => action.done = true,
+            }
+        }
+        Some(task)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailTask {
     pub status: TaskStatus,

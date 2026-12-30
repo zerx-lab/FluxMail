@@ -5,11 +5,28 @@ mod archive;
 
 use fluxmail_proto::{
     AccountId, Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerItem,
-    OrganizerPage, OrganizerQuery, OrganizerView, TaskLabelField, TaskStatus,
+    OrganizerPage, OrganizerQuery, OrganizerView, TaskLabelField, TaskStatus, TaskStepChange,
+    TaskStepSelection,
 };
 
 use super::Engine;
 use crate::Error;
+
+/// Read flags and a newly indexed preview may change between review and
+/// save. The source, local record and inherited dates must still match.
+fn same_task_source(current: &OrganizerItem, shown: &OrganizerItem) -> bool {
+    let mail = &current.message;
+    let expected = &shown.message;
+    mail.account == expected.account
+        && mail.mailbox == expected.mailbox
+        && mail.id == expected.id
+        && mail.from == expected.from
+        && mail.subject == expected.subject
+        && mail.date == expected.date
+        && mail.follow_up == expected.follow_up
+        && current.reminder == shown.reminder
+        && current.record == shown.record
+}
 
 impl Engine {
     pub(super) fn organizer(&self, mut query: OrganizerQuery) -> Result<OrganizerPage, Error> {
@@ -94,6 +111,58 @@ impl Engine {
         )
     }
 
+    pub(super) fn change_task_steps(
+        &self,
+        account: AccountId,
+        selections: Vec<TaskStepSelection>,
+        change: &TaskStepChange,
+    ) -> Result<(), Error> {
+        if selections.is_empty() || selections.len() > TaskStepSelection::MAX_MESSAGES {
+            return Err(Error::InvalidRecord("invalid action batch size".to_owned()));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for selection in &selections {
+            let message = &selection.expected.message;
+            if message.account != account || !ids.insert(message.id) {
+                return Err(Error::InvalidRecord("invalid action selection".to_owned()));
+            }
+        }
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let mut storage = self.shared.lock()?;
+        let current = storage.organizer(&OrganizerQuery::selected_tasks(account, ids.clone()))?;
+        if current.next.is_some() || current.items.len() != ids.len() {
+            return Err(Error::RecordChanged);
+        }
+        let mut updates = Vec::with_capacity(ids.len());
+        for selection in selections {
+            let row = &selection.expected;
+            if !current.items.iter().any(|item| same_task_source(item, row)) {
+                return Err(Error::RecordChanged);
+            }
+            let task = selection.edited_task(change).ok_or_else(|| {
+                Error::InvalidRecord("invalid action indices or owner".to_owned())
+            })?;
+            if row.record.task.as_ref() == Some(&task) {
+                continue;
+            }
+            let mut next = row.record.clone();
+            next.task = Some(task);
+            validate(&next)?;
+            updates.push((row.message.id, selection.expected.record, next));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        crate::ops::ensure_durable(&*storage, &ids)?;
+        if !storage.replace_message_records(&updates)? {
+            return Err(Error::RecordChanged);
+        }
+        for (message, _, _) in updates {
+            storage.publish(Event::MessageRecordChanged { message });
+        }
+        Ok(())
+    }
+
     fn write_record(
         &self,
         id: MessageId,
@@ -114,16 +183,7 @@ impl Engine {
                 .items
                 .pop()
                 .ok_or(Error::RecordChanged)?;
-            if row.message.account != message.account
-                || row.message.mailbox != message.mailbox
-                || row.message.id != id
-                || row.message.from != message.from
-                || row.message.subject != message.subject
-                || row.message.date != message.date
-                || row.message.follow_up != message.follow_up
-                || row.reminder != shown.reminder
-                || row.record != *expected
-            {
+            if !same_task_source(&row, shown) {
                 return Err(Error::RecordChanged);
             }
             row.record
@@ -310,6 +370,143 @@ mod tests {
     use super::*;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{Command, Expense, ExpenseStatus, MailboxRole, TaskStatus};
+
+    #[test]
+    fn action_batch_checks_all_sources_before_changing_any_record_and_preserves_the_parent() {
+        use crate::Storage;
+        use fluxmail_proto::{ReplyReminder, TaskStep};
+
+        let fx = Fixture::new();
+        fx.clock.set(1_000);
+        let account = fx.account("ada@example.org").id;
+        let other = fx.account("ben@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let first = fx.storage.seed_message(inbox, 1, "Monday", 1).id;
+        let last = fx.storage.seed_message(inbox, 2, "Friday", 2).id;
+        let task = MailTask {
+            status: TaskStatus::Waiting,
+            note: "Private".into(),
+            person: "Buyer".into(),
+            project: "Hardware".into(),
+            due: Some(3000),
+            remind_at: Some(2000),
+            steps: vec![
+                TaskStep {
+                    title: "Review".into(),
+                    person: "Lee".into(),
+                    done: false,
+                },
+                TaskStep {
+                    title: "Review".into(),
+                    person: "Kim".into(),
+                    done: true,
+                },
+            ],
+        };
+        let record = MessageRecord {
+            task: Some(task.clone()),
+            other_tasks: vec![MailTask {
+                project: "Other".into(),
+                ..task.clone()
+            }],
+            ..Default::default()
+        };
+        let mut db = fx.storage.clone();
+        for id in [first, last] {
+            db.set_message_record(id, &record).unwrap();
+        }
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let select = |id, indices: Vec<u32>| TaskStepSelection {
+            expected: engine
+                .organizer(OrganizerQuery::selected_tasks(account, vec![id]))
+                .unwrap()
+                .items
+                .pop()
+                .unwrap(),
+            indices,
+        };
+        let batch = |account, selections, change| Command::ChangeTaskSteps {
+            account,
+            selections,
+            change,
+        };
+        let open = || vec![select(first, vec![0]), select(last, vec![0])];
+        let complete = TaskStepChange::Complete;
+        let apply = |selections| engine.execute(batch(account, selections, complete.clone()));
+        for invalid in [vec![], vec![1], vec![0, 0], vec![u32::MAX]] {
+            assert!(matches!(
+                apply(vec![select(first, vec![0]), select(last, invalid)]),
+                Err(Error::InvalidRecord(_))
+            ));
+        }
+        let row = select(first, vec![0]);
+        for invalid in [
+            vec![],
+            vec![row.clone(), row.clone()],
+            vec![row.clone(); TaskStepSelection::MAX_MESSAGES + 1],
+        ] {
+            assert!(matches!(apply(invalid), Err(Error::InvalidRecord(_))));
+        }
+        assert!(
+            engine
+                .execute(batch(other, open(), complete.clone()))
+                .is_err()
+        );
+        for label in ["", " Lee", "Kim\nPrivate"] {
+            assert!(matches!(
+                engine.execute(batch(account, open(), TaskStepChange::Assign(label.into()))),
+                Err(Error::InvalidRecord(_))
+            ));
+        }
+        let stale = open();
+        db.put_reply_reminder(&ReplyReminder {
+            account,
+            message: last,
+            due: 2500,
+            fired: false,
+        })
+        .unwrap();
+        assert!(matches!(apply(stale), Err(Error::RecordChanged)));
+        let stale = open();
+        let mut edited = record.clone();
+        edited.task.as_mut().unwrap().note = "Changed".into();
+        db.set_message_record(last, &edited).unwrap();
+        assert!(matches!(apply(stale), Err(Error::RecordChanged)));
+        assert!(events.try_recv().is_err());
+        assert_eq!(db.message_record(first).unwrap(), Some(record.clone()));
+        assert_eq!(db.message_record(last).unwrap(), Some(edited.clone()));
+
+        let command = batch(account, open(), TaskStepChange::Assign("Mo".into()));
+        let encoded = serde_json::to_vec(&command).unwrap();
+        let decoded = serde_json::from_slice::<Command>(&encoded).unwrap();
+        assert_eq!(command, decoded);
+        engine.execute(decoded).unwrap();
+        for id in [first, last] {
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Event::MessageRecordChanged { message: id }
+            );
+        }
+        engine
+            .execute(batch(account, open(), TaskStepChange::Assign("Mo".into())))
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        apply(open()).unwrap();
+        for (id, mut original) in [(first, record), (last, edited)] {
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Event::MessageRecordChanged { message: id }
+            );
+            let step = original.task.as_mut().unwrap().steps.first_mut().unwrap();
+            step.person = "Mo".into();
+            step.done = true;
+            assert_eq!(db.message_record(id).unwrap(), Some(original));
+        }
+        assert!(events.try_recv().is_err());
+    }
 
     #[test]
     fn selected_tasks_check_scope_location_and_reminders_through_apply_and_undo() {
