@@ -144,8 +144,19 @@ pub struct AttachmentFilter {
 
 impl AttachmentFilter {
     pub fn context(message: &MessageSummary) -> String {
-        let mut context = message.subject.to_lowercase();
-        for contact in message.from.iter().chain(&message.to).chain(&message.cc) {
+        Self::context_of(
+            &message.subject,
+            message.from.iter().chain(&message.to).chain(&message.cc),
+        )
+    }
+
+    /// The text every search term may occur in, folded.
+    pub fn context_of<'a>(
+        subject: &str,
+        people: impl Iterator<Item = &'a crate::Correspondent>,
+    ) -> String {
+        let mut context = subject.to_lowercase();
+        for contact in people {
             for value in contact.name.iter().chain(std::iter::once(&contact.address)) {
                 context.push(' ');
                 context.push_str(&value.to_lowercase());
@@ -161,15 +172,76 @@ pub struct AttachmentProgress {
     pub next: Option<MessageId>,
     /// Unresolved candidates in this batch; indexed partial groups are counted separately.
     pub unavailable: u32,
+    /// Candidates of this batch whose files are known now, if they hold any.
+    #[serde(default)]
+    pub listed: u32,
     /// Accounts for which subsequent pages should use local metadata only.
     pub cached_only: Vec<AccountId>,
+}
+
+/// A message that is only on its server, as the archive of old files knows
+/// it. It gets a [`MessageId`] when it is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ArchivedId(pub i64);
+
+impl ArchivedId {
+    /// The id its group has among [`AttachmentResults`]: negative, as no
+    /// stored message's is. It names nothing else, and nothing can be read
+    /// by it before [`Query::OpenArchived`](crate::Query::OpenArchived).
+    pub const fn stand_in(self) -> MessageId {
+        MessageId::new(self.0.saturating_neg())
+    }
+
+    /// The archived message `id` stands for, if it is no stored one's.
+    pub const fn of(id: MessageId) -> Option<Self> {
+        if id.get() < 0 {
+            Some(Self(id.get().saturating_neg()))
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether there is more old mail to look through for files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveState {
+    /// The account's server cannot be looked through this way.
+    #[default]
+    Unsupported,
+    /// Another batch finds more, or goes further back.
+    Partial,
+    /// Folders have to be synced before they can be looked through.
+    Waiting,
+    /// The account holds as much as is kept of old mail.
+    Full,
+    /// Every folder was looked through to its oldest message.
+    Complete,
+}
+
+/// How far the mail of an account that is only on its server was looked
+/// through for files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveProgress {
+    pub state: ArchiveState,
+    pub examined: u32,
+    /// Of the folders a look has begun in.
+    pub total: u32,
+    /// Messages with files the server did not tell.
+    pub missed: u32,
+    /// Messages found to hold files.
+    pub found: u32,
+    /// The date of the oldest message examined, in UTC seconds.
+    pub oldest: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachmentMatch {
     /// Identifies the MIME source, independently of cache writes and eviction.
     pub generation: u64,
-    /// All siblings in MIME order, including those hidden by the filter.
+    /// All siblings in MIME order, including those hidden by the filter. The
+    /// message may be one that is only on its server: see [`ArchivedId::of`].
     pub group: AttachmentGroup,
     pub matched: Vec<PartId>,
     /// Includes retained siblings hidden by the current filter.

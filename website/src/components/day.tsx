@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { Copy, TextItem } from "~/content/copy";
 import { useCopy } from "~/lib/copy";
+import { SectionHead } from "./section-head";
 
 type DayCopy = Copy["day"];
 
@@ -8,10 +9,13 @@ type DayCopy = Copy["day"];
 export function Day() {
   const { day } = useCopy();
   return (
-    <section aria-labelledby="day" className="shell py-24 md:py-36">
-      <h2 id="day" className="max-w-3xl text-title">
-        {day.title}
-      </h2>
+    <section
+      id="day"
+      data-chapter="day"
+      aria-labelledby="day-title"
+      className="shell py-24 md:py-32"
+    >
+      <SectionHead index="01" id="day-title" title={day.title} />
       <div className="day relative mt-16 md:mt-24">
         <div
           aria-hidden="true"
@@ -20,16 +24,16 @@ export function Day() {
           <div className="thread-fill size-full origin-top rounded-full bg-accent" />
         </div>
         <ol className="space-y-24 md:space-y-36">
-          <Moment time="9:00" copy={day.merged}>
+          <Moment index="01" time="9:00" copy={day.merged}>
             <Merged rows={day.merged.rows} />
           </Moment>
-          <Moment flip time="10:20" copy={day.later}>
+          <Moment flip index="02" time="10:20" copy={day.later}>
             <Later copy={day.later} />
           </Moment>
-          <Moment time="14:00" copy={day.letters}>
+          <Moment index="03" time="14:00" copy={day.letters}>
             <Letters copy={day.letters} />
           </Moment>
-          <Moment flip time="17:50" copy={day.scheduled}>
+          <Moment flip index="04" time="17:50" copy={day.scheduled}>
             <Scheduled copy={day.scheduled} />
           </Moment>
         </ol>
@@ -38,21 +42,37 @@ export function Day() {
   );
 }
 
-function Moment(props: { time: string; copy: TextItem; flip?: boolean; children: ReactNode }) {
+function Moment(props: {
+  index: string;
+  time: string;
+  copy: TextItem;
+  flip?: boolean;
+  children: ReactNode;
+}) {
   return (
-    <li className="relative grid items-center gap-8 pl-8 lg:grid-cols-2 lg:gap-28 lg:pl-0">
+    <li className="relative grid items-center gap-8 pl-8 lg:grid-cols-2 lg:gap-24 lg:pl-0">
       <span
         aria-hidden="true"
         className="absolute top-2.5 -left-[0.4375rem] size-4 rounded-full border-[3px] border-accent bg-paper lg:top-1/2 lg:left-1/2 lg:-translate-1/2"
       />
       <div className={`reveal ${props.flip ? "lg:order-2" : ""}`}>
-        <p className="text-lg font-medium text-accent tabular-nums">{props.time}</p>
-        <h3 className="mt-1 text-2xl leading-snug md:text-3xl">{props.copy.title}</h3>
+        <p className="flex items-center gap-3 font-mono text-xs tracking-[0.16em] uppercase">
+          <span className="text-accent tabular-nums">{props.index}</span>
+          <span aria-hidden="true" className="h-px w-6 bg-line" />
+          <span className="text-muted tabular-nums">{props.time}</span>
+        </p>
+        <h3 className="mt-3 text-2xl leading-snug md:text-3xl">{props.copy.title}</h3>
         <p className="mt-4 max-w-md text-lg text-muted">{props.copy.text}</p>
       </div>
-      <div aria-hidden="true" className="reveal min-w-0">
-        {props.children}
-      </div>
+      <figure aria-hidden="true" className={`reveal min-w-0 ${props.flip ? "lg:order-1" : ""}`}>
+        <div className="mock-stage relative rounded-3xl border border-line p-5 md:p-7">
+          {props.children}
+        </div>
+        <figcaption className="mt-3 flex items-center justify-between gap-4 px-1 font-mono text-[0.6875rem] tracking-[0.14em] text-muted uppercase">
+          <span>{props.copy.title}</span>
+          <span className="tabular-nums">{props.time}</span>
+        </figcaption>
+      </figure>
     </li>
   );
 }

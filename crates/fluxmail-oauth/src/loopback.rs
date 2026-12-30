@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use fluxmail_engine::{AuthError, AuthErrorKind, Interrupt};
 
+use crate::page::{self, Page};
 use crate::redirect::{self, NoCode};
 
 /// The most a request's head may take before the listener gives up on it.
@@ -286,12 +287,13 @@ fn handle(
     let mut words = request_line.split(' ');
     let method = words.next()?;
     let target = words.next()?;
+    let chinese = page::prefers_chinese(&head);
     if method != "GET" {
         respond(
             &mut stream,
             "405 Method Not Allowed",
             "Allow: GET\r\n",
-            &message("Not a sign-in redirect."),
+            &Page::Unrelated.html(chinese),
         );
         return None;
     }
@@ -301,7 +303,7 @@ fn handle(
             &mut stream,
             "404 Not Found",
             "",
-            &message("Not a sign-in redirect."),
+            &Page::Unrelated.html(chinese),
         );
         return None;
     }
@@ -311,18 +313,13 @@ fn handle(
             &mut stream,
             "400 Bad Request",
             "",
-            &message("Not a sign-in redirect."),
+            &Page::Unrelated.html(chinese),
         );
         return None;
     }
     match redirect::authorization_code(query, state) {
         Ok(code) => {
-            respond(
-                &mut stream,
-                "200 OK",
-                "",
-                &message("You can close this window."),
-            );
+            respond(&mut stream, "200 OK", "", &Page::Authorized.html(chinese));
             Some(Ok(code))
         }
         Err(NoCode::Refused(error)) => {
@@ -330,9 +327,7 @@ fn handle(
                 &mut stream,
                 "400 Bad Request",
                 "",
-                &message(
-                    "Sign-in did not complete. You can close this window and try again in FluxMail.",
-                ),
+                &Page::Refused.html(chinese),
             );
             Some(Err(error))
         }
@@ -342,7 +337,7 @@ fn handle(
                 &mut stream,
                 "400 Bad Request",
                 "",
-                &message("This page does not belong to the current sign-in."),
+                &Page::Unrelated.html(chinese),
             );
             None
         }
@@ -372,24 +367,13 @@ fn read_head(stream: &mut TcpStream, shared: &Shared) -> Option<String> {
     }
 }
 
-/// A self-contained page (no external resources, so the redirect's code
-/// cannot leak through a referrer or a request). `text` is always a fixed
-/// string, never anything from the request.
-fn message(text: &str) -> String {
-    format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"light dark\"><title>FluxMail</title>\
-         <style>body{{font:16px system-ui,sans-serif;margin:0;min-height:100vh;\
-         display:grid;place-items:center;text-align:center}}</style></head>\
-         <body><main><h1>FluxMail</h1><p>{text}</p></main></body></html>"
-    )
-}
-
 fn respond(stream: &mut TcpStream, status: &str, extra_headers: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
+         img-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n\
          {extra_headers}Connection: close\r\n\r\n{body}",
         body.len()
     );

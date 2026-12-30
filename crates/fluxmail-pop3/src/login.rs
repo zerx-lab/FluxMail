@@ -30,12 +30,10 @@ pub(crate) fn capabilities(conn: &mut Conn) -> Result<Option<Capabilities>, Remo
     }
 }
 
-/// Signs in by `method`. `capabilities` are the server's, for `UTF8`;
-/// `timestamp` is the greeting's, for `APOP`; `nonce` is where a SCRAM
-/// client nonce comes from.
+/// Signs in by `method`. `timestamp` is the greeting's, for `APOP`; `nonce`
+/// is where a SCRAM client nonce comes from.
 pub(crate) fn authenticate(
     conn: &mut Conn,
-    capabilities: &Capabilities,
     method: Method,
     login: &Login<'_>,
     server: &Endpoint,
@@ -69,7 +67,6 @@ pub(crate) fn authenticate(
         Method::UserPass => {
             line_safe(user)?;
             line_safe(secret)?;
-            enable_utf8(conn, capabilities, &[user, secret])?;
             conn.send(&format!("USER {user}"))?;
             conn.ok(true)?;
             conn.send(&format!("PASS {secret}"))?;
@@ -77,7 +74,6 @@ pub(crate) fn authenticate(
         }
         Method::Apop => {
             line_safe(user)?;
-            enable_utf8(conn, capabilities, &[user, secret])?;
             let mut digest = Md5::new();
             digest.update(timestamp.unwrap_or_default());
             digest.update(secret);
@@ -92,17 +88,13 @@ pub(crate) fn authenticate(
     }
 }
 
-/// Switches the server to UTF-8 (RFC 6856) when it offers to and `texts`
-/// need it: `USER`, `PASS` and `APOP` carry ASCII only until then. The SASL
-/// mechanisms are UTF-8 already. A server that refuses is signed in to
-/// anyway: some take UTF-8 without the command, and one that does not
-/// refuses the credentials with a better message than this could give.
-fn enable_utf8(
-    conn: &mut Conn,
-    capabilities: &Capabilities,
-    texts: &[&str],
-) -> Result<(), RemoteError> {
-    if !capabilities.utf8 || texts.iter().all(|text| text.is_ascii()) {
+/// Switches the server to UTF-8 (RFC 6856) when it offers to: without that,
+/// it sends messages with UTF-8 headers wrapped or not at all. The command
+/// belongs to the authorization state alone, so it goes before the sign-in,
+/// whichever way that goes (and after `STLS`, which may not follow it). A
+/// server that refuses is signed in to anyway.
+pub(crate) fn enable_utf8(conn: &mut Conn, capabilities: &Capabilities) -> Result<(), RemoteError> {
+    if !capabilities.utf8 {
         return Ok(());
     }
     conn.send("UTF8")?;
@@ -144,7 +136,9 @@ fn sasl_exchange(
                 if explains_errors && round > 0 {
                     explanation = Some(describe(&challenge));
                 }
-                let response = exchange.respond(&challenge)?;
+                let response = exchange
+                    .respond(&challenge)
+                    .map_err(|error| conn.abandon(error.into()))?;
                 conn.send(&BASE64.encode(response))?;
             }
             Reply::Ok(_) if round == 0 => {
@@ -196,24 +190,26 @@ pub(crate) fn features(conn: &mut Conn) -> Result<PopFeatures, RemoteError> {
         };
     }
     // The server knows no `CAPA`: try the command itself.
-    conn.send("UIDL")?;
-    match conn.reply()? {
-        Reply::Ok(_) => {
-            conn.body(0, MAX_LISTING)?;
-            Ok(PopFeatures::default())
+    conn.patiently(|conn| {
+        conn.send("UIDL")?;
+        match conn.reply()? {
+            Reply::Ok(_) => {
+                conn.body(0, MAX_LISTING)?;
+                Ok(PopFeatures::default())
+            }
+            Reply::Err(text) => {
+                let error = conn.refusal(&text, false);
+                Err(if error.kind == RemoteErrorKind::Protocol {
+                    no_uidl()
+                } else {
+                    error
+                })
+            }
+            Reply::Continue(_) => {
+                Err(conn.violation("the server asked for more where it should have answered"))
+            }
         }
-        Reply::Err(text) => {
-            let error = conn.refusal(&text, false);
-            Err(if error.kind == RemoteErrorKind::Protocol {
-                no_uidl()
-            } else {
-                error
-            })
-        }
-        Reply::Continue(_) => {
-            Err(conn.violation("the server asked for more where it should have answered"))
-        }
-    }
+    })
 }
 
 fn no_uidl() -> RemoteError {

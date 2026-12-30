@@ -193,7 +193,8 @@ impl MailAuth for Authenticator {
         } else {
             spf::message(&message, receiving, &*self.dns, now)
         };
-        let dmarc = dmarc::evaluate(&message, &dkim, &reported, spf.as_ref(), &*self.dns);
+        let shown = fluxmail_engine::parse::from_addresses(raw);
+        let dmarc = dmarc::evaluate(&message, &shown, &dkim, &reported, spf.as_ref(), &*self.dns);
         MessageAuthentication {
             dkim,
             arc,

@@ -9,12 +9,12 @@ use nsh_core::prelude::*;
 use super::{
     icon::{Icon, IconSize, icon},
     kbd::kbd,
-    motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE},
+    motion::{FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, SOFT_SETTLE, spinner_animation},
     provider::{EmailProvider, provider_mark},
     theme::{primary_hover, primary_pressed},
     tokens::{
         DISABLED_OPACITY, HAIRLINE, OPTION_MARK, OPTION_TILE, RING_WIDTH, SEARCH_WIDTH,
-        TITLE_CONTROL_HEIGHT, control_height, small_radius, touch_slop,
+        TITLE_CONTROL_HEIGHT, control_height, small_radius, surface_radius, touch_slop,
     },
     tooltip::tip,
 };
@@ -33,6 +33,9 @@ pub(crate) enum Variant {
     /// A quiet action in a header, a toolbar or a sidebar: no boundary
     /// until hovered.
     Ghost,
+    /// Something good that waits for the person: accent text over a tint of
+    /// the accent.
+    Tint,
 }
 
 /// How large a button draws: its height, padding, text, icon and corners
@@ -83,6 +86,7 @@ fn content_color(variant: Variant) -> AdaptiveColor {
         Variant::Primary => theme().primary_foreground,
         Variant::Outline | Variant::Ghost => theme().secondary_foreground,
         Variant::Danger => theme().destructive,
+        Variant::Tint => primary_hover(),
     }
 }
 
@@ -177,6 +181,63 @@ pub(crate) fn sized_icon_label_button(
     button
         .child(glyph(variant, size, glyph_icon))
         .child(label(variant, size, text))
+}
+
+/// The quiet command that brings more of a list, named by the translation
+/// of `label`. While `loading` holds it says so beside a turning arc (still
+/// with reduced motion) and stays enabled, as a disabled control would lose
+/// the focus: `on_press` ignores another press.
+pub(crate) fn more_button(
+    text: &'static str,
+    loading: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let (variant, size) = (Variant::Ghost, ButtonSize::Sm);
+    let reduced = reduce_motion();
+    styled(variant, size)
+        .gap_1p5()
+        .px_2()
+        .busy(loading)
+        .child(when(loading, move || {
+            icon(Icon::Loader, size.icon())
+                .text_color(move || theme().primary)
+                .when(!reduced, |glyph| glyph.animation(spinner_animation()))
+        }))
+        .child(label(variant, size, move || {
+            nsh_core::t!(if loading() { "mail.loading_more" } else { text })
+        }))
+}
+
+/// How long a pressed [`load_more_button`] turns before it asks for the rows:
+/// cached ones come within a frame and push the button away, which would
+/// leave the press without an answer.
+const LOAD_MORE_FEEDBACK: Duration = Duration::from_millis(300);
+
+/// The [`more_button`] that calls `load` for the next rows of a list. It
+/// turns from the press on, and for as long as `loading` holds.
+pub(crate) fn load_more_button(
+    loading: impl Fn() -> bool + Copy + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    load: impl Fn() + Copy + 'static,
+) -> ButtonElement {
+    let asked = signal(false);
+    let busy = move || asked.get() || loading();
+    more_button("mail.load_more", busy)
+        .disabled(move || !busy() && disabled())
+        .on_press(move || {
+            if untracked(busy) {
+                return;
+            }
+            asked.set(true);
+            spawn(async move {
+                timer(LOAD_MORE_FEEDBACK).await;
+                batch(|| {
+                    // Gone with its list, there is nothing to load for.
+                    if asked.try_set(false) {
+                        load();
+                    }
+                });
+            });
+        })
 }
 
 /// How long a copy button keeps its success/failure state before resetting.
@@ -407,14 +468,21 @@ pub(crate) fn disclosure_button(
     detail: impl Fn() -> String + 'static,
     open: impl Fn() -> bool + Copy + 'static,
 ) -> ButtonElement {
-    styled(Variant::Outline, ButtonSize::Md)
-        .accessibility_label(move || Some(SharedString::from(title())))
+    // It looks like the cards around it, which have an edge only where
+    // fingers press.
+    let card = if is_desktop() {
+        styled(Variant::Ghost, ButtonSize::Md).bg(super::page::card_wash)
+    } else {
+        styled(Variant::Outline, ButtonSize::Md)
+    };
+    card.accessibility_label(move || Some(SharedString::from(title())))
         .expanded(move || Some(open()))
         .self_stretch()
         .justify_start()
         .gap_3()
-        .px_3()
+        .px_4()
         .py_2()
+        .rounded(surface_radius)
         .child(
             view()
                 .flex_1()
@@ -606,6 +674,10 @@ fn styled_with(variant: Variant, size: ButtonSize, press_scale: f32) -> ButtonEl
         Variant::Ghost => button
             .hover(|s| s.bg(move || theme().accent))
             .active(|s| s.bg(move || theme().secondary)),
+        Variant::Tint => button
+            .bg(move || theme().primary.opacity(0.10))
+            .hover(|s| s.bg(move || theme().primary.opacity(0.16)))
+            .active(|s| s.bg(move || theme().primary.opacity(0.20))),
     };
     let reduced = reduce_motion();
     button.when(!reduced, |button| {
@@ -704,6 +776,41 @@ mod tests {
         config.environment.os = Os::MacOs;
         config.environment.idiom = Idiom::Desktop;
         Headless::start(config).unwrap()
+    }
+
+    #[component]
+    fn MoreFixture() -> impl IntoElement {
+        app_window().id("main").content(|| {
+            let (loading, presses) = (signal(false), signal(0));
+            view()
+                .child(
+                    more_button("mail.load_more", move || loading.get()).on_press(move || {
+                        loading.set(true);
+                        presses.update(|count| *count += 1);
+                    }),
+                )
+                .child(text(move || format!("Presses: {}", presses.get())))
+                .child(button(Variant::Outline, "Finish").on_press(move || loading.set(false)))
+        })
+    }
+
+    #[test]
+    fn a_more_button_says_it_loads_and_keeps_the_focus() {
+        let mut config =
+            EngineConfig::new(Root::of::<MoreFixture>().translations(crate::i18n::translations()));
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:button[Load more]").unwrap();
+        app.press_key("tab").unwrap();
+        app.press_key("enter").unwrap();
+        app.wait_for("Presses: 1").unwrap();
+        app.wait_for("role:button[Loading…]").unwrap();
+        assert!(app.screen().enabled("role:button[Loading…]").unwrap());
+        app.press_key("enter").unwrap();
+        app.wait_for("Presses: 2").unwrap();
+        app.press("Finish").unwrap();
+        app.wait_for("role:button[Load more]").unwrap();
     }
 
     #[test]

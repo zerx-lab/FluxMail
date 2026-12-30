@@ -1,5 +1,6 @@
-//! Address book workspace. Navigation and draft triggers outlive tab changes;
-//! queries and focus bindings live only while the workspace is visible.
+//! Address book workspace. It stays mounted behind other tabs until its own
+//! closes; its keys are bound only while it shows. Navigation and draft
+//! triggers outlive it.
 
 mod detail;
 mod duplicates;
@@ -12,7 +13,10 @@ use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, Tab, ensure_nav},
-    store::{ColumnLayout, Load, Message, Store, use_preferences, use_store},
+    store::{
+        ColumnLayout, Load, Message, Store, shown_revision, surface_shown, use_preferences,
+        use_store,
+    },
     ui::{self, ButtonSize, Icon, PaneSurface, Variant},
 };
 use fluxmail_proto::{
@@ -320,10 +324,10 @@ fn contacts_view() -> impl IntoElement {
     });
     let list = move || directory(store, book, scope.read_only(), groups);
     let columns = if is_desktop() {
-        let layout = use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load);
+        let nav = ensure_nav();
         ui::desktop_columns(
-            layout,
-            || true,
+            ColumnLayout::current(),
+            move || nav.sidebar_open(),
             move || sidebar(store, book),
             list,
             move || {
@@ -597,8 +601,9 @@ fn directory(
                     .collect::<Vec<_>>()
             })
     });
+    let mail = shown_revision(move || store.mail_revision());
     let activity = resource(
-        move || people.get().map(|people| (people, store.mail_revision())),
+        move || people.get().map(|people| (people, mail.get())),
         move |(people, _), _| async move {
             let (ids, addresses): (Vec<ContactId>, Vec<Vec<String>>) = people.into_iter().unzip();
             let stats = store.correspondence_stats(addresses).await?;
@@ -608,6 +613,7 @@ fn directory(
         },
     );
     let selection = select::Selection::new(book.selected, stale);
+    let commands = select::Commands::new(store, ensure_nav(), book, selection);
     let pointer = is_desktop().then(|| ui::PointerSelection::new(selection));
     let last = stored(book.search.get_untracked());
     effect(move || {
@@ -770,11 +776,12 @@ fn directory(
                 }
             }
         };
+        let shown = surface_shown();
         effect(move || {
-            if !book.team_open.get()
-                && book.draft.with(Option::is_none)
-                && (list_focused.get() || search_focused.get())
-            {
+            if !shown() || book.team_open.get() || book.draft.with(Option::is_some) {
+                return;
+            }
+            if list_focused.get() || search_focused.get() {
                 let options = KeyOptions {
                     when: nsh_core::keymap::When::Always,
                     repeat: true,
@@ -783,6 +790,27 @@ fn directory(
                 };
                 on_key_with("down", options, move |_| step(1));
                 on_key_with("up", options, move |_| step(-1));
+            }
+            // In a selection the bar's own keys delete what is chosen. A
+            // dialog can be up while the row under it keeps the focus.
+            if list_focused.get()
+                && !selection.active.get()
+                && store.notifications().open_dialogs() == 0
+            {
+                let options = KeyOptions {
+                    when: nsh_core::keymap::When::NotEditing,
+                    for_focus: true,
+                    ..Default::default()
+                };
+                for key in ["delete", "backspace"] {
+                    on_key_with(key, options, move |_| {
+                        if !nav.modal_owns_keyboard()
+                            && let Some(id) = book.selected.get_untracked()
+                        {
+                            commands.delete_one(id);
+                        }
+                    });
+                }
             }
         });
     }
@@ -878,7 +906,7 @@ fn directory(
                         Some(pointer) => {
                             pointer.click(id, true);
                         }
-                        None => ui::BandRows::toggle(selection, id),
+                        None => ui::ClickRows::toggle(selection, id),
                     }
                 }
             };
@@ -910,6 +938,48 @@ fn directory(
                     (previous != Some(&current)).then(|| current.to_string())
                 })
             });
+            let line = ui::row_selection(
+                ui::contacts::row(title, secondary, meta, picture, checked, move || {
+                    id().is_some_and(|id| store.favorite(id))
+                })
+                .accessibility_hint(move || {
+                    matches!(book.place.get(), Place::Duplicates | Place::Team)
+                        .then(|| SharedString::from(meta()))
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .element_ref(&handle)
+                .on_press(move || {
+                    let Some(current) = untracked(id) else { return };
+                    if stale.get_untracked() {
+                        return;
+                    }
+                    match pointer {
+                        Some(pointer) if pointer.click(current, false) => return,
+                        None if selection.active.get_untracked() => {
+                            ui::ClickRows::toggle(selection, current);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if !is_desktop() {
+                        search_handle.blur();
+                    }
+                    book.selected.set(Some(current));
+                }),
+                move || Some(SharedString::from(title())),
+                selection.active,
+                checked,
+                selection.busy,
+                toggle,
+            );
+            let line = if is_desktop() {
+                ui::context_menu(line)
+                    .child(commands.row_menu(row))
+                    .into_element()
+            } else {
+                line.into_element()
+            };
             let cell = view()
                 .px_2()
                 .child(when(
@@ -924,43 +994,7 @@ fn directory(
                             }))
                     },
                 ))
-                .child(
-                    view().py_0p5().child(ui::row_selection(
-                        ui::contacts::row(title, secondary, meta, picture, checked, move || {
-                            id().is_some_and(|id| store.favorite(id))
-                        })
-                        .accessibility_hint(move || {
-                            matches!(book.place.get(), Place::Duplicates | Place::Team)
-                                .then(|| SharedString::from(meta()))
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .element_ref(&handle)
-                        .on_press(move || {
-                            let Some(current) = untracked(id) else { return };
-                            if stale.get_untracked() {
-                                return;
-                            }
-                            match pointer {
-                                Some(pointer) if pointer.click(current, false) => return,
-                                None if selection.active.get_untracked() => {
-                                    ui::BandRows::toggle(selection, current);
-                                    return;
-                                }
-                                _ => {}
-                            }
-                            if !is_desktop() {
-                                search_handle.blur();
-                            }
-                            book.selected.set(Some(current));
-                        }),
-                        move || Some(SharedString::from(title())),
-                        selection.active,
-                        checked,
-                        selection.busy,
-                        toggle,
-                    )),
-                )
+                .child(view().py_0p5().child(line))
                 .child(when(
                     move || {
                         results().is_some_and(|r| at.index().saturating_add(1) < r.page.items.len())
@@ -1071,14 +1105,7 @@ fn directory(
         .flex_1()
         .min_h(px(0.0))
         .child(ui::list_tools().child(search))
-        .child(select::controls(
-            store,
-            ensure_nav(),
-            book,
-            selection,
-            total,
-            every,
-        ))
+        .child(select::controls(commands, total, every))
         .child(when(
             move || book.place.get() == Place::Collected,
             move || history_settings(store),

@@ -1,7 +1,7 @@
 //! A merge that was handed to the engine, followed through the outbox.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -131,6 +131,16 @@ impl Run {
         request.expected_sender = Some(sender.address.to_string());
     }
 
+    /// Whether every row has a value for each of `names`. The table was
+    /// matched to the placeholders the template had then.
+    pub(super) fn fills(&self, names: &BTreeSet<String>) -> bool {
+        self.request
+            .rows
+            .iter()
+            .all(|row| names.iter().all(|name| row.values.contains_key(name)))
+    }
+
+    /// The rows the merge stopped before.
     pub(super) fn unqueued(&self) -> Vec<usize> {
         self.outcomes
             .iter()

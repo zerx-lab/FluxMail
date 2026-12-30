@@ -4,7 +4,7 @@ use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 use async_channel::Receiver;
 use fluxmail_engine::{Abandon, Engine};
-use fluxmail_host::Keychain;
+use fluxmail_host::{CloudMailboxes, Keychain};
 use fluxmail_proto::{Command, Event, Failure, FailureKind, Query, Response};
 use nsh_core::prelude::{blocking, data_dir};
 
@@ -14,7 +14,7 @@ use super::{Backend, BoxFuture, SharedBackend};
 const DATABASE_FILE: &str = "fluxmail.sqlite";
 
 /// The keychain service the app files its secrets under.
-const KEYCHAIN_SERVICE: &str = "FluxMail";
+pub(crate) const KEYCHAIN_SERVICE: &str = "FluxMail";
 
 /// Opens the backend of the platform's data directory.
 ///
@@ -32,7 +32,8 @@ pub(crate) fn open_default() -> BoxFuture<Result<SharedBackend, Failure>> {
             )
         })?;
         let secrets = Keychain::system(KEYCHAIN_SERVICE);
-        let backend = LocalBackend::open(Some(path), secrets, true).await?;
+        let cloud = crate::cloud::mailboxes();
+        let backend = LocalBackend::open(Some(path), secrets, true, cloud).await?;
         Ok(Rc::new(backend) as SharedBackend)
     })
 }
@@ -45,7 +46,7 @@ pub(crate) fn open_default() -> BoxFuture<Result<SharedBackend, Failure>> {
 pub(crate) fn open_ephemeral() -> BoxFuture<Result<SharedBackend, Failure>> {
     let path = data_dir().map(|dir| dir.join(DATABASE_FILE));
     Box::pin(async move {
-        let backend = LocalBackend::open(path, Keychain::memory(), false).await?;
+        let backend = LocalBackend::open(path, Keychain::memory(), false, None).await?;
         Ok(Rc::new(backend) as SharedBackend)
     })
 }
@@ -57,14 +58,17 @@ struct LocalBackend {
 }
 
 impl LocalBackend {
-    /// `discover` looks up the servers of new addresses on the network.
+    /// `discover` looks up the servers of new addresses on the network;
+    /// `cloud` has the sign-ins shared with other devices.
     async fn open(
         path: Option<PathBuf>,
         secrets: Keychain,
         discover: bool,
+        cloud: Option<Arc<CloudMailboxes>>,
     ) -> Result<Self, Failure> {
         let engine =
-            run_blocking(move || fluxmail_host::open(path.as_deref(), secrets, discover)).await?;
+            run_blocking(move || fluxmail_host::open(path.as_deref(), secrets, discover, cloud))
+                .await?;
         Ok(Self {
             engine: Arc::new(engine),
         })

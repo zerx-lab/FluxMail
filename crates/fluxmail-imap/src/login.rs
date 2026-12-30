@@ -150,7 +150,7 @@ impl Capabilities {
 
     /// The number a capability of the form `name=number` carries
     /// (`APPENDLIMIT=35651584`), in any case.
-    fn number(&self, name: &str) -> Option<u64> {
+    pub(crate) fn number(&self, name: &str) -> Option<u64> {
         self.names.iter().find_map(|have| {
             let (head, value) = have.split_once('=')?;
             head.eq_ignore_ascii_case(name)

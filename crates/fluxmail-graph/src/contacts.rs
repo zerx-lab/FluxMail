@@ -158,6 +158,43 @@ fn checked(reply: Reply) -> Result<Reply, RemoteError> {
     }
 }
 
+/// What came of asking for one contact, or for its picture.
+enum Part {
+    Read(Reply),
+    /// There is none.
+    Gone,
+    /// Graph fails on this one alone.
+    Unread,
+}
+
+/// The picture `reply` holds; `None` when it is empty or too large.
+fn picture(reply: Reply) -> Option<ContactPhoto> {
+    if reply.body.is_empty() || reply.body.len() > MAX_PHOTO {
+        return None;
+    }
+    let media_type = reply
+        .content_type()
+        .filter(|media_type| media_type.starts_with("image/"))
+        .unwrap_or("image/jpeg")
+        .to_ascii_lowercase();
+    Some(ContactPhoto {
+        media_type,
+        data: Bytes(reply.body),
+    })
+}
+
+/// The card of a contact as read.
+fn card(contact: &Value, photo: Option<ContactPhoto>) -> Option<RemoteCard> {
+    let id = contact.get("id").and_then(Value::as_str)?;
+    let etag = contact::etag_of(contact)?;
+    let fields = contact::fields_of(contact, photo);
+    Some(RemoteCard {
+        href: id.to_owned(),
+        etag,
+        vcard: VCard::new(id, &fields, contact::updated(contact)).serialize(),
+    })
+}
+
 /// Whether Graph says the contact is not there (or its id is no id).
 fn is_gone(reply: &Reply) -> bool {
     reply.status == 404
@@ -260,44 +297,34 @@ impl ContactSession {
         checked(reply)?.json().map(Some)
     }
 
+    /// The target of the picture of contact `id`.
+    fn photo_target(&self, id: &str) -> String {
+        format!("{}/photo/$value", self.target(id))
+    }
+
     /// The picture a contact has; `None` when it has none, or one that is
     /// too large.
     fn photo(&self, id: &str) -> Result<Option<ContactPhoto>, RemoteError> {
-        let reply = self
-            .http
-            .get(&format!("{}/photo/$value", self.target(id)), None)?;
+        let reply = self.http.get(&self.photo_target(id), None)?;
         if is_gone(&reply) {
             return Ok(None);
         }
-        let reply = checked(reply)?;
-        if reply.body.is_empty() || reply.body.len() > MAX_PHOTO {
-            return Ok(None);
-        }
-        let media_type = reply
-            .content_type()
-            .filter(|media_type| media_type.starts_with("image/"))
-            .unwrap_or("image/jpeg")
-            .to_ascii_lowercase();
-        Ok(Some(ContactPhoto {
-            media_type,
-            data: Bytes(reply.body),
-        }))
+        checked(reply).map(picture)
     }
 
-    /// The card of a contact as read.
-    fn card(&self, contact: &Value) -> Result<Option<RemoteCard>, RemoteError> {
-        let (Some(id), Some(etag)) = (
-            contact.get("id").and_then(Value::as_str),
-            contact::etag_of(contact),
-        ) else {
-            return Ok(None);
-        };
-        let fields = contact::fields_of(contact, self.photo(id)?);
-        Ok(Some(RemoteCard {
-            href: id.to_owned(),
-            etag,
-            vcard: VCard::new(id, &fields, contact::updated(contact)).serialize(),
-        }))
+    /// Asks for `target`, which is about one contact.
+    fn part(&self, target: &str) -> Result<Part, RemoteError> {
+        let reply = self.http.get(target, None)?;
+        if is_gone(&reply) {
+            return Ok(Part::Gone);
+        }
+        match reply.status {
+            // The login, the permission, a rate limit or a server that is
+            // away: that is about every contact, and ends the sync.
+            401 | 403 | 408 | 429 | 502..=504 => Err(refused(&reply)),
+            _ if reply.is_success() => Ok(Part::Read(reply)),
+            _ => Ok(Part::Unread),
+        }
     }
 
     /// One delta round from `url`; `None` when Graph no longer knows the
@@ -393,7 +420,7 @@ impl ContactSession {
             None,
         )?;
         // Graph refusing the picture itself does not undo the contact.
-        if matches!(reply.status, 400..=499) && !matches!(reply.status, 401 | 429) {
+        if matches!(reply.status, 400..=499) && !matches!(reply.status, 401 | 408 | 429) {
             return Ok(Photo::Kept);
         }
         checked(reply)?;
@@ -517,22 +544,41 @@ impl AddressBookSession for ContactSession {
         })
     }
 
-    fn fetch(&mut self, _book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError> {
+    fn fetch(
+        &mut self,
+        _book: &str,
+        hrefs: &[String],
+    ) -> Result<fluxmail_engine::Fetched, RemoteError> {
         let mut cards = Vec::with_capacity(hrefs.len());
+        let mut unread = Vec::new();
         for href in hrefs {
-            let contact = match self.held.remove(href) {
+            let contact: Value = match self.held.remove(href) {
                 Some((size, contact)) => {
                     self.cached = self.cached.saturating_sub(size);
                     contact
                 }
-                None => match self.load(href, None)? {
-                    Some(contact) => contact,
-                    None => continue,
+                None => match self.part(&self.target(href))? {
+                    Part::Read(reply) => reply.json()?,
+                    Part::Gone => continue,
+                    Part::Unread => {
+                        unread.push(href.clone());
+                        continue;
+                    }
                 },
             };
-            cards.extend(self.card(&contact)?);
+            let photo = match self.part(&self.photo_target(href))? {
+                Part::Read(reply) => picture(reply),
+                Part::Gone => None,
+                // Without its picture the card would take the one held here
+                // away.
+                Part::Unread => {
+                    unread.push(href.clone());
+                    continue;
+                }
+            };
+            cards.extend(card(&contact, photo));
         }
-        Ok(cards)
+        Ok(fluxmail_engine::Fetched { cards, unread })
     }
 
     /// A contact's id is its card's `UID`.

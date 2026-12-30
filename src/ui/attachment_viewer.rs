@@ -20,7 +20,11 @@ use nsh_base::{
 use nsh_core::{
     LineHeight,
     audio::{AudioEvent, PlayerSettings},
-    element::{AudioPlayer, ImageSrc, audio_player, image, video, web_view_html},
+    element::{
+        AudioPlayer, ImageSrc, KeyOptions, WebView, audio_player, image, on_key_with, video,
+        web_view_html,
+    },
+    keymap::{OverFocused, When},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -41,13 +45,16 @@ use crate::{
     attachment_security::{PolicyDecision, evaluate_action, finding_text},
     extensions::{SlotId, ensure_extensions},
     i18n::tr,
-    mail_security::format_file_size,
+    mail_security::{clean_invisible_text, format_file_size},
 };
 
 /// The preview stage's height where the window has the room; a shorter
 /// window shrinks the stage and the viewer in it ([`shrinks`]).
 const PREVIEW_STAGE_HEIGHT: f32 = 520.0;
 const PDF_PREVIEW_SCHEME: &str = "fluxmail-att";
+/// How long a preview may take before it says it is loading, as the mail
+/// body does: a file already here opens without a flash of the indicator.
+const LOADING_DELAY: Duration = Duration::from_millis(150);
 /// How high an image is at most before the person zooms in.
 const IMAGE_HEIGHT: f32 = 460.0;
 /// The room around an image on its stage, on each side.
@@ -141,7 +148,7 @@ pub(crate) fn attachment_preview_modal(
     let header_name = move || {
         let snap = snapshot();
         match snap.archive_entry {
-            Some(entry) => format!("{} / {}", snap.name, entry),
+            Some(entry) => format!("{} / {}", snap.name, clean_invisible_text(&entry)),
             None => snap.name.to_string(),
         }
     };
@@ -161,6 +168,9 @@ pub(crate) fn attachment_preview_modal(
         } else {
             nsh_core::t!("mail.reader.attachment_remote")
         };
+        if snap.size_text.is_empty() {
+            return location.to_string();
+        }
         format!("{} · {location}", snap.size_text)
     };
 
@@ -290,6 +300,15 @@ pub(crate) fn attachment_preview_modal(
 
     let on_load_full_stage = Rc::clone(&on_load_full);
     let stage_memo = computed(move || snapshot().stage);
+    if is_desktop() {
+        quick_look_keys(
+            stage_memo,
+            has_multi_attachments,
+            Rc::clone(&on_prev),
+            Rc::clone(&on_next),
+            Rc::clone(&on_close),
+        );
+    }
     let stage_view = shrinks(view())
         .w_full()
         .h(px(PREVIEW_STAGE_HEIGHT))
@@ -305,7 +324,7 @@ pub(crate) fn attachment_preview_modal(
                     .w_full()
                     .items_center()
                     .justify_center()
-                    .child(loading_state("mail.reader.attachment_downloading"))
+                    .child(late_loading("mail.reader.attachment_downloading"))
                     .into_element(),
                 PreviewStage::Failed => view()
                     .flex_1()
@@ -447,6 +466,47 @@ pub(crate) fn attachment_preview_modal(
         move || modal_close(),
         panel,
     )
+}
+
+/// Quick Look's keys on a desktop: Space closes the preview, Left and Right
+/// move between its siblings. A player keeps all three for itself, as a
+/// text field does, and a control the keyboard is on keeps Space.
+fn quick_look_keys(
+    stage: Memo<Rc<PreviewStage>>,
+    siblings: Memo<bool>,
+    on_prev: Rc<dyn Fn()>,
+    on_next: Rc<dyn Fn()>,
+    on_close: Rc<dyn Fn()>,
+) {
+    let plays = computed(move || {
+        matches!(stage.get().as_ref(), PreviewStage::Parsed(parsed)
+            if matches!(**parsed, ParsedPreview::Video { .. } | ParsedPreview::Audio { .. }))
+    });
+    effect(move || {
+        if plays.get() {
+            return;
+        }
+        let options = KeyOptions {
+            when: When::NotEditing,
+            ..Default::default()
+        };
+        let close = Rc::clone(&on_close);
+        let space = KeyOptions {
+            over_focused: OverFocused::Pointer,
+            ..options
+        };
+        on_key_with("space", space, move |_| close());
+        if siblings.get() {
+            let arrows = KeyOptions {
+                repeat: true,
+                ..options
+            };
+            let prev = Rc::clone(&on_prev);
+            on_key_with("left", arrows, move |_| prev());
+            let next = Rc::clone(&on_next);
+            on_key_with("right", arrows, move |_| next());
+        }
+    });
 }
 
 fn render_security_banner(
@@ -802,19 +862,58 @@ img {{ display: block; width: 100%; height: 100%; object-fit: contain; }}
                 .rounded(small_radius)
                 .overflow_hidden()
                 .bg(move || theme().muted.opacity(0.45))
-                .child(
+                .child(page_view(
                     web_view_html(document.clone(), None)
                         .incognito(true)
                         .java_script_enabled(false)
                         .scrollable(true)
                         .allow_navigation::<&str>([])
-                        .on_unavailable(move |_: &str| available.set(false))
-                        .w_full()
-                        .h_full(),
-                )
+                        .on_unavailable(move |_: &str| available.set(false)),
+                    || {},
+                ))
                 .into_element()
         }))
         .into_element()
+}
+
+/// The loading indicator, from [`LOADING_DELAY`] after it is asked for.
+fn late_loading(message: &'static str) -> impl IntoElement {
+    let late = signal(false);
+    spawn(async move {
+        timer(LOADING_DELAY).await;
+        late.set(true);
+    });
+    when(move || late.get(), move || loading_state(message))
+}
+
+/// A document in a web view filling its frame, with the loading indicator
+/// over it until the page has loaded or failed: a web view is blank until
+/// then.
+fn page_view(page: WebView, on_error: impl Fn() + 'static) -> impl IntoElement {
+    let loading = signal(true);
+    view()
+        .relative()
+        .w_full()
+        .h_full()
+        .child(
+            page.test_id("attachment-page")
+                .on_load(move |_: &WebNavigation| loading.set(false))
+                .on_error(move |_: &str| {
+                    loading.set(false);
+                    on_error();
+                })
+                .w_full()
+                .h_full(),
+        )
+        .child(when(
+            move || loading.get(),
+            || {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .child(late_loading("mail.reader.attachment_opening"))
+            },
+        ))
 }
 
 /// The width and height at which an image shows whole in `room`, times
@@ -1357,14 +1456,15 @@ svg {{ width: 100%; height: auto; max-width: 820px; background: white; box-shado
                     .border_color(move || theme().border)
                     .bg(move || theme().muted.opacity(0.45))
                     .child(
-                        web_view_html(html_doc, None)
-                            .incognito(true)
-                            .java_script_enabled(false)
-                            .scrollable(true)
-                            .allow_navigation::<&str>([])
-                            .on_unavailable(move |_: &str| show_layout.set(false))
-                            .w_full()
-                            .h_full(),
+                        page_view(
+                            web_view_html(html_doc, None)
+                                .incognito(true)
+                                .java_script_enabled(false)
+                                .scrollable(true)
+                                .allow_navigation::<&str>([])
+                                .on_unavailable(move |_: &str| show_layout.set(false)),
+                            || {},
+                        ),
                     )
                     .into_element()
             } else {
@@ -1618,12 +1718,14 @@ fn dir_builder_to_items(dir: &DirBuilder, prefix: &str) -> Vec<TreeItem> {
         } else {
             format!("{prefix}/{name}")
         };
+        // A direction override would show `fdp.exe` as `exe.pdf`.
+        let shown = clean_invisible_text(name);
         if let Some(file) = &node.file {
             let lock = if file.encrypted { " 🔒" } else { "" };
-            let label = format!("{name}  ({}){lock}", format_file_size(file.size));
+            let label = format!("{shown}  ({}){lock}", format_file_size(file.size));
             items.push(TreeItem::new(file.path.clone(), label));
         } else {
-            let mut item = TreeItem::new(full_id.clone(), format!("{name}/"));
+            let mut item = TreeItem::new(full_id.clone(), format!("{shown}/"));
             for child in dir_builder_to_items(node, &full_id) {
                 item = item.child(child);
             }
@@ -1722,7 +1824,7 @@ html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden
                     .overflow_hidden()
                     .border(HAIRLINE)
                     .border_color(move || theme().border)
-                    .child(
+                    .child(page_view(
                         web_view_html(shell, None)
                             .incognito(true)
                             .java_script_enabled(false)
@@ -1731,11 +1833,9 @@ html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden
                             .url_scheme(PDF_PREVIEW_SCHEME, move |req: WebResourceRequest| {
                                 req.respond(WebResource::new("application/pdf", Arc::clone(&data)));
                             })
-                            .on_unavailable(move |_: &str| text_mode.set(true))
-                            .on_error(move |_: &str| text_mode.set(true))
-                            .w_full()
-                            .h_full(),
-                    )
+                            .on_unavailable(move |_: &str| text_mode.set(true)),
+                        move || text_mode.set(true),
+                    ))
                     .into_element()
             }
         }))
@@ -1761,15 +1861,14 @@ fn render_html_stage(sanitized_html: String) -> AnyElement {
         .overflow_hidden()
         .border(HAIRLINE)
         .border_color(move || theme().border)
-        .child(
+        .child(page_view(
             web_view_html(doc, None)
                 .incognito(true)
                 .java_script_enabled(false)
                 .scrollable(true)
-                .allow_navigation::<&str>([])
-                .w_full()
-                .h_full(),
-        )
+                .allow_navigation::<&str>([]),
+            || {},
+        ))
         .into_element()
 }
 
@@ -2125,6 +2224,26 @@ mod tests {
             };
             render_table_stage(vec![sheet], None, Rc::new(|| {}))
         })
+    }
+
+    #[test]
+    fn an_archive_name_cannot_turn_its_extension_around() {
+        let entry = |path: &str| ArchiveEntry {
+            path: path.to_owned(),
+            size: 1,
+            compressed_size: 1,
+            is_dir: false,
+            encrypted: false,
+        };
+        let items = build_archive_tree(&[entry("dir\u{202e}/invoice\u{202e}fdp.exe")]);
+        let folder = items.first().unwrap();
+        assert_eq!(folder.label.as_ref(), "dir/");
+        let file = folder.children.first().unwrap();
+        assert!(
+            file.label.starts_with("invoicefdp.exe  ("),
+            "{}",
+            file.label
+        );
     }
 
     #[component]

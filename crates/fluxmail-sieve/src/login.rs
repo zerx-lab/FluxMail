@@ -153,6 +153,7 @@ pub(crate) fn authenticate(
     let command = command.into_bytes();
     let status = session.transact(|channel| {
         channel.send(&command)?;
+        channel.begin_response();
         let mut challenges = 0_u32;
         loop {
             match channel.item()? {

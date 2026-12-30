@@ -29,6 +29,8 @@ use crate::{
     Services, SieveConnector, Storage, StoreConnector, Submitter, UnsubscribeHttp, worker,
 };
 
+mod ahead;
+
 struct StorageState {
     store: Box<dyn Storage>,
     /// Advances once per writable lock, including sync writes whose event
@@ -100,6 +102,9 @@ pub(crate) struct Shared {
     /// entry.
     states: Mutex<HashMap<AccountId, (SyncState, Option<i64>)>>,
     workers: Mutex<HashMap<AccountId, Worker>>,
+    /// The engine was dropped: no worker starts any more. Read and written
+    /// under the lock of `workers`.
+    closed: AtomicBool,
     /// What each account's servers last said they accept for sending mail.
     pub(crate) submissions: crate::engine::capabilities::Cache,
     /// Held across a whole account configuration (login check, password,
@@ -118,6 +123,8 @@ pub(crate) struct Shared {
     /// Calendar reminders already announced while this engine runs:
     /// `(event id, instance start, minutes before)`.
     pub(crate) calendar_reminders: Mutex<HashSet<(i64, i64, u32)>>,
+    /// The running exports of mail by the path each writes to.
+    exports: Mutex<HashMap<String, Abandon>>,
     /// How the junk filter had learned each message before the person's last
     /// mark taught it anew, for an undo of that mark; a leaf lock.
     pub(crate) junk_undo: Mutex<HashMap<MessageId, Option<crate::JunkTraining>>>,
@@ -194,6 +201,9 @@ pub(crate) enum Control {
     Stop,
 }
 
+/// How often an export that waits looks whether it was stopped.
+pub(crate) const STOP_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Tells the engine that nobody waits for the answer to a query any more
 /// (see [`Engine::query_unless`](crate::Engine::query_unless)). Clones share
 /// one state.
@@ -233,6 +243,8 @@ pub(crate) struct Signals {
     /// The messages that arrived in an inbox whose rules the engine runs
     /// itself and have not been through them yet.
     arrivals: Mutex<Vec<MessageId>>,
+    /// Mail requests stored that no sync has told of yet.
+    pub(crate) ahead: ahead::Ahead,
     /// The account's IDLE listener, while it has one.
     idler: Mutex<Option<Arc<IdleStop>>>,
     session_interrupt: Mutex<Option<Arc<dyn crate::Interrupt>>>,
@@ -454,11 +466,13 @@ impl Shared {
             options,
             states: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
             submissions: Default::default(),
             configure: Mutex::new(()),
             snooze_timer: Mutex::new(None),
             retention_ran: AtomicI64::new(i64::MIN),
             calendar_reminders: Mutex::new(HashSet::new()),
+            exports: Mutex::new(HashMap::new()),
             junk_undo: Mutex::new(HashMap::new()),
         }
     }
@@ -532,6 +546,51 @@ impl Shared {
             .answer
             .recv()
             .unwrap_or(Err(Error::SyncUnavailable(account)))
+    }
+
+    /// [`ask_part`](Self::ask_part) for an export, which stops waiting soon
+    /// after `abandon` is given up, also for a request under way.
+    pub(crate) fn ask_until_stopped(
+        &self,
+        account: AccountId,
+        request: Request,
+        abandon: &Abandon,
+    ) -> Result<Reply, Error> {
+        let pending = self.hand_over(account, request, abandon.clone())?;
+        loop {
+            match pending.answer.recv_timeout(STOP_CHECK) {
+                Ok(result) => return result,
+                Err(_) if abandon.is_abandoned() => return Err(Error::ExportStopped),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::SyncUnavailable(account));
+                }
+            }
+        }
+    }
+
+    /// Notes a running export; `false` when one writes to `path` already.
+    pub(crate) fn begin_export(&self, path: &str, abandon: &Abandon) -> bool {
+        let mut exports = self.exports();
+        if exports.contains_key(path) {
+            return false;
+        }
+        exports.insert(path.to_owned(), abandon.clone());
+        true
+    }
+
+    pub(crate) fn end_export(&self, path: &str) {
+        self.exports().remove(path);
+    }
+
+    pub(crate) fn stop_export(&self, path: &str) {
+        if let Some(abandon) = self.exports().get(path) {
+            abandon.abandon();
+        }
+    }
+
+    fn exports(&self) -> MutexGuard<'_, HashMap<String, Abandon>> {
+        self.exports.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Queues `request` with the account's worker. The channel closes
@@ -816,9 +875,15 @@ impl Shared {
         self.sieve_sessions.forget(account);
     }
 
-    /// Ends every worker and the snooze timer without waiting for them.
+    /// Ends every worker and the snooze timer without waiting for them, and
+    /// lets no worker start again: what still runs, such as a rule or a
+    /// retention pass filing mail, goes on asking for syncs.
     pub(crate) fn stop_all(&self) {
-        let workers = std::mem::take(&mut *self.workers());
+        let workers = {
+            let mut workers = self.workers();
+            self.closed.store(true, Ordering::Relaxed);
+            std::mem::take(&mut *workers)
+        };
         for worker in workers.into_values() {
             worker.stop();
         }
@@ -859,6 +924,9 @@ impl Shared {
     }
 
     fn spawn(self: &Arc<Self>, workers: &mut HashMap<AccountId, Worker>, account: AccountId) {
+        if self.closed.load(Ordering::Relaxed) {
+            return;
+        }
         let signals = Arc::new(Signals::default());
         let (control, inbox) = mpsc::channel();
         self.set_state(account, SyncState::Syncing, &signals);

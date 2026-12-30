@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { useRef } from "react";
 import { useCopy } from "~/lib/copy";
 import { LocaleLink } from "./locale-link";
+import { ThemeToggle } from "./theme-toggle";
 
 const pages = [
   { to: "/features", label: "features" },
@@ -10,7 +11,7 @@ const pages = [
 ] as const;
 
 const linkClass =
-  "press rounded-lg px-3.5 py-2 text-[0.9375rem] text-muted hover:text-ink data-[status=active]:text-ink";
+  "press rounded-lg px-3 py-2 text-[0.9375rem] text-muted hover:bg-sunken hover:text-ink data-[status=active]:bg-sunken data-[status=active]:text-ink";
 
 const menuClass = "press rounded-xl px-4 py-3 text-lg hover:bg-sunken";
 
@@ -18,8 +19,8 @@ export function SiteHeader() {
   const menu = useRef<HTMLDivElement>(null);
   const { nav } = useCopy();
   return (
-    <header className="site-header sticky top-0 z-40 border-b border-line bg-paper/93 backdrop-blur-xl">
-      <div className="shell flex h-16 items-center gap-2">
+    <header className="site-header sticky top-0 z-40 border-b border-line bg-paper/90 backdrop-blur-xl">
+      <div className="shell flex h-16 items-center gap-1.5 md:gap-2">
         <Link to="/" className="mr-auto flex items-center gap-2.5 rounded-lg text-lg font-semibold">
           <img src="/logo.svg" alt="" width={30} height={30} />
           FluxMail
@@ -31,13 +32,16 @@ export function SiteHeader() {
             </Link>
           ))}
         </nav>
-        <LocaleLink className={`${linkClass} max-md:hidden`} />
-        <Link
-          to="/download"
-          className="press ml-2 rounded-lg bg-accent px-4 py-2 text-[0.9375rem] font-medium text-on-accent hover:bg-accent-strong"
-        >
-          {nav.download}
-        </Link>
+        <div className="ml-2 flex items-center gap-1.5 md:ml-3">
+          <LocaleLink className={`${linkClass} max-sm:hidden`} />
+          <ThemeToggle />
+          <Link
+            to="/download"
+            className="press inline-flex h-9 items-center rounded-lg bg-accent px-3.5 text-[0.9375rem] font-medium text-on-accent hover:bg-accent-strong"
+          >
+            {nav.download}
+          </Link>
+        </div>
         <button
           type="button"
           popoverTarget="site-menu"

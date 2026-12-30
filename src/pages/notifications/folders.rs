@@ -14,12 +14,9 @@ use crate::{
 };
 
 pub(super) fn section(store: Store, engine: EngineSettings) -> impl IntoElement {
-    ui::section(
+    ui::form_section(
         tr("notifications.folders.title"),
-        view()
-            .gap_4()
-            .child(ui::note(tr("notifications.folders.hint")))
-            .child(engine.show(move || exceptions(store, engine))),
+        ui::form().row(engine.show(move || exceptions(store, engine))),
     )
 }
 
@@ -46,7 +43,8 @@ fn exceptions(store: Store, engine: EngineSettings) -> impl IntoElement {
         });
     };
     view()
-        .gap_4()
+        .gap_3()
+        .child(add_menu(store, chosen, set))
         .child(when(
             move || chosen.with(|chosen| !chosen.is_empty()),
             move || {
@@ -57,7 +55,6 @@ fn exceptions(store: Store, engine: EngineSettings) -> impl IntoElement {
                 ))
             },
         ))
-        .child(add_menu(store, chosen, set))
 }
 
 fn row(
@@ -137,7 +134,7 @@ fn add_menu(
         }
         offered
     });
-    when(
+    let add = when(
         move || offered.with(|offered| !offered.is_empty()),
         move || {
             view().flex_row().child(dynamic(move || {
@@ -164,7 +161,8 @@ fn add_menu(
                 )
             }))
         },
-    )
+    );
+    ui::setting(tr("notifications.folders.default")).control(add)
 }
 
 fn alerts_by_default(folder: &Mailbox) -> bool {

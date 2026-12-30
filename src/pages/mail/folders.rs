@@ -89,7 +89,11 @@ impl Panel {
                 body.h(move || px((window().height.0 - 48.0).clamp(0.0, 560.0)))
             })
             .min_h(px(0.0))
-            .child(ui::dialog_header(title, close))
+            .child(ui::dialog_title_when(
+                title,
+                move || matches!(self.mode.get(), Mode::Name(_)),
+                close,
+            ))
             .child(self.browse().style_when(
                 move || self.mode.get() != Mode::Browse,
                 |style| style.hidden(),
@@ -631,7 +635,7 @@ impl Panel {
                             .justify_end()
                             .gap_2()
                             .child(
-                                ui::button(Variant::Ghost, tr("common.cancel"))
+                                ui::button(Variant::Outline, tr("common.cancel"))
                                     .disabled(self.busy)
                                     .on_press(move || self.mode.set(Mode::Browse)),
                             )

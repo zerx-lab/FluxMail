@@ -1,23 +1,29 @@
-//! A labelled text field, the visible label of a control, and the inline
-//! error that goes under a form.
+//! A labelled text field, the search fields, the visible label of a control,
+//! and the inline error that goes under a form.
 
 use std::{rc::Rc, time::Duration};
 
 use nsh_base::{input, theme};
 use nsh_core::AccessibilityState;
+use nsh_core::element::{Input, KeyOptions, on_key_with};
+use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 
 use super::{
     button::{ButtonSize, sized_icon_button},
+    form::setting,
     glass::{Host, Weight, material, native_glass},
     icon::{Icon, IconSize, icon},
     motion::{FAST_MS, INSTANT_MS, RISE_SM, fade_in, rise_in},
-    tokens::{HAIRLINE, RING_WIDTH, SHORT_FIELD_WIDTH, control_height},
+    tokens::{HAIRLINE, RING_WIDTH, SHORT_FIELD_WIDTH, control_height, small_radius},
 };
 use crate::i18n::tr;
 
 /// How long typing rests before a search asks for results.
 pub(crate) const TYPING_PAUSE: Duration = Duration::from_millis(125);
+
+/// How wide the search field in a page's toolbar grows.
+const TOOLBAR_SEARCH_WIDTH: Points = px(240.0);
 
 /// The visible label above a control that has none of its own.
 pub(crate) fn caption(label: impl IntoReactive<SharedString>) -> Text {
@@ -41,6 +47,9 @@ pub(crate) struct TextField {
     auto_focus: bool,
     masked: bool,
     code: bool,
+    inline: bool,
+    beside: Option<AnyElement>,
+    handle: Option<ElementRef>,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
     on_submit: Option<Rc<dyn Fn()>>,
@@ -59,6 +68,9 @@ pub(crate) fn text_field(label: &'static str, value: Signal<String>) -> TextFiel
         auto_focus: false,
         masked: false,
         code: false,
+        inline: false,
+        beside: None,
+        handle: None,
         disabled: None,
         on_edit: None,
         on_submit: None,
@@ -99,6 +111,12 @@ impl TextField {
         self
     }
 
+    /// Holds digits only, such as a code sent by email.
+    pub(crate) fn digits(mut self) -> Self {
+        self.keyboard_type = KeyboardType::Number;
+        self
+    }
+
     /// A multiline field for prose such as notes.
     pub(crate) fn multiline(mut self) -> Self {
         self.multiline = true;
@@ -121,6 +139,26 @@ impl TextField {
     /// capitalizing or correcting.
     pub(crate) fn code(mut self) -> Self {
         self.code = true;
+        self
+    }
+
+    /// A form's row: the label at its start, the field at its end.
+    pub(crate) fn inline(mut self) -> Self {
+        self.inline = true;
+        self
+    }
+
+    /// Puts a control on the field's line, after it: a button that fetches
+    /// what goes in it.
+    pub(crate) fn beside(mut self, control: impl IntoElement) -> Self {
+        self.beside = Some(control.into_element());
+        self
+    }
+
+    /// The handle that moves the focus here, as Return in the field before
+    /// does.
+    pub(crate) fn handle(mut self, handle: ElementRef) -> Self {
+        self.handle = Some(handle);
         self
     }
 
@@ -156,14 +194,20 @@ impl IntoElement for TextField {
             auto_focus,
             masked,
             code,
+            inline,
+            beside,
+            handle,
             disabled,
             on_edit,
             on_submit,
         } = self;
-        let caption = field_heading(label, optional);
         let readonly = disabled.clone();
         let can_edit = disabled.clone();
-        let control = input()
+        let control = match handle {
+            Some(handle) => input().element_ref(&handle),
+            None => input(),
+        };
+        let control = control
             .label(tr(label))
             .auto_focus(auto_focus)
             .multiline(multiline)
@@ -216,7 +260,24 @@ impl IntoElement for TextField {
             .transition_colors()
             .duration(INSTANT_MS)
             .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
-        view().gap_1().child(caption).child(control).into_element()
+        let control = match beside {
+            Some(beside) => view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(control.flex_1().min_w(px(0.0)))
+                .child(beside)
+                .into_element(),
+            None => control.into_element(),
+        };
+        if inline {
+            return setting(tr(label)).text_field(control).into_element();
+        }
+        view()
+            .gap_1()
+            .child(field_heading(label, optional))
+            .child(control)
+            .into_element()
     }
 }
 
@@ -256,7 +317,8 @@ pub(crate) fn field_row(main: impl IntoElement, aside: impl IntoElement) -> impl
 /// The search field at the top of a list: no visible label (`label`, a
 /// key, names it for screen readers), a magnifier before the text, and a
 /// clear button at its end while `clearable` holds (text typed or a search
-/// shown). Return runs `on_submit`; the clear button runs `on_clear`.
+/// shown). Return runs `on_submit`; the clear button runs `on_clear`, as
+/// does Escape while the field has the focus and holds text.
 pub(crate) fn search_field(
     label: &'static str,
     value: Signal<String>,
@@ -286,28 +348,16 @@ pub(crate) fn search_with_ref(
     on_clear: impl Fn() + Clone + 'static,
     handle: ElementRef,
 ) -> impl IntoElement {
-    let control = input()
-        .element_ref(&handle)
-        .label(tr(label))
-        .flex_1()
-        .min_w(px(0.0))
-        .self_stretch()
-        .value(move || value.get())
-        .placeholder(tr(label))
-        .on_change(move |next: &str| value.set(next.to_owned()))
-        .on_submit(move |_: &str| on_submit())
-        .auto_correct(false)
-        .text_sm()
-        .when(!is_desktop(), |control| control.text_base())
-        .text_color(move || theme().foreground)
-        .placeholder_color(move || color(theme().muted_foreground));
-    let frame = view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .min_h(control_height())
-        .transition_colors()
-        .duration(INSTANT_MS);
+    let control = search_input(
+        &handle,
+        label,
+        move || value.get(),
+        move |next: &str| value.set(next.to_owned()),
+        on_clear.clone(),
+    )
+    .on_submit(move |_: &str| on_submit())
+    .when(!is_desktop(), |control| control.text_base());
+    let frame = view().transition_colors().duration(INSTANT_MS);
     // Where fingers press it is a filled pill, as the platforms draw theirs.
     let frame = if is_desktop() {
         frame
@@ -317,7 +367,6 @@ pub(crate) fn search_with_ref(
             .bg(move || theme().card.opacity(0.7))
             .border(HAIRLINE)
             .border_color(move || theme().input)
-            .hover(|s| s.border_color(move || theme().muted_foreground.opacity(0.45)))
             .focus_within(|s| {
                 s.bg(move || theme().card)
                     .ring(RING_WIDTH)
@@ -326,7 +375,99 @@ pub(crate) fn search_with_ref(
     } else {
         touch_search_frame(frame)
     };
+    search_row(frame, control, clearable, on_clear)
+}
+
+/// The search field in a page's toolbar, over text the page keeps: `value`
+/// reads it and `change` writes it, as the clear button and Escape do. It is
+/// named by `label` (a key) and found by `id`. Quiet with a pointer; the
+/// touch pill where fingers press.
+pub(super) fn toolbar_search(
+    id: &'static str,
+    label: &'static str,
+    value: impl Fn() -> String + Copy + 'static,
+    change: impl Fn(&str) + Copy + 'static,
+    handle: ElementRef,
+) -> impl IntoElement {
+    let clear = move || change("");
+    let control = search_input(&handle, label, value, change, clear).test_id(id);
+    let frame = view().min_w(px(0.0));
+    let frame = if is_desktop() {
+        frame
+            .w(TOOLBAR_SEARCH_WIDTH)
+            .flex_shrink(1.0)
+            .ps_2()
+            .pe_1()
+            .rounded(small_radius)
+            .bg(move || theme().muted)
+            .focus_within(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+    } else {
+        touch_search_frame(frame.flex_1())
+    };
+    search_row(
+        frame,
+        control,
+        move || !value().is_empty(),
+        move || {
+            clear();
+            handle.focus();
+        },
+    )
+}
+
+/// The text box of a search field, over what `value` reads and `change`
+/// writes. While it has the focus and holds text, Escape runs `clear` and
+/// goes no further; without text Escape is left to what is around it.
+fn search_input(
+    handle: &ElementRef,
+    label: &'static str,
+    value: impl Fn() -> String + Copy + 'static,
+    change: impl Fn(&str) + 'static,
+    clear: impl Fn() + Clone + 'static,
+) -> Input {
+    let focused = signal(false);
+    let holds = computed(move || focused.get() && !value().is_empty());
+    effect(move || {
+        if holds.get() {
+            // While text is edited, only a binding that asks for it has Escape.
+            let options = KeyOptions {
+                when: When::Always,
+                ..KeyOptions::default()
+            };
+            let clear = clear.clone();
+            on_key_with("escape", options, move |_| clear());
+        }
+    });
+    input()
+        .element_ref(handle)
+        .label(tr(label))
+        .flex_1()
+        .min_w(px(0.0))
+        .self_stretch()
+        .value(value)
+        .placeholder(tr(label))
+        .on_change(move |next: &str| change(next))
+        .on_focus(move || focused.set(true))
+        .on_blur(move || focused.set(false))
+        .auto_correct(false)
+        .text_sm()
+        .text_color(move || theme().foreground)
+        .placeholder_color(move || color(theme().muted_foreground))
+}
+
+/// A search field's content in its `frame`: a magnifier, the text box and,
+/// while `clearable` holds, the button that clears it.
+fn search_row(
+    frame: View,
+    control: Input,
+    clearable: impl Fn() -> bool + Copy + 'static,
+    on_clear: impl Fn() + Clone + 'static,
+) -> View {
     frame
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_h(control_height())
         .child(icon(Icon::Search, IconSize::Md).text_color(move || theme().muted_foreground))
         .child(control)
         .child(when(clearable, move || {

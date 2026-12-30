@@ -1,7 +1,7 @@
 ---
 id: nsh-style-gotchas
 kind: gotcha
-summary: NSH 样式四坑:响应式样式总是覆盖静态样式(圆形按钮只设 .rounded_full(),不先绑定 .rounded(fn));布局用 React Native 默认值(flex_shrink 0),要让出宽度须显式 .flex_shrink(1.0) 或 .flex_1();部件样式(item_style 等)没有 focus:/hover: 方法,状态走 *_class 主题类;date_picker 的 focus:bg-accent 会盖掉 selected:bg-primary,焦点改用 focus-visible:ring
+summary: NSH 样式与控件五坑:响应式样式总是覆盖静态样式(圆形按钮只设 .rounded_full(),不先绑定 .rounded(fn));布局用 React Native 默认值(flex_shrink 0),要让出宽度须显式 .flex_shrink(1.0) 或 .flex_1();部件样式(item_style 等)没有 focus:/hover: 方法,状态走 *_class 主题类;date_picker 的 focus:bg-accent 会盖掉 selected:bg-primary,焦点改用 focus-visible:ring;nsh_base 的 button 丢掉 PressEvent,双击(clicks)要用带 Button 角色的可聚焦 view
 anchors: [src/ui/button.rs, src/ui/workbench.rs, src/ui/palette.rs, src/ui/menu.rs, src/ui/date_time.rs, theme.json]
 verified: 2026-12-25
 ---
@@ -12,7 +12,10 @@ verified: 2026-12-25
 - **部件状态样式**:`StyleRefinement` 没有 `.focus(..)`、`.hover(..)`,状态变体只在元素构建器上。`View::expanded_style` 收 `Style` 值,不收闭包。
 - **日期选择器**:弹层打开时焦点落在选中日,`item_class` 的 `focus:bg-accent` 覆盖 `selected:bg-primary`,白字落在浅底上不可读。
 
+- **按钮没有点击次数**:`ButtonElement::on_press` 收 `Listener<()>`,`clicks` 与修饰键都拿不到。macOS 的点击次数跟着指针走，不跟着行走，首击若让行移动，第二击会落到别的行，须比对首击的 id。
+
 ## 如何应用
+- 要双击的行用 `ui::list` 的 `selectable_view`。
 - 公共按钮构造器(`styled_with`、`menu_trigger`)在构造时分支决定静态 `.rounded_full()` 还是响应式 `.rounded(..)`。
 - 要让出宽度的行(标签条、工具栏、标题行)写 `.flex_shrink(1.0)`,内部文本写 `flex_1().min_w(0).truncate()`。收缩优先级用因子表达:标题栏标签条的固定文案取 0.001,动态标题取 1.0。
 - 排查溢出用 `nsh test --target macos` 的 `app.layout(selector)`,看 `width` 与 `clipped`。

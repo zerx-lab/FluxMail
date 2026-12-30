@@ -54,7 +54,7 @@ pub(super) fn dialog<E: Fn() + Copy + 'static>(security: Security<E>) -> impl In
                 close,
                 view()
                     .when(fill, |body| body.flex_1())
-                    .child(ui::dialog_header(title, close))
+                    .child(ui::dialog_title(title, close))
                     .child(
                         scroll()
                             .when(fill, |body| body.flex_1().min_h(px(0.0)))

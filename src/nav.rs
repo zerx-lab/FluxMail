@@ -428,7 +428,7 @@ impl Mailbox {
             Self::Inbox => Icon::Inbox,
             Self::Drafts => Icon::Drafts,
             Self::Sent => Icon::Send,
-            Self::Archive => Icon::CheckCircle,
+            Self::Archive => Icon::Archive,
             Self::Junk => Icon::Junk,
             Self::Trash => Icon::Trash,
             Self::Starred => Icon::Star,
@@ -436,11 +436,11 @@ impl Mailbox {
             Self::Snoozed => Icon::Clock,
             Self::Pinned => Icon::Pin,
             Self::Aside => Icon::Layers,
-            Self::Screened => Icon::Contacts,
+            Self::Screened => Icon::ShieldAlert,
             Self::Reminders => Icon::Bell,
             Self::AllMail => Icon::Mail,
             Self::Category(category) => match category {
-                MailCategory::Primary => Icon::Inbox,
+                MailCategory::Primary => Icon::Account,
                 MailCategory::Updates => Icon::Bell,
                 MailCategory::Promotions => Icon::Megaphone,
                 MailCategory::Social => Icon::Users,
@@ -479,6 +479,21 @@ fn mail_category_empty_hint(category: MailCategory) -> &'static str {
         MailCategory::Promotions => "mailbox.category.promotions.empty",
         MailCategory::Social => "mailbox.category.social.empty",
         MailCategory::Forums => "mailbox.category.forums.empty",
+    }
+}
+
+/// The icon of a Gmail view, shared by the sidebar's category rows and the
+/// list's category chips.
+pub(crate) fn gmail_view_glyph(view: GmailView) -> Icon {
+    match view {
+        GmailView::Archive => Icon::Archive,
+        GmailView::Important => Icon::Bookmark,
+        GmailView::Starred => Icon::Star,
+        GmailView::Personal => Icon::Account,
+        GmailView::Social => Icon::Users,
+        GmailView::Promotions => Icon::Megaphone,
+        GmailView::Updates => Icon::Bell,
+        GmailView::Forums => Icon::MessagesSquare,
     }
 }
 
@@ -586,13 +601,18 @@ pub(crate) enum SettingsSection {
     Network,
     /// Backups, import, export and how long mail is kept.
     Data,
+    /// The FluxMail account, a place of the accounts' section
+    /// ([`Self::listed`]).
+    Cloud,
+    /// App version and self-update.
+    About,
     /// Dynamically registered settings panel (`<SettingsExtension />` or Rust).
     Extension(ExtensionId),
 }
 
 impl SettingsSection {
     /// Built-in sections, in their default order.
-    pub(crate) const ALL: [SettingsSection; 10] = [
+    pub(crate) const ALL: [SettingsSection; 12] = [
         SettingsSection::Accounts,
         SettingsSection::General,
         SettingsSection::Triage,
@@ -603,12 +623,24 @@ impl SettingsSection {
         SettingsSection::Network,
         SettingsSection::Data,
         SettingsSection::Translation,
+        SettingsSection::Cloud,
+        SettingsSection::About,
     ];
+
+    /// The section that leads to `self` in the list of sections: itself,
+    /// but for one that shows inside another.
+    pub(crate) fn listed(self) -> Self {
+        match self {
+            SettingsSection::Cloud => SettingsSection::Accounts,
+            section => section,
+        }
+    }
 
     /// Whether `self` should be presented on the active platform.
     pub(crate) fn is_available(self) -> bool {
         match self {
             SettingsSection::General => is_desktop(),
+            SettingsSection::Cloud => crate::store::CLOUD_URL.is_some(),
             _ => true,
         }
     }
@@ -626,6 +658,8 @@ impl SettingsSection {
             SettingsSection::Security => Some("settings.security"),
             SettingsSection::Network => Some("settings.network"),
             SettingsSection::Data => Some("settings.data"),
+            SettingsSection::Cloud => Some("settings.cloud"),
+            SettingsSection::About => Some("settings.about"),
             SettingsSection::Extension(_) => None,
         }
     }
@@ -643,6 +677,8 @@ impl SettingsSection {
             SettingsSection::Security => UiLabel::Key("settings.security"),
             SettingsSection::Network => UiLabel::Key("settings.network"),
             SettingsSection::Data => UiLabel::Key("settings.data"),
+            SettingsSection::Cloud => UiLabel::Key("settings.cloud"),
+            SettingsSection::About => UiLabel::Key("settings.about"),
             SettingsSection::Extension(id) => extensions
                 .settings_section(id)
                 .map_or_else(|| UiLabel::Text(id.as_str()), |sec| sec.label),
@@ -740,7 +776,7 @@ pub(crate) struct Nav {
     /// A press can start the app before the calendar or its store are ready.
     pending_calendar_reminder: Signal<Option<String>>,
     pub(crate) attachment_selecting: Signal<bool>,
-    mail_sidebar_open: Signal<bool>,
+    sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
     /// Whether `columns` was last chosen for a compact window.
     columns_compact: Stored<bool>,
@@ -758,6 +794,7 @@ pub(crate) struct Nav {
     mobile_compose: Signal<Vec<MobileCompose>>,
     composer_hold: Signal<Option<u64>>,
     outbox_open: Signal<bool>,
+    pressed_in_reader: Signal<bool>,
     mail_requests: Signal<u64>,
     pending_message: Signal<Option<MessageId>>,
     mail_routes: Signal<Vec<MailRoute>>,
@@ -787,7 +824,7 @@ impl Nav {
             calendar_page: signal(false),
             pending_calendar_reminder: signal(None),
             attachment_selecting: signal(false),
-            mail_sidebar_open: signal(true),
+            sidebar_open: signal(true),
             // One column at a time: the app opens on the unified inbox's
             // list, the sidebar a back away.
             columns: signal(if crate::ui::is_compact() {
@@ -809,6 +846,7 @@ impl Nav {
             mobile_compose: signal(Vec::new()),
             composer_hold: signal(None),
             outbox_open: signal(false),
+            pressed_in_reader: signal(false),
             mail_requests: signal(0),
             pending_message: signal(None),
             mail_routes: signal(Vec::new()),
@@ -1169,6 +1207,17 @@ impl Nav {
         self.outbox_open.set(open);
     }
 
+    /// Whether the pointer was last pressed in the message being read rather
+    /// than in the mail list (tracked): Select All is then its text's.
+    pub(crate) fn pressed_in_reader(self) -> bool {
+        self.pressed_in_reader.get()
+    }
+
+    /// Records where the pointer was last pressed, for the window's keys.
+    pub(crate) fn set_pressed_in_reader(self, pressed: bool) {
+        self.pressed_in_reader.set(pressed);
+    }
+
     /// Target message requested by a notification or external jump (tracked).
     pub(crate) fn pending_message(self) -> Option<MessageId> {
         self.pending_message.get()
@@ -1208,14 +1257,15 @@ impl Nav {
         });
     }
 
-    /// Whether the desktop mail sidebar is expanded (tracked).
-    pub(crate) fn mail_sidebar_open(self) -> bool {
-        self.mail_sidebar_open.get()
+    /// Whether the desktops' sidebar is expanded, in every tab that has one
+    /// (tracked).
+    pub(crate) fn sidebar_open(self) -> bool {
+        self.sidebar_open.get()
     }
 
-    /// Toggles the desktop sidebar without changing the current mailbox.
-    pub(crate) fn toggle_mail_sidebar(self) {
-        self.mail_sidebar_open.update(|open| *open = !*open);
+    /// Toggles the desktops' sidebar without changing what is chosen in it.
+    pub(crate) fn toggle_sidebar(self) {
+        self.sidebar_open.update(|open| *open = !*open);
     }
 
     /// Opens the drawer of mailboxes over the list, where one column shows
@@ -2253,7 +2303,7 @@ mod tests {
         let dialogs: [(&str, &[&str], &str, &str); 3] = [
             (
                 "role:tab[Data]",
-                &["role:button[Add cleanup rule…]"],
+                &["role:button[Add rule…]"],
                 "label:Older than (days)",
                 "45",
             ),

@@ -449,7 +449,7 @@ pub(super) fn sieve_dialog(
     );
     tool_dialog(
         tr("accounts.sieve.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         dismiss,
         body,
         footer,
@@ -459,7 +459,6 @@ pub(super) fn sieve_dialog(
 fn list(panel: Panel) -> impl IntoElement {
     view()
         .gap_4()
-        .child(ui::note(tr("accounts.sieve.hint")))
         .child(server_view(
             move || panel.scripts.read(Clone::clone),
             "accounts.sieve.loading",
@@ -469,14 +468,10 @@ fn list(panel: Panel) -> impl IntoElement {
                 let none = scripts.is_empty();
                 let one_runs = scripts.iter().any(|script| script.active);
                 let fresh = Seen::of(None, &scripts);
-                let mut rows = Vec::with_capacity(scripts.len() * 2);
-                for script in &scripts {
-                    if !rows.is_empty() {
-                        rows.push(ui::row_divider().into_element());
-                    }
+                let rows = scripts.iter().fold(ui::form(), |rows, script| {
                     let seen = Seen::of(Some(script.clone()), &scripts);
-                    rows.push(script_row(panel, script, seen).into_element());
-                }
+                    rows.press_row(script_row(panel, script, seen))
+                });
                 view()
                     .gap_3()
                     .child(when(
@@ -490,7 +485,7 @@ fn list(panel: Panel) -> impl IntoElement {
                         },
                     ))
                     .child(none.then(|| ui::note(tr("accounts.sieve.empty"))))
-                    .child((!none).then(|| ui::group(view().children(rows))))
+                    .child((!none).then_some(rows))
                     .child(
                         ui::icon_label_button(
                             Variant::Outline,
@@ -670,10 +665,13 @@ fn edit(panel: Panel, seen: Seen) -> impl IntoElement {
         .gap_4()
         .child(own.then(|| ui::note(tr("accounts.sieve.own_script"))))
         .child(
-            ui::text_field("accounts.sieve.name", name)
-                .disabled(busy)
-                .on_edit(move || panel.edited())
-                .on_submit(save),
+            ui::form().row(
+                ui::text_field("accounts.sieve.name", name)
+                    .inline()
+                    .disabled(busy)
+                    .on_edit(move || panel.edited())
+                    .on_submit(save),
+            ),
         )
         .child(
             view()
@@ -723,16 +721,18 @@ fn edit(panel: Panel, seen: Seen) -> impl IntoElement {
             },
         ))
         .child(
-            ui::switch_row(
-                "accounts.sieve.run",
-                Some("accounts.sieve.run_hint"),
-                move || running.get(),
-                move |on| {
-                    running.set(on);
-                    panel.edited();
-                },
-            )
-            .disabled(busy),
+            ui::form().row(
+                ui::switch_row(
+                    "accounts.sieve.run",
+                    Some("accounts.sieve.run_hint"),
+                    move || running.get(),
+                    move |on| {
+                        running.set(on);
+                        panel.edited();
+                    },
+                )
+                .disabled(busy),
+            ),
         )
         .child(outcome(panel))
         .child(conflict_view(panel, save))
@@ -740,13 +740,8 @@ fn edit(panel: Panel, seen: Seen) -> impl IntoElement {
             view()
                 .flex_row()
                 .flex_wrap()
+                .justify_end()
                 .gap_2()
-                .child(
-                    ui::button(Variant::Primary, tr("accounts.sieve.save"))
-                        .busy(busy)
-                        .disabled(busy)
-                        .on_press(save),
-                )
                 .child(when(
                     move || panel.seen.with(|seen| seen.script.is_some()),
                     move || {
@@ -758,7 +753,13 @@ fn edit(panel: Panel, seen: Seen) -> impl IntoElement {
                         .disabled(busy)
                         .on_press(remove)
                     },
-                )),
+                ))
+                .child(
+                    ui::button(Variant::Primary, tr("accounts.sieve.save"))
+                        .busy(busy)
+                        .disabled(busy)
+                        .on_press(save),
+                ),
         )
 }
 

@@ -76,11 +76,22 @@ pub(crate) fn sign_in<T>(
     auth: &Auth,
     login: impl Fn(Credential<'_>) -> Result<T, RemoteError>,
 ) -> Result<(T, Secret<'static>), Error> {
+    sign_in_for(shared, account, auth, TokenPurpose::Mail, login)
+}
+
+/// Like [`sign_in`], with a token for a particular OAuth resource.
+pub(crate) fn sign_in_for<T>(
+    shared: &Shared,
+    account: AccountId,
+    auth: &Auth,
+    purpose: TokenPurpose,
+    login: impl Fn(Credential<'_>) -> Result<T, RemoteError>,
+) -> Result<(T, Secret<'static>), Error> {
     let kept = match auth {
-        Auth::OAuth2(_) => kept_token(shared, account, TokenPurpose::Mail)?,
+        Auth::OAuth2(_) => kept_token(shared, account, purpose)?,
         _ => None,
     };
-    let secret = resolve(shared, account, auth, None)?;
+    let secret = resolve_for(shared, account, auth, None, purpose)?;
     let rejected = match login(secret.credential()) {
         Ok(made) => return Ok((made, secret)),
         Err(error) => error,
@@ -89,11 +100,11 @@ pub(crate) fn sign_in<T>(
         (Secret::Bearer(used, _), Some(kept))
             if rejected.kind == RemoteErrorKind::Rejected && *used == kept =>
         {
-            forget_token(shared, account, TokenPurpose::Mail, &kept)?;
+            forget_token(shared, account, purpose, &kept)?;
         }
         _ => return Err(rejected.into()),
     }
-    let secret = resolve(shared, account, auth, None)?;
+    let secret = resolve_for(shared, account, auth, None, purpose)?;
     let made = login(secret.credential())?;
     Ok((made, secret))
 }

@@ -4,6 +4,7 @@ description = "OAuth 2.0 sign-in and token refresh for FluxMail: Google, Microso
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No `nsh-*` dependency and no async runtime: the engine calls this crate on
 # its own threads. `ureq` keeps to rustls on `ring` (the `rustls` feature) so

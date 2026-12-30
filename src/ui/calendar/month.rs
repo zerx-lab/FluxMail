@@ -9,6 +9,7 @@ use super::{
     drag::{Drops, drop_area},
 };
 use crate::ui::{
+    layout::while_laid_out,
     motion::settle,
     tokens::{HAIRLINE, RING_WIDTH, chip_radius},
 };
@@ -85,7 +86,7 @@ pub(crate) fn month_grid(
         .test_id("calendar-month")
         .flex_1()
         .min_h(px(0.0))
-        .on_layout(move |bounds: &Bounds<Points>| on_size(bounds.size))
+        .on_layout(while_laid_out(move |bounds| on_size(bounds.size)))
         .child(weeks)
 }
 

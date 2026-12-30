@@ -2,7 +2,7 @@
 //! trust it. Opened from the settings, and from wherever a connection was
 //! refused, over whatever is open there.
 
-use fluxmail_proto::{CertificateInfo, Endpoint, PinKind, Security, ServerProtocol};
+use fluxmail_proto::{AccountId, CertificateInfo, Endpoint, PinKind, Security, ServerProtocol};
 use nsh_core::prelude::*;
 
 use super::{Task, dialog_actions};
@@ -11,8 +11,6 @@ use crate::{
     store::{CertificateCheck, Message, Server, Store, use_store},
     ui::{self, Icon, ModalPlacement, OptionMark, Variant},
 };
-
-const DIALOG_WIDTH: Points = px(520.0);
 
 const PROTOCOLS: [(ServerProtocol, &str); 5] = [
     (ServerProtocol::Imap, "network.check.imap"),
@@ -86,12 +84,26 @@ enum Step {
 
 /// Finds the certificate to judge among those `servers` present. With
 /// several servers and a refused certificate only that one is offered by
-/// itself: another server's must not be trusted in its place.
-async fn look(store: Store, servers: Vec<Server>, refused: Option<String>) -> Step {
+/// itself: another server's must not be trusted in its place. Each is reached
+/// by the route of `account`. Where none is named, a refused one was met on the
+/// app's own route, as by an account being added; any other is reached as the
+/// account that uses it does.
+async fn look(
+    store: Store,
+    servers: Vec<Server>,
+    refused: Option<String>,
+    account: Option<AccountId>,
+) -> Step {
     let mut seen = None;
     let mut failure = None;
     for server in &servers {
-        match store.server_certificates(server.clone()).await {
+        let route = account.or_else(|| {
+            refused
+                .is_none()
+                .then(|| store.account_using(server))
+                .flatten()
+        });
+        match store.server_certificates(server.clone(), route).await {
             Ok(chain) => {
                 let Some(certificate) = chain.into_iter().next() else {
                     continue;
@@ -147,7 +159,7 @@ fn review(store: Store, check: CertificateCheck) -> impl IntoElement {
         step.set(Step::Fetching);
         let refused = refused.clone();
         task.run(
-            async move { Ok(look(store, servers, refused).await) },
+            async move { Ok(look(store, servers, refused, account).await) },
             move |found| step.set(found),
         );
     };
@@ -170,12 +182,16 @@ fn review(store: Store, check: CertificateCheck) -> impl IntoElement {
     };
     ui::modal(
         tr("network.check.title"),
-        DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         ModalPlacement::Adaptive,
         close,
         view()
             .style_when(ui::is_compact, |style| style.flex_1())
-            .child(ui::dialog_header(tr("network.check.title"), close))
+            .child(ui::dialog_title_when(
+                tr("network.check.title"),
+                move || step.with(|step| matches!(step, Step::Choose(_) | Step::Judge { .. })),
+                close,
+            ))
             .child(dynamic(move || {
                 let shown = step.get();
                 let fetch = fetch.clone();
@@ -204,7 +220,8 @@ fn review(store: Store, check: CertificateCheck) -> impl IntoElement {
                         close,
                         move || {
                             store.close_certificate_check();
-                            if let Some(account) = account {
+                            // One not set up yet has nothing to sync.
+                            if let Some(account) = account.filter(|id| store.is_set_up(*id)) {
                                 store.retry_sync(account);
                             }
                         },
@@ -262,8 +279,8 @@ fn choose(
         .child(
             scroll().flex_shrink(1.0).max_h(px(520.0)).child(
                 ui::dialog_body()
-                    .gap_4()
-                    .child(ui::note(tr(reason.unwrap_or("network.check.intro"))))
+                    .gap_6()
+                    .child(reason.map(|reason| ui::note(tr(reason))))
                     .child((!known.is_empty()).then(|| {
                         view()
                             .gap_1()
@@ -289,53 +306,68 @@ fn choose(
                                     .collect::<Vec<_>>(),
                             )
                     }))
-                    .child(ui::caption(tr("network.check.other")))
                     .child(
-                        ui::menu(trigger, false).children(
-                            PROTOCOLS
-                                .into_iter()
-                                .map(|(option, key)| {
-                                    ui::check_menu_item(
-                                        tr(key),
-                                        move || protocol.get() == option,
-                                        move || {
-                                            let (usual_port, security) = usual(option);
-                                            batch(|| {
-                                                protocol.set(option);
-                                                port.set(usual_port.to_string());
-                                                upgrades.set(security == Security::StartTls);
-                                            });
-                                        },
+                        view()
+                            .gap_2()
+                            .child(ui::form_section(
+                                tr("network.check.other"),
+                                ui::form()
+                                    .row(
+                                        ui::setting(tr("network.check.kind")).field(
+                                            ui::menu(trigger, false).children(
+                                                PROTOCOLS
+                                                    .into_iter()
+                                                    .map(|(option, key)| {
+                                                        ui::check_menu_item(
+                                                            tr(key),
+                                                            move || protocol.get() == option,
+                                                            move || {
+                                                                let (usual_port, security) =
+                                                                    usual(option);
+                                                                batch(|| {
+                                                                    protocol.set(option);
+                                                                    port.set(
+                                                                        usual_port.to_string(),
+                                                                    );
+                                                                    upgrades.set(
+                                                                        security
+                                                                            == Security::StartTls,
+                                                                    );
+                                                                });
+                                                            },
+                                                        )
+                                                    })
+                                                    .collect::<Vec<_>>(),
+                                            ),
+                                        ),
                                     )
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
-                    )
-                    .child(ui::field_row(
-                        ui::text_field("network.check.host", host)
-                            .code()
-                            .on_edit(move || error.set(None))
-                            .on_submit(submit.clone()),
-                        ui::text_field("network.check.port", port)
-                            .on_edit(move || error.set(None))
-                            .on_submit(submit.clone()),
-                    ))
-                    .child(when(
-                        move || protocol.get() != ServerProtocol::Https,
-                        move || {
-                            ui::switch_row(
-                                "network.check.starttls",
-                                Some("network.check.starttls_hint"),
-                                move || upgrades.get(),
-                                move |on| upgrades.set(on),
-                            )
-                        },
-                    ))
-                    .child(dynamic(move || {
-                        error
-                            .get()
-                            .map(|key| ui::inline_error(tr(key)).into_element())
-                    })),
+                                    .row(ui::field_row(
+                                        ui::text_field("network.check.host", host)
+                                            .code()
+                                            .on_edit(move || error.set(None))
+                                            .on_submit(submit.clone()),
+                                        ui::text_field("network.check.port", port)
+                                            .on_edit(move || error.set(None))
+                                            .on_submit(submit.clone()),
+                                    ))
+                                    .row_when(
+                                        move || protocol.get() != ServerProtocol::Https,
+                                        move || {
+                                            ui::switch_row(
+                                                "network.check.starttls",
+                                                Some("network.check.starttls_hint"),
+                                                move || upgrades.get(),
+                                                move |on| upgrades.set(on),
+                                            )
+                                        },
+                                    ),
+                            ))
+                            .child(dynamic(move || {
+                                error
+                                    .get()
+                                    .map(|key| ui::inline_error(tr(key)).into_element())
+                            })),
+                    ),
             ),
         )
         .child(dialog_actions(
@@ -442,7 +474,7 @@ fn judge(
                         ))
                     }))
                     .child(replaced.then(|| ui::caution(tr("network.check.replaced"))))
-                    .child(ui::certificate_facts(certificate))
+                    .child(ui::form().row(ui::certificate_facts(certificate)))
                     .child(
                         when(
                             move || stands.get().trusted(),
@@ -465,13 +497,15 @@ fn judge(
                                 ))
                                 .child(ui::caution(tr("network.check.risk")))
                                 .child(
-                                    ui::switch_row(
-                                        "network.check.compared",
-                                        Some("network.check.compared_hint"),
-                                        move || compared.get(),
-                                        move |on| compared.set(on),
-                                    )
-                                    .disabled(move || task.busy()),
+                                    ui::form().row(
+                                        ui::switch_row(
+                                            "network.check.compared",
+                                            None,
+                                            move || compared.get(),
+                                            move |on| compared.set(on),
+                                        )
+                                        .disabled(move || task.busy()),
+                                    ),
                                 )
                         }),
                     )
@@ -501,10 +535,8 @@ fn judge(
 
 /// What exactly to trust, and what happens when the server changes it.
 fn scope(task: Task, kind: Signal<PinKind>, key: String) -> impl IntoElement {
-    view()
-        .gap_2()
-        .child(ui::caption(tr("network.check.scope")))
-        .child(
+    ui::form()
+        .row(
             ui::choice(
                 "network.check.scope",
                 vec![
@@ -515,15 +547,10 @@ fn scope(task: Task, kind: Signal<PinKind>, key: String) -> impl IntoElement {
                 move |next| kind.set(next),
             )
             .disabled(move || task.busy())
-            .stacked(),
+            .stacked()
+            .row(),
         )
-        .child(ui::note(move || {
-            SharedString::from(nsh_core::t!(match kind.get() {
-                PinKind::Certificate => "network.check.scope.certificate_hint",
-                PinKind::PublicKey => "network.check.scope.key_hint",
-            }))
-        }))
-        .child(when(
+        .row_when(
             move || kind.get() == PinKind::PublicKey,
             move || {
                 ui::cross_fade(
@@ -533,5 +560,11 @@ fn scope(task: Task, kind: Signal<PinKind>, key: String) -> impl IntoElement {
                         .child(ui::fingerprint(&key)),
                 )
             },
-        ))
+        )
+        .footer(move || {
+            nsh_core::t!(match kind.get() {
+                PinKind::Certificate => "network.check.scope.certificate_hint",
+                PinKind::PublicKey => "network.check.scope.key_hint",
+            })
+        })
 }

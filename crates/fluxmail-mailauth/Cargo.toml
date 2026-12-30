@@ -4,6 +4,7 @@ description = "Mail authentication for FluxMail: DKIM, ARC, Authentication-Resul
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 fluxmail-engine.workspace = true

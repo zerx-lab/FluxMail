@@ -254,6 +254,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     pages::provide_record_dialogs();
     pages::provide_workflows();
     pages::provide_offline();
+    pages::provide_export_dialog();
     let extensions = ensure_extensions();
     let alerts = if let Some(existing) = crate::store::try_use_mail_alerts() {
         existing
@@ -299,6 +300,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         .child(root_provider.then(pages::record_dialog))
         .child(root_provider.then(pages::workflow_dialog))
         .child(root_provider.then(pages::offline_dialog))
+        .child(root_provider.then(pages::export_dialog))
         .child(mobile_root.then(|| {
             when(
                 move || matches!(store.load(), Load::Ready),
@@ -310,6 +312,7 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
             move || ui::notification_layer(store.notifications(), None),
         ))
         .child(ui::macos_dynamic_island_window(alerts))
+        .child(ui::windows_alert_panel_window(alerts))
 }
 
 /// Standalone desktop workbench module (titlebar, activity rail, tab strip,
@@ -1068,6 +1071,7 @@ impl FluxMailNav {
             Some("security") => SettingsSection::Security,
             Some("network") => SettingsSection::Network,
             Some("data") => SettingsSection::Data,
+            Some("cloud") => SettingsSection::Cloud,
             Some(ext) => SettingsSection::Extension(ExtensionId::new(ext)),
         };
         with_active_app(|app| app.nav.open_settings(target))

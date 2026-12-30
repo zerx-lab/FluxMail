@@ -23,9 +23,10 @@ const providers = [
 ];
 
 await mkdir(`${out}providers`, { recursive: true });
-await Promise.all(
-  providers.map((name) => cp(`${assets}providers/${name}.svg`, `${out}providers/${name}.svg`)),
-);
+await Promise.all([
+  cp(`${assets}icon/mark.svg`, `${out}logo.svg`),
+  ...providers.map((name) => cp(`${assets}providers/${name}.svg`, `${out}providers/${name}.svg`)),
+]);
 
 const icon = sharp(`${assets}icon/square.png`);
 await Promise.all([

@@ -4,6 +4,7 @@ description = "End-to-end encryption for FluxMail's mail engine: OpenPGP (PGP/MI
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No `nsh-*` dependency, no OpenSSL or GnuPG: everything is pure Rust, so the
 # crate cross-builds to iOS and Android. OpenPGP is rPGP; S/MIME is the

@@ -94,6 +94,7 @@ pub(in crate::store::list_view_tests) fn response(query: &Query) -> Option<Respo
             html: None,
             replaces: None,
             unsigned: None,
+            schedule: None,
         }))
     })
 }

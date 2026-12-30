@@ -126,15 +126,81 @@ pub enum ArchiveSource {
     LocalOnly,
 }
 
+/// Where an export takes its messages from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ExportSource {
+    /// Every selectable folder of the account, each written apart.
+    Account(AccountId),
+    Mailbox(MailboxId),
+    /// These messages together, of whatever folders and accounts.
+    Messages(Vec<MessageId>),
+}
+
+/// Which messages of its source an export takes. Every given criterion must
+/// hold.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportFilter {
+    /// Dated on or after, seconds since the Unix epoch.
+    pub since: Option<i64>,
+    /// Dated before, seconds since the Unix epoch.
+    pub before: Option<i64>,
+    pub unread: Option<bool>,
+    pub flagged: Option<bool>,
+    /// A message of which it is not known yet is read to find out.
+    pub has_attachments: Option<bool>,
+    /// The sender's name or address contains this, whatever the case.
+    pub from: Option<String>,
+}
+
+/// An export of mail ([`Query::ExportMail`](crate::Query::ExportMail)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportRequest {
+    pub source: ExportSource,
+    #[serde(default)]
+    pub filter: ExportFilter,
+    pub format: ArchiveFormat,
+    /// Take the messages too that are only on the server so far. Each goes
+    /// from the server into the export and is not stored here, except on a
+    /// POP3 account, which stores whatever it downloads. Without meaning for
+    /// [`ExportSource::Messages`].
+    #[serde(default)]
+    pub server: bool,
+    /// The file or directory to write. It names the export while it runs
+    /// ([`Event::ExportProgress`](crate::Event::ExportProgress),
+    /// [`Command::StopExport`](crate::Command::StopExport)).
+    pub path: String,
+}
+
+/// How far a running export is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportProgress {
+    /// The [`ExportRequest::path`] of the export.
+    pub path: String,
+    /// Messages dealt with, those left out included.
+    pub done: u32,
+    pub total: u32,
+}
+
 /// What an export wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportReport {
-    /// Folders written, empty ones too.
+    /// Folders written: empty ones too, unless a filter left them empty. 0
+    /// for an export of single messages.
     pub folders: u32,
     /// Messages written.
     pub messages: u32,
-    /// Messages deleted or moved out of their original folder while the
-    /// export ran.
+    /// Those of the [`messages`](Self::messages) that are not stored here and
+    /// came straight from their server.
+    #[serde(default)]
+    pub from_server: u32,
+    /// Folders whose server did not list all they hold: messages that are
+    /// only there may be missing from the export.
+    #[serde(default)]
+    pub unlisted: u32,
+    /// Messages left out because they were deleted, here or on their server,
+    /// while the export ran.
     pub skipped: u32,
     /// Messages left out because their original was unavailable locally in
     /// offline mode, the server refused it or a move had not reached it.
@@ -219,7 +285,16 @@ impl MailImportSource {
             (!value.trim().is_empty() && !value.chars().any(char::is_control)).then_some(value)
         }
 
-        name.strip_prefix('.')?.split('.').map(decode).collect()
+        // The writer numbers paths that would collide on a case-insensitive
+        // file system. A literal percent sign inside a name is encoded as %25.
+        let mut name = name.strip_prefix('.')?;
+        if let Some((stem, number)) = name.rsplit_once("%~")
+            && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            name = stem;
+        }
+        name.split('.').map(decode).collect()
     }
 }
 
@@ -389,6 +464,32 @@ pub struct BackupExport {
     pub issues: Vec<BackupIssue>,
 }
 
+/// The settings of this device merged with the copy its person's devices
+/// share ([`Query::MergeSettings`](crate::Query::MergeSettings)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsMerge {
+    /// The shared copy as it should be now.
+    pub data: Bytes,
+    /// Whether that differs from the copy that was merged.
+    pub changed: bool,
+    /// Accounts of the shared copy that this device does not have.
+    pub offered: Vec<EmailAddress>,
+    /// Accounts of this device that another device took out of the shared
+    /// copy: they are to be left out from now on.
+    pub withdrawn: Vec<EmailAddress>,
+}
+
+/// What [`Command::ApplySettings`](crate::Command::ApplySettings) left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsApplied {
+    /// How the settings here and the shared copy stand to each other: the
+    /// next merge starts from it. Holds digests, no setting.
+    pub state: Bytes,
+    /// Something is still to be applied or shared, such as a rule whose
+    /// folder has not been synced yet: merge again later.
+    pub unfinished: bool,
+}
+
 /// What a restore did with one account of the backup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -507,9 +608,22 @@ mod tests {
             serde_json::to_string(&[ArchiveFormat::Mbox, ArchiveFormat::Maildir]).unwrap(),
             r#"["mbox","maildir"]"#
         );
+        round_trip(&ExportRequest {
+            source: ExportSource::Messages(vec![MessageId::new(4)]),
+            filter: ExportFilter {
+                since: Some(1),
+                from: Some("ada".to_owned()),
+                ..ExportFilter::default()
+            },
+            format: ArchiveFormat::Mbox,
+            server: false,
+            path: "/tmp/mail.mbox".to_owned(),
+        });
         round_trip(&ExportReport {
             folders: 3,
             messages: 120,
+            from_server: 20,
+            unlisted: 1,
             skipped: 1,
             unreadable: 2,
             bytes: 9_000_000_000,

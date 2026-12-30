@@ -2,7 +2,7 @@
 //! message number and tracked by the server's unique ids. Also how the
 //! storage names a maildrop, and what a change of its address does to that.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +20,11 @@ pub trait PopConnector: Send + Sync {
     /// without stable ids the engine cannot tell which messages it has
     /// already downloaded. A connector that cannot sign in with the kind of
     /// credential given fails the same way.
+    ///
+    /// A refused sign-in whose words leave open that it was not about the
+    /// credentials (too many sign-ins, a busy server) is
+    /// [`RemoteErrorKind::Rejected`](crate::RemoteErrorKind::Rejected) with
+    /// the wait before trying them again.
     fn connect(
         &self,
         server: &Endpoint,
@@ -40,6 +45,13 @@ pub trait PopSession: Send {
     /// from `UIDL` and the size from `LIST`. Messages marked by
     /// [`delete`](Self::delete) in this session are not listed.
     fn list(&mut self) -> Result<Vec<PopEntry>, RemoteError>;
+
+    /// Whether the last [`list`](Self::list) left a message out because the
+    /// server gave no usable unique id for it. A stored id that the listing
+    /// lacks may then still be in the maildrop.
+    fn listing_is_partial(&self) -> bool {
+        false
+    }
 
     /// The header block of each message (`TOP n 0`), blank line included,
     /// in the order of `numbers`. Without [`PopFeatures::top`] the call
@@ -161,16 +173,40 @@ pub(crate) fn maildrop_rename(
 /// Marks a [`History`] among the sync states.
 const HISTORY: &str = "pop3:";
 
-/// The initial snapshot's deferred history and outstanding first-page
-/// downloads. Neither is news. Keep this independent of the download
-/// ledger: a search can load isolated old messages, and retention can
-/// remove every downloaded UIDL from the next snapshot.
+/// What an inbox's sync state keeps about its maildrop: the initial
+/// snapshot's deferred history and outstanding first-page downloads, neither
+/// of which is news, and what has gone wrong with it. Keep this independent
+/// of the download ledger: a search can load isolated old messages, and
+/// retention can remove every downloaded UIDL from the next snapshot.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct History {
     /// The [prefix](maildrop_prefix) of the maildrop it is about.
     pub(crate) maildrop: String,
     pub(crate) deferred: HashSet<String>,
     pub(crate) initial: HashSet<String>,
+    /// The messages whose download ended the connection, by UIDL.
+    #[serde(default)]
+    pub(crate) stalled: HashMap<String, Stall>,
+    /// Since when (Unix seconds) sign-ins have been refused in words that
+    /// may not be about the password, with none taken in between.
+    #[serde(default)]
+    pub(crate) refused_since: Option<i64>,
+    /// When the last of those refusals came.
+    #[serde(default)]
+    pub(crate) refused_at: Option<i64>,
+    /// Whether the last sync ended with the connection, over a message tried
+    /// again: what it was to delete on the server comes before another try.
+    #[serde(default)]
+    pub(crate) unsettled: bool,
+}
+
+/// How the downloads of one message have failed.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Stall {
+    /// How many in a row ended the connection.
+    pub(crate) failures: u32,
+    /// When the last one did (Unix seconds).
+    pub(crate) at: i64,
 }
 
 impl History {

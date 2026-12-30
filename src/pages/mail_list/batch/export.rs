@@ -114,6 +114,6 @@ async fn save(
     if store.transferring() {
         return Err(Message::Label("mail.mbox.busy"));
     }
-    store.export_mail(ExportSource::Messages(ids), source, title.into(), path);
+    store.export_archive(ExportSource::Messages(ids), source, title.into(), path);
     Ok(())
 }

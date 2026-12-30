@@ -5,7 +5,7 @@ use crate::{
     i18n::tr,
     nav::{ComposeRequest, ensure_nav},
     pages::correspondence::{RECENT_CARD, correspondence},
-    store::{Store, use_preferences, use_store},
+    store::{Store, shown_revision, use_preferences, use_store},
     ui::{
         self, ButtonSize, Icon, Variant,
         contacts::{block, field, identity, muted},
@@ -188,8 +188,9 @@ fn content(
         // The mail kept on this device, as the history below lists it;
         // `uses` only ranks the contact.
         let people = vec![addresses.clone()];
+        let mail = shown_revision(move || store.mail_revision());
         let activity = resource(
-            move || Some(store.mail_revision()),
+            move || Some(mail.get()),
             move |_, _| store.correspondence_stats(people.clone()),
         );
         let shown = computed(move || {
@@ -408,7 +409,7 @@ fn write_action(
     })
 }
 
-fn confirm_delete(store: Store, card: Rc<Contact>, name: String, action: &'static str) {
+pub(super) fn confirm_delete(store: Store, card: Rc<Contact>, name: String, action: &'static str) {
     let (title, why) = if card.collected {
         (
             nsh_core::t!("book.forget_title", name = &name),

@@ -18,10 +18,10 @@ use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
     Size,
     platform::{Idiom, Os, TimeZone},
-    prelude::px,
+    prelude::{point, px},
 };
 use nsh_engine::{Clock, EngineConfig};
-use nsh_testing::{DialogAnswer, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless};
 use tempfile::tempdir;
 
 const GONE: Duration = Duration::from_secs(5);
@@ -161,6 +161,21 @@ fn click(app: &mut Headless, target: &str) {
     app.press(target).unwrap();
 }
 
+/// Opens the filter popover, presses `control` in it and closes it.
+fn filter(app: &mut Headless, control: &str) {
+    click(app, "id:attachment-filters");
+    click(app, control);
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(control, GONE).unwrap();
+}
+
+/// Opens a row of the center as the keyboard does: a click selects it and
+/// leaves the keyboard there, and Return opens it.
+fn open(app: &mut Headless, row: &str) {
+    click(app, row);
+    app.press_key("enter").unwrap();
+}
+
 fn picker(app: &mut Headless) {
     click(app, "id:compose-attachment-source");
     click(app, "id:compose-attachment-center");
@@ -270,10 +285,7 @@ fn cross_account_picker_preserves_alias_and_draft_and_queues_only_the_confirmed_
     app.wait_for_gone(PICKER, GONE).unwrap();
     app.wait_for(CHART).unwrap();
     click(&mut app, "role:button[Send later…]");
-    let date = "label:Local date and time";
-    app.wait_for(date).unwrap();
-    app.clear(date).unwrap();
-    app.type_text(date, "2090-01-19 22:17").unwrap();
+    click(&mut app, "id:schedule-next-week");
     click(&mut app, "role:button[Schedule]");
     app.wait_for_gone("role:button[Send later…]", GONE).unwrap();
 
@@ -302,7 +314,7 @@ fn cross_account_picker_preserves_alias_and_draft_and_queues_only_the_confirmed_
     // Scheduling is not acceptance by a server.
     click(&mut app, CENTER);
     app.wait_for("chart.txt").unwrap();
-    click(&mut app, "id:attachment-recent");
+    filter(&mut app, "id:attachment-recent");
     app.wait_for(EMPTY_HISTORY).unwrap();
 }
 
@@ -371,34 +383,180 @@ fn recent_preview_and_offline_retention_survive_restart_and_clear_independently(
         click(&mut app, FIRST);
         click(&mut app, "id:attachment-retain-selected");
         app.wait_for("Kept offline").unwrap();
-        click(&mut app, "id:attachment-recent");
+        filter(&mut app, "id:attachment-recent");
         app.wait_for(EMPTY_HISTORY).unwrap();
-        click(&mut app, "id:attachment-all");
-        click(&mut app, "role:button[Preview chart.txt]");
+        filter(&mut app, "id:attachment-recent");
+        open(&mut app, "role:button[Preview chart.txt]");
         app.wait_for("North chart").unwrap();
         app.press_key("escape").unwrap();
-        click(&mut app, "id:attachment-recent");
+        filter(&mut app, "id:attachment-recent");
         app.wait_for_gone("notes.txt", GONE).unwrap();
         app.wait_for("chart.txt").unwrap();
     }
     let mut app = start(dir.path(), false);
     click(&mut app, CENTER);
     app.wait_for("notes.txt").unwrap();
-    click(&mut app, "id:attachment-recent");
+    filter(&mut app, "id:attachment-recent");
     app.wait_for_gone("notes.txt", GONE).unwrap();
     app.wait_for("Kept offline").unwrap();
     app.on_dialog(|_| DialogAnswer::Press("Clear".to_owned()));
+    click(&mut app, "id:attachment-filters");
     click(&mut app, "id:attachment-clear-history");
     app.wait_for(EMPTY_HISTORY).unwrap();
+    click(&mut app, "id:attachment-recent");
     click(&mut app, "id:attachment-local");
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("id:attachment-local", GONE).unwrap();
     app.wait_for("Kept offline").unwrap();
     app.wait_for("notes.txt").unwrap();
     click(&mut app, FIRST);
     click(&mut app, "id:attachment-release-selected");
     app.wait_for_gone("Kept offline", GONE).unwrap();
     // Unpinning does not remove the original message or its attachments.
-    click(&mut app, "role:button[Preview chart.txt]");
+    open(&mut app, "role:button[Preview chart.txt]");
     app.wait_for("North chart").unwrap();
+}
+
+#[test]
+fn center_rows_select_as_a_file_list_does_and_space_previews() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North chart"), ("notes.txt", "South notes")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    click(&mut app, "role:button[Preview chart.txt]");
+    app.wait_for("1 selected").unwrap();
+    app.hold_keys("shift", true).unwrap();
+    click(&mut app, "role:button[Preview notes.txt]");
+    app.hold_keys("shift", false).unwrap();
+    app.wait_for("2 selected").unwrap();
+    // A plain click leaves the clicked file alone selected.
+    click(&mut app, "role:button[Preview chart.txt]");
+    app.wait_for("1 selected").unwrap();
+    app.press_key("mod+a").unwrap();
+    app.wait_for("2 selected").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("North chart").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for_gone("North chart", GONE).unwrap();
+    // Escape keeps the range's start at the cursor's row.
+    click(&mut app, "role:button[Preview notes.txt]");
+    app.wait_for("1 selected").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("1 selected", GONE).unwrap();
+    app.hold_keys("shift", true).unwrap();
+    click(&mut app, "role:button[Preview chart.txt]");
+    app.hold_keys("shift", false).unwrap();
+    app.wait_for("2 selected").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("2 selected", GONE).unwrap();
+    // The keyboard follows a right click once its menu has closed.
+    app.right_click("role:button[Preview notes.txt]").unwrap();
+    app.wait_for("role:menuitem[Preview]").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:menuitem[Preview]", GONE).unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("South notes").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for_gone("South notes", GONE).unwrap();
+    // A press outside closes the menu and leaves the keyboard where the
+    // press went. A drag in place is the mouse on the search field: `press`
+    // only reaches views that listen to presses.
+    app.press_key("mod+f").unwrap();
+    app.right_click("role:button[Preview notes.txt]").unwrap();
+    app.wait_for("role:menuitem[Preview]").unwrap();
+    app.drag(SEARCH, point(px(0.0), px(0.0)), DragOptions::default())
+        .unwrap();
+    app.wait_for_gone("role:menuitem[Preview]", GONE).unwrap();
+    for key in ["c", "h", "a", "r", "t"] {
+        app.press_key(key).unwrap();
+    }
+    app.wait_for_gone("role:button[Preview notes.txt]", GONE)
+        .unwrap();
+    app.wait_for("role:button[Preview chart.txt]").unwrap();
+}
+
+/// Draws a band from the middle of `from` to the height of `to`, checks that
+/// nothing is selected before it is let go, and lets it go.
+fn band(app: &mut Headless, from: &str, to: &str, not_yet: &str) {
+    app.wait_for(from).unwrap();
+    let start = app.screen().layout(from).unwrap().unwrap().bounds.center();
+    let end = app.screen().layout(to).unwrap().unwrap().bounds.center();
+    app.drag_and_hold(
+        from,
+        point(px(20.0), end.y - start.y),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("id:selection-box").unwrap();
+    assert!(!app.shows(not_yet));
+    app.drop_held().unwrap();
+    app.wait_for_gone("id:selection-box", GONE).unwrap();
+}
+
+#[test]
+fn dragging_across_files_selects_them_without_opening_one() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North chart"), ("notes.txt", "South notes")],
+    );
+    seed(
+        dir.path(),
+        "ben@example.org",
+        false,
+        &[("plan.txt", "East plan")],
+    );
+    let (chart, notes, plan) = (
+        "role:button[Preview chart.txt]",
+        "role:button[Preview notes.txt]",
+        "role:button[Preview plan.txt]",
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    band(&mut app, chart, notes, "2 selected");
+    app.wait_for("2 selected").unwrap();
+    assert!(!app.shows("North chart"));
+    // Upwards as well, and Control keeps what was selected.
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("2 selected", GONE).unwrap();
+    band(&mut app, notes, chart, "2 selected");
+    app.wait_for("2 selected").unwrap();
+    app.hold_keys("Control", true).unwrap();
+    band(&mut app, plan, plan, "3 selected");
+    app.hold_keys("Control", false).unwrap();
+    app.wait_for("3 selected").unwrap();
+    // Without it a band starts over, and the keyboard goes on from its start.
+    band(&mut app, chart, chart, "1 selected");
+    app.wait_for("1 selected").unwrap();
+    assert!(!app.shows("North chart"));
+    app.press_key("shift+down").unwrap();
+    app.wait_for("2 selected").unwrap();
+}
+
+#[test]
+fn dragging_in_the_picker_adds_to_what_is_checked() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        true,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), false);
+    app.press_key("Control+n").unwrap();
+    picker(&mut app);
+    click(&mut app, FIRST);
+    app.wait_for("1 selected").unwrap();
+    let notes = "id:attachment-choose >> nth=1";
+    band(&mut app, notes, notes, "2 selected");
+    app.wait_for("2 selected").unwrap();
 }
 
 #[test]
@@ -427,7 +585,7 @@ fn saving_a_filtered_selection_records_only_the_exported_part() {
     );
     app.clear(SEARCH).unwrap();
     app.wait_for("chart.txt").unwrap();
-    click(&mut app, "id:attachment-recent");
+    filter(&mut app, "id:attachment-recent");
     app.wait_for_gone("chart.txt", GONE).unwrap();
     app.wait_for("notes.txt").unwrap();
     click(&mut app, "id:attachment-more");
@@ -435,7 +593,7 @@ fn saving_a_filtered_selection_records_only_the_exported_part() {
 }
 
 #[test]
-fn advanced_filters_validate_before_apply_and_search_cannot_join_sibling_properties() {
+fn advanced_filters_apply_live_validate_and_never_join_sibling_properties() {
     let dir = tempdir().unwrap();
     seed(
         dir.path(),
@@ -450,32 +608,72 @@ fn advanced_filters_validate_before_apply_and_search_cannot_join_sibling_propert
     let mut app = start(dir.path(), false);
     click(&mut app, CENTER);
     app.wait_for("notes.csv").unwrap();
-    click(&mut app, "id:attachment-filters");
-    app.wait_for("label:Start date").unwrap();
-    app.type_text("label:Start date", "2023-11-14").unwrap();
-    app.type_text("label:End date", "2023-11-13").unwrap();
-    app.wait_for("End date is earlier than start date.")
-        .unwrap();
-    click(&mut app, "id:attachment-filter-cancel");
-    app.wait_for_gone("label:Start date", GONE).unwrap();
-    app.wait_for("notes.csv").unwrap();
+    // The popover's fields apply as they are typed in.
+    let extension_error = "Enter a file extension like pdf or tar.gz.";
     click(&mut app, "id:attachment-filters");
     app.wait_for("label:Extension").unwrap();
-    for (field, value) in [
-        ("label:Extension", "txt"),
-        ("label:File size", ">5B"),
-        ("label:From", "Grace"),
-        ("label:To or Cc", "ops@example.org"),
-        ("label:Start date", "2023-11-14"),
-        ("label:End date", "2023-11-14"),
-    ] {
-        app.type_text(field, value).unwrap();
-    }
-    click(&mut app, "id:attachment-filter-apply");
+    assert!(!app.screen().matches("id:attachment-filter-apply").unwrap());
+    app.type_text("label:Extension", "txt").unwrap();
     app.wait_for_gone("notes.csv", GONE).unwrap();
+    app.type_text("label:From", "nobody").unwrap();
+    app.wait_for("No matching attachments").unwrap();
+    app.clear("label:From").unwrap();
+    app.type_text("label:From", "Grace").unwrap();
+    app.wait_for("chart.txt").unwrap();
+    app.type_text("label:Extension", "/").unwrap();
+    app.wait_for(extension_error).unwrap();
+    assert_eq!(
+        app.screen().input_text(SEARCH).unwrap(),
+        Some("type:txt from:Grace")
+    );
+    assert!(app.shows("chart.txt"));
+    assert!(!app.shows("notes.csv"));
+    // The invalid field holds nothing else back, and Return leaves it in
+    // sight to be fixed.
+    click(&mut app, "role:button[File size: Any size]");
+    click(&mut app, "role:menuitemradio[Larger than 1 MB]");
+    app.wait_for("No matching attachments").unwrap();
+    assert_eq!(
+        app.screen().input_text(SEARCH).unwrap(),
+        Some("type:txt size:>1MB from:Grace")
+    );
+    assert!(app.shows(extension_error));
+    app.type_text("label:Extension", "\n").unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    assert!(app.screen().matches("label:Extension").unwrap());
+    click(&mut app, "id:attachment-filter-reset");
+    app.wait_for("notes.csv").unwrap();
+    app.wait_for_gone(extension_error, GONE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Extension", GONE).unwrap();
+
+    // Escape in a field closes the popover and keeps what applied.
+    click(&mut app, "id:attachment-filters");
+    app.wait_for("label:Extension").unwrap();
+    app.type_text("label:Extension", "txt").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Extension", GONE).unwrap();
+    app.wait_for_gone("notes.csv", GONE).unwrap();
+    assert_eq!(app.screen().input_text(SEARCH).unwrap(), Some("type:txt"));
+
+    // A size the menu does not offer reads as the search writes it.
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "type:txt size:>5B").unwrap();
     app.wait_for_gone("chart.txt", GONE).unwrap();
     app.wait_for("notes.txt").unwrap();
+    click(&mut app, "id:attachment-filters");
+    app.wait_for("role:button[File size: >5B]").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Extension", GONE).unwrap();
+
+    // Escape in the search clears it.
+    let date_error = "End date is earlier than start date.";
     app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "after:2023-11-14 before:2023-11-13")
+        .unwrap();
+    app.wait_for(date_error).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(date_error, GONE).unwrap();
     app.wait_for("chart.txt").unwrap();
     app.type_text(SEARCH, "chart type:txt size:>5B is:local")
         .unwrap();

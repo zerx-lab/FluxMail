@@ -271,6 +271,7 @@ impl Rig {
             Box::new(Keychain::memory()),
             // Known providers are found without the network.
             true,
+            None,
         );
         services.pop3 = Box::new(Maildrop);
         services.submitter = Box::new(relay.clone());
@@ -904,6 +905,8 @@ fn an_attachment_is_shown_or_saved_only_inside_the_files_directory() {
             rig.files.path().canonicalize().unwrap()
         );
         assert!(fs::read(saved).unwrap().starts_with(b"%PDF"));
+        #[cfg(target_os = "macos")]
+        assert!(xattr::get(saved, "com.apple.quarantine").unwrap().is_some());
         // The same file again is fine; another one is not replaced.
         session.call("get_attachment", pdf.clone()).await.unwrap();
         fs::write(saved, "mine").unwrap();

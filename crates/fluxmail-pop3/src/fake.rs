@@ -27,6 +27,8 @@ pub(crate) enum Step {
     Expect(String),
     /// Tells a thread of the test that the script got this far.
     Notify(Sender<()>),
+    /// Does nothing for a while: a server taking its time over an answer.
+    Pause(Duration),
     /// Starts TLS on the connection (after answering `STLS`).
     Upgrade,
     /// Reads what the client sends until it hangs up.
@@ -169,6 +171,14 @@ impl Write for Wire {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the scripted server is a thread of its own; waiting is the point"
+)]
+fn pause(duration: Duration) {
+    std::thread::sleep(duration);
+}
+
 fn serve(
     listener: &TcpListener,
     transport: &Transport,
@@ -208,6 +218,7 @@ fn serve(
                 received.push(line.to_owned());
             }
             Step::Notify(sender) => sender.send(()).map_err(|e| e.to_string())?,
+            Step::Pause(wait) => pause(wait),
             Step::Upgrade => {
                 let Transport::StartTls(config) = transport else {
                     return Err("Upgrade needs a StartTls transport".to_owned());

@@ -49,7 +49,7 @@ IMAP、POP3、JMAP、Gmail REST 与 Microsoft Graph,经 SMTP 或原生接口发�
 <td width="50%" valign="top">
 
 ### 一次登录
-输入地址即可自动发现服务器。Google、Microsoft、Yahoo 支持 OAuth,Microsoft 还支持设备码登录。凭据保存在系统钥匙串中。
+输入地址即可自动发现服务器。Google、Microsoft、Yahoo 支持 OAuth,Microsoft 还支持设备码登录。凭据保存在系统钥匙串中；开启配置同步后，Gmail 和 Outlook 的登录授权由 FluxMail 服务器加密保管，供你的其他设备使用。
 
 </td>
 </tr>
@@ -57,7 +57,7 @@ IMAP、POP3、JMAP、Gmail REST 与 Microsoft Graph,经 SMTP 或原生接口发�
 <td valign="top">
 
 ### 默认保护隐私
-屏蔽脚本与跟踪像素，远程图片按需加载。校验 DKIM、SPF、DMARC、ARC 与 BIMI。一键退订仅在签名验证通过后提供。
+屏蔽脚本与跟踪像素，远程图片按需加载。校验 DKIM、SPF、DMARC、ARC 与 BIMI。一键退订仅在签名验证通过后提供。官方构建可能每天发送一次匿名使用统计(随机编号、系统、架构、版本),可在设置中关闭。登录 FluxMail 账号后可自选同步邮箱配置：不含密码与邮件，云端加密保存，管理员可以查看。
 
 </td>
 <td valign="top">
@@ -78,15 +78,17 @@ OpenPGP(PGP/MIME、Autocrypt、WKS)与 S/MIME,支持 LDAP 证书查询，全部�
 
 ### 收件箱井然有序
 会话视图、全文搜索、保存的搜索，以及会向你学习的本地垃圾邮件过滤。可置顶、暂放或静音邮件，筛选新发件人，按分类、发件人或域名分组，并决定谁的来信可以提醒你。
-附件中心可按文件名、联系人和主题查找附件。已建立索引的附件离线也能查找；信息不全时可刷新重试。展开同一封邮件中的其他文件，连续预览、回到原信，或在桌面批量保存。需要确认的附件较多或较大时，会分批询问。
+附件中心可按文件名、联系人和主题查找附件。已建立索引的附件离线也能查找；信息不全时可刷新重试，或点“获取附件信息”下载尚未下载的邮件，一次补全附件列表。“检查更早的邮件”会查找仍只在服务器上的邮件，附件加入同一个列表，只记录名称和大小；可随时停止，下次继续时不重复检查，预览、打开或保存时才获取那封邮件；POP3 账户不支持。展开同一封邮件中的其他文件，连续预览、回到原信，或在桌面批量保存。桌面端按住鼠标拖过文件即可拖选，按住 Ctrl 或 Cmd 拖动可追加选择。需要确认的附件较多或较大时，会分批询问。
 
 可用筛选面板，也可组合输入 `合同 type:pdf size:>10MB from:张三 to:李四 after:2026-01-01 is:local`。最近使用显示本机最近用过的 50 个附件。清除记录不会删除邮件或文件。
 
 **每月找同一家供应商的发票**，可输入 `发票 from:供应商 type:pdf`，选「近 30 天」，再用书签按钮打开「常用筛选」并命名保存。写信时从附件中心选择同一来源，也能直接应用，日期随当天滚动。当前账户与「全部账户」分别最多保存 20 组，关键词和地址只存在本机。保存筛选不会保存勾选或下载附件。
 
+收到的附件、附件中心里的文件和写信时尚未发出的附件都能预览：PDF、OFD，Office(含旧版 `.doc`、`.xls`、`.ppt`)、OpenDocument、RTF，图片(含 TIFF、Photoshop)，音频、视频，邮件(`.eml`、`.msg`)、日历、联系人，文本与代码，以及 ZIP、7z、RAR、TAR 压缩包。旧版 Office、演示文稿和 RTF 只显示文字，不还原版式。
+
 写信时从回形针菜单进入附件中心，可以复用历史附件。也可在附件中心勾选文件，用所选附件新建空白邮件，不带入原信的收件人、主题和正文，不会自动发送。跨账户添加时请核对来源和发件身份。邮件大小以发件服务器的限制为准，包含编码开销；限制未知时，大邮件会先提示再由你决定是否继续。
 
-已缓存的文件可能被自动清理。选择「保留在本地」可避免自动清理，取消保留后文件重新由缓存管理。中途取消会停止后续下载。保留的文件仍属于原信，删除或替换原信、移除账户，或邮件服务器重建文件夹，都可能移除文件。如需独立备份，请另存。
+已缓存的文件可能被自动清理。选择「保留在本地」可避免自动清理，取消保留后文件重新由缓存管理。中途停止不再下载其余文件。保留的文件仍属于原信，删除或替换原信、移除账户，或邮件服务器重建文件夹，都可能移除文件。如需独立备份，请另存。
 
 </td>
 </tr>
@@ -100,7 +102,7 @@ CardDAV、JMAP Contacts、Google People 与 Outlook 联系人，双向同步。
 <td valign="top">
 
 ### 数据随身带走
-按所选邮件、文件夹或账户范围导出邮件，也可导入 mbox、EML 或 Maildir。设置备份包含设置、规则与联系人，私钥仅在你选择时加入并用口令保护。密码和令牌不会写入备份。
+将所选邮件、文件夹或账户导出为 mbox 或 Maildir，可按日期、发件人、状态和附件筛选，并包含仅在服务器上的邮件；也可导入 mbox、eml 或 Maildir。备份包含设置、规则与联系人；私钥只在你选择时加入，并用口令保护。绝不包含密码或令牌。
 
 </td>
 </tr>
@@ -204,11 +206,21 @@ cargo run          # 直接从 Rust 根启动原生桌面窗口
 nsh run            # 经 NSH 运行同一应用;可加 --target ios | android | macos | linux | windows
 ```
 
-打包发布版:
+为当前系统构建安装包，需要 [Task](https://taskfile.dev) 与 [Bun](https://bun.sh):
 
 ```sh
-nsh package --target macos    # 或 ios、android、linux、windows
+task package                  # 发布配置，完整优化，产物在 .nsh/out
+task package -- --fast        # 关闭 fat LTO，编译快得多，供本地试用
 ```
+
+| 系统 | 安装包 | 另需 |
+|---|---|---|
+| macOS | `.dmg`，内含已签名的应用 | 签名证书(可用 `FLUXMAIL_SIGN` 指定)；没有证书时使用 ad hoc 签名，只能在本机打开 |
+| Windows | `FluxMail-setup.exe`，按用户安装，无需管理员权限 | [Inno Setup 6](https://jrsoftware.org/isinfo.php):`winget install JRSoftware.InnoSetup` |
+| Debian、Ubuntu / Fedora、openSUSE | `.deb` / `.rpm` | |
+| Arch | `.pkg.tar.zst` | `base-devel` |
+
+没有 Task 时运行 `bun scripts/package.ts`。移动端用 `nsh package --target ios` 或 `android` 打包。
 
 应用自始至终由 Rust 与原生代码构成:`cargo run`、`nsh run` 与 `nsh package` 挂载根组件时不启动 JavaScript VM。
 
@@ -273,6 +285,8 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 
 缺少某项只会禁用该服务商的登录。
 
+FluxMail 账号、配置同步与匿名统计需要 FluxMail 服务。调试构建默认连接 `https://cloud.fluxmail.cn`，且不向它上报统计；构建时设 `FLUXMAIL_CLOUD_URL=http://127.0.0.1:8090` 则改连本机服务。发布构建只在打包时设置了 `FLUXMAIL_CLOUD_URL` 才包含这些功能，例如 `FLUXMAIL_CLOUD_URL=https://… task package`，发布流程从同名的仓库变量读取。Google 与 Microsoft 账户都经该服务登录，有没有 FluxMail 账号都一样，用的是服务自己的网页应用注册；上面的注册信息用于其他服务商，以及服务不可用时的 Google 与 Microsoft 登录。
+
 <details>
 <summary><b>注册信息来源</b></summary>
 <br>
@@ -302,7 +316,7 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 <summary><b>服务商设置</b></summary>
 <br>
 
-- **Google**:在 OAuth 客户端所属的 Cloud 项目中启用 [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com),如需通讯录再启用 [People API](https://console.cloud.google.com/apis/library/people.googleapis.com)。使用邮箱的主地址登录。
+- **Google**:在 OAuth 客户端所属的 Cloud 项目中启用 [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com),如需通讯录再启用 [People API](https://console.cloud.google.com/apis/library/people.googleapis.com)。使用邮箱的主地址登录。没有注册信息时，可在 Google 表单中改用[应用专用密码](https://myaccount.google.com/apppasswords),邮件经 IMAP 和 SMTP 收发。
 - **Microsoft**:授予委托权限 `Contacts.ReadWrite`,共享邮箱另需 `Contacts.ReadWrite.Shared`。
 - 在申请通讯录权限之前登录的账户，邮件不受影响;重新登录即可启用通讯录。
 
@@ -413,3 +427,7 @@ cargo fmt
 > ```
 
 贡献者提交改动前，请先阅读 [`AGENTS.md`](AGENTS.md) 了解约定、lint 规则与测试布局。
+
+## 开源协议
+
+FluxMail 采用 [GNU Affero 通用公共许可证 v3.0](LICENSE)（`AGPL-3.0-only`）。分发修改版，或通过网络向他人提供修改版服务时，必须以相同协议向其提供源代码。

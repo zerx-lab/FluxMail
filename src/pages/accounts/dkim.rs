@@ -100,9 +100,17 @@ pub(super) fn dkim_dialog(
     };
     let chooser = dynamic(move || {
         identities.read(|load| match load {
-            IdentityLoad::Ready(items) if items.len() > 1 => {
-                Some(identity_menu(items.clone(), selected, choose).into_element())
-            }
+            IdentityLoad::Ready(items) if items.len() > 1 => Some(
+                ui::form()
+                    .row(
+                        ui::setting(tr("accounts.dkim.identity_label")).field(identity_menu(
+                            items.clone(),
+                            selected,
+                            choose,
+                        )),
+                    )
+                    .into_element(),
+            ),
             IdentityLoad::Ready(_) => None,
             IdentityLoad::Failed(message) => {
                 let message = message.clone();
@@ -139,7 +147,7 @@ pub(super) fn dkim_dialog(
     );
     tool_dialog(
         tr("accounts.dkim.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         dismiss,
         body,
         footer,
@@ -159,9 +167,11 @@ fn identity_menu(
                 .unwrap_or_default()
         })
     };
-    let trigger = ui::menu_button(ui::ButtonSize::Md, address, move || {
-        nsh_core::t!("accounts.dkim.identity", address = address())
-    });
+    let trigger = ui::dropdown_field_trigger(
+        move || SharedString::from(address()),
+        move || nsh_core::t!("accounts.dkim.identity", address = address()),
+        || true,
+    );
     ui::menu(trigger, false).children(items.into_iter().map(move |identity| {
         let id = identity.id;
         let address = identity.address.to_string();
@@ -282,6 +292,7 @@ fn published(
             view()
                 .flex_row()
                 .flex_wrap()
+                .justify_end()
                 .gap_2()
                 .child(
                     ui::icon_label_button(
@@ -414,67 +425,78 @@ fn key_form(
         .gap_4()
         .child(replaces.then(|| ui::note(tr("accounts.dkim.replace_hint"))))
         .child(
-            ui::text_field("accounts.dkim.domain", domain)
-                .code()
-                .disabled(disabled)
-                .on_edit(edited),
-        )
-        .child(
-            view()
-                .gap_2()
-                .child(
-                    ui::text_field("accounts.dkim.selector", selector)
+            ui::form()
+                .row(
+                    ui::text_field("accounts.dkim.domain", domain)
                         .code()
+                        .inline()
                         .disabled(disabled)
                         .on_edit(edited),
                 )
-                .child(ui::note(tr("accounts.dkim.selector_hint"))),
-        )
-        .child(ui::section(
-            tr("accounts.dkim.key"),
-            ui::choice(
-                "accounts.dkim.key",
-                vec![
-                    ui::option(KeyChoice::Rsa, "accounts.dkim.rsa"),
-                    ui::option(KeyChoice::Ed25519, "accounts.dkim.ed25519"),
-                    ui::option(KeyChoice::Import, "accounts.dkim.import"),
-                ],
-                move || choice.get(),
-                move |picked| {
-                    batch(|| {
-                        // A pasted key is not kept once another way is chosen.
-                        if picked != KeyChoice::Import {
-                            private_key.set(String::new());
-                        }
-                        choice.set(picked);
-                        form.edited();
-                    });
-                },
-            )
-            .stacked()
-            .disabled(disabled),
-        ))
-        .child(when(
-            move || choice.get() == KeyChoice::Import,
-            move || {
-                ui::cross_fade(
-                    view()
-                        .gap_2()
-                        .child(
-                            ui::text_field("accounts.dkim.private_key", private_key)
-                                .code()
-                                .multiline()
-                                .disabled(disabled)
-                                .on_edit(edited),
-                        )
-                        .child(ui::note(tr("accounts.dkim.private_key_hint"))),
+                .row(
+                    ui::text_field("accounts.dkim.selector", selector)
+                        .code()
+                        .inline()
+                        .disabled(disabled)
+                        .on_edit(edited),
                 )
-            },
-        ))
+                .footer(tr("accounts.dkim.selector_hint")),
+        )
+        .child(
+            ui::form()
+                .row(
+                    ui::choice(
+                        "accounts.dkim.key",
+                        vec![
+                            ui::option(KeyChoice::Rsa, "accounts.dkim.rsa"),
+                            ui::option(KeyChoice::Ed25519, "accounts.dkim.ed25519"),
+                            ui::option(KeyChoice::Import, "accounts.dkim.import"),
+                        ],
+                        move || choice.get(),
+                        move |picked| {
+                            batch(|| {
+                                // A pasted key is not kept once another way is chosen.
+                                if picked != KeyChoice::Import {
+                                    private_key.set(String::new());
+                                }
+                                choice.set(picked);
+                                form.edited();
+                            });
+                        },
+                    )
+                    .stacked()
+                    .disabled(disabled)
+                    .row()
+                    .hint(tr("accounts.dkim.key_hint")),
+                )
+                .row_when(
+                    move || choice.get() == KeyChoice::Import,
+                    move || {
+                        ui::cross_fade(
+                            view()
+                                .gap_2()
+                                .child(
+                                    ui::text_field("accounts.dkim.private_key", private_key)
+                                        .code()
+                                        .multiline()
+                                        .disabled(disabled)
+                                        .on_edit(edited),
+                                )
+                                .child(ui::note(tr("accounts.dkim.private_key_hint"))),
+                        )
+                    },
+                ),
+        )
         .child(
             view()
                 .flex_row()
+                .justify_end()
                 .gap_2()
+                .child(replaces.then(|| {
+                    ui::button(Variant::Outline, tr("common.cancel"))
+                        .disabled(disabled)
+                        .on_press(back)
+                }))
                 .child(
                     ui::button(
                         Variant::Primary,
@@ -487,12 +509,7 @@ fn key_form(
                     .busy(disabled)
                     .disabled(disabled)
                     .on_press(save),
-                )
-                .child(replaces.then(|| {
-                    ui::button(Variant::Ghost, tr("common.cancel"))
-                        .disabled(disabled)
-                        .on_press(back)
-                })),
+                ),
         )
 }
 

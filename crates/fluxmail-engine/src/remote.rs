@@ -612,8 +612,10 @@ pub struct RemoteMailbox {
     pub role: Option<MailboxRole>,
     /// `false` for `\Noselect` / `\NonExistent` folders that only hold others.
     pub selectable: bool,
-    /// Whether the account subscribes to it.
-    pub subscribed: bool,
+    /// Whether the account subscribes to it; `None` when the server did not
+    /// tell (it refused `LSUB`): what is stored of a known mailbox stands
+    /// then, and a new one counts as subscribed.
+    pub subscribed: Option<bool>,
     /// Its status, when the listing carried it (LIST-STATUS).
     pub status: Option<MailboxStatus>,
     /// It lies in the namespace of another user's or a shared mailboxes
@@ -1073,6 +1075,10 @@ pub struct RemoteError {
     /// refusal carried, when it gave one; `None` for a protocol that has
     /// none and for a refusal without one.
     pub status: Option<String>,
+    /// Whether an [`Unreachable`](RemoteErrorKind::Unreachable) error is the
+    /// server's own answer, that it failed (HTTP 5xx): the connection works,
+    /// and the failure can be of the one thing asked for.
+    pub answered: bool,
 }
 
 impl RemoteError {
@@ -1082,6 +1088,24 @@ impl RemoteError {
             message: message.into(),
             retry_after: None,
             status: None,
+            answered: false,
+        }
+    }
+
+    /// The same error, as one the server answered with.
+    #[must_use]
+    pub const fn as_answer(mut self) -> Self {
+        self.answered = true;
+        self
+    }
+
+    /// Whether only what was asked for has to wait, and the rest can go on:
+    /// the server put it off, or failed at it without asking for a pause.
+    pub fn is_put_off(&self) -> bool {
+        match self.kind {
+            RemoteErrorKind::Deferred => true,
+            RemoteErrorKind::Unreachable => self.answered && self.retry_after.is_none(),
+            _ => false,
         }
     }
 

@@ -11,7 +11,7 @@ use crate::i18n::tr;
 use crate::mail_security::format_file_size;
 use crate::store::AttachmentBatch;
 use crate::ui::button::column_button;
-use crate::ui::tokens::control_height;
+use crate::ui::tokens::{DISABLED_OPACITY, control_height};
 use crate::ui::tooltip::tip;
 use crate::ui::{
     ButtonSize, GUTTER, Icon, IconSize, Variant, cross_fade, icon, menu_item, menu_trigger,
@@ -93,12 +93,18 @@ fn titles() -> View {
         .child(title("attachments.subject").w(percentage(0.34)))
 }
 
-fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View {
+/// `select_all` is the checkbox beside the bar.
+fn selection_bar(
+    status: Status,
+    act: impl Fn(Action) + Copy + 'static,
+    select_all: ElementRef,
+) -> View {
     let Status {
         selected,
         controls,
         busy,
         unready,
+        holding,
         ..
     } = status;
     let (id, key) = if controls.picker {
@@ -106,6 +112,20 @@ fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View 
     } else {
         ("attachment-send-selected", "attachment_list.compose")
     };
+    // On desktop the button that keeps files offline is pressed beside its own
+    // progress: a disabled control would lose the focus, so it stays enabled,
+    // looks disabled and ignores the press.
+    let desktop = is_desktop();
+    let inert = move || desktop && busy.get();
+    // Keep turns into Release once the files are kept: the focus goes along.
+    let retain = element_ref();
+    let held = stored(false);
+    retain.on_focus_in(move || {
+        held.replace(true);
+    });
+    retain.on_focus_out(move || {
+        held.replace(false);
+    });
     view()
         .flex_row()
         .flex_wrap()
@@ -126,18 +146,27 @@ fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View 
                 .disabled(move || selected.get() == 0 || busy.get())
                 .on_press(move || act(Action::SendSelected)),
         )
-        .child((!controls.picker).then(|| {
+        .child((!controls.picker).then(move || {
             dynamic(move || {
                 let release = controls.retained.get();
+                if held.get() {
+                    after_answer(move || retain.focus());
+                }
                 let (id, key) = if release {
                     ("attachment-release-selected", "attachment_list.release")
                 } else {
                     ("attachment-retain-selected", "attachment_list.retain")
                 };
                 sized_button(Variant::Outline, ButtonSize::Sm, tr(key))
+                    .element_ref(&retain)
                     .test_id(id)
-                    .disabled(move || selected.get() == 0 || busy.get())
+                    .disabled(move || selected.get() == 0 || (!desktop && busy.get()))
+                    .busy(inert)
+                    .opacity(move || if inert() { DISABLED_OPACITY } else { 1.0 })
                     .on_press(move || {
+                        if untracked(inert) {
+                            return;
+                        }
                         act(if release {
                             Action::ReleaseSelected
                         } else {
@@ -202,7 +231,7 @@ fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View 
             )
             .test_id("attachment-save-selected")
             // A disabled control would lose focus if the folder dialog is cancelled.
-            .disabled(unready)
+            .disabled(move || unready.get() || holding.get())
             .on_press(move || act(Action::SaveSelected))
         }))
         .child(is_desktop().then(|| {
@@ -212,7 +241,12 @@ fn selection_bar(status: Status, act: impl Fn(Action) + Copy + 'static) -> View 
                 tr("attachments.clear_selection"),
             )
             .test_id("attachment-clear-selection")
-            .on_press(move || act(Action::ClearSelection))
+            .disabled(move || selected.get() == 0)
+            .on_press(move || {
+                act(Action::ClearSelection);
+                // The button goes quiet; the keyboard stays with the choosing.
+                select_all.focus();
+            })
         }))
 }
 
@@ -288,7 +322,6 @@ pub(crate) fn columns(
         .flex_shrink_0()
         .items_center()
         .px(GUTTER)
-        .bg(move || theme().foreground.opacity(0.035))
         .border_b_1()
         .border_color(move || theme().border);
     let select = move || {
@@ -314,7 +347,7 @@ pub(crate) fn columns(
                             .flex_row()
                             .items_center()
                             .child(select())
-                            .child(selection_bar(status, act).flex_1())
+                            .child(selection_bar(status, act, element_ref()).flex_1())
                     },
                 )
                 .otherwise(move || title("attachments.filename")),
@@ -376,7 +409,7 @@ pub(crate) fn columns(
                     }
                     let content = match head {
                         Head::Titles => titles(),
-                        Head::Selection => selection_bar(status, act),
+                        Head::Selection => selection_bar(status, act, select_all),
                         Head::Saving => batch_bar(batch, cancel, act),
                     };
                     cross_fade(content).flex_1().min_w(px(0.0))

@@ -377,6 +377,88 @@ fn attachment_catalog_upgrade_queues_only_visible_candidates_including_old_imap_
 }
 
 #[test]
+fn archive_releases_and_record_previews_at_overlapping_versions_keep_their_data() {
+    let version = |step| MIGRATIONS.iter().position(|sql| *sql == step).unwrap() + 1;
+    let release = version(ATTACHMENT_ARCHIVE_FILES_STEP);
+    let last_preview = version(CALENDAR_SOURCE_LINKS_STEP) - 2;
+    for (preview, count) in [
+        (false, release),
+        (true, release - 1),
+        (true, release),
+        (true, last_preview),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.sqlite");
+        let steps: Vec<_> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|&sql| {
+                !preview || !matches!(sql, ATTACHMENT_ARCHIVE_STEP | ATTACHMENT_ARCHIVE_FILES_STEP)
+            })
+            .take(count)
+            .collect();
+        let mut db = Connection::open(&path).unwrap();
+        prepare(&mut db, &steps, None).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+               INSERT INTO mailboxes (id, account_id, remote, path, role)
+                   VALUES (1, 1, 'Inbox', '["Inbox"]', 'inbox');
+               INSERT INTO messages (id, mailbox_id, uid, subject, recipients, cc,
+                                     date, seen, flagged, answered, draft, size)
+                   VALUES (1, 1, 1, 'Minutes', '[]', '[]', 20, 0, 0, 0, 0, 8);"#,
+        )
+        .unwrap();
+        let (insert, read) = if preview {
+            (
+                r#"INSERT INTO message_records (message_id, record)
+                   VALUES (1, '{"note":"Budget"}');"#,
+                "SELECT json_extract(record, '$.note') FROM message_records WHERE message_id = 1",
+            )
+        } else {
+            (
+                "INSERT INTO attachment_archive (id, account_id, mailbox_id, remote, date, subject,
+                        sender, recipients, context, sender_search, recipients_search, file_count)
+                    VALUES (1, 1, 1, '2', 1, 'Budget', 'null', '[]', '', '', '', 1);
+                 INSERT INTO attachment_archive_files VALUES
+                    (1, 0, '1', 'report.txt', 'text/plain', 3, 0, 'report.txt');",
+                "SELECT subject FROM attachment_archive AS a
+                 JOIN attachment_archive_files AS f ON f.archive_id = a.id WHERE f.name = 'report.txt'",
+            )
+        };
+        db.execute_batch(insert).unwrap();
+        let original = user_version(&db).unwrap();
+        assert_eq!(original, i64::try_from(count).unwrap());
+        prepare(&mut db, MIGRATIONS, Some(&path)).unwrap();
+        assert_eq!(
+            user_version(&db).unwrap(),
+            i64::try_from(MIGRATIONS.len()).unwrap()
+        );
+        for table in [
+            "attachment_archive_files",
+            "message_records",
+            "calendar_source_links",
+        ] {
+            assert!(object_exists(&path, table), "{table}");
+        }
+
+        let backup = backup_path(&path, original);
+        assert_eq!(user_version_of(&backup), original);
+        assert_eq!(object_exists(&backup, "message_records"), preview);
+        assert_eq!(object_exists(&backup, "attachment_archive_files"), !preview);
+        for db in [db, Connection::open(&backup).unwrap()] {
+            let value: String = db.query_row(read, [], |row| row.get(0)).unwrap();
+            assert_eq!(value, "Budget");
+            let subject: String = db
+                .query_row("SELECT subject FROM messages WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(subject, "Minutes");
+        }
+    }
+}
+
+#[test]
 fn attachment_usage_upgrade_preserves_reader_listings_and_backfills_contacts_without_rescan() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");

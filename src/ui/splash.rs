@@ -4,7 +4,7 @@
 //! window's glass, under the app's title bar on the desktops.
 
 use nsh_base::theme;
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 
 use super::{
     appearance::content_surface,
@@ -54,6 +54,47 @@ fn centered(content: impl IntoElement) -> impl IntoElement {
     )
 }
 
+/// The full-color application icon, `size` wide. Its markup is in the
+/// binary: `cargo run` serves no `asset!` files.
+pub(crate) fn app_mark(size: Points) -> impl IntoElement {
+    svg(ImageSrc::svg_markup(include_str!(
+        "../../assets/icon/mark.svg"
+    )))
+    .size(size)
+    .flex_shrink(0.0)
+    .accessibility_elements_hidden(true)
+}
+
+/// The app as its About page shows it: its icon, its `name` and version, a
+/// line `about` them, and `action` at the end.
+pub(crate) fn app_identity(
+    name: impl IntoReactive<SharedString>,
+    about: Option<AnyElement>,
+    action: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_4()
+        .child(app_mark(HERO_TILE))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(160.0))
+                .gap_1()
+                .child(
+                    text(name)
+                        .role(AccessibilityRole::Header)
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().foreground),
+                )
+                .child(about),
+        )
+        .child(action)
+}
+
 /// A greeting: the full-color application icon, a title (a key, the
 /// page's header for screen readers) and a lead sentence (a key) under it.
 /// It rises in when `animate` is enabled for the standalone welcome.
@@ -65,12 +106,7 @@ pub(crate) fn hero(title: &'static str, lead: &'static str, animate: bool) -> im
         })
         .items_center()
         .gap_4()
-        .child(
-            image(asset!("icon/square.png"))
-                .size(HERO_TILE)
-                .rounded(px(HERO_TILE.0 * 0.22))
-                .overflow_hidden(),
-        )
+        .child(app_mark(HERO_TILE))
         .child(
             view()
                 .items_center()

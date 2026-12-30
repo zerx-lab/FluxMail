@@ -62,8 +62,8 @@ impl Cryptography {
     /// certificate validity.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
+            revocations: Arc::new(smime::Cache::new(Arc::clone(&clock))),
             clock,
-            revocations: Arc::default(),
         }
     }
 }
@@ -313,7 +313,15 @@ fn open(
     let outer = match pgp::unprotect::unprotect(&entity, sender, keys, now)? {
         // Inline PGP opened every part that held some: what is left holds
         // nothing more, and a part that no key opens would be asked again.
-        Some(layer) if layer.inline => return Ok(Some(layer.opened)),
+        Some(layer) if layer.inline => {
+            let mut opened = layer.opened;
+            // Only the message itself has headers nothing protected; a
+            // payload's own are kept.
+            if depth == 0 {
+                opened.entity = opened.entity.map(pgp::unprotect::without_message_headers);
+            }
+            return Ok(Some(opened));
+        }
         Some(layer) => layer.opened,
         None => match smime::unprotect(&entity, sender, keys, now, cache)? {
             Some(found) => found,

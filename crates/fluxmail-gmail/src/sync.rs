@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use fluxmail_engine::{
-    BackfillPage, Delta, Lookup, RemoteError, RemoteErrorKind, RemoteItem, parse,
+    ArchivePage, BackfillPage, Delta, Lookup, RemoteError, RemoteErrorKind, RemoteItem, parse,
 };
 use fluxmail_proto::{MessageId, SearchCriteria};
 use serde::{Deserialize, Serialize};
@@ -447,6 +447,7 @@ fn apply_page(
         more: checkpoint.history_page.is_some() || checkpoint.retry.is_some(),
         state: checkpoint.encode()?,
         reset,
+        ..Delta::default()
     })
 }
 
@@ -694,16 +695,16 @@ pub(crate) fn has_message(http: &Http, message_id: &str) -> Result<bool, RemoteE
     Ok(!page.messages.is_empty())
 }
 
-/// A page of the ids of the messages of label `folder` that arrived before
-/// `before` (Unix seconds), with the token of the next one.
+/// A page of the ids of the messages of label `folder` that Gmail finds for
+/// `criteria`, with the token of the next one.
 pub(crate) fn list_ids(
     http: &Http,
     folder: &str,
-    before: i64,
+    criteria: &SearchCriteria,
     page: Option<&str>,
 ) -> Result<(Vec<String>, Option<String>), RemoteError> {
     let listing = Listing::new(Some(folder))
-        .query(&format!("before:{before}"))
+        .query(&search_query(criteria))
         .page_size(PAGE_MAX);
     let page: MessagePage = match page {
         Some(token) => listing.following(http, token, &mut HashSet::new())?,
@@ -752,6 +753,51 @@ pub(crate) fn unread_ids(
         .ids(http)
 }
 
+/// What Gmail takes for messages with files. Links to Drive files count, and
+/// drafts are left out.
+const WITH_FILES: &str = "has:attachment -in:draft";
+
+/// How many messages of label `folder` Gmail says hold files. Its own
+/// estimate can be far off, so the ids are counted, 500 to a page.
+pub(crate) fn count_with_files(http: &Http, folder: &str) -> Result<u32, RemoteError> {
+    let ids = Listing::new(Some(folder)).query(WITH_FILES).ids(http)?;
+    Ok(u32::try_from(ids.len()).unwrap_or(u32::MAX))
+}
+
+pub(crate) fn archive_page(
+    http: &Http,
+    folder: &str,
+    until: Option<i64>,
+    skip: u32,
+    count: u32,
+) -> Result<ArchivePage, RemoteError> {
+    let mut query = WITH_FILES.to_owned();
+    if let Some(until) = until {
+        // The operator leaves out its own second.
+        query.push_str(&format!(" before:{}", until.saturating_add(1)));
+    }
+    let listing = Listing::new(Some(folder))
+        .query(&query)
+        .page_size(skip.saturating_add(count).min(PAGE_MAX));
+    let page: MessagePage = http.get(&listing.path)?;
+    let ids: Vec<String> = page
+        .messages
+        .into_iter()
+        .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+        .map(|entry| entry.id)
+        .collect();
+    let mut messages = Vec::with_capacity(ids.len());
+    for ids in ids.chunks(http.batch_limit().max(1)) {
+        messages.extend(message::archived_files(http, ids)?);
+    }
+    Ok(ArchivePage {
+        // Gmail's date is the time it received the message.
+        oldest: ArchivePage::oldest_of(messages.iter().flatten().map(|found| found.date)),
+        messages,
+        more: page.next_page_token.is_some(),
+    })
+}
+
 fn needle(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
     (!value.is_empty()).then(|| value.to_lowercase())
@@ -784,6 +830,11 @@ fn search_query(criteria: &SearchCriteria) -> String {
     }
     if let Some(before) = criteria.before.filter(|before| *before > 0) {
         terms.push(format!("before:{before}"));
+    }
+    // Gmail also counts links to Drive files, so the opposite term would
+    // leave out messages that hold no file.
+    if criteria.has_attachments == Some(true) {
+        terms.push("has:attachment".to_owned());
     }
     terms.join(" ")
 }
@@ -2216,7 +2267,8 @@ mod tests {
     fn attachment_search_checks_mime_and_keeps_the_classified_result() {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-        let path = "/messages?includeSpamTrash=false&labelIds=INBOX&maxResults=1";
+        let path =
+            "/messages?includeSpamTrash=false&labelIds=INBOX&q=has%3Aattachment&maxResults=1";
         let next = format!("{path}&pageToken=2");
         let inline = concat!(
             "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=x\r\n\r\n",
@@ -2281,6 +2333,33 @@ mod tests {
     }
 
     #[test]
+    fn old_mail_with_files_is_counted_by_id_and_paged_by_date() {
+        let count =
+            "/messages?includeSpamTrash=false&q=has%3Aattachment%20-in%3Adraft&maxResults=500";
+        let more = format!("{count}&pageToken=2");
+        let (http, server) = serve(vec![
+            (
+                "GET",
+                count,
+                200,
+                json!({"messages":[{"id":"a"},{"id":"b"}],"nextPageToken":"2"}),
+            ),
+            ("GET", &more, 200, json!({"messages":[{"id":"c"}]})),
+            (
+                "GET",
+                "/messages?includeSpamTrash=false&q=has%3Aattachment%20-in%3Adraft%20before%3A101&maxResults=3",
+                200,
+                // Both were examined before: nothing is read again.
+                json!({"messages":[{"id":"a"},{"id":"b"}]}),
+            ),
+        ]);
+        assert_eq!(count_with_files(&http, crate::folders::ALL).unwrap(), 3);
+        let page = archive_page(&http, crate::folders::ALL, Some(100), 2, 1).unwrap();
+        assert!(page.messages.is_empty() && !page.more);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn unread_ids_pages_through_the_label_without_fetching_messages() {
         let path = "/messages?includeSpamTrash=false&labelIds=INBOX&labelIds=UNREAD&q=before%3A1700000000&maxResults=500";
         let next = format!("{path}&pageToken=2");
@@ -2312,12 +2391,16 @@ mod tests {
             ),
             ("GET", &next, 200, json!({"messages":[{"id":"c"}]})),
         ]);
-        let (first, token) = list_ids(&http, "TRASH", 1_700_000_000, None).unwrap();
+        let criteria = SearchCriteria {
+            before: Some(1_700_000_000),
+            ..SearchCriteria::default()
+        };
+        let (first, token) = list_ids(&http, "TRASH", &criteria, None).unwrap();
         assert_eq!(
             (first.as_slice(), token.as_deref()),
             (["a", "b"].map(str::to_owned).as_slice(), Some("2"))
         );
-        let (last, token) = list_ids(&http, "TRASH", 1_700_000_000, token.as_deref()).unwrap();
+        let (last, token) = list_ids(&http, "TRASH", &criteria, token.as_deref()).unwrap();
         server.join().unwrap();
         assert_eq!(last, ["c"]);
         assert_eq!(token, None);

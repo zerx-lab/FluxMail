@@ -14,7 +14,7 @@ use std::{
 };
 
 use fluxmail_engine::Engine;
-use fluxmail_host::Keychain;
+use fluxmail_host::{CloudMailboxes, Keychain};
 use fluxmail_proto::{Failure, FailureKind, OutboxState, Query, Response};
 
 use crate::ipc::{
@@ -46,6 +46,18 @@ pub(crate) fn run(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// FluxMail's service, which signs in to Gmail and Outlook. As in the app, a
+/// development build uses the real one unless it is given another.
+fn sign_ins() -> Option<Arc<CloudMailboxes>> {
+    let url = match option_env!("FLUXMAIL_CLOUD_URL") {
+        Some(url) if !url.is_empty() => url,
+        _ if cfg!(debug_assertions) => "https://cloud.fluxmail.cn",
+        _ => return None,
+    };
+    // This program has no FluxMail account, and shares no mailbox.
+    Some(Arc::new(CloudMailboxes::new(url, || Ok(None))))
+}
+
 fn open(dir: &Path) -> Result<(File, Arc<Service>), Failure> {
     let cannot = |error: io::Error| unavailable(format!("cannot use {}: {error}", dir.display()));
     ipc::create_dir(dir).map_err(cannot)?;
@@ -56,6 +68,7 @@ fn open(dir: &Path) -> Result<(File, Arc<Service>), Failure> {
         Some(&dir.join(DATABASE_FILE)),
         Keychain::system(KEYCHAIN_SERVICE),
         true,
+        sign_ins(),
     )?;
     let service = serve(dir, engine).map_err(cannot)?;
     Ok((lock, service))

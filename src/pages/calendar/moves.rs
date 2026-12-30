@@ -211,10 +211,13 @@ async fn change(
     entry: &Entry,
     when: When,
 ) -> Result<Option<(CalendarEvent, Scope)>, Message> {
-    let event = store
-        .calendar_event(entry.event.event)
-        .await?
-        .ok_or(Message::Label("calendar.event_gone"))?;
+    let read = async || {
+        store
+            .calendar_event(entry.event.event)
+            .await?
+            .ok_or(Message::Label("calendar.event_gone"))
+    };
+    let mut event = read().await?;
     let scope = if event.recurrence.is_none() {
         Scope::Series
     } else if editor::moves_alone(&event, &entry.event, when) {
@@ -229,13 +232,24 @@ async fn change(
             ],
         )
         .await?;
-        match chosen.as_deref() {
+        let scope = match chosen.as_deref() {
             Some("one") => Scope::Occurrence,
             Some("all") => Scope::Series,
             _ => return Ok(None),
-        }
+        };
+        // A sync or an answer may have changed it while the question stood.
+        event = read().await?;
+        scope
     };
-    let draft = editor::moved(&event, &entry.event, when, scope).map_err(Message::Label)?;
+    // What was pressed is as old as the calendar's last load: one instance is
+    // saved from what it holds now. A whole series moves as far as it was
+    // dragged from where it was pressed.
+    let occurrence = if scope == Scope::Occurrence && event.recurrence.is_some() {
+        Rc::new(editor::instance_now(store, &event, &entry.event).await?)
+    } else {
+        Rc::clone(&entry.event)
+    };
+    let draft = editor::moved(&event, &occurrence, when, scope).map_err(Message::Label)?;
     store.save_calendar_event(draft).await?;
     Ok(Some((event, scope)))
 }
@@ -254,12 +268,7 @@ pub(super) fn delete(planner: Planner, occurrence: Rc<CalendarOccurrence>, scope
 }
 
 /// Deletes `occurrence` of `event` alone, or the event with every instance.
-pub(super) fn remove(
-    planner: Planner,
-    event: CalendarEvent,
-    occurrence: &CalendarOccurrence,
-    scope: Scope,
-) {
+fn remove(planner: Planner, event: CalendarEvent, occurrence: &CalendarOccurrence, scope: Scope) {
     let store = planner.store;
     let instance = (scope == Scope::Occurrence && event.recurrence.is_some())
         .then(|| editor::occurrence_instance(&event, occurrence));

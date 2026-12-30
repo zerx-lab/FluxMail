@@ -282,16 +282,21 @@ fn connect(route: &Route<'_, '_>) -> Result<Box<dyn Submission>, Error> {
         settings,
         endpoint,
     } = route;
-    let secret = credentials::resolve(ctx.shared, account.id, &settings.auth(), None)?;
-    let login = Login {
-        username: smtp_username(
-            &endpoint.host,
-            account.address.as_str(),
-            settings.username(),
-        ),
-        credential: secret.credential(),
-    };
-    let session = ctx.shared.submitter.connect(endpoint, &login)?;
+    let username = smtp_username(
+        &endpoint.host,
+        account.address.as_str(),
+        settings.username(),
+    );
+    let (session, _) =
+        credentials::sign_in(ctx.shared, account.id, &settings.auth(), |credential| {
+            ctx.shared.submitter.connect(
+                endpoint,
+                &Login {
+                    username,
+                    credential,
+                },
+            )
+        })?;
     ctx.shared
         .submissions
         .smtp(account.id, session.features(), ctx.shared.clock.now());

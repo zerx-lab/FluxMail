@@ -483,7 +483,7 @@ pub(super) fn sharing_dialog(
     );
     tool_dialog(
         tr("accounts.sharing.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         dismiss,
         body,
         footer,
@@ -500,11 +500,12 @@ fn folder_menu(panel: Panel) -> impl IntoElement {
             .map(folder_label)
             .unwrap_or_default()
     };
-    let trigger = ui::menu_button(ui::ButtonSize::Md, current, move || {
-        nsh_core::t!("accounts.sharing.folder", folder = current())
-    })
-    // A change under way answers for the folder it was made in.
-    .disabled(move || panel.busy.get());
+    let trigger = ui::dropdown_field_trigger(
+        move || SharedString::from(current()),
+        move || nsh_core::t!("accounts.sharing.folder", folder = current()),
+        // A change under way answers for the folder it was made in.
+        move || !panel.busy.get(),
+    );
     let items = untracked(folders)
         .into_iter()
         .filter(|folder| folder.selectable)
@@ -527,8 +528,10 @@ fn folder_menu(panel: Panel) -> impl IntoElement {
 fn people(panel: Panel) -> impl IntoElement {
     view()
         .gap_4()
-        .child(ui::note(tr("accounts.sharing.hint")))
-        .child(folder_menu(panel))
+        .child(
+            ui::form()
+                .row(ui::setting(tr("accounts.sharing.folder_label")).field(folder_menu(panel))),
+        )
         .child(server_view(
             move || panel.people.get(),
             "accounts.sharing.loading",
@@ -536,17 +539,13 @@ fn people(panel: Panel) -> impl IntoElement {
             move || panel.load(),
             move |entries| {
                 let nobody = entries.is_empty();
-                let mut rows = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    if !rows.is_empty() {
-                        rows.push(ui::row_divider().into_element());
-                    }
-                    rows.push(entry_row(panel, entry).into_element());
-                }
+                let rows = entries.into_iter().fold(ui::form(), |rows, entry| {
+                    rows.press_row(entry_row(panel, entry))
+                });
                 view()
                     .gap_3()
                     .child(nobody.then(|| ui::note(tr("accounts.sharing.nobody"))))
-                    .child((!nobody).then(|| ui::group(view().children(rows))))
+                    .child((!nobody).then_some(rows))
                     .child(
                         ui::icon_label_button(
                             Variant::Outline,
@@ -646,16 +645,20 @@ fn pick_named(panel: Panel) -> impl IntoElement {
     view()
         .gap_3()
         .child(
-            ui::text_field("accounts.sharing.name", name)
-                .email()
-                .auto_focus()
-                .on_edit(move || panel.error.set(None))
-                .on_submit(go_on),
+            ui::form()
+                .row(
+                    ui::text_field("accounts.sharing.name", name)
+                        .email()
+                        .inline()
+                        .auto_focus()
+                        .on_edit(move || panel.error.set(None))
+                        .on_submit(go_on),
+                )
+                .footer(tr("accounts.sharing.name_hint")),
         )
-        .child(ui::note(tr("accounts.sharing.name_hint")))
         .child(
             ui::button(Variant::Primary, tr("accounts.sharing.continue"))
-                .self_start()
+                .self_end()
                 .on_press(go_on),
         )
 }
@@ -670,27 +673,21 @@ fn pick_listed(panel: Panel) -> impl IntoElement {
             if principals.is_empty() {
                 return ui::note(tr("accounts.sharing.people_none")).into_element();
             }
-            let mut rows = Vec::with_capacity(principals.len() * 2);
-            for SharingPrincipal { id, .. } in principals {
-                if !rows.is_empty() {
-                    rows.push(ui::row_divider().into_element());
-                }
-                let shown = id.clone();
-                let label = move || match panel.rights(&shown) {
-                    Some(rights) => panel.entry(&shown, &rights),
-                    None => panel.name(&shown),
-                };
-                rows.push(
-                    ui::nav_row(Icon::Account, label)
-                        .on_press(move || panel.show(Mode::Person(id.clone())))
-                        .into_element(),
-                );
-            }
-            view()
-                .gap_3()
-                .child(ui::note(tr("accounts.sharing.pick")))
-                .child(ui::group(view().children(rows)))
-                .into_element()
+            let rows =
+                principals
+                    .into_iter()
+                    .fold(ui::form(), |rows, SharingPrincipal { id, .. }| {
+                        let shown = id.clone();
+                        let label = move || match panel.rights(&shown) {
+                            Some(rights) => panel.entry(&shown, &rights),
+                            None => panel.name(&shown),
+                        };
+                        rows.press_row(
+                            ui::nav_row(Icon::Account, label)
+                                .on_press(move || panel.show(Mode::Person(id.clone()))),
+                        )
+                    });
+            ui::form_section(tr("accounts.sharing.pick"), rows)
         },
     )
 }
@@ -839,7 +836,7 @@ fn rights_form(
     };
     view()
         .gap_4()
-        .child(choice)
+        .child(ui::form().row(choice.row()))
         .child(when(
             move || access.get() == Access::Custom,
             move || {
@@ -847,24 +844,25 @@ fn rights_form(
                 let rows = ABILITIES
                     .into_iter()
                     .filter(|(ability, _)| offered(&switches, ability))
-                    .map(|(ability, label)| {
+                    .fold(ui::form(), |rows, (ability, label)| {
                         let fixed = has(&switches.required, ability);
                         let switches = switches.clone();
-                        ui::switch_row(
-                            label,
-                            None,
-                            move || custom.with(|granted| has(granted, ability)),
-                            move |on| {
-                                custom.update(|granted| {
-                                    *granted = toggled(&switches, granted, ability, on);
-                                });
-                                edited();
-                            },
+                        rows.row(
+                            ui::switch_row(
+                                label,
+                                None,
+                                move || custom.with(|granted| has(granted, ability)),
+                                move |on| {
+                                    custom.update(|granted| {
+                                        *granted = toggled(&switches, granted, ability, on);
+                                    });
+                                    edited();
+                                },
+                            )
+                            .disabled(move || fixed || locked()),
                         )
-                        .disabled(move || fixed || locked())
-                    })
-                    .collect::<Vec<_>>();
-                ui::cross_fade(view().gap_1().children(rows))
+                    });
+                ui::cross_fade(rows)
             },
         ))
         .child(when(
@@ -888,7 +886,17 @@ fn rights_form(
             view()
                 .flex_row()
                 .flex_wrap()
+                .justify_end()
                 .gap_2()
+                .child(when(shared, move || {
+                    ui::icon_label_button(
+                        Variant::Danger,
+                        Icon::Trash,
+                        tr("accounts.sharing.remove"),
+                    )
+                    .disabled(locked)
+                    .on_press(move || remove(panel, identifier.get()))
+                }))
                 .child(
                     ui::button(Variant::Primary, move || {
                         if shared() {
@@ -900,16 +908,7 @@ fn rights_form(
                     .busy(locked)
                     .disabled(move || locked() || !changes())
                     .on_press(save),
-                )
-                .child(when(shared, move || {
-                    ui::icon_label_button(
-                        Variant::Danger,
-                        Icon::Trash,
-                        tr("accounts.sharing.remove"),
-                    )
-                    .disabled(locked)
-                    .on_press(move || remove(panel, identifier.get()))
-                })),
+                ),
         )
 }
 

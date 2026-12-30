@@ -28,6 +28,7 @@ const ADD_PEOPLE: &str = "role:button[Add important contacts…]";
 const SEARCH: &str = "label:Search contacts or enter an email address";
 const ADD_FOLDER: &str = "role:button[Add folder]";
 const TIMEOUT: Duration = Duration::from_secs(10);
+const DISMISS: &str = "role:button[Dismiss notification]";
 
 fn storage(dir: &Path) -> SqliteStorage {
     SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap()
@@ -268,9 +269,12 @@ fn a_phone_sets_alerts_and_is_told_that_mail_waits_for_the_app() {
     assert!(!app.shows("Dynamic Island"));
     app.wait_for("System notification permission").unwrap();
     assert!(app.shows(
-        "FluxMail can’t keep receiving mail in the background yet. Android may stop it any time \
-         after you leave; new mail arrives and alerts you when you open it again."
+        "FluxMail may stop receiving mail in the background. Alerts resume when you open it."
     ));
+    // The failed sync's notification lies over the foot of the page.
+    app.wait_for(DISMISS).unwrap();
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone(DISMISS, TIMEOUT).unwrap();
     app.press(IMPORTANT).unwrap();
     app.press(ADD_PEOPLE).unwrap();
     app.wait_for("Grace Hopper").unwrap();

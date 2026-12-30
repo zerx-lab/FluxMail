@@ -12,6 +12,7 @@ mod account_tools_tests;
 mod alert_rules;
 #[cfg(test)]
 mod alert_tests;
+mod archive;
 pub(crate) mod attachment_filters;
 mod attachment_leases;
 pub(crate) mod attachment_retention;
@@ -22,6 +23,9 @@ mod attachments_tests;
 mod avatars;
 mod calendar;
 mod card_dav;
+mod cloud;
+#[cfg(test)]
+mod cloud_tests;
 mod columns;
 mod compose;
 #[cfg(test)]
@@ -68,6 +72,9 @@ mod threads;
 mod transfer;
 mod translate;
 pub(crate) mod triage;
+#[cfg(test)]
+mod update_tests;
+mod updates;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
@@ -90,6 +97,10 @@ pub(crate) use account_tools::{
 pub(crate) use alert_rules::{AlertContent, AlertRules, AlertScope, QuietHours};
 pub(crate) use attachments::AttachmentBatch;
 pub(crate) use calendar::{CalendarScope, PendingReply, calendar_addresses, calendar_answer};
+pub(crate) use cloud::{
+    CLOUD_URL, Cloud, CloudAccount, CloudFailure, CloudSource, CodeFor, Credentials, Entry,
+    LOCAL_CLOUD, SharedCopy, Standing as CloudStanding, Usage,
+};
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{
     ComposeSender, Submission, UndoSend, next_compose_id, quote_offset_minutes, reserve_compose_ids,
@@ -98,23 +109,29 @@ pub(crate) use contact_tools::{can_join_group, fits_group};
 pub(crate) use contacts::ContactSuggestion;
 pub(crate) use gmail::{AccountSetup, AddMethod, Attempt, SetupEnd, SignInMethod, SignInStep};
 pub(crate) use mail_alerts::{
-    IncomingMailAlert, IslandPhase, MailAlerts, dynamic_island_supported, try_use_mail_alerts,
+    IncomingMailAlert, IslandPhase, MailAlerts, alert_panel_supported, dynamic_island_supported,
+    try_use_mail_alerts,
 };
 pub(crate) use message::{Message, failure as describe, outbox_failure, outbox_reason};
 pub(crate) use network::{CertificateCheck, Server};
 pub(crate) use notifications::{
-    MoveKind, MoveReceipt, Moved, Notifications, UndoOffer, provide_surface_shown,
+    MoveKind, MoveReceipt, Moved, News, NewsAction, NewsTone, Notifications, UndoOffer,
+    provide_surface_shown, shown_revision, surface_shown,
 };
 pub(crate) use organization::{Domains, ExternalRecipients, RecipientPolicy};
 pub(crate) use preferences::{
     Blur, CalendarLook, CalendarPeriod, CloseAction, Glass, InboxLayout, Language,
-    MailNotificationMode, Palette, Preferences, SwipeAction, Swipes, ThemeMode, TranslationTarget,
-    use_preferences,
+    MailNotificationMode, MailShade, Palette, Preferences, SidebarGroup, SwipeAction, Swipes,
+    ThemeMode, TranslationTarget, use_preferences,
 };
 pub(crate) use residency::{Residency, try_use_residency};
 pub(crate) use transfer::{
-    BackupFile, ExportFilter, ExportSource, ImportFailure, ImportSource, TransferJob,
+    BackupFile, ExportSource, ImportFailure, ImportSource, MailExport, TransferJob,
     TransferOutcome, TransferResult, write_file, write_private,
+};
+pub(crate) use updates::{
+    RELEASES_URL, Release, Support, Swap, UpdateFailure, UpdateSource, UpdateStatus, Updates,
+    this_version,
 };
 
 /// Final outcome of a completed background send/draft task.
@@ -273,6 +290,7 @@ pub(crate) struct Store {
     mail_burst: Stored<Option<u32>>,
     attachment_revision: Signal<u64>,
     attachment_saves: attachments::AttachmentSaves,
+    archive_scans: archive::ArchiveScans,
     contacts_revision: Signal<u64>,
     calendar_revision: Signal<u64>,
     pending_calendar_alerts: Stored<Vec<(calendar::CalendarScope, calendar::Alert)>>,
@@ -375,6 +393,7 @@ impl Store {
             mail_burst: stored(None),
             attachment_revision: signal(0),
             attachment_saves: attachments::AttachmentSaves::new(),
+            archive_scans: archive::ArchiveScans::new(),
             contacts_revision: signal(0),
             calendar_revision: signal(0),
             pending_calendar_alerts: stored(Vec::new()),
@@ -1056,9 +1075,13 @@ impl Store {
             Event::RetentionChanged(policies) => self.retention_changed(policies),
             Event::BackupRestored(report) => self.backup_restored(report),
             Event::MailImported(report) => self.mail_imported(report),
+            Event::ExportProgress(progress) => self.export_progressed(&progress),
             Event::ContactsImported(report) => self.contacts_imported(report),
             Event::ContactRosterImported(report) => self.contact_roster_imported(report),
-            Event::TemplatesChanged(_) | Event::NewMailSettingsChanged(_) => {}
+            // Whoever sent the command listens for its end.
+            Event::TemplatesChanged(_)
+            | Event::NewMailSettingsChanged(_)
+            | Event::SettingsApplied(_) => {}
             Event::SenderPoliciesChanged(policies) => self.triage.set_policies(policies),
             Event::ScreenedSendersChanged => self.refresh_screened(),
         }

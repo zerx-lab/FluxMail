@@ -33,6 +33,11 @@ export function SiteFooter() {
                 {nav.download}
               </Link>
             </li>
+            <li>
+              <Link to="/privacy" className={linkClass}>
+                {nav.policy}
+              </Link>
+            </li>
           </ul>
         </nav>
         <nav aria-label={nav.addMailbox}>

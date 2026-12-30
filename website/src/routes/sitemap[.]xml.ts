@@ -8,6 +8,7 @@ const pages: { path: string; changed?: string }[] = [
   { path: "/" },
   { path: "/features" },
   { path: "/security" },
+  { path: "/privacy" },
   { path: "/download" },
   { path: "/help" },
   ...providerSlugs.map((slug) => ({ path: `/help/${slug}`, changed: checkedOn })),

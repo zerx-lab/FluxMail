@@ -53,6 +53,10 @@ const PLAIN: &str = "Content-Type: text/plain\r\n\r\nThe lens is clean.";
 const WANTS_RECEIPT: &str = "Return-Path: <grace@example.org>\r\nDisposition-Notification-To: grace@example.org\r\nContent-Type: text/plain\r\n\r\nThe lens is clean.";
 
 fn desktop(data: &Path) -> Headless {
+    Headless::start(desktop_config(data)).unwrap()
+}
+
+fn desktop_config(data: &Path) -> EngineConfig {
     let mut config = EngineConfig {
         viewport: Size::new(px(1280.0), px(860.0)),
         ..EngineConfig::new(nsh_app_fluxmail::test_root())
@@ -60,7 +64,7 @@ fn desktop(data: &Path) -> Headless {
     config.data_dir = Some(data.to_owned());
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
-    Headless::start(config).unwrap()
+    config
 }
 
 fn phone(data: &Path) -> Headless {
@@ -313,6 +317,58 @@ fn an_unencrypted_image_offers_no_loading_and_keeps_its_notice() {
 }
 
 #[test]
+fn the_blocked_content_menu_follows_the_pointer_until_it_is_pressed() {
+    let dir = tempdir().unwrap();
+    let picture = picture(&server_says("pass"), "https://pics.example/sky.png");
+    seed(dir.path(), false, vec![picture]);
+    let mut config = desktop_config(dir.path());
+    config.clock =
+        nsh_core::time::Clock::manual(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(REMOTE).unwrap();
+    app.wait_for_within(MARK, CHECK).unwrap();
+    // In the pane's top corner, clear of the sender's line.
+    let bounds = |selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let (mark, pane) = (bounds(REMOTE), bounds("id:reader-scroll"));
+    assert!(
+        mark.origin.y.0 - pane.origin.y.0 < 24.0,
+        "{mark:?} {pane:?}"
+    );
+    assert!(pane.right().0 - mark.right().0 < 24.0, "{mark:?} {pane:?}");
+    let sender = bounds(MARK);
+    assert!(mark.bottom() <= sender.origin.y, "{mark:?} {sender:?}");
+
+    app.hover(REMOTE).unwrap();
+    app.wait_for(LOAD_ONCE).unwrap();
+    // On its rows it stays; away from both it closes.
+    app.hover(LOAD_ONCE).unwrap();
+    app.pause_clock().unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.resume_clock().unwrap();
+    app.wait_for(LOAD_ONCE).unwrap();
+    app.hover(MARK).unwrap();
+    app.wait_for_gone(LOAD_ONCE, GONE).unwrap();
+
+    // A press on what the hover opened keeps it open, the next closes it.
+    app.hover(REMOTE).unwrap();
+    app.wait_for(LOAD_ONCE).unwrap();
+    app.press(REMOTE).unwrap();
+    app.hover(MARK).unwrap();
+    app.pause_clock().unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.resume_clock().unwrap();
+    app.wait_for(LOAD_ONCE).unwrap();
+    app.press(REMOTE).unwrap();
+    app.wait_for_gone(LOAD_ONCE, GONE).unwrap();
+
+    // One click after hovering loads the content.
+    app.hover(REMOTE).unwrap();
+    app.wait_for(LOAD_ONCE).unwrap();
+    app.press(LOAD_ONCE).unwrap();
+    app.wait_for_gone(REMOTE, CHECK).unwrap();
+}
+
+#[test]
 fn an_allowed_sender_loads_images_only_in_mail_that_is_theirs() {
     let dir = tempdir().unwrap();
     let genuine = picture(&server_says("pass"), "https://pics.example/sky.png");
@@ -434,7 +490,7 @@ fn one_notice_shows_and_the_focus_follows_the_answers() {
     // Blocked content takes no line: its mark floats in the bottom corner.
     let bounds = |selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
     let (pane, mark) = (bounds("id:reader-scroll"), bounds(REMOTE));
-    assert!(mark.center().x > pane.center().x && mark.center().y > pane.center().y);
+    assert!(mark.center().x > pane.center().x && mark.center().y < pane.center().y);
     assert!(mark.right() <= pane.right() && mark.bottom() <= pane.bottom());
     app.press(MORE).unwrap();
     app.wait_for_gone(RECEIPT, GONE).unwrap();

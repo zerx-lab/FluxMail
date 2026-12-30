@@ -8,22 +8,24 @@ use std::rc::Rc;
 use nsh_base::{ButtonElement, PopoverEvent, button, input, theme};
 use nsh_core::{
     LineHeight,
-    element::{Style, StyleRefinement, web_view_html},
+    element::{Style, StyleRefinement, dark, web_view_html},
     platform::Os,
     prelude::*,
     web_resource::WebResourceRequest,
 };
 
 use super::{
+    appearance::content_surface,
     avatar::sender_avatar,
     button::{
         ButtonSize, CopyDone, CopyFeedback, Variant, copy_button, sized_button,
         sized_icon_label_button,
     },
-    dialog::{ModalPlacement, dialog_footer, dialog_header, modal},
+    dialog::{ModalPlacement, dialog_footer, dialog_header, dialog_title, modal},
     glass::floating_mark,
     icon::{Icon, IconSize, icon},
-    menu::{check_menu_item, corner_menu, menu_item, menu_trigger, popover, trailing_menu},
+    layout::while_laid_out,
+    menu::{check_menu_item, hover_menu, menu_item, menu_trigger, popover, trailing_menu},
     motion::{
         BASE_MS, FAST_MS, PRESS_SCALE, PRESS_SCALE_ICON, RISE_SM, fade_in, rise_in, settle,
         spinner_animation, swap_in,
@@ -41,10 +43,12 @@ use super::{
 };
 use crate::{
     i18n::tr,
+    mail_colors::Look,
     mail_security::{
         BlockedResource, BlockedResourceKind, CID_SCHEME, LinkWarning, RemoteResourcePolicy,
         ZoomReport, ZoomStep, format_file_size, reader_bridge,
     },
+    store::MailShade,
 };
 use fluxmail_proto::AttachmentKind;
 
@@ -187,7 +191,7 @@ fn reading_column() -> View {
 /// the history below it use the extra width outside the centered text column.
 /// A new message starts at the top without translating its scroll contents,
 /// also when it reuses the previous message's scroll view. `corner` floats
-/// over the end of the message, which scrolls clear of it. `zoom` moves the
+/// at the pane's top, over the message scrolling by. `zoom` moves the
 /// message along as its body grows around a focal point.
 pub(crate) fn message(
     zoom: BodyZoom,
@@ -223,12 +227,12 @@ pub(crate) fn message(
                 .gap_4()
                 .px(GUTTER)
                 .when(floats.is_none(), |column| {
-                    column.pt_4().pb_safe_area_plus(corner_mark_clearance())
+                    column.pt_4().pb_safe_area_plus(GUTTER)
                 })
                 .when(floats.is_some(), |column| {
                     column
                         .pt_safe_area_plus(px(12.0))
-                        .pb(move || room() + corner_mark_clearance())
+                        .pb(move || room() + GUTTER)
                 })
                 .when(!reduce_motion(), |column| {
                     column.bind_motion(&motion().entering(fade_in(FAST_MS)))
@@ -299,20 +303,25 @@ pub(crate) fn body_slot(
 }
 
 /// The envelope: the subject large on top, then the sender's avatar
-/// (`picture`, else the initials of `initials`) and identity with the date
-/// at the line's end, and the other envelope fields below them.
+/// (`picture`, else the initials of `initials`, or nothing while
+/// `picture_only`) and identity with the date at the line's end, and the
+/// other envelope fields below them.
 pub(crate) fn envelope(
     subject: impl IntoReactive<SharedString>,
     initials: SharedString,
     picture: impl Fn() -> Option<nsh_core::element::ImageSrc> + 'static,
+    picture_only: impl Fn() -> bool + 'static,
     sender: impl IntoElement,
     date: Option<SharedString>,
     fields: impl IntoElement,
 ) -> impl IntoElement {
+    let picture = Rc::new(picture);
+    let shown = Rc::clone(&picture);
     view()
         .gap_3()
         .child(
             text(subject)
+                .pr(corner_mark_room())
                 .text_xl()
                 .font_weight(FontWeight::SEMIBOLD)
                 .role(AccessibilityRole::Header)
@@ -324,7 +333,14 @@ pub(crate) fn envelope(
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(sender_avatar(move || initials.to_string(), picture))
+                .child(when(
+                    move || !picture_only() || shown().is_some(),
+                    move || {
+                        let (initials, picture) = (initials.clone(), Rc::clone(&picture));
+                        sender_avatar(move || initials.to_string(), move || picture())
+                            .test_id("envelope-avatar")
+                    },
+                ))
                 .child(
                     // Give the sender spare space; wrap the date below the
                     // identity before truncating either line.
@@ -436,7 +452,6 @@ pub(crate) fn person_trigger(label: SharedString, content: impl IntoElement) -> 
         .role(AccessibilityRole::Button)
         .label(label)
         .focusable(true)
-        .cursor_pointer()
         .min_h(person_trigger_height())
         .min_w(px(0.0))
         .justify_center()
@@ -691,10 +706,11 @@ pub(crate) fn phishing_banner() -> impl IntoElement {
         )
 }
 
-/// How far above the message's bottom edge things stay clear of
-/// [`remote_content_mark`]: the end of the text, and notifications.
-pub(crate) fn corner_mark_clearance() -> Points {
-    GUTTER + control_height() + px(8.0)
+/// What the subject and the pager leave free at the column's trailing edge,
+/// where [`remote_content_mark`] floats. Always kept, so that the subject
+/// does not wrap anew when the mark appears.
+fn corner_mark_room() -> Points {
+    control_height() + px(8.0)
 }
 
 /// The sign-in code the message carries, at the end of its own line.
@@ -704,15 +720,18 @@ pub(crate) fn verification_row(code: fluxmail_proto::VerificationCode) -> impl I
         .flex_row()
         .justify_end()
         .gap_2()
-        .on_layout(move |bounds: &Bounds<Points>| narrow.set(bounds.size.width < px(400.0)))
+        .on_layout(while_laid_out(move |bounds| {
+            narrow.set(bounds.size.width < px(400.0));
+        }))
         .child(super::verification::card(code, narrow))
 }
 
-/// The mark floating in the message's bottom trailing corner while remote
+/// The mark floating in the message's top trailing corner while remote
 /// content is blocked or tracking pixels were stripped: an icon in the color
-/// of the risk, and a menu that says what they are, loads them once or
-/// always for this sender, and shows the blocked source without loading
-/// anything. Without `can_load`, none of the `blocked` items can ever load.
+/// of the risk, and a menu, open while the pointer is on it, that says what
+/// they are, loads them once or always for this sender, and shows the
+/// blocked source without loading anything. Without `can_load`, none of the
+/// `blocked` items can ever load.
 /// Red is a `suspicious` message, orange blocked tracking pixels, gray other
 /// blocked content, green nothing left to block.
 #[expect(
@@ -817,9 +836,6 @@ pub(crate) fn remote_content_mark(
         .active(|s| s.bg(move || theme().secondary))
         .expanded_style(Style::from(StyleRefinement::default().bg(mark_hover)))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
-        .when(is_desktop(), |mark| {
-            mark.tooltip(tip(description, Placement::Top))
-        })
         .child(dynamic(move || {
             let loading = loading();
             let glyph = if loading {
@@ -837,34 +853,64 @@ pub(crate) fn remote_content_mark(
                     glyph.animation(spinner_animation())
                 })
         }));
-    let menu =
-        corner_menu(trigger)
-            .child(
-                text(description)
-                    .px_2()
-                    .py_1p5()
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-            .child(can_load.then(move || {
-                menu_item(Some(Icon::Eye), once_label, on_load_once).disabled(loading)
-            }))
-            .child((can_load && can_allow_sender).then(move || {
+    let on_load_once: Rc<dyn Fn()> = Rc::new(on_load_once);
+    let on_always_allow: Rc<dyn Fn()> = Rc::new(on_always_allow);
+    let on_inspect: Rc<dyn Fn()> = Rc::new(on_inspect);
+    let menu = hover_menu(trigger, move || {
+        let mut rows = vec![
+            text(description)
+                .px_2()
+                .py_1p5()
+                .text_xs()
+                .text_color(move || theme().muted_foreground)
+                .into_element(),
+        ];
+        if can_load {
+            let load = Rc::clone(&on_load_once);
+            rows.push(
+                menu_item(Some(Icon::Eye), once_label, move || load())
+                    .disabled(loading)
+                    .into_element(),
+            );
+        }
+        if can_load && can_allow_sender {
+            let allow = Rc::clone(&on_always_allow);
+            rows.push(
                 menu_item(
                     Some(Icon::ShieldCheck),
                     tr("mail.reader.always_allow_sender"),
-                    on_always_allow,
+                    move || allow(),
                 )
                 .disabled(loading)
-            }))
-            .child(can_inspect.then(move || {
+                .into_element(),
+            );
+        }
+        if can_inspect {
+            let inspect = Rc::clone(&on_inspect);
+            rows.push(
                 menu_item(
                     Some(Icon::Code),
                     tr("mail.reader.inspect_blocked"),
-                    on_inspect,
+                    move || inspect(),
                 )
-            }));
-    view().absolute().right(GUTTER).bottom(GUTTER).child(menu)
+                .into_element(),
+            );
+        }
+        rows
+    });
+    // Beside the subject's first line, below a phone's floating bars.
+    let below_bars = Bars::current().is_some();
+    view()
+        .absolute()
+        .right(GUTTER)
+        .top(move || {
+            if below_bars {
+                safe_area().top + px(12.0)
+            } else {
+                px(12.0)
+            }
+        })
+        .child(menu)
 }
 
 pub(crate) fn reading_options_trigger() -> View {
@@ -1316,6 +1362,11 @@ impl BodyZoom {
         }
     }
 
+    /// Sends the page `message`, which its script reads.
+    pub(crate) fn tell_page(self, message: String) {
+        self.web.post_message(message);
+    }
+
     /// Whether `step` would change the body's size (tracked).
     pub(crate) fn can(self, step: ZoomStep) -> bool {
         let (scale, fitted) = self
@@ -1486,7 +1537,11 @@ fn pager_height() -> Points {
 /// scroll view, not a second vertical one. The first time the system ends
 /// the page's process the page loads again; `on_unavailable` hears the next.
 pub(crate) fn html_body(
-    html_doc: impl Fn() -> String + 'static,
+    page: Page<
+        impl Fn() -> String + 'static,
+        impl Fn() -> Look + Copy + 'static,
+        impl Fn() -> bool + Copy + 'static,
+    >,
     zoom: BodyZoom,
     height: Signal<f32>,
     ready: Signal<bool>,
@@ -1494,6 +1549,11 @@ pub(crate) fn html_body(
     on_unavailable: impl Fn(&str) + Copy + 'static,
     cid_handler: impl Fn(WebResourceRequest) + Send + Sync + 'static,
 ) -> impl IntoElement {
+    let Page {
+        html,
+        look,
+        light_paper,
+    } = page;
     let BodyZoom {
         web,
         frame,
@@ -1550,15 +1610,35 @@ pub(crate) fn html_body(
     let revived = signal(false);
     let reviving = stored(false);
     let source = move || {
-        let mut page = html_doc();
+        // Later looks reach the page as messages, without loading it again.
+        let mut page = untracked(look).open(&html());
         if revived.get() {
             page.push_str("\n<!-- again -->");
         }
         page
     };
+    let recolor = move |look: Look| web.post_message(format!("colors {}", look.words()));
+    effect(move || {
+        let look = look();
+        if ready.get_untracked() {
+            recolor(look);
+        }
+    });
+    let ground = content_surface();
     let document = web_view_html(source, None)
         .test_id("reader-html")
         .element_ref(&web)
+        // Where the page paints nothing, what is behind shows through. Only
+        // WebKitGTK paints white there unless the view has a solid color.
+        .bg(move || {
+            if light_paper() {
+                AdaptiveColor::from(theme().card.light)
+            } else if os() == Os::Linux {
+                ground().map(|color| color.alpha(1.0))
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
         .w(move || px(viewport.get().max(extent.get())))
         .h(move || px(height.get()))
         .incognito(true)
@@ -1566,6 +1646,7 @@ pub(crate) fn html_body(
         .allow_navigation::<&str>([])
         .injected_java_script(reader_bridge(
             !is_desktop(),
+            os() == Os::MacOs,
             if reduced { 0.0 } else { BASE_MS },
         ))
         .url_scheme(CID_SCHEME, cid_handler)
@@ -1575,6 +1656,7 @@ pub(crate) fn html_body(
         })
         .on_load(move |_: &WebNavigation| {
             ready.set(true);
+            recolor(untracked(look));
             web.post_message(viewport.get_untracked().to_string());
         })
         .on_message(on_message)
@@ -1609,7 +1691,7 @@ pub(crate) fn html_body(
             .child(
                 floating_mark(toolbar_group(), false)
                     .test_id("reader-pager")
-                    .mr_2()
+                    .mr(corner_mark_room())
                     .rounded(small_radius)
                     .when(!reduced, |pager| {
                         pager.bind_motion(&motion().entering(fade_in(FAST_MS)))
@@ -1658,14 +1740,47 @@ pub(crate) fn html_body(
     view().child(when(wide, pager)).child(
         // Around the scroll view it only listens: plain wheels still scroll.
         view()
-            .when(outside, |body| body.on_wheel(wheeled))
-            .child(panned),
+            .test_id("reader-paper")
+            .style_when(light_paper, |sheet| {
+                sheet
+                    .p_3()
+                    .rounded(surface_radius())
+                    .bg(AdaptiveColor::from(theme().card.light))
+            })
+            .child(
+                view()
+                    .when(outside, |body| body.on_wheel(wheeled))
+                    .child(panned),
+            ),
     )
 }
 
-/// What the link preview leaves free at the pane's trailing edge, where
-/// [`remote_content_mark`] floats.
-const CORNER_MARK_ROOM: Points = px(56.0);
+/// What [`html_body`] shows (each tracked).
+pub(crate) struct Page<H, L, P> {
+    pub(crate) html: H,
+    /// What the page's colors follow.
+    pub(crate) look: L,
+    /// Whether the page lies on a sheet of the light theme's paper.
+    pub(crate) light_paper: P,
+}
+
+/// The look of a message in `shade` on what the reader lies on now.
+pub(crate) fn mail_look(
+    shade: impl Fn() -> Option<MailShade> + Copy + 'static,
+) -> impl Fn() -> Look + Copy + 'static {
+    let ground = content_surface();
+    move || {
+        if dark() {
+            Look::Dark {
+                shade: shade(),
+                paper: ground().dark,
+                ink: theme().card_foreground.dark,
+            }
+        } else {
+            Look::Sent
+        }
+    }
+}
 
 /// Subtle floating URL preview pill shown while hovering a link in the reader.
 fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
@@ -1675,7 +1790,7 @@ fn link_hover_bar(hovered: Signal<Option<SharedString>>) -> impl IntoElement {
                 .absolute()
                 .pointer_events(PointerEvents::None)
                 .left(GUTTER)
-                .right(GUTTER + CORNER_MARK_ROOM)
+                .right(GUTTER)
                 .bottom(px(4.0))
                 .child(
                     view().w_full().flex_row().items_center().child(
@@ -1748,7 +1863,7 @@ pub(crate) fn link_confirm_dialog(
     };
     let shown = number.unwrap_or(url);
     let content = view()
-        .child(dialog_header(tr(title), move || header_close()))
+        .child(dialog_title(tr(title), move || header_close()))
         .child(
             view()
                 .px_5()
@@ -2175,10 +2290,9 @@ pub(crate) fn blocked_content_dialog(
     });
 
     let panel = view()
-        .child(dialog_header(
-            tr("mail.reader.inspector_title"),
-            move || header_close(),
-        ))
+        .child(dialog_title(tr("mail.reader.inspector_title"), move || {
+            header_close()
+        }))
         .child(
             view()
                 .px_5()
@@ -2252,6 +2366,7 @@ mod tests {
                 SharedString::from("Subject line"),
                 SharedString::from("Alice"),
                 || None,
+                || false,
                 super::envelope_sender("Alice".into(), Some("alice@example.org".into()), false),
                 Some(SharedString::from("16:48")),
                 view(),

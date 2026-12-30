@@ -128,6 +128,9 @@ fn a_deferred_alarm_coinciding_with_another_alarm_only_notifies_once_even_after_
     let events = engine.subscribe();
     let now = fx.clock.now();
     let event = meeting(&engine, now, &[10, 5, 0]);
+    // Keep a later id occupied so undo really does restore the alarm
+    // under a different id, even when the storage reuses a deleted last id.
+    meeting(&engine, now + 7200, &[]);
     let token = tick(&engine, &events).1.pop().unwrap();
     engine.execute(delay(&token, 5)).unwrap();
     engine

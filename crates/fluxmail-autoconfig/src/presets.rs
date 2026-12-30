@@ -463,8 +463,10 @@ const CARDDAV: &[(&[&str], &str)] = &[
     (&["zoho.com"], "https://contacts.zoho.com"),
     // https://yandex.com/support/mail/mail-clients/others.html
     (&["yandex.com", "yandex.ru"], "https://carddav.yandex.ru"),
-    // GMX Help: "CardDAV-Server" (carddav.gmx.net).
-    (&["gmx.com", "gmx.net"], "https://carddav.gmx.net"),
+    // GMX Help: "CardDAV-Server". The international service (gmx.com) and the
+    // German one (gmx.net) each have their own.
+    (&["gmx.com"], "https://carddav.gmx.com"),
+    (&["gmx.net"], "https://carddav.gmx.net"),
     // WEB.DE Help: "CardDAV-Server" (carddav.web.de).
     (&["web.de"], "https://carddav.web.de"),
     // https://kb.mailbox.org/en/private/carddav

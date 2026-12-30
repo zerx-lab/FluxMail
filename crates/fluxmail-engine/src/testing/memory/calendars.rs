@@ -35,6 +35,33 @@ fn belongs(calendar: &Calendar, account: AccountId) -> bool {
 }
 
 impl StorageData {
+    // Parking hides the rows but keeps their ids occupied in SQLite.
+    pub(super) fn highest_calendar(&self) -> i64 {
+        self.calendars
+            .iter()
+            .chain(
+                self.parked_calendars
+                    .iter()
+                    .flat_map(|parked| &parked.calendars),
+            )
+            .map(|calendar| calendar.id.get())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn highest_calendar_event(&self) -> i64 {
+        self.calendar_events
+            .iter()
+            .chain(
+                self.parked_calendars
+                    .iter()
+                    .flat_map(|parked| &parked.meetings),
+            )
+            .map(|event| event.id.get())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(super) fn require_active_calendar(&self, id: CalendarId) -> Result<(), StorageError> {
         if self.calendars.iter().any(|row| row.id == id) {
             Ok(())

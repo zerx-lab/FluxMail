@@ -7,8 +7,8 @@
 //! come from a TLS server on this machine.
 
 use std::{
-    io::Read,
-    net::TcpListener,
+    io::{self, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     path::Path,
     sync::{Arc, Mutex},
     thread,
@@ -17,7 +17,8 @@ use std::{
 
 use fluxmail_engine::{OpKind, Storage};
 use fluxmail_proto::{
-    AccountId, EmailAddress, NewAccount, PinKind, Proxy, ProxyKind, ProxyMode, ProxyRoute,
+    AccountId, Auth, EmailAddress, Endpoint, ImapSettings, NewAccount, PinKind, Proxy, ProxyKind,
+    ProxyMode, ProxyRoute, Security, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
@@ -222,8 +223,6 @@ fn a_refused_bypass_rule_changes_nothing_and_edits_are_not_lost_silently() {
     let dir = tempdir().unwrap();
     let mut app = desktop(dir.path());
     app.press("role:radio[Follow system]").unwrap();
-    app.wait_for("text:/^Uses the proxy named by the environment/")
-        .unwrap();
     // Whatever this machine has set, the page says what it found.
     app.wait_for("role:button[Check again]").unwrap();
 
@@ -334,6 +333,162 @@ fn a_refused_certificate_leads_to_its_fingerprint_and_is_trusted_only_after_comp
     assert_eq!((pin.host.as_str(), pin.port), ("127.0.0.1", port));
     assert_eq!(pin.kind, PinKind::Certificate);
     assert_eq!(pin.sha256, digest);
+}
+
+/// An HTTP proxy on loopback that notes the ports it is asked to reach and
+/// relays to them. It ends with the test process.
+struct Relay {
+    port: u16,
+    asked: Arc<Mutex<Vec<u16>>>,
+}
+
+impl Relay {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&asked);
+        thread::spawn(move || {
+            while let Ok((client, _)) = listener.accept() {
+                let noted = Arc::clone(&noted);
+                thread::spawn(move || relay(client, &noted));
+            }
+        });
+        Self { port, asked }
+    }
+
+    /// How often it was asked to reach `port`.
+    fn asked(&self, port: u16) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|asked| **asked == port).count()
+    }
+}
+
+/// Answers one `CONNECT`; gives up on anything that fails.
+fn relay(mut client: TcpStream, noted: &Mutex<Vec<u16>>) -> Option<()> {
+    let mut request = Vec::new();
+    let mut byte = [0];
+    while !request.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).ok()?;
+        request.extend(byte);
+    }
+    let target = str::from_utf8(&request).ok()?.split_whitespace().nth(1)?;
+    noted
+        .lock()
+        .unwrap()
+        .push(target.rsplit_once(':')?.1.parse().ok()?);
+    let mut server = TcpStream::connect(target).ok()?;
+    client
+        .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .ok()?;
+    let (mut from_client, mut to_server) = (client.try_clone().ok()?, server.try_clone().ok()?);
+    thread::spawn(move || {
+        drop(io::copy(&mut from_client, &mut to_server));
+        to_server.shutdown(Shutdown::Write)
+    });
+    io::copy(&mut server, &mut client).ok()?;
+    client.shutdown(Shutdown::Write).ok()
+}
+
+/// Stores Ada's account, which sends through `outgoing` on loopback and has
+/// `relay` as its own proxy.
+fn store_proxied_account(dir: &Path, outgoing: u16, relay: u16) {
+    let mut storage = storage(dir);
+    let ada = account(&mut storage);
+    let loopback = |port| Endpoint {
+        host: "127.0.0.1".to_owned(),
+        port,
+        security: Security::Tls,
+    };
+    let settings = ServerSettings::Imap(ImapSettings {
+        // Nothing listens there.
+        incoming: loopback(1),
+        outgoing: loopback(outgoing),
+        username: ADA.to_owned(),
+        auth: Auth::Password,
+        sieve: None,
+    });
+    storage.set_account_settings(ada, &settings).unwrap();
+    let own = ProxyRoute::Proxy(Proxy {
+        kind: ProxyKind::HttpConnect,
+        host: "127.0.0.1".to_owned(),
+        port: relay,
+        username: None,
+    });
+    storage.set_account_proxy(ada, Some(&own)).unwrap();
+}
+
+/// A new account has no proxy of its own yet, so the certificate it was
+/// refused is not looked for through that of another one on the same server.
+#[test]
+fn a_new_accounts_certificate_is_not_looked_up_through_another_accounts_proxy() {
+    let dir = tempdir().unwrap();
+    let server = SelfSigned::start(&KeyPair::generate().unwrap());
+    let relay = Relay::start();
+    store_proxied_account(dir.path(), server.port, relay.port);
+    let mut app = start(Os::MacOs, Idiom::Desktop, dir.path());
+    app.wait_for("label:Search mail").unwrap();
+    app.press("role:tab[Settings] >> nth=0").unwrap();
+    app.press("role:tab[Accounts]").unwrap();
+    app.wait_for("role:button[Add account] >> nth=0").unwrap();
+    app.press("role:button[Add account] >> nth=0").unwrap();
+    app.wait_for("role:button[Other email]").unwrap();
+    app.press("role:button[Other email]").unwrap();
+    app.type_text("label:Email address", "grace@example.com")
+        .unwrap();
+    app.press("role:button[Continue]").unwrap();
+    app.wait_for("No server settings were found. Fill in the details below.")
+        .unwrap();
+    app.type_text("label:Password", "secret").unwrap();
+    app.clear("label:Incoming port").unwrap();
+    app.type_text("label:Incoming port", &server.port.to_string())
+        .unwrap();
+    app.type_text("label:Outgoing host", "127.0.0.1").unwrap();
+    app.type_text("label:Incoming host", "127.0.0.1").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Check certificate]").unwrap();
+    app.press("role:button[Check certificate]").unwrap();
+    app.wait_for(&shown(&sha256(&server.der))).unwrap();
+    assert_eq!(relay.asked(server.port), 0);
+}
+
+#[test]
+fn an_accounts_certificates_are_looked_up_through_its_own_proxy() {
+    let dir = tempdir().unwrap();
+    let incoming = SelfSigned::start(&KeyPair::generate().unwrap());
+    let outgoing = SelfSigned::start(&KeyPair::generate().unwrap());
+    let relay = Relay::start();
+    store_proxied_account(dir.path(), outgoing.port, relay.port);
+    let mut app = start(Os::MacOs, Idiom::Desktop, dir.path());
+    app.wait_for("label:Search mail").unwrap();
+    app.press("role:tab[Settings] >> nth=0").unwrap();
+
+    // From the settings nothing names the account: its server does.
+    app.press("role:tab[Network]").unwrap();
+    app.wait_for("role:button[Check a server…]").unwrap();
+    app.press("role:button[Check a server…]").unwrap();
+    app.press(&format!("127.0.0.1:{}", outgoing.port)).unwrap();
+    app.wait_for(&shown(&sha256(&outgoing.der))).unwrap();
+    assert_eq!(relay.asked(outgoing.port), 1);
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(TRUST, GONE).unwrap();
+
+    // A refused save names the account: the new server is not yet its own.
+    app.press("role:tab[Accounts]").unwrap();
+    app.wait_for("role:button[Server settings]").unwrap();
+    app.press("role:button[Server settings]").unwrap();
+    app.wait_for("label:Incoming host").unwrap();
+    app.clear("label:Incoming port").unwrap();
+    app.type_text("label:Incoming port", &incoming.port.to_string())
+        .unwrap();
+    app.type_text("label:Password", "secret").unwrap();
+    // Return saves: a notice of the failing sync lies over the button.
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Check certificate]").unwrap();
+    let saving = relay.asked(incoming.port);
+    app.press("role:button[Check certificate]").unwrap();
+    app.wait_for(&shown(&sha256(&incoming.der))).unwrap();
+    assert_eq!(relay.asked(incoming.port), saving + 1);
 }
 
 #[test]

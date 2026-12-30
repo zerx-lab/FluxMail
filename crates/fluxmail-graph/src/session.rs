@@ -49,6 +49,19 @@ impl GraphSession {
 }
 
 impl StoreSession for GraphSession {
+    fn archive_total(&mut self, folder: &str) -> Result<Option<u32>, RemoteError> {
+        self.count_with_files(folder)
+    }
+
+    fn archive_page(
+        &mut self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        count: u32,
+    ) -> Result<fluxmail_engine::ArchivePage, RemoteError> {
+        self.files_page(folder, until, skip, count)
+    }
     fn features(&self) -> StoreFeatures {
         // No push (change notifications need a public endpoint), no
         // subscriptions, no quota resource. A draft carries a deferred send
@@ -154,6 +167,15 @@ impl StoreSession for GraphSession {
 
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
         GraphSession::unread_ids(self, folder, before)
+    }
+
+    fn list_ids(
+        &mut self,
+        folder: &str,
+        criteria: &SearchCriteria,
+        page: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), RemoteError> {
+        GraphSession::list_ids(self, folder, criteria, page)
     }
 
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {

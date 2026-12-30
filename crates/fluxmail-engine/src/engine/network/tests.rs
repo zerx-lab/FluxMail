@@ -1,10 +1,10 @@
 use fluxmail_proto::{
-    CertificateInfo, CertificatePin, Command, Endpoint, Event, Failure, FailureKind,
+    AccountId, CertificateInfo, CertificatePin, Command, Endpoint, Event, Failure, FailureKind,
     NetworkSettings, NewProxy, NewProxyRoute, Proxy, ProxyKind, ProxyLogin, ProxyMode, Query,
     Response, RevocationPolicy, Security, ServerProtocol,
 };
 
-use crate::testing::{Fixture, authority, manual_sync};
+use crate::testing::{Fixture, authority, manual_sync, settings as imap_account};
 use crate::{Engine, Error, RemoteError, RemoteErrorKind, SecretSlot, Secrets, Storage};
 
 const SHA: &str = "AB";
@@ -425,12 +425,13 @@ fn a_servers_certificates_are_read_through_the_protocol_that_upgrades_to_tls() {
         .query(Query::ServerCertificate {
             protocol: ServerProtocol::ManageSieve,
             endpoint: endpoint.clone(),
+            account: None,
         })
         .unwrap();
     assert_eq!(answer, Response::ServerCertificate(chain));
     assert_eq!(
         fx.network.inspected(),
-        vec![(ServerProtocol::ManageSieve, endpoint)]
+        vec![(ServerProtocol::ManageSieve, endpoint, None)]
     );
 
     let down = Endpoint {
@@ -442,6 +443,7 @@ fn a_servers_certificates_are_read_through_the_protocol_that_upgrades_to_tls() {
         .query(Query::ServerCertificate {
             protocol: ServerProtocol::Imap,
             endpoint: down,
+            account: None,
         })
         .unwrap_err();
     assert_eq!(kind(error), FailureKind::Unavailable);
@@ -456,10 +458,45 @@ fn a_servers_certificates_are_read_through_the_protocol_that_upgrades_to_tls() {
         .query(Query::ServerCertificate {
             protocol: ServerProtocol::Imap,
             endpoint: empty,
+            account: None,
         })
         .unwrap_err();
     assert_eq!(kind(error), FailureKind::InvalidInput);
     assert_eq!(fx.network.inspected().len(), inspected);
+}
+
+#[test]
+fn a_certificate_is_read_by_the_route_of_the_account_it_is_for() {
+    let fx = Fixture::new();
+    let ada = fx.configured_account("ada@example.com").id;
+    let engine = engine(&fx);
+    fx.network
+        .present("mail.example.com", vec![authority("mail").info]);
+    let endpoint = Endpoint {
+        host: "mail.example.com".to_owned(),
+        port: 993,
+        security: Security::Tls,
+    };
+    let lookup = |account| {
+        engine.query(Query::ServerCertificate {
+            protocol: ServerProtocol::Imap,
+            endpoint: endpoint.clone(),
+            account: Some(account),
+        })
+    };
+
+    lookup(ada).unwrap();
+    assert_eq!(
+        fx.network.inspected(),
+        vec![(ServerProtocol::Imap, endpoint.clone(), Some(ada))]
+    );
+
+    // An account that is not there names no route: nothing is connected to.
+    let gone = AccountId::new(ada.get() + 1);
+    let error = lookup(gone).unwrap_err();
+    assert!(matches!(error, Error::AccountNotFound(id) if id == gone));
+    assert_eq!(kind(error), FailureKind::NotFound);
+    assert_eq!(fx.network.inspected().len(), 1);
 }
 
 #[test]
@@ -601,6 +638,22 @@ fn an_accounts_own_proxy_keeps_its_password_in_the_secret_store_and_goes_with_th
         })
         .unwrap_err();
     assert_eq!(kind(error), FailureKind::NotFound);
+}
+
+#[test]
+fn a_login_being_tried_goes_through_the_accounts_network_scope() {
+    let fx = Fixture::new();
+    let account = fx.account("ada@example.com");
+    let engine = engine(&fx);
+    engine
+        .execute(Command::ConfigureAccount {
+            id: account.id,
+            settings: imap_account(),
+            secret: Some("wrong".to_owned()),
+        })
+        .unwrap_err();
+    // Nothing was kept, so no sync thread ran: the trial itself entered.
+    assert_eq!(fx.network.entered(), [account.id]);
 }
 
 #[test]

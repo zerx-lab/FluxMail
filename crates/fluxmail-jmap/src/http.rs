@@ -16,7 +16,7 @@ use fluxmail_net::{ClientIdentity, Link, Network};
 use serde::Deserialize;
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::{HeaderValue, Response};
-use ureq::{Agent, Body, RequestBuilder};
+use ureq::{Agent, Body, RequestBuilder, ResponseExt};
 
 use crate::api::protocol;
 
@@ -197,8 +197,9 @@ impl Http {
         }
     }
 
-    /// `GET url` as JSON; the whole body.
-    pub(crate) fn get_json(&self, url: &str) -> Result<Vec<u8>, RemoteError> {
+    /// `GET url` as JSON: the whole body, and the URL that answered, after
+    /// redirects.
+    pub(crate) fn get_json(&self, url: &str) -> Result<(Vec<u8>, String), RemoteError> {
         let request = self
             .signed(self.agent.get(url))
             .header("Accept", "application/json")
@@ -206,7 +207,9 @@ impl Http {
             .timeout_global(Some(CALL_TIMEOUT))
             .build();
         let mut response = checked(request.call()).map_err(|error| self.settle(error))?;
-        read_body(response.body_mut(), MAX_JSON).map_err(|error| self.settle(error))
+        let found_at = response.get_uri().to_string();
+        let body = read_body(response.body_mut(), MAX_JSON).map_err(|error| self.settle(error))?;
+        Ok((body, found_at))
     }
 
     /// `POST body` to the API URL; the whole answer.
@@ -407,6 +410,11 @@ pub(crate) fn status_error(
         None => format!("the server answered HTTP {status}"),
     };
     let error = RemoteError::new(kind, message);
+    let error = if kind == RemoteErrorKind::Unreachable {
+        error.as_answer()
+    } else {
+        error
+    };
     match retry_after {
         Some(wait) if matches!(status, 408 | 429 | 500..=599) => error.with_retry_after(wait),
         _ => error,

@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use fluxmail_proto::{
-    Auth, Bytes, Command, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageFlags,
-    MessageFormat, MessageId, MessageScope, OperationKind, Pop3Retention, Pop3Settings, Query,
-    Response, ServerSettings, SyncState,
+    ArchiveFormat, Auth, Bytes, Command, Event, ExportFilter, ExportReport, ExportRequest,
+    ExportSource, Failure, FailureKind, MailboxId, MailboxRole, MessageFlags, MessageFormat,
+    MessageId, MessageScope, OperationKind, Pop3Retention, Pop3Settings, Query, Response,
+    ServerSettings, SyncState,
 };
 
 use crate::engine::rig::{Rig, new_mail, server};
@@ -28,6 +29,28 @@ pub(super) fn everything_but_unread() -> MessageFlags {
         flagged: true,
         answered: true,
         ..MessageFlags::default()
+    }
+}
+
+/// An export of all of `source` that is stored here.
+pub(super) fn whole(source: ExportSource, format: ArchiveFormat, path: &str) -> ExportRequest {
+    ExportRequest {
+        source,
+        filter: ExportFilter::default(),
+        format,
+        server: false,
+        path: path.to_owned(),
+    }
+}
+
+pub(super) fn export_mail(engine: &Engine, request: ExportRequest) -> Result<ExportReport, Error> {
+    engine.query(Query::ExportMail(request)).map(report_of)
+}
+
+fn report_of(response: Response) -> ExportReport {
+    match response {
+        Response::ExportMail(report) => report,
+        response => panic!("unexpected response: {response:?}"),
     }
 }
 

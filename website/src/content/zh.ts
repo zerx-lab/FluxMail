@@ -26,17 +26,27 @@ export const zh: Copy = {
     skip: "跳到正文",
     product: "产品",
     addMailbox: "添加邮箱",
+    policy: "隐私政策",
     trademarks: "邮箱名称和标志归各自所有者所有。",
   },
   motion: { pause: "暂停动效", play: "播放动效" },
+  theme: { toLight: "切换到浅色外观", toDark: "切换到深色外观" },
   home: {
     meta: {
-      title: "FluxMail：全平台邮箱客户端",
+      title: "FluxMail：桌面邮箱客户端",
       description:
-        "在一个应用里收发 QQ、163、Outlook、Gmail 和企业邮箱。统一收件箱、稍后处理、定时发送、端到端加密，支持 macOS、Windows、Linux、Android 和 iOS。",
+        "在 macOS、Windows 和 Linux 上统一收发 QQ、163、Outlook、Gmail 与企业邮箱，支持统一收件箱、稍后处理、定时发送和端到端加密。",
     },
+    badge: "开源 · AGPL-3.0",
+    eyebrow: "本地优先的桌面邮箱",
     headline: ["所有邮箱，", "一处收发。"],
-    lead: "QQ、163、Outlook、Gmail 和企业邮箱，集中在一个收件箱。",
+    facts: {
+      desktop: "桌面端",
+      mobile: "移动端",
+      mobileValue: "开发中",
+    },
+    chapters: "页面章节",
+    lead: "FluxMail 是桌面邮箱客户端，把 QQ、163、Outlook、Gmail 和企业邮箱集中在一个收件箱。",
     get: "获取 FluxMail",
     explore: "查看功能",
     mailboxes: "支持的邮箱",
@@ -48,19 +58,22 @@ export const zh: Copy = {
       gmail: "Gmail",
       icloud: "iCloud 邮件",
     },
-    demoNote: "界面可以直接操作，邮件为示例。",
+    demoNote: "可交互演示，内容为示例。",
     providers: {
       title: "支持你的邮箱",
-      text: "选择邮箱，查看添加步骤。其他邮箱支持 IMAP、POP3 或 JMAP 即可添加。",
+      text: "选择邮箱查看添加步骤。支持 IMAP、POP3 或 JMAP 的其他邮箱同样适用。",
     },
     moreHelp: "更多帮助",
-    closing: { title: "电脑和手机，同一个收件箱", text: "macOS、Windows、Linux、Android 和 iOS。" },
+    closing: {
+      title: "下载桌面版",
+      text: "支持 macOS、Windows 和 Linux。",
+    },
   },
   day: {
     title: "一天的邮件，这样处理",
     merged: {
       title: "统一收件箱",
-      text: "所有账户的新邮件按时间排在一起，也可以只看其中一个。",
+      text: "集中显示所有账户的新邮件，也可单独查看某个账户。",
       rows: [
         { icon: "aliyun", from: "财务部 林珊", subject: "十二月报销，周五前交", time: "09:42" },
         { icon: "netease", from: "周远", subject: "回复：场地合同盖好章了", time: "09:31" },
@@ -69,14 +82,14 @@ export const zh: Copy = {
     },
     later: {
       title: "稍后处理",
-      text: "选个时间，邮件先离开收件箱，到点再回来。",
+      text: "选择时间，到期后自动回到收件箱。",
       subject: "十二月报销，周五前交",
       from: "财务部 林珊",
       choices: ["今天晚些时候", "明天上午", "下周"],
     },
     letters: {
       title: "邮件合并",
-      text: "一份模板，一张收件人表格，每人收到一封单独称呼的邮件。",
+      text: "一份模板和收件人表格，为每人生成个性化邮件。",
       names: ["王老师", "李经理", "赵姐"],
       greeting: ["", "，您好："],
       body: "年终答谢会定在本月 30 日下午两点，地点在一楼礼堂，请您准时参加。",
@@ -106,8 +119,8 @@ export const zh: Copy = {
         lead: "所有账户，一个收件箱。",
         items: [
           { title: "统一收件箱", text: "集中显示所有账户的新邮件，也可以单独查看某个账户。" },
-          { title: "自动配置", text: "输入邮箱地址，服务器设置自动填好。" },
-          { title: "验证码识别", text: "自动找出邮件里的验证码，一键复制。" },
+          { title: "自动配置", text: "输入邮箱地址，自动完成服务器配置。" },
+          { title: "验证码识别", text: "自动识别邮件中的验证码，一键复制。" },
           { title: "邮件翻译", text: "在阅读窗口翻译外文邮件，随时切回原文。" },
           { title: "日历邀请", text: "在邮件里查看会议时间，直接接受或拒绝。" },
         ],
@@ -115,14 +128,14 @@ export const zh: Copy = {
       {
         id: "organize",
         title: "整理",
-        lead: "先处理重要的。",
+        lead: "重要邮件优先。",
         items: [
-          { title: "稍后处理", text: "邮件暂时离开收件箱，到设定的时间再出现。" },
+          { title: "稍后处理", text: "将邮件移出收件箱，到期后自动恢复。" },
           { title: "回复提醒", text: "对方迟迟没有回复时，提醒你跟进。" },
           { title: "全文搜索", text: "搜索主题、联系人和正文，常用搜索可以保存。" },
           { title: "附件中心", text: "按文件名、联系人或主题查找附件，直接预览。" },
-          { title: "一键退订", text: "直接提交退订请求，不用打开网页。" },
-          { title: "垃圾邮件过滤", text: "根据你的标记学习，全部在本机完成。" },
+          { title: "一键退订", text: "直接提交退订请求，无需打开网页。" },
+          { title: "垃圾邮件过滤", text: "基于你的标记学习，全部在本机完成。" },
         ],
       },
       {
@@ -131,8 +144,8 @@ export const zh: Copy = {
         lead: "写一次，按时送达每个人。",
         items: [
           { title: "定时发送", text: "选择发送时间，发出前可以取消。" },
-          { title: "撤销发送", text: "点了发送，还有几秒可以反悔。" },
-          { title: "邮件模板", text: "把常用内容存成模板，随时套用。" },
+          { title: "撤销发送", text: "发送后数秒内可撤回。" },
+          { title: "邮件模板", text: "保存常用内容为模板，随时套用。" },
           { title: "邮件合并", text: "导入收件人表格，为每个人生成单独的邮件。" },
           { title: "身份与签名", text: "工作和私人邮件使用不同的名称、地址和签名。" },
         ],
@@ -140,10 +153,10 @@ export const zh: Copy = {
       {
         id: "keep",
         title: "备份",
-        lead: "邮件随时可以带走。",
+        lead: "导出、备份与同步。",
         items: [
-          { title: "导出与导入", text: "导出为 mbox 或 Maildir，也可以导入 eml。" },
-          { title: "备份与还原", text: "一次备份设置、规则和联系人。" },
+          { title: "导出与导入", text: "支持导出 mbox、Maildir 与导入 eml。" },
+          { title: "备份与还原", text: "一并备份设置、规则和联系人。" },
           { title: "通讯录同步", text: "与 Google、Outlook 和 CardDAV 双向同步。" },
         ],
       },
@@ -158,6 +171,8 @@ export const zh: Copy = {
     title: "隐私与安全",
     lead: "邮件存在你的设备上，收发直连邮箱服务商。",
     more: "了解更多",
+    google:
+      "用 Google 登录后，FluxMail 访问你的 Gmail 邮件、邮箱设置和通讯录，只用于在应用中收发和整理邮件、管理联系人。",
     points: [
       {
         title: "密码存进系统钥匙串",
@@ -165,7 +180,7 @@ export const zh: Copy = {
       },
       {
         title: "拦截邮件跟踪",
-        text: "默认屏蔽脚本和跟踪像素，远程图片按需加载。发件人不知道你何时读过邮件。",
+        text: "默认屏蔽脚本和跟踪像素，远程图片按需加载，发件人无法得知你的阅读时间。",
       },
       {
         title: "端到端加密",
@@ -176,7 +191,7 @@ export const zh: Copy = {
       { title: "识别冒充邮件", text: "核对 DKIM、SPF 和 DMARC，确认邮件来自它声称的域名。" },
       {
         title: "备份不含密码",
-        text: "备份包含设置、规则和联系人。加密私钥由你决定是否加入，并用口令保护。",
+        text: "备份包含设置、规则和联系人；加密私钥可选择加入，并以口令保护。",
       },
     ],
     detailsLabel: "保护措施",
@@ -187,23 +202,129 @@ export const zh: Copy = {
         { what: "密码和授权码", where: "系统钥匙串", leaves: "登录邮箱服务商时" },
         { what: "邮件和附件", where: "你的设备和邮箱服务商", leaves: "同步和发信时" },
         { what: "垃圾邮件学习记录", where: "你的设备", leaves: "从不" },
-        { what: "翻译的邮件正文", where: "不保存", leaves: "翻译时发送给 Google 翻译" },
+        { what: "翻译的邮件正文", where: "不保存", leaves: "仅在翻译时发送至 Google 翻译" },
       ],
+    },
+  },
+  policy: {
+    meta: {
+      title: "隐私政策 | FluxMail",
+      description:
+        "FluxMail 如何访问、使用、存储和共享你的数据，包括 Gmail 与 Google 通讯录数据，以及如何删除。",
+    },
+    title: "隐私政策",
+    lead: "FluxMail 是由 zerx-lab 开发的邮箱客户端。本政策说明 FluxMail 应用和 FluxMail 账号服务如何处理你的数据。",
+    updated: "更新日期：2026 年 12 月 29 日",
+    sections: [
+      {
+        id: "access",
+        title: "访问哪些 Google 数据",
+        items: [
+          "只有在你用 Google 登录并同意授权后，FluxMail 才会访问你的 Google 数据。",
+          "Gmail 邮件：读取、搜索、撰写、发送、整理和永久删除邮件，用于提供邮箱客户端的功能。",
+          "Gmail 设置：读取和修改过滤器等邮箱设置，用于在应用内管理它们。",
+          "Google 通讯录：读取和修改联系人，用于显示、编辑和同步通讯录。",
+          "邮箱地址：确认你登录的是哪个账号。",
+        ],
+      },
+      {
+        id: "device",
+        title: "保存在你的设备上",
+        items: [
+          "邮件、附件和从 Google 同步的联系人保存在你的设备上，由应用直接与 Google 通信，不经过 FluxMail 的服务器。",
+          "邮箱密码和登录凭据保存在操作系统的钥匙串中。",
+        ],
+      },
+      {
+        id: "account",
+        title: "经过或保存在 FluxMail 服务器上",
+        items: [
+          "FluxMail 账号可选。注册后，我们保存你的邮箱地址、密码的哈希值、已登录设备的平台和应用版本、最近使用时间，以及账号操作记录。",
+          "注册、修改邮箱地址和修改密码时，我们会向你的邮箱发送验证码或变更通知，由阿里云邮件推送服务投递。",
+          "用 Google 或 Microsoft 登录时，授权和之后的令牌更新由 FluxMail 服务器代为完成。没有开启同步的邮箱不需要 FluxMail 账号，它的刷新令牌只保存在你的设备上，经过服务器时不会被保存或记录。",
+          "登录 FluxMail 账号后，如果你同步 Gmail 或 Outlook 邮箱，它的登录授权（刷新令牌）会加密保存在服务器上，让你的其他设备无需重新登录。应用只会拿到短期有效的访问令牌。服务器不会用这项授权读取你的邮件或通讯录。",
+          "你选择同步的配置会加密保存，包括邮箱地址、服务器设置、签名、标签，以及你在 FluxMail 中自建的联系人。其中不含邮件、密码、私钥和从 Google 同步的联系人。",
+          "管理员只在处理支持或安全问题时查看同步的配置，每次查看都有记录。管理员无法在后台查看登录授权。",
+          "服务器的请求日志包含 IP 地址、时间和请求路径，用于排查故障和防止滥用。",
+        ],
+      },
+      {
+        id: "usage",
+        title: "匿名使用统计",
+        items: [
+          "应用每天上报一次随机安装编号、操作系统平台、处理器架构和应用版本。统计不与账号关联，也不包含邮箱地址或邮件内容。",
+          "你可以在“设置”的“关于”中关闭统计。",
+        ],
+      },
+      {
+        id: "protection",
+        title: "如何保护数据",
+        items: [
+          "应用与 Google、应用与 FluxMail 服务器之间的通信都经过 TLS 加密。",
+          "服务器上的登录授权和同步的配置使用 AES-256-GCM 加密，密钥不存放在数据库中。",
+          "FluxMail 账号的密码只保存 Argon2 哈希值，我们无法得知原密码。",
+        ],
+      },
+      {
+        id: "sharing",
+        title: "与第三方共享",
+        items: [
+          "我们不出售你的数据，不用于广告，也不用于训练通用人工智能模型。",
+          "使用翻译功能时，要翻译的文字会发送给 Google 翻译。",
+          "应用会直接连接你的邮箱服务商。为了显示发件人标志、验证邮件来源和检查更新，它还会访问发件人域名的网站、DNS 服务和更新下载服务器。",
+          "除上述情况外，只有法律要求时，我们才会提供服务器上的数据。",
+        ],
+      },
+      {
+        id: "delete",
+        title: "保留与删除",
+        items: [
+          "在应用中移除邮箱，会删除这台设备上该邮箱的数据，但不会删除服务器上的同步副本。",
+          "在“设置”的 FluxMail 账号中关闭某个邮箱的同步，或删除云端配置，会从服务器删除对应的配置和登录授权，并通知 Google 撤销授权；如果同一邮箱还在另一个 FluxMail 账号中使用，则只删除，不撤销。",
+          "要删除整个 FluxMail 账号，请用注册邮箱给我们发邮件。账号、同步的配置、登录授权和操作记录会一并删除。",
+          "你也可以随时在 Google 账号的“第三方应用和服务”中撤销 FluxMail 的访问权限。",
+        ],
+      },
+    ],
+    google: {
+      title: "Google 数据的有限使用",
+      text: "FluxMail 使用和向其他应用传输从 Google API 获得的信息时，遵守《Google API 服务用户数据政策》，包括其中的“有限使用”要求。",
+      link: "查看 Google API 服务用户数据政策",
+    },
+    contact: {
+      title: "联系我们",
+      text: "对隐私有疑问，或要查询、删除数据，请发邮件至",
     },
   },
   download: {
     meta: {
       title: "下载 FluxMail",
-      description: "FluxMail 即将发布，支持 macOS、Windows、Linux、Android 和 iOS。",
+      description: "下载 FluxMail 桌面版，支持 macOS、Windows 和 Linux。",
     },
+    mobile: "Android 和 iOS 客户端正在开发中。",
+    mobileTitle: "移动端",
+    inDevelopment: "开发中",
+    versionLabel: "当前版本",
     soon: "即将发布",
-    soonLead: "第一个版本正在准备中，敬请期待。",
+    soonLead: "桌面版即将发布，支持 macOS、Windows 和 Linux。",
     title: "下载 FluxMail",
-    ready: "选择你的系统。",
-    unavailable: "暂时无法读取版本信息，请稍后再试。",
+    ready: "选择系统，下载对应安装包。",
+    unavailable: "无法获取版本信息，请稍后重试。",
     platforms: "各系统版本",
     current: "当前设备",
-    missing: "即将推出",
+    missing: "暂未提供",
+    files: {
+      "macos-arm64": "Apple 芯片 · DMG",
+      "macos-x86_64": "Intel 芯片 · DMG",
+      "windows-x64": "64 位安装程序 · EXE",
+      "windows-arm64": "ARM64 安装程序 · EXE",
+      "linux-deb-x64": "DEB 安装包 · x64",
+      "linux-deb-arm64": "DEB 安装包 · arm64",
+      "linux-rpm-x64": "RPM 安装包 · x64",
+      "linux-rpm-arm64": "RPM 安装包 · arm64",
+      "linux-tar-x64": "压缩包 · x64",
+      "linux-tar-arm64": "压缩包 · arm64",
+    },
     button: (platform) => `下载 ${platform} 版`,
     version: (version) => `版本 ${version}`,
   },
@@ -224,25 +345,25 @@ export const zh: Copy = {
           "QQ、163、126、新浪、阿里邮箱、Outlook、Gmail、iCloud、Yahoo、Fastmail，以及腾讯、阿里、网易企业邮箱。其他邮箱支持 IMAP、POP3 或 JMAP 即可添加。",
       },
       {
-        question: "什么时候可以下载？",
-        answer: "第一个版本正在准备中，发布后可以在下载页获取。",
+        question: "支持哪些系统？",
+        answer: "桌面版支持 macOS、Windows 和 Linux，Android 和 iOS 正在开发中。",
       },
       {
         question: "什么是授权码？",
         answer:
-          "邮箱服务商为客户端签发的专用密码，可以单独停用。QQ、163 等邮箱用它代替邮箱密码登录。",
+          "邮箱服务商为客户端签发的专用密码，可单独停用。QQ、163 等邮箱使用它代替主密码登录。",
       },
       {
         question: "密码和邮件存在哪里？",
         answer: "密码和授权码存在系统钥匙串，邮件存在你的设备上。",
       },
       {
-        question: "没有网络能用吗？",
-        answer: "已下载的邮件可以离线查看和搜索，联网后自动同步。",
+        question: "可以离线使用吗？",
+        answer: "已下载的邮件可离线查看和搜索，联网后自动同步。",
       },
       {
         question: "可以导出邮件吗？",
-        answer: "可以按文件夹或账户导出，格式为 mbox 或 Maildir，其他邮件软件也能打开。",
+        answer: "可按文件夹或账户导出为 mbox 或 Maildir，其他邮件客户端也能打开。",
       },
     ],
   },
@@ -398,7 +519,10 @@ export const zh: Copy = {
       metaTitle: "添加 Gmail | FluxMail",
       answer: "输入 Gmail 地址，在 Google 官方页面登录并授权，即可开始使用。",
       steps: browserSteps("选择“Google”，输入 Gmail 地址", "使用 Google 登录", " Google "),
-      notes: ["需要能够访问 Google 服务的网络。"],
+      notes: [
+        "需要能够访问 Google 服务的网络。",
+        "也可以点击“改用应用专用密码”登录。Google 账户需要先开启两步验证，再到 myaccount.google.com/apppasswords 生成。",
+      ],
       source: "Gmail 帮助中心",
     },
     {
@@ -421,13 +545,13 @@ export const zh: Copy = {
       source: "Apple 支持",
     },
   ],
-  notFound: { title: "页面不存在", text: "链接可能有误，或页面已移动。", home: "返回首页" },
+  notFound: { title: "页面不存在", text: "该地址无效，或页面已移动。", home: "返回首页" },
   llms: {
     facts: [
       "类型: 邮箱客户端",
-      "系统: macOS、Windows、Linux、Android、iOS",
+      "系统: macOS、Windows、Linux（Android、iOS 开发中）",
       "界面语言: 简体中文、英文",
-      "状态: 即将发布",
+      "状态: 桌面版已发布",
     ],
     pages: "页面",
     full: "以上页面的全文",
@@ -563,7 +687,7 @@ export const zh: Copy = {
     thisWeek: "本周",
     noMatch: "没有匹配的邮件",
     empty: "没有邮件",
-    restart: "再来一遍",
+    restart: "重新开始",
     back: "返回",
     delete: "删除",
     markRead: "标为已读",

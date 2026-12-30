@@ -12,6 +12,7 @@ mod files;
 mod keychain;
 mod network;
 mod oauth;
+pub mod quarantine;
 mod unsubscribe;
 
 use std::{path::Path, sync::Arc};
@@ -32,6 +33,7 @@ use fluxmail_mailauth::{
     Authenticator, DkimListVerifier, Dns, DohResolver, HttpsClient, RevocationClient,
 };
 use fluxmail_net::Network;
+use fluxmail_oauth::CloudAuthorizer;
 use fluxmail_pop3::Pop3Connector;
 use fluxmail_proto::{CertificateInfo, EmailAddress, Failure, ServerSettings};
 use fluxmail_sieve::ManageSieveConnector;
@@ -45,6 +47,7 @@ use network::SharedNetwork;
 use oauth::NativeAuthorizer;
 use unsubscribe::OneClickHttp;
 
+pub use fluxmail_oauth::CloudMailboxes;
 pub use keychain::Keychain;
 pub use network::read_certificates;
 
@@ -63,8 +66,14 @@ pub fn read_smime_authorities(pem: &str) -> Result<Vec<CertificateInfo>, String>
 /// with `None`. Its configured accounts start syncing at once. Blocks on
 /// SQLite.
 ///
-/// `discover` looks up the servers of new addresses on the network.
-pub fn open(database: Option<&Path>, secrets: Keychain, discover: bool) -> Result<Engine, Failure> {
+/// `discover` looks up the servers of new addresses on the network. `cloud`
+/// is FluxMail's service, which signs in to Gmail and Outlook.
+pub fn open(
+    database: Option<&Path>,
+    secrets: Keychain,
+    discover: bool,
+    cloud: Option<Arc<CloudMailboxes>>,
+) -> Result<Engine, Failure> {
     let storage = match database {
         Some(path) => SqliteStorage::open(path),
         None => SqliteStorage::open_in_memory(),
@@ -74,20 +83,26 @@ pub fn open(database: Option<&Path>, secrets: Keychain, discover: bool) -> Resul
         Services {
             // The folder of the database is the program's own.
             scratch: database.and_then(Path::parent).map(Path::to_owned),
-            ..services(Box::new(storage), Box::new(secrets), discover)
+            ..services(Box::new(storage), Box::new(secrets), discover, cloud)
         },
         EngineOptions::default(),
     ))
 }
 
 /// The native services over `storage` and `secrets`; see [`open`].
-pub fn services(storage: Box<dyn Storage>, secrets: Box<dyn Secrets>, discover: bool) -> Services {
+pub fn services(
+    storage: Box<dyn Storage>,
+    secrets: Box<dyn Secrets>,
+    discover: bool,
+    cloud: Option<Arc<CloudMailboxes>>,
+) -> Services {
     // One network for the whole process: the engine updates it from the
     // settings it keeps, and every connector and HTTP client reads it when
     // it connects.
     let network = Network::new();
     // The resolvers discovery asks, in its order.
     let dns: Arc<dyn Dns> = Arc::new(DohResolver::new(&network, Autoconfig::DEFAULT_RESOLVERS));
+    let own = Box::new(NativeAuthorizer::new(network.clone()));
     Services {
         storage,
         secrets,
@@ -98,7 +113,15 @@ pub fn services(storage: Box<dyn Storage>, secrets: Box<dyn Secrets>, discover: 
         gmail: Box::new(GmailConnector::new(network.clone())),
         submitter: Box::new(SmtpSubmitter::new(network.clone())),
         sieve: Box::new(ManageSieveConnector::new(network.clone())),
-        authorizer: Box::new(NativeAuthorizer::new(network.clone())),
+        authorizer: match cloud {
+            Some(mailboxes) => Box::new(CloudAuthorizer::new(
+                own,
+                &network,
+                mailboxes,
+                Arc::new(SystemClock),
+            )),
+            None => own,
+        },
         crypto: Box::new(Cryptography::new(Arc::new(SystemClock))),
         unsubscribe_http: Box::new(OneClickHttp::new(network.clone(), Arc::clone(&dns))),
         list_verifier: Box::new(DkimListVerifier::new(

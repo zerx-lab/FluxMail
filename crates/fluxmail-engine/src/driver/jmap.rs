@@ -179,14 +179,22 @@ fn login(
     supplied: Option<&str>,
     wanted: Option<&str>,
 ) -> Result<Box<dyn StoreSession>, Error> {
-    let secret = credentials::resolve(shared, account, &settings.auth, supplied)?;
-    let login = Login {
-        username: &settings.username,
-        credential: secret.credential(),
+    let connect = |credential: crate::Credential<'_>| {
+        let login = Login {
+            username: &settings.username,
+            credential,
+        };
+        shared
+            .jmap
+            .connect_account(&settings.session_url, &login, wanted)
     };
-    let mut session = shared
-        .jmap
-        .connect_account(&settings.session_url, &login, wanted)?;
+    let mut session = if let Some(supplied) = supplied {
+        // Verify exactly the supplied secret before storing it.
+        let secret = credentials::resolve(shared, account, &settings.auth, Some(supplied))?;
+        connect(secret.credential())?
+    } else {
+        credentials::sign_in(shared, account, &settings.auth, connect)?.0
+    };
     if session.opened_account() == Some("")
         || (wanted.is_some() && session.opened_account() != wanted)
     {

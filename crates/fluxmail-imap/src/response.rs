@@ -70,6 +70,10 @@ pub(crate) enum Code {
         total: Option<u32>,
     },
     /// Any other code, by its name in uppercase.
+    /// `MESSAGELIMIT limit [uid]` (RFC 9738): the command reached the most
+    /// messages the server processes at once. The uid is the lowest one it
+    /// processed, going from the highest down.
+    MessageLimit(Option<u32>),
     Other(String),
 }
 
@@ -114,6 +118,7 @@ impl Code {
             "UIDVALIDITY" => number(words.next()).map_or(Self::Other(name), Self::UidValidity),
             "UIDNEXT" => number(words.next()).map_or(Self::Other(name), Self::UidNext),
             "HIGHESTMODSEQ" => number(words.next()).map_or(Self::Other(name), Self::HighestModSeq),
+            "MESSAGELIMIT" => Self::MessageLimit(number(words.nth(1))),
             "APPENDUID" => {
                 let uid_validity = number(words.next());
                 let uids = words.next().and_then(uid_set);
@@ -845,8 +850,12 @@ fn body_part(items: &[Value<'_>], section: String) -> Option<BodyPart> {
         });
     }
 
-    let kind = items.first()?.string()?.to_ascii_lowercase();
-    let subtype = items.get(1)?.string()?.to_ascii_lowercase();
+    // Some servers send `NIL` for the type of a part they could not read
+    // (Gmail, Exchange): it is a file of an unknown kind.
+    let (kind, subtype) = match (items.first()?.string(), items.get(1)?.string()) {
+        (Some(kind), Some(subtype)) => (kind.to_ascii_lowercase(), subtype.to_ascii_lowercase()),
+        _ => (String::from("application"), String::from("octet-stream")),
+    };
     let params = items.get(2).map(params).unwrap_or_default();
     let content_id = items
         .get(3)

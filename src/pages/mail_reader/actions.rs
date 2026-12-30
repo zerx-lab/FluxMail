@@ -303,7 +303,7 @@ fn unsubscribe_dialog(
         ui::ModalPlacement::Center,
         close,
         view()
-            .child(ui::dialog_header(tr(title), close))
+            .child(ui::dialog_title(tr(title), close))
             .child(
                 scroll().max_h(px(288.0)).child(
                     ui::dialog_body()

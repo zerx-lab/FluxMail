@@ -2,22 +2,26 @@
 //! theme, a language). Semantically a radio group: one Tab stop, arrows
 //! move and pick, Space picks; each option is a radio named by its label.
 //! A stacked choice puts its options one per full-width row instead, the
-//! picked one checked, where fingers press.
+//! picked one checked, where fingers press. A [`select`] holds a longer or
+//! growing set of options behind the one picked.
 
 use std::rc::Rc;
 
-use nsh_base::{radio, radio_group, theme};
+use nsh_base::{MenuElement, radio, radio_group, theme};
 use nsh_core::prelude::*;
 
 use super::{
     UiLabel,
+    form::{Setting, setting},
     icon::{Icon, IconSize, icon},
+    menu::{check_menu_item, dropdown_field_trigger, menu},
     motion::settle,
     tokens::{
         DISABLED_OPACITY, GROUP_INSET, HAIRLINE, RING_WIDTH, SWATCH_SIZE, control_height,
         small_radius, touch_slop,
     },
 };
+use crate::i18n::tr;
 
 /// One option: its value, its label's key, and a swatch of its color where
 /// the option is one.
@@ -79,6 +83,48 @@ pub(crate) fn choice<T: Copy + PartialEq + 'static>(
     }
 }
 
+/// A select among `options`, named by the translation of `label` and what is
+/// picked. The caller owns the value, as a [`choice`]'s does.
+pub(crate) fn select<T: Copy + PartialEq + 'static>(
+    label: &'static str,
+    options: Vec<ChoiceOption<T>>,
+    selected: impl Fn() -> T + Copy + 'static,
+    on_select: impl Fn(T) + Copy + 'static,
+) -> MenuElement {
+    let labels: Rc<[(T, UiLabel)]> = options
+        .into_iter()
+        .map(|option| (option.value, option.label))
+        .collect();
+    let items = Rc::clone(&labels);
+    let shown = move || {
+        let now = selected();
+        labels
+            .iter()
+            .find(|(value, _)| *value == now)
+            .map(|(_, label)| label.resolve())
+            .unwrap_or_default()
+    };
+    let named = shown.clone();
+    let trigger = dropdown_field_trigger(
+        shown,
+        move || format!("{}, {}", nsh_core::t!(label), named()),
+        || true,
+    );
+    menu(trigger, false).children(
+        items
+            .iter()
+            .cloned()
+            .map(|(value, label)| {
+                check_menu_item(
+                    move || label.resolve().to_string(),
+                    move || selected() == value,
+                    move || on_select(value),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
 impl<T: Copy + PartialEq + 'static> Choice<T> {
     /// Start keyboard navigation on the currently selected option.
     pub(crate) fn auto_focus(mut self) -> Self {
@@ -90,6 +136,17 @@ impl<T: Copy + PartialEq + 'static> Choice<T> {
     pub(crate) fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
         self.disabled = Rc::new(disabled);
         self
+    }
+
+    /// The choice as a form's row, its label at the start; a stacked one
+    /// goes under it.
+    pub(crate) fn row(self) -> Setting {
+        let row = setting(tr(self.label));
+        if self.stacked {
+            row.stacked().control(self)
+        } else {
+            row.control(self)
+        }
     }
 
     /// One option per full-width row where fingers press (a settings
@@ -206,7 +263,7 @@ impl<T: Copy + PartialEq + 'static> IntoElement for Choice<T> {
             .gap_0p5()
             .p(GROUP_INSET)
             .rounded(move || theme().radius)
-            .bg(move || theme().muted)
+            .bg(move || theme().secondary)
             .children(items.collect::<Vec<_>>())
             .into_element()
     }

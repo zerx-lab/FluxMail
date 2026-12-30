@@ -13,14 +13,15 @@ use fluxmail_proto::{
 
 use super::replay::EXPUNGE_BATCH;
 use super::*;
+use crate::Clock as _;
 use crate::ops::Origin;
 use crate::shared::Shared;
 use crate::testing::{Fixture, manual_sync};
 use crate::{
-    AuthError, Authorizer, BackfillPage, Delta, Engine, Envelope, FlagEdits, IdleOutcome,
-    Interrupt, Login, MailboxUpdate, PendingGrant, Refreshed, RemoteEdit, RemoteFolder, RemoteItem,
-    RemoteReceipt, SearchHits, SecretSlot, Secrets, ServerIdentity, StoreConnector, StoreFeatures,
-    Token, TokenPurpose,
+    AuthError, Authorizer, BackfillPage, Delta, Engine, EngineOptions, Envelope, FlagEdits,
+    IdleOutcome, Interrupt, Login, MailboxUpdate, PendingGrant, Refreshed, RemoteEdit,
+    RemoteFolder, RemoteItem, RemoteReceipt, SearchHits, SecretSlot, Secrets, ServerIdentity,
+    StoreConnector, StoreFeatures, Token, TokenPurpose,
 };
 
 pub(crate) enum Action {
@@ -29,9 +30,21 @@ pub(crate) enum Action {
         bearer: &'static str,
     },
     Folders(Vec<RemoteFolder>),
+    FoldersFailure(RemoteError),
+    IdentitiesFailure(RemoteError),
+    /// A folder creation the server answers with this error.
+    CreateFolderFailure(RemoteError),
     Delta(&'static str, Option<&'static str>, Delta),
+    /// A folder the server does not list.
+    DeltaFailure(&'static str, RemoteError),
     PageFailure(RemoteError),
     Older(&'static str, &'static str, Vec<RemoteItem>),
+    /// A page of old mail with files: folder, position, answer.
+    Files(
+        &'static str,
+        (Option<i64>, u32),
+        Result<crate::ArchivePage, RemoteError>,
+    ),
     Backfill(&'static str, &'static str, Vec<RemoteItem>, &'static str),
     Search(&'static str, SearchCriteria, Vec<RemoteItem>),
     DuringSearch(Box<dyn FnOnce() + Send>),
@@ -272,10 +285,11 @@ impl StoreSession for Script {
         reason = "Unexpected folder calls fail the test"
     )]
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
-        let Some(Action::Folders(folders)) = self.next() else {
-            panic!("expected folders")
-        };
-        Ok(folders)
+        match self.next() {
+            Some(Action::Folders(folders)) => Ok(folders),
+            Some(Action::FoldersFailure(error)) => Err(error),
+            _ => panic!("expected folders"),
+        }
     }
 
     #[expect(
@@ -288,11 +302,17 @@ impl StoreSession for Script {
         state: Option<&str>,
         _limit: u32,
     ) -> Result<Delta, RemoteError> {
-        let Some(Action::Delta(expected_folder, expected_state, result)) = self.next() else {
-            panic!("unexpected delta for {folder} from {state:?}")
-        };
-        assert_eq!((folder, state), (expected_folder, expected_state));
-        Ok(result)
+        match self.next() {
+            Some(Action::Delta(expected_folder, expected_state, result)) => {
+                assert_eq!((folder, state), (expected_folder, expected_state));
+                Ok(result)
+            }
+            Some(Action::DeltaFailure(expected, error)) => {
+                assert_eq!(folder, expected);
+                Err(error)
+            }
+            _ => panic!("unexpected delta for {folder} from {state:?}"),
+        }
     }
 
     fn take_sync_error(&mut self) -> Option<RemoteError> {
@@ -310,6 +330,24 @@ impl StoreSession for Script {
 
     fn reports_whole_folder(&self, state: &str) -> bool {
         !state.starts_with("partial-")
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the scripted archive request"
+    )]
+    fn archive_page(
+        &mut self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        _count: u32,
+    ) -> Result<crate::ArchivePage, RemoteError> {
+        let Some(Action::Files(expected, position, answer)) = self.next() else {
+            panic!("expected a page of files");
+        };
+        assert_eq!((folder, (until, skip)), (expected, position));
+        answer
     }
 
     #[expect(
@@ -496,7 +534,7 @@ impl StoreSession for Script {
     fn list_ids(
         &mut self,
         folder: &str,
-        _before: i64,
+        _criteria: &SearchCriteria,
         page: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>), RemoteError> {
         let Some(Action::Ids(expected_folder, expected_page, result)) = self.next() else {
@@ -545,6 +583,11 @@ impl StoreSession for Script {
         name: &str,
         _role: Option<fluxmail_proto::MailboxRole>,
     ) -> Result<String, RemoteError> {
+        if let Some(Action::CreateFolderFailure(error)) =
+            self.next_if(|action| matches!(action, Action::CreateFolderFailure(_)))
+        {
+            return Err(error);
+        }
         let Some(Action::CreateFolder(above, wanted, id)) = self.next() else {
             panic!("unexpected folder creation")
         };
@@ -814,8 +857,11 @@ impl StoreSession for Script {
     }
 
     fn server_identities(&mut self) -> Result<Vec<ServerIdentity>, RemoteError> {
-        match self.next_if(|action| matches!(action, Action::Identities(_))) {
+        match self.next_if(|action| {
+            matches!(action, Action::Identities(_) | Action::IdentitiesFailure(_))
+        }) {
             Some(Action::Identities(identities)) => Ok(identities),
+            Some(Action::IdentitiesFailure(error)) => Err(error),
             _ => Err(RemoteError::new(
                 RemoteErrorKind::Unsupported,
                 "the server does not list sender identities",
@@ -983,6 +1029,13 @@ impl Rig {
         StoreDriver::new(Box::new(script.clone()), self.placement, None)
     }
 
+    /// A full round of a driver that is kept, as between two reconnects.
+    fn round(&self, driver: &mut StoreDriver) {
+        driver
+            .sync(&self.ctx(), &FULL, &mut |_| ControlFlow::Continue(()))
+            .unwrap();
+    }
+
     fn mailbox(&self, remote: &str) -> StoredMailbox {
         self.shared
             .lock()
@@ -1045,6 +1098,7 @@ fn item(id: &str, date: i64) -> RemoteItem {
         to: vec![],
         cc: vec![],
         date,
+        received: Some(date),
         size: 1,
         flags: MessageFlags::default(),
         keywords: vec![],
@@ -1062,10 +1116,10 @@ fn delta(items: Vec<RemoteItem>, state: &str, more: bool, reset: bool) -> Delta 
     Delta {
         arrived: items.iter().map(|item| item.id.clone()).collect(),
         upserted: items,
-        removed: vec![],
         state: state.to_owned(),
         more,
         reset,
+        ..Delta::default()
     }
 }
 
@@ -2002,6 +2056,121 @@ fn checkpoint_backfill_ignores_search_and_survives_reconnect_and_history() {
 }
 
 #[test]
+fn old_mail_is_examined_from_where_it_was_left_and_stored_only_when_opened() {
+    use crate::driver::Archived;
+
+    let rig = Rig::new(Placement::Direct);
+    let held = |id: &str, date: i64, files: usize| {
+        let file = |n: usize| fluxmail_proto::Attachment {
+            part: PartId(String::new()),
+            name: Some(format!("{id}-{n}.pdf")),
+            mime_type: "application/pdf".to_owned(),
+            size: 1,
+            content_id: None,
+            inline: false,
+            location: fluxmail_proto::AttachmentLocation::Remote,
+        };
+        Some(crate::ArchivedFiles::of(
+            item(id, date),
+            (0..files).map(file).collect(),
+        ))
+    };
+    // Received at that time, how many of them: their dates are of no account.
+    let page = |messages, more, oldest| {
+        Ok(crate::ArchivePage {
+            messages,
+            more,
+            oldest: Some(oldest),
+        })
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("root", "Inbox", None, 9)]),
+        Action::Delta(
+            "root",
+            None,
+            delta(vec![item("new", 300)], "i", false, false),
+        ),
+        Action::Files(
+            "root",
+            (None, 0),
+            page(vec![held("a", 7, 1), held("b", 100, 2)], true, (100, 1)),
+        ),
+        // A page that is lost is asked for again as it was.
+        Action::Files(
+            "root",
+            (Some(100), 1),
+            Err(RemoteError::new(RemoteErrorKind::RateLimited, "slow down")),
+        ),
+        // One of the same second, one that cannot be read, one without files.
+        Action::Files(
+            "root",
+            (Some(100), 1),
+            page(
+                vec![held("c", 100, 1), None, held("d", 100, 0)],
+                true,
+                (100, 2),
+            ),
+        ),
+        Action::Files(
+            "root",
+            (Some(100), 4),
+            page(vec![held("e", 300, 1)], false, (50, 1)),
+        ),
+        Action::Item("root", "b", Ok(Some(item("b", 100)))),
+        Action::Item("root", "c", Ok(None)),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("root").mailbox.id;
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    let request = Request::Archive {
+        mailbox: inbox,
+        count: 100,
+    };
+    let coverage = || {
+        let storage = rig.shared.lock().unwrap();
+        storage.archive_coverage(inbox).unwrap().unwrap()
+    };
+    let mut examine = || driver.serve(&ctx, &request).and_then(Reply::archived);
+    assert_eq!(examine().unwrap(), Archived::Advanced);
+    let first = coverage();
+    assert!(examine().is_err());
+    assert_eq!(coverage(), first);
+    assert_eq!(examine().unwrap(), Archived::Advanced);
+    assert_eq!(examine().unwrap(), Archived::Complete);
+    // Nothing is asked once all was examined.
+    assert_eq!(examine().unwrap(), Archived::Complete);
+    let whole = coverage();
+    assert_eq!(
+        (whole.examined, whole.missed, whole.oldest),
+        (6, 1, Some(50))
+    );
+    let account = rig.mailbox("root").mailbox.account;
+    let stored = |remote: &str| {
+        let storage = rig.shared.lock().unwrap();
+        !storage
+            .refs_by_remote(inbox, &[remote.to_owned()])
+            .unwrap()
+            .is_empty()
+    };
+    assert_eq!(rig.shared.lock().unwrap().archive_len(account).unwrap(), 4);
+    assert!(stored("new") && !stored("a") && !stored("b"));
+
+    let mut open = |remote: &str| {
+        let request = Request::OpenArchived {
+            mailbox: inbox,
+            remote: remote.to_owned(),
+        };
+        let reply = driver.serve(&ctx, &request).unwrap();
+        reply.hits().unwrap().0.len()
+    };
+    assert_eq!(open("b"), 1);
+    assert_eq!(open("c"), 0);
+    assert!(stored("b") && !stored("a") && !stored("c"));
+    script.assert_done();
+}
+
+#[test]
 fn search_older_and_mime_parts_are_available_through_store_requests() {
     let rig = Rig::new(Placement::Direct);
     let criteria = SearchCriteria {
@@ -2496,6 +2665,119 @@ fn read_here(rig: &Rig, id: MessageId) {
 fn is_seen(rig: &Rig, id: MessageId) -> bool {
     let location = rig.shared.lock().unwrap().message_location(id).unwrap();
     location.unwrap().flags.seen
+}
+
+/// The server's own answer that it failed.
+fn failed() -> RemoteError {
+    RemoteError::new(RemoteErrorKind::Unreachable, "HTTP 500").as_answer()
+}
+
+#[test]
+fn a_folder_the_server_fails_at_does_not_keep_mail_from_the_others() {
+    let rig = Rig::new(Placement::Direct);
+    let folders = || {
+        Action::Folders(vec![
+            folder("bad", "Bad", None, 1),
+            folder("good", "Good", None, 1),
+        ])
+    };
+    let script = Script::new([
+        folders(),
+        Action::DeltaFailure("bad", failed()),
+        Action::Delta("good", None, delta(vec![item("a", 1)], "g1", false, false)),
+        // The one that failed comes last now.
+        folders(),
+        Action::Delta("good", Some("g1"), delta(vec![], "g2", false, false)),
+        Action::Delta("bad", None, delta(vec![item("b", 1)], "b1", false, false)),
+        // And in its place again once it went well.
+        folders(),
+        Action::Delta("bad", Some("b1"), delta(vec![], "b1", false, false)),
+        Action::Delta("good", Some("g2"), delta(vec![], "g2", false, false)),
+    ]);
+    let mut driver = rig.driver(&script);
+    let mut round = || {
+        driver
+            .sync(&rig.ctx(), &FULL, &mut |_| ControlFlow::Continue(()))
+            .unwrap();
+        driver.take_refusal().map(|error| error.kind)
+    };
+    assert_eq!(round(), Some(RemoteErrorKind::Deferred));
+    rig.message(rig.mailbox("good").mailbox.id, "a");
+    assert_eq!(round(), None);
+    rig.message(rig.mailbox("bad").mailbox.id, "b");
+    assert_eq!(round(), None);
+    script.assert_done();
+}
+
+#[test]
+fn a_server_that_fails_at_every_folder_ends_the_round() {
+    let rig = Rig::new(Placement::Direct);
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("a", "A", None, 1),
+            folder("b", "B", None, 1),
+            folder("c", "C", None, 1),
+            folder("d", "D", None, 1),
+        ]),
+        Action::DeltaFailure("a", failed()),
+        Action::DeltaFailure("b", failed()),
+        Action::DeltaFailure("c", failed()),
+    ]);
+    assert!(matches!(
+        rig.run(&script, &FULL),
+        Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unreachable
+    ));
+    script.assert_done();
+}
+
+#[test]
+fn a_change_the_server_fails_at_holds_back_neither_the_others_nor_new_mail() {
+    let rig = Rig::new(Placement::Direct);
+    let seen = MessageFlags {
+        seen: true,
+        ..MessageFlags::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("a", 2), item("b", 1)], "s1", false, false),
+        ),
+        // Both, then each on its own.
+        Action::FlagsFailure(failed()),
+        Action::FlagsFailure(failed()),
+        Action::Flags(vec![RemoteEdit {
+            id: "b".to_owned(),
+            flags: seen,
+            edits: FlagEdits {
+                flags: seen,
+                ..FlagEdits::default()
+            },
+        }]),
+        Action::Delta(
+            "in",
+            Some("s1"),
+            delta(vec![item("new", 3)], "s2", false, false),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let (a, b) = (rig.message(inbox, "a"), rig.message(inbox, "b"));
+    read_here(&rig, a);
+    read_here(&rig, b);
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    script.assert_done();
+    rig.message(inbox, "new");
+    // The change stays, here and for the next round.
+    assert!(is_seen(&rig, a) && is_seen(&rig, b));
+    let waiting = rig
+        .shared
+        .lock()
+        .unwrap()
+        .dirty_messages(rig.account)
+        .unwrap();
+    assert_eq!(waiting.iter().map(|item| item.id).collect::<Vec<_>>(), [a]);
 }
 
 #[test]
@@ -4719,6 +5001,112 @@ fn a_message_a_new_listing_left_out_stays_until_the_server_says_it_is_gone() {
 }
 
 #[test]
+fn a_change_that_could_not_be_read_is_asked_for_until_the_server_gives_it() {
+    let mut rig = Rig::new(Placement::Direct);
+    let read = |id: &str, date| RemoteItem {
+        flags: MessageFlags {
+            seen: true,
+            ..MessageFlags::default()
+        },
+        ..item(id, date)
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("b", 2), item("a", 1)], "s1", false, false),
+        ),
+        // The state can stay the same, and a message can be unknown here.
+        Action::Delta(
+            "in",
+            Some("s1"),
+            Delta {
+                recheck: vec!["a".to_owned(), "elsewhere".to_owned()],
+                ..delta(vec![], "s1", false, false)
+            },
+        ),
+        Action::Item(
+            "in",
+            "a",
+            Err(RemoteError::new(RemoteErrorKind::Protocol, "HTTP 400")),
+        ),
+        Action::Delta("in", Some("s1"), delta(vec![], "s2", false, false)),
+        Action::Item("in", "a", Ok(Some(read("a", 1)))),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let only = Scope::Only(vec![inbox]);
+    rig.run(&script, &only).unwrap();
+
+    rig.restart();
+    rig.run(&script, &only).unwrap();
+    script.assert_done();
+    let a = rig.message(inbox, "a");
+    let location = rig.shared.lock().unwrap().message_location(a).unwrap();
+    assert!(location.unwrap().flags.seen);
+    assert_eq!(rig.mailbox("in").sync_state.as_deref(), Some("s2"));
+}
+
+#[test]
+fn a_message_the_server_gives_in_part_keeps_its_answered_and_forwarded_marks() {
+    let rig = Rig::new(Placement::Direct);
+    let marked = MessageFlags {
+        answered: true,
+        forwarded: true,
+        ..MessageFlags::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                vec![RemoteItem {
+                    flags: marked,
+                    ..item("a", 1)
+                }],
+                "s1",
+                false,
+                false,
+            ),
+        ),
+        Action::Delta(
+            "in",
+            Some("s1"),
+            Delta {
+                bare: vec!["a".to_owned()],
+                ..delta(
+                    vec![RemoteItem {
+                        flags: MessageFlags {
+                            seen: true,
+                            ..MessageFlags::default()
+                        },
+                        ..item("a", 1)
+                    }],
+                    "s2",
+                    false,
+                    false,
+                )
+            },
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    script.assert_done();
+    let a = rig.message(inbox, "a");
+    let location = rig.shared.lock().unwrap().message_location(a).unwrap();
+    assert_eq!(
+        location.unwrap().flags,
+        MessageFlags {
+            seen: true,
+            ..marked
+        }
+    );
+}
+
+#[test]
 fn a_search_hit_no_delta_tells_of_is_asked_for_until_a_listing_names_it() {
     let mut rig = Rig::new(Placement::Pending);
     let criteria = SearchCriteria {
@@ -5728,6 +6116,159 @@ fn older_mail_that_changed_is_stored_without_being_news() {
     rig.message(inbox, "old");
 }
 
+#[test]
+fn new_mail_a_search_stored_before_its_delta_is_still_news() {
+    let rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        subject: Some("match".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let now = rig.fixture.clock.now();
+    let old = item("old", now - 86_400);
+    let new = item("new", now);
+    // A delta that calls both arrived: a server may say so of mail that was
+    // moved away and back.
+    let next = delta(vec![old.clone(), new.clone()], "s2", false, false);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", now - 60)], "s1", false, false),
+        ),
+        Action::Search("in", criteria.clone(), vec![new.clone(), old]),
+        Action::Delta("in", Some("s1"), next),
+        Action::Delta("in", Some("s2"), delta(vec![new], "s3", false, false)),
+    ]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    driver
+        .sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let events = rig.shared.subscribe();
+    let request = Request::Search {
+        approval: None,
+        mailboxes: vec![inbox],
+        criteria,
+        limit: 10,
+    };
+    driver.serve(&ctx, &request).unwrap();
+    let new = rig.message(inbox, "new");
+    let drain = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(news(&drain()).is_empty(), "the sync tells of it");
+
+    // A new connection has to tell of it all the same.
+    drop(driver);
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+
+    assert_eq!(news(&drain()), [(rig.account, vec![new])]);
+    assert_eq!(rig.signals.take_arrivals(), [new]);
+
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+
+    script.assert_done();
+    assert!(news(&drain()).is_empty(), "nothing is news twice");
+    assert!(rig.signals.take_arrivals().is_empty());
+}
+
+#[test]
+fn older_mail_a_request_loaded_is_not_news_when_a_delta_lists_it() {
+    let rig = Rig::new(Placement::Direct);
+    let now = rig.fixture.clock.now();
+    let mut read = item("old", now - 86_400);
+    read.flags.seen = true;
+    // A JMAP server without `queryChanges` calls a message whose flags alone
+    // changed arrived while the engine is to say whether it holds it.
+    let unread = item("old", now - 86_400);
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", now - 60)], "s1", false, false),
+        ),
+        Action::Older("in", "first", vec![read]),
+        Action::Delta("in", Some("s1"), delta(vec![unread], "s2", false, false)),
+    ]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    driver
+        .sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let request = Request::Older {
+        mailbox: inbox,
+        count: 1,
+    };
+    driver.serve(&ctx, &request).unwrap();
+    let events = rig.shared.subscribe();
+
+    driver
+        .sync(&ctx, &Scope::Only(vec![inbox]), &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+
+    script.assert_done();
+    let round: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(news(&round).is_empty());
+    assert!(rig.signals.take_arrivals().is_empty());
+}
+
+#[test]
+fn a_delta_forgets_the_mail_a_request_stored_that_it_did_not_report() {
+    let rig = Rig::new(Placement::Direct);
+    let criteria = SearchCriteria {
+        subject: Some("match".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let now = rig.fixture.clock.now();
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 1)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("first", now - 60)], "s1", false, false),
+        ),
+        Action::Search("in", criteria.clone(), vec![item("found", now)]),
+        Action::Delta("in", Some("s1"), delta(vec![], "s2", false, false)),
+        // Moved out and back between two rounds: news to nobody.
+        Action::Delta(
+            "in",
+            Some("s2"),
+            delta(vec![item("found", now)], "s3", false, false),
+        ),
+    ]);
+    let mut driver = rig.driver(&script);
+    let ctx = rig.ctx();
+    driver
+        .sync(&ctx, &FULL, &mut |_| ControlFlow::Continue(()))
+        .unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let request = Request::Search {
+        approval: None,
+        mailboxes: vec![inbox],
+        criteria,
+        limit: 10,
+    };
+    driver.serve(&ctx, &request).unwrap();
+    let events = rig.shared.subscribe();
+
+    for _ in 0..2 {
+        driver
+            .sync(&ctx, &Scope::Only(vec![inbox]), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+    }
+
+    script.assert_done();
+    let rounds: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(news(&rounds).is_empty());
+    assert!(rig.signals.take_arrivals().is_empty());
+}
+
 /// A Gmail account whose message `mail` has the labels Work and Work/Sub.
 fn labeled() -> (Rig, MessageId) {
     let rig = Rig::new(Placement::Direct);
@@ -5821,6 +6362,486 @@ fn a_label_renamed_here_is_renamed_on_the_stored_messages_once_the_server_has() 
 
 fn put_off() -> RemoteError {
     RemoteError::new(RemoteErrorKind::Deferred, "try again later")
+}
+
+/// Makes the folder `name` here, at the top level, and queues its creation.
+fn create_here(rig: &Rig, name: &str) -> MailboxId {
+    let path = vec![name.to_owned()];
+    let made = rig
+        .shared
+        .lock()
+        .unwrap()
+        .insert_mailbox(
+            rig.account,
+            &crate::MailboxRecord {
+                remote: ops::placeholder_remote(&path),
+                path,
+                role: MailboxRole::Other,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox
+        .id;
+    rig.queue(Op::CreateMailbox {
+        mailbox: made,
+        parent: None,
+        name: name.to_owned(),
+        role: None,
+    });
+    made
+}
+
+#[test]
+fn a_folder_made_though_the_server_failed_is_adopted_not_listed_twice() {
+    let rig = Rig::new(Placement::Direct);
+    let inbox = || folder("in", "Inbox", None, 0);
+    let script = Script::new([
+        Action::Folders(vec![inbox()]),
+        Action::Delta("in", None, delta(vec![], "s1", false, false)),
+        Action::CreateFolderFailure(failed()),
+        // The round goes on without listing the folders.
+        Action::Delta(
+            "in",
+            Some("s1"),
+            delta(vec![item("a", 1)], "s2", false, false),
+        ),
+        // Rounds that would list nothing do not use the wait up.
+        Action::CreateFolderFailure(failed()),
+        Action::CreateFolderFailure(failed()),
+        Action::CreateFolderFailure(failed()),
+        // Nor does "not now" tell that the first try made nothing.
+        Action::CreateFolderFailure(put_off()),
+        Action::Delta("in", Some("s2"), delta(vec![], "s2", false, false)),
+        // The next one is answered with the folder that was made.
+        Action::CreateFolder(None, "New", "new"),
+        Action::Folders(vec![inbox(), folder("new", "New", None, 0)]),
+        Action::Delta("in", Some("s2"), delta(vec![], "s3", false, false)),
+        Action::Delta("new", None, delta(vec![], "n1", false, false)),
+    ]);
+    let mut driver = rig.driver(&script);
+    rig.round(&mut driver);
+    let made = create_here(&rig, "New");
+    // That it was throttled before does not make it less likely to be there.
+    {
+        let mut storage = rig.shared.lock().unwrap();
+        let queued = storage.queued_ops(rig.account).unwrap()[0].id;
+        for _ in 0..3 {
+            storage.fail_op(queued, "HTTP 429").unwrap();
+        }
+    }
+
+    rig.round(&mut driver);
+    rig.message(rig.mailbox("in").mailbox.id, "a");
+    assert!(driver.unsynced().unwrap().listing, "it is made up for");
+    for _ in 0..3 {
+        driver
+            .sync(&rig.ctx(), &Scope::Only(vec![]), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+    }
+    rig.round(&mut driver);
+    rig.round(&mut driver);
+
+    script.assert_done();
+    assert!(driver.unsynced().is_none());
+    assert_eq!(rig.mailbox("new").mailbox.id, made);
+    assert!(queue_is_empty(&rig));
+}
+
+/// Stores a message to be imported into `mailbox`, as an import does, and
+/// queues its upload.
+fn import_here(rig: &Rig, mailbox: MailboxId, message_id: Option<&str>) -> MessageId {
+    let message = crate::NewMessage {
+        pending: true,
+        subject: "imported".to_owned(),
+        date: 1_700_000_000,
+        raw: Some(RAW.to_vec()),
+        links: crate::ThreadLinks {
+            message_id: message_id.map(str::to_owned),
+            ..crate::ThreadLinks::default()
+        },
+        ..crate::NewMessage::default()
+    };
+    let id = rig
+        .shared
+        .lock()
+        .unwrap()
+        .insert_messages(mailbox, vec![message])
+        .unwrap()
+        .added[0]
+        .id;
+    rig.queue(Op::Append {
+        mailbox,
+        items: vec![id],
+        sources: Vec::new(),
+        started: None,
+    });
+    id
+}
+
+#[test]
+fn an_import_stored_though_the_server_failed_is_neither_doubled_nor_news() {
+    let rig = Rig::new(Placement::Pending);
+    let inbox = || Action::Folders(vec![folder("in", "Inbox", None, 0)]);
+    let stored = RemoteItem {
+        message_id: Some("m@example.com".to_owned()),
+        ..item("stored", 1_700_000_000)
+    };
+    let lookup = |found| {
+        Action::Search(
+            "in",
+            SearchCriteria {
+                since: Some(1_700_000_000),
+                before: Some(1_700_000_001),
+                ..SearchCriteria::default()
+            },
+            found,
+        )
+    };
+    let script = Script::new([
+        inbox(),
+        Action::Delta("in", None, delta(vec![], "s1", false, false)),
+        // The server stored it, and says that it failed: its folder is not
+        // synced before the next round looked for it.
+        Action::AppendFailure(failed()),
+        inbox(),
+        lookup(vec![stored.clone()]),
+        inbox(),
+        Action::Delta("in", Some("s1"), delta(vec![stored], "s2", false, false)),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let mailbox = rig.mailbox("in").mailbox.id;
+    let message = import_here(&rig, mailbox, Some("m@example.com"));
+    let events = rig.shared.subscribe();
+
+    let mut driver = rig.driver(&script);
+    rig.round(&mut driver);
+    let unsynced = driver.unsynced().unwrap();
+    assert_eq!(
+        (unsynced.listing, unsynced.mailboxes),
+        (false, vec![mailbox])
+    );
+    rig.round(&mut driver);
+
+    script.assert_done();
+    assert!(driver.unsynced().is_none());
+    assert_eq!(rig.message(mailbox, "stored"), message);
+    let rows = rig
+        .shared
+        .lock()
+        .unwrap()
+        .refs_by_remote(mailbox, &["stored".to_owned()])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(news(&events).is_empty());
+}
+
+#[test]
+fn an_import_that_never_gets_through_does_not_keep_new_mail_away_for_good() {
+    let rig = Rig::new(Placement::Pending);
+    let inbox = || Action::Folders(vec![folder("in", "Inbox", None, 0)]);
+    let mut actions = vec![
+        inbox(),
+        Action::Delta("in", None, delta(vec![], "s1", false, false)),
+    ];
+    for _ in 0..4 {
+        actions.extend([Action::AppendFailure(failed()), inbox()]);
+    }
+    actions.push(Action::Delta(
+        "in",
+        Some("s1"),
+        delta(vec![item("new", 1)], "s2", false, false),
+    ));
+    let script = Script::new(actions);
+    rig.run(&script, &FULL).unwrap();
+    let mailbox = rig.mailbox("in").mailbox.id;
+    import_here(&rig, mailbox, None);
+
+    let mut driver = rig.driver(&script);
+    for _ in 0..4 {
+        rig.round(&mut driver);
+    }
+
+    script.assert_done();
+    rig.message(mailbox, "new");
+}
+
+#[test]
+fn an_identity_listing_the_server_failed_at_is_tried_again() {
+    let rig = Rig::new(Placement::Pending);
+    let inbox = || Action::Folders(vec![folder("in", "Inbox", None, 0)]);
+    let script = Script::new([
+        inbox(),
+        Action::IdentitiesFailure(failed()),
+        Action::Delta("in", None, delta(vec![], "s1", false, false)),
+        inbox(),
+        Action::Delta("in", Some("s1"), delta(vec![], "s1", false, false)),
+    ]);
+    let mut driver = rig.driver(&script);
+
+    rig.round(&mut driver);
+    assert!(driver.unsynced().unwrap().listing);
+    rig.round(&mut driver);
+
+    script.assert_done();
+    assert!(driver.unsynced().is_none());
+}
+
+/// JMAP answers for each message, and says of one that failed only that it
+/// is to be tried again.
+#[test]
+fn a_change_the_server_puts_off_does_not_hold_back_its_batch() {
+    let rig = Rig::new(Placement::Direct);
+    let seen = MessageFlags {
+        seen: true,
+        ..MessageFlags::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 2)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("a", 1), item("b", 1)], "s1", false, false),
+        ),
+        Action::FlagsFailure(put_off()),
+        Action::FlagsFailure(put_off()),
+        Action::Flags(vec![RemoteEdit {
+            id: "b".to_owned(),
+            flags: seen,
+            edits: FlagEdits {
+                flags: seen,
+                ..FlagEdits::default()
+            },
+        }]),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let [a, b] = ["a", "b"].map(|name| rig.message(inbox, name));
+    read_here(&rig, a);
+    read_here(&rig, b);
+
+    rig.run(&script, &Scope::Only(vec![])).unwrap();
+
+    script.assert_done();
+    let waiting = rig
+        .shared
+        .lock()
+        .unwrap()
+        .dirty_messages(rig.account)
+        .unwrap();
+    assert_eq!(waiting.iter().map(|item| item.id).collect::<Vec<_>>(), [a]);
+}
+
+#[test]
+fn changes_the_server_always_fails_at_do_not_hold_back_the_others() {
+    let rig = Rig::new(Placement::Direct);
+    let seen = MessageFlags {
+        seen: true,
+        ..MessageFlags::default()
+    };
+    let taken = |id: &str| {
+        Action::Flags(vec![RemoteEdit {
+            id: id.to_owned(),
+            flags: seen,
+            edits: FlagEdits {
+                flags: seen,
+                ..FlagEdits::default()
+            },
+        }])
+    };
+    let names = ["a", "b", "c", "d", "e"];
+    let mut actions = vec![
+        Action::Folders(vec![folder("in", "Inbox", None, 5)]),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                names.iter().map(|name| item(name, 1)).collect(),
+                "s1",
+                false,
+                false,
+            ),
+        ),
+    ];
+    // All five, then the first three on their own: the server, it seems.
+    actions.extend(std::iter::repeat_with(|| Action::FlagsFailure(failed())).take(4));
+    // Those go last next time.
+    actions.extend([Action::FlagsFailure(failed()), taken("d"), taken("e")]);
+    actions.extend(std::iter::repeat_with(|| Action::FlagsFailure(failed())).take(3));
+    let script = Script::new(actions);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let messages = names.map(|name| rig.message(inbox, name));
+    for id in messages {
+        read_here(&rig, id);
+    }
+
+    let mut driver = rig.driver(&script);
+    for _ in 0..2 {
+        driver
+            .sync(&rig.ctx(), &Scope::Only(vec![]), &mut |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+    }
+
+    script.assert_done();
+    let waiting = rig
+        .shared
+        .lock()
+        .unwrap()
+        .dirty_messages(rig.account)
+        .unwrap();
+    let waiting: Vec<_> = waiting.iter().map(|item| item.id).collect();
+    assert_eq!(waiting, messages[..3]);
+}
+
+#[test]
+fn a_message_stored_without_its_details_gets_them_when_asked_for_again() {
+    let rig = Rig::new(Placement::Pending);
+    let inbox = || Action::Folders(vec![folder("in", "Inbox", None, 2)]);
+    let root = RemoteItem {
+        message_id: Some("root@example.com".to_owned()),
+        ..item("root", 10)
+    };
+    let bare = RemoteItem {
+        message_id: Some("reply@example.com".to_owned()),
+        size: 0,
+        ..item("reply", 20)
+    };
+    let full = RemoteItem {
+        size: 42,
+        in_reply_to: vec!["root@example.com".to_owned()],
+        references: vec!["root@example.com".to_owned()],
+        list_id: Some("list.example.com".to_owned()),
+        unsubscribe_hint: Some(fluxmail_proto::UnsubscribeHint::Web),
+        ..bare.clone()
+    };
+    let script = Script::new([
+        inbox(),
+        Action::Delta("in", None, delta(vec![root], "s1", false, false)),
+        inbox(),
+        Action::Delta(
+            "in",
+            Some("s1"),
+            Delta {
+                bare: vec!["reply".to_owned()],
+                recheck: vec!["reply".to_owned()],
+                ..delta(vec![bare], "s2", false, false)
+            },
+        ),
+        Action::Item("in", "reply", Ok(Some(full))),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let mailbox = rig.mailbox("in").mailbox.id;
+    let root = rig.message(mailbox, "root");
+    let events = rig.shared.subscribe();
+
+    rig.run(&script, &FULL).unwrap();
+
+    script.assert_done();
+    let reply = rig.message(mailbox, "reply");
+    let storage = rig.shared.lock().unwrap();
+    let rows = storage.summaries(&[root, reply]).unwrap();
+    assert_eq!(rows[1].size, 42);
+    assert_eq!(rows[1].list_id.as_deref(), Some("list.example.com"));
+    assert_eq!(
+        rows[1].unsubscribe_hint,
+        Some(fluxmail_proto::UnsubscribeHint::Web)
+    );
+    assert_eq!(rows[1].thread, rows[0].thread);
+    let links = storage.message_links(reply).unwrap().unwrap();
+    assert_eq!(links.in_reply_to, ["root@example.com"]);
+    drop(storage);
+    let filed = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, Event::MessagesUpserted(upserted)
+            if upserted.iter().any(|row| row.id == reply && row.thread == rows[0].thread))
+    });
+    assert!(filed, "the change of thread is announced");
+}
+
+/// Until its details are read a reply is not filed by its subject: it may
+/// name another conversation. A new listing of the folder has them as well.
+#[test]
+fn a_reply_without_its_details_joins_no_conversation_by_its_subject() {
+    let rig = Rig::new(Placement::Pending);
+    let inbox = || Action::Folders(vec![folder("in", "Inbox", None, 3)]);
+    let named = |id: &str, subject: &str, at: i64| RemoteItem {
+        message_id: Some(format!("{id}@example.com")),
+        subject: subject.to_owned(),
+        size: 42,
+        ..item(id, at)
+    };
+    let bare = |id: &str, at: i64| RemoteItem {
+        size: 0,
+        ..named(id, "Re: Invoice", at)
+    };
+    let naming = RemoteItem {
+        in_reply_to: vec!["real@example.com".to_owned()],
+        ..named("naming", "Re: Invoice", 30)
+    };
+    let script = Script::new([
+        inbox(),
+        Action::Delta(
+            "in",
+            None,
+            delta(
+                vec![named("real", "Order", 10), named("other", "Invoice", 20)],
+                "s1",
+                false,
+                false,
+            ),
+        ),
+        inbox(),
+        Action::Delta(
+            "in",
+            Some("s1"),
+            Delta {
+                bare: vec!["naming".to_owned(), "lost".to_owned()],
+                ..delta(
+                    vec![bare("naming", 30), bare("lost", 40)],
+                    "s2",
+                    false,
+                    false,
+                )
+            },
+        ),
+        inbox(),
+        Action::Delta(
+            "in",
+            Some("s2"),
+            delta(
+                vec![naming, named("lost", "Re: Invoice", 40)],
+                "s3",
+                false,
+                false,
+            ),
+        ),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    rig.run(&script, &FULL).unwrap();
+    let mailbox = rig.mailbox("in").mailbox.id;
+    let messages = ["real", "other", "naming", "lost"].map(|id| rig.message(mailbox, id));
+    let threads = || -> Vec<_> {
+        let storage = rig.shared.lock().unwrap();
+        let rows = storage.summaries(&messages).unwrap();
+        rows.iter().map(|row| row.thread).collect()
+    };
+    let apart: HashSet<_> = threads().into_iter().collect();
+    assert_eq!(apart.len(), 4);
+
+    rig.run(&script, &FULL).unwrap();
+
+    script.assert_done();
+    let filed = threads();
+    assert_eq!(filed[2], filed[0], "by its header");
+    assert_eq!(filed[3], filed[1], "by its subject, as it names none");
+    assert_ne!(filed[0], filed[1]);
 }
 
 #[test]
@@ -5974,6 +6995,29 @@ fn started(
     settings: ServerSettings,
     script: &Script,
 ) -> (Fixture, Engine, async_channel::Receiver<Event>, AccountId) {
+    let (fx, engine, events, account) = configured(manual_sync(3), settings, script);
+    loop {
+        match events.recv_blocking().unwrap() {
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Idle,
+                ..
+            }) => break,
+            Event::SyncStateChanged(AccountSync {
+                state: SyncState::Failed(error),
+                ..
+            }) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    (fx, engine, events, account)
+}
+
+/// Like [`started`], with the first round still to come.
+fn configured(
+    options: EngineOptions,
+    settings: ServerSettings,
+    script: &Script,
+) -> (Fixture, Engine, async_channel::Receiver<Event>, AccountId) {
     let fx = Fixture::new();
     let account = fx.account("ada@example.com").id;
     let gmail = matches!(settings, ServerSettings::Gmail(_));
@@ -5996,7 +7040,7 @@ fn started(
         services.graph = Box::new(script.clone());
     }
     services.authorizer = Box::new(NativeGrant(provider, purpose));
-    let engine = Engine::new(services, manual_sync(3));
+    let engine = Engine::new(services, options);
     let events = engine.subscribe();
     engine
         .execute(Command::ConfigureAccount {
@@ -6005,20 +7049,141 @@ fn started(
             secret: None,
         })
         .unwrap();
+    (fx, engine, events, account)
+}
+
+/// What the account's next round that ends, well or not, leaves it in, with
+/// the time it is to be tried again.
+fn outcome(events: &async_channel::Receiver<Event>) -> (SyncState, Option<i64>) {
     loop {
-        match events.recv_blocking().unwrap() {
-            Event::SyncStateChanged(AccountSync {
-                state: SyncState::Idle,
-                ..
-            }) => break,
-            Event::SyncStateChanged(AccountSync {
-                state: SyncState::Failed(error),
-                ..
-            }) => panic!("{error:?}"),
-            _ => {}
+        if let Event::SyncStateChanged(sync) = events.recv_blocking().unwrap()
+            && matches!(sync.state, SyncState::Idle | SyncState::Failed(_))
+        {
+            break (sync.state, sync.retry_at);
         }
     }
-    (fx, engine, events, account)
+}
+
+/// Options under which only what is retried syncs on its own, after `base`
+/// at first.
+fn retrying(base: Duration) -> EngineOptions {
+    EngineOptions {
+        retry_base: base,
+        retry_cap: base * 1000,
+        ..manual_sync(3)
+    }
+}
+
+fn inbox_and_another() -> Action {
+    Action::Folders(vec![
+        folder("in", "Inbox", None, 1),
+        folder("bad", "Other", None, 1),
+    ])
+}
+
+#[test]
+fn a_folder_the_server_failed_at_is_tried_again_on_its_own() {
+    let script = Script::new([
+        inbox_and_another(),
+        Action::Delta("in", None, delta(vec![], "i1", false, false)),
+        Action::DeltaFailure("bad", failed()),
+        // Neither the listing nor the other folder is asked for again.
+        Action::DeltaFailure("bad", failed()),
+        Action::Delta("bad", None, delta(vec![item("a", 1)], "b1", false, false)),
+    ]);
+    let (fx, _engine, events, account) = configured(
+        retrying(Duration::from_millis(10)),
+        ServerSettings::Graph(GraphSettings::default()),
+        &script,
+    );
+    let (state, retry_at) = outcome(&events);
+    assert!(matches!(state, SyncState::Failed(_)), "{state:?}");
+    assert!(retry_at.is_some());
+    while outcome(&events) != (SyncState::Idle, None) {}
+    let bad = remote_mailbox(&fx, account, "bad");
+    assert!(remote_message(&fx, bad, "a").is_some());
+    script.assert_done();
+}
+
+#[test]
+fn a_folder_listing_the_server_failed_at_is_tried_again() {
+    let script = Script::new([
+        Action::FoldersFailure(failed()),
+        Action::FoldersFailure(failed()),
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Delta("in", None, delta(vec![], "i1", false, false)),
+    ]);
+    let (fx, _engine, events, account) = configured(
+        retrying(Duration::from_millis(10)),
+        ServerSettings::Graph(GraphSettings::default()),
+        &script,
+    );
+    let (state, retry_at) = outcome(&events);
+    assert!(matches!(state, SyncState::Failed(_)), "{state:?}");
+    assert!(retry_at.is_some());
+    while outcome(&events) != (SyncState::Idle, None) {}
+    remote_mailbox(&fx, account, "in");
+    script.assert_done();
+}
+
+#[test]
+fn the_wait_grows_while_a_folder_keeps_failing() {
+    let script = Script::new([
+        inbox_and_another(),
+        Action::Delta("in", None, delta(vec![], "i1", false, false)),
+        Action::DeltaFailure("bad", failed()),
+        inbox_and_another(),
+        Action::Delta("in", Some("i1"), delta(vec![], "i2", false, false)),
+        Action::DeltaFailure("bad", failed()),
+        inbox_and_another(),
+        Action::Delta("in", Some("i2"), delta(vec![], "i3", false, false)),
+        Action::DeltaFailure("bad", failed()),
+    ]);
+    // Long enough for no retry to come within the test.
+    let (_fx, engine, events, account) = configured(
+        retrying(Duration::from_secs(1000)),
+        ServerSettings::Graph(GraphSettings::default()),
+        &script,
+    );
+    let mut due = vec![outcome(&events).1.unwrap()];
+    for _ in 0..2 {
+        engine
+            .execute(Command::Sync {
+                account: Some(account),
+            })
+            .unwrap();
+        due.push(outcome(&events).1.unwrap());
+    }
+    assert!(due[0] < due[1] && due[1] < due[2], "{due:?}");
+    script.assert_done();
+}
+
+#[test]
+fn a_request_throttled_with_a_wait_does_not_sign_in_again_at_once() {
+    let throttled = || {
+        RemoteError::new(RemoteErrorKind::Unreachable, "slow down")
+            .with_retry_after(Duration::from_secs(600))
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Delta("in", None, delta(vec![], "i1", false, false)),
+        Action::FoldersFailure(throttled()),
+        // What a second sign-in would be answered with.
+        Action::FoldersFailure(throttled()),
+    ]);
+    let (_fx, engine, events, account) =
+        started(ServerSettings::Graph(GraphSettings::default()), &script);
+    let signed_in = script.connects();
+
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+
+    let (state, _) = outcome(&events);
+    assert!(matches!(state, SyncState::Failed(_)), "{state:?}");
+    assert_eq!(script.connects(), signed_in);
 }
 
 fn remote_mailbox(fx: &Fixture, account: AccountId, remote: &str) -> MailboxId {
@@ -6874,6 +8039,72 @@ fn a_heavy_message_is_listed_when_opened_even_while_it_is_snoozed() {
 }
 
 #[test]
+fn undescribed_messages_are_downloaded_for_their_files_only_when_asked() {
+    let ids = ["f", "e", "d", "c", "b", "a"];
+    let items = ids.into_iter().zip((10..16).rev()).map(|(id, date)| {
+        let metadata = item(id, date);
+        RemoteItem {
+            has_attachments: None,
+            ..metadata
+        }
+    });
+    let broken = |id| Action::RawFailure(id, RemoteError::new(RemoteErrorKind::Protocol, "broken"));
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 6)]),
+        Action::Delta("in", None, delta(items.collect(), "i", false, false)),
+        // The first page: one broken message does not end it.
+        Action::Raw("f", RAW.to_vec()),
+        broken("e"),
+        Action::Raw("d", RAW.to_vec()),
+        Action::Raw("c", RAW.to_vec()),
+        // The second: the server answers for the account.
+        Action::RawFailure("b", RemoteError::new(RemoteErrorKind::Denied, "no")),
+        // Asked again: two broken ones in a row.
+        broken("e"),
+        broken("b"),
+    ]);
+    let (_fx, engine, _, account) = started(
+        ServerSettings::Gmail(fluxmail_proto::GmailSettings::default()),
+        &script,
+    );
+    let scan = |before, download| {
+        let response = engine
+            .query(Query::RefreshAttachmentIndex {
+                account: Some(account),
+                before,
+                limit: 100,
+                cached_only: Vec::new(),
+                download,
+            })
+            .unwrap();
+        let Response::RefreshAttachmentIndex(page) = response else {
+            panic!("{response:?}")
+        };
+        (page.listed, page.unavailable, page.next, page.cached_only)
+    };
+    assert_eq!(scan(None, false), (0, 6, None, vec![account]));
+
+    let (listed, unavailable, next, cached_only) = scan(None, true);
+    assert_eq!((listed, unavailable, cached_only), (3, 1, vec![]));
+    assert!(next.is_some());
+    assert_eq!(scan(next, true), (0, 2, None, vec![account]));
+    let response = engine
+        .query(Query::AttachmentResults {
+            filter: Default::default(),
+            offset: 0,
+            limit: 20,
+        })
+        .unwrap();
+    let Response::AttachmentResults(results) = response else {
+        panic!("{response:?}")
+    };
+    assert_eq!((results.total, results.incomplete), (3, 0));
+
+    assert_eq!(scan(None, true), (0, 3, None, vec![account]));
+    script.assert_done();
+}
+
+#[test]
 fn retention_download_returns_the_blob_without_populating_the_part_cache() {
     let rig = Rig::new(Placement::Direct);
     let script = Script::new([
@@ -7130,6 +8361,9 @@ fn a_read_change_marked_in_two_labels_counts_once_in_each() {
         two_counted(3, 3, 3),
         Action::Delta("in", None, delta(vec![item("a", 10)], "s", false, false)),
         Action::Delta("work", None, delta(vec![item("a", 10)], "s", false, false)),
+        // Both, then each on its own.
+        Action::FlagsFailure(put_off()),
+        Action::FlagsFailure(put_off()),
         Action::FlagsFailure(put_off()),
         two_counted(3, 3, 3),
         unchanged("in"),
@@ -7155,6 +8389,9 @@ fn a_refused_read_change_leaves_every_unread_count_and_one_still_put_off_stays_i
             delta(vec![item("a", 10), item("b", 11)], "s", false, false),
         ),
         Action::Delta("work", None, delta(vec![item("a", 10)], "s", false, false)),
+        // Both, then each on its own.
+        Action::FlagsFailure(put_off()),
+        Action::FlagsFailure(put_off()),
         Action::FlagsFailure(put_off()),
         two_counted(3, 3, 3),
         unchanged("in"),

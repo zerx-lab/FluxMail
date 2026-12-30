@@ -7,7 +7,7 @@ use fluxmail_engine::{
 use serde_json::json;
 
 use super::connect;
-use super::fake::{ACCOUNT, Fake, Garble, USER};
+use super::fake::{ACCOUNT, Fake, Garble, PastLimit, USER};
 
 const RAW: &[u8] =
     b"From: Ada <ada@example.com>\r\nTo: bob@example.org\r\nSubject: Hi\r\nMessage-ID: <s1@client.test>\r\n\r\nHello Bob";
@@ -25,6 +25,33 @@ fn uploads(fake: &Fake) -> usize {
 
 fn ids(fake: &Fake) -> (String, String) {
     fake.with(|model| (model.mailbox("Drafts"), model.mailbox("Sent")))
+}
+
+#[test]
+fn the_drafts_mailbox_is_found_past_the_limit_of_one_get() {
+    for past in [PastLimit::Truncate, PastLimit::Refuse] {
+        let fake = Fake::start();
+        let (drafts, sent) = ids(&fake);
+        fake.with(|model| {
+            model.config.max_get = 1;
+            model.config.past_mailbox_limit = Some(past);
+        });
+        let mut session = connect(&fake);
+        fake.clear_log();
+        session
+            .submit(RAW, &envelope(USER, &["bob@example.org"]), Some(&sent))
+            .unwrap();
+        let import = fake
+            .api_requests()
+            .iter()
+            .flat_map(|request| request.calls())
+            .find(|(method, _)| method == "Email/import")
+            .unwrap();
+        assert_eq!(
+            import.1["emails"]["m"]["mailboxIds"],
+            json!({ drafts: true })
+        );
+    }
 }
 
 #[test]

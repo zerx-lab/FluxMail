@@ -50,7 +50,7 @@ pub(crate) struct Issuer {
 }
 
 impl Issuer {
-    fn from_certificate(der: &[u8]) -> Option<Self> {
+    pub(crate) fn from_certificate(der: &[u8]) -> Option<Self> {
         let certificate = Certificate::from_der(der).ok()?;
         Some(Self {
             subject: certificate.tbs_certificate.subject.clone(),
@@ -59,7 +59,7 @@ impl Issuer {
     }
 
     /// A trust anchor, whose fields hold what is inside the DER sequences.
-    fn from_anchor(anchor: &TrustAnchor<'_>) -> Option<Self> {
+    pub(crate) fn from_anchor(anchor: &TrustAnchor<'_>) -> Option<Self> {
         let subject = Name::from_der(&sequence(anchor.subject.as_ref())?).ok()?;
         let info = SubjectPublicKeyInfoOwned::from_der(&sequence(
             anchor.subject_public_key_info.as_ref(),
@@ -259,24 +259,32 @@ fn verify_delegation(
     if !signing {
         return Err("the OCSP responder's certificate may not sign responses".to_owned());
     }
-    let message = tbs
-        .to_der()
-        .map_err(|_| "the OCSP responder's certificate cannot be re-encoded".to_owned())?;
-    let algorithm = delegated
-        .signature_algorithm
-        .to_der()
-        .map_err(|_| "the OCSP responder's signature algorithm is unreadable".to_owned())?;
-    if verified(
-        &issuer.key,
-        &algorithm,
-        &message,
-        delegated.signature.raw_bytes(),
-        algorithms,
-    ) {
+    if signed_by(delegated, &issuer.key, algorithms) {
         Ok(())
     } else {
         Err("the OCSP responder's certificate is not signed by the issuer".to_owned())
     }
+}
+
+/// Whether `certificate` carries a signature made by `key`.
+pub(crate) fn signed_by(
+    certificate: &Certificate,
+    key: &[u8],
+    algorithms: &WebPkiSupportedAlgorithms,
+) -> bool {
+    let (Ok(message), Ok(algorithm)) = (
+        certificate.tbs_certificate.to_der(),
+        certificate.signature_algorithm.to_der(),
+    ) else {
+        return false;
+    };
+    verified(
+        key,
+        &algorithm,
+        &message,
+        certificate.signature.raw_bytes(),
+        algorithms,
+    )
 }
 
 /// Whether `signature` over `message` is made by `key` with the algorithm
@@ -299,7 +307,7 @@ pub(crate) fn verified(
 
 /// What is inside a DER `SEQUENCE`: how rustls writes an algorithm
 /// identifier, without the outer tag and length.
-fn contents(sequence: &[u8]) -> Option<&[u8]> {
+pub(crate) fn contents(sequence: &[u8]) -> Option<&[u8]> {
     let mut reader = SliceReader::new(sequence).ok()?;
     Header::decode(&mut reader).ok()?;
     let rest = usize::try_from(reader.remaining_len()).ok()?;

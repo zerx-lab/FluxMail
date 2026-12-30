@@ -49,6 +49,8 @@ const MESSAGE_CONTENT_STEP: &str = "ALTER TABLE messages ADD COLUMN priority INT
     ) STRICT, WITHOUT ROWID;";
 
 const ATTACHMENT_USAGE_STEP: &str = include_str!("migrate/attachment_usage.sql");
+const ATTACHMENT_ARCHIVE_STEP: &str = include_str!("migrate/attachment_archive.sql");
+const ATTACHMENT_ARCHIVE_FILES_STEP: &str = include_str!("migrate/attachment_archive_files.sql");
 
 /// Schema steps; the database's `user_version` is the number applied.
 /// Append only: a released step never changes, and an entity edit comes with
@@ -646,6 +648,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     INVITATION_SENDER_STEP,
     COPIED_LOGOS_STEP,
     ATTACHMENT_USAGE_STEP,
+    ATTACHMENT_ARCHIVE_STEP,
+    ATTACHMENT_ARCHIVE_FILES_STEP,
     "CREATE TABLE message_records (
         message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
         record TEXT NOT NULL CHECK(json_valid(record))
@@ -1283,9 +1287,10 @@ pub(crate) fn prepare(
     if matches!(plan, MigrationPlan::Open) {
         return Ok(());
     }
+    let applied = align_record_preview(connection, steps, current)?;
     for (version, step) in (1_i64..)
         .zip(steps)
-        .skip_while(|(version, _)| *version <= current)
+        .skip_while(|(version, _)| *version <= applied)
     {
         apply(connection, version, step)
             .map_err(|source| OpenError::Migration { version, source })?;
@@ -1295,6 +1300,47 @@ pub(crate) fn prepare(
         remove_leftover(&origin_path(base));
     }
     Ok(())
+}
+
+/// Preview builds started writing mail records immediately after attachment
+/// usage. The two archive steps were released at those numbers instead. Only
+/// the preview has the records schema without an archive. Add both missing
+/// steps and move its version forward together, after the normal backup, so
+/// an interrupted upgrade never looks like a half-migrated released build.
+fn align_record_preview(
+    connection: &mut Connection,
+    steps: &[&str],
+    current: i64,
+) -> Result<i64, OpenError> {
+    let version = |sql: &str| {
+        (1_i64..)
+            .zip(steps)
+            .find_map(|(number, &step)| (step == sql).then_some(number))
+    };
+    let (Some(first), Some(last)) = (
+        version(ATTACHMENT_ARCHIVE_STEP),
+        version(CALENDAR_SOURCE_LINKS_STEP),
+    ) else {
+        return Ok(current);
+    };
+    if current < first || current > last - 2 {
+        return Ok(current);
+    }
+    let preview: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_records')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'messages_lists')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_master
+                WHERE name IN ('attachment_archive', 'attachment_archive_files', 'attachment_coverage'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if !preview {
+        return Ok(current);
+    }
+    let version = current + 2;
+    let sql = format!("{ATTACHMENT_ARCHIVE_STEP}\n{ATTACHMENT_ARCHIVE_FILES_STEP}");
+    apply(connection, version, &sql).map_err(|source| OpenError::Migration { version, source })?;
+    Ok(version)
 }
 
 #[derive(Clone, Copy)]

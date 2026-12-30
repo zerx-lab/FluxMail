@@ -277,6 +277,127 @@ fn a_loopback_grant_must_identify_the_account_before_the_engine_keeps_it() {
     }
 }
 
+/// A provider that honours only the grant `shared`, and what is said of a
+/// sign-in made on another device.
+struct Elsewhere(Result<Option<&'static str>, AuthErrorKind>);
+
+impl Authorizer for Elsewhere {
+    fn begin(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        _: Option<&str>,
+    ) -> Result<Box<dyn PendingGrant>, AuthError> {
+        Err(AuthError::new(AuthErrorKind::NotConfigured, "no sign-in"))
+    }
+
+    fn refresh(
+        &self,
+        _: &OAuthProvider,
+        _: TokenPurpose,
+        secret: &str,
+    ) -> Result<Refreshed, AuthError> {
+        if secret != "shared" {
+            return Err(AuthError::new(AuthErrorKind::Denied, "refused"));
+        }
+        Ok(Refreshed {
+            token: Token {
+                access_token: "access".into(),
+                expires_at: i64::MAX,
+            },
+            refresh_token: None,
+        })
+    }
+
+    fn held(
+        &self,
+        provider: &OAuthProvider,
+        purpose: TokenPurpose,
+        address: &str,
+    ) -> Result<Option<String>, AuthError> {
+        let expected = (&OAuthProvider::Google, TokenPurpose::Mail, "ada@gmail.com");
+        if (provider, purpose, address) != expected {
+            return Err(AuthError::new(AuthErrorKind::Invalid, "another account"));
+        }
+        match self.0 {
+            Ok(held) => Ok(held.map(str::to_owned)),
+            Err(kind) => Err(AuthError::new(kind, "lookup")),
+        }
+    }
+
+    fn revoke(&self, _: &OAuthProvider, _: &str) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_sign_in_made_on_another_device_serves_an_account_without_a_working_one() {
+    for (own, elsewhere, expected) in [
+        (None, Ok(Some("shared")), Ok("google\nshared")),
+        (
+            Some("google\nold"),
+            Ok(Some("shared")),
+            Ok("google\nshared"),
+        ),
+        // The account went over from another provider.
+        (Some("yahoo\nold"), Ok(Some("shared")), Ok("google\nshared")),
+        // One that works is not given up, whatever there is elsewhere.
+        (
+            Some("google\nshared"),
+            Ok(Some("other")),
+            Ok("google\nshared"),
+        ),
+        (None, Ok(None), Err(AuthErrorKind::Denied)),
+        // The one elsewhere is the one just refused, or is refused too.
+        (
+            Some("google\nold"),
+            Ok(Some("old")),
+            Err(AuthErrorKind::Denied),
+        ),
+        (None, Ok(Some("other")), Err(AuthErrorKind::Denied)),
+        // Without an answer an account that has no grant is tried again, and
+        // one whose grant is refused has to be signed in.
+        (
+            None,
+            Err(AuthErrorKind::Unreachable),
+            Err(AuthErrorKind::Unreachable),
+        ),
+        (
+            Some("google\nold"),
+            Err(AuthErrorKind::Unreachable),
+            Err(AuthErrorKind::Denied),
+        ),
+    ] {
+        let fx = Fixture::new();
+        let id = fx.account("ada@gmail.com").id;
+        let slot = SecretSlot::OAuthRefresh(id);
+        if let Some(own) = own {
+            fx.secrets.set(slot, own).unwrap();
+        }
+        let mut services = fx.services();
+        services.authorizer = Box::new(Elsewhere(elsewhere));
+        let engine = Engine::new(services, manual_sync(10));
+        let result = credentials::resolve(
+            &engine.shared,
+            id,
+            &Auth::OAuth2(OAuthProvider::Google),
+            None,
+        );
+        let kept = fx.secrets.get(slot).unwrap();
+        match (result, expected) {
+            (Ok(token), Ok(secret)) => {
+                assert!(matches!(token.credential(), Credential::Bearer("access")));
+                assert_eq!(kept.as_deref(), Some(secret));
+            }
+            (Err(crate::Error::Auth(error)), Err(kind)) => {
+                assert_eq!(error.kind, kind, "{own:?}, {elsewhere:?}");
+                assert_eq!(kept.as_deref(), own);
+            }
+            (result, _) => panic!("{own:?}, {elsewhere:?}: signed in: {}", result.is_ok()),
+        }
+    }
+}
+
 #[test]
 fn api_token_is_a_bearer_on_configuration_and_reconnect() {
     let fx = Fixture::new();
@@ -646,6 +767,8 @@ fn an_authorizer_without_the_device_grant_is_unsupported() {
         })
         .unwrap_err();
     assert_eq!(Failure::from(error).kind, FailureKind::Unsupported);
+    // The provider is asked for the code the way the account's servers are.
+    assert_eq!(fx.network.entered(), [id]);
     assert!(matches!(
         events.try_recv().unwrap(),
         Event::AuthorizationFailed {
@@ -792,6 +915,18 @@ fn a_failed_revocation_does_not_keep_the_account_or_its_grant() {
         remove(&fx, id, true),
         [(OAuthProvider::Fastmail, "refresh-1".to_owned(), true)]
     );
+}
+
+#[test]
+fn a_grant_is_given_back_through_the_accounts_network_scope() {
+    let fx = Fixture::new();
+    // Without settings it has no sync thread, which would enter it as well.
+    let id = fx.account("ada@example.com").id;
+    fx.secrets
+        .set(SecretSlot::OAuthRefresh(id), "google\nrefresh-1")
+        .unwrap();
+    assert_eq!(remove(&fx, id, false).len(), 1);
+    assert_eq!(fx.network.entered(), [id]);
 }
 
 #[test]

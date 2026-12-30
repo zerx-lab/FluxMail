@@ -29,17 +29,27 @@ export const en: Copy = {
     skip: "Skip to content",
     product: "Product",
     addMailbox: "Add a mailbox",
+    policy: "Privacy policy",
     trademarks: "Mail service names and logos belong to their owners.",
   },
   motion: { pause: "Pause motion", play: "Play motion" },
+  theme: { toLight: "Switch to light appearance", toDark: "Switch to dark appearance" },
   home: {
     meta: {
-      title: "FluxMail: one mail app for every platform",
+      title: "FluxMail: a desktop mail app for every account",
       description:
-        "Gmail, Outlook, iCloud, QQ Mail and work accounts in one app. Unified inbox, snooze, scheduled send and end-to-end encryption on macOS, Windows, Linux, Android and iOS.",
+        "Gmail, Outlook, iCloud, QQ Mail and work accounts in one app for macOS, Windows and Linux. Unified inbox, snooze, scheduled send and end-to-end encryption.",
     },
+    badge: "Open source · AGPL-3.0",
+    eyebrow: "Local-first desktop mail",
     headline: ["All your mail,", "in one place."],
-    lead: "Gmail, Outlook, iCloud, QQ Mail and work accounts in a single inbox.",
+    facts: {
+      desktop: "Desktop",
+      mobile: "Mobile",
+      mobileValue: "In development",
+    },
+    chapters: "Page sections",
+    lead: "FluxMail is a desktop mail app that brings Gmail, Outlook, iCloud, QQ Mail and work accounts into a single inbox.",
     get: "Get FluxMail",
     explore: "See features",
     mailboxes: "Supported mailboxes",
@@ -51,22 +61,22 @@ export const en: Copy = {
       gmail: "Gmail",
       icloud: "iCloud Mail",
     },
-    demoNote: "Try it. The messages are samples.",
+    demoNote: "Interactive demo with sample messages.",
     providers: {
       title: "Works with your mailbox",
-      text: "Pick yours for setup steps. Any other mailbox with IMAP, POP3 or JMAP works too.",
+      text: "Choose a mailbox for setup steps. Other mailboxes with IMAP, POP3 or JMAP work too.",
     },
     moreHelp: "More help",
     closing: {
-      title: "One inbox, desktop and mobile",
-      text: "macOS, Windows, Linux, Android and iOS.",
+      title: "Download for desktop",
+      text: "Available for macOS, Windows and Linux.",
     },
   },
   day: {
     title: "A day of mail, handled",
     merged: {
       title: "Unified inbox",
-      text: "New mail from every account in one timeline. Switch to a single account anytime.",
+      text: "New mail from every account in one view, or one account at a time.",
       rows: [
         {
           icon: "outlook",
@@ -90,14 +100,14 @@ export const en: Copy = {
     },
     later: {
       title: "Snooze",
-      text: "Pick a time. The message leaves your inbox and returns when you need it.",
+      text: "Choose a time. The message returns to your inbox then.",
       subject: "December expenses due Friday",
       from: "Dana Whitfield",
       choices: ["Later today", "Tomorrow morning", "Next week"],
     },
     letters: {
       title: "Mail merge",
-      text: "One template, one recipient list, a personal message for everyone on it.",
+      text: "One template and a recipient list, personalized for each person.",
       names: ["Ms. Reyes", "Mr. Cole", "Hannah"],
       greeting: ["Hi ", ","],
       body: "Our year-end reception is on the 30th at 2 PM in the main hall. We hope to see you there.",
@@ -132,11 +142,11 @@ export const en: Copy = {
           },
           {
             title: "Automatic setup",
-            text: "Enter your address. Server settings are filled in for you.",
+            text: "Enter your address and server settings are filled in automatically.",
           },
           {
             title: "Verification codes",
-            text: "Codes are picked out of the message, ready to copy.",
+            text: "Codes are detected in messages and ready to copy.",
           },
           {
             title: "Translation",
@@ -151,9 +161,12 @@ export const en: Copy = {
       {
         id: "organize",
         title: "Organize",
-        lead: "Important things first.",
+        lead: "Important mail first.",
         items: [
-          { title: "Snooze", text: "Move a message out of the inbox until the time you choose." },
+          {
+            title: "Snooze",
+            text: "Move a message out of the inbox and bring it back when due.",
+          },
           { title: "Reply reminders", text: "Get a reminder to follow up when no one answers." },
           {
             title: "Full-text search",
@@ -167,7 +180,7 @@ export const en: Copy = {
             title: "One-click unsubscribe",
             text: "Leave a mailing list without opening a web page.",
           },
-          { title: "Spam filter", text: "Learns from what you mark, entirely on your device." },
+          { title: "Spam filter", text: "Learns from your marks, entirely on your device." },
         ],
       },
       {
@@ -179,8 +192,8 @@ export const en: Copy = {
             title: "Scheduled send",
             text: "Choose when a message goes out. Cancel before it does.",
           },
-          { title: "Undo send", text: "Take a message back in the first few seconds." },
-          { title: "Templates", text: "Save what you write often and reuse it." },
+          { title: "Undo send", text: "Take a message back within a few seconds." },
+          { title: "Templates", text: "Save common text as templates and reuse it anytime." },
           {
             title: "Mail merge",
             text: "Import a recipient list and send each person their own message.",
@@ -194,10 +207,10 @@ export const en: Copy = {
       {
         id: "keep",
         title: "Back up",
-        lead: "Take your mail anywhere.",
+        lead: "Export, backup and sync.",
         items: [
-          { title: "Export and import", text: "Export to mbox or Maildir. Import eml files too." },
-          { title: "Backup and restore", text: "Settings, rules and contacts in one backup." },
+          { title: "Export and import", text: "Export to mbox or Maildir, and import eml files." },
+          { title: "Backup and restore", text: "Back up settings, rules and contacts together." },
           { title: "Contact sync", text: "Two-way sync with Google, Outlook and CardDAV." },
         ],
       },
@@ -212,6 +225,8 @@ export const en: Copy = {
     title: "Privacy & security",
     lead: "Your mail stays on your device. FluxMail connects directly to your mail service.",
     more: "Learn more",
+    google:
+      "When you sign in with Google, FluxMail accesses your Gmail messages, mailbox settings and contacts only so that you can read, send and organize mail and manage contacts in the app.",
     points: [
       {
         title: "Passwords in the system keychain",
@@ -219,7 +234,7 @@ export const en: Copy = {
       },
       {
         title: "No tracking",
-        text: "Scripts and tracking pixels are blocked, and remote images load on request. Senders can’t tell when you read their mail.",
+        text: "Scripts and tracking pixels are blocked, remote images load on request, and senders can’t tell when you read a message.",
       },
       {
         title: "End-to-end encryption",
@@ -233,7 +248,7 @@ export const en: Copy = {
       },
       {
         title: "Backups without passwords",
-        text: "Backups hold settings, rules and contacts. Adding private keys is up to you, and a passphrase protects them.",
+        text: "Backups hold settings, rules and contacts. Private keys are optional and protected by a passphrase.",
       },
     ],
     detailsLabel: "Protection",
@@ -255,24 +270,130 @@ export const en: Copy = {
         {
           what: "Text you translate",
           where: "Not stored",
-          leaves: "Sent to Google Translate on request",
+          leaves: "Sent to Google Translate only when translating",
         },
       ],
+    },
+  },
+  policy: {
+    meta: {
+      title: "Privacy policy | FluxMail",
+      description:
+        "How FluxMail accesses, uses, stores and shares your data, including Gmail and Google Contacts data, and how to delete it.",
+    },
+    title: "Privacy policy",
+    lead: "FluxMail is a mail app made by zerx-lab. This policy explains how the FluxMail app and the FluxMail account service handle your data.",
+    updated: "Last updated: December 29, 2026",
+    sections: [
+      {
+        id: "access",
+        title: "Google data we access",
+        items: [
+          "FluxMail accesses your Google data only after you sign in with Google and give consent.",
+          "Gmail messages: read, search, compose, send, organize and permanently delete mail, to provide the features of a mail app.",
+          "Gmail settings: read and change mailbox settings such as filters, so that you can manage them in the app.",
+          "Google Contacts: read and change contacts, to show, edit and sync your address book.",
+          "Email address: to confirm which account you signed in to.",
+        ],
+      },
+      {
+        id: "device",
+        title: "Stored on your device",
+        items: [
+          "Mail, attachments and contacts synced from Google are stored on your device. The app talks to Google directly, not through FluxMail’s servers.",
+          "Mailbox passwords and sign-in credentials are kept in your operating system’s keychain.",
+        ],
+      },
+      {
+        id: "account",
+        title: "Handled by or stored on FluxMail’s servers",
+        items: [
+          "A FluxMail account is optional. If you create one, we store your email address, a hash of your password, the platform and app version of your signed-in devices, when you last used it, and a record of account activity.",
+          "When you create an account or change its email address or password, we send a verification code or a notice to your email address. Alibaba Cloud Direct Mail delivers them.",
+          "When you sign in with Google or Microsoft, our server completes the authorization and later token renewals for the app. A mailbox you do not sync needs no FluxMail account: its refresh token is stored only on your device, and is neither stored nor logged when it passes through our server.",
+          "When you are signed in to a FluxMail account and sync a Gmail or Outlook mailbox, its authorization (a refresh token) is stored encrypted on our server, so that your other devices need no new sign-in. The app only receives short-lived access tokens. The server does not use this authorization to read your mail or contacts.",
+          "Settings you choose to sync are stored encrypted. They include mailbox addresses, server settings, signatures, tags and contacts you created in FluxMail. They do not include mail, passwords, private keys or contacts synced from Google.",
+          "Administrators view synced settings only to handle support or security issues, and every view is recorded. The admin console does not show them your authorizations.",
+          "Server request logs contain IP address, time and request path. We use them to fix faults and prevent abuse.",
+        ],
+      },
+      {
+        id: "usage",
+        title: "Anonymous usage statistics",
+        items: [
+          "Once a day the app reports a random install number, the operating system platform, the processor architecture and the app version. The statistics are not linked to an account and contain no email address or mail content.",
+          "You can turn them off under Settings, About.",
+        ],
+      },
+      {
+        id: "protection",
+        title: "How we protect data",
+        items: [
+          "Connections between the app and Google, and between the app and FluxMail’s servers, are encrypted with TLS.",
+          "Authorizations and synced settings on our server are encrypted with AES-256-GCM. The keys are not stored in the database.",
+          "For FluxMail account passwords we store only an Argon2 hash, so we cannot know the original password.",
+        ],
+      },
+      {
+        id: "sharing",
+        title: "Sharing with third parties",
+        items: [
+          "We do not sell your data, use it for advertising, or use it to train general-purpose AI models.",
+          "When you use translation, the text to translate is sent to Google Translate.",
+          "The app connects directly to your mail service. To show sender logos, verify where mail comes from and check for updates, it also contacts the websites of sender domains, DNS services and the update download server.",
+          "Otherwise we disclose data held on our servers only when the law requires it.",
+        ],
+      },
+      {
+        id: "delete",
+        title: "Retention and deletion",
+        items: [
+          "Removing a mailbox in the app deletes its data from that device. It does not delete the synced copy on our server.",
+          "Turning off sync for a mailbox, or deleting the cloud settings, under FluxMail account in Settings deletes the matching settings and authorizations from our server and asks Google to revoke the authorization. If another FluxMail account still uses the same mailbox, the authorization is deleted but not revoked.",
+          "To delete your whole FluxMail account, email us from the address you registered with. The account, synced settings, authorizations and activity record are deleted together.",
+          "You can also revoke FluxMail’s access at any time in your Google Account, under third-party apps and services.",
+        ],
+      },
+    ],
+    google: {
+      title: "Limited Use of Google data",
+      text: "FluxMail’s use and transfer to any other app of information received from Google APIs will adhere to the Google API Services User Data Policy, including the Limited Use requirements.",
+      link: "Read the Google API Services User Data Policy",
+    },
+    contact: {
+      title: "Contact",
+      text: "For privacy questions, or to access or delete your data, email",
     },
   },
   download: {
     meta: {
       title: "Download FluxMail",
-      description: "FluxMail is coming soon to macOS, Windows, Linux, Android and iOS.",
+      description: "Download FluxMail for desktop on macOS, Windows and Linux.",
     },
+    mobile: "Android and iOS apps are in development.",
+    mobileTitle: "Mobile",
+    inDevelopment: "In development",
+    versionLabel: "Latest version",
     soon: "Coming soon",
-    soonLead: "The first release is on its way.",
+    soonLead: "The desktop release is coming soon for macOS, Windows and Linux.",
     title: "Download FluxMail",
-    ready: "Choose your system.",
-    unavailable: "Release information is unavailable right now. Please try again later.",
+    ready: "Choose your system to download.",
+    unavailable: "Couldn’t load release information. Try again later.",
     platforms: "Versions by system",
     current: "This device",
-    missing: "Coming soon",
+    missing: "Not available yet",
+    files: {
+      "macos-arm64": "Apple silicon · DMG",
+      "macos-x86_64": "Intel · DMG",
+      "windows-x64": "64-bit installer · EXE",
+      "windows-arm64": "ARM64 installer · EXE",
+      "linux-deb-x64": "DEB package · x64",
+      "linux-deb-arm64": "DEB package · arm64",
+      "linux-rpm-x64": "RPM package · x64",
+      "linux-rpm-arm64": "RPM package · arm64",
+      "linux-tar-x64": "Archive · x64",
+      "linux-tar-arm64": "Archive · arm64",
+    },
     button: (platform) => `Download for ${platform}`,
     version: (version) => `Version ${version}`,
   },
@@ -293,13 +414,13 @@ export const en: Copy = {
           "Gmail, Outlook, iCloud, Yahoo, Fastmail, QQ Mail, 163, 126, Sina and Alibaba Mail, plus business mail from Tencent, Alibaba and NetEase. Any other mailbox with IMAP, POP3 or JMAP works too.",
       },
       {
-        question: "When can I download it?",
-        answer: "The first release is on its way. It will appear on the download page.",
+        question: "Which systems are supported?",
+        answer: "Desktop builds support macOS, Windows and Linux. Android and iOS are in development.",
       },
       {
         question: "What is an app password?",
         answer:
-          "A separate password your mail service issues for one app. You can revoke it on its own. iCloud, QQ Mail and 163 use it in place of your main password.",
+          "A separate password your mail service issues for app access, revocable on its own. iCloud, QQ Mail and 163 use it instead of your main password.",
       },
       {
         question: "Where are my passwords and mail stored?",
@@ -307,12 +428,12 @@ export const en: Copy = {
       },
       {
         question: "Does it work offline?",
-        answer: "Yes. Read and search downloaded mail offline. It syncs when you reconnect.",
+        answer: "Downloaded mail can be read and searched offline, then syncs when you reconnect.",
       },
       {
         question: "Can I export my mail?",
         answer:
-          "Yes. Export a folder or a whole account to mbox or Maildir, which other mail apps can open.",
+          "Export a folder or account to mbox or Maildir, which other mail clients can open.",
       },
     ],
   },
@@ -341,7 +462,10 @@ export const en: Copy = {
         "Sign in with Google",
         "Google",
       ),
-      notes: ["Your network must be able to reach Google."],
+      notes: [
+        "Your network must be able to reach Google.",
+        "You can also press “Use an app password instead”. Turn on 2-Step Verification, then create one at myaccount.google.com/apppasswords.",
+      ],
       source: "Gmail Help",
     },
     {
@@ -501,15 +625,15 @@ export const en: Copy = {
   ],
   notFound: {
     title: "Page not found",
-    text: "The link may be wrong, or the page has moved.",
+    text: "This page doesn’t exist or has moved.",
     home: "Go to home page",
   },
   llms: {
     facts: [
       "Type: mail client",
-      "Systems: macOS, Windows, Linux, Android, iOS",
+      "Systems: macOS, Windows, Linux (Android and iOS in development)",
       "Interface languages: English, Simplified Chinese",
-      "Status: coming soon",
+      "Status: desktop release available",
     ],
     pages: "Pages",
     full: "The full text of these pages",

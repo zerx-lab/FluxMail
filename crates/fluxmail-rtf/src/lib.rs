@@ -1,17 +1,18 @@
-//! The Rich Text body of a TNEF message: compressed RTF (MS-OXRTFCP) and
-//! what a client shows of it.
+//! RTF documents, and the compressed ones (MS-OXRTFCP) Outlook keeps message
+//! bodies in: what a client shows of them.
 //!
-//! [`decompress`] undoes the LZ77 variant Outlook compresses the body with.
+//! [`decompress`] undoes the LZ77 variant Outlook compresses a body with.
 //! [`body`] reads the RTF: when it encapsulates HTML (`\fromhtml1`,
 //! MS-OXRTFEX) the result is that HTML, taken from the `\*\htmltag`
 //! groups and the text outside `\htmlrtf` runs; otherwise it is the plain
 //! text of the document.
 
-use super::charsets;
+/// Text in a Windows code page, which is `None` when the document names none.
+pub type DecodeCodePage = fn(Option<u32>, &[u8]) -> String;
 
 /// What a rich text body shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Body {
+pub enum Body {
     Html(String),
     Text(String),
 }
@@ -29,7 +30,7 @@ const HEADER: usize = 16;
 
 /// The RTF a `PR_RTF_COMPRESSED` property holds. `None` when `data` is no
 /// RTF stream; a stream that breaks off gives what came before the break.
-pub(super) fn decompress(data: &[u8]) -> Option<Vec<u8>> {
+pub fn decompress(data: &[u8]) -> Option<Vec<u8>> {
     let word = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
     };
@@ -125,9 +126,9 @@ const SKIPPED: [&str; 24] = [
 
 /// What an RTF document shows: the HTML it encapsulates, else its text.
 /// `None` when nothing is left to show.
-pub(super) fn body(rtf: &[u8]) -> Option<Body> {
+pub fn body(rtf: &[u8], decode: DecodeCodePage) -> Option<Body> {
     let html = encapsulates_html(rtf);
-    let shown = read(rtf, html);
+    let shown = read(rtf, html, decode);
     let shown = shown.trim();
     if shown.is_empty() {
         return None;
@@ -242,9 +243,15 @@ impl<'a> Reader<'a> {
 }
 
 /// The text of `rtf`; with `html`, the HTML it encapsulates.
-fn read(rtf: &[u8], html: bool) -> String {
+fn read(rtf: &[u8], html: bool, decode: DecodeCodePage) -> String {
     let mut reader = Reader { rtf, at: 0 };
-    let mut out = Output::default();
+    let mut out = Output {
+        text: String::new(),
+        pending: Vec::new(),
+        high: None,
+        codepage: None,
+        decode,
+    };
     let mut frame = Frame {
         ignore: false,
         tag: false,
@@ -345,12 +352,12 @@ fn read(rtf: &[u8], html: bool) -> String {
 /// The text so far, with the bytes of a code page waiting for their
 /// decoding (a character may take several), or the first half of a surrogate
 /// pair waiting for the second. Only one of the two waits at a time.
-#[derive(Default)]
 struct Output {
     text: String,
     pending: Vec<u8>,
     high: Option<u16>,
     codepage: Option<u32>,
+    decode: DecodeCodePage,
 }
 
 impl Output {
@@ -391,18 +398,28 @@ impl Output {
             return;
         }
         self.text
-            .push_str(&charsets::decode_code_page(self.codepage, &self.pending));
+            .push_str(&(self.decode)(self.codepage, &self.pending));
         self.pending.clear();
     }
 }
 
 #[cfg(test)]
-pub(crate) mod build {
+mod tests {
     use super::*;
+
+    /// The euro sign aside, Windows-1252 as far as these documents use it.
+    fn latin(page: Option<u32>, bytes: &[u8]) -> String {
+        assert!(matches!(page, None | Some(1252)));
+        bytes.iter().copied().map(char::from).collect()
+    }
+
+    fn body(rtf: &[u8]) -> Option<Body> {
+        super::body(rtf, latin)
+    }
 
     /// `rtf` as Outlook's compressor writes it, using references into the
     /// dictionary where the text repeats what it already holds.
-    pub(crate) fn compress(rtf: &[u8]) -> Vec<u8> {
+    fn compress(rtf: &[u8]) -> Vec<u8> {
         let mut dictionary = vec![0_u8; DICTIONARY];
         for (slot, byte) in dictionary.iter_mut().zip(PREBUFFER) {
             *slot = *byte;
@@ -474,12 +491,6 @@ pub(crate) mod build {
         out.extend_from_slice(&body);
         out
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::build::compress;
-    use super::*;
 
     #[test]
     fn the_prebuffer_is_207_bytes() {

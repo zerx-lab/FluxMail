@@ -3,13 +3,13 @@
 //! like a CardDAV server with `sync-collection` does, or, switched to
 //! [`legacy`](FakeAddressBook::legacy), like one that only has a change tag.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use super::engine::{
-    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, Credential, Login,
-    RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind, Removed,
-    StoreConnector, StoreSession, Stored,
+    AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, Credential,
+    Fetched, Login, RemoteAddressBook, RemoteCard, RemoteEntry, RemoteError, RemoteErrorKind,
+    Removed, StoreConnector, StoreSession, Stored,
 };
 use super::locked;
 
@@ -42,6 +42,7 @@ struct Data {
     /// The next upload is saved in part, for a reason of this kind.
     cut_short: Option<RemoteErrorKind>,
     down: bool,
+    listing_down: bool,
     /// What each call was, in order.
     log: Vec<String>,
     /// The `(url, username)` of every session opened.
@@ -49,6 +50,8 @@ struct Data {
     /// URLs that refuse before the login check, and why.
     failures: BTreeMap<String, (RemoteErrorKind, String)>,
     during_fetch: Option<Box<dyn FnOnce() + Send>>,
+    /// Cards the server has and cannot give.
+    unreadable: BTreeSet<String>,
 }
 
 /// Address books by URL. Clones share state.
@@ -102,6 +105,11 @@ impl FakeAddressBook {
         locked(&self.0).refusals.push((text.to_owned(), kind));
     }
 
+    /// Takes back every [`refuse`](Self::refuse).
+    pub(crate) fn accept_all(&self) {
+        locked(&self.0).refusals.clear();
+    }
+
     /// Takes the next upload, and says a later step of it failed.
     pub(crate) fn cut_next_put_short(&self, kind: RemoteErrorKind) {
         locked(&self.0).cut_short = Some(kind);
@@ -110,6 +118,12 @@ impl FakeAddressBook {
     /// Refuses every connection as an unreachable server does.
     pub(crate) fn set_down(&self, down: bool) {
         locked(&self.0).down = down;
+    }
+
+    /// Is found to be down only once the books are listed: connecting sends
+    /// nothing yet, as with CardDAV.
+    pub(crate) fn set_listing_down(&self, down: bool) {
+        locked(&self.0).listing_down = down;
     }
 
     /// Refuses connections to `url` with `kind` before checking the login.
@@ -133,6 +147,16 @@ impl FakeAddressBook {
         book.revision += 1;
         if book.cards.remove(href).is_some() {
             book.removed.push((href.to_owned(), book.revision));
+        }
+    }
+
+    /// Fetching the card at `href` fails for that card alone, or works again.
+    pub(crate) fn set_unreadable(&self, href: &str, unreadable: bool) {
+        let mut data = locked(&self.0);
+        if unreadable {
+            data.unreadable.insert(href.to_owned());
+        } else {
+            data.unreadable.remove(href);
         }
     }
 
@@ -185,7 +209,16 @@ impl Data {
         self.refusals
             .iter()
             .find(|(text, _)| vcard.contains(text.as_str()))
-            .map(|(text, kind)| RemoteError::new(*kind, format!("no change to {text}")))
+            .map(|(text, kind)| {
+                let error = RemoteError::new(*kind, format!("no change to {text}"));
+                // A server that is away answers no upload: an `Unreachable`
+                // one is its HTTP 500.
+                if *kind == RemoteErrorKind::Unreachable {
+                    error.as_answer()
+                } else {
+                    error
+                }
+            })
     }
     fn book_mut(&mut self, href: &str) -> &mut Book {
         let index = self
@@ -265,7 +298,14 @@ struct Session(Arc<Mutex<Data>>);
 
 impl AddressBookSession for Session {
     fn address_books(&mut self) -> Result<Vec<RemoteAddressBook>, RemoteError> {
-        Ok(locked(&self.0)
+        let data = locked(&self.0);
+        if data.listing_down {
+            return Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "the address book server is down",
+            ));
+        }
+        Ok(data
             .books
             .iter()
             .map(|book| RemoteAddressBook {
@@ -317,17 +357,19 @@ impl AddressBookSession for Session {
         })
     }
 
-    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError> {
+    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Fetched, RemoteError> {
         let action = locked(&self.0).during_fetch.take();
         if let Some(action) = action {
             action();
         }
         let mut data = locked(&self.0);
-        let mut found = Vec::new();
+        let mut found = Fetched::default();
         for href in hrefs {
             data.log.push(format!("fetch {href}"));
-            if let Some(card) = data.book_mut(book).cards.get(href) {
-                found.push(RemoteCard {
+            if data.unreadable.contains(href) {
+                found.unread.push(href.clone());
+            } else if let Some(card) = data.book_mut(book).cards.get(href) {
+                found.cards.push(RemoteCard {
                     href: href.clone(),
                     etag: card.etag.clone(),
                     vcard: card.vcard.clone(),

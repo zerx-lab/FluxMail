@@ -427,6 +427,15 @@ impl History {
     }
 }
 
+/// What a `/get` of more than `maxObjectsInGet` gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PastLimit {
+    /// The first `maxObjectsInGet`, as Stalwart 0.16 answers.
+    Truncate,
+    /// `requestTooLarge`.
+    Refuse,
+}
+
 /// The knobs of the fake server.
 pub(super) struct Config {
     pub(super) max_calls: u64,
@@ -435,12 +444,30 @@ pub(super) struct Config {
     pub(super) max_upload: u64,
     /// The largest `limit` an `Email/query` honors.
     pub(super) max_query_limit: Option<usize>,
+    /// `Email/query` refuses `anchor`, as Apache James does.
+    pub(super) refuse_anchor: bool,
+    /// What `Mailbox/get` does with more than `maxObjectsInGet`; all of
+    /// them are answered when `None`.
+    pub(super) past_mailbox_limit: Option<PastLimit>,
+    /// A `Mailbox/set` create with a `role` key is refused, whatever its
+    /// value, as Apache James does.
+    pub(super) role_is_server_set: bool,
+    /// The session names its URLs without a host, as Cyrus does.
+    pub(super) relative_urls: bool,
     /// `canCalculateChanges` of every query.
     pub(super) query_changes: bool,
     /// `Email/queryChanges` refuses with this error type.
     pub(super) refuse_query_changes: Option<&'static str>,
     /// Remove this email after returning the next query's ids.
     pub(super) remove_after_query: Option<String>,
+    /// Remove the next of these mailboxes after answering a `Mailbox/query`.
+    pub(super) remove_after_mailbox_query: VecDeque<String>,
+    /// `Mailbox/query` answers every mailbox whatever the position and
+    /// limit, as Apache James does.
+    pub(super) unpaged_mailbox_query: bool,
+    /// A mailbox changes after every `Mailbox/query`, as its counts do while
+    /// mail keeps coming in.
+    pub(super) restless_mailboxes: bool,
     pub(super) submission: bool,
     pub(super) max_delayed_send: u32,
     pub(super) omit_created_undo_status: bool,
@@ -569,6 +596,9 @@ pub(super) struct Model {
     pub(super) identities: BTreeMap<String, Identity>,
     /// The principals `Principal/get` lists, as JMAP objects.
     pub(super) principals: Vec<Value>,
+    /// Somebody else shares this mailbox with this principal just before the
+    /// next `Mailbox/set`: the mailbox's name, the principal and its rights.
+    pub(super) share_before_set: Option<(String, String, Value)>,
     /// The account's contacts (RFC 9610).
     pub(super) contacts: contacts::Contacts,
     /// The properties of the account's one `VacationResponse`.
@@ -608,9 +638,16 @@ impl Model {
                 max_set: 500,
                 max_upload: 1 << 20,
                 max_query_limit: None,
+                refuse_anchor: false,
+                past_mailbox_limit: None,
+                role_is_server_set: false,
+                relative_urls: false,
                 query_changes: true,
                 refuse_query_changes: None,
                 remove_after_query: None,
+                remove_after_mailbox_query: VecDeque::new(),
+                unpaged_mailbox_query: false,
+                restless_mailboxes: false,
                 submission: true,
                 max_delayed_send: 0,
                 future_release: None,
@@ -667,6 +704,7 @@ impl Model {
             bodies: HashMap::new(),
             identities: BTreeMap::new(),
             principals: Vec::new(),
+            share_before_set: None,
             contacts: contacts::Contacts::default(),
             vacation: Map::from_iter([
                 ("isEnabled".to_owned(), json!(false)),
@@ -1015,6 +1053,18 @@ impl Model {
         let one = |value: Value| Ok(vec![(name.to_owned(), value)]);
         match name {
             "Mailbox/get" => one(self.mailbox_get(args)?),
+            "Mailbox/query" => {
+                let result = self.mailbox_query(args);
+                if let Some(id) = self.config.remove_after_mailbox_query.pop_front() {
+                    self.remove_mailbox(&id);
+                }
+                if self.config.restless_mailboxes
+                    && let Some(id) = self.mailboxes.keys().next().cloned()
+                {
+                    self.mailboxes_log.record(&id, Kind::Updated);
+                }
+                one(result)
+            }
             "Mailbox/set" => one(self.mailbox_set(args)?),
             "Email/get" => one(self.email_get(args)?),
             "Thread/get" => one(self.thread_get(args)?),
@@ -1060,6 +1110,24 @@ impl Model {
         }
     }
 
+    fn mailbox_query(&self, args: &Value) -> Value {
+        let ids: Vec<String> = self.mailboxes.keys().cloned().collect();
+        let start = usize::try_from(args["position"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let mut result = if self.config.unpaged_mailbox_query {
+            json!({
+                "accountId": ACCOUNT, "canCalculateChanges": false,
+                "position": 0, "limit": 256, "ids": ids,
+            })
+        } else {
+            self.query_page(args, &ids, start)
+        };
+        // The results of this query move with the mailboxes, not the mail.
+        if let Some(map) = result.as_object_mut() {
+            map.insert("queryState".into(), json!(self.mailbox_state()));
+        }
+        result
+    }
+
     fn mailbox_get(&self, args: &Value) -> Result<Value, Fault> {
         let wanted: Option<Vec<String>> = match args.get("ids") {
             Some(Value::Array(ids)) => Some(strings(ids)),
@@ -1101,6 +1169,14 @@ impl Model {
             .flatten()
             .filter(|id| !self.mailboxes.contains_key(*id))
             .collect();
+        let most = usize::try_from(self.config.max_get).unwrap_or(usize::MAX);
+        match self.config.past_mailbox_limit {
+            Some(PastLimit::Refuse) if wanted.as_ref().map_or(list.len(), Vec::len) > most => {
+                return Err(fault("requestTooLarge", "ids"));
+            }
+            Some(PastLimit::Truncate) if wanted.is_none() => list.truncate(most),
+            _ => {}
+        }
         Ok(json!({
             "accountId": ACCOUNT, "state": self.mailbox_state(), "list": list,
             "notFound": not_found,
@@ -1128,7 +1204,20 @@ impl Model {
     }
 
     fn mailbox_set(&mut self, args: &Value) -> Result<Value, Fault> {
+        if let Some((name, principal, rights)) = self.share_before_set.take() {
+            let id = self.mailbox(&name);
+            if let Some(mailbox) = self.mailboxes.get_mut(&id) {
+                mailbox.share_with.insert(principal, rights);
+                self.mailboxes_log.record(&id, Kind::Updated);
+            }
+        }
         let old = self.mailbox_state();
+        if args
+            .get("ifInState")
+            .is_some_and(|wanted| *wanted != old.as_str())
+        {
+            return Err(fault("stateMismatch", "the state moved"));
+        }
         let (mut created, mut updated, mut destroyed) = (Map::new(), Map::new(), Vec::new());
         let (mut not_created, mut not_updated, mut not_destroyed) =
             (Map::new(), Map::new(), Map::new());
@@ -1155,6 +1244,15 @@ impl Model {
                     not_created.insert(
                         key.clone(),
                         json!({"type": "invalidProperties", "properties": ["name"]}),
+                    );
+                } else if self.config.role_is_server_set && spec.get("role").is_some() {
+                    not_created.insert(
+                        key.clone(),
+                        json!({
+                            "type": "invalidArguments",
+                            "description": "Some server-set properties were specified",
+                            "properties": ["role"],
+                        }),
                     );
                 } else if spec["role"].as_str().is_some_and(|role| {
                     self.mailboxes
@@ -1183,6 +1281,25 @@ impl Model {
                     not_updated.insert(id.clone(), json!({"type": "notFound"}));
                     continue;
                 };
+                // A patch cannot reach into a `null` (RFC 8620 §5.3).
+                if mailbox.share_with.is_empty()
+                    && patch
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .any(|(key, _)| key.starts_with("shareWith/"))
+                {
+                    not_updated.insert(id.clone(), json!({"type": "invalidPatch"}));
+                    continue;
+                }
+                if let Some(shared) = patch.get("shareWith") {
+                    mailbox.share_with = shared
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(principal, rights)| (principal.clone(), rights.clone()))
+                        .collect();
+                }
                 for (key, value) in patch.as_object().into_iter().flatten() {
                     let Some(principal) = key.strip_prefix("shareWith/") else {
                         continue;
@@ -1315,6 +1432,14 @@ impl Model {
     }
 
     fn email_query(&self, args: &Value) -> Result<Value, Fault> {
+        if self.config.refuse_anchor
+            && (args.get("anchor").is_some() || args.get("anchorOffset").is_some())
+        {
+            return Err(fault(
+                "invalidArguments",
+                "The following parameter anchor is syntactically valid, but is not supported by the server.",
+            ));
+        }
         let filter = args.get("filter").cloned().unwrap_or(Value::Null);
         let ids = self.sorted(&self.emails, &filter, Self::ascending(args)?)?;
         let start = match args["anchor"].as_str() {
@@ -2162,6 +2287,21 @@ impl Model {
         if self.config.sieve {
             session["capabilities"]["urn:ietf:params:jmap:sieve"] =
                 json!({ "implementation": "Fake Sieve 1.0" });
+        }
+        if self.config.relative_urls {
+            session["apiUrl"] = json!("/jmap/api");
+            session["downloadUrl"] =
+                json!("/jmap/download/{accountId}/{blobId}/{name}?type={type}");
+            // Relative to the session's own path.
+            session["uploadUrl"] = json!("upload/{accountId}/");
+            if self.config.push {
+                session["eventSourceUrl"] =
+                    json!("/jmap/events?types={types}&closeafter={closeafter}&ping={ping}");
+            }
+            if self.config.web_socket {
+                session["capabilities"]["urn:ietf:params:jmap:websocket"]["url"] =
+                    json!("ws:/jmap/ws");
+            }
         }
         session
     }

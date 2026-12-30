@@ -8,6 +8,7 @@ use fluxmail_proto::{
     MessageSecurity, Query, Response, Signature, SignatureStatus, SyncState, VerificationStatus,
 };
 
+use super::super::wks::provider_key;
 use super::{CryptoBox, Fixture, engine, generate_with};
 use crate::testing::manual_sync;
 use crate::{
@@ -134,6 +135,31 @@ fn an_address_a_verifying_keyserver_already_lists_is_not_asked_again() {
         Some(KeyPublicationState::Uploaded { addresses, .. })
             if addresses.first().map(|address| address.status) == Some(VerificationStatus::Published)
     ));
+}
+
+#[test]
+fn a_key_is_published_and_its_provider_looked_for_through_the_accounts_route() {
+    let fx = Fixture::new();
+    let engine = engine(&fx);
+    // Added afterwards: no worker of it runs, which would take the route too.
+    let account = fx.account("ada@example.com").id;
+    let key = generate_with(&engine, account, KeyGeneration::default());
+    engine
+        .execute(Command::SetKeyservers {
+            servers: vec![hkp(HKP)],
+        })
+        .unwrap();
+    fx.certificates.serve(HKP_ADD, b"");
+    publish(&engine, key.id, HKP).unwrap();
+    assert_eq!(fx.network.entered(), [account]);
+
+    let submission = EmailAddress::parse("key-submission@example.com").unwrap();
+    assert!(
+        provider_key(&engine.shared, account, &submission)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fx.network.entered(), [account, account]);
 }
 
 #[test]

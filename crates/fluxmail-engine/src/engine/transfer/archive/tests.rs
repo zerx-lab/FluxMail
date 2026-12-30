@@ -2,12 +2,14 @@ use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
     AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Bytes, Command,
-    Event, ExportReport, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS, MailImportSource,
-    MailboxId, MailboxRole, MessageFlags, MessageFormat, MessageId, Pop3MaildirInbox,
-    Pop3Retention, Pop3Settings, Query, Response, Screening, ServerSettings,
+    Event, ExportReport, ExportSource, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS,
+    MailImportSource, MailboxId, MailboxRole, MessageFlags, MessageFormat, MessageId,
+    Pop3MaildirInbox, Pop3Retention, Pop3Settings, Query, Response, Screening, ServerSettings,
 };
 
-use super::super::acceptance::{PLAIN, QUOTING, everything_but_unread, import, pending_kinds};
+use super::super::acceptance::{
+    PLAIN, QUOTING, everything_but_unread, export_mail, import, pending_kinds, whole,
+};
 use crate::engine::rig::{Rig, server};
 use crate::testing::{Call, FakeFiles, Fixture, MemoryStorage, imap_settings, unseen};
 use crate::{Engine, FileEntry, FileError, FileErrorKind, FileWriter, Files, Storage};
@@ -845,15 +847,12 @@ fn a_folder_larger_than_a_chunk_is_written_in_pieces_and_unstored_text_is_fetche
     let inbox = rig.mailbox("INBOX").id;
     rig.fx.files.put("out/.keep", b"");
 
-    let done = report(
-        rig.engine
-            .query(Query::ExportMailbox {
-                mailbox: inbox,
-                format: ArchiveFormat::Mbox,
-                path: "out/inbox.mbox".to_owned(),
-            })
-            .unwrap(),
-    );
+    let source = ExportSource::Mailbox(inbox);
+    let done = export_mail(
+        &rig.engine,
+        whole(source, ArchiveFormat::Mbox, "out/inbox.mbox"),
+    )
+    .unwrap();
     assert_eq!((done.folders, done.messages, done.skipped), (1, 3, 0));
     assert!(done.bytes >= 3 * 600 * 1000, "{done:?}");
 
@@ -901,15 +900,12 @@ fn an_export_has_the_messages_the_folder_does_not_list() {
     assert_eq!(rig.messages(inbox).len(), 1);
     rig.fx.files.put("out/.keep", b"");
 
-    let done = report(
-        rig.engine
-            .query(Query::ExportMailbox {
-                mailbox: inbox,
-                format: ArchiveFormat::Mbox,
-                path: "out/inbox.mbox".to_owned(),
-            })
-            .unwrap(),
-    );
+    let source = ExportSource::Mailbox(inbox);
+    let done = export_mail(
+        &rig.engine,
+        whole(source, ArchiveFormat::Mbox, "out/inbox.mbox"),
+    )
+    .unwrap();
 
     assert_eq!((done.messages, done.skipped, done.unreadable), (4, 0, 0));
     let file = rig.fx.files.file("out/inbox.mbox").unwrap();
@@ -933,15 +929,12 @@ fn an_export_goes_on_past_a_message_the_server_refuses_and_counts_it() {
         .server
         .refuse(|call| matches!(call, Call::FetchRaw(2)));
 
-    let done = report(
-        rig.engine
-            .query(Query::ExportMailbox {
-                mailbox: inbox,
-                format: ArchiveFormat::Mbox,
-                path: "out/inbox.mbox".to_owned(),
-            })
-            .unwrap(),
-    );
+    let source = ExportSource::Mailbox(inbox);
+    let done = export_mail(
+        &rig.engine,
+        whole(source, ArchiveFormat::Mbox, "out/inbox.mbox"),
+    )
+    .unwrap();
 
     assert_eq!((done.messages, done.skipped, done.unreadable), (2, 0, 1));
     let file = rig.fx.files.file("out/inbox.mbox").unwrap();
@@ -1008,11 +1001,11 @@ fn an_export_that_fails_leaves_no_file_behind() {
     let inbox = rig.mailbox("INBOX").id;
     rig.fx.files.put("out/.keep", b"");
     rig.fx.files.fail_after(1000);
-    let result = rig.engine.query(Query::ExportMailbox {
-        mailbox: inbox,
-        format: ArchiveFormat::Mbox,
-        path: "out/half.mbox".to_owned(),
-    });
+    let source = ExportSource::Mailbox(inbox);
+    let result = export_mail(
+        &rig.engine,
+        whole(source, ArchiveFormat::Mbox, "out/half.mbox"),
+    );
     assert!(result.is_err());
     assert_eq!(rig.fx.files.file("out/half.mbox"), None);
     assert_eq!(rig.fx.files.paths(), ["out/.keep"]);
@@ -1028,15 +1021,8 @@ fn a_maildir_round_trips_with_its_flags_and_an_account_makes_a_maildir_tree() {
     let inbox = rig.mailbox("INBOX").id;
     let archive = rig.mailbox("Archive").id;
 
-    let done = report(
-        rig.engine
-            .query(Query::ExportMailbox {
-                mailbox: inbox,
-                format: ArchiveFormat::Maildir,
-                path: "box".to_owned(),
-            })
-            .unwrap(),
-    );
+    let source = ExportSource::Mailbox(inbox);
+    let done = export_mail(&rig.engine, whole(source, ArchiveFormat::Maildir, "box")).unwrap();
     assert_eq!(done.messages, 2);
     let paths = rig.fx.files.paths();
     let flagged: Vec<_> = paths
@@ -1075,15 +1061,8 @@ fn a_maildir_round_trips_with_its_flags_and_an_account_makes_a_maildir_tree() {
 
     // An account as a Maildir++ tree: the inbox is the root, the others
     // `.Folder` directories with a marker.
-    let done = report(
-        rig.engine
-            .query(Query::ExportAccount {
-                account: rig.account,
-                format: ArchiveFormat::Maildir,
-                path: "tree".to_owned(),
-            })
-            .unwrap(),
-    );
+    let source = ExportSource::Account(rig.account);
+    let done = export_mail(&rig.engine, whole(source, ArchiveFormat::Maildir, "tree")).unwrap();
     assert_eq!(done.messages, 4);
     let paths = rig.fx.files.paths();
     assert!(
@@ -1151,15 +1130,8 @@ fn mail_deleted_during_an_export_does_not_end_it() {
     });
     let engine = Engine::new(services, crate::testing::manual_sync(50));
 
-    let done = report(
-        engine
-            .query(Query::ExportMailbox {
-                mailbox,
-                format: ArchiveFormat::Maildir,
-                path: "box".to_owned(),
-            })
-            .unwrap(),
-    );
+    let source = ExportSource::Mailbox(mailbox);
+    let done = export_mail(&engine, whole(source, ArchiveFormat::Maildir, "box")).unwrap();
 
     assert_eq!((done.messages, done.skipped), (248, 2));
     assert_eq!(fx.files.paths().len(), 248);
@@ -1232,15 +1204,8 @@ fn folders_of_one_name_in_and_beside_the_inbox_export_apart() {
     fx.server.deliver_raw("INBOX/Work", PLAIN, unseen());
     let rig = Rig::new(fx);
 
-    let done = report(
-        rig.engine
-            .query(Query::ExportAccount {
-                account: rig.account,
-                format: ArchiveFormat::Maildir,
-                path: "tree".to_owned(),
-            })
-            .unwrap(),
-    );
+    let source = ExportSource::Account(rig.account);
+    let done = export_mail(&rig.engine, whole(source, ArchiveFormat::Maildir, "tree")).unwrap();
 
     assert_eq!((done.folders, done.messages), (4, 3));
     let paths = rig.fx.files.paths();
@@ -1289,6 +1254,52 @@ fn a_maildir_tree_checks_subfolder_names_before_importing_the_inbox() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn folders_that_differ_by_case_export_apart_and_import_as_they_were() {
+    let fx = server();
+    fx.server.add_mailbox("Work", None);
+    fx.server.add_mailbox("work", None);
+    fx.server.deliver_raw("Work", PLAIN, unseen());
+    fx.server.deliver_raw("work", QUOTING, unseen());
+    let rig = Rig::new(fx);
+    let source = ExportSource::Account(rig.account);
+
+    export_mail(
+        &rig.engine,
+        whole(source.clone(), ArchiveFormat::Mbox, "mbox"),
+    )
+    .unwrap();
+    export_mail(&rig.engine, whole(source, ArchiveFormat::Maildir, "tree")).unwrap();
+
+    let paths = rig.fx.files.paths();
+    for file in ["mbox/Work.mbox", "mbox/work%~2.mbox"] {
+        assert!(paths.iter().any(|path| path == file), "{paths:?}");
+    }
+    let other = Rig::new(server());
+    for path in paths.iter().filter(|path| path.starts_with("tree/")) {
+        other.fx.files.put(path, &rig.fx.files.file(path).unwrap());
+    }
+    assert!(other.fx.files.has_dir("tree/.Work"));
+    assert!(other.fx.files.has_dir("tree/.work%~2"), "{paths:?}");
+    other
+        .engine
+        .execute(Command::ImportMaildirTree {
+            account: other.account,
+            path: "tree".to_owned(),
+        })
+        .unwrap();
+    let subjects = |name: &str| -> Vec<String> {
+        let folder = other.mailbox(name).id;
+        other
+            .messages(folder)
+            .into_iter()
+            .map(|row| row.subject)
+            .collect()
+    };
+    assert_eq!(subjects("Work"), ["Plain"]);
+    assert_eq!(subjects("work"), ["Quoting"]);
 }
 
 #[test]

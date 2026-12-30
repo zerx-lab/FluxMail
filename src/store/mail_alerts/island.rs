@@ -5,12 +5,15 @@ use std::{collections::VecDeque, time::Duration};
 
 use fluxmail_proto::{
     ComposeId, Event, FailureKind, FlagChange, MessageId, OutboxId, OutboxItem, OutboxState,
-    QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, VerificationCode,
 };
 use nsh_core::{platform::Os, prelude::*};
 
 use super::{IncomingMailAlert, MailAlerts};
-use crate::store::{Message, next_compose_id, quote_offset_minutes};
+use crate::{
+    nav::ComposeRequest,
+    store::{Message, next_compose_id, quote_offset_minutes},
+};
 
 /// How long the quick-reply undo bar sweeps before releasing the send.
 pub(crate) const ISLAND_UNDO_SECONDS: u32 = 4;
@@ -38,9 +41,16 @@ const KEPT_HOLD: Duration = Duration::from_secs(3);
 /// Duration of the retract animation before closing the overlay window.
 const CLOSE_RETRACT: Duration = Duration::from_millis(260);
 
-/// Whether this platform has the Dynamic Island.
+/// Whether this platform has the macOS Dynamic Island.
 pub(crate) fn dynamic_island_supported() -> bool {
     is_desktop() && os() == Os::MacOs
+}
+
+/// Whether this platform shows new mail in an in-app alert panel: the macOS
+/// Dynamic Island or the Windows bottom-right notification panel. Linux
+/// keeps system notifications only.
+pub(crate) fn alert_panel_supported() -> bool {
+    is_desktop() && matches!(os(), Os::MacOs | Os::Windows)
 }
 
 /// Lifecycle phase of the macOS Dynamic Island overlay.
@@ -116,9 +126,9 @@ pub(super) struct IslandState {
 }
 
 impl MailAlerts {
-    /// Whether the Dynamic Island overlay window should currently be mounted.
+    /// Whether the alert panel overlay window should currently be mounted.
     pub(crate) fn is_window_open(self) -> bool {
-        dynamic_island_supported() && !matches!(self.phase.get(), IslandPhase::Hidden)
+        alert_panel_supported() && !matches!(self.phase.get(), IslandPhase::Hidden)
     }
 
     /// Current phase of the Dynamic Island (tracked).
@@ -180,19 +190,25 @@ impl MailAlerts {
         }
     }
 
-    /// Opens a sample Dynamic Island alert from Settings for live preview.
+    /// Opens a sample alert from Settings for live preview.
     pub(crate) fn present_preview(self) {
-        if !dynamic_island_supported() {
+        if !alert_panel_supported() {
             return;
         }
-        self.present_alert(IncomingMailAlert::preview_sample());
+        let mut sample = IncomingMailAlert::preview_sample();
+        // Lets the sample show the verification-code copy action too.
+        sample.verification = Some(VerificationCode {
+            code: "482913".to_owned(),
+            expires_at: None,
+        });
+        self.present_alert(sample);
     }
 
     /// Presents `alert` in the macOS Dynamic Island, or queues it while the
     /// person is at another alert: an action must reach the message it was
     /// aimed at.
     pub(crate) fn present_alert(self, alert: IncomingMailAlert) {
-        if !dynamic_island_supported() {
+        if !alert_panel_supported() {
             return;
         }
         let busy = match self.phase.get_untracked() {
@@ -292,7 +308,11 @@ impl MailAlerts {
         }
         if hovered {
             self.bump_timer();
-            if matches!(self.phase.get_untracked(), IslandPhase::Compact) {
+            // On the Windows panel hovering only holds the alert open; the
+            // quick reply opens from its button.
+            if dynamic_island_supported()
+                && matches!(self.phase.get_untracked(), IslandPhase::Compact)
+            {
                 self.phase.set(IslandPhase::Expanded);
             }
             return;
@@ -376,6 +396,30 @@ impl MailAlerts {
             });
 
             self.spawn_task(async move {
+                // The reply goes out with no protection chosen for it, and
+                // the quote of an encrypted original would be in the clear:
+                // such an answer goes on in the composer, which protects it.
+                match self.store.body(message_id).await {
+                    Ok(body) if body.security.as_ref().is_some_and(|s| s.encrypted) => {
+                        if self.is_undoing(send_token) {
+                            self.restore_reply(&reply_shared);
+                        } else {
+                            self.focus_main_window();
+                            self.nav.open_compose(ComposeRequest::Reply(
+                                message_id,
+                                Some(reply_shared),
+                            ));
+                            self.dismiss();
+                        }
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.restore_unsent(send_token, &reply_shared, error);
+                        return;
+                    }
+                }
+
                 let prepared = self
                     .store
                     .prepare_quote(QuoteRequest {

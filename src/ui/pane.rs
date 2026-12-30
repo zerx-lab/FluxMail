@@ -11,7 +11,7 @@ use std::{rc::Rc, sync::Arc};
 use nsh_base::{ButtonElement, button, nav_page, nav_stack, theme};
 use nsh_core::{
     AccessibilityValue, EllipsizeMode,
-    element::{NavPage, os},
+    element::{NavPage, StyleRefinement, os},
     platform::Os,
     prelude::*,
 };
@@ -19,7 +19,7 @@ use nsh_core::{
 use super::{
     appearance::{content_surface, on_shell, sidebar_surface},
     button::{ButtonSize, icon_button},
-    columns::clear_column_sides,
+    columns::{clear_column_sides, desktop_shell},
     glass,
     glide::Glide,
     icon::{Icon, IconSize, icon},
@@ -28,11 +28,12 @@ use super::{
     motion::settle,
     phone::{bar_button, bar_title, foot_room, in_phone_shell, native_bars, place_title, top_bar},
     tokens::{
-        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SETTINGS_NAV_WIDTH, SHELL_INSET,
-        sidebar_row_height, surface_radius,
+        GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, SHELL_INSET, sidebar_row_height,
+        surface_radius,
     },
     tooltip::tip,
 };
+use crate::store::ColumnLayout;
 /// What a column holds, which decides its surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneSurface {
@@ -404,8 +405,14 @@ pub(crate) fn list_tools() -> View {
         .border_color(move || theme().border)
 }
 
-/// A band at a column's foot, a hairline over it, holding one centered
-/// command that reaches past what the column shows (loading more of a list).
+/// The centered command after a list's last row, scrolling with the rows: it
+/// shows once the end is reached.
+pub(crate) fn list_end(command: impl IntoElement) -> View {
+    view().items_center().py_1p5().child(command)
+}
+
+/// A band at a column's foot, a hairline over it, holding centered commands
+/// that stay in view (turning the pages of a list).
 pub(crate) fn foot_bar(command: impl IntoElement) -> View {
     let room = foot_room();
     view()
@@ -432,17 +439,60 @@ pub(crate) fn sidebar_heading(
         .pe_1()
         .pt_4()
         .pb_1p5()
-        .child(
-            text(title)
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .role(AccessibilityRole::Header)
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || theme().muted_foreground),
-        )
+        .child(heading_text(title).flex_1().role(AccessibilityRole::Header))
         .child(action)
+}
+
+fn heading_text(title: impl Fn() -> String + 'static) -> Text {
+    text(title)
+        .min_w(px(0.0))
+        .truncate()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(move || theme().muted_foreground)
+}
+
+/// A group of a sidebar's places the person can fold away: a
+/// [`sidebar_heading`] that is a button, a chevron after its title, over
+/// `rows`, which exist while `open` holds. Screen readers hear `name`.
+pub(crate) fn sidebar_group<E: IntoElement + 'static>(
+    title: impl Fn() -> String + 'static,
+    name: impl Fn() -> String + 'static,
+    action: Option<AnyElement>,
+    open: impl Fn() -> bool + Copy + 'static,
+    on_toggle: impl Fn() + 'static,
+    rows: impl Fn() -> E + 'static,
+) -> View {
+    let heading = settle(button(), reduce_motion())
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_start()
+        .gap_1()
+        .min_h(ButtonSize::Sm.height())
+        .px_2()
+        .rounded(move || theme().radius)
+        .hover(|s| s.bg(move || theme().sidebar_accent.opacity(0.6)))
+        .active(|s| s.bg(move || theme().foreground.opacity(0.12)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .expanded(move || Some(open()))
+        .on_press(on_toggle)
+        .child(heading_text(title).flex_shrink(1.0))
+        .child(disclosure_chevron(open));
+    view()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                // A finger's target is taller, and brings its own space.
+                .when(is_desktop(), |line| line.pt_2p5())
+                .child(heading)
+                .child(action),
+        )
+        .child(when(open, rows))
 }
 
 /// The room beside a sidebar's rows, and how far a nested group is indented.
@@ -462,6 +512,22 @@ struct SidebarIndent(Points);
 /// fill lies behind all rows that `rows` puts in the column, tabs and
 /// buttons of every group alike, and slides to the place that shows.
 pub(crate) fn sidebar_places(rows: impl Fn(View) -> View + 'static) -> impl IntoElement {
+    places(glass::selection(), rows)
+}
+
+/// [`sidebar_places`] for a list on the content's paper, whose fill is the
+/// selection of the other lists there.
+pub(crate) fn paper_places(rows: impl Fn(View) -> View + 'static) -> impl IntoElement {
+    places(
+        |style| style.bg(move || theme().primary.opacity(0.10)),
+        rows,
+    )
+}
+
+fn places(
+    look: impl Fn(StyleRefinement) -> StyleRefinement + Copy + 'static,
+    rows: impl Fn(View) -> View + 'static,
+) -> impl IntoElement {
     // Its own owner: rows beside the column (in a dialog) are not its places.
     when(
         || true,
@@ -474,7 +540,7 @@ pub(crate) fn sidebar_places(rows: impl Fn(View) -> View + 'static) -> impl Into
                 .left(move || px(SIDEBAR_GUTTER.0 + glide.place().unwrap_or_default().0))
                 .right(SIDEBAR_GUTTER)
                 .rounded(move || theme().radius)
-                .style_when(move || glide.place().is_some(), glass::selection());
+                .style_when(move || glide.place().is_some(), look);
             rows(view().px(SIDEBAR_GUTTER).child(fill))
         },
     )
@@ -684,27 +750,30 @@ pub(crate) fn unread_value(count: u32) -> Option<AccessibilityValue> {
     })
 }
 
-/// Two fixed columns for a tab of the workbench (the settings): `side`, a
-/// sidebar of sections at a fixed width, and `main` taking the rest.
-pub(crate) fn nav_columns(side: impl IntoElement, main: impl IntoElement) -> impl IntoElement {
-    view()
-        .flex_1()
-        .flex_row()
-        .min_h(px(0.0))
-        .child(
-            paint(
-                PaneSurface::Sidebar,
-                view().w(SETTINGS_NAV_WIDTH).min_h(px(0.0)),
-            )
-            .child(side),
+/// Two columns for a tab of the workbench (the settings, the calendar):
+/// `side`, a sidebar the person resizes and hides as the mail's, and `main`
+/// taking the rest.
+pub(crate) fn nav_columns(
+    layout: ColumnLayout,
+    sidebar_open: impl Fn() -> bool + Copy + 'static,
+    side: impl Fn() -> AnyElement + 'static,
+    main: impl IntoElement,
+) -> AnyElement {
+    desktop_shell(
+        layout,
+        sidebar_open,
+        move || {
+            paint(PaneSurface::Sidebar, view().flex_1().min_h(px(0.0)))
+                .child(side())
+                .into_element()
+        },
+        || true,
+        paint(
+            PaneSurface::Mailbox,
+            view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
         )
-        .child(sheet(
-            paint(
-                PaneSurface::Mailbox,
-                view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
-            )
-            .child(main),
-        ))
+        .child(main),
+    )
 }
 
 /// A muted disclosure chevron that turns from right (collapsed) to down

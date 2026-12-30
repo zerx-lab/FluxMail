@@ -117,6 +117,7 @@ pub(super) fn sheet(scope: Scope, import: bool) -> impl IntoElement {
     super::sheet(
         scope,
         draft.work,
+        ui::FORM_DIALOG_WIDTH,
         tr("security.new.title"),
         move || draft.dismiss(),
         move || {
@@ -247,14 +248,18 @@ impl Draft {
     ) -> impl IntoElement {
         view()
             .gap_4()
-            .child(ui::note(tr("security.new.hint")))
             .child(
                 when(
                     move || !targets().is_empty(),
                     move || {
-                        select("security.new.address", targets, target, move |target| {
-                            self.target.set(Some(target));
-                        })
+                        ui::form().row(select(
+                            "security.new.address",
+                            targets,
+                            target,
+                            move |target| {
+                                self.target.set(Some(target));
+                            },
+                        ))
                     },
                 )
                 .otherwise(|| ui::note(tr("security.new.no_account"))),
@@ -272,61 +277,58 @@ impl Draft {
 
     fn options(self) -> impl IntoElement {
         let open_pgp = move || self.scheme.get() == CryptoScheme::OpenPgp;
+        let scheme = ui::choice(
+            "security.new.scheme",
+            vec![
+                ui::option(CryptoScheme::OpenPgp, "security.type.openpgp"),
+                ui::option(CryptoScheme::Smime, "security.type.smime"),
+            ],
+            move || self.scheme.get(),
+            move |scheme| {
+                batch(|| {
+                    self.scheme.set(scheme);
+                    self.algorithm.set(None);
+                });
+            },
+        )
+        .row()
+        .hint(move || {
+            if open_pgp() {
+                String::new()
+            } else {
+                nsh_core::t!("security.new.smime_hint")
+            }
+        });
+        let protect = move || self.protect.get();
         ui::cross_fade(
-            view()
-                .gap_4()
-                .child(
-                    view()
-                        .gap_2()
-                        .child(ui::caption(tr("security.new.scheme")))
-                        .child(ui::choice(
-                            "security.new.scheme",
-                            vec![
-                                ui::option(CryptoScheme::OpenPgp, "security.type.openpgp"),
-                                ui::option(CryptoScheme::Smime, "security.type.smime"),
-                            ],
-                            move || self.scheme.get(),
-                            move |scheme| {
-                                batch(|| {
-                                    self.scheme.set(scheme);
-                                    self.algorithm.set(None);
-                                });
-                            },
-                        ))
-                        .child(ui::note(move || {
-                            nsh_core::t!(if open_pgp() {
-                                "security.new.openpgp_hint"
-                            } else {
-                                "security.new.smime_hint"
-                            })
-                        })),
-                )
-                .child(select(
+            ui::form()
+                .row(scheme)
+                .row(select(
                     "security.new.algorithm",
                     move || algorithms(self.scheme.get()),
                     move || Some(self.algorithm.get()),
                     move |algorithm| self.algorithm.set(algorithm),
                 ))
-                .child(when(open_pgp, move || {
-                    view()
-                        .gap_4()
-                        .child(select(
-                            "security.expiry.title",
-                            detail::expiry_options,
-                            move || Some(self.days.get()),
-                            move |days| self.days.set(days),
-                        ))
-                        .child(ui::switch_row(
-                            "security.new.modern",
-                            Some("security.new.modern_hint"),
-                            move || self.modern.get(),
-                            move |on| self.modern.set(on),
-                        ))
-                }))
-                .child(ui::switch_row(
+                .row_when(open_pgp, move || {
+                    select(
+                        "security.expiry.title",
+                        detail::expiry_options,
+                        move || Some(self.days.get()),
+                        move |days| self.days.set(days),
+                    )
+                })
+                .row_when(open_pgp, move || {
+                    ui::switch_row(
+                        "security.new.modern",
+                        Some("security.new.modern_hint"),
+                        move || self.modern.get(),
+                        move |on| self.modern.set(on),
+                    )
+                })
+                .row(ui::switch_row(
                     "security.new.protect",
                     Some("security.new.protect_hint"),
-                    move || self.protect.get(),
+                    protect,
                     move |on| {
                         self.protect.set(on);
                         if !on {
@@ -334,9 +336,10 @@ impl Draft {
                         }
                     },
                 ))
-                .child(when(self.protect, move || {
-                    self.new.fields("security.passphrase.new")
-                })),
+                .row_when(protect, move || {
+                    self.new.first_field("security.passphrase.new")
+                })
+                .row_when(protect, move || self.new.again_field()),
         )
     }
 
@@ -344,7 +347,6 @@ impl Draft {
         let store = self.scope.store;
         view()
             .gap_4()
-            .child(ui::note(tr("security.import.hint")))
             .child(
                 when(
                     move || self.file.with(Option::is_some),
@@ -354,13 +356,13 @@ impl Draft {
                                 .with(|file| file.as_ref().map(|file| file.name.clone()))
                                 .unwrap_or_default()
                         };
-                        ui::entry_row(
+                        ui::form().row(ui::entry_row(
                             name,
                             tr("security.import.chosen"),
                             super::row_button("security.remove", name, move || {
                                 self.file.set(None);
                             }),
-                        )
+                        ))
                     },
                 )
                 .otherwise(move || {
@@ -390,19 +392,18 @@ impl Draft {
                 }),
             )
             .child(
-                view()
-                    .gap_1()
-                    .child(
+                ui::form()
+                    .row(
                         ui::text_field("security.import.passphrase", self.passphrase)
                             .masked()
-                            .optional(),
+                            .inline(),
                     )
-                    .child(ui::note(tr("security.import.passphrase_hint"))),
+                    .footer(tr("security.import.passphrase_hint")),
             )
             .child(when(
                 move || store.accounts().len() > 1,
                 move || {
-                    select(
+                    ui::form().row(select(
                         "security.import.account",
                         move || {
                             store
@@ -413,7 +414,7 @@ impl Draft {
                         },
                         move || self.import_account(),
                         move |account| self.account.set(Some(account)),
-                    )
+                    ))
                 },
             ))
     }

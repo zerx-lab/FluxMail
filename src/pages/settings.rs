@@ -5,12 +5,18 @@
 
 use nsh_core::prelude::*;
 
+mod about;
+#[cfg(test)]
+pub(crate) use about::about_settings_surface;
+mod cloud;
+pub(crate) use cloud::cloud_settings_surface;
 mod data;
 mod network;
 mod rules;
 mod security;
 mod triage;
 
+pub(crate) use data::{export_dialog, export_item, provide_export_dialog};
 pub(super) use data::{folder_label, folder_transfer};
 pub(crate) use network::certificate_review;
 
@@ -23,19 +29,19 @@ use crate::{
     extensions::{ExtensionId, Extensions, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{Nav, SettingsSection, ensure_nav},
-    store::provide_surface_shown,
+    store::{ColumnLayout, provide_surface_shown},
     ui::{self, Icon, TabItem, TabsVariant, UiLabel, tab_item},
 };
 
-/// All built-in sections available here, then the dynamically registered
+/// All built-in sections listed here, then the dynamically registered
 /// ones (tracked): each with its icon and its name.
 fn section_entries(extensions: Extensions) -> Vec<(SettingsSection, Icon, UiLabel)> {
     let mut list: Vec<(SettingsSection, Icon, UiLabel)> = SettingsSection::ALL
         .into_iter()
-        .filter(|section| section.is_available())
+        .filter(|section| section.is_available() && section.listed() == *section)
         .map(|section| {
             let glyph = match section {
-                SettingsSection::Accounts => Icon::Account,
+                SettingsSection::Accounts | SettingsSection::Cloud => Icon::Account,
                 SettingsSection::General => Icon::Settings,
                 SettingsSection::Rules => Icon::ListOrdered,
                 SettingsSection::Appearance | SettingsSection::Extension(_) => Icon::Palette,
@@ -45,6 +51,7 @@ fn section_entries(extensions: Extensions) -> Vec<(SettingsSection, Icon, UiLabe
                 SettingsSection::Security => Icon::ShieldCheck,
                 SettingsSection::Network => Icon::Globe,
                 SettingsSection::Data => Icon::Database,
+                SettingsSection::About => Icon::Info,
             };
             let key = section.builtin_label().unwrap_or("settings.accounts");
             (section, glyph, UiLabel::Key(key))
@@ -53,14 +60,22 @@ fn section_entries(extensions: Extensions) -> Vec<(SettingsSection, Icon, UiLabe
     for ext in extensions.settings_sections() {
         list.push((SettingsSection::Extension(ext.id), ext.icon, ext.label));
     }
+    list.sort_by_key(|(section, ..)| settings_group(*section));
     list
 }
 
 /// The sections as the desktop tab's sidebar lists them.
 fn sections(extensions: Extensions) -> Vec<TabItem<SettingsSection>> {
+    let mut before = None;
     section_entries(extensions)
         .into_iter()
-        .map(|(section, glyph, label)| tab_item(section, glyph, label))
+        .map(|(section, glyph, label)| {
+            let group = settings_group(section);
+            let apart = before
+                .replace(group)
+                .is_some_and(|before: usize| before != group);
+            tab_item(section, glyph, label).apart(apart)
+        })
         .collect()
 }
 
@@ -86,26 +101,22 @@ fn settings_tab_view() -> impl IntoElement {
     let nav = ensure_nav();
     let extensions = ensure_extensions();
     ui::nav_columns(
-        view()
-            .px_3()
-            .pt_3()
-            .pb_2()
-            .gap_4()
-            .child(
-                view().px_2().child(
-                    text(tr("settings.title"))
-                        .text_size(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(move || nsh_base::theme().foreground),
-                ),
-            )
-            .child(ui::tab_list(
-                TabsVariant::Sidebar,
-                "settings.title",
-                move || sections(extensions),
-                move || nav.settings_section(),
-                move |section| nav.select_settings_section(section),
-            )),
+        ColumnLayout::current(),
+        move || nav.sidebar_open(),
+        move || {
+            view()
+                .px_3()
+                .pt_3()
+                .pb_2()
+                .child(ui::tab_list(
+                    TabsVariant::Sidebar,
+                    "settings.title",
+                    move || sections(extensions),
+                    move || nav.settings_section().listed(),
+                    move |section| nav.select_settings_section(section),
+                ))
+                .into_element()
+        },
         section_body(nav, extensions, true),
     )
 }
@@ -114,6 +125,8 @@ fn settings_tab_view() -> impl IntoElement {
 pub(super) enum MobileOver {
     Settings,
     SettingsSection,
+    /// The FluxMail account, over the accounts' section.
+    FluxMailAccount,
     Contacts,
     ContactDetail,
     Attachments,
@@ -233,6 +246,10 @@ pub(super) fn over_stack(nav: Nav, book: super::contacts::Book, wide: bool) -> V
         stack.push(MobileOver::Settings);
         if nav.settings_section_page_open() {
             stack.push(MobileOver::SettingsSection);
+            let section = nav.settings_section();
+            if section == SettingsSection::Cloud && section.is_available() {
+                stack.push(MobileOver::FluxMailAccount);
+            }
         }
     }
     if let Some(ext) = nav.extension_page() {
@@ -258,22 +275,28 @@ pub(super) fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver
         MobileOver::Calendar => nav.close_calendar_page(),
         MobileOver::Settings => nav.close_settings_page(),
         MobileOver::SettingsSection => nav.close_settings_section_page(),
+        MobileOver::FluxMailAccount => nav.select_settings_section(SettingsSection::Accounts),
         MobileOver::Extension(_) => nav.close_extension_page(),
     }
 }
 
-/// Which card of [`settings_home`] a section's row is on: how mail comes in
-/// and is sorted, how the app looks and speaks, what protects and keeps the
-/// mail, and what extensions add.
-fn settings_card(section: SettingsSection) -> usize {
+/// Which group a section is listed in, a card of [`settings_home`] or a run
+/// of the desktop's sidebar: how mail comes in and is sorted, how the app
+/// looks and speaks, what protects and keeps the mail, what extensions add,
+/// and the app itself.
+fn settings_group(section: SettingsSection) -> usize {
     match section {
-        SettingsSection::Accounts | SettingsSection::Rules | SettingsSection::Triage => 0,
+        SettingsSection::Accounts
+        | SettingsSection::Cloud
+        | SettingsSection::Rules
+        | SettingsSection::Triage => 0,
         SettingsSection::General
         | SettingsSection::Appearance
         | SettingsSection::Notifications
         | SettingsSection::Translation => 1,
         SettingsSection::Security | SettingsSection::Network | SettingsSection::Data => 2,
         SettingsSection::Extension(_) => 3,
+        SettingsSection::About => 4,
     }
 }
 
@@ -281,11 +304,9 @@ fn settings_card(section: SettingsSection) -> usize {
 /// the section's own page, related ones on one card.
 pub(super) fn settings_home(nav: Nav, extensions: Extensions) -> impl IntoElement {
     dynamic(move || {
-        let mut entries = section_entries(extensions);
-        entries.sort_by_key(|(section, ..)| settings_card(*section));
         let mut cards: Vec<(usize, Vec<AnyElement>)> = Vec::new();
-        for (section, glyph, label) in entries {
-            let card = settings_card(section);
+        for (section, glyph, label) in section_entries(extensions) {
+            let card = settings_group(section);
             let row = ui::nav_row(glyph, move || label.resolve())
                 .on_press(move || nav.open_settings(section))
                 .into_element();
@@ -307,7 +328,7 @@ pub(super) fn settings_home(nav: Nav, extensions: Extensions) -> impl IntoElemen
 
 /// A section's page title off the desktops (tracked).
 fn section_title(nav: Nav, extensions: Extensions) -> impl Fn() -> String + Copy {
-    move || section_label(extensions, nav.settings_section())
+    move || section_label(extensions, nav.settings_section().listed())
 }
 
 /// A workspace's page title: its label, or its id once it is gone.
@@ -400,6 +421,10 @@ pub(super) fn compact_page(
                 }
             })
             .on_dismiss(move || nav.close_settings_section_page()),
+        MobileOver::FluxMailAccount => ui::page(tr("settings.cloud"))
+            .back(move || close_over(nav, book, item))
+            .fill(ui::reading_column(cloud_settings_surface()))
+            .on_dismiss(move || close_over(nav, book, item)),
         MobileOver::Extension(id) => ui::page(workspace_title(extensions, id))
             .back(move || nav.close_extension_page())
             .fill(ui::reading_column(workspace_content(extensions, id)))
@@ -434,6 +459,9 @@ fn wide_over_page(
         MobileOver::SettingsSection => ui::page(section_title(nav, extensions))
             .back(move || nav.close_settings_section_page())
             .overlay(ui::reading_column(section_body(nav, extensions, false))),
+        MobileOver::FluxMailAccount => ui::page(tr("settings.cloud"))
+            .back(move || close_over(nav, book, item))
+            .overlay(ui::reading_column(cloud_settings_surface())),
         MobileOver::Extension(id) => ui::page(workspace_title(extensions, id))
             .back(move || nav.close_extension_page())
             .overlay(ui::reading_column(workspace_content(extensions, id))),
@@ -545,8 +573,10 @@ pub(crate) fn over_pages() -> impl IntoElement {
 /// own page off the desktops shows it under the page's title, the platform's
 /// push bringing it in.
 fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElement {
+    // The accounts stay mounted while the FluxMail account shows with them.
+    let listed = computed(move || nav.settings_section().listed());
     dynamic(move || {
-        let shown = nav.settings_section();
+        let shown = listed.get();
         if !shown.is_available() {
             nav.select_settings_section(SettingsSection::Accounts);
             return accounts_settings_surface().into_element();
@@ -559,7 +589,7 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
         }
         untracked(|| {
             let (heading, body) = match shown {
-                SettingsSection::Accounts => (
+                SettingsSection::Accounts | SettingsSection::Cloud => (
                     SharedString::from(nsh_core::t!("settings.accounts")),
                     accounts_settings_surface().into_element(),
                 ),
@@ -599,6 +629,10 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                     SharedString::from(nsh_core::t!("settings.data")),
                     data::data_settings_surface().into_element(),
                 ),
+                SettingsSection::About => (
+                    SharedString::from(nsh_core::t!("settings.about")),
+                    about::about_settings_surface().into_element(),
+                ),
                 SettingsSection::Extension(id) => {
                     let title = extensions
                         .settings_section(id)
@@ -607,16 +641,20 @@ fn section_body(nav: Nav, extensions: Extensions, titled: bool) -> impl IntoElem
                     (title, rendered)
                 }
             };
-            let content = view()
-                .gap_6()
-                .child(titled.then(|| ui::page_title(heading)))
-                .child(body);
-            if titled && shown == SettingsSection::Accounts {
-                content.flex_1().min_h(px(0.0)).p_4().into_element()
-            } else if titled {
-                ui::reading_column(content).into_element()
+            if !titled {
+                body
+            } else if shown == SettingsSection::Accounts {
+                // Its columns reach the sheet's edges, titled themselves.
+                view().flex_1().min_h(px(0.0)).child(body).into_element()
             } else {
-                content.into_element()
+                ui::reading_column(
+                    view()
+                        .pt(ui::accounts::PAGE_TITLE_DROP)
+                        .gap_5()
+                        .child(ui::page_title(heading))
+                        .child(body),
+                )
+                .into_element()
             }
         })
     })

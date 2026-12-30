@@ -73,24 +73,52 @@ fn progress(store: Store, job: TransferJob, subject: SharedString) -> impl IntoE
         let now = store.transfer()?;
         if let Some(messages) = now.messages {
             Some(nsh_core::t!("data.import.found", messages = messages))
+        } else if let Some((done, total)) = now.counted {
+            Some(nsh_core::t!(
+                "data.export.progress",
+                done = done,
+                total = total,
+                size = format_file_size(now.written)
+            ))
         } else if now.written > 0 {
             Some(nsh_core::t!(
                 "data.export.written",
                 size = format_file_size(now.written)
             ))
         } else {
-            None
+            (job == TransferJob::Export).then(|| nsh_core::t!("data.export.counting"))
         }
     };
+    let stopping = move || store.transfer().is_some_and(|now| now.stopping);
     ui::section(
         title,
         nsh_core::prelude::view()
             .gap_1()
-            .child(ui::loading_banner("data.running"))
+            .child(ui::loading_banner(if job == TransferJob::Export {
+                "data.export.background"
+            } else {
+                "data.running"
+            }))
             .child(when(
                 move || amount().is_some(),
                 move || ui::note(move || amount().unwrap_or_default()),
-            )),
+            ))
+            .child((job == TransferJob::Export).then(|| {
+                ui::button(Variant::Outline, move || {
+                    nsh_core::t!(if stopping() {
+                        "data.export.stopping"
+                    } else {
+                        "data.export.stop"
+                    })
+                })
+                .self_start()
+                .disabled(move || {
+                    store
+                        .transfer()
+                        .is_none_or(|now| now.stopping || now.publishing)
+                })
+                .on_press(move || store.stop_export())
+            })),
     )
 }
 
@@ -285,6 +313,18 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             }
         }
         TransferOutcome::Exported { report, source, .. } => {
+            let from_server = report.from_server;
+            if from_server > 0 {
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.export.from_server", messages = from_server)
+                }));
+            }
+            let unlisted = report.unlisted;
+            if unlisted > 0 {
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.export.unlisted", folders = unlisted)
+                }));
+            }
             let skipped = report.skipped;
             if skipped > 0 {
                 lines.push(Rc::new(move || {

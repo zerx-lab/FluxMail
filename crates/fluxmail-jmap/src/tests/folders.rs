@@ -1,9 +1,9 @@
 //! The mailbox list, kept in step with `Mailbox/changes`.
 
-use fluxmail_engine::RemoteFolder;
+use fluxmail_engine::{RemoteErrorKind, RemoteFolder};
 use serde_json::json;
 
-use super::fake::{Fake, Garble, Mail};
+use super::fake::{Fake, Garble, Mail, PastLimit};
 use super::{connect, seed};
 
 fn names(folders: &[RemoteFolder]) -> Vec<&str> {
@@ -116,6 +116,120 @@ fn counts_follow_the_emails_the_server_gains_and_loses() {
         ),
         (1, 1)
     );
+}
+
+#[test]
+fn more_mailboxes_than_one_get_carries_are_all_listed() {
+    for past in [PastLimit::Truncate, PastLimit::Refuse] {
+        let fake = Fake::start();
+        fake.with(|model| {
+            model.add_mailbox("Projects", None, None);
+            model.add_mailbox("Receipts", None, None);
+            model.config.max_get = 3;
+            model.config.past_mailbox_limit = Some(past);
+        });
+        let all = ["Archive", "Drafts", "Inbox", "Projects", "Receipts", "Sent"];
+        let mut session = connect(&fake);
+        let first = session.folders().unwrap();
+        assert_eq!(names(&first), all);
+        // A later listing from scratch loses none of them either.
+        fake.with(|model| {
+            model.config.fail_method = Some(("Mailbox/changes", "cannotCalculateChanges"));
+        });
+        assert_eq!(session.folders().unwrap(), first);
+    }
+}
+
+#[test]
+fn a_mailbox_removed_between_two_pages_costs_no_other_its_place() {
+    let fake = Fake::start();
+    let expected = fake.with(|model| {
+        model.add_mailbox("Projects", None, None);
+        model.add_mailbox("Receipts", None, None);
+        model.config.max_get = 3;
+        model.config.max_query_limit = Some(2);
+        model.config.past_mailbox_limit = Some(PastLimit::Truncate);
+        // The one listed first goes: those after it move up a position.
+        let first = model.mailboxes.keys().next().unwrap().clone();
+        let gone = model.mailboxes[&first].name.clone();
+        model.config.remove_after_mailbox_query = [first].into();
+        let mut left: Vec<String> = model
+            .mailboxes
+            .values()
+            .map(|mailbox| mailbox.name.clone())
+            .filter(|name| *name != gone)
+            .collect();
+        left.sort_unstable();
+        left
+    });
+
+    let folders = connect(&fake).folders().unwrap();
+
+    assert_eq!(names(&folders), expected);
+}
+
+#[test]
+fn mail_that_keeps_coming_in_does_not_stop_the_listing_of_mailboxes() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.config.max_get = 3;
+        model.config.max_query_limit = Some(2);
+        model.config.past_mailbox_limit = Some(PastLimit::Truncate);
+        model.config.restless_mailboxes = true;
+    });
+
+    let folders = connect(&fake).folders().unwrap();
+
+    assert_eq!(names(&folders), ["Archive", "Drafts", "Inbox", "Sent"]);
+}
+
+#[test]
+fn mailboxes_that_keep_moving_under_the_pages_are_not_listed() {
+    let fake = Fake::start();
+    let left = fake.with(|model| {
+        for n in 0..8 {
+            model.add_mailbox(&format!("Project {n}"), None, None);
+        }
+        model.config.max_get = 3;
+        model.config.max_query_limit = Some(2);
+        model.config.past_mailbox_limit = Some(PastLimit::Truncate);
+        // One goes after each of the two pages of all four attempts.
+        model.config.remove_after_mailbox_query = model.mailboxes.keys().take(8).cloned().collect();
+        model.mailboxes.len() - 8
+    });
+    let mut session = connect(&fake);
+
+    // A list that may be short would have the missing folders deleted.
+    let error = session.folders().unwrap_err();
+
+    assert_eq!(error.kind, RemoteErrorKind::Deferred);
+    assert_eq!(session.folders().unwrap().len(), left);
+}
+
+#[test]
+fn a_server_that_does_not_page_mailboxes_is_asked_no_further() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        for n in model.mailboxes.len()..500 {
+            model.add_mailbox(&format!("Project {n}"), None, None);
+        }
+        model.config.max_get = 500;
+        model.config.unpaged_mailbox_query = true;
+    });
+
+    // As many as one get carries, so that the list may have been cut.
+    let folders = connect(&fake).folders().unwrap();
+
+    assert_eq!(folders.len(), 500);
+}
+
+#[test]
+fn a_mailbox_is_created_without_a_role_it_does_not_have() {
+    let fake = Fake::start();
+    fake.with(|model| model.config.role_is_server_set = true);
+    let mut session = connect(&fake);
+    let id = session.create_folder(None, "Mine", None).unwrap();
+    fake.with(|model| assert_eq!(model.mailboxes[&id].name, "Mine"));
 }
 
 #[test]

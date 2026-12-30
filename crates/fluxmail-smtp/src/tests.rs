@@ -602,6 +602,55 @@ p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
     }
 
     #[test]
+    fn a_server_that_cannot_check_scram_takes_the_password_once_under_tls() {
+        // A server that hands passwords to `saslauthd` refuses the client's
+        // first message of a mechanism it advertises.
+        let attempts = |answer: &str| {
+            vec![
+                expect(EHLO, &ehlo_reply(&["AUTH PLAIN LOGIN SCRAM-SHA-256"])),
+                expect(
+                    &format!("AUTH SCRAM-SHA-256 {}", b64(SCRAM_CLIENT_FIRST)),
+                    "535 5.7.8 authentication failure\r\n",
+                ),
+                expect(
+                    &format!("AUTH PLAIN {}", b64(sasl::plain("", "user", "pencil"))),
+                    answer,
+                ),
+            ]
+        };
+        let mut steps = attempts("235 2.7.0 Authentication successful\r\n");
+        steps.push(quit());
+        let (server, submitter, endpoint) = serve(steps);
+        let mut session = submitter
+            .with_nonce(SCRAM_NONCE)
+            .connect(&endpoint, &scram_login())
+            .unwrap();
+        session.quit();
+        server.finish();
+
+        // A wrong password is still one, and gets no third try.
+        let (server, submitter, endpoint) = serve(attempts("535 5.7.8 bad credentials\r\n"));
+        let error = submitter
+            .with_nonce(SCRAM_NONCE)
+            .connect(&endpoint, &scram_login())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        assert!(error.message.contains("bad credentials"), "{error}");
+        server.finish();
+
+        // One it cannot check just now is not.
+        let (server, submitter, endpoint) = serve(attempts("454 4.7.0 try again later\r\n"));
+        let error = submitter
+            .with_nonce(SCRAM_NONCE)
+            .connect(&endpoint, &scram_login())
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+        server.finish();
+    }
+
+    #[test]
     fn a_server_that_cannot_prove_the_password_is_refused() {
         // The proof of another password.
         let wrong = "v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
@@ -775,9 +824,17 @@ p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
 
     #[test]
     fn a_refused_ntlm_login_is_a_rejection() {
-        let (server, submitter, endpoint) = serve(ntlm_steps(
-            "535 5.7.8 Authentication credentials invalid\r\n",
+        let refusal = "535 5.7.8 Authentication credentials invalid\r\n";
+        let mut steps = ntlm_steps(refusal);
+        // The password itself gets one try before it counts as wrong.
+        steps.push(expect(
+            &format!(
+                "AUTH PLAIN {}",
+                b64(sasl::plain("", "Domain\\User", "Password"))
+            ),
+            refusal,
         ));
+        let (server, submitter, endpoint) = serve(steps);
         let error = submitter
             .with_nonce("aaaaaaaa")
             .connect(&endpoint, &ntlm_login())

@@ -27,7 +27,8 @@ export function ComingSoon() {
       <div className="shell flex flex-col items-center pb-14 md:pb-20">
         <h1 className="text-display">{download.soon}</h1>
         <p className="mt-5 text-lg text-muted md:text-xl">{download.soonLead}</p>
-        <p className="mt-3 text-sm text-muted">{platformLine}</p>
+        <p className="mt-3 font-mono text-xs tracking-[0.14em] text-muted uppercase">{platformLine}</p>
+        <p className="mt-2 text-sm text-muted">{download.mobile}</p>
         <MotionToggle className="mt-8" />
       </div>
     </section>

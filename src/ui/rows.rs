@@ -28,15 +28,25 @@ pub(crate) fn group(rows: impl IntoElement) -> View {
         .child(rows)
 }
 
-/// The quiet title over a group, outside its card; a header, so screen
-/// readers can jump between groups.
+/// The title over a group, outside its card; a header, so screen readers can
+/// jump between groups. Quiet where fingers press, as the platforms' is.
 pub(crate) fn group_heading(title: impl IntoReactive<SharedString>) -> Text {
     text(title)
         .role(AccessibilityRole::Header)
         .px_1()
         .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(move || theme().muted_foreground)
+        .font_weight(if is_desktop() {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(move || {
+            if is_desktop() {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        })
 }
 
 /// The hairline between two rows of a group, inset to the rows' content.

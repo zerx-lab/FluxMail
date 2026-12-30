@@ -123,7 +123,7 @@ impl Fields {
                         "organizer.schedule.keep_due",
                     )
                     .date_only(|| true)
-                    .optional()
+                    .clearable()
                     .on_edit(move || self.error.set(None))
                 },
             ))
@@ -144,7 +144,7 @@ impl Fields {
                         self.alarm,
                         "organizer.schedule.keep_alarm",
                     )
-                    .optional()
+                    .clearable()
                     .on_edit(move || self.error.set(None))
                 },
             ))

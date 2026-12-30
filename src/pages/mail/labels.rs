@@ -4,10 +4,11 @@ use fluxmail_proto::{KeywordHue, MessageId, SavedSearch, SavedSearchId, Tag, Tag
 use nsh_base::ButtonElement;
 use nsh_core::prelude::*;
 
+use super::section;
 use crate::{
     i18n::tr,
     nav::{Mailbox, Nav},
-    store::{Message, Store, use_store},
+    store::{Message, SidebarGroup, Store, use_store},
     ui::{self, Icon, Variant, menu_item},
 };
 
@@ -102,9 +103,8 @@ fn managed_row<A: IntoIterator<Item = AnyElement>>(
 /// The tags section of both the unified and the account sidebar.
 pub(super) fn tags_section(store: Store, nav: Nav) -> impl IntoElement {
     let dialogs = LabelDialogs::ensure();
-    view()
-        .child(ui::sidebar_heading(tr("sidebar.tags"), None))
-        .child(each(
+    let tags = move || {
+        each(
             move || store.tags(),
             |tag: &Tag| tag.id,
             move |tag, _| {
@@ -143,19 +143,21 @@ pub(super) fn tags_section(store: Store, nav: Nav) -> impl IntoElement {
                 };
                 managed_row(row, move || tag.with(|tag| tag.name.clone()), actions)
             },
-        ))
-        .child(
+        )
+    };
+    section(SidebarGroup::Tags, tr("sidebar.tags"), move || {
+        view().child(tags()).child(
             ui::sidebar_row(Icon::Plus, tr("sidebar.new_tag"), || false)
                 .on_press(move || dialogs.open_new_tag(Vec::new())),
         )
+    })
 }
 
 /// The smart folders section of both the unified and the account sidebar.
 pub(super) fn smart_folders_section(store: Store, nav: Nav) -> impl IntoElement {
     let dialogs = LabelDialogs::ensure();
-    view()
-        .child(ui::sidebar_heading(tr("sidebar.smart_folders"), None))
-        .child(each(
+    let folders = move || {
+        each(
             move || store.saved_searches(),
             |saved: &SavedSearch| saved.id,
             move |saved, _| {
@@ -188,11 +190,18 @@ pub(super) fn smart_folders_section(store: Store, nav: Nav) -> impl IntoElement 
                 };
                 managed_row(row, move || saved.with(|saved| saved.name.clone()), actions)
             },
-        ))
-        .child(
-            ui::sidebar_row(Icon::Plus, tr("sidebar.new_smart_folder"), || false)
-                .on_press(move || dialogs.open_smart(SmartRequest::Create)),
         )
+    };
+    section(
+        SidebarGroup::SmartFolders,
+        tr("sidebar.smart_folders"),
+        move || {
+            view().child(folders()).child(
+                ui::sidebar_row(Icon::Plus, tr("sidebar.new_smart_folder"), || false)
+                    .on_press(move || dialogs.open_smart(SmartRequest::Create)),
+            )
+        },
+    )
 }
 
 async fn delete_tag(store: Store, tag: Tag) {
@@ -319,7 +328,7 @@ fn tag_dialog(store: Store, state: LabelDialogs, request: TagRequest) -> impl In
     let content = view()
         .style_when(ui::is_compact, |s| s.flex_1())
         .min_h(px(0.0))
-        .child(ui::dialog_header_with_disabled_close(
+        .child(ui::dialog_title_with_disabled_close(
             tr(title),
             move || busy.get(),
             close,

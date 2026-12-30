@@ -8,7 +8,7 @@ use nsh_core::{AccessibilityValue, TouchEvent, TouchPhase, drag::DragValue, prel
 use super::{
     avatar::list_avatar,
     icon::{Icon, IconSize, icon},
-    list::selectable_row,
+    list::selectable_view,
     motion::{FAST_MS, RISE_SM, rise_in, settle},
     split::drag_card,
     tag_color::TagChip,
@@ -25,6 +25,9 @@ pub(crate) struct MessageRowData {
     pub(crate) correspondent: SharedString,
     /// Their contact's photo or their domain's logo, over the initials.
     pub(crate) picture: Option<nsh_core::element::ImageSrc>,
+    /// Junk without a contact's photo: the row has no avatar, not even
+    /// initials.
+    pub(crate) avatar_hidden: bool,
     /// Its date as the list reads it (`ui::list_date`).
     pub(crate) date: SharedString,
     pub(crate) subject: SharedString,
@@ -104,15 +107,30 @@ pub(crate) fn message_row(
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
     drag: Option<RowDrag>,
-) -> ButtonElement {
+) -> View {
     let desktop = is_desktop();
     let name = move || data.with(|data| data.correspondent.clone());
     let unread = move || data.with(|data| data.unread);
     let picture = move || data.with(|data| data.picture.clone());
-    let avatar = list_avatar(name, picture, unread);
+    let hidden = move || data.with(|data| data.avatar_hidden);
+    let avatar = list_avatar(name, picture, unread, hidden);
     let avatar = match drag {
         Some(RowDrag { value, grab }) => view()
             .test_id("mail-row-handle")
+            // Without an avatar the handle is only as wide as the unread
+            // dot: take in the space on both sides of it.
+            .hit_slop(move || {
+                if hidden() {
+                    EdgeInsets {
+                        left: ROW_INSET,
+                        right: AVATAR_GAP,
+                        top: px(0.0),
+                        bottom: px(0.0),
+                    }
+                } else {
+                    EdgeInsets::default()
+                }
+            })
             .cursor(Cursor::Grab)
             .on_touch(move |event: &TouchEvent| {
                 if event.phase == TouchPhase::Start {
@@ -190,8 +208,14 @@ pub(crate) fn message_row(
             .child(preview)
             .child(account),
     );
-    row.child(lines)
-        .child(mail_row_divider(separated, list_avatar_size() + AVATAR_GAP))
+    row.child(lines).child(mail_row_divider(separated, move || {
+        let leading = if hidden() {
+            UNREAD_DOT
+        } else {
+            list_avatar_size()
+        };
+        leading + AVATAR_GAP
+    }))
 }
 
 fn correspondent(data: Memo<MessageRowData>) -> Text {
@@ -465,7 +489,7 @@ pub(crate) fn date_band(label: impl IntoReactive<SharedString>) -> impl IntoElem
 /// Adds a semantic checkbox, named after the message, beside the row during
 /// batch selection.
 pub(crate) fn mail_row_selection(
-    row: ButtonElement,
+    row: View,
     data: Memo<MessageRowData>,
     active: Signal<bool>,
     checked: impl Fn() -> bool + Copy + 'static,
@@ -494,7 +518,7 @@ pub(crate) fn compact_message_row(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
-) -> ButtonElement {
+) -> View {
     column_message_row(data, selected, separated, false)
 }
 
@@ -503,7 +527,7 @@ pub(crate) fn search_message_row(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
-) -> ButtonElement {
+) -> View {
     column_message_row(data, selected, separated, true)
 }
 
@@ -512,7 +536,7 @@ fn column_message_row(
     selected: impl Fn() -> bool + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
     with_preview: bool,
-) -> ButtonElement {
+) -> View {
     let preview = move || data.with(|data| data.preview.clone().unwrap_or_default());
     // Use the same constrained first column on both lines. Status slots stay
     // put even when a recycled row has neither an attachment nor a star.
@@ -578,7 +602,7 @@ fn column_message_row(
         .gap(COLUMN_GAP)
         .min_h(row_min_height(px(if with_preview { 56.0 } else { 36.0 })))
         .py_2()
-        .accessibility_label(move || data.with(column_row_label))
+        .optional_label(move || data.with(column_row_label))
         .when(with_preview, |row| row.accessibility_description(preview))
         .child(
             view()
@@ -594,7 +618,7 @@ fn column_message_row(
                 }),
         )
         .child(lines)
-        .child(mail_row_divider(separated, UNREAD_DOT + COLUMN_GAP))
+        .child(mail_row_divider(separated, || UNREAD_DOT + COLUMN_GAP))
 }
 
 fn column_row_label(data: &MessageRowData) -> Option<SharedString> {
@@ -623,8 +647,8 @@ fn column_row_label(data: &MessageRowData) -> Option<SharedString> {
 fn mail_row_button(
     data: Memo<MessageRowData>,
     selected: impl Fn() -> bool + Copy + 'static,
-) -> ButtonElement {
-    selectable_row(selected)
+) -> View {
+    selectable_view(selected)
         .relative()
         .mx(ROW_INSET)
         .my(ROW_GAP)
@@ -645,12 +669,15 @@ fn mail_row_button(
         })
 }
 
-fn mail_row_divider(separated: impl Fn() -> bool + 'static, leading: Points) -> View {
+fn mail_row_divider(
+    separated: impl Fn() -> bool + 'static,
+    leading: impl Fn() -> Points + 'static,
+) -> View {
     view()
         .absolute()
         .pointer_events(PointerEvents::None)
         .bottom(px(0.0))
-        .left(ROW_INSET + leading)
+        .left(move || ROW_INSET + leading())
         .right(ROW_INSET)
         .h(HAIRLINE)
         .bg(move || theme().border)

@@ -25,6 +25,19 @@ pub(crate) fn is_regular_mobile() -> bool {
     !is_desktop() && horizontal_size_class() == SizeClass::Regular
 }
 
+/// `heard` without the layouts of a view that is not shown: a tab kept
+/// mounted behind another is laid out at no size, and a width taken from
+/// that would draw it wrong for a moment as it comes back.
+pub(super) fn while_laid_out(
+    heard: impl Fn(&Bounds<Points>) + 'static,
+) -> impl Fn(&Bounds<Points>) + 'static {
+    move |bounds: &Bounds<Points>| {
+        if bounds.size.width > Points::ZERO {
+            heard(bounds);
+        }
+    }
+}
+
 /// Keeps what `surface` holds clear of what covers its screen's sides (a
 /// notch, a side navigation bar), while its own background reaches them.
 /// For a surface as wide as its screen, once: a view inside it is clear

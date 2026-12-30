@@ -185,12 +185,8 @@ impl StoreSession for Jmap {
             }
         }
         Ok(Delta {
-            arrived: Vec::new(),
-            upserted: Vec::new(),
-            removed: Vec::new(),
             state: "unchanged".into(),
-            more: false,
-            reset: false,
+            ..Delta::default()
         })
     }
 
@@ -1692,6 +1688,35 @@ fn an_smtp_server_with_future_release_holds_the_message_and_it_cannot_be_cancele
     assert!(outbox(&engine).is_empty());
     assert_eq!(fixture.server.uids_of("Sent"), [1]);
     assert_eq!(staged::recent(&fixture), 1);
+}
+
+#[test]
+fn a_released_hold_whose_sent_copy_cannot_be_filed_is_sent_and_can_be_discarded() {
+    let (fixture, account, smtp) = setup();
+    smtp_hold(&smtp, 86_400);
+    fixture.clock.set(START);
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let id = queue_later(&engine, account, AT, true);
+    sync(&engine, &events, account);
+    assert_eq!(phase(&fixture, id), OutboxPhase::ServerHeld { until: AT });
+
+    // The release time passes, and Sent takes no message of this size.
+    fixture
+        .server
+        .offer(|features| features.max_upload = Some(1));
+    fixture.clock.set(AT);
+    sync(&engine, &events, account);
+    let item = outbox(&engine).pop().unwrap();
+    assert!(item.accepted, "the server released the message");
+    assert!(
+        matches!(item.state, OutboxState::Failed(_)),
+        "{:?}",
+        item.state
+    );
+
+    engine.execute(Command::CancelOutgoing { id }).unwrap();
+    assert!(outbox(&engine).is_empty());
+    assert_eq!(smtp.0.lock().unwrap().sends.len(), 1);
 }
 
 #[test]

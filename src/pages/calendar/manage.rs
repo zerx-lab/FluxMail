@@ -233,7 +233,7 @@ fn dialog(planner: Planner, edit: Rc<EditCalendar>) -> impl IntoElement {
         ModalPlacement::Center,
         close,
         view()
-            .child(ui::dialog_header(title, close))
+            .child(ui::dialog_title(title, close))
             .child(
                 ui::dialog_body()
                     .gap_4()
@@ -272,7 +272,7 @@ fn dialog(planner: Planner, edit: Rc<EditCalendar>) -> impl IntoElement {
                     .justify_end()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(move || saving.get())
                             .on_press(close),
                     )

@@ -127,7 +127,7 @@ fn a_new_key_goes_to_the_secret_store_and_its_record_is_published_by_name() {
 #[test]
 fn the_record_is_looked_up_at_the_name_and_with_the_text_the_setup_shows() {
     let fixture = Fixture::new();
-    let (engine, _, identity) = start(&fixture);
+    let (engine, account, identity) = start(&fixture);
     let check = || engine.query(Query::DkimPublication { identity });
     assert!(matches!(check(), Err(crate::Error::DkimKeyMissing(missing)) if missing == identity));
 
@@ -143,6 +143,8 @@ fn the_record_is_looked_up_at_the_name_and_with_the_text_the_setup_shows() {
     // The record in DNS is the replaced key's.
     set(&engine, identity, "example.com", "mail", generate()).unwrap();
     assert_eq!(check().unwrap(), answer(DkimPublication::Different));
+    // Each lookup went out as the identity's account.
+    assert_eq!(fixture.mail_auth.take_scopes(), [Some(account); 3]);
 }
 
 #[test]

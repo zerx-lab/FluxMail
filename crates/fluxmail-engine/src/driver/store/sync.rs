@@ -357,6 +357,8 @@ impl Round<'_, '_, '_> {
                 .or(current.sync_state.as_deref());
             let fresh = state.is_none();
             let catching_up = reset.as_ref().is_some_and(|reset| reset.catching_up);
+            let ahead = &self.ctx.signals.ahead;
+            ahead.sync_began(mailbox, self.ctx.shared.clock.now());
             let response = self.driver.session.changes(&stored.remote, state, limit);
             let Some(delta) = self.accept(response)? else {
                 return Ok(ControlFlow::Continue(()));
@@ -393,11 +395,14 @@ impl Round<'_, '_, '_> {
                 && !delta.more
                 && delta.upserted.is_empty()
                 && delta.removed.is_empty()
+                && delta.recheck.is_empty()
                 && state == Some(&delta.state)
                 && has_older.is_none()
             {
                 if let Some(error) = page_error {
                     self.accept::<()>(Err(error))?;
+                } else {
+                    ahead.sync_finished(mailbox, false);
                 }
                 return Ok(ControlFlow::Continue(()));
             }
@@ -441,6 +446,7 @@ impl Round<'_, '_, '_> {
                 return Ok(ControlFlow::Continue(()));
             }
             if !more {
+                ahead.sync_finished(mailbox, true);
                 return Ok(ControlFlow::Continue(()));
             }
         }
@@ -529,11 +535,7 @@ impl Round<'_, '_, '_> {
             let remote: Vec<_> = rows.iter().map(|(_, remote)| remote.as_str()).collect();
             match self.driver.session.items(&folder, &remote) {
                 Ok(answers) => answers,
-                Err(error)
-                    if error.is_refusal()
-                        || throttled(&error)
-                        || error.kind == RemoteErrorKind::Deferred =>
-                {
+                Err(error) if error.is_refusal() || throttled(&error) || error.is_put_off() => {
                     log::debug!(
                         "account {}: messages left out of a listing stay unchecked: {error}",
                         self.ctx.account
@@ -585,7 +587,7 @@ impl Round<'_, '_, '_> {
                         "account {}: message {id} stays unchecked: {error}",
                         self.ctx.account
                     );
-                    if !error.is_refusal() && error.kind != RemoteErrorKind::Deferred {
+                    if !error.is_refusal() && !error.is_put_off() {
                         next = ControlFlow::Break(());
                     }
                 }
@@ -604,6 +606,22 @@ impl Round<'_, '_, '_> {
         }
         reset.save(&mut storage, mailbox)?;
         Ok(next)
+    }
+}
+
+/// What [`Storage::fill_details`](crate::Storage::fill_details) takes from
+/// `item`.
+fn details_of(item: &RemoteItem) -> NewMessage {
+    NewMessage {
+        size: item.size,
+        list_id: item.list_id.clone(),
+        unsubscribe_hint: item.unsubscribe_hint,
+        links: ThreadLinks {
+            in_reply_to: item.in_reply_to.clone(),
+            references: item.references.clone(),
+            ..ThreadLinks::default()
+        },
+        ..NewMessage::default()
     }
 }
 
@@ -644,23 +662,25 @@ fn folder_path(
 /// unread mail that arrived in it is news (the folder was synced before),
 /// which, for an inbox, is screened for junk and noted for the rules the
 /// engine runs itself, and, for a folder that announces its new mail,
-/// announced.
+/// announced. That holds for one a request stored ahead of the delta as well
+/// ([`Signals::ahead`]).
 fn apply_delta(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
     protected: &Protected,
-    delta: Delta,
+    mut delta: Delta,
     mut reset: Option<Reset>,
     has_older: Option<bool>,
     news: Option<(&Shared, &Signals)>,
 ) -> Result<(), Error> {
     let mailbox = stored.mailbox.id;
+    let passed = keep_marks(storage, mailbox, &delta.bare, &mut delta.upserted)?;
     let Stored {
         hits,
         changed: mut updated,
         mut fresh,
         mut added,
-    } = store_items(storage, stored, protected, delta.upserted)?;
+    } = store_listed(storage, stored, protected, delta.upserted, &delta.bare)?;
     let gone = if delta.removed.is_empty() {
         Vec::new()
     } else {
@@ -672,7 +692,23 @@ fn apply_delta(
         .map(|item| item.id)
         .collect();
     if let Some(rebuilding) = &mut reset {
-        rebuilding.keep(hits.into_iter().chain(removed.iter().copied()));
+        rebuilding.keep(
+            hits.into_iter()
+                .chain(passed)
+                .chain(removed.iter().copied()),
+        );
+    }
+    if !delta.recheck.is_empty() {
+        let unread = storage.refs_by_remote(mailbox, &delta.recheck)?;
+        if !unread.is_empty() {
+            reset
+                .get_or_insert_with(|| Reset {
+                    listed: true,
+                    ..Reset::default()
+                })
+                .stale
+                .extend(unread.into_iter().map(|item| item.id));
+        }
     }
     if !removed.is_empty() {
         if !updated.is_empty() {
@@ -688,15 +724,23 @@ fn apply_delta(
         // publish its final summary, with the transferred follow-up.
         updated.retain(|row| !changed.contains(&row.id));
     }
-    let news = news.filter(|_| !added.is_empty());
-    if news.is_some() {
+    let news = news.filter(|(_, signals)| !added.is_empty() || signals.ahead.holds(mailbox));
+    if let Some((_, signals)) = news {
         let arrived: HashSet<MessageId> = storage
             .refs_by_remote(mailbox, &delta.arrived)?
             .into_iter()
             .map(|item| item.id)
             .collect();
+        let early = signals.ahead.take(mailbox, |id, _| arrived.contains(&id));
         fresh.retain(|id| arrived.contains(id));
         added.retain(|id| arrived.contains(id));
+        if !early.is_empty() {
+            let rows = storage.summaries(&early)?;
+            fresh.extend(unread(&rows));
+            added.extend(early);
+            updated.retain(|row| !added.contains(&row.id));
+            updated.extend(rows);
+        }
     } else {
         added.clear();
     }
@@ -734,6 +778,40 @@ fn apply_delta(
     Ok(())
 }
 
+/// Gives those of `items` that are `bare` the answered and forwarded marks
+/// stored for them. One with a change the server is yet to be told is taken
+/// out instead and returned: the server's marks would settle that change, and
+/// they are not known.
+fn keep_marks(
+    storage: &Locked<'_>,
+    mailbox: MailboxId,
+    bare: &[String],
+    items: &mut Vec<RemoteItem>,
+) -> Result<Vec<MessageId>, StorageError> {
+    if bare.is_empty() {
+        return Ok(Vec::new());
+    }
+    let known: HashMap<_, _> = storage
+        .refs_by_remote(mailbox, bare)?
+        .into_iter()
+        .filter_map(|mut entry| Some((entry.remote_id.take()?, entry)))
+        .collect();
+    let mut passed = Vec::new();
+    items.retain_mut(|item| {
+        let Some(entry) = known.get(&item.id) else {
+            return true;
+        };
+        if entry.dirty {
+            passed.push(entry.id);
+            return false;
+        }
+        item.flags.answered = entry.flags.answered;
+        item.flags.forwarded = entry.flags.forwarded;
+        true
+    });
+    Ok(passed)
+}
+
 /// What storing a page of items did.
 #[derive(Default)]
 pub(super) struct Stored {
@@ -754,7 +832,19 @@ pub(super) fn store_items(
     storage: &mut Locked<'_>,
     stored: &StoredMailbox,
     protected: &Protected,
+    items: Vec<RemoteItem>,
+) -> Result<Stored, Error> {
+    store_listed(storage, stored, protected, items, &[])
+}
+
+/// [`store_items`], where those named by `bare` lack their details. A message
+/// stored without them gets them from the first item that has them.
+fn store_listed(
+    storage: &mut Locked<'_>,
+    stored: &StoredMailbox,
+    protected: &Protected,
     mut items: Vec<RemoteItem>,
+    bare: &[String],
 ) -> Result<Stored, Error> {
     if items.is_empty() || protected.emptying {
         return Ok(Stored::default());
@@ -772,13 +862,21 @@ pub(super) fn store_items(
     let mut focus = Vec::new();
     let mut attachments = Vec::new();
     let mut follow = Vec::new();
+    let mut details = Vec::new();
     let mut missing = Vec::new();
     for mut item in items {
+        let is_bare = bare.contains(&item.id);
         let Some(entry) = known.get(&item.id) else {
-            missing.push(new_message(item));
+            missing.push(NewMessage {
+                bare: is_bare,
+                ..new_message(item)
+            });
             continue;
         };
         hits.push(entry.id);
+        if entry.size == 0 && !is_bare {
+            details.push((entry.id, details_of(&item)));
+        }
         if entry.has_attachments.is_none()
             && let Some(has_files) = item.has_attachments
         {
@@ -835,6 +933,9 @@ pub(super) fn store_items(
     }
     if !follow.is_empty() {
         record(storage.set_follow_ups(&follow)?);
+    }
+    if !details.is_empty() {
+        record(storage.fill_details(&details)?);
     }
     let mut fresh = Vec::new();
     let mut added = HashSet::new();

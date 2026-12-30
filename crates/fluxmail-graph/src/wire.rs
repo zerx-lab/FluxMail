@@ -65,19 +65,36 @@ impl Moment {
 pub(crate) const FOLDER_SELECT: &str =
     "id,displayName,parentFolderId,totalItemCount,unreadItemCount,isHidden";
 
-/// The message properties FluxMail reads.
-const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId,inferenceClassification,importance,internetMessageHeaders";
+/// The message properties FluxMail reads, but for the headers.
+const MESSAGE_SELECT: &str = "id,conversationId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,hasAttachments,flag,categories,parentFolderId,inferenceClassification,importance";
 
 /// The MAPI properties that carry what the message resource lacks: size,
 /// reply and forward state, and the threading headers.
 const EXPAND: &str = "singleValueExtendedProperties($filter=(id eq 'Integer 0x0E08') or (id eq 'Integer 0x1081') or (id eq 'String 0x1042') or (id eq 'String 0x1039'))";
 
-/// The query options that make a message listing or delta return full
-/// [`RemoteItem`]s. A delta link remembers them, so later rounds need none.
+/// The query options that make a message or a listing of them return full
+/// [`RemoteItem`]s.
 pub(crate) fn message_options() -> String {
     format!(
         "$select={}&$expand={}",
-        value(MESSAGE_SELECT),
+        value(&format!("{MESSAGE_SELECT},internetMessageHeaders")),
+        value(EXPAND)
+    )
+}
+
+/// The query options of a message delta, whose links remember them. Graph
+/// answers 400 to a delta that expands extended properties ("Parsing OData
+/// Select and Expand failed"), so [`detail_options`] asks for the rest.
+pub(crate) fn delta_options() -> String {
+    format!("$select={}", value(MESSAGE_SELECT))
+}
+
+/// The query options for what [`message_options`] asks for and
+/// [`delta_options`] does not.
+pub(crate) fn detail_options() -> String {
+    format!(
+        "$select={}&$expand={}",
+        value("id,internetMessageHeaders"),
         value(EXPAND)
     )
 }
@@ -89,10 +106,12 @@ pub(crate) fn body_options() -> String {
     format!("$select={}", value(BODY_SELECT))
 }
 
+/// The query options of an attachment listing without the content. Only a
+/// file attachment has a `contentId`: Graph answers 400 to the bare name.
 pub(crate) fn attachments_options() -> String {
     format!(
         "$select={}",
-        value("id,name,contentType,size,isInline,contentId")
+        value("id,name,contentType,size,isInline,microsoft.graph.fileAttachment/contentId")
     )
 }
 
@@ -226,6 +245,13 @@ impl WireMessage {
         self.is_draft.is_none()
     }
 
+    /// Takes over what a delta leaves out from `details`, the same message
+    /// read with [`detail_options`].
+    pub(crate) fn add_details(&mut self, details: Self) {
+        self.single_value_extended_properties = details.single_value_extended_properties;
+        self.internet_message_headers = details.internet_message_headers;
+    }
+
     /// The message's `receivedDateTime`, as Graph wrote it.
     pub(crate) fn received(&self) -> Option<&str> {
         self.received_date_time.as_deref()
@@ -291,11 +317,12 @@ impl WireMessage {
             Some("low") => Some(Priority::Low),
             _ => None,
         };
+        let received = self.received_date_time.as_deref().and_then(stamp::parse);
         let date = self
             .sent_date_time
             .as_deref()
             .and_then(stamp::parse)
-            .or_else(|| self.received_date_time.as_deref().and_then(stamp::parse))
+            .or(received)
             .unwrap_or(0);
 
         RemoteItem {
@@ -317,6 +344,7 @@ impl WireMessage {
             to: correspondents(self.to_recipients),
             cc: correspondents(self.cc_recipients),
             date,
+            received,
             size,
             flags,
             keywords: self.categories,
@@ -411,6 +439,33 @@ pub(crate) struct WireAttachment {
 }
 
 impl WireAttachment {
+    /// The file as a listing shows it; `None` for an image shown in the text.
+    pub(crate) fn listed(self) -> Option<Attachment> {
+        let shown = self.is_inline.unwrap_or(false)
+            && self
+                .content_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        if shown {
+            return None;
+        }
+        Some(Attachment {
+            part: PartId(self.id.unwrap_or_default()),
+            name: self
+                .name
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty()),
+            mime_type: self
+                .content_type
+                .map(|kind| kind.trim().to_ascii_lowercase())
+                .filter(|kind| !kind.is_empty())
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            size: u64::try_from(self.size.unwrap_or(0)).unwrap_or(0),
+            content_id: None,
+            inline: false,
+            location: AttachmentLocation::Remote,
+        })
+    }
     pub(crate) fn is_unsupported_or_protected(&self) -> bool {
         if let Some(kind) = self.odata_type.as_deref()
             && !kind.eq_ignore_ascii_case("#microsoft.graph.fileAttachment")
@@ -603,6 +658,26 @@ mod tests {
         assert!(options.starts_with("$select=id,conversationId,"));
         assert!(options.contains("&$expand=singleValueExtendedProperties($filter="));
         assert!(!options.contains(' '));
+    }
+
+    #[test]
+    fn details_complete_what_a_delta_tells() {
+        let read =
+            |body: serde_json::Value| -> WireMessage { serde_json::from_value(body).unwrap() };
+        let mut message = read(json!({"id": "m", "subject": "News", "isDraft": false}));
+        message.add_details(read(json!({
+            "id": "m",
+            "internetMessageHeaders": [{"name": "List-Id", "value": "<news.example.com>"}],
+            "singleValueExtendedProperties": [
+                {"id": "Integer 0x0E08", "value": "4096"},
+                {"id": "Integer 0x1081", "value": "102"}
+            ]
+        })));
+        let item = message.into_item("inbox-id");
+        assert_eq!(item.subject, "News");
+        assert_eq!(item.size, 4096);
+        assert!(item.flags.answered);
+        assert_eq!(item.list_id.as_deref(), Some("news.example.com"));
     }
 
     #[test]

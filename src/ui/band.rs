@@ -5,27 +5,31 @@
 
 use std::{collections::HashSet, hash::Hash};
 
-use nsh_base::{ButtonElement, checkbox, theme};
+use nsh_base::{checkbox, theme};
 use nsh_core::{TouchEvent, TouchPhase, input::PRESS_SLOP, keymap::Modifiers, prelude::*};
 
 use super::{Icon, IconSize, icon, tokens::RING_WIDTH};
 
-/// The selection a list keeps, as the pointer gestures change it.
+/// The selection a list keeps, as a band drawn across its rows changes it.
 pub(crate) trait BandRows: Copy + 'static {
-    type Id: Copy + Eq + Hash + 'static;
+    type Id: Clone + Eq + Hash + 'static;
 
     /// The row at `index` of the list as it is now (untracked).
     fn id_at(self, index: usize) -> Option<Self::Id>;
     /// A batch action is running; selection does not change meanwhile.
     fn busy(self) -> bool;
-    /// The list shows checkboxes: a plain click toggles a row.
-    fn checking(self) -> bool;
-    /// The selection is shown.
-    fn active(self) -> bool;
     /// What a gesture starts from: nothing, or with `additive` what is
     /// selected (the open row counts while no selection is shown).
     fn base(self, additive: bool) -> HashSet<Self::Id>;
     fn select(self, ids: HashSet<Self::Id>, anchor: Option<Self::Id>);
+}
+
+/// A list whose rows also leave their clicks to [`PointerSelection::click`].
+pub(crate) trait ClickRows: BandRows {
+    /// The list shows checkboxes: a plain click toggles a row.
+    fn checking(self) -> bool;
+    /// The selection is shown.
+    fn active(self) -> bool;
     fn toggle(self, id: Self::Id);
     fn range(self, id: Self::Id, additive: bool);
     fn clear(self);
@@ -112,30 +116,13 @@ impl<R: BandRows> PointerSelection<R> {
     /// Whether the band in progress covers `id` (tracked); `None` while no
     /// band is drawn.
     pub(crate) fn preview(self, id: R::Id) -> Option<bool> {
-        self.preview
-            .with(|ids| ids.as_ref().map(|ids| ids.contains(&id)))
+        self.preview_with(|ids| ids.contains(&id))
     }
 
-    /// A press on the row `id` (or its `checkbox`), read with the modifier
-    /// keys held when the pointer went down. `true` when it changed the
-    /// selection; `false` leaves the press to open the row.
-    pub(crate) fn click(self, id: R::Id, checkbox: bool) -> bool {
-        let keys = self.modifiers.replace(Modifiers::default());
-        if self.rows.busy() {
-            return true;
-        }
-        let additive = keys.ctrl || keys.cmd;
-        if keys.shift {
-            self.rows.range(id, additive);
-        } else if additive || checkbox || self.rows.checking() {
-            self.rows.toggle(id);
-        } else {
-            if self.rows.active() {
-                self.rows.clear();
-            }
-            return false;
-        }
-        true
+    /// Reads all the band in progress would select (tracked); `None` while
+    /// no band is drawn.
+    pub(crate) fn preview_with<T>(self, read: impl FnOnce(&HashSet<R::Id>) -> T) -> Option<T> {
+        self.preview.with(|ids| ids.as_ref().map(read))
     }
 
     fn touch(self, event: &TouchEvent) {
@@ -260,11 +247,11 @@ impl<R: BandRows> PointerSelection<R> {
             }
             let mut ids = self.rows.base(drag.additive);
             let hits = layout.rows.get(first..last).unwrap_or_default();
-            ids.extend(hits.iter().map(|(id, _)| *id));
+            ids.extend(hits.iter().map(|(id, _)| id.clone()));
             let anchor = hits
                 .iter()
                 .find(|(_, row)| row.contains(&start))
-                .map(|(id, _)| *id);
+                .map(|(id, _)| id.clone());
             if drag.released {
                 *gesture = None;
                 batch(|| {
@@ -285,6 +272,30 @@ impl<R: BandRows> PointerSelection<R> {
         self.modifiers.replace(Modifiers::default());
         self.preview.set(None);
         self.rect.set(None);
+    }
+}
+
+impl<R: ClickRows> PointerSelection<R> {
+    /// A press on the row `id` (or its `checkbox`), read with the modifier
+    /// keys held when the pointer went down. `true` when it changed the
+    /// selection; `false` leaves the press to open the row.
+    pub(crate) fn click(self, id: R::Id, checkbox: bool) -> bool {
+        let keys = self.modifiers.replace(Modifiers::default());
+        if self.rows.busy() {
+            return true;
+        }
+        let additive = keys.ctrl || keys.cmd;
+        if keys.shift {
+            self.rows.range(id, additive);
+        } else if additive || checkbox || self.rows.checking() {
+            self.rows.toggle(id);
+        } else {
+            if self.rows.active() {
+                self.rows.clear();
+            }
+            return false;
+        }
+        true
     }
 }
 
@@ -310,7 +321,7 @@ fn selection_box(rect: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
 
 /// Adds a semantic checkbox, named `label`, beside the row while `active`.
 pub(crate) fn row_selection(
-    row: ButtonElement,
+    row: impl IntoElement,
     label: impl Fn() -> Option<SharedString> + 'static,
     active: Signal<bool>,
     checked: impl Fn() -> bool + Copy + 'static,

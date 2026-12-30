@@ -1,4 +1,4 @@
-use fluxmail_proto::{ContactEmail, ContactFields, ContactPhone};
+use fluxmail_proto::{Bytes, ContactEmail, ContactFields, ContactPhone, ContactPhoto, ContactUrl};
 
 use super::*;
 
@@ -438,6 +438,29 @@ fn group_edits_keep_each_cards_member_dialect_and_other_properties() {
             VCard::parse_all(&text).unwrap().remove(0).members(),
             ["abc", "def"]
         );
+    }
+}
+
+/// Servers give these values as they are; none of them may add a line.
+#[test]
+fn a_line_break_in_a_value_written_as_is_adds_no_property() {
+    let fields = ContactFields {
+        name: "Ada".to_owned(),
+        urls: vec![ContactUrl {
+            url: "https://example.org/\r\nTEL:1".to_owned(),
+            label: Some("home\nTEL:2".to_owned()),
+        }],
+        photo: Some(ContactPhoto {
+            media_type: "image/png\r\nTEL:3".to_owned(),
+            data: Bytes(vec![1, 2, 3]),
+        }),
+        ..ContactFields::default()
+    };
+    let group = VCard::new_group("g", "Team", &["a\r\nTEL:4".to_owned()], 0);
+    for card in [VCard::new("u", &fields, 0), group] {
+        let text = card.serialize();
+        assert!(!text.lines().any(|line| line.starts_with("TEL")), "{text}");
+        assert_eq!(VCard::parse_all(&text).unwrap().len(), 1, "{text}");
     }
 }
 

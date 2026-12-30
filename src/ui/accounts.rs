@@ -1,22 +1,30 @@
 //! Desktop mailbox inspector and account-scoped recovery controls.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use fluxmail_proto::{AccountId, Auth, SyncState};
-use nsh_base::{text_view, theme};
-use nsh_core::prelude::*;
+use nsh_base::{ButtonElement, button, text_view, theme};
+use nsh_core::{AccessibilityValue, prelude::*};
 
 use super::{
-    ButtonSize, Icon, IconSize, Variant, icon, provider_badge, sized_icon_label_button,
-    tokens::{ENVELOPE_AVATAR_SIZE, HAIRLINE, surface_radius},
+    ButtonSize, Icon, Setting, Variant, app_mark,
+    motion::settle,
+    pane::{selection_stop, sidebar_layout},
+    provider_badge, setting, sized_icon_label_button,
+    tokens::{ENVELOPE_AVATAR_SIZE, GUTTER, HAIRLINE, RING_WIDTH, TAB_BAND_HEIGHT},
+    tooltip::tip,
 };
 use crate::{
     i18n::tr,
     store::{SignInStep, Store},
 };
 
+/// The accounts beside the one that shows, on the page's own sheet: a
+/// column under a band with the title and `add`, a hairline, and the
+/// `detail`. The band is as tall as the detail's tabs, so one line runs
+/// under both.
 pub(crate) fn inspector(
-    sidebar: impl IntoElement,
+    accounts: impl IntoElement,
     add: impl IntoElement,
     detail: impl IntoElement,
 ) -> impl IntoElement {
@@ -24,37 +32,109 @@ pub(crate) fn inspector(
         .flex_1()
         .min_h(px(0.0))
         .flex_row()
-        .rounded(surface_radius)
-        .border(HAIRLINE)
-        .border_color(move || theme().border)
-        .bg(move || theme().card)
-        .overflow_hidden()
         .child(
             view()
                 .w(relative(0.32))
-                .min_w(px(168.0))
-                .max_w(px(264.0))
-                .bg(move || theme().sidebar)
+                .min_w(px(184.0))
+                .max_w(px(288.0))
                 .border_r(HAIRLINE)
                 .border_color(move || theme().border)
                 .child(
                     view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .p_2()
+                        .flex_row()
+                        .items_center()
                         .gap_2()
-                        .child(super::sidebar_heading(tr("accounts.list.title"), None))
-                        .child(sidebar),
+                        .min_h(px(TAB_BAND_HEIGHT.0 + HAIRLINE.0))
+                        .ps(GUTTER)
+                        .pe_2()
+                        .border_b(HAIRLINE)
+                        .border_color(move || theme().border)
+                        .child(
+                            text(tr("accounts.list.title"))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .role(AccessibilityRole::Header)
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        .child(add),
                 )
                 .child(
-                    view()
-                        .p_2()
-                        .border_t(HAIRLINE)
-                        .border_color(move || theme().border)
-                        .child(add),
+                    scroll()
+                        .flex_1()
+                        .test_id("settings-accounts")
+                        .child(accounts),
                 ),
         )
         .child(view().flex_1().min_w(px(0.0)).child(detail))
+}
+
+/// The mark at the start of an [`account_row`].
+pub(crate) const ACCOUNT_ROW_MARK: Points = px(28.0);
+
+/// An account in the [`inspector`]'s list, made in `ui::paper_places`: its
+/// `mark`, its `name`, and a quiet line `about` it, in the color of errors
+/// while `failed` holds. Screen readers hear the line as the row's value.
+pub(crate) fn account_row(
+    mark: impl IntoElement,
+    name: impl Fn() -> String + Copy + 'static,
+    about: impl Fn() -> String + Copy + 'static,
+    failed: impl Fn() -> bool + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+) -> ButtonElement {
+    let row = sidebar_layout(button()).py_2().selected(selected);
+    let row = match selection_stop(selected) {
+        Some(element) => row.element_ref(&element),
+        None => row,
+    };
+    let row = row
+        .hover(move |s| {
+            s.bg(move || {
+                // The selection is behind the row: a wash dims it.
+                if selected() {
+                    AdaptiveColor::TRANSPARENT
+                } else {
+                    theme().foreground.opacity(0.045)
+                }
+            })
+        })
+        .active(|s| s.bg(move || theme().foreground.opacity(0.08)))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .accessibility_label(move || Some(SharedString::from(name())))
+        .accessibility_value(move || {
+            Some(AccessibilityValue {
+                text: Some(Arc::from(about())),
+                ..AccessibilityValue::default()
+            })
+        })
+        .tooltip(tip(name, Placement::Right));
+    settle(row, reduce_motion()).child(mark).child(
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap_0p5()
+            .child(
+                text(name)
+                    .truncate()
+                    .text_sm()
+                    .text_color(move || theme().foreground),
+            )
+            .child(text(about).truncate().text_xs().text_color(move || {
+                if failed() {
+                    theme().destructive
+                } else {
+                    theme().muted_foreground
+                }
+            })),
+    )
+}
+
+/// The hairline that sets another kind of account apart in the list, on the
+/// rows' content edges.
+pub(crate) fn account_divider() -> View {
+    view().h(HAIRLINE).mx_2().my_1().bg(move || theme().border)
 }
 
 /// An account's head on its pane: its mark, its name with the color `mark`
@@ -66,15 +146,48 @@ pub(crate) fn identity(
     mark: impl IntoElement,
     action: impl IntoElement,
 ) -> impl IntoElement {
+    let second = when(has_name, move || quiet_line(address));
+    let badge = provider_badge(address, ENVELOPE_AVATAR_SIZE);
+    head(badge, name, mark, second, action).py_5()
+}
+
+/// How far below a page's padding its title starts in the workbench.
+pub(crate) const PAGE_TITLE_DROP: Points = px(12.0);
+
+/// The FluxMail account's head: who is signed in or what it is called, a
+/// quiet line `about` it, and `action` at the end.
+pub(crate) fn service_identity(
+    name: impl IntoReactive<SharedString>,
+    about: impl IntoReactive<SharedString>,
+    action: impl IntoElement,
+) -> impl IntoElement {
+    head(
+        app_mark(ENVELOPE_AVATAR_SIZE),
+        name,
+        view(),
+        quiet_line(about),
+        action,
+    )
+}
+
+fn quiet_line(line: impl IntoReactive<SharedString>) -> Text {
+    text(line)
+        .text_xs()
+        .text_color(move || theme().muted_foreground)
+}
+
+fn head(
+    badge: impl IntoElement,
+    name: impl IntoReactive<SharedString>,
+    mark: impl IntoElement,
+    second: impl IntoElement,
+    action: impl IntoElement,
+) -> View {
     view()
         .flex_row()
         .items_start()
         .gap_3()
-        .py_5()
-        .mb_2()
-        .border_b(HAIRLINE)
-        .border_color(move || theme().border)
-        .child(provider_badge(address, ENVELOPE_AVATAR_SIZE))
+        .child(badge)
         .child(
             view()
                 .flex_1()
@@ -97,11 +210,7 @@ pub(crate) fn identity(
                         )
                         .child(mark),
                 )
-                .child(when(has_name, move || {
-                    text(address)
-                        .text_xs()
-                        .text_color(move || theme().muted_foreground)
-                })),
+                .child(second),
         )
         .child(action)
 }
@@ -201,28 +310,9 @@ pub(crate) fn sync_notice(store: Store, id: AccountId) -> impl IntoElement {
     })
 }
 
-pub(crate) fn property(label: &'static str, value: impl IntoElement) -> impl IntoElement {
-    view()
-        .flex_row()
-        .flex_wrap()
-        .items_baseline()
-        .gap_x_4()
-        .gap_y_1()
-        .py_2()
-        .child(
-            text(tr(label))
-                .w(px(96.0))
-                .text_xs()
-                .text_color(move || theme().muted_foreground),
-        )
-        .child(
-            // Wrap the whole value under its label before squeezing the picker.
-            view()
-                .flex_auto()
-                .basis(move || px(216.0 * font_scale()))
-                .items_start()
-                .child(value),
-        )
+/// A form's row about an account: what it is, and its value at the end.
+pub(crate) fn property(label: &'static str, value: impl IntoElement) -> Setting {
+    setting(tr(label)).control(value)
 }
 
 pub(crate) fn status(
@@ -236,10 +326,6 @@ pub(crate) fn status(
             theme().card_foreground
         }
     })
-}
-
-pub(crate) fn error_mark() -> impl IntoElement {
-    icon(Icon::CircleAlert, IconSize::Md).text_color(move || theme().destructive)
 }
 
 /// The key of the action that gives an account with `auth` a new password or

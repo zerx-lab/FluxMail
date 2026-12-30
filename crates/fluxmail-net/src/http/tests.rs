@@ -207,6 +207,64 @@ fn requests_go_through_the_proxy_with_the_name_unresolved() {
     assert_eq!(request, "GET /p HTTP/1.1");
 }
 
+/// Two accounts share an agent; only one has a proxy.
+#[test]
+fn a_pooled_connection_serves_only_the_scope_it_was_opened_in() {
+    const DIRECT: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ndirect";
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = origin.local_addr().unwrap().port();
+    // Takes one connection only, so a direct request succeeds only on it.
+    std::thread::spawn(move || {
+        let (mut tcp, _) = origin.accept().unwrap();
+        while !request_line(&mut tcp).is_empty() {
+            tcp.write_all(DIRECT).unwrap();
+        }
+    });
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = proxy.accept().unwrap();
+        request_line(&mut tcp);
+        tcp.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        request_line(&mut tcp);
+        tcp.write_all(OK).unwrap();
+    });
+
+    let network = Network::new();
+    network.configure(NetworkConfig {
+        scoped: vec![(
+            "proxied".to_owned(),
+            ProxyChoice::Proxy(Proxy {
+                kind: ProxyKind::HttpConnect,
+                host: "127.0.0.1".to_owned(),
+                port: proxy_port,
+                credentials: None,
+            }),
+        )],
+        ..NetworkConfig::default()
+    });
+    let agent = agent(
+        &network,
+        None,
+        builder().timeout_global(Some(std::time::Duration::from_secs(10))),
+    );
+    let fetch = |scope: &str| {
+        let _scope = network.enter(scope);
+        let mut response = agent
+            .get(&format!("http://127.0.0.1:{port}/"))
+            .call()
+            .unwrap();
+        response.body_mut().read_to_string().unwrap()
+    };
+
+    assert_eq!(fetch("direct"), "direct");
+    // The same scope keeps the connection.
+    assert_eq!(fetch("direct"), "direct");
+    assert_eq!(fetch("proxied"), "hi");
+}
+
 #[test]
 fn a_refusing_connection_is_an_error_not_a_hang() {
     let port = {

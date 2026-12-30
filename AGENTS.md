@@ -26,6 +26,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 |`crates/fluxmail-proto`|跨传输的 ID、配置、邮件值类型和 `Query`/`Response`/`Command`/`Event`。二进制内容在 JSON 中用 base64|**必须能编译到 wasm32**，不能依赖线程、socket 或文件系统|
 |`crates/fluxmail-engine`|按账户运行驱动。通过存储、钥匙串、连接器等 trait 实现同步、队列、MIME、账户服务，按应用顺序广播事件。过滤规则按账户选宿主(服务器接口、FluxMail 自写的 Sieve 脚本或无，见 `engine/rules.rs`);本地贝叶斯垃圾邮件过滤：分类器在 `junk.rs`,训练与到达筛选在 `engine/junk.rs`;通讯录同步按账户选来源(CardDAV 设置优先，否则账户邮件服务器自带的通讯录，见 `engine/contacts/sync.rs`);mbox/Maildir 导出与导入、备份还原经注入的 `Files` 按块读写(`engine/transfer/`、`engine/backup.rs`)|禁止依赖 NSH 或具体协议 crate。阻塞调用移到工作线程，持存储锁时不得访问网络或钥匙串|
 |`crates/fluxmail-store-sqlite`|`Storage` 的 SQLite 实现,经 SeaORM(`sea-orm-sync`,rusqlite 驱动;连接 `!Send`,跑在专属 `fluxmail-sqlite` 线程)。实体在 `src/entity/` 是代码侧的表结构;`migrate.rs` 的 `MIGRATIONS` 按 `PRAGMA user_version` 只增迁移,拒绝更新版本的库,迁移前 `quick_check` + `VACUUM INTO` 备份;debug 构建迁移后再跑 SeaORM schema sync(只增),release 只跑迁移;原始正文在 `message_bodies` 表|`rusqlite` 版本必须与 `sea-orm-sync` 所用一致(`libsqlite3-sys` 只能有一份),bundled|
+|`crates/fluxmail-rtf`|读出 RTF 的文字或其中封装的 HTML,供引擎读邮件正文、app 预览附件|无依赖;代码页解码由调用方传入|
 |`crates/fluxmail-net`|TCP 连接、TLS、超时和中断，供行协议共用|rustls + ring + webpki-roots。移动端避免 aws-lc|
 |`crates/fluxmail-imap`、`fluxmail-pop3`|自行解析 IMAP 与 POP3 协议。IMAP 按能力协商增量同步和扩展。POP3 用 UIDL 跟踪下载|只在完成 TLS 或 STARTTLS/STLS 后发送凭据|
 |`crates/fluxmail-jmap`、`fluxmail-gmail`、`fluxmail-graph`|用不透明远端 ID 和状态串同步，原生接口提交邮件;各自的联系人接口(JMAP Contacts、Google People、Graph contacts)经 `StoreConnector::address_book` 转成 vCard 交给引擎|实现引擎的 `StoreConnector`、`StoreSession` 与 `AddressBookSession`|
@@ -47,7 +48,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 扩展点(新增时按此落位,不预建空壳):
 
 - **Web**:新增远程 `Backend` 实现(nsh `fetch` + websocket,wasm32),替换 `src/backend` 的 `compile_error!`。根 `Cargo.toml` 的 `nsh-platform-macos` 比 linux/windows 少 `net`、`sound` feature,用 NSH 网络前先补上。
-- **云端**:新增 `crates/fluxmail-server`,托管 `Engine` 并加认证、租户→账户授权、按在线会话调度同步;多租户只在这里,不进 proto、不进引擎。服务端存储另起 `Storage` 实现(PostgreSQL 用本机共享实例 `pg`)。
+- **云端**:服务端不开源,在同级私有仓库 `../FluxMailCloud`(Go 服务 + React 管理后台),管 FluxMail 账号、匿名使用统计和用户自愿同步的邮箱配置,并替用户登录 Gmail 与 Outlook(开启同步的邮箱由服务端保管刷新令牌，App 只拿访问令牌；其余的不需要 FluxMail 账号，刷新令牌留在本机，换令牌时经过服务端但不保存)，不经手邮件和邮箱密码。App 侧是 `src/cloud.rs`(HTTP 与钥匙串令牌)、`src/store/cloud.rs`(状态与每日上报)、`src/store/cloud/sync.rs`(同步轮次与逐邮箱选择)、设置「账户」里的 FluxMail 账号(`SettingsSection::Cloud`)和「关于」里的统计开关;合并在引擎的 `engine/backup/sync.rs`,已有账户的服务器设置永不被云端改写;Google 与 Microsoft 登录都由 `fluxmail-oauth` 的 `CloudAuthorizer` 走服务端(`fluxmail-mcp` 也是),服务端不可用时才用 `FLUXMAIL_OAUTH_CLIENTS` 或 `oauth.local.json` 里自己的客户端;共享的登录在钥匙串里存 `fluxmail-cloud:<id>` 句柄而非刷新令牌,未共享的存 `fluxmail-lone:<地址> <刷新令牌>`,本机没有可用授权时引擎经 `Authorizer::held` 取用其他设备已有的;调试构建默认连正式服务 `https://cloud.fluxmail.cn`(不上报统计),调试服务端时用 `FLUXMAIL_CLOUD_URL=http://127.0.0.1:8090 cargo run` 改连本机(令牌、同步状态和统计编号与正式服务分开存;服务在 `../FluxMailCloud` 自行启动,本项目不代为启动),发布构建只在打包时设了 `FLUXMAIL_CLOUD_URL` 才启用,主机须在 `nsh.json` 与 `CAPABILITIES_JSON` 的 `network.hosts` 内。本机地址只在调试构建的 `CAPABILITIES_JSON` 里放行,`nsh run` 用 `nsh.json` 的名单,连不上本机服务。接口变动时两边一起改(服务端 `internal/server/client.go`)。上报内容只有 `Usage` 的四个字段,不得加入邮箱、邮件或账号信息。
 - **协议增长**:先在 `fluxmail-proto` 加变体,再在 `Engine` 实现,最后 store/页面消费;每个 `Query` 对应同名 `Response` 变体。
 - **Schema 变更**:先改 `src/entity/` 实体,再在 `MIGRATIONS` 末尾追加对应步骤,已发布步骤不改。debug 下 schema sync 会先把新表 / 新列加进开发库,但 release 只认迁移。用临时库运行 `migrations_produce_the_entity_schema`;开发库已有冲突列时保留原库,用新的临时库验证迁移。
 
@@ -61,7 +62,7 @@ Engine::subscribe() ─▶ async_channel<Event> ─▶ store 在 nsh `spawn` 中
 - `.config/nextest.toml`、`.cargo/config.toml`、`clippy.toml`:测试与 lint 配置。
 - `.nsh/`(gitignore,生成物):runner 源码、打包产物、TSX 类型声明。勿手改。
 - `assets/`:图标源文件与构建脚本。
-- `website/`:官网,独立的 Bun 工程(Vite + TanStack Start + Tailwind),不属于 Cargo workspace,也不参与 `nsh check`。命令在该目录运行:`bun run dev`、`bun run check`、`bun run build`。文案只写已落地的功能,简短直接;中英文各一份,在 `src/content/zh.ts` 与 `en.ts`,共同满足 `copy.ts` 的 `Copy` 类型;页面地址带 `/zh`、`/en` 前缀,无前缀地址由 `src/start.ts` 按语言跳转;图片由 `bun run assets` 从 `assets/` 生成。
+- `website/`:官网,独立的 Bun 工程(Vite + TanStack Start + Tailwind),不属于 Cargo workspace,也不参与 `nsh check`。命令在该目录运行:`bun run dev`、`bun run check`、`bun run build`。线上由阿里云 ESA 函数和 Pages 托管(`https://fluxmail.cn`,配置在 `esa.jsonc`),`bun run deploy` 构建并直接发布到线上,凭据依次取自环境变量 `ALIBABA_CLOUD_ACCESS_KEY_ID`/`ALIBABA_CLOUD_ACCESS_KEY_SECRET`、aliyun CLI 当前 profile、`esa-cli login`(见 `scripts/esa.ts`,其他 esa-cli 命令用 `bun run esa <命令>`)。文案只写已落地的功能,简短直接;中英文各一份,在 `src/content/zh.ts` 与 `en.ts`,共同满足 `copy.ts` 的 `Copy` 类型;页面地址带 `/zh`、`/en` 前缀,无前缀地址由 `src/start.ts` 按语言跳转;图片由 `bun run assets` 从 `assets/` 生成。
 
 ## Development Commands
 
@@ -75,6 +76,7 @@ nsh check                    # cargo check + 类型检查 App.test.tsx
 nsh test                     # cargo test,再跑 *.test.tsx(headless)
 nsh run                      # 本机后端;--target android | macos | linux | windows | ios
 cargo run                    # 直接跑桌面原生后端
+task package                 # 本机安装包(dmg / setup.exe / deb、rpm、pkg.tar.zst),见 scripts/package.ts;默认发布配置,-- --fast 关闭 fat LTO
 cargo fmt
 ```
 
@@ -100,7 +102,7 @@ cargo fmt
 ## Important Files
 
 - `nsh.json`:`"rust": "."` + `"root": "App"`;`id` 为 `cn.fluxmail.app`(与 `src/main.rs` 的 `app_id` 保持一致)。
-- `.github/workflows/macos-release.yml`:手动触发的 macOS arm64 发布构建(`gh workflow run macos-release.yml -f version=X.Y.Z`),Developer ID 签名 + 公证 + staple 出 DMG;证书与 App Store Connect API 密钥在仓库 Secrets。
+- `.github/workflows/release.yml`:手动触发的桌面端发布构建(`gh workflow run release.yml -f version=X.Y.Z -f release=true`),打包 macOS(arm64/x64,Developer ID 签名 + 公证 + staple 出 DMG)、Windows(x64/arm64,setup.exe + zip)和 Linux(x64/arm64,deb/rpm/tar.gz),可创建草稿 GitHub Release;macOS 证书与 App Store Connect API 密钥在仓库 Secrets。发版流程、AI 优化 Release Notes 与模板见 `.omp/skills/release/`(skill `release`)。
 - `Cargo.toml`:workspace 根 + app crate;`[workspace.dependencies]` 统一版本;**`nsh-*` 版本必须与本机 `nsh` CLI 版本一致**(当前 0.11.0;`nsh update` 抬高依赖后若锁到新补丁版，用 `nsh upgrade` 同步 CLI)。引擎与 SQLite 依赖只在 `cfg(not(target_arch = "wasm32"))`。
 - `src/lib.rs`:`#[native_module("fluxmail/native")]` 注册 `App`。
 - `App.test.tsx`:从 TS 驱动 Rust 根的 headless 冒烟测试。

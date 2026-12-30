@@ -103,9 +103,10 @@ impl GraphSession {
             return Ok(());
         }
         // Refused, throttling included: nothing was sent, and a retry makes
-        // a draft of its own.
+        // a draft of its own. A timeout (408) or a failing server leaves open
+        // whether it was.
         let error = reply.error();
-        Err(if reply.status < 500 {
+        Err(if reply.status < 500 && reply.status != 408 {
             self.discard(id, error)
         } else {
             error
@@ -209,7 +210,7 @@ impl GraphSession {
                 // server is asked about; a throttled one is not hammered, the
                 // wait it names belongs to the caller. So do refusals.
                 Ok(reply) => (
-                    matches!(reply.status, 416 | 500..=599) && reply.retry_after().is_none(),
+                    matches!(reply.status, 408 | 416 | 500..=599) && reply.retry_after().is_none(),
                     reply.error(),
                 ),
                 Err(error) => (error.kind == RemoteErrorKind::Unreachable, error),

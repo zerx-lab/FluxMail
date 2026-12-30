@@ -105,7 +105,8 @@ fn a_first_sync_lists_every_card_and_the_cards_are_read_in_batches() {
             &book,
             &[dav.card_url("ada.vcf"), dav.card_url("missing.vcf")],
         )
-        .unwrap();
+        .unwrap()
+        .cards;
     assert_eq!(cards.len(), 1, "a card that is not there is left out");
     assert_eq!(cards[0].href, dav.card_url("ada.vcf"));
     assert_eq!(cards[0].etag, ada_etag);
@@ -163,26 +164,194 @@ fn an_incremental_sync_gives_what_changed_and_what_went_away() {
     );
 }
 
+/// A card the server cannot give is not a card that is gone: every way of
+/// listing still names it, and fetching says it was not read.
 #[test]
-fn a_token_the_server_does_not_know_starts_over() {
+fn a_card_the_server_fails_on_is_listed_and_reported_unread() {
+    for sync_collection in [true, false] {
+        let dav = Dav::start();
+        dav.write("ada.vcf", &vcard("ada", "Ada"));
+        dav.write("grace.vcf", &vcard("grace", "Grace"));
+        dav.break_card("ada.vcf");
+        if !sync_collection {
+            dav.without_sync_collection();
+        }
+        let mut session = open(&dav.url);
+        let book = dav.book();
+
+        let listed = session.changes(&book, &BookState::default()).unwrap();
+        let mut names = hrefs(&listed);
+        names.sort();
+        assert_eq!(
+            names,
+            [dav.card_url("ada.vcf"), dav.card_url("grace.vcf")],
+            "{listed:?}"
+        );
+
+        let fetched = session.fetch(&book, &names).unwrap();
+        assert_eq!(fetched.unread, [dav.card_url("ada.vcf")]);
+        let [grace] = fetched.cards.as_slice() else {
+            panic!("the other card is read: {fetched:?}");
+        };
+        assert_eq!(grace.href, dav.card_url("grace.vcf"));
+    }
+}
+
+/// A change to a failing card is in the delta as a change, not as a removal.
+#[test]
+fn a_failing_member_of_a_delta_is_not_a_removal() {
     let dav = Dav::start();
     dav.write("ada.vcf", &vcard("ada", "Ada"));
     let mut session = open(&dav.url);
-    let state = BookState {
-        ctag: None,
-        sync_token: Some("stale".to_owned()),
-    };
-    let changes = session.changes(&dav.book(), &state).unwrap();
-    let BookChanges::Full { state, entries } = &changes else {
+    let book = dav.book();
+    let state = state_of(&session.changes(&book, &BookState::default()).unwrap());
+
+    dav.write("ada.vcf", &vcard("ada", "Ada King"));
+    dav.break_card("ada.vcf");
+    let changes = session.changes(&book, &state).unwrap();
+    let BookChanges::Delta {
+        changed, removed, ..
+    } = &changes
+    else {
         panic!("{changes:?}");
     };
-    assert_eq!(entries.len(), 1);
-    assert!(
-        state
-            .sync_token
-            .as_deref()
-            .is_some_and(|token| token != "stale")
-    );
+    assert_eq!(removed, &[] as &[String]);
+    assert_eq!(hrefs(&changes), [dav.card_url("ada.vcf")], "{changed:?}");
+}
+
+#[test]
+fn a_card_that_fails_in_a_report_is_asked_for_alone() {
+    let dav = Dav::start();
+    let ada = vcard("ada", "Ada");
+    dav.write("ada.vcf", &ada);
+    dav.break_card_in_reports("ada.vcf");
+    let mut session = open(&dav.url);
+
+    let fetched = session
+        .fetch(&dav.book(), &[dav.card_url("ada.vcf")])
+        .unwrap();
+    assert!(fetched.unread.is_empty(), "{fetched:?}");
+    assert_eq!(fetched.cards.first().map(|card| &card.vcard), Some(&ada));
+}
+
+/// sabre/dav answers a whole report with 500 for one card it cannot convert,
+/// and that card's `GET` too: only that card goes unread. A gateway's error is
+/// the server being away.
+#[test]
+fn a_card_that_fails_the_whole_report_costs_only_itself() {
+    let dav = Dav::start();
+    let grace = vcard("grace", "Grace");
+    dav.write("ada.vcf", &vcard("ada", "Ada"));
+    dav.write("grace.vcf", &grace);
+    dav.fail_card("ada.vcf", 500);
+    let mut session = open(&dav.url);
+    let hrefs = [dav.card_url("ada.vcf"), dav.card_url("grace.vcf")];
+
+    let fetched = session.fetch(&dav.book(), &hrefs).unwrap();
+    assert_eq!(fetched.unread, hrefs[..1]);
+    assert_eq!(fetched.cards.len(), 1, "{fetched:?}");
+    assert_eq!(fetched.cards.first().map(|card| &card.vcard), Some(&grace));
+
+    for status in [502, 503, 504] {
+        dav.fail_card("ada.vcf", status);
+        let error = session.fetch(&dav.book(), &hrefs).unwrap_err();
+        assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+    }
+}
+
+/// A 500 to one card's upload or removal is the server failing at that card,
+/// which the engine holds back alone; a gateway's error is an outage.
+#[test]
+fn a_500_to_a_write_is_told_from_a_server_that_is_away() {
+    let dav = Dav::start();
+    let mut session = open(&dav.url);
+    let href = dav.card_url("ada.vcf");
+    for (status, alone) in [(500, true), (502, false), (503, false), (504, false)] {
+        dav.fail_card("ada.vcf", status);
+        let put = session
+            .put(&href, &vcard("ada", "Ada"), &Condition::Create)
+            .unwrap_err();
+        let delete = session.delete(&href, "\"1\"").unwrap_err();
+        for error in [put, delete] {
+            assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{status}");
+            assert_eq!(error.is_put_off(), alone, "{status}");
+        }
+    }
+}
+
+#[test]
+fn cards_after_any_number_that_fail_are_still_read() {
+    let dav = Dav::start();
+    dav.without_multiget();
+    let hrefs: Vec<String> = (0..12)
+        .map(|n| {
+            let name = format!("c{n}.vcf");
+            dav.write(&name, &vcard(&format!("c{n}"), "Ada"));
+            dav.card_url(&name)
+        })
+        .collect();
+    for n in 0..10 {
+        dav.break_card(&format!("c{n}.vcf"));
+    }
+    let mut session = open(&dav.url);
+
+    let fetched = session.fetch(&dav.book(), &hrefs).unwrap();
+    assert_eq!(fetched.cards.len(), 2, "{fetched:?}");
+    assert_eq!(fetched.unread, hrefs[..10]);
+}
+
+/// A control character is no XML, so a report holding such a card cannot be
+/// read at all.
+#[test]
+fn a_card_that_spoils_a_report_does_not_hold_back_the_others() {
+    let dav = Dav::start();
+    let odd = vcard("ada", "Ada\u{b}");
+    let bob = vcard("bob", "Bob");
+    dav.write("ada.vcf", &odd);
+    dav.write("bob.vcf", &bob);
+    let mut session = open(&dav.url);
+
+    let fetched = session
+        .fetch(
+            &dav.book(),
+            &[dav.card_url("ada.vcf"), dav.card_url("bob.vcf")],
+        )
+        .unwrap();
+    let cards: Vec<&str> = fetched
+        .cards
+        .iter()
+        .map(|card| card.vcard.as_str())
+        .collect();
+    assert_eq!(cards, [odd.as_str(), bob.as_str()]);
+    assert!(fetched.unread.is_empty(), "{fetched:?}");
+}
+
+#[test]
+fn a_token_the_server_does_not_know_starts_over() {
+    // Refused with 403, and with 412 by Xandikos.
+    for xandikos in [false, true] {
+        let dav = Dav::start();
+        if xandikos {
+            dav.like_xandikos();
+        }
+        dav.write("ada.vcf", &vcard("ada", "Ada"));
+        let mut session = open(&dav.url);
+        let state = BookState {
+            ctag: None,
+            sync_token: Some("stale".to_owned()),
+        };
+        let changes = session.changes(&dav.book(), &state).unwrap();
+        let BookChanges::Full { state, entries } = &changes else {
+            panic!("{changes:?}");
+        };
+        assert_eq!(entries.len(), 1);
+        assert!(
+            state
+                .sync_token
+                .as_deref()
+                .is_some_and(|token| token != "stale")
+        );
+    }
 }
 
 #[test]
@@ -260,7 +429,8 @@ fn cards_are_read_one_by_one_from_a_server_without_multiget() {
             &dav.book(),
             &[dav.card_url("ada.vcf"), dav.card_url("no.vcf")],
         )
-        .unwrap();
+        .unwrap()
+        .cards;
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].etag, etag);
     assert_eq!(cards[0].vcard, vcard("ada", "Ada"));
@@ -324,7 +494,10 @@ fn an_edit_is_uploaded_only_to_the_version_it_was_made_from() {
         theirs,
         "the server is unchanged"
     );
-    let again = session.fetch(&book, std::slice::from_ref(&href)).unwrap();
+    let again = session
+        .fetch(&book, std::slice::from_ref(&href))
+        .unwrap()
+        .cards;
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].etag, their_etag);
     assert_eq!(again[0].vcard, theirs);
@@ -481,7 +654,7 @@ fn an_ntlm_challenge_runs_the_three_messages_on_one_connection() {
     let href = dav.card_url("ada.vcf");
     let etag = dav.write("ada.vcf", &vcard("ada", "Ada King"));
     assert!(dav.card("ada.vcf").is_some_and(|(tag, _)| tag == etag));
-    let cards = session.fetch(&dav.book(), &[href]).unwrap();
+    let cards = session.fetch(&dav.book(), &[href]).unwrap().cards;
     assert_eq!(cards.len(), 1);
     // Basic went first; NTLM's two messages follow each request after the
     // server asked for it, the second one only on the connection the server

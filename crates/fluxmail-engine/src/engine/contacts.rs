@@ -247,7 +247,7 @@ impl Engine {
         }
         let kept_by_server = stored.link.is_some() || stored.contact.source.is_some();
         stored.vcard = match stored.vcard.take() {
-            Some(text) => Some(edited(&text, &stored.contact.uid, &fields, now)),
+            Some(text) => Some(edited(&text, &stored.contact.uid, &fields, now)?),
             None if kept_by_server => {
                 Some(VCard::new(&stored.contact.uid, &fields, now).serialize())
             }
@@ -459,10 +459,11 @@ impl Engine {
                 return Err(no_book_server());
             }
         }
-        if sync_account(&self.shared, account)?.conflicted {
+        let outcome = sync_account(&self.shared, account)?;
+        if outcome.conflicted {
             return Err(Error::ContactSyncConflict);
         }
-        Ok(())
+        outcome.put_off.map_or(Ok(()), |error| Err(error.into()))
     }
 }
 
@@ -599,6 +600,20 @@ impl Engine {
                 storage.insert_contact(&new_group(uid, name, members, None, now))?;
             }
         }
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    /// Gives a group exactly the members `keys` ([`vcard::member_key`]s).
+    pub(super) fn set_contact_group_keys(
+        &self,
+        id: ContactId,
+        keys: Vec<String>,
+    ) -> Result<(), Error> {
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let group = visible_group(&*storage, id)?;
+        write_members(&mut *storage, group, keys, now)?;
         storage.publish(Event::ContactsChanged);
         Ok(())
     }
@@ -1395,18 +1410,152 @@ pub(super) fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFi
 
 /// The first card of `text` with `fields` applied, or a new card when `text`
 /// holds none that can be read.
-fn edited(text: &str, uid: &str, fields: &ContactFields, now: i64) -> String {
-    match VCard::parse_all(text)
-        .ok()
-        .and_then(|cards| cards.into_iter().next())
-    {
-        Some(mut card) => {
-            card.ensure_uid(uid);
-            card.apply(fields, now);
-            card.serialize()
+fn edited(text: &str, uid: &str, fields: &ContactFields, now: i64) -> Result<String, Error> {
+    Ok(
+        match VCard::parse_all(text)
+            .ok()
+            .and_then(|cards| cards.into_iter().next())
+        {
+            Some(mut card) => {
+                card.ensure_uid(uid);
+                let fields = keeping(card.fields(), fields)?;
+                card.apply(&fields, now);
+                card.serialize()
+            }
+            None => VCard::new(uid, fields, now).serialize(),
+        },
+    )
+}
+
+/// `wanted`, with the card's own value (`held`) for every field that
+/// `wanted` leaves as the address book showed it: what [`normalize`] left
+/// out or cut on the way in (the same number under a second label, an
+/// address that does not parse, a picture over the size limit) stays on the
+/// card when something else is edited. An edited list keeps the entries the
+/// address book did not show (see [`keeping_list`]).
+fn keeping(held: ContactFields, wanted: &ContactFields) -> Result<ContactFields, Error> {
+    fn pick<T: PartialEq + Clone>(wanted: &T, shown: &T, held: T) -> T {
+        if wanted == shown {
+            held
+        } else {
+            wanted.clone()
         }
-        None => VCard::new(uid, fields, now).serialize(),
     }
+    /// What the address book shows of a card holding only `fields`.
+    fn alone(fields: ContactFields) -> Option<ContactFields> {
+        normalize(fields, false).ok()
+    }
+    let shown = normalize(held.clone(), false)?;
+    Ok(ContactFields {
+        name: pick(&wanted.name, &shown.name, held.name),
+        emails: keeping_list(
+            &wanted.emails,
+            &shown.emails,
+            held.emails,
+            |email| {
+                let fields = ContactFields {
+                    emails: vec![email.clone()],
+                    ..ContactFields::default()
+                };
+                alone(fields)?.emails.pop()
+            },
+            |a, b| a.address.eq_ignore_ascii_case(&b.address),
+        ),
+        phones: keeping_list(
+            &wanted.phones,
+            &shown.phones,
+            held.phones,
+            |phone| {
+                let fields = ContactFields {
+                    phones: vec![phone.clone()],
+                    ..ContactFields::default()
+                };
+                alone(fields)?.phones.pop()
+            },
+            |a, b| a.number == b.number,
+        ),
+        organization: pick(&wanted.organization, &shown.organization, held.organization),
+        department: pick(&wanted.department, &shown.department, held.department),
+        notes: pick(&wanted.notes, &shown.notes, held.notes),
+        given_name: pick(&wanted.given_name, &shown.given_name, held.given_name),
+        family_name: pick(&wanted.family_name, &shown.family_name, held.family_name),
+        nickname: pick(&wanted.nickname, &shown.nickname, held.nickname),
+        title: pick(&wanted.title, &shown.title, held.title),
+        addresses: keeping_list(
+            &wanted.addresses,
+            &shown.addresses,
+            held.addresses,
+            |address| {
+                let fields = ContactFields {
+                    addresses: vec![address.clone()],
+                    ..ContactFields::default()
+                };
+                alone(fields)?.addresses.pop()
+            },
+            PartialEq::eq,
+        ),
+        birthday: pick(&wanted.birthday, &shown.birthday, held.birthday),
+        anniversary: pick(&wanted.anniversary, &shown.anniversary, held.anniversary),
+        urls: keeping_list(
+            &wanted.urls,
+            &shown.urls,
+            held.urls,
+            |url| {
+                let fields = ContactFields {
+                    urls: vec![url.clone()],
+                    ..ContactFields::default()
+                };
+                alone(fields)?.urls.pop()
+            },
+            |a, b| a.url == b.url,
+        ),
+        photo: pick(&wanted.photo, &shown.photo, held.photo),
+        categories: keeping_list(
+            &wanted.categories,
+            &shown.categories,
+            held.categories,
+            |category| {
+                let fields = ContactFields {
+                    categories: vec![category.clone()],
+                    ..ContactFields::default()
+                };
+                alone(fields)?.categories.pop()
+            },
+            |a, b| a.eq_ignore_ascii_case(b),
+        ),
+    })
+}
+
+/// [`keeping`] for a list: the card's own (`held`) while it is still as
+/// `shown`, else `wanted` and the entries of `held` the address book did not
+/// show. `listed` is how it shows one entry, `same` whether two are of one
+/// value. An entry it cannot show (an address that does not parse) or had no
+/// room for stays; a second one under a value it shows stays for as long as
+/// that value does.
+fn keeping_list<T: PartialEq + Clone>(
+    wanted: &[T],
+    shown: &[T],
+    held: Vec<T>,
+    listed: impl Fn(&T) -> Option<T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Vec<T> {
+    if wanted == shown {
+        return held;
+    }
+    // The shown entries whose own entry of the card is not found yet.
+    let mut unmatched: Vec<&T> = shown.iter().collect();
+    let hidden = held.into_iter().filter(|entry| {
+        let Some(entry) = listed(entry) else {
+            return true;
+        };
+        if let Some(at) = unmatched.iter().position(|shown| **shown == entry) {
+            unmatched.swap_remove(at);
+            return false;
+        }
+        let kept = wanted.iter().any(|wanted| same(wanted, &entry));
+        kept == shown.iter().any(|shown| same(shown, &entry))
+    });
+    wanted.iter().cloned().chain(hidden).collect()
 }
 
 /// The card to write for `stored`: the one kept with it, which carries the

@@ -1,5 +1,7 @@
 //! Condition fields and provider-specific choices.
 
+use std::rc::Rc;
+
 use fluxmail_proto::{MatchKind, RuleCondition, TextMatch};
 use nsh_core::prelude::*;
 
@@ -290,7 +292,12 @@ impl Line {
     }
 }
 
-pub(super) fn row(line: Line, host: RuleSupport, remove: impl Fn() + 'static) -> impl IntoElement {
+pub(super) fn row(
+    line: Line,
+    host: RuleSupport,
+    submit: Rc<dyn Fn()>,
+    remove: impl Fn() + 'static,
+) -> impl IntoElement {
     let initial = line.kind.get_untracked();
     let options = Kind::ALL
         .into_iter()
@@ -308,22 +315,26 @@ pub(super) fn row(line: Line, host: RuleSupport, remove: impl Fn() + 'static) ->
         .child(dynamic(move || {
             let kind = line.kind.get();
             let body = view().gap_2();
+            let field = |label: &'static str, value: Signal<String>| {
+                let submit = Rc::clone(&submit);
+                ui::text_field(label, value)
+                    .inline()
+                    .on_submit(move || submit())
+            };
             match kind {
-                Kind::Larger | Kind::Smaller => {
-                    body.child(ui::text_field("rules.bytes", line.amount))
-                }
+                Kind::Larger | Kind::Smaller => body.child(field("rules.bytes", line.amount)),
                 Kind::Attachment => body,
                 Kind::Spam => body
-                    .child(ui::text_field("rules.score", line.amount))
+                    .child(field("rules.score", line.amount))
                     .child(negation(line)),
                 Kind::Virus => body.child(negation(line)),
                 Kind::Duplicate => body
                     .child(
-                        ui::text_field("rules.header_name", line.header)
+                        field("rules.header_name", line.header)
                             .code()
-                            .optional(),
+                            .placeholder("common.optional"),
                     )
-                    .child(ui::text_field("rules.seconds", line.amount).optional())
+                    .child(field("rules.seconds", line.amount).placeholder("common.optional"))
                     .child(negation(line)),
                 _ => {
                     let available = kind.modes(host);
@@ -331,7 +342,7 @@ pub(super) fn row(line: Line, host: RuleSupport, remove: impl Fn() + 'static) ->
                         line.how.set(MatchKind::Contains);
                     }
                     body.when(kind == Kind::Header, |body| {
-                        body.child(ui::text_field("rules.header_name", line.header).code())
+                        body.child(field("rules.header_name", line.header).code())
                             .child(
                                 (host == RuleSupport::Gmail)
                                     .then(|| ui::note(tr("rules.gmail_headers"))),
@@ -341,14 +352,14 @@ pub(super) fn row(line: Line, host: RuleSupport, remove: impl Fn() + 'static) ->
                         (available.len() > 1)
                             .then(|| match_picker(line.how, available.iter().copied())),
                     )
-                    .child(ui::text_field("rules.value", line.text).code())
+                    .child(field("rules.value", line.text).code())
                     .child(negation(line))
                 }
             }
         }))
         .child(
             ui::button(Variant::Ghost, tr("rules.remove_condition"))
-                .self_start()
+                .self_end()
                 .on_press(remove),
         )
 }

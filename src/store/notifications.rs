@@ -4,7 +4,8 @@
 //! newer failure takes the place of the older, and both go with the entry.
 //! One short-lived move receipt survives changes of reader, but is
 //! superseded by the next successful move.
-//! A finished task says so for a moment over either, the latest one only.
+//! A finished task says so for a moment over either, the latest one only, as
+//! does news of the app itself.
 
 use std::{collections::VecDeque, rc::Rc};
 
@@ -25,6 +26,26 @@ struct SurfaceShown(Memo<bool>);
 /// (tracked).
 pub(crate) fn provide_surface_shown(shown: impl Fn() -> bool + 'static) {
     provide_context(SurfaceShown(computed(shown)));
+}
+
+/// Whether the surface around the current scope shows (tracked): always,
+/// where none said otherwise.
+pub(crate) fn surface_shown() -> impl Fn() -> bool + Copy + 'static {
+    let surface = use_context::<SurfaceShown>();
+    move || surface.is_none_or(|SurfaceShown(shown)| shown.get())
+}
+
+/// `revision` (tracked) as the surface around the current scope last showed
+/// it: one behind another tab asks for nothing until it is back in front.
+pub(crate) fn shown_revision(revision: impl Fn() -> u64 + 'static) -> Memo<u64> {
+    let shown = surface_shown();
+    let last = stored(untracked(&revision));
+    computed(move || {
+        if shown() {
+            last.replace(revision());
+        }
+        last.get()
+    })
 }
 
 #[derive(Clone, PartialEq)]
@@ -201,6 +222,29 @@ impl PartialEq for UndoOffer {
     }
 }
 
+/// Something about the app itself, said for a moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct News {
+    pub(crate) tone: NewsTone,
+    pub(crate) title: SharedString,
+    pub(crate) detail: SharedString,
+    pub(crate) action: Option<NewsAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewsTone {
+    Info,
+    Failed,
+}
+
+/// What a piece of news offers to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewsAction {
+    RestartToUpdate,
+    /// Opens the page a version is downloaded from by hand.
+    OpenReleases,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Notifications {
     queue: Signal<VecDeque<Rc<Notice>>>,
@@ -210,6 +254,7 @@ pub(crate) struct Notifications {
     movement: Signal<Option<Rc<MoveReceipt>>>,
     offer: Signal<Option<(u64, Rc<UndoOffer>)>>,
     done: Signal<Option<(u64, SharedString)>>,
+    news: Signal<Option<(u64, Rc<News>)>>,
     next_id: Stored<u64>,
     dialogs: Signal<Vec<u64>>,
     bottom_bars: Signal<Vec<(u64, f32)>>,
@@ -225,6 +270,7 @@ impl Notifications {
             movement: signal(None),
             offer: signal(None),
             done: signal(None),
+            news: signal(None),
             next_id: stored(0),
             dialogs: signal(Vec::new()),
             bottom_bars: signal(Vec::new()),
@@ -591,6 +637,28 @@ impl Notifications {
             .with_untracked(|done| done.as_ref().is_some_and(|(known, _)| *known == id))
         {
             self.done.set(None);
+        }
+    }
+
+    /// Says `news` for a moment, in place of older news.
+    pub(super) fn tell(self, news: News) {
+        self.news.set(Some((self.next_id(), Rc::new(news))));
+    }
+
+    /// The news the top surface shows (tracked).
+    pub(crate) fn news(self, dialog: Option<u64>) -> Option<(u64, Rc<News>)> {
+        (self.top_dialog() == dialog)
+            .then(|| self.news.get())
+            .flatten()
+    }
+
+    /// A timeout must not take newer news.
+    pub(crate) fn dismiss_news(self, id: u64) {
+        if self
+            .news
+            .with_untracked(|news| news.as_ref().is_some_and(|(known, _)| *known == id))
+        {
+            self.news.set(None);
         }
     }
 

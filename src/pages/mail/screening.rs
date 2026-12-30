@@ -94,7 +94,7 @@ fn block_dialog(store: Store, senders: Rc<[String]>) -> impl IntoElement {
     };
     let name = title.clone();
     let content = view()
-        .child(ui::dialog_header_with_disabled_close(
+        .child(ui::dialog_title_with_disabled_close(
             title,
             move || busy.get(),
             close,
@@ -305,7 +305,7 @@ pub(in crate::pages) fn strip(
                 .rounded(move || theme().radius)
                 .bg(move || theme().muted)
                 .child(
-                    ui::icon(Icon::Contacts, IconSize::Sm)
+                    ui::icon(Icon::ShieldAlert, IconSize::Sm)
                         .text_color(move || theme().muted_foreground),
                 )
                 .child(

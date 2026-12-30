@@ -30,6 +30,10 @@ fn remaining(seconds: i64) -> Option<Duration> {
 }
 
 impl CodeCopy {
+    pub(super) fn value(self) -> SharedString {
+        self.code.with(|value| SharedString::from(value.clone()))
+    }
+
     pub(super) fn label(self) -> String {
         match self.feedback.state(()) {
             CopyState::Idle => nsh_core::t!("mail.reader.copy_verification_code"),

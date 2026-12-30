@@ -5,7 +5,7 @@
 //! only, and it holds the `If-Match` and `If-None-Match` of a write to the
 //! entity tag.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,6 +44,15 @@ struct State {
     silent_puts: bool,
     /// `METHOD path` of every request.
     log: Vec<String>,
+    /// Cards every answer about them fails for.
+    broken: BTreeSet<String>,
+    /// Cards `addressbook-multiget` fails for, and `GET` does not.
+    broken_in_reports: BTreeSet<String>,
+    /// Cards every request about them, or naming them, is answered with
+    /// this status.
+    failing: BTreeMap<String, u16>,
+    /// What an unknown sync token is answered with.
+    unknown_token: u16,
     /// A Digest login every request must carry.
     digest: Option<DigestRule>,
     /// An NTLM login every connection must complete.
@@ -131,6 +140,10 @@ impl Dav {
             well_known_location: "/dav/".to_owned(),
             silent_puts: false,
             log: Vec::new(),
+            broken: BTreeSet::new(),
+            broken_in_reports: BTreeSet::new(),
+            failing: BTreeMap::new(),
+            unknown_token: 403,
             digest: None,
             ntlm: None,
             keep_alive: false,
@@ -197,6 +210,30 @@ impl Dav {
 
     pub(crate) fn clear_log(&self) {
         locked(&self.state).log.clear();
+    }
+
+    /// Every listing, report and `GET` fails for the card called `name`.
+    pub(crate) fn break_card(&self, name: &str) {
+        locked(&self.state).broken.insert(name.to_owned());
+    }
+
+    /// `addressbook-multiget` fails for the card called `name`.
+    pub(crate) fn break_card_in_reports(&self, name: &str) {
+        locked(&self.state)
+            .broken_in_reports
+            .insert(name.to_owned());
+    }
+
+    /// Answers `status` to the whole `addressbook-multiget` naming the card
+    /// called `name`, and to its `GET`, `PUT` and `DELETE`: sabre/dav and a
+    /// stored card it cannot convert.
+    pub(crate) fn fail_card(&self, name: &str, status: u16) {
+        locked(&self.state).failing.insert(name.to_owned(), status);
+    }
+
+    /// Refuses an unknown sync token as Xandikos does, with 412.
+    pub(crate) fn like_xandikos(&self) {
+        locked(&self.state).unknown_token = 412;
     }
 
     /// Serves like a server without `sync-collection`.
@@ -398,6 +435,13 @@ fn found(href: &str, props: &str) -> String {
     )
 }
 
+/// The answer for a member the server cannot give.
+fn failed(href: &str) -> String {
+    format!(
+        "<d:response><d:href>{href}</d:href><d:status>HTTP/1.1 500 Internal Server Error</d:status></d:response>"
+    )
+}
+
 fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let from = text.find(start)? + start.len();
     let rest = text.get(from..)?;
@@ -495,6 +539,10 @@ fn book(state: &mut State, request: &Request) -> Reply {
             if depth == "1" {
                 let mut members = found(BOOK, "<d:resourcetype><d:collection/></d:resourcetype>");
                 for (name, card) in &state.cards {
+                    if state.broken.contains(name) {
+                        members.push_str(&failed(&format!("{BOOK}{name}")));
+                        continue;
+                    }
                     members.push_str(&found(
                         &format!("{BOOK}{name}"),
                         &format!("<d:getetag>{}</d:getetag><d:resourcetype/>", card.etag),
@@ -512,11 +560,24 @@ fn book(state: &mut State, request: &Request) -> Reply {
             if !state.multiget {
                 return plain(501);
             }
+            if let Some((_, &status)) = state.failing.iter().find(|(name, _)| {
+                request
+                    .body
+                    .contains(&format!("<D:href>{BOOK}{name}</D:href>"))
+            }) {
+                return plain(status);
+            }
             let mut members = String::new();
             let mut rest = request.body.as_str();
             while let Some(href) = between(rest, "<D:href>", "</D:href>") {
                 let name = href.strip_prefix(BOOK).unwrap_or(href);
                 match state.cards.get(name) {
+                    Some(_)
+                        if state.broken.contains(name)
+                            || state.broken_in_reports.contains(name) =>
+                    {
+                        members.push_str(&failed(href));
+                    }
                     Some(card) => members.push_str(&found(
                         href,
                         &format!(
@@ -548,7 +609,7 @@ fn sync_collection(state: &State, request: &Request) -> Reply {
         revision
     } else {
         return reply(
-            403,
+            state.unknown_token,
             r#"<d:error xmlns:d="DAV:"><d:valid-sync-token/></d:error>"#.to_owned(),
         );
     };
@@ -580,6 +641,10 @@ fn sync_collection(state: &State, request: &Request) -> Reply {
     }
     let mut members = String::new();
     for (_, name, card) in changes {
+        if card.is_some() && state.broken.contains(name) {
+            members.push_str(&failed(&format!("{BOOK}{name}")));
+            continue;
+        }
         match card {
             Some(card) => members.push_str(&found(
                 &format!("{BOOK}{name}"),
@@ -601,7 +666,11 @@ fn sync_collection(state: &State, request: &Request) -> Reply {
 
 fn card(state: &mut State, request: &Request, name: &str) -> Reply {
     let held = state.cards.get(name).map(|card| card.etag.clone());
+    if let Some(&status) = state.failing.get(name) {
+        return plain(status);
+    }
     match request.method.as_str() {
+        "GET" if state.broken.contains(name) => plain(500),
         "GET" => match state.cards.get(name) {
             Some(card) => {
                 let mut answer = plain(200);

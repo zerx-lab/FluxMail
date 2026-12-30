@@ -131,7 +131,8 @@ pub(crate) fn clean(html: &str, remote: Remote) -> Clean {
             "script", "style", "title", "head", "noscript", "template", "iframe", "object",
             "embed", "textarea", "select", "option",
         ]))
-        .filter_style_properties(STYLE_PROPERTIES.iter().copied().collect())
+        // `style` filters the declarations. Ammonia's own style filter writes
+        // the values anew and loses the inside of a nested function.
         .attribute_filter(move |element, name, value| {
             attribute(element, name, value, remote, &seen)
         });
@@ -371,7 +372,9 @@ fn merge_css_targets(previous: Target, next: Target) -> Target {
 fn target(url: &str) -> Target {
     // URL parsing trims only ASCII C0 controls and space, not Unicode
     // whitespace that would leave what looks like an absolute URL relative.
-    let url = url.trim_matches(|ch: char| ch <= ' ');
+    // Only the start is read: a style sheet may hold as many `url(` as it has
+    // room for, each followed by all the rest.
+    let url = url.trim_start_matches(|ch: char| ch <= ' ');
     let head = |prefix: &str| {
         url.get(..prefix.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
@@ -381,11 +384,16 @@ fn target(url: &str) -> Target {
     }
     if head("data:image/") {
         let kind = url.get("data:image/".len()..).unwrap_or_default();
-        let kind = kind.split([';', ',']).next().unwrap_or_default();
         return if ["png", "gif", "jpeg", "jpg", "webp", "bmp"]
             .iter()
-            .any(|known| kind.eq_ignore_ascii_case(known))
-        {
+            .any(|known| {
+                kind.get(..known.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(known))
+                    && kind
+                        .get(known.len()..)
+                        .and_then(|rest| rest.chars().next())
+                        .is_none_or(|next| matches!(next, ';' | ',') || next <= ' ')
+            }) {
             Target::Inline
         } else {
             Target::Other
@@ -460,18 +468,22 @@ const LOADING_FUNCTIONS: [&str; 8] = [
     "expression(",
 ];
 
-/// A `style` attribute without the declarations that load remote content
-/// or cannot be read with certainty (CSS escapes can spell anything).
+/// A `style` attribute with the declarations of [`STYLE_PROPERTIES`] only,
+/// without those that load remote content or cannot be read with certainty
+/// (CSS escapes can spell anything).
 fn style<'u>(value: Cow<'u, str>, remote: Remote, found: &Found) -> Option<Cow<'u, str>> {
-    let mut kept = Vec::new();
+    let mut kept = String::with_capacity(value.len());
     for declaration in declarations(&value) {
+        let allowed = declaration.split_once(':').and_then(|(key, val)| {
+            let (key, val) = (key.trim(), val.trim());
+            (!val.is_empty()
+                && STYLE_PROPERTIES
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(key)))
+            .then_some((key, val))
+        });
         // A property the allowlist drops loads nothing, as in a style sheet.
-        let surface = if declaration.split_once(':').is_some_and(|(key, _)| {
-            let key = key.trim();
-            STYLE_PROPERTIES
-                .iter()
-                .any(|known| known.eq_ignore_ascii_case(key))
-        }) {
+        let surface = if allowed.is_some() {
             Surface::StyleAttribute
         } else {
             Surface::Stylesheet
@@ -479,19 +491,21 @@ fn style<'u>(value: Cow<'u, str>, remote: Remote, found: &Found) -> Option<Cow<'
         if !keep_declaration(&declaration, surface, remote, found) {
             continue;
         }
-        // CSS property names are ASCII case-insensitive, but Ammonia's
-        // allowlist is case-sensitive. Values (notably URLs) are not.
-        kept.push(match declaration.split_once(':') {
-            Some((key, val)) if key.bytes().any(|c| c.is_ascii_uppercase()) => {
-                format!("{}:{val}", key.to_ascii_lowercase())
-            }
-            _ => declaration,
-        });
+        let Some((key, val)) = allowed else { continue };
+        if !kept.is_empty() {
+            kept.push(';');
+        }
+        let at = kept.len();
+        kept.push_str(key);
+        if let Some(name) = kept.get_mut(at..) {
+            name.make_ascii_lowercase();
+        }
+        kept.push(':');
+        kept.push_str(val);
     }
     if kept.is_empty() {
         return None;
     }
-    let kept = kept.join(";");
     if kept == value {
         Some(value)
     } else {
@@ -933,6 +947,31 @@ mod tests {
                 "{hidden}"
             );
         }
+    }
+
+    /// A gradient of colour functions, or a sum in brackets, keeps its closing
+    /// brackets: without them it would swallow the declarations after it.
+    #[test]
+    fn nested_functions_in_a_style_attribute_stay_whole() {
+        let out = block(
+            r#"<p style="Background: linear-gradient(90deg, rgba(0, 0, 0, 0.5) 0%, #fff 100%); width: calc(100% - (2 * var(--gap, 4px))); color: #fff">x</p>"#,
+        );
+        assert!(
+            out.html.contains(
+                r#"style="background:linear-gradient(90deg, rgba(0, 0, 0, 0.5) 0%, #fff 100%);width:calc(100% - (2 * var(--gap, 4px)));color:#fff""#
+            ),
+            "{}",
+            out.html
+        );
+    }
+
+    /// Quadratic scanning would take minutes: the test runner's time limit
+    /// fails it.
+    #[test]
+    fn counting_the_urls_of_a_dropped_rule_takes_linear_time() {
+        let spaced = format!("{}{}", "url(".repeat(100_000), " ".repeat(500_000));
+        assert_eq!(remote_references(&spaced), 0);
+        assert_eq!(remote_references(&"url(data:image/".repeat(100_000)), 0);
     }
 
     #[test]

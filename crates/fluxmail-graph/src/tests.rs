@@ -490,13 +490,14 @@ fn a_message_is_mapped_to_the_engines_terms() {
     assert_eq!(item.preview.as_deref(), Some("preview of Quarterly plan"));
 
     // A folder smaller than the limit is read whole: a probe for the cutoff,
-    // then the delta without a filter.
+    // then the delta without a filter, then what a delta cannot tell.
     let calls = calls_since(&fake, mark);
     assert_eq!(
         calls,
         [
             "GET /v1.0/me/mailFolders/inbox-id/messages",
-            "GET /v1.0/me/mailFolders/inbox-id/messages/delta"
+            "GET /v1.0/me/mailFolders/inbox-id/messages/delta",
+            "POST /v1.0/$batch"
         ]
     );
     assert!(!fake.state().requests[mark + 1].target.contains("&$filter="));
@@ -541,7 +542,7 @@ fn the_first_sync_lists_the_newest_messages_and_limits_the_delta_to_them() {
         delta_request.contains("$filter=receivedDateTime%20ge%20"),
         "{delta_request}"
     );
-    assert_eq!(state.requests.len() - mark, 2);
+    assert_eq!(state.requests.len() - mark, 3);
     drop(state);
     assert_clean(&fake);
 }
@@ -643,15 +644,106 @@ fn a_delta_entry_with_only_what_changed_is_read_whole() {
     assert_eq!(item.keywords, ["Red category"]);
     assert_eq!(item.date, T0 - 5);
     assert_eq!(round.removed, ["gone"]);
-    // One batch, and only for what was not whole.
     assert_eq!(
         sub_calls_since(&fake, sub),
         [
             format!("GET /me/messages/{changed}"),
-            "GET /me/messages/gone".to_owned()
+            "GET /me/messages/gone".to_owned(),
+            format!("GET /me/messages/{whole}")
         ]
     );
     assert_clean(&fake);
+}
+
+#[test]
+fn a_message_whose_details_cannot_be_read_is_listed_all_the_same() {
+    // Not known yet, refused, and failing at every try.
+    for (status, tries) in [(404, 1), (400, 1), (500, 3)] {
+        let fake = FakeGraph::start();
+        let broken = add(&fake, INBOX, "Broken", T0);
+        let sound = add(&fake, INBOX, "Sound", T0 + 60);
+        for id in [&broken, &sound] {
+            fake.state().update(id, |m| m.size = 4321);
+        }
+        let mut session = open(&fake);
+        for _ in 0..tries {
+            fake.state().batch_faults.push(fault(
+                "GET",
+                &format!("/messages/{broken}?"),
+                status,
+                None,
+            ));
+        }
+        let first = session.changes(INBOX, None, 10).unwrap();
+        assert_eq!(
+            ids(&first.upserted),
+            [sound.as_str(), broken.as_str()],
+            "{status}"
+        );
+        assert!(first.removed.is_empty() && !first.more);
+        assert_eq!(first.upserted[0].size, 4321);
+        assert_eq!(first.upserted[1].subject, "Broken");
+        assert_eq!(first.upserted[1].size, 0);
+        assert_eq!(first.bare, slice::from_ref(&broken));
+        // Asking by id for one Graph does not know yet would remove it.
+        let again: &[String] = if status == 404 {
+            &[]
+        } else {
+            slice::from_ref(&broken)
+        };
+        assert_eq!(first.recheck, again);
+        assert!(fake.state().batch_faults.is_empty());
+
+        // One named with only what changed is left to be asked for.
+        fake.state().delta_value = Some(vec![json!({"id": broken, "isRead": true})]);
+        fake.state()
+            .batch_faults
+            .push(fault("GET", &format!("/messages/{broken}?"), 400, None));
+        let round = session.changes(INBOX, Some(&first.state), 10).unwrap();
+        assert!(round.upserted.is_empty() && round.removed.is_empty());
+        assert!(round.bare.is_empty());
+        assert_eq!(round.recheck, slice::from_ref(&broken));
+        assert_clean(&fake);
+    }
+}
+
+#[test]
+fn a_message_that_spoils_its_batch_is_listed_without_details() {
+    let fake = FakeGraph::start();
+    let broken = add(&fake, INBOX, "Broken", T0);
+    let sound = add(&fake, INBOX, "Sound", T0 + 60);
+    fake.state().update(&sound, |m| m.size = 4321);
+    let mut session = open(&fake);
+    fake.state().garbling = Some((format!("/messages/{broken}?"), usize::MAX));
+    let first = session.changes(INBOX, None, 10).unwrap();
+    assert_eq!(ids(&first.upserted), [sound.as_str(), broken.as_str()]);
+    assert_eq!((first.upserted[0].size, first.upserted[1].size), (4321, 0));
+    assert_clean(&fake);
+}
+
+#[test]
+fn a_server_that_fails_every_detail_fails_the_round() {
+    let fake = FakeGraph::start();
+    let one = add(&fake, INBOX, "a", T0);
+    add(&fake, INBOX, "b", T0 + 60);
+    let mut session = open(&fake);
+    for _ in 0..6 {
+        fake.state()
+            .batch_faults
+            .push(fault("GET", "/messages/", 500, None));
+    }
+    let error = session.changes(INBOX, None, 10).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+
+    // It is no message's own failure when Graph is unavailable, even for one.
+    for _ in 0..3 {
+        fake.state()
+            .batch_faults
+            .push(fault("GET", &format!("/messages/{one}?"), 503, None));
+    }
+    let error = session.changes(INBOX, None, 10).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_eq!(session.changes(INBOX, None, 10).unwrap().upserted.len(), 2);
 }
 
 #[test]
@@ -682,12 +774,13 @@ fn a_round_of_many_changes_arrives_in_pages() {
     expected.reverse();
     assert_eq!(got, expected);
 
-    // The finished round's state is a delta link: one request, no more.
+    // The finished round's state is a delta link: one request, and one for
+    // the details of what it names.
     fake.state().update(&expected[0], |m| m.read = true);
     let mark = mark(&fake);
     let next = session.changes(INBOX, state.as_deref(), 5).unwrap();
     assert_eq!(ids(&next.upserted), [expected[0].as_str()]);
-    assert_eq!(mark_diff(&fake, mark), 1);
+    assert_eq!(mark_diff(&fake, mark), 2);
     assert_clean(&fake);
 }
 
@@ -791,6 +884,69 @@ fn older_messages_come_newest_first_and_skip_the_one_given() {
 }
 
 #[test]
+fn old_mail_with_files_is_paged_by_date_and_lists_no_content() {
+    let fake = FakeGraph::start();
+    add(&fake, INBOX, "no file", T0 + 500);
+    let all: Vec<String> = [T0, T0 + 60, T0 + 60, T0 + 120]
+        .into_iter()
+        .enumerate()
+        .map(|(n, at)| {
+            let id = add(&fake, INBOX, &format!("f{n}"), at);
+            fake.state().update(&id, |m| {
+                m.attachments = vec![(format!("f{n}.pdf"), b"content".to_vec())];
+                // The position is a receive time, whatever the date says.
+                m.sent = T0 - 1_000_000;
+            });
+            id
+        })
+        .collect();
+    let mut session = open(&fake);
+    let names = |page: &fluxmail_engine::ArchivePage| -> Vec<String> {
+        page.messages
+            .iter()
+            .flatten()
+            .flat_map(|found| found.files.iter().filter_map(|file| file.name.clone()))
+            .collect()
+    };
+    let first = session.archive_page(INBOX, None, 0, 2).unwrap();
+    assert!(first.more);
+    assert_eq!(first.messages[0].as_ref().unwrap().remote, all[3]);
+    assert_eq!(first.oldest, Some((T0 + 60, 1)));
+    // One of the two of the same second was read.
+    let rest = session.archive_page(INBOX, Some(T0 + 60), 1, 5).unwrap();
+    assert!(!rest.more);
+    let mut seen = [names(&first), names(&rest)].concat();
+    seen.sort_unstable();
+    assert_eq!(seen, ["f0.pdf", "f1.pdf", "f2.pdf", "f3.pdf"]);
+    assert_clean(&fake);
+}
+
+#[test]
+fn one_message_whose_files_cannot_be_listed_does_not_stop_the_scan_of_old_mail() {
+    let fake = FakeGraph::start();
+    let with_file = |subject: &str, at| {
+        let id = add(&fake, INBOX, subject, at);
+        fake.state().update(&id, |m| {
+            m.attachments = vec![(format!("{subject}.pdf"), b"content".to_vec())];
+        });
+        id
+    };
+    let broken = with_file("broken", T0 + 60);
+    let sound = with_file("sound", T0);
+    let mut session = open(&fake);
+    // Its listing is answered with what is no JSON at every try.
+    fake.state().garbling = Some((format!("/messages/{broken}/attachments"), usize::MAX));
+    let page = session.archive_page(INBOX, None, 0, 2).unwrap();
+    assert!(page.messages[0].is_none(), "counted as missed");
+    assert_eq!(page.messages[1].as_ref().unwrap().remote, sound);
+    // All of a page failing so is the server's failure.
+    fake.state().garbling = Some(("/attachments".to_owned(), usize::MAX));
+    let error = session.archive_page(INBOX, None, 0, 2).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Unreachable);
+    assert_clean(&fake);
+}
+
+#[test]
 fn older_messages_follow_the_pages() {
     let fake = FakeGraph::start();
     fake.state().page_cap = 1;
@@ -803,6 +959,30 @@ fn older_messages_follow_the_pages() {
         ids(&older.items),
         [all[3].as_str(), all[2].as_str(), all[1].as_str()]
     );
+    assert_clean(&fake);
+}
+
+#[test]
+fn paging_back_passes_over_nothing_of_the_second_it_stopped_in() {
+    let fake = FakeGraph::start();
+    let all: Vec<String> = [(0, 0), (60, 100), (60, 300), (60, 700), (120, 0)]
+        .into_iter()
+        .map(|(at, millis)| {
+            let id = add(&fake, INBOX, &format!("{at}.{millis}"), T0 + at);
+            fake.state().update(&id, |m| m.millis = millis);
+            id
+        })
+        .collect();
+    let mut session = open(&fake);
+    let mut state = session.changes(INBOX, None, 1).unwrap().state;
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        let page = session.older(INBOX, &state, 1).unwrap();
+        got.extend(page.items.into_iter().map(|item| item.id));
+        state = page.state.unwrap();
+    }
+    assert_eq!(got, [&all[3], &all[2], &all[1], &all[0]].map(Clone::clone));
+    assert_eq!(session.checkpoint_has_older(Some(&state)), Some(false));
     assert_clean(&fake);
 }
 
@@ -920,14 +1100,15 @@ fn messages_paged_back_to_are_followed_from_then_on() {
     );
 
     // The wider delta tells once more what changed while it was listed. From
-    // then on a round is one request, and tells only what changed.
+    // then on a round is one request and one for the details of what it
+    // names, and tells only what changed.
     let state = session.changes(INBOX, Some(&state), 3).unwrap().state;
     fake.state().update(&all[292], |m| m.flagged = true);
     let before = mark(&fake);
     let round = session.changes(INBOX, Some(&state), 3).unwrap();
     assert_eq!(ids(&round.upserted), [all[292].as_str()]);
     assert!(round.upserted[0].flags.flagged && !round.more);
-    assert_eq!(mark_diff(&fake, before), 1);
+    assert_eq!(mark_diff(&fake, before), 2);
 
     // The next page is within reach already: no other delta is started.
     let before = mark(&fake);
@@ -939,7 +1120,75 @@ fn messages_paged_back_to_are_followed_from_then_on() {
     let round = session.changes(INBOX, page.state.as_deref(), 3).unwrap();
     assert_eq!(ids(&round.upserted), [all[288].as_str()]);
     assert!(!round.more);
-    assert_eq!(mark_diff(&fake, before), 1);
+    assert_eq!(mark_diff(&fake, before), 2);
+    assert_clean(&fake);
+}
+
+#[test]
+fn what_a_wider_delta_lists_again_did_not_arrive() {
+    let fake = FakeGraph::start();
+    for n in 0..30 {
+        add(&fake, INBOX, &format!("p{n}"), T0 + n * 60);
+    }
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 3).unwrap();
+    let page = session.older(INBOX, &first.state, 5).unwrap();
+    let new = add(&fake, INBOX, "new", T0 + 3600);
+
+    let mut state = page.state.unwrap();
+    let (mut listed, mut arrived) = (0, Vec::new());
+    loop {
+        let round = session.changes(INBOX, Some(&state), 3).unwrap();
+        listed += round.upserted.len();
+        arrived.extend(round.arrived);
+        state = round.state;
+        if !round.more {
+            break;
+        }
+    }
+
+    assert!(listed > 1, "the wider delta lists the loaded messages");
+    assert_eq!(arrived, [new]);
+    assert_clean(&fake);
+}
+
+#[test]
+fn new_mail_is_never_first_seen_in_what_a_wider_delta_lists_again() {
+    let fake = FakeGraph::start();
+    for n in 0..30 {
+        add(&fake, INBOX, &format!("p{n}"), T0 + n * 60);
+    }
+    let mut session = open(&fake);
+    let first = session.changes(INBOX, None, 3).unwrap();
+    let page = session.older(INBOX, &first.state, 5).unwrap();
+    // More than a page of it.
+    let mut new: Vec<String> = (0..60)
+        .map(|n| add(&fake, INBOX, &format!("new{n}"), T0 + 3600 + n * 60))
+        .collect();
+
+    let mut state = page.state.unwrap();
+    let (mut arrived, mut pages) = (Vec::new(), 0);
+    loop {
+        let round = session.changes(INBOX, Some(&state), 3).unwrap();
+        for item in round.upserted.iter().filter(|item| new.contains(&item.id)) {
+            assert!(
+                round.arrived.contains(&item.id) || arrived.contains(&item.id),
+                "{} was first listed without having arrived",
+                item.id
+            );
+        }
+        arrived.extend(round.arrived);
+        state = round.state;
+        pages += 1;
+        if !round.more {
+            break;
+        }
+    }
+
+    assert!(pages > 2, "the new mail takes several pages");
+    arrived.sort();
+    new.sort();
+    assert_eq!(arrived, new);
     assert_clean(&fake);
 }
 
@@ -1032,7 +1281,8 @@ fn a_checkpoint_from_before_the_reach_was_kept_goes_on() {
         .collect();
     let mut session = open(&fake);
 
-    // Nothing paged, or synced whole: one request, and only what changed.
+    // Nothing paged, or synced whole: the delta and the details of what it
+    // names, and only what changed.
     for limit in [2, 10] {
         let first = session.changes(INBOX, None, limit).unwrap();
         fake.state().update(&all[5], |m| m.read = !m.read);
@@ -1042,7 +1292,7 @@ fn a_checkpoint_from_before_the_reach_was_kept_goes_on() {
             .unwrap();
         assert_eq!(ids(&round.upserted), [all[5].as_str()]);
         assert!(!round.more && !round.reset);
-        assert_eq!(mark_diff(&fake, before), 1);
+        assert_eq!(mark_diff(&fake, before), 2);
     }
 
     // History was paged, and its messages went unfollowed: they no longer do.
@@ -1112,11 +1362,11 @@ fn a_cutoff_tie_above_the_filtered_delta_cap_uses_an_unfiltered_delta() {
         Some(false)
     );
     let state = fake.state();
-    let request = state.requests[mark..].last().unwrap();
-    assert!(request.target.contains("/messages/delta?"));
-    // The nested $filter inside $expand selects extended properties, not mail.
-    let (_, query) = request.target.split_once('?').unwrap();
-    assert!(!query.split('&').any(|pair| pair.starts_with("$filter=")));
+    let (_, query) = state.requests[mark..]
+        .iter()
+        .find_map(|request| request.target.split_once("/messages/delta?"))
+        .unwrap();
+    assert!(!query.contains("$filter="));
     drop(state);
     assert_clean(&fake);
 }
@@ -1780,6 +2030,41 @@ fn unread_messages_are_listed_by_id_and_marked_read_in_batches_of_twenty() {
     assert!(!state.message_ref(&late).read);
     assert!(!state.message_ref(&other).read);
     drop(state);
+    assert_clean(&fake);
+}
+
+#[test]
+fn matching_messages_are_listed_by_id_a_page_at_a_time() {
+    let fake = FakeGraph::start();
+    let mut session = open(&fake);
+    let mut wanted: Vec<String> = (0..5_i64)
+        .map(|n| add(&fake, INBOX, &format!("in range {n}"), T0 + n))
+        .collect();
+    add(&fake, INBOX, "early", T0 - 1000);
+    add(&fake, INBOX, "late", T0 + 1000);
+    add(&fake, TRASH, "elsewhere", T0);
+    fake.state().page_cap = 2;
+    let criteria = SearchCriteria {
+        since: Some(T0),
+        before: Some(T0 + 500),
+        ..SearchCriteria::default()
+    };
+
+    let (mut listed, mut pages, mut page) = (Vec::new(), 0, None);
+    loop {
+        let (ids, next) = session.list_ids(INBOX, &criteria, page.as_deref()).unwrap();
+        listed.extend(ids);
+        pages += 1;
+        page = next;
+        if page.is_none() {
+            break;
+        }
+    }
+
+    listed.sort();
+    wanted.sort();
+    assert_eq!(listed, wanted);
+    assert_eq!(pages, 3);
     assert_clean(&fake);
 }
 
@@ -2472,29 +2757,31 @@ fn an_upload_resumes_at_the_byte_the_server_holds_after_a_failed_range() {
 
 #[test]
 fn an_upload_sends_a_lost_range_again() {
-    let fake = FakeGraph::start();
-    let mut session = open(&fake);
-    let big = pattern(7_000_000);
-    let raw = with_attachments(&[("big.bin", &big)]);
-    fake.state().put_faults.push(PutFault {
-        status: 503,
-        kept: false,
-        retry_after: None,
-    });
+    for status in [503, 408] {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        let big = pattern(7_000_000);
+        let raw = with_attachments(&[("big.bin", &big)]);
+        fake.state().put_faults.push(PutFault {
+            status,
+            kept: false,
+            retry_after: None,
+        });
 
-    session.submit(&raw, &two_recipients(), Some(SENT)).unwrap();
+        session.submit(&raw, &two_recipients(), Some(SENT)).unwrap();
 
-    assert_eq!(
-        fake.state().uploads[0].puts,
-        [
-            (0, CHUNK),
-            (0, CHUNK),
-            (CHUNK, CHUNK),
-            (2 * CHUNK, 7_000_000 - 2 * CHUNK)
-        ]
-    );
-    assert_eq!(uploaded(&fake), [("big.bin".to_owned(), big)]);
-    assert_clean(&fake);
+        assert_eq!(
+            fake.state().uploads[0].puts,
+            [
+                (0, CHUNK),
+                (0, CHUNK),
+                (CHUNK, CHUNK),
+                (2 * CHUNK, 7_000_000 - 2 * CHUNK)
+            ]
+        );
+        assert_eq!(uploaded(&fake), [("big.bin".to_owned(), big)]);
+        assert_clean(&fake);
+    }
 }
 
 #[test]
@@ -2653,6 +2940,7 @@ fn a_draft_graph_refuses_to_send_is_removed_and_one_in_doubt_stays() {
         (429, RemoteErrorKind::RateLimited, false),
         (400, RemoteErrorKind::Protocol, false),
         (503, RemoteErrorKind::Unreachable, true),
+        (408, RemoteErrorKind::Unreachable, true),
         (0, RemoteErrorKind::Unreachable, true),
     ] {
         let fake = FakeGraph::start();

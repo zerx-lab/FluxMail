@@ -3,11 +3,13 @@ use fluxmail_proto::{AccountId, Mailbox, MailboxRole, MessageId, MessageSummary}
 
 use super::super::prefetch::{self, BATCH, PASS};
 use super::super::serve;
+use fluxmail_proto::SearchCriteria;
+
 use super::*;
-use crate::driver::Request;
+use crate::driver::{Archived, Request};
 use crate::shared::{Shared, Signals};
 use crate::testing::{Call, Fixture, PASSWORD, imap_settings, manual_sync, person, seen, unseen};
-use crate::{Connector, Credential, EngineOptions, Login, Storage};
+use crate::{Connector, Credential, EngineOptions, Login, Storage, ThreadLinks};
 
 /// An account and its server, synced by hand: no worker thread, no timing.
 struct Rig {
@@ -117,6 +119,24 @@ impl Rig {
         .unwrap();
     }
 
+    /// Looks through `count` messages older than what is stored for files.
+    fn archive(&mut self, name: &str, count: u32) -> Archived {
+        let mailbox = self.mailbox(name).id;
+        let ctx = Ctx {
+            shared: &self.shared,
+            account: self.account,
+            signals: &self.signals,
+        };
+        serve::answer(
+            self.session.as_mut(),
+            &ctx,
+            &Request::Archive { mailbox, count },
+        )
+        .unwrap()
+        .archived()
+        .unwrap()
+    }
+
     /// Stores one message of the server's mailbox by its uid alone, as a
     /// search hit or an answered move does.
     fn store_alone(&mut self, name: &str, uid: Uid) {
@@ -210,6 +230,116 @@ impl Rig {
             .find(|message| message.subject == subject)
             .unwrap_or_else(|| panic!("no stored message {subject}"))
     }
+}
+
+/// Makes the message one file of this name.
+fn attach(rig: &Rig, uid: Uid, name: &str) {
+    let file = crate::BodyPart {
+        section: "1".to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        params: Vec::new(),
+        disposition: Some(crate::Disposition {
+            kind: "attachment".to_owned(),
+            params: vec![("filename".to_owned(), name.to_owned())],
+        }),
+        content_id: None,
+        encoding: crate::PartEncoding::SevenBit,
+        size: 4,
+        parts: Vec::new(),
+    };
+    rig.fx.server.set_structure("INBOX", uid, file, Vec::new());
+}
+
+#[test]
+fn a_look_through_old_mail_outlives_refusals_lost_connections_and_renumbering() {
+    let mut rig = Rig::new(1);
+    inbox_with(&rig, &["a", "b", "c", "d"]);
+    for (uid, name) in [(1, "a.pdf"), (2, "b.pdf"), (3, "c.pdf")] {
+        attach(&rig, uid, name);
+    }
+    rig.sync().unwrap();
+    let mailbox = rig.mailbox("INBOX").id;
+
+    // A lost connection leaves what was recorded as it was.
+    rig.fx
+        .server
+        .drop_on(|call| matches!(call, Call::FetchStructures(_)));
+    let request = Request::Archive { mailbox, count: 3 };
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    assert!(serve::answer(rig.session.as_mut(), &ctx, &request).is_err());
+    assert_eq!(rig.fx.storage.archive_coverage(mailbox).unwrap(), None);
+
+    // One message the server will not describe costs only itself.
+    let mut rig = Rig::new(1);
+    inbox_with(&rig, &["a", "b", "c", "d"]);
+    for (uid, name) in [(1, "a.pdf"), (2, "b.pdf"), (3, "c.pdf")] {
+        attach(&rig, uid, name);
+    }
+    rig.sync().unwrap();
+    let mailbox = rig.mailbox("INBOX").id;
+    rig.fx
+        .server
+        .refuse(|call| matches!(call, Call::FetchStructures(uids) if uids.contains(&2)));
+    assert_eq!(rig.archive("INBOX", 3), Archived::Complete);
+    let coverage = rig.fx.storage.archive_coverage(mailbox).unwrap().unwrap();
+    assert_eq!((coverage.examined, coverage.missed), (3, 1));
+    assert_eq!(rig.fx.storage.archived(mailbox).len(), 2);
+
+    // The numbers mean other messages now: once a sync has seen it, the look
+    // starts over and keeps nothing found by the old ones.
+    rig.fx.server.renumber("INBOX", 99);
+    for subject in ["x", "y"] {
+        rig.fx.server.deliver("INBOX", subject, seen());
+    }
+    attach(&rig, 1, "x.pdf");
+    rig.sync().unwrap();
+    let mailbox = rig.mailbox("INBOX").id;
+    assert_eq!(rig.archive("INBOX", 3), Archived::Complete);
+    let coverage = rig.fx.storage.archive_coverage(mailbox).unwrap().unwrap();
+    assert_eq!((coverage.epoch.as_str(), coverage.examined), ("99", 1));
+    assert_eq!(rig.fx.storage.archived(mailbox).len(), 1);
+}
+
+#[test]
+fn old_mail_is_looked_through_in_batches_without_being_stored() {
+    let mut rig = Rig::new(2);
+    inbox_with(&rig, &["a", "b", "c", "d", "e", "f"]);
+    attach(&rig, 1, "report.pdf");
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["f", "e"]);
+    rig.events();
+
+    let mailbox = rig.mailbox("INBOX").id;
+    let coverage = |rig: &Rig| rig.fx.storage.archive_coverage(mailbox).unwrap().unwrap();
+    assert_eq!(rig.archive("INBOX", 2), Archived::Advanced);
+    let first = coverage(&rig);
+    assert_eq!((first.examined, first.total), (2, Some(4)));
+    assert!(!first.complete);
+
+    // What is asked next goes on from what was recorded, not from the start.
+    assert_eq!(rig.archive("INBOX", 2), Archived::Complete);
+    let last = coverage(&rig);
+    assert_eq!((last.examined, last.total), (4, Some(4)));
+    assert!(last.complete);
+    assert_eq!(last.missed, 0);
+    let names: Vec<_> = rig
+        .fx
+        .storage
+        .archived(mailbox)
+        .into_iter()
+        .flat_map(|message| message.files)
+        .map(|file| file.name.unwrap())
+        .collect();
+    assert_eq!(names, ["report.pdf"]);
+
+    assert_eq!(rig.archive("INBOX", 2), Archived::Complete);
+    assert_eq!(coverage(&rig), last);
+    assert_eq!(rig.subjects("INBOX"), ["f", "e"]);
+    assert!(rig.events().is_empty());
 }
 
 fn upserted(events: &[Event]) -> Vec<MessageSummary> {
@@ -1611,6 +1741,75 @@ fn a_message_stored_ahead_of_the_sync_hides_neither_earlier_nor_later_mail() {
 }
 
 #[test]
+fn mail_a_conversation_read_before_the_sync_is_still_news() {
+    for condstore in [false, true] {
+        let mut rig = settled(false, condstore);
+        rig.fx.server.deliver_raw(
+            "INBOX",
+            b"Message-ID: <reply@example.test>\r\n\
+              Date: Mon, 01 Dec 2025 10:03:00 +0000\r\n\
+              From: Sender <sender@example.org>\r\n\
+              Subject: reply\r\n\r\nBody\r\n",
+            unseen(),
+        );
+        let links = vec![ThreadLinks {
+            message_id: Some("reply@example.test".to_owned()),
+            ..ThreadLinks::default()
+        }];
+        let ctx = Ctx {
+            shared: &rig.shared,
+            account: rig.account,
+            signals: &rig.signals,
+        };
+        serve::answer(rig.session.as_mut(), &ctx, &Request::Thread { links }).unwrap();
+        assert_eq!(rig.subjects("INBOX"), ["reply", "m2", "m1"]);
+        assert!(rig.news().is_empty(), "the sync tells of it");
+        // A new connection knows nothing of what the old one did.
+        rig.progress = Progress::default();
+
+        rig.sync().unwrap();
+
+        assert_eq!(rig.news(), ["reply"]);
+        let reply = rig.message("INBOX", "reply").id;
+        assert_eq!(rig.signals.take_arrivals(), [reply]);
+
+        rig.fx.server.deliver("INBOX", "later", unseen());
+        rig.sync().unwrap();
+        assert_eq!(rig.news(), ["later"], "nothing is news twice");
+    }
+}
+
+#[test]
+fn a_sync_forgets_the_mail_read_ahead_of_it_that_is_gone_by_then() {
+    let mut rig = settled(false, false);
+    let gone = rig.fx.server.deliver("INBOX", "gone", unseen());
+    let inbox = rig.mailbox("INBOX").id;
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    let request = Request::Search {
+        approval: None,
+        mailboxes: vec![inbox],
+        criteria: SearchCriteria {
+            subject: Some("gone".to_owned()),
+            ..SearchCriteria::default()
+        },
+        limit: 10,
+    };
+    serve::answer(rig.session.as_mut(), &ctx, &request).unwrap();
+    assert!(rig.signals.ahead.holds(inbox));
+    rig.fx.server.expunge("INBOX", gone);
+    rig.fx.server.deliver("INBOX", "kept", unseen());
+
+    rig.sync().unwrap();
+
+    assert!(!rig.signals.ahead.holds(inbox));
+    assert_eq!(rig.news(), ["kept"]);
+}
+
+#[test]
 fn a_message_stored_early_on_a_server_whose_counters_lag_hides_no_mail() {
     let mut rig = settled(false, false);
     let before = rig.status_of("INBOX");
@@ -2572,4 +2771,115 @@ fn manual_refresh_fetches_new_arrivals_even_when_status_and_select_counters_lag(
 
     assert_eq!(rig.subjects("INBOX"), ["new", "old"]);
     assert_eq!(rig.mailbox("INBOX").unread, 1);
+}
+
+#[test]
+fn messages_the_server_hid_for_a_while_come_back_without_being_news() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["a", "b", "c", "d"]);
+    rig.sync().unwrap();
+    rig.fx.server.hide("INBOX", &[2, 3]);
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["d", "a"]);
+    rig.events();
+
+    rig.fx.server.show_hidden("INBOX");
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["d", "c", "b", "a"]);
+    assert!(rig.news().is_empty());
+    assert_eq!(rig.status_of("INBOX").exists, 4);
+    // With nothing left to find, nothing more is searched for.
+    let searched = rig.fx.server.calls().len();
+    rig.sync().unwrap();
+    assert!(
+        !rig.fx.server.calls()[searched..]
+            .iter()
+            .any(|call| matches!(call, Call::SearchUids(_)))
+    );
+}
+
+#[test]
+fn old_mail_shown_again_beside_new_mail_ends_the_deferral() {
+    let mut rig = Rig::new(2);
+    inbox_with(&rig, &["a", "b", "c", "d", "e", "f"]);
+    rig.fx.server.hide("INBOX", &[1, 2]);
+    rig.sync().unwrap();
+    // The first window: what comes back lies below where history starts.
+    assert_eq!(rig.stored_mailbox("INBOX").history_from, Some(5));
+    rig.events();
+
+    rig.fx.server.show_hidden("INBOX");
+    rig.fx.server.deliver("INBOX", "g", unseen());
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["g", "f", "e"]);
+    assert_eq!(rig.news(), ["g"]);
+    let status = rig.status_of("INBOX");
+    assert_eq!((status.exists, status.uid_next), (7, Some(8)));
+}
+
+#[test]
+fn a_listing_that_cannot_tell_what_is_subscribed_keeps_what_is_stored() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["a"]);
+    rig.fx.server.add_mailbox("Lists", None);
+    rig.session.unsubscribe("Lists").unwrap();
+    rig.sync().unwrap();
+    assert!(!rig.mailbox("Lists").subscribed);
+
+    rig.fx.server.refuse_lsub();
+    rig.fx.server.add_mailbox("Work", None);
+    rig.sync().unwrap();
+
+    assert!(!rig.mailbox("Lists").subscribed);
+    assert!(rig.mailbox("Work").subscribed);
+}
+
+#[test]
+fn a_refused_search_keeps_the_new_mail_the_round_fetched() {
+    let mut rig = Rig::new(10);
+    inbox_with(&rig, &["a", "b"]);
+    rig.sync().unwrap();
+    let before = rig.status_of("INBOX");
+    rig.events();
+    rig.fx.server.expunge("INBOX", 1);
+    rig.fx.server.deliver("INBOX", "c", unseen());
+    rig.fx
+        .server
+        .refuse(|call| matches!(call, Call::SearchUids(_)));
+
+    rig.sync().unwrap();
+
+    assert_eq!(rig.subjects("INBOX"), ["c", "b", "a"]);
+    assert_eq!(rig.news(), ["c"]);
+    assert!(rig.progress.refusal.is_some());
+    assert_eq!(rig.status_of("INBOX"), before);
+
+    rig.fx.server.refuse(|_| false);
+    rig.sync().unwrap();
+    assert_eq!(rig.subjects("INBOX"), ["c", "b"]);
+    assert!(rig.news().is_empty());
+}
+
+#[test]
+fn a_heavy_message_with_an_unreadable_structure_is_downloaded_whole() {
+    let mut rig = Rig::with(EngineOptions {
+        whole_message_bytes: 8,
+        ..manual_sync(10)
+    });
+    inbox_with(&rig, &["heavy"]);
+    rig.fx.server.garble_structure("INBOX", 1);
+    rig.sync().unwrap();
+    let id = rig.message("INBOX", "heavy").id;
+    let location = rig.fx.storage.message_location(id).unwrap().unwrap();
+
+    let ctx = Ctx {
+        shared: &rig.shared,
+        account: rig.account,
+        signals: &rig.signals,
+    };
+    serve::answer(rig.session.as_mut(), &ctx, &Request::Body { id, location }).unwrap();
+
+    assert_eq!(downloaded(&rig), [1]);
 }

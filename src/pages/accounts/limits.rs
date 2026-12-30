@@ -249,7 +249,7 @@ pub(super) fn limits_dialog(
     );
     tool_dialog(
         tr("accounts.limits.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         dismiss,
         body,
         footer,
@@ -297,6 +297,7 @@ fn root_form(
                 .gap_1()
                 .child(
                     ui::text_field(field_label(resource), *text)
+                        .inline()
                         .placeholder("accounts.limits.unlimited")
                         .disabled(locked)
                         .on_edit(move || {
@@ -383,7 +384,23 @@ fn root_form(
             }
         });
     };
-    ui::section(
+    let card = fields
+        .into_iter()
+        .fold(ui::form(), |card, field| card.row(field))
+        .row(
+            view().flex_row().justify_end().child(
+                ui::button(Variant::Primary, tr("accounts.limits.save"))
+                    .busy(move || form.busy.get() && form.dirty.get() == Some(at))
+                    .disabled(move || form.busy.get() || form.dirty.get() != Some(at))
+                    .on_press(save),
+            ),
+        );
+    let card = if others.is_empty() {
+        card
+    } else {
+        card.footer(move || others_text(&others))
+    };
+    ui::form_section(
         move || {
             if title.is_empty() {
                 nsh_core::t!("accounts.limits.whole_account")
@@ -391,17 +408,7 @@ fn root_form(
                 nsh_core::t!("accounts.limits.root", root = &title)
             }
         },
-        view()
-            .gap_3()
-            .children(fields)
-            .child((!others.is_empty()).then(|| ui::note(move || others_text(&others))))
-            .child(
-                ui::button(Variant::Primary, tr("accounts.limits.save"))
-                    .self_start()
-                    .busy(move || form.busy.get() && form.dirty.get() == Some(at))
-                    .disabled(move || form.busy.get() || form.dirty.get() != Some(at))
-                    .on_press(save),
-            ),
+        card,
     )
 }
 

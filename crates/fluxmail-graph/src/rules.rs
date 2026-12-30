@@ -53,10 +53,16 @@
 //!   attachment, redirect.
 //! - **Updates.** A rule whose id the server knows is changed by a `PATCH`,
 //!   which replaces each of `conditions`, `exceptions` and `actions` it
-//!   names as a whole; a rule that is unchanged costs no request. An id the
-//!   server does not know, or none, creates a rule; a rule the list leaves
-//!   out is deleted last. A failure on the way undoes, as far as Graph lets
-//!   it, the rules created and the ones changed so far.
+//!   names as a whole, so it names only the properties that change; a rule
+//!   that is unchanged costs no request. A rule that runs and does what it
+//!   did keeps its conditions and actions as the server words them, also
+//!   ones that could not be written anew (a move together with a deletion).
+//!   An id the server does not know, or none, creates a rule; a rule the
+//!   list leaves out is deleted last. A failure on the way undoes, as far as
+//!   Graph lets it, the rules created and the ones changed so far. An id the
+//!   server lists for a rule that is no longer modelled (changed in Outlook)
+//!   fails the whole save before anything is written: written anew, the rule
+//!   would lack what made it narrower.
 //! - **Not modelled.** Rules that are read-only, or that use a condition or
 //!   action FluxMail has no word for (importance, a header or sensitivity
 //!   condition, an "any of" across kinds), are left out of [`rules`] and
@@ -64,7 +70,7 @@
 
 use std::collections::HashSet;
 
-use fluxmail_engine::{RemoteError, ServerRule};
+use fluxmail_engine::{RemoteError, RemoteErrorKind, ServerRule};
 use fluxmail_proto::{EmailAddress, MatchKind, Rule, RuleAction, RuleCondition, TextMatch};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -327,7 +333,8 @@ fn content_of(rule: &ServerRule) -> Result<Content, RemoteError> {
     if rule.name.trim().is_empty() {
         return Err(unsupported("an Outlook rule needs a name"));
     }
-    if rule.actions.is_empty() {
+    // Stopping the rules that follow is an action of its own to Outlook.
+    if rule.actions.is_empty() && !rule.stop {
         return Err(unsupported("an Outlook rule needs an action"));
     }
     let mut builder = Builder {
@@ -716,6 +723,40 @@ fn body_of(content: &Content) -> Result<Value, RemoteError> {
     serde_json::to_value(content).map_err(|error| protocol(error.to_string()))
 }
 
+/// The properties of `new` that differ from `old`: what a `PATCH` names.
+fn changes(old: &Content, new: &Content) -> Result<Value, RemoteError> {
+    let old = body_of(old)?;
+    let mut new = body_of(new)?;
+    if let Some(properties) = new.as_object_mut() {
+        properties.retain(|name, value| old.get(name) != Some(value));
+    }
+    Ok(new)
+}
+
+/// The `messageRule` to store for `rule`, which the server holds as `known`.
+fn wanted_content(known: Option<&Known>, rule: &ServerRule) -> Result<Content, RemoteError> {
+    match known {
+        // Writing it anew would reword what the person said elsewhere, or
+        // fail for what FluxMail only reads.
+        Some(Known {
+            content,
+            rule: held,
+        }) if held.conditions == rule.conditions
+            && held.all == rule.all
+            && held.actions == rule.actions
+            && held.stop == rule.stop
+            && !rule.name.trim().is_empty() =>
+        {
+            Ok(Content {
+                display_name: rule.name.clone(),
+                is_enabled: rule.enabled,
+                ..content.clone()
+            })
+        }
+        _ => content_of(rule),
+    }
+}
+
 /// The rule Graph answers a create or an update with.
 fn stored(reply: Reply) -> Result<Listed, RemoteError> {
     Listed::of(reply.json()?)
@@ -747,9 +788,10 @@ fn update(
     if existing.content == *content {
         return Ok(existing.rule.clone());
     }
-    let restore = body_of(&existing.content)?;
+    let restore = changes(content, &existing.content)?;
+    let patch = changes(&existing.content, content)?;
     let reply = http
-        .send_json(Method::PATCH, &member(http, id), &body_of(content)?)?
+        .send_json(Method::PATCH, &member(http, id), &patch)?
         .ok()?;
     undo.push(Undo::Restore(id.to_owned(), restore));
     read_back(stored(reply)?)
@@ -764,12 +806,38 @@ pub(crate) fn set_rules(http: &Http, rules: &[ServerRule]) -> Result<Vec<ServerR
             return Err(protocol("a rule is listed twice"));
         }
     }
-    let mut wanted = rules
-        .iter()
-        .map(content_of)
-        .collect::<Result<Vec<_>, _>>()?;
+    // A new rule Outlook cannot take is refused before any request.
+    for rule in rules.iter().filter(|rule| rule.id.is_none()) {
+        content_of(rule)?;
+    }
 
     let listed = list(http)?;
+    let existing = rules
+        .iter()
+        .map(|rule| {
+            let Some(id) = rule.id.as_deref() else {
+                return Ok(None);
+            };
+            let Some(listed) = listed.iter().find(|listed| listed.id == id) else {
+                return Ok(None);
+            };
+            let known = listed.known.as_ref().ok_or_else(|| {
+                RemoteError::new(
+                    RemoteErrorKind::InvalidInput,
+                    format!(
+                        "rule {:?} was changed in Outlook into one FluxMail cannot edit; reload the rules and try again",
+                        rule.name
+                    ),
+                )
+            })?;
+            Ok(Some((id, known)))
+        })
+        .collect::<Result<Vec<Option<(&str, &Known)>>, RemoteError>>()?;
+    let mut wanted = rules
+        .iter()
+        .zip(&existing)
+        .map(|(rule, existing)| wanted_content(existing.map(|(_, known)| known), rule))
+        .collect::<Result<Vec<_>, _>>()?;
     // The rules FluxMail cannot model keep their numbers; the others take
     // the numbers left, in order.
     let held: HashSet<i64> = listed
@@ -786,13 +854,7 @@ pub(crate) fn set_rules(http: &Http, rules: &[ServerRule]) -> Result<Vec<ServerR
 
     let mut stored_rules = Vec::with_capacity(rules.len());
     let mut undo = Vec::new();
-    for (rule, content) in rules.iter().zip(&wanted) {
-        let existing = rule.id.as_deref().and_then(|id| {
-            listed
-                .iter()
-                .find(|listed| listed.id == id)
-                .and_then(|listed| listed.known.as_ref().map(|known| (id, known)))
-        });
+    for (existing, content) in existing.into_iter().zip(&wanted) {
         let outcome = match existing {
             Some((id, known)) => update(http, id, known, content, &mut undo),
             None => create(http, content, &mut undo),
@@ -1693,6 +1755,37 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_narrowed_in_outlook_is_not_written_anew_without_what_narrows_it() {
+        let fake = FakeGraph::start();
+        let mut session = open(&fake);
+        let mut read = session
+            .set_rules(&[
+                rule(
+                    vec![RuleCondition::HasAttachment],
+                    vec![RuleAction::MarkRead],
+                ),
+                rule(
+                    vec![RuleCondition::From(contains("ada"))],
+                    vec![RuleAction::Delete],
+                ),
+            ])
+            .unwrap();
+        fake.state().rules[1]["conditions"]["importance"] = json!("low");
+        let before = fake.state().rules.clone();
+        let mark = fake.state().requests.len();
+
+        // Saved from the list read before, with a change to the other rule.
+        read[0].enabled = false;
+        let error = session.set_rules(&read).unwrap_err();
+
+        assert_eq!(error.kind, RemoteErrorKind::InvalidInput);
+        assert!(error.message.contains("reload"), "{}", error.message);
+        let state = fake.state();
+        assert_eq!(state.writes_since(mark), Vec::<String>::new());
+        assert_eq!(state.rules, before);
+    }
+
+    #[test]
     fn rules_missing_from_the_list_are_deleted_and_unmodelled_ones_stay() {
         let fake = FakeGraph::start();
         let kept = fake.state().add_rule(json!({
@@ -1736,6 +1829,44 @@ mod tests {
         drop(state);
         assert_eq!(session.set_rules(&[]).unwrap(), Vec::<ServerRule>::new());
         assert_eq!(fake.state().rules.len(), 2);
+    }
+
+    #[test]
+    fn a_rule_that_does_what_it_did_keeps_the_words_it_has_in_outlook() {
+        let fake = FakeGraph::start();
+        let conditions = json!({"fromAddresses": [
+            {"emailAddress": {"name": "Ada", "address": "Ada@Example.org"}},
+        ]});
+        // Outlook takes a move together with a deletion; FluxMail would not
+        // write one.
+        let actions = json!({"moveToFolder": JUNK, "delete": true});
+        fake.state().add_rule(json!({
+            "displayName": "mine in Outlook", "sequence": 3, "isEnabled": true,
+            "conditions": conditions, "actions": actions,
+        }));
+        fake.state().add_rule(json!({
+            "displayName": "stop here", "sequence": 4, "isEnabled": true,
+            "conditions": {"senderContains": ["boss"]},
+            "actions": {"stopProcessingRules": true},
+        }));
+        let mut session = open(&fake);
+        let mut rules = session.rules().unwrap();
+        rules[0].enabled = false;
+        rules[1].conditions = vec![RuleCondition::From(contains("chief"))];
+        let stored = session.set_rules(&rules).unwrap();
+        assert!(!stored[0].enabled);
+        let state = fake.state();
+        assert_eq!(state.rules[0]["isEnabled"], false);
+        assert_eq!(state.rules[0]["conditions"], conditions);
+        assert_eq!(state.rules[0]["actions"], actions);
+        assert_eq!(
+            state.rules[1]["conditions"],
+            json!({"senderContains": ["chief"]})
+        );
+        assert_eq!(
+            state.rules[1]["actions"],
+            json!({"stopProcessingRules": true})
+        );
     }
 
     #[test]

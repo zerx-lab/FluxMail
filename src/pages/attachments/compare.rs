@@ -30,7 +30,7 @@ struct Review {
 }
 
 async fn compare(center: Center) -> Result<Rc<Review>, Message> {
-    let Some(((files, 0), messages)) = center.gather_with_messages(true).await else {
+    let Some(((files, 0), messages)) = center.gather_local().await else {
         return Err(Message::Label("attachments.compare.changed"));
     };
     let mut rows = Vec::with_capacity(files.len());

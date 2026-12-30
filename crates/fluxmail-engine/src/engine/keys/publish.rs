@@ -98,6 +98,8 @@ impl Engine {
         target: KeyPublishTarget,
     ) -> Result<(), Error> {
         let own = self.publishable(id)?;
+        // The server or directory is reached through the account's own proxy.
+        let _scope = self.shared.network.enter(own.account);
         let (target, state) = match target {
             KeyPublishTarget::Keyserver { url } => {
                 let server = configured(&self.shared, &url)?;

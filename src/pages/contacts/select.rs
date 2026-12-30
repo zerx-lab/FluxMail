@@ -1,8 +1,11 @@
 //! Choosing several contacts and acting on them together: the selection the
 //! directory keeps (checkboxes, Cmd/Ctrl- and Shift-clicks, a drag across
-//! rows) and the bar of what applies to all of them.
+//! rows), and the commands the bar over the list and a row's menu share.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use fluxmail_proto::{ContactGroup, ContactId, ContactPageRequest, ContactSummary};
 use nsh_core::{
@@ -11,12 +14,12 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{Book, Place, tools, tools::Purpose};
+use super::{Book, Place, detail::confirm_delete, tools, tools::Purpose};
 use crate::{
     i18n::tr,
     nav::{Nav, Tab},
     store::{Message, Store, fits_group},
-    ui::{self, ButtonSize, Icon, Variant},
+    ui::{self, BandRows, ButtonSize, ClickRows, Icon, Variant},
 };
 
 #[derive(Clone, Copy)]
@@ -37,7 +40,7 @@ pub(super) struct Selection {
     known: Signal<HashMap<ContactId, ContactSummary>>,
     /// The contact open beside the list, which an additive gesture keeps.
     opened: Signal<Option<ContactId>>,
-    picking_group: Signal<bool>,
+    grouping: Signal<Option<Grouping>>,
 }
 
 impl Selection {
@@ -52,7 +55,7 @@ impl Selection {
             rows: signal(Vec::new()),
             known: signal(HashMap::new()),
             opened,
-            picking_group: signal(false),
+            grouping: signal(None),
         }
     }
 
@@ -86,7 +89,7 @@ impl Selection {
             self.anchor.replace(None);
             self.explicit.replace(false);
             self.ids.set(HashSet::new());
-            self.picking_group.set(false);
+            self.grouping.set(None);
             self.known.update(HashMap::clear);
             // The page stays, and its rows can be chosen again.
             self.rows.with_untracked(|rows| self.know(rows));
@@ -95,6 +98,11 @@ impl Selection {
 
     pub(super) fn contains(self, id: ContactId) -> bool {
         self.ids.with(|ids| ids.contains(&id))
+    }
+
+    fn matches(self, ids: &[ContactId]) -> bool {
+        self.ids
+            .with(|current| current.len() == ids.len() && ids.iter().all(|id| current.contains(id)))
     }
 
     fn count(self) -> usize {
@@ -143,7 +151,7 @@ impl Selection {
     }
 }
 
-impl ui::BandRows for Selection {
+impl BandRows for Selection {
     type Id = ContactId;
 
     fn id_at(self, index: usize) -> Option<ContactId> {
@@ -153,14 +161,6 @@ impl ui::BandRows for Selection {
 
     fn busy(self) -> bool {
         self.held()
-    }
-
-    fn checking(self) -> bool {
-        self.explicit.get()
-    }
-
-    fn active(self) -> bool {
-        self.active.get_untracked()
     }
 
     fn base(self, additive: bool) -> HashSet<ContactId> {
@@ -183,6 +183,16 @@ impl ui::BandRows for Selection {
                 self.active.set(true);
             }
         });
+    }
+}
+
+impl ClickRows for Selection {
+    fn checking(self) -> bool {
+        self.explicit.get()
+    }
+
+    fn active(self) -> bool {
+        self.active.get_untracked()
     }
 
     fn toggle(self, id: ContactId) {
@@ -222,6 +232,385 @@ impl ui::BandRows for Selection {
     }
 }
 
+/// The saved contacts of `rows`: the ones a star or a group applies to.
+fn saved_of(rows: &[ContactSummary]) -> Vec<ContactId> {
+    rows.iter()
+        .filter(|row| !row.collected)
+        .map(|row| row.id)
+        .collect()
+}
+
+/// Whether there are any `ids` and each is a favorite (tracked).
+fn all_favorite(store: Store, ids: &[ContactId]) -> bool {
+    !ids.is_empty() && ids.iter().all(|id| store.favorite(*id))
+}
+
+/// Whether nobody of `rows` has an address to write to or copy.
+fn unaddressed(rows: &[ContactSummary]) -> bool {
+    rows.iter().all(|row| row.emails.is_empty())
+}
+
+/// Whether `group` takes all of `rows` and would gain one.
+fn joinable(rows: &[ContactSummary], group: &ContactGroup) -> bool {
+    rows.iter().all(|row| fits_group(row, group))
+        && rows.iter().any(|row| !group.members.contains(&row.id))
+}
+
+/// Whether no group can take `rows` (tracked).
+fn no_group(book: Book, rows: &[ContactSummary]) -> bool {
+    !book
+        .groups
+        .with(|groups| groups.iter().any(|group| joinable(rows, group)))
+}
+
+/// The contacts a group is being picked for, and whether they are the
+/// selection, which joining ends.
+#[derive(Clone, PartialEq)]
+struct Grouping {
+    rows: Rc<[ContactSummary]>,
+    selected: bool,
+}
+
+/// A row menu can target a person outside the checked selection. Only
+/// a review of checked contacts follows changes to the selection.
+#[derive(Clone, PartialEq)]
+struct Addressing {
+    purpose: Purpose,
+    ids: Vec<ContactId>,
+    changed: bool,
+    selected: bool,
+}
+
+/// What acts on contacts, for the bar over the list, a row's menu and the
+/// keyboard.
+#[derive(Clone, Copy)]
+pub(super) struct Commands {
+    store: Store,
+    nav: Nav,
+    book: Book,
+    selection: Selection,
+    /// The contacts whose address is being asked for, and what for.
+    addressing: Signal<Option<Addressing>>,
+    outcome: Owner,
+}
+
+impl Commands {
+    pub(super) fn new(store: Store, nav: Nav, book: Book, selection: Selection) -> Self {
+        Self {
+            store,
+            nav,
+            book,
+            selection,
+            addressing: signal(None),
+            outcome: Owner::current(),
+        }
+    }
+
+    /// Runs one command on the selection at a time; a `task` that answers
+    /// `true` ends the selection.
+    fn run(
+        self,
+        failure: &'static str,
+        task: impl Future<Output = Result<bool, Message>> + 'static,
+    ) {
+        let Self {
+            store,
+            selection,
+            outcome,
+            ..
+        } = self;
+        if selection.busy.get_untracked() {
+            return;
+        }
+        selection.busy.set(true);
+        store.run_operation(async move {
+            let result = task.await;
+            if let Err(error) = &result {
+                store.report(failure, error.clone());
+            }
+            if outcome.is_live() {
+                batch(|| {
+                    selection.busy.set(false);
+                    if matches!(result, Ok(true)) {
+                        selection.clear();
+                    }
+                });
+            }
+        });
+    }
+
+    /// Writes to `rows` or copies their addresses.
+    fn reach(self, purpose: Purpose, rows: &[ContactSummary], selected: bool) {
+        let Self {
+            store,
+            nav,
+            selection,
+            outcome,
+            addressing,
+            ..
+        } = self;
+        if selection.held() || unaddressed(rows) {
+            return;
+        }
+        let people = rows.to_vec();
+        let ids = people.iter().map(|row| row.id).collect::<Vec<_>>();
+        self.run("book.addresses.failure", async move {
+            if selected && !selection.matches(&ids) {
+                return Err(Message::Label("book.addresses.removed"));
+            }
+            let recipients = tools::selected_addresses(store, people).await?;
+            if !outcome.is_live()
+                || (is_desktop() && nav.active() != Tab::Contacts)
+                || (selected && !selection.matches(&ids))
+                || (purpose == Purpose::Write && !store.has_sending_account())
+            {
+                return Ok(false);
+            }
+            let changed = match recipients {
+                tools::SelectedAddresses::Ready(people) if purpose == Purpose::Copy => {
+                    tools::copy_addresses(store, people);
+                    return Ok(false);
+                }
+                tools::SelectedAddresses::Ready(_) => false,
+                tools::SelectedAddresses::Review { changed } => changed,
+            };
+            addressing.set(Some(Addressing {
+                purpose,
+                ids,
+                changed,
+                selected,
+            }));
+            Ok(false)
+        });
+    }
+
+    /// Asks which group `rows` join.
+    fn join_group(self, rows: Rc<[ContactSummary]>, selected: bool) {
+        self.selection
+            .grouping
+            .set(Some(Grouping { rows, selected }));
+    }
+
+    /// Deletes the selection, once confirmed.
+    fn delete_selected(self) {
+        let Self {
+            store,
+            selection,
+            outcome,
+            book,
+            ..
+        } = self;
+        let ids = selection.ids.get_untracked();
+        if ids.is_empty() || selection.held() {
+            return;
+        }
+        let people = untracked(|| selection.chosen());
+        let consequence = if book.place.get_untracked() == Place::Duplicates {
+            "book.duplicates.delete_hint"
+        } else {
+            "book.batch.delete_hint"
+        };
+        let title = if ids.len() == 1 {
+            nsh_core::t!("book.batch.delete_title_one")
+        } else {
+            nsh_core::t!("book.batch.delete_title", count = ids.len())
+        };
+        self.run("book.batch.delete_failure", async move {
+            if people.len() != ids.len() {
+                return Err(Message::Label("book.batch.removal.changed"));
+            }
+            let expected = store.review_contact_removal(&people).await?;
+            if !outcome.is_live() || selection.ids.with_untracked(|current| *current != ids) {
+                return Ok(false);
+            }
+            if !ui::confirm_destructive(title, consequence, "book.batch.delete").await?
+                || !outcome.is_live()
+                || selection.ids.with_untracked(|current| *current != ids)
+            {
+                return Ok(false);
+            }
+            store.remove_contacts(people, expected).await?;
+            Ok(true)
+        });
+    }
+
+    /// Deletes one contact, asked about as its card asks.
+    pub(super) fn delete_one(self, id: ContactId) {
+        let store = self.store;
+        store.run_operation(async move {
+            match store.contact(id).await {
+                Ok(card) => {
+                    let fields = &card.fields;
+                    let name = if fields.name.is_empty() {
+                        fields.emails.first().map_or_else(
+                            || fields.organization.clone(),
+                            |email| email.address.clone(),
+                        )
+                    } else {
+                        fields.name.clone()
+                    };
+                    let action = if card.collected {
+                        "book.forget"
+                    } else {
+                        "book.delete"
+                    };
+                    confirm_delete(store, Rc::new(card), name, action);
+                }
+                Err(error) => store.report("book.delete", error),
+            }
+        });
+    }
+
+    /// A row's context menu: about every selected contact when the row is one
+    /// of them, else about its own.
+    pub(super) fn row_menu(self, row: Memo<Option<ContactSummary>>) -> impl IntoElement {
+        // The menu places its items only while open: what applies is known then.
+        dynamic(move || untracked(|| row.get().map(|row| self.items(row))))
+    }
+
+    fn items(self, row: ContactSummary) -> View {
+        let Self {
+            store,
+            book,
+            selection,
+            ..
+        } = self;
+        let id = row.id;
+        let selected = selection.active.get() && selection.contains(id);
+        let delete = if selected {
+            "book.batch.delete"
+        } else if row.collected {
+            "book.forget"
+        } else {
+            "book.delete"
+        };
+        let rows: Rc<[ContactSummary]> = if selected {
+            selection.chosen().into()
+        } else {
+            Rc::from([row])
+        };
+        let saved = saved_of(&rows);
+        let starred = all_favorite(store, &saved);
+        let none_saved = saved.is_empty();
+        let no_address = unaddressed(&rows);
+        let full = no_group(book, &rows);
+        let busy = move || selection.stale.get() || selection.busy.get();
+        let (write, copy) = (Rc::clone(&rows), Rc::clone(&rows));
+        view()
+            .child(
+                ui::menu_item(
+                    Some(Icon::Compose),
+                    tr(if selected {
+                        "book.batch.write"
+                    } else {
+                        "contacts.compose"
+                    }),
+                    move || self.reach(Purpose::Write, &write, selected),
+                )
+                .disabled(move || no_address || busy() || !store.has_sending_account()),
+            )
+            .child(
+                ui::menu_item(
+                    Some(if starred {
+                        Icon::StarFilled
+                    } else {
+                        Icon::Star
+                    }),
+                    tr(if starred {
+                        "book.unfavorite"
+                    } else {
+                        "book.favorite"
+                    }),
+                    move || store.set_favorites(&saved, !starred),
+                )
+                .disabled(move || none_saved || busy()),
+            )
+            .child(
+                ui::menu_item(
+                    Some(Icon::Folder),
+                    tr("book.batch.add_to_group"),
+                    move || self.join_group(Rc::clone(&rows), selected),
+                )
+                .disabled(move || full || busy()),
+            )
+            .child(
+                ui::menu_item(
+                    Some(Icon::Copy),
+                    tr(if selected {
+                        "book.batch.copy"
+                    } else {
+                        "contacts.person.copy"
+                    }),
+                    move || self.reach(Purpose::Copy, &copy, selected),
+                )
+                .disabled(move || no_address || busy()),
+            )
+            .child(ui::menu_separator())
+            .child(
+                ui::danger_menu_item(Some(Icon::Trash), tr(delete), move || {
+                    if selected {
+                        self.delete_selected();
+                    } else {
+                        self.delete_one(id);
+                    }
+                })
+                .disabled(busy),
+            )
+    }
+
+    /// The palette of the groups `rows` can join.
+    fn group_palette(self, rows: Rc<[ContactSummary]>, selected: bool) -> impl IntoElement {
+        let Self {
+            store,
+            book,
+            selection,
+            ..
+        } = self;
+        let accounts = store.accounts();
+        let members = saved_of(&rows);
+        ui::palette(
+            tr("book.batch.add_to_group"),
+            tr("contacts.tools.find_group"),
+            tr("book.batch.no_group"),
+            move || {
+                book.groups.with(|groups| {
+                    groups
+                        .iter()
+                        .filter(|group| joinable(&rows, group))
+                        .map(|group| ui::PaletteItem {
+                            id: group.id.get().to_string(),
+                            label: group.name.clone(),
+                            group: group
+                                .source
+                                .as_ref()
+                                .and_then(|source| {
+                                    accounts.iter().find(|row| row.id == source.account)
+                                })
+                                .map_or_else(tr("contacts.tools.local_groups"), |account| {
+                                    account.address.to_string()
+                                }),
+                            shortcut: None,
+                            checked: false,
+                        })
+                        .collect()
+                })
+            },
+            move |id| {
+                selection.grouping.set(None);
+                let Ok(id) = id.parse() else { return };
+                let members = members.clone();
+                self.run("contacts.tools.group_failure", async move {
+                    store
+                        .set_contact_group_members(ContactId::new(id), members, true)
+                        .await?;
+                    Ok::<bool, Message>(selected)
+                });
+            },
+            move || selection.grouping.set(None),
+        )
+    }
+}
+
 /// The header's button that turns the checkboxes on.
 pub(super) fn select_button(selection: Selection) -> impl IntoElement {
     when(
@@ -237,30 +626,23 @@ pub(super) fn select_button(selection: Selection) -> impl IntoElement {
 /// The bar over the list while contacts are selected: how many, choosing
 /// the page or every match, and what applies to all of them.
 pub(super) fn controls(
-    store: Store,
-    nav: Nav,
-    book: Book,
-    selection: Selection,
+    commands: Commands,
     total: impl Fn() -> u32 + Copy + 'static,
     every: impl Fn() -> ContactPageRequest + Copy + 'static,
 ) -> impl IntoElement {
-    let outcome = Owner::current();
+    let Commands {
+        store,
+        nav,
+        book,
+        selection,
+        addressing,
+        outcome,
+    } = commands;
     let chosen = computed(move || selection.chosen());
     let count = computed(move || selection.count());
-    let saved = computed(move || {
-        chosen.with(|rows| {
-            rows.iter()
-                .filter(|row| !row.collected)
-                .map(|row| row.id)
-                .collect::<Vec<_>>()
-        })
-    });
-    let all_favorite = computed(move || {
-        saved.with(|ids| !ids.is_empty() && ids.iter().all(|id| store.favorite(*id)))
-    });
-    let has_addresses =
-        computed(move || chosen.with(|rows| rows.iter().any(|row| !row.emails.is_empty())));
-    let addressing = signal(None::<(Purpose, Vec<ContactId>, bool)>);
+    let saved = computed(move || chosen.with(|rows| saved_of(rows)));
+    let starred = computed(move || saved.with(|ids| all_favorite(store, ids)));
+    let no_address = computed(move || chosen.with(|rows| unaddressed(rows)));
     let creating = signal(None::<Vec<ContactSummary>>);
     let new_group = move || {
         let people = chosen.get_untracked();
@@ -279,11 +661,9 @@ pub(super) fn controls(
             creating.set(None);
         }
         if addressing.with(|request| {
-            request.as_ref().is_some_and(|(_, ids, _)| {
-                selection.ids.with(|current| {
-                    current.len() != ids.len() || ids.iter().any(|id| !current.contains(id))
-                })
-            })
+            request
+                .as_ref()
+                .is_some_and(|review| review.selected && !selection.matches(&review.ids))
         }) {
             addressing.set(None);
         }
@@ -312,12 +692,6 @@ pub(super) fn controls(
                 .unwrap_or_default()
         })
     });
-    let joinable = move |group: &ContactGroup| {
-        chosen.with(|rows| {
-            rows.iter().all(|row| fits_group(row, group))
-                && rows.iter().any(|row| !group.members.contains(&row.id))
-        })
-    };
     let page_chosen = move || {
         let page = selection
             .rows
@@ -327,175 +701,90 @@ pub(super) fn controls(
                 .ids
                 .with(|ids| page.iter().all(|id| ids.contains(id)))
     };
-    let run =
-        move |failure: &'static str,
-              task: std::pin::Pin<Box<dyn Future<Output = Result<bool, Message>>>>| {
-            if selection.busy.get_untracked() {
-                return;
-            }
-            selection.busy.set(true);
-            store.run_operation(async move {
-                let result = task.await;
-                if let Err(error) = &result {
-                    store.report(failure, error.clone());
-                }
-                if outcome.is_live() {
-                    batch(|| {
-                        selection.busy.set(false);
-                        if matches!(result, Ok(true)) {
-                            selection.clear();
-                        }
-                    });
-                }
-            });
-        };
-    let delete = move || {
-        let ids = selection.ids.get_untracked();
-        if ids.is_empty() || selection.held() {
-            return;
-        }
-        let people = untracked(|| selection.chosen());
-        let consequence = if book.place.get_untracked() == Place::Duplicates {
-            "book.duplicates.delete_hint"
-        } else {
-            "book.batch.delete_hint"
-        };
-        let title = if ids.len() == 1 {
-            nsh_core::t!("book.batch.delete_title_one")
-        } else {
-            nsh_core::t!("book.batch.delete_title", count = ids.len())
-        };
-        run(
-            "book.batch.delete_failure",
-            Box::pin(async move {
-                if people.len() != ids.len() {
-                    return Err(Message::Label("book.batch.removal.changed"));
-                }
-                let expected = store.review_contact_removal(&people).await?;
-                if !outcome.is_live() || selection.ids.with_untracked(|current| *current != ids) {
-                    return Ok(false);
-                }
-                if !ui::confirm_destructive(title, consequence, "book.batch.delete").await?
-                    || !outcome.is_live()
-                    || selection.ids.with_untracked(|current| *current != ids)
-                {
-                    return Ok(false);
-                }
-                store.remove_contacts(people, expected).await?;
-                Ok(true)
-            }),
-        );
-    };
     let choose_every = move || {
         let request = every();
         let expected = untracked(total);
         let revision = untracked(|| store.contacts_revision());
-        run(
-            "contacts.load_failed",
-            Box::pin(async move {
-                let mut rows = Vec::new();
-                let mut seen = HashSet::new();
-                loop {
-                    let page = store
-                        .contact_page(ContactPageRequest {
-                            offset: u32::try_from(rows.len()).unwrap_or(u32::MAX),
-                            ..request.clone()
-                        })
-                        .await?;
-                    if page.total != expected
-                        || untracked(|| store.contacts_revision()) != revision
-                        || page.items.is_empty()
-                        || !page.items.iter().all(|row| seen.insert(row.id))
-                    {
-                        return Err(Message::Label("contacts.team.selection_changed"));
-                    }
-                    rows.extend(page.items);
-                    if u32::try_from(rows.len()).is_ok_and(|held| held >= page.total) {
-                        break;
-                    }
-                }
-                // Another search meanwhile asks about other contacts.
-                if outcome.is_live() && every() == request {
-                    selection.choose_all(rows);
-                }
-                Ok(false)
-            }),
-        );
-    };
-    let reach = move |purpose: Purpose| {
-        if selection.held() || !has_addresses.get_untracked() {
-            return;
-        }
-        let ids = selection.ids.get_untracked();
-        let people = chosen.get_untracked();
-        run(
-            "book.addresses.failure",
-            Box::pin(async move {
-                if ids.len() != people.len() {
-                    return Err(Message::Label("book.addresses.removed"));
-                }
-                let recipients = tools::selected_addresses(store, people).await?;
-                if !outcome.is_live()
-                    || (is_desktop() && nav.active() != Tab::Contacts)
-                    || selection.ids.with_untracked(|current| *current != ids)
-                    || (purpose == Purpose::Write && !store.has_sending_account())
+        commands.run("contacts.load_failed", async move {
+            let mut rows = Vec::new();
+            let mut seen = HashSet::new();
+            loop {
+                let page = store
+                    .contact_page(ContactPageRequest {
+                        offset: u32::try_from(rows.len()).unwrap_or(u32::MAX),
+                        ..request.clone()
+                    })
+                    .await?;
+                if page.total != expected
+                    || untracked(|| store.contacts_revision()) != revision
+                    || page.items.is_empty()
+                    || !page.items.iter().all(|row| seen.insert(row.id))
                 {
-                    return Ok(false);
+                    return Err(Message::Label("contacts.team.selection_changed"));
                 }
-                match recipients {
-                    tools::SelectedAddresses::Ready(people) if purpose == Purpose::Copy => {
-                        tools::copy_addresses(store, people);
-                    }
-                    tools::SelectedAddresses::Ready(_) => {
-                        addressing.set(Some((purpose, ids.into_iter().collect(), false)));
-                    }
-                    tools::SelectedAddresses::Review { changed } => {
-                        addressing.set(Some((purpose, ids.into_iter().collect(), changed)));
-                    }
+                rows.extend(page.items);
+                if u32::try_from(rows.len()).is_ok_and(|held| held >= page.total) {
+                    break;
                 }
-                Ok(false)
-            }),
-        );
+            }
+            // Another search meanwhile asks about other contacts.
+            if outcome.is_live() && every() == request {
+                selection.choose_all(rows);
+            }
+            Ok(false)
+        });
     };
 
     let hotkey = KeyOptions {
         when: When::NotEditing,
         ..KeyOptions::default()
     };
+    // Bound only while the contacts show: a bound key is taken from the tab
+    // in front even where its handler does nothing.
+    let shown = computed(move || !is_desktop() || nav.active() == Tab::Contacts);
     let can_act = move || {
-        (!is_desktop() || nav.active() == Tab::Contacts)
-            && !nav.modal_owns_keyboard()
+        !nav.modal_owns_keyboard()
             && !book.team_open.get_untracked()
-            && !book.editing()
-            && !selection.picking_group.get_untracked()
             && creating.with_untracked(Option::is_none)
+            && !book.editing()
+            && selection.grouping.with_untracked(Option::is_none)
             && addressing.with_untracked(Option::is_none)
             && !selection.busy.get_untracked()
     };
-    on_key_with("mod+a", hotkey, move |_| {
-        if can_act()
-            && !selection.stale.get_untracked()
-            && !selection.rows.with_untracked(Vec::is_empty)
-        {
-            batch(|| {
-                selection.ids.update(|ids| ids.extend(selection.page_ids()));
-                selection.active.set(true);
-            });
+    effect(move || {
+        if !shown.get() {
+            return;
         }
-    });
-    let bar = move || {
-        on_key_with("escape", hotkey, move |_| {
-            if can_act() {
-                selection.clear();
+        on_key_with("mod+a", hotkey, move |_| {
+            if can_act()
+                && !selection.stale.get_untracked()
+                && !selection.rows.with_untracked(Vec::is_empty)
+            {
+                batch(|| {
+                    selection.ids.update(|ids| ids.extend(selection.page_ids()));
+                    selection.active.set(true);
+                });
             }
         });
-        for key in ["delete", "backspace"] {
-            on_key_with(key, hotkey, move |_| {
-                if can_act() && count.get_untracked() > 0 {
-                    delete();
+    });
+    let bar = move || {
+        effect(move || {
+            if !shown.get() {
+                return;
+            }
+            on_key_with("escape", hotkey, move |_| {
+                if can_act() {
+                    selection.clear();
                 }
             });
-        }
+            for key in ["delete", "backspace"] {
+                on_key_with(key, hotkey, move |_| {
+                    if can_act() && count.get_untracked() > 0 {
+                        commands.delete_selected();
+                    }
+                });
+            }
+        });
         let summary = view()
             .flex_row()
             .flex_wrap()
@@ -569,9 +858,9 @@ pub(super) fn controls(
                 )
                 .child(
                     ui::menu_item(Some(Icon::Copy), tr("book.batch.copy"), move || {
-                        reach(Purpose::Copy);
+                        commands.reach(Purpose::Copy, &chosen.get_untracked(), true);
                     })
-                    .disabled(move || selection.stale.get() || !has_addresses.get()),
+                    .disabled(move || selection.stale.get() || no_address.get()),
                 )
                 .child(
                     ui::menu_item(
@@ -588,19 +877,16 @@ pub(super) fn controls(
                             }
                             let mut ids = chosen.iter().copied().collect::<Vec<_>>();
                             ids.sort_unstable();
-                            run(
-                                "contacts.tools.export_failure",
-                                Box::pin(async move {
-                                    tools::export_vcard(store, Some(ids), move || {
-                                        outcome.is_live()
-                                            && selection
-                                                .ids
-                                                .with_untracked(|current| *current == chosen)
-                                    })
-                                    .await?;
-                                    Ok(false)
-                                }),
-                            );
+                            commands.run("contacts.tools.export_failure", async move {
+                                tools::export_vcard(store, Some(ids), move || {
+                                    outcome.is_live()
+                                        && selection
+                                            .ids
+                                            .with_untracked(|current| *current == chosen)
+                                })
+                                .await?;
+                                Ok(false)
+                            });
                         },
                     )
                     .disabled(move || selection.stale.get()),
@@ -613,13 +899,10 @@ pub(super) fn controls(
                             else {
                                 return;
                             };
-                            run(
-                                "contacts.tools.group_failure",
-                                Box::pin(async move {
-                                    store.set_contact_group_members(id, members, false).await?;
-                                    Ok(true)
-                                }),
-                            );
+                            commands.run("contacts.tools.group_failure", async move {
+                                store.set_contact_group_members(id, members, false).await?;
+                                Ok::<bool, Message>(true)
+                            });
                         })
                     },
                 ));
@@ -634,13 +917,15 @@ pub(super) fn controls(
                         ui::header_button(Icon::Compose, "book.batch.write", || false)
                             .disabled(move || {
                                 selection.stale.get()
-                                    || !has_addresses.get()
+                                    || no_address.get()
                                     || !store.has_sending_account()
                             })
-                            .on_press(move || reach(Purpose::Write)),
+                            .on_press(move || {
+                                commands.reach(Purpose::Write, &chosen.get_untracked(), true);
+                            }),
                     )
                     .child(dynamic(move || {
-                        let (glyph, label) = if all_favorite.get() {
+                        let (glyph, label) = if starred.get() {
                             (Icon::StarFilled, "book.batch.unfavorite")
                         } else {
                             (Icon::Star, "book.batch.favorite")
@@ -650,28 +935,20 @@ pub(super) fn controls(
                             .on_press(move || {
                                 store.set_favorites(
                                     &saved.get_untracked(),
-                                    !all_favorite.get_untracked(),
+                                    !starred.get_untracked(),
                                 );
                             })
                     }))
                     .child(
                         ui::header_button(Icon::Folder, "book.batch.add_to_group", || false)
-                            .disabled(move || selection.stale.get())
+                            .disabled(move || chosen.with(|rows| no_group(book, rows)))
                             .on_press(move || {
-                                if book
-                                    .groups
-                                    .with_untracked(|groups| groups.iter().any(joinable))
-                                {
-                                    selection.picking_group.set(true);
-                                } else {
-                                    new_group();
-                                }
+                                commands.join_group(chosen.get_untracked().into(), true);
                             }),
                     )
                     .child(
                         ui::header_button(Icon::Trash, "book.batch.delete", || false)
-                            .disabled(move || selection.stale.get())
-                            .on_press(delete),
+                            .on_press(move || commands.delete_selected()),
                     )
                     .child(more)
             },
@@ -705,6 +982,7 @@ pub(super) fn controls(
                 move || {
                     !nav.modal_owns_keyboard()
                         && creating.with(Option::is_none)
+                        && addressing.with(Option::is_none)
                         && !book.team_open.get()
                         && !book.editing()
                         && nav.standalone_page().is_none()
@@ -743,59 +1021,25 @@ pub(super) fn controls(
             })
         }))
         .child(dynamic(move || {
-            addressing.get().map(|(purpose, ids, changed)| {
-                untracked(|| {
-                    tools::choose_addresses(store, nav, purpose, ids, changed, move || {
-                        addressing.set(None)
-                    })
-                    .into_element()
-                })
-            })
-        }))
-        .child(when(selection.picking_group, move || {
-            let accounts = store.accounts();
-            ui::palette(
-                tr("book.batch.add_to_group"),
-                tr("contacts.tools.find_group"),
-                tr("book.batch.no_group"),
-                move || {
-                    book.groups.with(|groups| {
-                        groups
-                            .iter()
-                            .filter(|group| joinable(group))
-                            .map(|group| ui::PaletteItem {
-                                id: group.id.get().to_string(),
-                                label: group.name.clone(),
-                                group: group
-                                    .source
-                                    .as_ref()
-                                    .and_then(|source| {
-                                        accounts.iter().find(|row| row.id == source.account)
-                                    })
-                                    .map_or_else(tr("contacts.tools.local_groups"), |account| {
-                                        account.address.to_string()
-                                    }),
-                                shortcut: None,
-                                checked: false,
-                            })
-                            .collect()
+            addressing.get().map(
+                |Addressing {
+                     purpose,
+                     ids,
+                     changed,
+                     ..
+                 }| {
+                    untracked(|| {
+                        tools::choose_addresses(store, nav, purpose, ids, changed, move || {
+                            addressing.set(None)
+                        })
+                        .into_element()
                     })
                 },
-                move |id| {
-                    selection.picking_group.set(false);
-                    let Ok(id) = id.parse() else { return };
-                    let members = saved.get_untracked();
-                    run(
-                        "contacts.tools.group_failure",
-                        Box::pin(async move {
-                            store
-                                .set_contact_group_members(ContactId::new(id), members, true)
-                                .await?;
-                            Ok(true)
-                        }),
-                    );
-                },
-                move || selection.picking_group.set(false),
             )
+        }))
+        .child(dynamic(move || {
+            selection.grouping.get().map(|Grouping { rows, selected }| {
+                untracked(|| commands.group_palette(rows, selected).into_element())
+            })
         }))
 }

@@ -208,6 +208,15 @@ impl Store {
         })
     }
 
+    /// Whether FluxMail's service can keep the account's sign-in for the
+    /// person's other devices (tracked).
+    pub(crate) fn can_share_sign_in(self, id: AccountId) -> bool {
+        matches!(
+            self.oauth_provider(id),
+            Some(OAuthProvider::Google | OAuthProvider::Microsoft)
+        )
+    }
+
     pub(crate) fn uses_oauth(self, id: AccountId) -> bool {
         self.oauth_provider(id).is_some()
     }
@@ -594,7 +603,9 @@ impl Store {
         {
             // The person removed the account from the list meanwhile.
             Err(Message::NotFound) => Ok(SetupEnd::Cancelled),
-            result => result,
+            // The account stays: a refused certificate is looked up by its
+            // route.
+            result => result.map_err(|message| message.of_account(id)),
         }
     }
 
@@ -754,6 +765,7 @@ async fn configure<F: Future<Output = bool>>(
         )
         .await?;
     }
+    let secret = secret.map(|secret| entered_secret(&settings, secret));
     let servers = settings.clone();
     backend
         .send(Command::ConfigureAccount {
@@ -763,7 +775,8 @@ async fn configure<F: Future<Output = bool>>(
         })
         .await
         .map_err(|failure| {
-            // The account is taken back, so there is none to sync again.
+            // A new account is taken back, so none is named here; `resume`
+            // names one that stays.
             describe(&failure).refused(&auth).at(&servers, None)
         })
 }
@@ -913,6 +926,25 @@ fn same_provider(expected: &OAuthProvider, actual: &OAuthProvider) -> bool {
     }
 }
 
+/// The password as the servers of `settings` take it. Google shows an app
+/// password in groups set apart by spaces, some of them no-break ones, that
+/// are not part of it; its mail servers take no other kind of password.
+pub(super) fn entered_secret(settings: &ServerSettings, secret: String) -> String {
+    let host = match settings {
+        ServerSettings::Imap(imap) => &imap.incoming.host,
+        ServerSettings::Pop3(pop3) => &pop3.incoming.host,
+        _ => return secret,
+    };
+    let google = ["imap.gmail.com", "pop.gmail.com"]
+        .iter()
+        .any(|known| host.eq_ignore_ascii_case(known));
+    if google && secret.contains(char::is_whitespace) {
+        secret.split_whitespace().collect()
+    } else {
+        secret
+    }
+}
+
 fn google_failure(failure: &Failure) -> Message {
     match failure.kind {
         FailureKind::RateLimited | FailureKind::WrongAddress => describe(failure),
@@ -943,6 +975,23 @@ mod tests {
         let address = EmailAddress::parse("ann@workspace.example").unwrap();
         assert!(!AddMethod::Automatic.uses_gmail(&address));
         assert!(AddMethod::Gmail.uses_gmail(&address));
+    }
+
+    #[test]
+    fn only_an_app_password_for_gmail_loses_its_spaces() {
+        let address = EmailAddress::parse("ann@gmail.com").unwrap();
+        let gmail = GmailSettings::with_app_password(&address);
+        let shown = "abcd efgh\u{a0}ijkl mnop ";
+        assert_eq!(entered_secret(&gmail, shown.to_owned()), "abcdefghijklmnop");
+
+        let ServerSettings::Imap(mut other) = gmail else {
+            panic!("an app password signs in over IMAP");
+        };
+        other.incoming.host = "imap.example.org".to_owned();
+        assert_eq!(
+            entered_secret(&ServerSettings::Imap(other), shown.to_owned()),
+            shown
+        );
     }
 
     struct SignIn {

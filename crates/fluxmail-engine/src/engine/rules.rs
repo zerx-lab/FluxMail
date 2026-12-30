@@ -98,6 +98,11 @@ impl Engine {
         }
     }
 
+    /// Whether this device runs the account's rules.
+    pub(super) fn runs_rules_here(&self, account: AccountId) -> Result<bool, Error> {
+        Ok(self.rule_host(account, host)? == Host::Local)
+    }
+
     /// Replaces the account's rules; nothing changes when the host refuses
     /// any of them.
     pub(super) fn set_rules(&self, account: AccountId, rules: Vec<Rule>) -> Result<(), Error> {
@@ -473,6 +478,41 @@ fn server_name(remote: &str) -> String {
 /// that is not valid modified UTF-7 is already UTF-8.
 fn sieve_name(remote: &str) -> String {
     modified_utf7(remote).unwrap_or_else(|| remote.to_owned())
+}
+
+/// `name` in modified UTF-7, when that differs from it: what IMAP calls the
+/// folder, and what a Sieve takes that reads names that way (Cyrus without
+/// `sieve_utf8fileinto`).
+fn utf7_name(name: &str) -> Option<String> {
+    let direct = |ch: char| matches!(ch, ' '..='~');
+    if name.chars().all(|ch| direct(ch) && ch != '&') {
+        return None;
+    }
+    let mut encoded = String::new();
+    let mut shifted = Vec::new();
+    // The `None` at the end closes a shift the name ends in.
+    for ch in name.chars().map(Some).chain([None]) {
+        if let Some(ch) = ch
+            && !direct(ch)
+        {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                shifted.extend_from_slice(&unit.to_be_bytes());
+            }
+            continue;
+        }
+        if !shifted.is_empty() {
+            encoded.push('&');
+            encoded.push_str(&STANDARD_NO_PAD.encode(&shifted).replace('/', ","));
+            encoded.push('-');
+            shifted.clear();
+        }
+        match ch {
+            Some('&') => encoded.push_str("&-"),
+            Some(ch) => encoded.push(ch),
+            None => {}
+        }
+    }
+    Some(encoded)
 }
 
 /// Decodes IMAP's modified UTF-7 (RFC 3501 section 5.1.3): `&` shifts to

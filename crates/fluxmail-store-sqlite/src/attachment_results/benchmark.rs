@@ -10,7 +10,7 @@ use fluxmail_proto::{
 };
 use rusqlite::Connection;
 
-use super::page_statement;
+use super::{Statements, page_statement};
 use crate::db::{column, query};
 use crate::{SchemaMode, SqliteStorage, Worker, migrate};
 
@@ -112,7 +112,9 @@ fn check(page: &AttachmentResults, rows: u32, filter: &AttachmentFilter, offset:
 }
 
 fn plan(store: &SqliteStorage, filter: &AttachmentFilter, offset: u32) -> String {
-    let (sql, values) = page_statement(filter, offset, PAGE, None).unwrap();
+    let Statements {
+        page: sql, values, ..
+    } = page_statement(filter, offset, PAGE, None).unwrap();
     store
         .worker
         .run(move |db| {

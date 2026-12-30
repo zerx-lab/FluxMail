@@ -319,7 +319,14 @@ pub(super) fn tools(
                     }
                     None => dialog(
                         tr("contacts.tools.rename_title"),
-                        ui::dialog_body().child(ui::note(|| Message::NotFound.text())),
+                        view()
+                            .child(ui::dialog_body().child(ui::note(|| Message::NotFound.text())))
+                            .child(ui::dialog_footer(
+                                view().flex_1().flex_row().justify_end().child(
+                                    ui::button(Variant::Outline, tr("common.close"))
+                                        .on_press(close),
+                                ),
+                            )),
                         close,
                         false,
                     )
@@ -404,7 +411,7 @@ fn dialog(
         view()
             .when(placement == ModalPlacement::Fill, |view| view.flex_1())
             .min_h(px(0.0))
-            .child(ui::dialog_header(title, on_close))
+            .child(ui::dialog_title(title, on_close))
             .child(content),
     )
 }

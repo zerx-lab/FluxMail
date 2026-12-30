@@ -113,7 +113,8 @@ fn open_dialog(app: &mut Headless) {
     app.press(ACCOUNTS_ROW).unwrap();
     app.wait_for(CARD_DAV_ROW).unwrap();
     app.press(CARD_DAV_ROW).unwrap();
-    app.wait_for(&format!("Current server: {URL}")).unwrap();
+    app.wait_for("Current server").unwrap();
+    app.wait_for(&format!("text:{URL} >> nth=0")).unwrap();
 }
 
 #[test]
@@ -202,7 +203,8 @@ fn saving_card_dav_keeps_the_url_even_when_sync_fails() {
     // The unconfigured account says so before the dialog opens.
     app.press(CARD_DAV_ROW).unwrap();
     app.wait_for(SERVER_URL).unwrap();
-    app.wait_for("Current server: Not configured").unwrap();
+    app.wait_for("Current server").unwrap();
+    app.wait_for("text:Not configured >> nth=0").unwrap();
     app.type_text(SERVER_URL, URL).unwrap();
     app.type_text("label:Username", "ada@example.com").unwrap();
     app.press(SAVE).unwrap();

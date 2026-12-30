@@ -469,7 +469,13 @@ fn trust_of(
         at,
         address,
     };
-    let links = validation.chain(cert, &mut |cert| issuers_of(cert, keys, cache, now));
+    let mut allowance = Allowance {
+        left: ISSUER_FETCHES,
+        until: cache.clock.now().saturating_add(ISSUER_SECONDS),
+    };
+    let links = validation.chain(cert, &mut |cert| {
+        issuers_of(cert, keys, cache, now, &mut allowance)
+    });
     Ok(links.map_or_else(Trust::Nobody, Trust::Authority))
 }
 
@@ -580,13 +586,45 @@ const ISSUER_URLS: usize = 3;
 /// How many certificates an answer is read for.
 const ISSUERS_PER_ANSWER: usize = 8;
 
+/// How often one search for a chain asks the network for an issuer, and for
+/// how many seconds it goes on asking: the certificates come from strangers,
+/// who may name any number of places.
+const ISSUER_FETCHES: usize = 8;
+const ISSUER_SECONDS: i64 = 30;
+
+/// What one search for a chain may still ask of the network.
+struct Allowance {
+    left: usize,
+    until: i64,
+}
+
+impl Allowance {
+    /// Takes one request, when there is one left and time for it.
+    fn take(&mut self, now: i64) -> bool {
+        match self.left.checked_sub(1) {
+            Some(left) if now < self.until => {
+                self.left = left;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The certificates a certificate says its issuer's is at (authority
 /// information access), asked of the host's fetcher and kept for a day.
-fn issuers_of(cert: &Cert, keys: &dyn KeyLookup, cache: &Cache, now: i64) -> Vec<Cert> {
+fn issuers_of(
+    cert: &Cert,
+    keys: &dyn KeyLookup,
+    cache: &Cache,
+    now: i64,
+    allowance: &mut Allowance,
+) -> Vec<Cert> {
     let mut found = Vec::new();
     for url in chain::issuer_urls(cert).into_iter().take(ISSUER_URLS) {
         let bytes = match cache.document(&url, now) {
             Some(bytes) => bytes,
+            None if !allowance.take(cache.clock.now()) => continue,
             None => match keys.fetch(Fetch::Issuer { url: &url }) {
                 Ok(bytes) => {
                     cache.remember_issuer(&url, bytes.clone(), now);

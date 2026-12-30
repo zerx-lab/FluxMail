@@ -70,7 +70,8 @@ pub(crate) struct CertificateCheck {
     pub(crate) servers: Vec<Server>,
     /// The SHA-256 of the certificate a connection refused.
     pub(crate) refused: Option<String>,
-    /// The account to sync again once the certificate is trusted.
+    /// The account whose connection it was: the certificate is fetched by
+    /// its route, and it syncs again once the certificate is trusted.
     pub(crate) account: Option<AccountId>,
 }
 
@@ -90,8 +91,8 @@ impl CertificateCheck {
 
 impl Message {
     /// The message for a failure of an account with `settings`: a refused
-    /// certificate is one of their servers'. `account` syncs again once it
-    /// is trusted.
+    /// certificate is one of their servers'. `account` is the account, where
+    /// it stays.
     pub(super) fn at(self, settings: &ServerSettings, account: Option<AccountId>) -> Self {
         match self {
             Self::Certificate(mut check) => {
@@ -101,6 +102,15 @@ impl Message {
             }
             message => message,
         }
+    }
+
+    /// Names the account a refused certificate was met for, leaving the
+    /// servers as they are.
+    pub(super) fn of_account(mut self, id: AccountId) -> Self {
+        if let Self::Certificate(check) = &mut self {
+            check.account = Some(id);
+        }
+        self
     }
 }
 
@@ -226,15 +236,58 @@ impl Store {
         self.certificate_check.set(None);
     }
 
+    /// The account to reach `server` for where nothing names one: an account
+    /// that uses that host and port, one with a proxy of its own before the
+    /// others.
+    pub(crate) fn account_using(self, server: &Server) -> Option<AccountId> {
+        let uses = |settings: &ServerSettings| {
+            Server::of(settings).iter().any(|used| {
+                used.endpoint.port == server.endpoint.port
+                    && used
+                        .endpoint
+                        .host
+                        .eq_ignore_ascii_case(&server.endpoint.host)
+            })
+        };
+        self.network.with_untracked(|network| {
+            let routed = |id: AccountId| {
+                network
+                    .as_ref()
+                    .is_some_and(|network| network.accounts.iter().any(|own| own.account == id))
+            };
+            self.accounts.with_untracked(|accounts| {
+                accounts
+                    .iter()
+                    .filter(|account| account.settings.as_ref().is_some_and(uses))
+                    .map(|account| account.id)
+                    .max_by_key(|id| routed(*id))
+            })
+        })
+    }
+
+    /// Whether the account has its servers, so that there is mail to sync.
+    pub(crate) fn is_set_up(self, id: AccountId) -> bool {
+        self.accounts.with_untracked(|accounts| {
+            accounts
+                .iter()
+                .any(|account| account.id == id && account.settings.is_some())
+        })
+    }
+
     /// The certificates `server` presents, its own first, without trusting
-    /// them.
+    /// them; reached by the route of `account`, or the app's without one.
     pub(crate) async fn server_certificates(
         self,
         server: Server,
+        account: Option<AccountId>,
     ) -> Result<Vec<CertificateInfo>, Message> {
         let Server { protocol, endpoint } = server;
         match self
-            .request(Query::ServerCertificate { protocol, endpoint })
+            .request(Query::ServerCertificate {
+                protocol,
+                endpoint,
+                account,
+            })
             .await?
         {
             Response::ServerCertificate(chain) => Ok(chain),

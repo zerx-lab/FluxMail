@@ -15,17 +15,17 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AclEntry, AclRights, EmailAddress, Event, Identity, IdentityFields, JmapAccount,
-    KeywordColor, KeywordHue, MailboxId, MessageBody, MessageId, MessageSummary, PartId, Quota,
-    QuotaLimit, QuotaRoot, SearchCriteria, SearchSnippet, ServerSettings, SharingPrincipal,
-    Vacation,
+    AccountId, AclEntry, AclRights, Correspondent, EmailAddress, Event, Identity, IdentityFields,
+    JmapAccount, KeywordColor, KeywordHue, MailboxId, MessageBody, MessageFlags, MessageId,
+    MessageSummary, PartId, Quota, QuotaLimit, QuotaRoot, SearchCriteria, SearchSnippet,
+    ServerSettings, SharingPrincipal, Vacation,
 };
 
 use crate::idle::IdleStop;
 use crate::shared::{Abandon, Ctx, Locked, Shared};
 use crate::{
-    AddressBookSession, AttachmentListing, Error, MessageLocation, MessageText, RemoteError,
-    RemoteErrorKind, ServerRule, Storage, ThreadLinks, cut, parse,
+    AddressBookSession, AttachmentListing, Error, MessageLocation, MessageRef, MessageText,
+    RemoteError, RemoteErrorKind, ServerRule, Storage, StoredMailbox, ThreadLinks, cut, parse,
 };
 
 pub(crate) mod credentials;
@@ -110,6 +110,31 @@ pub(crate) enum Request {
     /// Up to `count` messages older than the oldest stored one of the
     /// mailbox, stored and announced.
     Older { mailbox: MailboxId, count: u32 },
+    /// Looks through up to `count` messages of the mailbox that are older
+    /// than what is stored, and keeps what files they hold without storing
+    /// them; answered with [`Reply::Archived`].
+    Archive { mailbox: MailboxId, count: u32 },
+    /// Stores the message of the mailbox that a [`Request::Archive`] found as
+    /// `remote`; answered with [`Reply::Found`], empty when it is gone.
+    OpenArchived { mailbox: MailboxId, remote: String },
+    /// A page of the messages of the mailbox that match `criteria` on the
+    /// server, stored here or not; answered with [`Reply::Listed`]. `page` is
+    /// the token of the page, `None` for the first. This request and the two
+    /// that read what it names store nothing.
+    List {
+        mailbox: MailboxId,
+        criteria: SearchCriteria,
+        page: Option<String>,
+    },
+    /// What the server says of messages a [`Request::List`] named; answered
+    /// with [`Reply::Heads`].
+    Heads {
+        mailbox: MailboxId,
+        ids: Vec<String>,
+    },
+    /// The bytes of a message a [`Request::List`] named; answered with
+    /// [`Reply::Raw`].
+    Raw { mailbox: MailboxId, id: String },
     /// The newest `limit` messages of each of `mailboxes` (all of one
     /// account) that match `criteria` on the server. Those not stored yet
     /// are stored and announced; every hit comes back as stored.
@@ -209,9 +234,50 @@ pub(crate) enum Structures {
     Dropped,
 }
 
+/// What became of a [`Request::Archive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Archived {
+    /// There is more to look through.
+    Advanced,
+    /// The mailbox was looked through to its oldest message.
+    Complete,
+    /// The mailbox has to be synced first.
+    Waiting,
+    /// The account holds as many as [`ARCHIVE_LIMIT`](crate::ARCHIVE_LIMIT)
+    /// allows.
+    Full,
+}
+
+/// A message as its server describes it, read without storing it.
+#[derive(Debug)]
+pub(crate) struct RemoteHead {
+    pub(crate) date: i64,
+    pub(crate) from: Option<Correspondent>,
+    pub(crate) flags: MessageFlags,
+    /// `None` when only its text tells.
+    pub(crate) has_attachments: Option<bool>,
+}
+
+/// What became of one message of a [`Request::Heads`].
+#[derive(Debug)]
+pub(crate) enum Head {
+    Found(RemoteHead),
+    /// Its folder holds it no more.
+    Gone,
+    /// It is there, and the server does not describe it.
+    Unreadable,
+}
+
 /// The answer to a [`Request`].
 #[derive(Debug)]
 pub(crate) enum Reply {
+    Archived(Archived),
+    /// Names of messages, and the token of the next page.
+    Listed(Vec<String>, Option<String>),
+    /// One for each message asked for, in order.
+    Heads(Vec<Head>),
+    /// `None` when the message is gone.
+    Raw(Option<Vec<u8>>),
     Body(Box<MessageBody>),
     Source(Vec<u8>),
     Part(Vec<u8>),
@@ -277,6 +343,39 @@ impl Reply {
     pub(crate) fn done(self) -> Result<(), Error> {
         match self {
             Self::Done => Ok(()),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// What this answers a [`Request::Archive`] with.
+    pub(crate) fn archived(self) -> Result<Archived, Error> {
+        match self {
+            Self::Archived(outcome) => Ok(outcome),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The names this answers a [`Request::List`] with, and the token of the
+    /// next page.
+    pub(crate) fn listed(self) -> Result<(Vec<String>, Option<String>), Error> {
+        match self {
+            Self::Listed(ids, next) => Ok((ids, next)),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// What this answers a [`Request::Heads`] with.
+    pub(crate) fn heads(self) -> Result<Vec<Head>, Error> {
+        match self {
+            Self::Heads(heads) => Ok(heads),
+            other => Err(other.mismatch()),
+        }
+    }
+
+    /// The bytes this answers a [`Request::Raw`] with.
+    pub(crate) fn raw(self) -> Result<Option<Vec<u8>>, Error> {
+        match self {
+            Self::Raw(raw) => Ok(raw),
             other => Err(other.mismatch()),
         }
     }
@@ -478,17 +577,31 @@ impl Request {
 }
 
 impl Job {
-    /// Skip abandoned file reads and expired one-off searches. Other
-    /// requests can still populate the cache after the caller has left.
+    /// Skip abandoned file reads, uncached requests and expired one-off
+    /// searches. Other requests can populate the cache after callers leave.
     pub(crate) fn is_abandoned(&self) -> bool {
         if let Some(approval) = self.request.search_approval() {
             return approval.expired.is_abandoned();
         }
         matches!(
             self.request,
-            Request::Part { .. } | Request::PartRange { .. }
+            Request::Part { .. }
+                | Request::PartRange { .. }
+                | Request::List { .. }
+                | Request::Heads { .. }
+                | Request::Raw { .. }
         ) && self.abandon.is_abandoned()
     }
+}
+
+/// See [`Driver::unsynced`].
+pub(crate) struct Unsynced {
+    /// The listing of the folders is among it.
+    pub listing: bool,
+    pub mailboxes: Vec<MailboxId>,
+    /// Whether the last round failed at any of this, rather than leave it
+    /// untried.
+    pub tried: bool,
 }
 
 /// Something that answers [`Request`]s over a live connection.
@@ -561,6 +674,12 @@ pub(crate) trait Driver: Serve + Send {
     /// the round completed all the same: everything else is in step, so the
     /// worker goes on as after any success and only shows the refusal.
     fn take_refusal(&mut self) -> Option<RemoteError> {
+        None
+    }
+
+    /// What the rounds could not sync because the server failed at it or put
+    /// it off; the worker tries that again before the next regular round.
+    fn unsynced(&self) -> Option<Unsynced> {
         None
     }
 
@@ -667,6 +786,7 @@ pub(crate) fn verify(
     settings: &ServerSettings,
     secret: Option<&str>,
 ) -> Result<(), Error> {
+    let _scope = shared.network.enter(account);
     match settings {
         ServerSettings::Imap(imap) => imap::verify(shared, account, imap, secret),
         ServerSettings::Pop3(pop3) => pop3::verify(shared, account, pop3, secret),
@@ -721,6 +841,38 @@ pub(crate) fn parent_by_id(settings: &ServerSettings) -> bool {
 /// first, since the server may refuse an address the person cannot send as.
 pub(crate) fn identities_on_server(settings: &ServerSettings) -> bool {
     matches!(settings, ServerSettings::Jmap(_))
+}
+
+/// The part of `criteria` a [`Request::List`] leaves to `settings`' server.
+/// The caller compares the rest with what the server says of each message.
+pub(crate) fn listing_criteria(
+    settings: &ServerSettings,
+    mut criteria: SearchCriteria,
+) -> SearchCriteria {
+    match settings {
+        // The session would read the structure of every message for it.
+        ServerSettings::Imap(_) => criteria.has_attachments = None,
+        // Graph searches for text apart from every filter, and gives up
+        // after a number of hits.
+        ServerSettings::Graph(_) => criteria.from = None,
+        ServerSettings::Pop3(_) | ServerSettings::Jmap(_) | ServerSettings::Gmail(_) => {}
+    }
+    criteria
+}
+
+/// Whether `settings`' server tells nothing of a message short of handing it
+/// out (POP3): the account stores what it reads, so a [`Request::Search`]
+/// brings what matches, and there is no [`Request::List`].
+pub(crate) fn stores_what_it_lists(settings: &ServerSettings) -> bool {
+    matches!(settings, ServerSettings::Pop3(_))
+}
+
+/// The name a [`Request::List`] gives the stored `message` of `mailbox`.
+pub(crate) fn listed_id(mailbox: &StoredMailbox, message: &MessageRef) -> Option<String> {
+    message
+        .remote_id
+        .clone()
+        .or_else(|| Some(imap::listed_id(mailbox.uid_validity?, message.uid)))
 }
 
 /// Whether the account's folders are labels on its messages (Gmail): a
@@ -836,6 +988,11 @@ pub(crate) fn stored_reply(
         }
         Request::Structures { .. }
         | Request::Older { .. }
+        | Request::Archive { .. }
+        | Request::OpenArchived { .. }
+        | Request::List { .. }
+        | Request::Heads { .. }
+        | Request::Raw { .. }
         | Request::Search { .. }
         | Request::Quota
         | Request::QuotaRoots

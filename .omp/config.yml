@@ -1,2 +1,5 @@
+workspace:
+  additionalDirectories:
+    - ../FluxMailCloud
 tools:
   approvalMode: yolo

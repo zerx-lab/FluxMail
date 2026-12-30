@@ -56,7 +56,8 @@ fn http_date(text: &str) -> Option<i64> {
         .iter()
         .position(|name| name.eq_ignore_ascii_case(month))?;
     let month = i64::try_from(month).ok()?.checked_add(1)?;
-    let number: i64 = year.parse().ok()?;
+    // Four digits are all a year has: more would overflow the seconds.
+    let number: i64 = year.parse().ok().filter(|y| (0..=9999).contains(y))?;
     let year = match year.len() {
         // RFC 850's two digits: the century that puts the date closest to now.
         1..=2 if number < 70 => number.checked_add(2000)?,
@@ -166,6 +167,7 @@ mod tests {
             "Sun, 06 Nov 1994 08:60:37 GMT",
             "Sun, 06 Nov 1994 08:49 GMT",
             "Sun, 06 Nov 1994 08:49:37 PST",
+            "Sun, 06 Nov 9000000000000000000 08:49:37 GMT",
             "06 Nov 1994 08:49:37 GMT",
         ] {
             assert_eq!(parse_retry_after(text, Some(SENT)), None, "{text:?}");

@@ -1,5 +1,7 @@
 //! Action fields and provider-specific destinations.
 
+use std::rc::Rc;
+
 use fluxmail_proto::{
     EmailAddress, Mailbox, MailboxId, MailboxRole, MatchKind, RuleAction, TextMatch,
 };
@@ -241,6 +243,7 @@ pub(super) fn row(
     line: Line,
     scope: EditorScope,
     host: RuleSupport,
+    submit: Rc<dyn Fn()>,
     remove: impl Fn() + 'static,
 ) -> impl IntoElement {
     let initial = line.kind.get_untracked();
@@ -260,26 +263,29 @@ pub(super) fn row(
         .child(dynamic(move || {
             let body = view().gap_2();
             let kind = line.kind.get();
+            let field = |label: &'static str, value: Signal<String>| {
+                let submit = Rc::clone(&submit);
+                ui::text_field(label, value).on_submit(move || submit())
+            };
             match kind {
                 Kind::Move | Kind::Copy => {
                     body.child(folder_picker(line.folder, scope, host, kind))
                 }
                 Kind::Forward | Kind::ForwardAttachment | Kind::Redirect => {
-                    body.child(ui::text_field("rules.address", line.primary).email())
+                    body.child(field("rules.address", line.primary).inline().email())
                 }
-                Kind::Reject | Kind::Ereject => {
-                    body.child(ui::text_field("rules.reason", line.primary))
-                }
+                // Sentences the recipient reads take the whole width.
+                Kind::Reject | Kind::Ereject => body.child(field("rules.reason", line.primary)),
                 Kind::Keyword => {
-                    body.child(ui::text_field("rules.keyword_name", line.primary).code())
+                    body.child(field("rules.keyword_name", line.primary).inline().code())
                 }
                 Kind::Read | Kind::Flag | Kind::Delete | Kind::Discard => body,
                 Kind::Notify => body
-                    .child(ui::text_field("rules.address", line.primary).email())
-                    .child(ui::text_field("rules.notify_message", line.secondary).optional()),
+                    .child(field("rules.address", line.primary).inline().email())
+                    .child(field("rules.notify_message", line.secondary).optional()),
                 Kind::AddHeader => body
-                    .child(ui::text_field("rules.header_name", line.primary).code())
-                    .child(ui::text_field("rules.value", line.secondary).code())
+                    .child(field("rules.header_name", line.primary).inline().code())
+                    .child(field("rules.value", line.secondary).inline().code())
                     .child(ui::switch_row(
                         "rules.header_last",
                         None,
@@ -287,32 +293,41 @@ pub(super) fn row(
                         move |next| line.flag.set(next),
                     )),
                 Kind::DeleteHeader => body
-                    .child(ui::text_field("rules.header_name", line.primary).code())
+                    .child(field("rules.header_name", line.primary).inline().code())
                     .child(ui::switch_row(
                         "rules.only_matching",
                         None,
                         move || line.flag.get(),
                         move |next| line.flag.set(next),
                     ))
-                    .child(when(line.flag, move || {
-                        view()
-                            .gap_2()
-                            .child(match_picker(
-                                line.how,
-                                [
-                                    MatchKind::Contains,
-                                    MatchKind::Is,
-                                    MatchKind::Matches,
-                                    MatchKind::Regex,
-                                ],
-                            ))
-                            .child(ui::text_field("rules.value", line.secondary).code())
+                    .child(when(line.flag, {
+                        let submit = Rc::clone(&submit);
+                        move || {
+                            let submit = Rc::clone(&submit);
+                            view()
+                                .gap_2()
+                                .child(match_picker(
+                                    line.how,
+                                    [
+                                        MatchKind::Contains,
+                                        MatchKind::Is,
+                                        MatchKind::Matches,
+                                        MatchKind::Regex,
+                                    ],
+                                ))
+                                .child(
+                                    ui::text_field("rules.value", line.secondary)
+                                        .inline()
+                                        .code()
+                                        .on_submit(move || submit()),
+                                )
+                        }
                     })),
             }
         }))
         .child(
             ui::button(Variant::Ghost, tr("rules.remove_action"))
-                .self_start()
+                .self_end()
                 .on_press(remove),
         )
 }
@@ -332,49 +347,46 @@ fn folder_picker(
     host: RuleSupport,
     kind: Kind,
 ) -> impl IntoElement {
-    view()
-        .gap_1()
-        .child(ui::caption(tr("rules.folder")))
-        .child(dynamic(move || {
-            let mut folders = scope.store.mailboxes();
-            folders.retain(|folder| filing_folder(folder, scope, host, kind));
-            folders.sort_unstable_by(|a, b| {
-                folder_sort_rank(a)
-                    .cmp(&folder_sort_rank(b))
-                    .then_with(|| a.path.cmp(&b.path))
-            });
-            let folders = folders
-                .iter()
-                .map(|folder| (folder.id, SharedString::from(folder_label(folder))))
-                .collect::<Vec<_>>();
-            if folders.is_empty() {
-                return ui::note(tr("rules.no_folders")).into_element();
+    ui::setting(tr("rules.folder")).field(dynamic(move || {
+        let mut folders = scope.store.mailboxes();
+        folders.retain(|folder| filing_folder(folder, scope, host, kind));
+        folders.sort_unstable_by(|a, b| {
+            folder_sort_rank(a)
+                .cmp(&folder_sort_rank(b))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let folders = folders
+            .iter()
+            .map(|folder| (folder.id, SharedString::from(folder_label(folder))))
+            .collect::<Vec<_>>();
+        if folders.is_empty() {
+            return ui::note(tr("rules.no_folders")).into_element();
+        }
+        let items = folders
+            .iter()
+            .map(|(id, name)| {
+                let id = *id;
+                let name = name.clone();
+                ui::check_menu_item(
+                    move || name.to_string(),
+                    move || folder.get() == Some(id),
+                    move || folder.set(Some(id)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let label = move || {
+            let current = folder.get();
+            match folders.iter().find(|(id, _)| Some(*id) == current) {
+                Some((_, name)) => name.clone(),
+                None if current.is_some() => nsh_core::t!("rules.missing_folder").into(),
+                None => nsh_core::t!("rules.choose_folder").into(),
             }
-            let items = folders
-                .iter()
-                .map(|(id, name)| {
-                    let id = *id;
-                    let name = name.clone();
-                    ui::check_menu_item(
-                        move || name.to_string(),
-                        move || folder.get() == Some(id),
-                        move || folder.set(Some(id)),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let label = move || {
-                let current = folder.get();
-                match folders.iter().find(|(id, _)| Some(*id) == current) {
-                    Some((_, name)) => name.clone(),
-                    None if current.is_some() => nsh_core::t!("rules.missing_folder").into(),
-                    None => nsh_core::t!("rules.choose_folder").into(),
-                }
-            };
-            ui::menu(
-                ui::dropdown_field_trigger(label, tr("rules.folder"), || true),
-                false,
-            )
-            .children(items)
-            .into_element()
-        }))
+        };
+        ui::menu(
+            ui::dropdown_field_trigger(label, tr("rules.folder"), || true),
+            false,
+        )
+        .children(items)
+        .into_element()
+    }))
 }

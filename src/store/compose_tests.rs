@@ -12,8 +12,9 @@ use std::{
 };
 
 use fluxmail_proto::{
-    ComposeId, CryptoScheme, DiscoveredCertificate, Draft, EncryptionRecommendation, GmailSettings,
-    KeyId, KeyInfo, KeyOrigin, MessageSecurity, OutboxKind, SendUndo, ServerSettings,
+    ComposeId, CryptoScheme, DiscoveredCertificate, Draft, EditableDraft, EncryptionRecommendation,
+    GmailSettings, KeyId, KeyInfo, KeyOrigin, MessageSecurity, OutboxKind, Protection,
+    ScheduledSend, SendUndo, ServerSettings,
 };
 use nsh_core::{
     element::desktop::window as app_window,
@@ -26,7 +27,7 @@ use tempfile::tempdir;
 use super::*;
 use crate::{
     backend::Backend,
-    nav::{ComposeRequest, Nav},
+    nav::{ComposeRequest, Nav, Tab},
     pages, ui,
 };
 
@@ -69,6 +70,8 @@ enum Saving {
 /// What an extension does with the file of a forwarded message.
 #[derive(Clone, Copy, PartialEq)]
 enum Inspector {
+    /// None is installed.
+    Absent,
     /// It reads the file, and blocks forwarding it.
     Blocks,
     /// It never answers about the file, and blocks any other.
@@ -91,6 +94,24 @@ struct Case {
     forwards: Option<Inspector>,
     /// The first message to send is not taken into the outbox.
     refuses_first: bool,
+    /// No draft can be encrypted.
+    refuses_sealed: bool,
+    /// Her message cannot be read any more.
+    unreadable: bool,
+    /// A message is taken from the outbox into the composer instead.
+    edits: Option<Waiting>,
+}
+
+/// A message of this writer's own that waits in the outbox.
+#[derive(Clone, Copy)]
+struct Waiting {
+    /// When it was scheduled to leave.
+    at: Option<i64>,
+    /// It is encrypted. Where her message can be read it names no original,
+    /// as a forward saved as a draft does.
+    sealed: bool,
+    /// Its quote can be told from its text.
+    quotes: bool,
 }
 
 const CASE: Case = Case {
@@ -101,6 +122,9 @@ const CASE: Case = Case {
     saving: Saving::Lands,
     forwards: None,
     refuses_first: false,
+    refuses_sealed: false,
+    unreadable: false,
+    edits: None,
 };
 
 struct Scripted {
@@ -229,9 +253,12 @@ fn unavailable<T>() -> Result<T, Failure> {
 fn draft_told(what: &str, draft: &Draft, replaces: Option<MessageId>) -> String {
     let protection = match &draft.protection {
         None => "plain",
-        Some(protection) => match protection.scheme {
-            CryptoScheme::OpenPgp => "openpgp",
-            CryptoScheme::Smime => "smime",
+        Some(protection) if !protection.encrypt => "signed",
+        Some(protection) => match (protection.scheme, protection.sign) {
+            (CryptoScheme::OpenPgp, true) => "openpgp",
+            (CryptoScheme::OpenPgp, false) => "unsigned openpgp",
+            (CryptoScheme::Smime, true) => "smime",
+            (CryptoScheme::Smime, false) => "unsigned smime",
         },
     };
     let replaces = replaces.map_or(String::new(), |id| format!(" replacing {id}"));
@@ -261,6 +288,9 @@ impl Backend for Scripted {
                     EncryptionRecommendation::Available
                 })
             }
+            Query::MessageBody { .. } if self.case.unreadable => {
+                return Box::pin(ready(unavailable()));
+            }
             Query::MessageBody { id } => {
                 let mut body: MessageBody = serde_json::from_value(serde_json::json!({
                     "id": id, "cc": [], "bcc": [], "reply_to": [], "attachments": []
@@ -286,6 +316,38 @@ impl Backend for Scripted {
                 summary.id = id;
                 summary.flags.draft = id != ORIGINAL;
                 Response::MessageSummary(summary)
+            }
+            Query::EditableDraft { compose, .. } => {
+                let Some(waiting) = self.case.edits else {
+                    return Box::pin(ready(unavailable()));
+                };
+                let mut draft: Draft = serde_json::from_value(serde_json::json!({
+                    "compose": compose, "account": ACCOUNT, "identity": 1,
+                    "to": [{"name": null, "address": GRACE}], "cc": [], "bcc": [],
+                    "subject": "Orbit",
+                    "text": waiting.quotes.then_some("> The secret orbit."),
+                    "html": null, "attachments": [],
+                    "reply_of": self.case.unreadable.then_some(ORIGINAL), "forward_of": null,
+                    "request_receipt": false, "protection": null
+                }))
+                .unwrap();
+                draft.protection = waiting.sealed.then_some(Protection {
+                    scheme: self.case.scheme,
+                    sign: true,
+                    encrypt: true,
+                    inline: false,
+                });
+                Response::EditableDraft(Box::new(EditableDraft {
+                    draft,
+                    text: "Hello".to_owned(),
+                    html: None,
+                    replaces: None,
+                    unsigned: None,
+                    schedule: waiting.at.map(|at| ScheduledSend {
+                        at,
+                        server_hold: true,
+                    }),
+                }))
             }
             Query::DiscoverCertificates { address } if address == GRACE => {
                 Response::DiscoveredCertificates(vec![DiscoveredCertificate {
@@ -362,6 +424,12 @@ impl Backend for Scripted {
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
         let result = match command {
+            Command::SaveDraft { draft, .. }
+                if self.case.refuses_sealed
+                    && draft.protection.is_some_and(|option| option.encrypt) =>
+            {
+                unavailable()
+            }
             Command::SaveDraft { draft, replaces } => {
                 self.tell(draft_told("save", &draft, replaces));
                 self.queue_save(draft, replaces);
@@ -373,9 +441,21 @@ impl Backend for Scripted {
                 Ok(())
             }
             Command::SendLater {
-                draft, replaces, ..
+                draft,
+                replaces,
+                at,
+                server_hold,
             } => {
-                self.tell(draft_told("schedule", &draft, replaces));
+                let told = draft_told("schedule", &draft, replaces);
+                self.tell(if self.case.edits.is_some() {
+                    format!("{told} at {at}{}", if server_hold { " held" } else { "" })
+                } else {
+                    told
+                });
+                Ok(())
+            }
+            Command::TakeBackOutgoing { .. } if self.case.edits.is_some() => {
+                self.tell("take back".to_owned());
                 Ok(())
             }
             Command::EndUndoWindows => {
@@ -469,7 +549,8 @@ fn composer(case: Case) -> impl IntoElement {
     let prefs = Preferences::load();
     provide_context(store);
     provide_context(prefs);
-    provide_context(Nav::new());
+    let nav = Nav::new();
+    provide_context(nav);
     let extensions = crate::extensions::Extensions::new();
     provide_context(extensions);
     if case.forwards == Some(Inspector::SilentBesideWarning) {
@@ -488,7 +569,10 @@ fn composer(case: Case) -> impl IntoElement {
             )
             .leak();
     }
-    if let Some(inspector) = case.forwards {
+    if let Some(inspector) = case
+        .forwards
+        .filter(|inspector| *inspector != Inspector::Absent)
+    {
         extensions
             .register_security_inspector(
                 crate::extensions::AttachmentSecurityInspectorRegistration::new(
@@ -532,6 +616,31 @@ fn composer(case: Case) -> impl IntoElement {
     });
 
     let open = signal(true);
+    if case.edits.is_some() {
+        let asked = stored(false);
+        effect(move || {
+            if store.load() == Load::Ready && !asked.with(|asked| std::mem::replace(asked, true)) {
+                store.run_operation(async move {
+                    pages::edit_outgoing(store, nav, OutboxId::new(9), || {})
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+    }
+    // Where the message being written comes from, once it is known.
+    let request = move || {
+        if case.edits.is_some() {
+            match nav.active() {
+                Tab::Compose(id) => nav.compose_meta(id).map(|meta| meta.request),
+                _ => None,
+            }
+        } else if case.forwards.is_some() {
+            Some(ComposeRequest::Forward(ORIGINAL))
+        } else {
+            Some(ComposeRequest::Reply(ORIGINAL, None))
+        }
+    };
     let content = move || {
         view()
             .flex_1()
@@ -542,14 +651,12 @@ fn composer(case: Case) -> impl IntoElement {
                 })
             }))
             .child(when(
-                move || open.get() && store.load() == Load::Ready,
-                move || {
-                    let request = if case.forwards.is_some() {
-                        ComposeRequest::Forward(ORIGINAL)
-                    } else {
-                        ComposeRequest::Reply(ORIGINAL, None)
-                    };
-                    pages::compose_standalone(request, move || open.set(false))
+                move || open.get() && store.load() == Load::Ready && request().is_some(),
+                move || match untracked(request) {
+                    Some(request) => {
+                        pages::compose_standalone(request, move || open.set(false)).into_element()
+                    }
+                    None => view().into_element(),
                 },
             ))
             .child(ui::notification_layer(store.notifications(), None))
@@ -569,7 +676,23 @@ fn start_phone(root: Root) -> Headless {
     start_on(root, Os::Android, Idiom::Phone, (390.0, 844.0))
 }
 
-fn start_on(root: Root, os: Os, idiom: Idiom, (width, height): (f32, f32)) -> Headless {
+fn start_on(root: Root, os: Os, idiom: Idiom, size: (f32, f32)) -> Headless {
+    start_until(root, os, idiom, size, SEND)
+}
+
+/// The composer with a message taken from the outbox, whose main button may
+/// say something else than "Send".
+fn start_edit(root: Root) -> Headless {
+    start_until(root, Os::MacOs, Idiom::Desktop, (1200.0, 900.0), SAVE)
+}
+
+fn start_until(
+    root: Root,
+    os: Os,
+    idiom: Idiom,
+    (width, height): (f32, f32),
+    ready: &str,
+) -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(width), px(height)),
         clock: Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
@@ -579,7 +702,7 @@ fn start_on(root: Root, os: Os, idiom: Idiom, (width, height): (f32, f32)) -> He
     config.environment.idiom = idiom;
     config.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
     let mut app = Headless::start(config).unwrap();
-    app.wait_for(SEND).unwrap();
+    app.wait_for(ready).unwrap();
     app
 }
 
@@ -848,10 +971,8 @@ fn a_reply_sent_at_once_waits_for_its_keys_and_goes_encrypted() {
 fn a_reply_scheduled_at_once_waits_for_its_keys_and_is_queued_encrypted() {
     let mut app = start(Root::of::<SlowKeys>());
     app.press("role:button[Send later…]").unwrap();
-    app.wait_for("label:Local date and time").unwrap();
-    app.clear("label:Local date and time").unwrap();
-    app.type_text("label:Local date and time", "2090-01-20 03:17")
-        .unwrap();
+    app.wait_for("id:schedule-next-week").unwrap();
+    app.press("id:schedule-next-week").unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for("text:/^Told: schedule/").unwrap();
     assert!(app.shows("Told: schedule openpgp"));
@@ -1217,6 +1338,339 @@ fn a_certificate_found_for_a_recipient_is_kept_only_once_its_fingerprint_was_sho
     app.wait_for(&format!("Told: keep {FINGERPRINT} for {GRACE}"))
         .unwrap();
     app.wait_for("Certificate saved").unwrap();
+}
+
+/// Grace's message was encrypted, and there is no key of hers.
+const NO_KEY: Case = Case {
+    reachable: false,
+    ..CASE
+};
+
+const TURN_OFF: &str = "role:button[Turn off encryption]";
+const SEND_PLAIN: &str = "role:button[Send without encryption]";
+const EXPOSES: &str = "text:/^Not sent. The original message was encrypted and this one isn’t/";
+
+/// Sends, is asked, and only then sends unencrypted.
+fn send_once_confirmed(app: &mut Headless, before: &str) {
+    app.press(SEND).unwrap();
+    app.wait_for(EXPOSES).unwrap();
+    app.run_for(LONG).unwrap();
+    assert!(app.shows(before), "nothing may go out unasked");
+    app.press(SEND_PLAIN).unwrap();
+}
+
+#[component]
+fn NoKeyReply() -> impl IntoElement {
+    composer(NO_KEY)
+}
+
+#[test]
+fn a_reply_to_encrypted_mail_without_the_key_asks_before_it_is_sent() {
+    let mut app = start(Root::of::<NoKeyReply>());
+    app.wait_for("Can’t encrypt: no key for grace@example.org")
+        .unwrap();
+    send_once_confirmed(&mut app, NOTHING_TOLD);
+    app.wait_for("Told: send plain").unwrap();
+}
+
+#[test]
+fn a_reply_to_encrypted_mail_without_the_key_asks_before_it_is_scheduled() {
+    let mut app = start(Root::of::<NoKeyReply>());
+    app.press("role:button[Send later…]").unwrap();
+    app.wait_for("id:schedule-next-week").unwrap();
+    app.press("id:schedule-next-week").unwrap();
+    app.press("role:button[Schedule]").unwrap();
+    app.wait_for(EXPOSES).unwrap();
+    app.run_for(LONG).unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.press(SEND_PLAIN).unwrap();
+    app.wait_for("Told: schedule plain").unwrap();
+}
+
+#[component]
+fn NoKeyForward() -> impl IntoElement {
+    composer(Case {
+        forwards: Some(Inspector::Absent),
+        ..NO_KEY
+    })
+}
+
+#[test]
+fn a_forward_of_encrypted_mail_without_the_key_asks_before_it_is_sent() {
+    let mut app = start(Root::of::<NoKeyForward>());
+    send_once_confirmed(&mut app, NOTHING_TOLD);
+    app.wait_for("Told: send plain").unwrap();
+}
+
+#[test]
+fn a_reply_to_encrypted_mail_asks_before_its_draft_is_saved_unencrypted() {
+    let mut app = start(Root::of::<NoKeyReply>());
+    app.press(SAVE).unwrap();
+    app.wait_for("text:/^Not saved. The original message was encrypted/")
+        .unwrap();
+    app.run_for(LONG).unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.press("role:button[Save without encryption]").unwrap();
+    app.wait_for("Told: save plain").unwrap();
+    app.wait_until("the save is accepted", LONG, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    // Letting the draft go unencrypted did not let the message go.
+    app.press(SEND).unwrap();
+    app.wait_for(EXPOSES).unwrap();
+    app.run_for(LONG).unwrap();
+    assert!(app.shows("Told: save plain"));
+}
+
+#[component]
+fn EncryptedReply() -> impl IntoElement {
+    composer(CASE)
+}
+
+#[test]
+fn a_draft_of_a_reply_whose_encryption_was_turned_off_is_still_saved_encrypted() {
+    let mut app = start(Root::of::<EncryptedReply>());
+    app.wait_for(ENCRYPTED).unwrap();
+    app.press(TURN_OFF).unwrap();
+    app.press(SAVE).unwrap();
+    // A signature would need her private key, which may be locked.
+    app.wait_for("Told: save unsigned openpgp").unwrap();
+    // The writer's choice stands for what is sent, after asking.
+    app.wait_until("the save is accepted", LONG, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    assert!(app.shows("This message can be encrypted"));
+    send_once_confirmed(&mut app, "Told: save unsigned openpgp");
+    // Signed, as it was left, and not encrypted.
+    app.wait_for("text:/^Told: save unsigned openpgp, send signed/")
+        .unwrap();
+}
+
+#[component]
+fn UnsealableReply() -> impl IntoElement {
+    composer(Case {
+        refuses_sealed: true,
+        ..CASE
+    })
+}
+
+#[test]
+fn a_draft_that_cannot_be_encrypted_after_all_may_be_saved_without() {
+    let mut app = start(Root::of::<UnsealableReply>());
+    app.wait_for(ENCRYPTED).unwrap();
+    app.press(TURN_OFF).unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for("text:/^Not saved. The original message was encrypted/")
+        .unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.press("role:button[Save without encryption]").unwrap();
+    app.wait_for("Told: save signed").unwrap();
+}
+
+#[test]
+fn a_draft_saved_while_the_keys_are_looked_up_waits_and_is_encrypted() {
+    let mut app = start(Root::of::<SlowKeys>());
+    app.press(SAVE).unwrap();
+    app.wait_for("role:button[Stop saving]").unwrap();
+    assert!(app.shows(NOTHING_TOLD));
+    app.wait_for("Told: save unsigned openpgp").unwrap();
+}
+
+#[component]
+fn UnreadableOriginal() -> impl IntoElement {
+    composer(Case {
+        unreadable: true,
+        ..NO_KEY
+    })
+}
+
+#[test]
+fn a_new_reply_that_quotes_what_cannot_be_read_any_more_asks() {
+    let mut app = start(Root::of::<UnreadableOriginal>());
+    send_once_confirmed(&mut app, NOTHING_TOLD);
+    app.wait_for("Told: send plain").unwrap();
+}
+
+#[component]
+fn PlainDraftOfUnreadable() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        unreadable: true,
+        edits: Some(Waiting {
+            at: None,
+            sealed: false,
+            quotes: true,
+        }),
+        ..NO_KEY
+    })
+}
+
+#[component]
+fn SealedDraftOfUnreadable() -> impl IntoElement {
+    composer(Case {
+        unreadable: true,
+        edits: Some(Waiting {
+            at: None,
+            sealed: true,
+            quotes: false,
+        }),
+        ..CASE
+    })
+}
+
+#[test]
+fn an_encrypted_draft_whose_quote_cannot_be_told_asks_before_going_unencrypted() {
+    let mut app = start_edit(Root::of::<SealedDraftOfUnreadable>());
+    app.press(TURN_OFF).unwrap();
+    send_once_confirmed(&mut app, "Told: take back");
+    app.wait_for("Told: take back, send signed").unwrap();
+}
+
+#[test]
+fn a_draft_that_was_in_the_clear_goes_on_so_when_its_original_cannot_be_read() {
+    let mut app = start_edit(Root::of::<PlainDraftOfUnreadable>());
+    app.press(SAVE).unwrap();
+    app.wait_for("Told: take back, save plain").unwrap();
+    app.wait_until("the save is accepted", LONG, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/^Told: take back, save plain, send plain/")
+        .unwrap();
+}
+
+#[component]
+fn NoKeyOrdinary() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        ..NO_KEY
+    })
+}
+
+#[component]
+fn NoKeyOrdinaryForward() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        forwards: Some(Inspector::Absent),
+        ..NO_KEY
+    })
+}
+
+#[test]
+fn a_reply_to_ordinary_mail_is_saved_and_sent_without_a_question() {
+    let mut app = start(Root::of::<NoKeyOrdinary>());
+    app.press(SAVE).unwrap();
+    app.wait_for("Told: save plain").unwrap();
+    app.wait_until("the save is accepted", LONG, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/^Told: save plain, send plain/")
+        .unwrap();
+}
+
+#[test]
+fn a_forward_of_ordinary_mail_is_sent_without_a_question() {
+    let mut app = start(Root::of::<NoKeyOrdinaryForward>());
+    app.press(SEND).unwrap();
+    app.wait_for("Told: send plain").unwrap();
+}
+
+#[component]
+fn SavedForwardEdited() -> impl IntoElement {
+    composer(Case {
+        encrypted: false,
+        edits: Some(Waiting {
+            at: None,
+            sealed: true,
+            quotes: true,
+        }),
+        ..CASE
+    })
+}
+
+#[test]
+fn an_encrypted_draft_that_quotes_an_unknown_original_asks_before_going_unencrypted() {
+    let mut app = start_edit(Root::of::<SavedForwardEdited>());
+    app.press(TURN_OFF).unwrap();
+    send_once_confirmed(&mut app, "Told: take back");
+    app.wait_for("Told: take back, send signed").unwrap();
+}
+
+/// 2 January 2030, a day after the tests' clock starts.
+const TOMORROW: i64 = 1_893_456_000 + 86_400;
+const SCHEDULE: &str = "role:button[Schedule]";
+const PLANNED: &str = "text:/^Scheduled: Jan 2 12:00/";
+
+fn scheduled(at: i64) -> Case {
+    Case {
+        encrypted: false,
+        edits: Some(Waiting {
+            at: Some(at),
+            sealed: false,
+            quotes: false,
+        }),
+        ..CASE
+    }
+}
+
+#[component]
+fn ScheduledEdited() -> impl IntoElement {
+    composer(scheduled(TOMORROW))
+}
+
+#[test]
+fn a_scheduled_message_edited_again_goes_at_the_time_it_had() {
+    let mut app = start_edit(Root::of::<ScheduledEdited>());
+    app.wait_for(PLANNED).unwrap();
+    app.press(SCHEDULE).unwrap();
+    app.wait_for(&format!(
+        "Told: take back, schedule plain at {TOMORROW} held"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_scheduled_message_edited_again_can_be_sent_now() {
+    let mut app = start_edit(Root::of::<ScheduledEdited>());
+    app.press(PLANNED).unwrap();
+    app.press("role:button[Don’t schedule]").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("Told: take back, send plain").unwrap();
+}
+
+#[component]
+fn LapsedEdited() -> impl IntoElement {
+    composer(scheduled(1_893_456_000 - 60))
+}
+
+#[test]
+fn a_scheduled_time_that_passed_is_told_and_the_message_is_sent_at_once() {
+    let mut app = start_edit(Root::of::<LapsedEdited>());
+    app.wait_for("text:/^The scheduled time, .* has passed/")
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("Told: take back, send plain").unwrap();
+}
+
+#[component]
+fn LapsingEdited() -> impl IntoElement {
+    composer(scheduled(1_893_456_000 + 60))
+}
+
+#[test]
+fn a_scheduled_time_that_passes_while_writing_is_told() {
+    let mut app = start_edit(Root::of::<LapsingEdited>());
+    app.wait_for(SCHEDULE).unwrap();
+    app.run_for(Duration::from_secs(61)).unwrap();
+    app.wait_for("text:/^The scheduled time, .* has passed/")
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("Told: take back, send plain").unwrap();
 }
 
 #[test]

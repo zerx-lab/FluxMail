@@ -644,7 +644,7 @@ fn form(
                         fields.alarm,
                         "organizer.task.no_alarm",
                     )
-                    .optional()
+                    .clearable()
                     .disabled(locked)
                 },
             ))

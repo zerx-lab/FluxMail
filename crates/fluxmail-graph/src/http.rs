@@ -155,10 +155,10 @@ pub(crate) fn error_code(body: &Value) -> Option<String> {
     Some(body.pointer("/error/code")?.as_str()?.to_ascii_lowercase())
 }
 
-/// The error a failed status means: 401 is a refused token, 429 and 5xx a
-/// server worth retrying later (after the wait Graph asks for, when it does),
-/// the rest a request Graph refused. `body` is Graph's error object, when it
-/// sent one.
+/// The error a failed status means: 401 is a refused token, 408, 429 and 5xx
+/// a server worth retrying later (after the wait Graph asks for, when it
+/// does), the rest a request Graph refused. `body` is Graph's error object,
+/// when it sent one.
 pub(crate) fn failure(
     status: u16,
     retry_after: Option<Duration>,
@@ -191,19 +191,26 @@ pub(crate) fn failure(
             } else {
                 (RemoteErrorKind::Unreachable, "is unavailable")
             };
-            RemoteError::new(
+            let error = RemoteError::new(
                 kind,
                 format!("Graph {what} (HTTP {status}); {wait}{detail}"),
-            )
+            );
+            if status == 503 {
+                error.as_answer()
+            } else {
+                error
+            }
         }
-        500..=599 => RemoteError::new(
+        // A request that timed out may have reached Exchange all the same.
+        408 | 500..=599 => RemoteError::new(
             RemoteErrorKind::Unreachable,
             format!("Graph failed (HTTP {status}){detail}"),
-        ),
+        )
+        .as_answer(),
         _ => protocol(format!("Graph answered HTTP {status}{detail}")),
     };
     match retry_after {
-        Some(wait) if matches!(status, 429 | 500..=599) => error.with_retry_after(wait),
+        Some(wait) if matches!(status, 408 | 429 | 500..=599) => error.with_retry_after(wait),
         _ => error,
     }
 }

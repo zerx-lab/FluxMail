@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary, PartId, SearchCriteria, SearchSnippet};
 
 use super::{
-    Protected, Reply, Request, announce_mailboxes, announce_upserts, protocol,
-    sync::{Reset, store_items},
+    Protected, Reply, Request, announce_mailboxes, announce_upserts, archive, export, protocol,
+    sync::{Reset, Stored, store_items},
     throttled, unsupported, usable,
 };
 use crate::driver::{SearchApproval, keep_body, text_of};
@@ -23,6 +23,20 @@ pub(super) fn answer(
 ) -> Result<Reply, Error> {
     match request {
         Request::Structures { .. } => Err(unsupported("only IMAP serves BODYSTRUCTURE")),
+        Request::Archive { mailbox, count } => {
+            archive::batch(session, ctx, *mailbox, *count).map(Reply::Archived)
+        }
+        Request::OpenArchived { mailbox, remote } => archive::open(session, ctx, *mailbox, remote),
+        Request::List {
+            mailbox,
+            criteria,
+            page,
+        } => export::list(session, ctx, *mailbox, criteria, page.as_deref())
+            .map(|(ids, next)| Reply::Listed(ids, next)),
+        Request::Heads { mailbox, ids } => {
+            export::heads(session, ctx, *mailbox, ids).map(Reply::Heads)
+        }
+        Request::Raw { id, .. } => Ok(Reply::Raw(session.fetch_raw(id)?)),
         Request::Body { id, location } => body(session, ctx, *id, location),
         Request::Source { id, location } => {
             let generation = generation_of(ctx, *id)?;
@@ -391,6 +405,29 @@ fn older(
     page_error.map_or(Ok(()), |error| Err(error.into()))
 }
 
+/// How far the server's receive times and the engine's clock may be apart, and
+/// how long mail may take from the time it bears to reaching the mailbox.
+const DELIVERY_SLACK: i64 = 15 * 60;
+
+/// Notes those of the messages a search or a conversation just stored that
+/// are dated after the folder's last sync began: the delta that reports them
+/// is to treat them as news all the same. Older ones were in the folder all
+/// along, or are not new mail wherever they were.
+fn note_ahead(ctx: &Ctx<'_>, mailbox: MailboxId, stored: &Stored) {
+    let Some(synced) = ctx.signals.ahead.synced(mailbox) else {
+        return;
+    };
+    let since = synced.saturating_sub(DELIVERY_SLACK);
+    ctx.signals.ahead.note(
+        mailbox,
+        stored
+            .changed
+            .iter()
+            .filter(|message| message.date >= since && stored.added.contains(&message.id))
+            .map(|message| message.id),
+    );
+}
+
 fn search(
     session: &mut dyn StoreSession,
     ctx: &Ctx<'_>,
@@ -434,6 +471,7 @@ fn search(
         }
         let protected = Protected::of(&*storage, &stored)?;
         let stored_items = store_items(&mut storage, &stored, &protected, hits.items)?;
+        note_ahead(ctx, mailbox, &stored_items);
         announce_upserts(&storage, stored_items.changed);
         Reset::follow(&mut storage, &*session, mailbox, stored_items.added)?;
         found.extend(
@@ -502,6 +540,7 @@ fn thread(
             }
             let protected = Protected::of(&*storage, &stored)?;
             let stored_items = store_items(&mut storage, &stored, &protected, members)?;
+            note_ahead(ctx, stored.mailbox.id, &stored_items);
             announce_upserts(&storage, stored_items.changed);
             Reset::follow(
                 &mut storage,

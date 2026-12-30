@@ -121,7 +121,7 @@ impl Engine {
 
     /// [`query`](Self::query) for a caller that may stop waiting: after
     /// `abandon` is given up, an attachment whose download has not begun is
-    /// not fetched, and the query fails.
+    /// not fetched, an export of mail ends, and the query fails.
     pub fn query_unless(&self, query: Query, abandon: &Abandon) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
@@ -136,8 +136,12 @@ impl Engine {
                 .map(Response::ServerSettings),
             Query::NetworkSettings => self.network_settings().map(Response::NetworkSettings),
             Query::SystemProxy => Ok(Response::SystemProxy(self.shared.network.system_proxy())),
-            Query::ServerCertificate { protocol, endpoint } => self
-                .server_certificate(protocol, &endpoint)
+            Query::ServerCertificate {
+                protocol,
+                endpoint,
+                account,
+            } => self
+                .server_certificate(protocol, &endpoint, account)
                 .map(Response::ServerCertificate),
             Query::Mailboxes => {
                 let storage = self.shared.lock()?;
@@ -196,8 +200,9 @@ impl Engine {
                 before,
                 limit,
                 cached_only,
+                download,
             } => self
-                .refresh_attachment_index(account, before, limit, cached_only)
+                .refresh_attachment_index(account, before, limit, cached_only, download)
                 .map(Response::RefreshAttachmentIndex),
             Query::CompareAttachments { files } => self
                 .compare_attachments(files)
@@ -208,6 +213,13 @@ impl Engine {
             Query::LocalMessageFiles { account, message } => self
                 .local_message_files(account, message)
                 .map(Response::LocalMessageFiles),
+            Query::AttachmentArchive { account } => self
+                .attachment_archive(account)
+                .map(Response::AttachmentArchive),
+            Query::ScanAttachmentArchive { account } => self
+                .scan_attachment_archive(account)
+                .map(Response::ScanAttachmentArchive),
+            Query::OpenArchived { id } => self.open_archived(id).map(Response::OpenArchived),
             Query::AttachmentResults {
                 filter,
                 offset,
@@ -524,11 +536,25 @@ impl Engine {
             } => self
                 .export_archive(scope, format, source, &path)
                 .map(Response::ExportArchive),
+            Query::ExportMail(request) => self
+                .export_mail(&request, abandon)
+                .map(Response::ExportMail),
             Query::ExportBackup {
                 secret_key_passphrase,
             } => self
                 .export_backup(secret_key_passphrase.as_deref())
                 .map(Response::ExportBackup),
+            Query::SettingsEdited { state, left_out } => self
+                .settings_edited(state.as_ref(), &left_out)
+                .map(Response::SettingsEdited),
+            Query::MergeSettings {
+                cloud,
+                state,
+                left_out,
+                remove,
+            } => self
+                .merge_settings(cloud.as_ref(), state.as_ref(), &left_out, &remove)
+                .map(Response::MergeSettings),
             Query::NewMailSettings => self.new_mail_settings().map(Response::NewMailSettings),
             Query::SenderGroups {
                 scope,
@@ -813,6 +839,9 @@ impl Engine {
             Command::DecideSenders { senders, decision } => self.decide_senders(&senders, decision),
             Command::ForgetSenders { senders } => self.forget_senders(&senders),
             Command::RetryAttachments { account } => self.retry_attachments(account),
+            Command::ClearAttachmentArchive { account } => {
+                Ok(self.shared.lock()?.clear_archive(account)?)
+            }
             Command::ImportMessages {
                 mailbox,
                 format,
@@ -994,6 +1023,16 @@ impl Engine {
                 source,
                 checks,
             } => self.import_from(Some(request), source, checks),
+            Command::StopExport { path } => {
+                self.stop_export(&path);
+                Ok(())
+            }
+            Command::ApplySettings {
+                data,
+                state,
+                left_out,
+                add,
+            } => self.apply_settings(&data, state.as_ref(), &left_out, &add),
             Command::RestoreBackup {
                 data,
                 secret_key_passphrase,

@@ -53,7 +53,11 @@ impl Transaction<'_> {
                     .iter()
                     .skip(start)
                     .take(HEADER_BATCH)
-                    .filter(|entry| !self.downloaded.contains_key(&entry.uid))
+                    // A message whose download keeps ending the connection
+                    // would end the search with it.
+                    .filter(|entry| {
+                        !self.downloaded.contains_key(&entry.uid) && !self.is_stalled(&entry.uid)
+                    })
                     .cloned()
                     .collect();
                 if batch.is_empty() {
@@ -131,7 +135,10 @@ impl Transaction<'_> {
         if expires || query.headers_match(&listing, date) {
             let text = message_text(&raw);
             if expires || query.whole_matches(&listing, &text) {
-                self.store(
+                // Mail that arrived since the last sync is news even when a
+                // search is what downloads it: no sync will read it again.
+                let announce = !self.is_historical(&entry.uid);
+                self.take_in(
                     ctx,
                     inbox,
                     Download {
@@ -140,7 +147,7 @@ impl Transaction<'_> {
                         listing,
                         text,
                     },
-                    false,
+                    announce,
                 )?;
             }
         }

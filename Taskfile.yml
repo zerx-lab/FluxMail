@@ -23,3 +23,8 @@ tasks:
           fi
         fi
         exec "$BIN" {{.CLI_ARGS}}
+
+  package:
+    desc: "Build this machine's installer into .nsh/out: .dmg, setup.exe, or .deb/.rpm/.pkg.tar.zst (-- --fast skips fat LTO)"
+    cmds:
+      - bun scripts/package.ts {{.CLI_ARGS}}

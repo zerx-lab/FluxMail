@@ -29,7 +29,8 @@ use crate::{
     i18n::tr,
     nav::{AddStep, Mailbox, Nav, Tab, ensure_nav},
     store::{
-        ColumnLayout, Preferences, Store, folders::visible_in_sidebar, use_preferences, use_store,
+        ColumnLayout, Preferences, SidebarGroup, Store, folders::visible_in_sidebar,
+        use_preferences, use_store,
     },
     ui::{
         self, ButtonSize, Icon, PaneSurface, TabsVariant, Variant, danger_menu_item, menu_item,
@@ -58,8 +59,7 @@ pub(crate) fn mail_sidebar_surface() -> AnyElement {
 fn mail_view() -> impl IntoElement {
     let nav = ensure_nav();
     let store = use_store();
-    let layout =
-        is_desktop().then(|| use_context::<ColumnLayout>().unwrap_or_else(ColumnLayout::load));
+    let layout = is_desktop().then(ColumnLayout::current);
     let ws = provide_mail_workspace(layout);
     let outbox = ws.outbox;
     // Behind another tab the dialog is hidden and holds no keys.
@@ -75,7 +75,7 @@ fn mail_view() -> impl IntoElement {
     let columns = if let Some(layout) = layout {
         ui::desktop_mail_columns(
             layout,
-            move || nav.mail_sidebar_open(),
+            move || nav.sidebar_open(),
             mail_sidebar_surface,
             mail_list_surface,
             split_reader_surface,
@@ -100,6 +100,36 @@ fn mail_view() -> impl IntoElement {
         .child(outbox_dialog(ws.outbox))
 }
 
+/// A group of the sidebar the person can fold away. It stays as they left
+/// it, the next time the app opens too.
+fn section<E: IntoElement + 'static>(
+    group: SidebarGroup,
+    title: impl Fn() -> String + Copy + 'static,
+    rows: impl Fn() -> E + 'static,
+) -> View {
+    named_section(group, title, title, None, rows)
+}
+
+/// A [`section`] whose title alone does not say what it folds, so that
+/// screen readers hear `name`, with an `action` at the title's end.
+fn named_section<E: IntoElement + 'static>(
+    group: SidebarGroup,
+    title: impl Fn() -> String + 'static,
+    name: impl Fn() -> String + 'static,
+    action: Option<AnyElement>,
+    rows: impl Fn() -> E + 'static,
+) -> View {
+    let prefs = use_preferences();
+    ui::sidebar_group(
+        title,
+        name,
+        action,
+        move || !prefs.group_folded(group),
+        move || prefs.toggle_group(group),
+        rows,
+    )
+}
+
 /// The extension workspaces off the desktops, where the activity rail's
 /// places are rows in the sidebar's scrolling content: those the rail shows
 /// at its top first, then those at its foot. Keyed by registration so a
@@ -117,17 +147,22 @@ fn workspace_places(nav: Nav, extensions: Extensions) -> impl IntoElement {
     when(
         move || !placed().is_empty(),
         move || {
-            view()
-                .child(ui::sidebar_heading(tr("sidebar.workspaces"), None))
-                .child(each(
-                    placed,
-                    |ws: &WorkspaceRegistration| ws.reg_id,
-                    move |ws, _| {
-                        let (id, glyph) = ws.with_untracked(|ws| (ws.id, ws.icon));
-                        ui::sidebar_row(glyph, move || ws.with(|ws| ws.label.resolve()), || false)
-                            .on_press(move || nav.activate(Tab::Extension(id)))
-                    },
-                ))
+            section(
+                SidebarGroup::Workspaces,
+                tr("sidebar.workspaces"),
+                move || {
+                    each(
+                        placed,
+                        |ws: &WorkspaceRegistration| ws.reg_id,
+                        move |ws, _| {
+                            let (id, glyph) = ws.with_untracked(|ws| (ws.id, ws.icon));
+                            let label = move || ws.with(|ws| ws.label.resolve());
+                            ui::sidebar_row(glyph, label, || false)
+                                .on_press(move || nav.activate(Tab::Extension(id)))
+                        },
+                    )
+                },
+            )
         },
     )
 }
@@ -263,35 +298,31 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                         None => item,
                     }
                 };
+                let places = move |group, title: &'static str, mailboxes: &'static [Mailbox]| {
+                    section(group, tr(title), move || {
+                        ui::tab_list(
+                            TabsVariant::Sidebar,
+                            title,
+                            move || mailboxes.iter().copied().map(place).collect::<Vec<_>>(),
+                            move || nav.unified_mailbox(),
+                            move |mailbox| {
+                                if let Some(mailbox) = mailbox {
+                                    nav.select_mailbox(mailbox);
+                                }
+                            },
+                        )
+                    })
+                };
                 view()
-                    .child(ui::sidebar_heading(tr("mail.split_inbox"), None))
-                    .child(ui::tab_list(
-                        TabsVariant::Sidebar,
+                    .child(places(
+                        SidebarGroup::SplitInbox,
                         "mail.split_inbox",
-                        move || {
-                            Mailbox::SPLIT_INBOX
-                                .into_iter()
-                                .map(place)
-                                .collect::<Vec<_>>()
-                        },
-                        move || nav.unified_mailbox(),
-                        move |mailbox| {
-                            if let Some(mailbox) = mailbox {
-                                nav.select_mailbox(mailbox);
-                            }
-                        },
+                        &Mailbox::SPLIT_INBOX,
                     ))
-                    .child(ui::sidebar_heading(tr("mail.mailboxes"), None))
-                    .child(ui::tab_list(
-                        TabsVariant::Sidebar,
+                    .child(places(
+                        SidebarGroup::Mailboxes,
                         "mail.mailboxes",
-                        move || Mailbox::PLACES.into_iter().map(place).collect::<Vec<_>>(),
-                        move || nav.unified_mailbox(),
-                        move |mailbox| {
-                            if let Some(mailbox) = mailbox {
-                                nav.select_mailbox(mailbox);
-                            }
-                        },
+                        &Mailbox::PLACES,
                     ))
             },
         )
@@ -320,6 +351,20 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
             unread(store, prefs, Mailbox::Inbox)
         })
     });
+    let folders = move || {
+        each(
+            move || {
+                let mut accounts = store.accounts();
+                if scoped {
+                    let chosen = selected.get();
+                    accounts.retain(|account| Some(account.id) == chosen);
+                }
+                accounts
+            },
+            |account: &Account| account.id,
+            move |account, _| account_section(store, nav, account, managing, scoped),
+        )
+    };
     let content = pane.content(view().flex_1().min_h(px(0.0)).child(accounts).child(
         scroll().flex_1().child(ui::sidebar_places(move |places| {
             places
@@ -329,19 +374,12 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .when(!phone, |places| places.pb_3())
                 .child(extensions.render_slot(SlotId::SidebarTop))
                 .child(unified())
-                .child((!scoped).then(|| ui::sidebar_heading(tr("sidebar.folders"), None)))
-                .child(each(
-                    move || {
-                        let mut accounts = store.accounts();
-                        if scoped {
-                            let chosen = selected.get();
-                            accounts.retain(|account| Some(account.id) == chosen);
-                        }
-                        accounts
-                    },
-                    |account: &Account| account.id,
-                    move |account, _| account_section(store, nav, account, managing, scoped),
-                ))
+                // The chosen account's folders are a group of their own.
+                .child(if scoped {
+                    folders().into_element()
+                } else {
+                    section(SidebarGroup::Folders, tr("sidebar.folders"), folders).into_element()
+                })
                 // Tags and smart folders follow the mailboxes they refine.
                 .child(labels::tags_section(store, nav))
                 .child(labels::smart_folders_section(store, nav))
@@ -462,9 +500,15 @@ fn account_section(
     if rail {
         let menu =
             ui::trailing_menu(menu_trigger(ButtonSize::Xs, Icon::More, name)).children(actions());
-        return view()
-            .child(ui::sidebar_heading(label, Some(menu.into_element())))
-            .child(items());
+        // The rail's button of the account has the address for its name.
+        let folders = move || nsh_core::t!("sidebar.account_folders", account = label());
+        return named_section(
+            SidebarGroup::Folders,
+            label,
+            folders,
+            Some(menu.into_element()),
+            items,
+        );
     }
     let desktop = is_desktop();
     let mine = computed(move || nav.mail_account(store) == Some(account_id));
@@ -508,16 +552,7 @@ fn gmail_row(
     all: MailboxId,
     filter: GmailView,
 ) -> AnyElement {
-    let glyph = match filter {
-        GmailView::Archive => Icon::Archive,
-        GmailView::Important => Icon::CircleAlert,
-        GmailView::Starred => Icon::Star,
-        GmailView::Personal => Icon::Account,
-        GmailView::Social => Icon::Contacts,
-        GmailView::Promotions => Icon::AtSign,
-        GmailView::Updates => Icon::Bell,
-        GmailView::Forums => Icon::Quote,
-    };
+    let glyph = crate::nav::gmail_view_glyph(filter);
     let row = ui::sidebar_row(glyph, tr(crate::nav::gmail_view_label(filter)), move || {
         selected.get() == Some(all) && nav.gmail_view() == Some(filter)
     })
@@ -551,7 +586,7 @@ fn gmail_categories(
     });
     view()
         .child(
-            ui::sidebar_row(Icon::List, tr("mail.gmail.categories"), || false)
+            ui::sidebar_row(Icon::LayoutGrid, tr("mail.gmail.categories"), || false)
                 .expanded(move || Some(expanded.get()))
                 .child(ui::disclosure_chevron(move || expanded.get()))
                 .on_press(move || expanded.update(|open| *open = !*open)),

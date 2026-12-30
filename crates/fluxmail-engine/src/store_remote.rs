@@ -193,6 +193,9 @@ pub struct RemoteItem {
     /// Seconds since the Unix epoch, UTC: the `Date` header, else the time
     /// the server received the message.
     pub date: i64,
+    /// When the server received the message, in the same form: what it orders
+    /// and filters by. `None` when it did not say.
+    pub received: Option<i64>,
     /// Its size on the server, in bytes.
     pub size: u32,
     pub flags: MessageFlags,
@@ -233,7 +236,7 @@ pub struct RemoteEdit {
 pub type Lookup = Result<Option<RemoteItem>, RemoteError>;
 
 /// What changed in a folder since a state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Delta {
     /// New or changed in the folder.
     pub upserted: Vec<RemoteItem>,
@@ -244,6 +247,14 @@ pub struct Delta {
     pub arrived: Vec<String>,
     /// Ids gone from the folder.
     pub removed: Vec<String>,
+    /// The ids in `upserted` of the messages the server did not give in full:
+    /// whether they were answered or forwarded is not known, and what is
+    /// stored of that stays.
+    pub bare: Vec<String>,
+    /// The ids of messages that changed, or came, and could not be read for
+    /// now. The state has moved past them, so the engine asks for the stored
+    /// ones by id until the server answers.
+    pub recheck: Vec<String>,
     /// Pass back next time.
     pub state: String,
     /// More changes wait: call again with `state`.
@@ -299,6 +310,30 @@ pub struct RemoteReceipt<'a> {
     pub text: &'a str,
     /// The name the receipt gives for the program that sent it.
     pub reporting_ua: Option<&'a str>,
+}
+
+/// What [`StoreSession::archive_page`] found.
+#[derive(Debug, Default)]
+pub struct ArchivePage {
+    /// `None` for a message the server lists and cannot give.
+    pub messages: Vec<Option<crate::ArchivedFiles>>,
+    /// Whether there are older ones.
+    pub more: bool,
+    /// When the oldest of them was received, and how many of them in that
+    /// second; `None` when the server did not say. The date of a message is
+    /// no substitute: it can be any time before or after.
+    pub oldest: Option<(i64, u32)>,
+}
+
+impl ArchivePage {
+    /// [`oldest`](Self::oldest) of messages received at `times`.
+    pub fn oldest_of(times: impl IntoIterator<Item = i64>) -> Option<(i64, u32)> {
+        times.into_iter().fold(None, |oldest, time| match oldest {
+            Some((least, count)) if least < time => Some((least, count)),
+            Some((least, count)) if least == time => Some((least, count.saturating_add(1))),
+            _ => Some((time, 1)),
+        })
+    }
 }
 
 /// One signed-in connection to an object-store mail server. Calls block on
@@ -383,6 +418,25 @@ pub trait StoreSession: Send {
     /// engine lists the whole folder anew instead.
     fn items(&mut self, _folder: &str, _ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
         Err(unsupported("the server cannot list single messages"))
+    }
+
+    /// How many messages of `folder` the server says hold files; `None` when
+    /// it does not tell.
+    fn archive_total(&mut self, _folder: &str) -> Result<Option<u32>, RemoteError> {
+        Ok(None)
+    }
+
+    /// Up to `count` messages of `folder` that hold files, newest first:
+    /// those received at `until` (Unix seconds) or before, without the first
+    /// `skip`. No content is downloaded.
+    fn archive_page(
+        &mut self,
+        _folder: &str,
+        _until: Option<i64>,
+        _skip: u32,
+        _count: u32,
+    ) -> Result<ArchivePage, RemoteError> {
+        Err(unsupported("the server cannot list old files"))
     }
 
     /// The id of a message of `folder` whose `Message-ID` header is
@@ -484,20 +538,17 @@ pub trait StoreSession: Send {
     /// listing the server has, paged as its limits ask.
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError>;
 
-    /// The ids of the messages of `folder` that the server received before
-    /// `before` (Unix seconds), and the token of the page after these, if
+    /// The ids of the messages of `folder` that match `criteria` as far as
+    /// the server can judge them, with the token of the page after these, if
     /// any; `page` is the token of the page to list, `None` for the first.
+    /// The server's dates are those it received the messages at.
     fn list_ids(
         &mut self,
         folder: &str,
-        before: i64,
+        criteria: &SearchCriteria,
         _page: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>), RemoteError> {
-        let criteria = SearchCriteria {
-            before: Some(before),
-            ..SearchCriteria::default()
-        };
-        let found = self.search(Some(folder), &criteria, u32::MAX)?;
+        let found = self.search(Some(folder), criteria, u32::MAX)?;
         Ok((found.into_iter().map(|item| item.id).collect(), None))
     }
 

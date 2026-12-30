@@ -12,6 +12,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use fluxmail_host::quarantine;
 use fluxmail_proto::{
     Account, AccountId, AccountSync, AttachmentContent, Bytes, Command, ComposeId, Correspondent,
     Draft, EmailAddress, Event, Failure, FailureKind, Identity, Mailbox, MailboxId, MailboxRole,
@@ -1469,9 +1470,11 @@ fn attach(dir: &Path, paths: &[String]) -> Result<Vec<NewAttachment>, String> {
 /// A name of its own for a part: the sender chose `name`, so nothing in it
 /// may lead to another directory or replace a file.
 fn file_name(message: MessageId, part: &str, name: Option<&str>) -> String {
-    const LENGTH: usize = 100;
+    // File systems take 255 bytes a name, and the message and part go first.
+    const LENGTH: usize = 200;
     let plain = |text: &str| -> String {
         text.chars()
+            .filter(|&c| !is_unseen(c))
             .map(|c| {
                 if c.is_control()
                     || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
@@ -1485,9 +1488,33 @@ fn file_name(message: MessageId, part: &str, name: Option<&str>) -> String {
     };
     let name = plain(name.unwrap_or("attachment"));
     // The end holds the extension.
-    let cut = name.chars().count().saturating_sub(LENGTH);
-    let name: String = name.chars().skip(cut).collect();
+    let start = (name.len().saturating_sub(LENGTH)..name.len())
+        .find(|&at| name.is_char_boundary(at))
+        .unwrap_or_default();
+    let name = name.get(start..).unwrap_or_default();
     format!("{message}-{}-{name}", plain(part))
+}
+
+/// Whether `c` takes no room or turns the text around it: with these a name
+/// reads as ending in another extension than it has.
+fn is_unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 /// Writes a new file; one of that name that already holds `data` will do.
@@ -1503,5 +1530,28 @@ fn save(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String> {
         }
         Err(error) => return Err(cannot(error)),
     }
+    // A stranger sent it. A file that cannot be marked is still saved.
+    quarantine::mark(&path);
     Ok(path)
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{MessageId, file_name};
+
+    #[test]
+    fn a_long_name_in_any_script_still_fits_a_file_system() {
+        let sent = format!("{}.pdf", "附".repeat(120));
+        let name = file_name(MessageId::new(7), "2", Some(&sent));
+        assert!(name.len() <= 255, "{} bytes", name.len());
+        assert!(name.starts_with("7-2-附") && name.ends_with("附.pdf"));
+    }
+
+    #[test]
+    fn a_name_cannot_be_turned_around_to_pass_for_another_kind() {
+        // Shown as sent, this reads as ending in ".pdf".
+        let sent = "invoice\u{202e}fdp\u{2066}.\u{200b}e\u{200f}x\u{feff}e";
+        let name = file_name(MessageId::new(7), "2", Some(sent));
+        assert_eq!(name, "7-2-invoicefdp.exe");
+    }
 }

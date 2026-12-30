@@ -82,10 +82,10 @@ fn policy_menu(
 /// The policy's menu beside its name (desktop).
 pub(super) fn receipt_picker(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
     let policy = watch_receipt_policy(store, account.with_untracked(|account| account.id));
-    let trigger = ui::menu_button(
-        ui::ButtonSize::Md,
-        move || current_label(policy),
+    let trigger = ui::dropdown_field_trigger(
+        move || SharedString::from(current_label(policy)),
         move || name(account),
+        || true,
     );
     policy_menu(store, account, policy, trigger)
 }

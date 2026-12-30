@@ -389,10 +389,8 @@ fn a_recipient_without_a_key_stops_an_encrypted_message_until_removed() {
         .unwrap();
     assert_eq!(queued(dir.path()), 0);
     app.press(SEND_LATER).unwrap();
-    app.wait_for("label:Local date and time").unwrap();
-    app.clear("label:Local date and time").unwrap();
-    app.type_text("label:Local date and time", "2090-01-20 03:17")
-        .unwrap();
+    app.wait_for("id:schedule-next-week").unwrap();
+    app.press("id:schedule-next-week").unwrap();
     app.press("role:button[Schedule]").unwrap();
     app.wait_for("text:/Protected message wasn’t queued/")
         .unwrap();
@@ -796,9 +794,13 @@ fn removing_an_outbox_entry_that_finished_meanwhile_does_not_speak_of_accounts()
     let (dir, account) = seeded();
     let id = add_old_message(dir.path(), account, 1);
     let mut app = start(dir.path());
-    // Its failure is told, and told anew when the account cannot sign in.
-    // Neither is acknowledged: the answer must not wait behind them.
-    app.wait_for("Send failed").unwrap();
+    // Its failure is told, and that the account cannot sign in: whichever
+    // came first shows. Neither is acknowledged: the answer must not wait
+    // behind them.
+    app.wait_until("a failure is told", GONE, |screen| {
+        screen.shows("Send failed") || screen.shows("Couldn’t sync mail")
+    })
+    .unwrap();
     app.press("role:button[Outbox]").unwrap();
     app.answer_dialogs_myself();
     app.press("role:button[Cancel…]").unwrap();
@@ -1096,6 +1098,64 @@ fn a_mail_merge_stays_through_a_tab_switch_until_every_message_is_settled() {
     app.wait_for_gone(done, GONE).unwrap();
     app.press(MERGE).unwrap();
     app.wait_for(TEMPLATE).unwrap();
+}
+
+#[test]
+fn a_mail_merge_retry_never_sends_a_placeholder_the_table_was_not_matched_to() {
+    let (dir, _) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "email,name,shift\nada.b@example.org,Ada,night\ngrace@example.org,Grace,day",
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Message 1 of 2").unwrap();
+    app.press(NEXT).unwrap();
+
+    // The outbox takes one message, then refuses: the second is not queued.
+    let db = rusqlite::Connection::open(dir.path().join("fluxmail.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER outbox_full BEFORE INSERT ON outbox \
+         WHEN (SELECT count(*) FROM outbox) >= 1 \
+         BEGIN SELECT RAISE(ABORT, 'the outbox is full'); END;",
+    )
+    .unwrap();
+    app.press("role:button[Send 2]").unwrap();
+    let retry = "role:button[Retry messages not queued]";
+    app.wait_for(retry).unwrap();
+    db.execute_batch("DROP TRIGGER outbox_full;").unwrap();
+    assert_eq!(queued(dir.path()), 1);
+
+    // Before trying again the template gains a placeholder.
+    // (The failed sync's notification lies over the footer's last button.)
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(retry, GONE).unwrap();
+    let mut templates = storage(dir.path());
+    let template = templates.templates().unwrap().remove(0);
+    let mut draft = template.draft;
+    draft.text = Some("Your {{shift}} shift, code {{code}}.".to_owned());
+    templates
+        .update_template(template.id, &template.name, &draft)
+        .unwrap();
+    app.press(MERGE).unwrap();
+    app.wait_for(retry).unwrap();
+    app.press(retry).unwrap();
+    app.wait_for(
+        "The template now has placeholders your table wasn’t matched to. Start a new merge.",
+    )
+    .unwrap();
+    assert_eq!(queued(dir.path()), 1);
+
+    // A new merge asks for the template again, not the one the last one kept.
+    app.press("role:button[New merge]").unwrap();
+    app.wait_for("label:Shift notice, Shift for {{name}}")
+        .unwrap();
+    let blocked = app.press(NEXT).unwrap_err();
+    assert!(blocked.contains("is disabled"), "{blocked}");
 }
 
 #[test]

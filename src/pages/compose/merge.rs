@@ -162,6 +162,10 @@ impl Merge {
             self.source.set(None);
             self.pasted.set(String::new());
             self.issue.set(None);
+            // It may have changed while the results, which keep it, were up.
+            if let Some(templates) = self.templates.get_untracked() {
+                self.accept(templates);
+            }
         });
     }
 
@@ -486,6 +490,16 @@ impl Merge {
             ));
             return;
         };
+        // The engine writes a placeholder without a value as it stands, and
+        // the template may have gained one since the table was matched.
+        if checked
+            .as_ref()
+            .is_some_and(|template| !run.fills(&placeholders(&template.draft)))
+        {
+            self.issue
+                .set(Some(nsh_core::t!("compose.merge.template.changed").into()));
+            return;
+        }
         let rows = self.attempt_rows(&run);
         if rows.is_empty() {
             self.issue

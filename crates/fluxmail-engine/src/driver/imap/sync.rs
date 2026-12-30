@@ -57,9 +57,49 @@ pub(crate) struct Progress {
     /// `FETCH` answer never came or could not be read, each with the rounds
     /// in a row that found it so.
     unanswered: HashMap<MailboxId, HashMap<Uid, u32>>,
+    /// By mailbox, a growth of the message count that the arrivals did not
+    /// account for, and how often its cause was looked for.
+    unexplained: HashMap<MailboxId, Unexplained>,
     /// By mailbox, the messages this account put there itself and that are
     /// not stored until a sync reads them: no news then.
     placed: HashMap<MailboxId, Vec<Placed>>,
+}
+
+/// The counters a mailbox showed when it held more messages than arrived.
+#[derive(Default)]
+struct Unexplained {
+    /// How many messages it held.
+    exists: u32,
+    /// Where the arrivals were read from.
+    from: Uid,
+    /// How many rounds looked below `from` for the rest.
+    rounds: u32,
+}
+
+/// What the server lists of the arrivals its `FETCH` did not account for.
+enum Gap {
+    /// Messages it lists but did not answer for: a later round may get them.
+    Waiting,
+    /// The same for [`UNANSWERED_ROUNDS`] rounds: waiting brings none of them.
+    Lasting,
+    /// None it did not answer for: its own lag, or not arrivals at all.
+    Unlisted,
+}
+
+/// `result`, or `None` when the server refused the request or put it off: the
+/// first such error is kept in `refused`, and what was fetched before it can
+/// still be stored.
+fn set_aside<T>(result: Result<T, Error>, refused: &mut Option<Error>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Remote(error))
+            if error.is_refusal() || error.kind == RemoteErrorKind::Deferred =>
+        {
+            refused.get_or_insert(Error::Remote(error));
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// A message the server took into a mailbox without saying where it is.
@@ -761,7 +801,7 @@ impl Round<'_> {
                 role: remote.role.unwrap_or_else(|| roles::by_name(&remote.path)),
                 remote: remote.remote,
                 path: remote.path,
-                subscribed: remote.subscribed,
+                subscribed: remote.subscribed.unwrap_or(true),
                 selectable: remote.selectable,
                 parent_remote: None,
             };
@@ -770,9 +810,10 @@ impl Round<'_> {
                 if renaming {
                     record.path.clone_from(&stored.mailbox.path);
                 }
-                if queued
-                    .iter()
-                    .any(|(_, op)| matches!(op, Op::Subscribe { mailbox, .. } if *mailbox == id))
+                if remote.subscribed.is_none()
+                    || queued.iter().any(
+                        |(_, op)| matches!(op, Op::Subscribe { mailbox, .. } if *mailbox == id),
+                    )
                 {
                     record.subscribed = stored.mailbox.subscribed;
                 }
@@ -911,6 +952,22 @@ impl Round<'_> {
             arrived.iter().filter(|message| message.uid < next).count()
         });
         let late = arrived.len() - counted;
+        // A refusal from here on costs what was asked for, not the mail
+        // already fetched: that is stored, and the status left for later.
+        let mut refused = None;
+        // More messages than arrived: the server may list some again, under
+        // their old uids, that it left out for a while (QQ Mail).
+        let fetched = u32::try_from(arrived.len()).unwrap_or(u32::MAX);
+        let (returned, returned_all) = match before.zip(from) {
+            Some((before, from))
+                if !arrivals_cover_growth(before.exists, selected.exists, fetched) =>
+            {
+                let found = self.returned(stored.mailbox.id, &known, from, selected.exists);
+                set_aside(found, &mut refused)?.unwrap_or_default()
+            }
+            _ => (Vec::new(), true),
+        };
+        let fetched = fetched.saturating_add(u32::try_from(returned.len()).unwrap_or(u32::MAX));
         let mod_seq = snapshot_mod_seq(
             before.and_then(|before| before.highest_mod_seq),
             status.and_then(|status| status.highest_mod_seq),
@@ -927,7 +984,11 @@ impl Round<'_> {
                     .collect(),
                 presence: Presence::Vanished(resync.vanished),
             }),
-            None => self.fetch_window(&known, &selected, counted, incremental)?,
+            None if refused.is_none() => {
+                let window = self.fetch_window(&known, &selected, counted, incremental);
+                set_aside(window, &mut refused)?.flatten()
+            }
+            None => None,
         };
         let select_lagged = status.is_some_and(|status| {
             status.exists > selected.exists
@@ -936,7 +997,6 @@ impl Round<'_> {
                     (Some(listed), Some(chosen)) if listed > chosen
                 )
         });
-        let fetched = u32::try_from(arrived.len()).unwrap_or(u32::MAX);
         let reported_exists =
             status.map_or(selected.exists, |status| selected.exists.max(status.exists));
         let first_window = from.is_none();
@@ -951,8 +1011,40 @@ impl Round<'_> {
         // The messages that did arrive are stored either way. Without a new
         // status the next round reads from the same uid again, so a missing
         // one below them is not passed over.
-        let deferred = if missing_arrivals {
-            let lasting = self.lasting_gap(stored.mailbox.id, from, &arrived)?;
+        let deferred = if refused.is_some() {
+            true
+        } else if missing_arrivals {
+            let gap = self.lasting_gap(stored.mailbox.id, from, &arrived);
+            let lasting = match set_aside(gap, &mut refused)? {
+                Some(Gap::Lasting) => true,
+                // No arrival is listed and left unanswered. The status may
+                // then be recorded when none can be passed over by it.
+                Some(Gap::Unlisted) if !select_lagged => {
+                    // Nothing listed explains the count, however often it
+                    // was looked for, and UIDNEXT is where the last sync
+                    // left it: nothing arrived.
+                    let nothing_arrived =
+                        before
+                            .and_then(|before| before.uid_next)
+                            .is_some_and(|boundary| {
+                                selected.uid_next.is_some_and(|next| next <= boundary)
+                                    && status
+                                        .and_then(|status| status.uid_next)
+                                        .is_none_or(|next| next <= boundary)
+                            })
+                            && self
+                                .progress
+                                .unexplained
+                                .get(&stored.mailbox.id)
+                                .is_some_and(|looked| looked.rounds >= UNANSWERED_ROUNDS);
+                    nothing_arrived
+                        || (returned_all && {
+                            let listed = self.all_listed(from, counted, selected.exists);
+                            set_aside(listed, &mut refused)?.unwrap_or(false)
+                        })
+                }
+                Some(Gap::Unlisted | Gap::Waiting) | None => false,
+            };
             log::warn!(
                 "account {}: mailbox {:?} reported more arrivals than FETCH accounted for (status={status:?}; select={selected:?}; fetched={fetched}); {}",
                 self.ctx.account,
@@ -968,6 +1060,9 @@ impl Round<'_> {
             self.progress.unanswered.remove(&stored.mailbox.id);
             false
         };
+        if !deferred {
+            self.progress.unexplained.remove(&stored.mailbox.id);
+        }
         // The first window reaches back to its oldest message, or to the
         // start of a mailbox that holds no more than was fetched; later
         // syncs add newer messages only.
@@ -982,6 +1077,8 @@ impl Round<'_> {
                     .unwrap_or(Uid::MAX)
             }
         });
+        // Below `from`, so the uids stay ascending, and no news.
+        arrived.splice(..0, returned);
         for item in &arrived {
             crate::engine::keys::received_headers(self.ctx.shared, self.ctx.account, &item.header)?;
         }
@@ -1039,13 +1136,78 @@ impl Round<'_> {
                 new_from,
                 announces,
             },
-        )
+        )?;
+        refused.map_or(Ok(()), Err)
     }
 
-    /// Whether every arrival the server lists but did not answer for has
-    /// been missing for [`UNANSWERED_ROUNDS`]: waiting longer brings none of
-    /// them. Arrivals the server does not list either are its own lag, which
-    /// a later round catches up with.
+    /// Whether every message the selection counted (`exists`) is one the
+    /// server lists below `from`, where the arrivals start, or one of the
+    /// `counted` arrivals: what grew the count beside them is old mail shown
+    /// again, stored or not, and no arrival is left unlisted.
+    fn all_listed(
+        &mut self,
+        from: Option<Uid>,
+        counted: usize,
+        exists: u32,
+    ) -> Result<bool, Error> {
+        let Some(last) = from.and_then(|from| from.checked_sub(1)) else {
+            return Ok(false);
+        };
+        let below = self.session.search_uids(1..=last)?.len();
+        Ok(usize::try_from(exists).is_ok_and(|exists| exists <= below.saturating_add(counted)))
+    }
+
+    /// The messages the server lists below `from`, where the arrivals start,
+    /// that are not stored: ones it left out for a while and shows again
+    /// under their old uids. The mailbox holds `exists` messages now; for the
+    /// same counters they are looked for [`UNANSWERED_ROUNDS`] times. With
+    /// them, whether the server answered for every one it was asked for.
+    fn returned(
+        &mut self,
+        mailbox: MailboxId,
+        known: &Known,
+        from: Uid,
+        exists: u32,
+    ) -> Result<(Vec<RemoteMessage>, bool), Error> {
+        let looked = self.progress.unexplained.entry(mailbox).or_default();
+        if (looked.exists, looked.from) != (exists, from) {
+            *looked = Unexplained {
+                exists,
+                from,
+                rounds: 0,
+            };
+        }
+        if looked.rounds >= UNANSWERED_ROUNDS {
+            return Ok((Vec::new(), true));
+        }
+        looked.rounds += 1;
+        let lowest = known
+            .history_from
+            .or_else(|| known.messages.first().map(|message| message.uid));
+        let Some((lowest, last)) = lowest
+            .zip(from.checked_sub(1))
+            .filter(|(lowest, last)| lowest <= last)
+        else {
+            return Ok((Vec::new(), true));
+        };
+        let mut missing = self.session.search_uids(lowest..=last)?;
+        let stored: HashSet<Uid> = self
+            .ctx
+            .lock()?
+            .refs_in(mailbox, lowest..=last)?
+            .into_iter()
+            .map(|message| message.uid)
+            .collect();
+        missing.retain(|uid| !stored.contains(uid));
+        let found = self.session.fetch_uids(&missing)?;
+        let all = found.len() >= missing.len();
+        Ok((found, all))
+    }
+
+    /// The arrivals the server lists but did not answer for, and whether all
+    /// have been missing for [`UNANSWERED_ROUNDS`]: waiting longer brings
+    /// none of them then. Arrivals the server does not list either are its own
+    /// lag, which a later round catches up with.
     ///
     /// `from` is where the arrivals were read from; `None` for the newest
     /// `sync_window` of the mailbox.
@@ -1054,7 +1216,7 @@ impl Round<'_> {
         mailbox: MailboxId,
         from: Option<Uid>,
         arrived: &[RemoteMessage],
-    ) -> Result<bool, Error> {
+    ) -> Result<Gap, Error> {
         let mut listed = self.session.search_uids(from.unwrap_or(1)..=Uid::MAX)?;
         if from.is_none() {
             let window = usize::try_from(self.ctx.shared.options.sync_window).unwrap_or(usize::MAX);
@@ -1075,16 +1237,16 @@ impl Round<'_> {
             })
             .collect();
         if unanswered.is_empty() {
-            return Ok(false);
+            return Ok(Gap::Unlisted);
         }
         if unanswered
             .values()
             .all(|rounds| *rounds >= UNANSWERED_ROUNDS)
         {
-            return Ok(true);
+            return Ok(Gap::Lasting);
         }
         self.progress.unanswered.insert(mailbox, unanswered);
-        Ok(false)
+        Ok(Gap::Waiting)
     }
 
     /// Selects the mailbox, asking the server what changed since the last
@@ -1175,6 +1337,8 @@ impl Round<'_> {
         }
         self.touched = true;
         self.progress.unanswered.remove(&id);
+        self.progress.unexplained.remove(&id);
+        self.ctx.signals.ahead.forget(id);
         if stored.uid_validity.is_none()
             && storage.lowest_uid(id)?.is_none()
             && storage.initialize_mailbox_uid_validity(id, selected.uid_validity)?
@@ -1291,7 +1455,8 @@ impl Round<'_> {
     /// those without a change of their own pending. Messages stored now are
     /// current already. Unread arrivals from `new_from` on are noted for the
     /// rules and, when the mailbox `announces` its new mail, announced: only
-    /// those not stored before, so a message read again is not news again,
+    /// those not stored before, or stored ahead of this round by a search or
+    /// a conversation, so a message read again is not news again,
     /// nor is one this account moved, copied or imported there itself.
     /// `history_from` is where a first window starts.
     fn apply(
@@ -1318,15 +1483,27 @@ impl Round<'_> {
         }
         if !arrived.is_empty() {
             let own = self.placed_here(&storage, mailbox, &arrived)?;
+            // Those a request stored before this round read them. Sessions
+            // return envelopes in UID order.
+            let mut early = self.ctx.signals.ahead.take(mailbox, |_, noted| {
+                arrived
+                    .binary_search_by_key(&noted, |message| u64::from(message.uid))
+                    .is_ok()
+            });
             let mut inserted = storage.insert_arrivals(mailbox, arrived, &own.copied)?;
             let landed: HashSet<MessageId> = match new_from {
-                Some(from) if !inserted.added.is_empty() => {
-                    let landed = storage
+                Some(from) if !inserted.added.is_empty() || !early.is_empty() => {
+                    let landed: HashSet<MessageId> = storage
                         .refs_in(mailbox, from..=Uid::MAX)?
                         .into_iter()
                         .filter(|stored| !own.placed.contains(&stored.uid))
                         .map(|stored| stored.id)
-                        .collect::<HashSet<_>>();
+                        .collect();
+                    early.retain(|id| landed.contains(id));
+                    if !early.is_empty() {
+                        inserted.rethreaded.retain(|row| !early.contains(&row.id));
+                        inserted.added.extend(storage.summaries(&early)?);
+                    }
                     inserted
                         .added
                         .iter()
@@ -1399,6 +1576,13 @@ impl Round<'_> {
             self.touched |= storage.set_mailbox_has_older(mailbox, from > 1)?;
         }
         if let Some(recorded) = recorded {
+            // What was noted below it and not read is gone from the server.
+            if let Some(uid_next) = recorded.uid_next {
+                self.ctx
+                    .signals
+                    .ahead
+                    .drop_below(mailbox, u64::from(uid_next));
+            }
             self.touched |= storage.set_mailbox_status(mailbox, recorded)?;
             ops::recount(&mut *storage, self.ctx.account, mailbox)?;
         }

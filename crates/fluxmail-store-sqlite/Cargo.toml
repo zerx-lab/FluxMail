@@ -4,6 +4,7 @@ description = "SQLite storage for the FluxMail engine: the local client's databa
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 fluxmail-engine.workspace = true

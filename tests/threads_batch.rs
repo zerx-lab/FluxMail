@@ -9,12 +9,12 @@ use fluxmail_proto::{
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
-    Size,
+    Command, Size,
     platform::{Idiom, Os},
     prelude::{point, px},
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::{DialogAnswer, DragOptions, Headless};
+use nsh_testing::{DialogAnswer, DragOptions, Headless, TouchAction, TouchPointer};
 use tempfile::tempdir;
 
 const GONE: Duration = Duration::from_secs(3);
@@ -157,6 +157,83 @@ fn select_both(app: &mut Headless) {
 fn wait_for_inbox(app: &mut Headless) {
     app.wait_for(FIRST).unwrap();
     app.wait_for(SECOND).unwrap();
+}
+
+#[test]
+fn the_keyboard_picks_every_message_from_rest_and_extends_a_row_at_a_time() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press_key("Meta+a").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for(SELECT).unwrap();
+
+    // The newer message is on top: a press gives its row the keyboard.
+    app.press(&format!("id:pane-mailbox >> text:{SECOND}"))
+        .unwrap();
+    app.wait_for("Results from night two.").unwrap();
+    app.press_key("shift+down").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    // The message read stays the one the range began at.
+    assert!(app.shows("Results from night two."));
+    app.press_key("shift+up").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+
+    // Picking begun from the header has no anchor: the range starts at the
+    // row the keyboard is on, not at the message read.
+    app.press_key("escape").unwrap();
+    app.wait_for(SELECT).unwrap();
+    app.press(SELECT).unwrap();
+    app.wait_for("text:0 selected").unwrap();
+    // Tab into the list; Page Down then goes to the older row.
+    let older = format!("id:pane-mailbox >> text:{FIRST}");
+    let focused = |app: &Headless| {
+        let row = app.screen().press_target(&older).unwrap();
+        app.screen()
+            .commands()
+            .iter()
+            .rfind(|(_, command)| matches!(command, Command::Focus))
+            .is_some_and(|(target, _)| Some(*target) == row)
+    };
+    let reached = (0..80).any(|_| {
+        app.press_key("tab").unwrap();
+        app.press_key("pagedown").unwrap();
+        focused(&app)
+    });
+    assert!(reached, "Tab never reached the list");
+    app.press_key("shift+up").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
+#[test]
+fn select_all_is_the_lists_again_after_reading_in_a_tab() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    let row = format!("id:pane-mailbox >> text:{SECOND}");
+    app.press(&row).unwrap();
+    app.press(&row).unwrap();
+    app.wait_for(&format!("role:tab[{SECOND}]")).unwrap();
+    app.wait_for("Results from night two.").unwrap();
+    // A finger on the subject, which is no control.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("id:reader-scroll >> text:{SECOND} >> nth=0"),
+                position: None,
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    wait_for_inbox(&mut app);
+    app.press_key("Meta+a").unwrap();
+    app.wait_for("text:2 selected").unwrap();
 }
 
 #[test]
@@ -783,6 +860,40 @@ fn batch_checkbox_and_keyboard_select_only_shown_messages() {
 }
 
 #[test]
+fn picked_messages_are_exported_or_others_chosen_by_folder() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(SELECT).unwrap();
+    app.press("role:checkbox[/First survey/]").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+    choose(&mut app, "Export…");
+    app.wait_for("Messages selected: 1").unwrap();
+    let picked = files.path().join("picked.mbox");
+    app.on_save_dialog(Some(picked.clone())).unwrap();
+    app.press("role:button[Export…]").unwrap();
+    app.wait_for("Export finished. Messages: 1").unwrap();
+    let text = std::fs::read_to_string(&picked).unwrap();
+    assert!(text.contains(FIRST) && !text.contains(SECOND));
+
+    app.press("role:radio[By conditions]").unwrap();
+    app.press("role:button[Folder]").unwrap();
+    app.press("role:menuitemradio[Sent]").unwrap();
+    let folder = files.path().join("folder.mbox");
+    app.on_save_dialog(Some(folder.clone())).unwrap();
+    app.press("role:button[Export…]").unwrap();
+    app.wait_for("Export finished. Messages: 1, folders: 1")
+        .unwrap();
+    let text = std::fs::read_to_string(&folder).unwrap();
+    assert!(text.contains("Unrelated delivery") && !text.contains(FIRST));
+
+    // The messages stay picked under the dialog.
+    app.press("role:button[Close] >> nth=0").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+}
+
+#[test]
 fn copying_leaves_originals_and_batch_filing_uses_the_chosen_folders() {
     let dir = tempdir().unwrap();
     seed_batch(dir.path());
@@ -955,6 +1066,7 @@ fn searching_respects_the_rail_scope_and_unified_results_keep_account_labels() {
 #[test]
 fn a_search_pages_through_every_match() -> Result<(), String> {
     const MORE: &str = "id:pane-mailbox >> role:button[Load more]";
+    const LOADING: &str = "id:pane-mailbox >> role:button[Loading…]";
     let dir = tempdir().unwrap();
     seed_batch(dir.path());
     {
@@ -973,15 +1085,18 @@ fn a_search_pages_through_every_match() -> Result<(), String> {
     app.wait_for("On this device · all accounts")?;
     for _ in 0..5 {
         app.wait_until("a settled page", GONE, |screen| {
-            screen.enabled(MORE) == Ok(true) || screen.matches(MORE) == Ok(false)
+            screen.enabled(MORE) == Ok(true)
+                || screen.matches(MORE) == Ok(false) && screen.matches(LOADING) == Ok(false)
         })?;
         if !app.screen().matches(MORE)? {
             break;
         }
-        app.press(MORE)?;
+        // Reaching the end asks for the next page.
+        app.scroll(MORE, px(20_000.0))?;
+        app.settle();
     }
     app.wait_for_gone(MORE, GONE)?;
-    app.scroll("id:pane-mailbox >> text:Gallery 130", px(20_000.0))?;
+    while app.scroll("id:pane-mailbox", px(20_000.0)).is_ok() {}
     app.wait_for("id:pane-mailbox >> text:Gallery 001")
 }
 

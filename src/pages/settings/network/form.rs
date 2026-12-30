@@ -146,39 +146,36 @@ impl ProxyDraft {
         })
     }
 
-    pub(super) fn fields(
+    /// The fields as a form's rows, to which more may be added.
+    pub(super) fn form(
         self,
         busy: impl Fn() -> bool + Copy + 'static,
         submit: impl Fn() + Copy + 'static,
-    ) -> impl IntoElement {
+    ) -> ui::Form {
         let kind = self.kind;
         let trigger = ui::dropdown_field_trigger(
             move || SharedString::from(nsh_core::t!(kind_key(kind.get()))),
             tr("network.proxy.kind"),
             move || !busy(),
         );
-        view()
-            .gap_4()
-            .child(
-                view()
-                    .gap_1()
-                    .child(ui::caption(tr("network.proxy.kind")))
-                    .child(
-                        ui::menu(trigger, false).children(
-                            KINDS
-                                .into_iter()
-                                .map(|(option, key)| {
-                                    ui::check_menu_item(
-                                        tr(key),
-                                        move || kind.get() == option,
-                                        move || kind.set(option),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
+        ui::form()
+            .row(
+                ui::setting(tr("network.proxy.kind")).field(
+                    ui::menu(trigger, false).children(
+                        KINDS
+                            .into_iter()
+                            .map(|(option, key)| {
+                                ui::check_menu_item(
+                                    tr(key),
+                                    move || kind.get() == option,
+                                    move || kind.set(option),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
                     ),
+                ),
             )
-            .child(ui::field_row(
+            .row(ui::field_row(
                 ui::text_field("network.proxy.host", self.host)
                     .code()
                     .placeholder("network.proxy.host_example")
@@ -188,19 +185,20 @@ impl ProxyDraft {
                     .disabled(busy)
                     .on_submit(submit),
             ))
-            .child(
+            .row(
                 ui::text_field("network.proxy.username", self.username)
+                    .inline()
                     .code()
-                    .optional()
+                    .placeholder("common.optional")
                     .disabled(busy)
                     .on_submit(submit),
             )
             // SOCKS4 knows a user name only.
-            .child(when(
+            .row_when(
                 move || kind.get() != ProxyKind::Socks4,
                 move || {
                     ui::text_field("network.proxy.password", self.password)
-                        .optional()
+                        .inline()
                         .masked()
                         .placeholder_value(move || {
                             let kept = self.saved.with(|saved| {
@@ -208,15 +206,15 @@ impl ProxyDraft {
                                     proxy.username.is_some() && proxy.kind != ProxyKind::Socks4
                                 })
                             });
-                            if kept {
-                                nsh_core::t!("network.proxy.password_kept")
+                            nsh_core::t!(if kept {
+                                "network.proxy.password_kept"
                             } else {
-                                String::new()
-                            }
+                                "common.optional"
+                            })
                         })
                         .disabled(busy)
                         .on_submit(submit)
                 },
-            ))
+            )
     }
 }

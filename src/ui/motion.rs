@@ -49,6 +49,13 @@ const SPINNER_EASE: [f32; 4] = [0.45, 0.05, 0.55, 0.95];
 /// One breath of the ambient halo behind the centered loading badge.
 pub(crate) const PULSE_RING_MS: f32 = 1600.0;
 
+/// How long the wash of color runs through something that arrives in the
+/// window's chrome.
+const ARRIVE_MS: f32 = 1600.0;
+
+/// How far that wash drifts to either side of the middle.
+const ARRIVE_DRIFT: f32 = 48.0;
+
 /// The pause between neighbouring rows of an entering list.
 const WAVE_STEP_MS: f32 = 50.0;
 
@@ -80,6 +87,14 @@ pub(crate) fn rise_in(distance: f32, duration_ms: f32, delay_ms: f32) -> MotionS
     )
     .values(MotionChannel::Opacity, [0.0, 1.0])
     .values(MotionChannel::TranslateY, [distance, 0.0])
+}
+
+/// A wash of color that drifts through what arrived once and is gone. With
+/// reduced motion it never shows.
+pub(crate) fn arrival_wash() -> MotionSpec {
+    MotionSpec::new(KeyframeTiming::new(ARRIVE_MS).easing(Easing::EaseOut))
+        .values(MotionChannel::Opacity, [0.0, 0.9, 0.0])
+        .values(MotionChannel::TranslateX, [-ARRIVE_DRIFT, ARRIVE_DRIFT])
 }
 
 /// Grows in from [`ENTER_SCALE`] while rising `distance` points and fading

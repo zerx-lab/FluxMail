@@ -14,6 +14,7 @@ use nsh_core::{
 
 use super::{
     columns::{HANDLE_THUMB_CLASS, RESIZE_STEP, nudge_by_keys},
+    layout::while_laid_out,
     motion::{BASE_MS, fade_in, settle},
     tokens::RING_WIDTH,
 };
@@ -654,7 +655,7 @@ pub(crate) fn pane_grid<T: Clone + PartialEq + 'static>(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .on_layout(move |bounds: &Bounds<Points>| size.set(bounds.size))
+        .on_layout(while_laid_out(move |bounds| size.set(bounds.size)))
         .child(panes)
         .child(seams)
 }

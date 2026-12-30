@@ -173,7 +173,8 @@ pub trait Storage: Send {
         account: &Account,
     ) -> Result<(fluxmail_proto::AccountRemovalData, Option<MessageId>), StorageError>;
 
-    /// Deletes the account with everything it holds; `Ok(false)` when no
+    /// Deletes the account with everything it holds, the saved searches of it
+    /// among that, since its id may be given out again; `Ok(false)` when no
     /// account has `id`.
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError>;
 
@@ -398,6 +399,8 @@ pub trait Storage: Send {
     /// refused for.
     fn retry_attachments(&mut self, account: Option<AccountId>) -> Result<(), StorageError>;
 
+    /// Lists archived files among the others, their messages under
+    /// [stand-in ids](fluxmail_proto::ArchivedId::stand_in).
     fn attachment_results(
         &self,
         filter: &fluxmail_proto::AttachmentFilter,
@@ -415,6 +418,36 @@ pub trait Storage: Send {
     /// Message changes only. Filling a derived entry, or the caches it is made
     /// from, changes the result revision but must not start another pass.
     fn attachment_revision(&self) -> Result<u64, StorageError>;
+
+    /// How far the mailbox was looked through for files, if it ever was.
+    fn archive_coverage(&self, mailbox: MailboxId)
+    -> Result<Option<ArchiveCoverage>, StorageError>;
+
+    /// Keeps the files a batch found on the server together with how far it
+    /// came: both or neither. What was found under another
+    /// [`epoch`](ArchiveCoverage::epoch) is dropped, and messages stored here
+    /// are passed over. Returns `false`, changing nothing, when the account
+    /// would hold more than [`ARCHIVE_LIMIT`] messages.
+    fn archive_attachments(
+        &mut self,
+        mailbox: MailboxId,
+        coverage: &ArchiveCoverage,
+        found: Vec<ArchivedFiles>,
+    ) -> Result<bool, StorageError>;
+
+    /// Where an archived message is, and what its server calls it.
+    fn archived_place(
+        &self,
+        id: fluxmail_proto::ArchivedId,
+    ) -> Result<Option<(MailboxId, String)>, StorageError>;
+
+    fn forget_archived(&mut self, id: fluxmail_proto::ArchivedId) -> Result<(), StorageError>;
+
+    /// How many messages of the account the archive holds.
+    fn archive_len(&self, account: AccountId) -> Result<u32, StorageError>;
+
+    /// Forgets what was found on the servers, and how far the looks came.
+    fn clear_archive(&mut self, account: Option<AccountId>) -> Result<(), StorageError>;
 
     /// The exact part still belongs to a published, visible catalog entry.
     fn attachment_member(
@@ -811,6 +844,19 @@ pub trait Storage: Send {
         &mut self,
         changes: Vec<(MessageId, bool)>,
     ) -> Result<Vec<MessageId>, StorageError>;
+
+    /// Gives each message what it was stored without, taken from the message
+    /// next to it, which is the same one read again: its size, the ids its
+    /// In-Reply-To and References headers name, its List-Id and its
+    /// unsubscribe hint. Only what a stored message lacks is taken over, and
+    /// nothing else. One that now names others is filed with them as a new
+    /// message is, and one stored [`bare`](NewMessage::bare) that names none
+    /// by its subject. Returns the messages that changed, those that changed
+    /// thread included, as stored.
+    fn fill_details(
+        &mut self,
+        read: &[(MessageId, NewMessage)],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
 
     /// Sets each message's follow-up dates and returns the messages that
     /// exist as stored, in the order given. The dates are the server's:
@@ -2543,6 +2589,10 @@ pub struct NewMessage {
     /// placeholder uid and no `remote_id`, like a copy made with `pending`,
     /// and waits for [`relocate_messages`](Storage::relocate_messages).
     pub pending: bool,
+    /// The server did not give the message's details: whether it names others
+    /// is not known, so it is not filed by its subject before
+    /// [`fill_details`](Storage::fill_details) tells.
+    pub bare: bool,
 }
 
 /// What [`Storage::insert_messages`] did.
@@ -2563,6 +2613,8 @@ pub struct MessageRef {
     pub remote_id: Option<String>,
     pub flags: MessageFlags,
     pub keywords: Vec<String>,
+    /// Its size; 0 when it was stored without its details.
+    pub size: u32,
     /// Whether attachments are already known.
     pub has_attachments: Option<bool>,
     /// Outlook's Focused Inbox classification as stored.
@@ -2667,6 +2719,115 @@ pub struct MessageText {
     pub attachment_names: Vec<String>,
     /// The media types of those files, lowercase, each once.
     pub attachment_types: Vec<String>,
+}
+
+/// How many messages of an account the archive holds at most. Each takes
+/// about a kilobyte; a look that reaches the limit ends there.
+pub const ARCHIVE_LIMIT: u32 = 20_000;
+
+/// The [`epoch`](ArchiveCoverage::epoch) of a mailbox whose server gives
+/// messages ids that hold in the whole account; the position is a date.
+pub const ARCHIVED_BY_DATE: &str = "date";
+
+/// The files of a message that is only on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedFiles {
+    /// The IMAP UID in decimal, or the server's own id.
+    pub remote: String,
+    pub date: i64,
+    pub subject: String,
+    pub from: Option<fluxmail_proto::Correspondent>,
+    pub to: Vec<fluxmail_proto::Correspondent>,
+    pub files: Vec<fluxmail_proto::Attachment>,
+}
+
+impl ArchivedFiles {
+    /// The message as [`Storage::attachment_results`] lists it, every file
+    /// matching.
+    pub fn listed(
+        self,
+        id: fluxmail_proto::ArchivedId,
+        account: AccountId,
+        mailbox: MailboxId,
+        sent: bool,
+    ) -> fluxmail_proto::AttachmentMatch {
+        let id = id.stand_in();
+        fluxmail_proto::AttachmentMatch {
+            generation: 0,
+            matched: self.files.iter().map(|file| file.part.clone()).collect(),
+            retained: Vec::new(),
+            sent,
+            group: fluxmail_proto::AttachmentGroup {
+                message: MessageSummary {
+                    id,
+                    account,
+                    mailbox,
+                    thread: fluxmail_proto::ThreadId::new(id.get()),
+                    subject: self.subject,
+                    from: self.from,
+                    to: self.to,
+                    cc: Vec::new(),
+                    date: self.date,
+                    flags: fluxmail_proto::MessageFlags::default(),
+                    keywords: Vec::new(),
+                    size: 0,
+                    has_attachments: Some(true),
+                    preview: None,
+                    snoozed_until: None,
+                    returned_at: None,
+                    focused: None,
+                    priority: None,
+                    sensitivity: None,
+                    list_id: None,
+                    unsubscribe_hint: None,
+                    follow_up: None,
+                    tags: Vec::new(),
+                    pinned: false,
+                    set_aside: false,
+                    muted: false,
+                    screening: fluxmail_proto::Screening::default(),
+                },
+                attachments: self.files,
+            },
+        }
+    }
+
+    /// The `files` of a listed message. They are numbered: what a server
+    /// calls them is not needed until the message is stored.
+    pub fn of(item: crate::RemoteItem, files: Vec<fluxmail_proto::Attachment>) -> Self {
+        Self {
+            remote: item.id,
+            date: item.date,
+            subject: item.subject,
+            from: item.from,
+            to: item.to,
+            files: files
+                .into_iter()
+                .enumerate()
+                .map(|(index, file)| fluxmail_proto::Attachment {
+                    part: fluxmail_proto::PartId(index.to_string()),
+                    ..file
+                })
+                .collect(),
+        }
+    }
+}
+
+/// How far a mailbox was looked through for files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveCoverage {
+    /// What `position` holds for, such as the UIDVALIDITY.
+    pub epoch: String,
+    /// Where the next batch goes on; `None` before the first.
+    pub position: Option<String>,
+    pub examined: u32,
+    /// Messages that hold files the server did not tell.
+    pub missed: u32,
+    /// How many messages there are to examine, when the server tells.
+    pub total: Option<u32>,
+    /// The date of the oldest message examined.
+    pub oldest: Option<i64>,
+    pub complete: bool,
 }
 
 /// What the attachment index holds of one message.

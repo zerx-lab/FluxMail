@@ -166,6 +166,30 @@ fn protocol_error(error: &RemoteError) -> &str {
 mod connecting {
     use super::*;
 
+    /// The sign-in is a response of its own: what the greeting before it cost
+    /// does not count against it.
+    #[test]
+    fn a_large_greeting_leaves_the_sign_in_its_whole_size_limit() {
+        let greeting = format!(
+            "\"IMPLEMENTATION\" {}\r\n{}",
+            literal(&"a".repeat(16 * 1024 * 1024)),
+            modern()
+        );
+        let signed_in = format!("OK {}\r\n", literal(&"b".repeat(2 * 1024 * 1024)));
+        let (network, config) = self_signed("localhost");
+        let server = FakeServer::start(
+            Transport::ImplicitTls(config),
+            &greeting,
+            vec![
+                expect(&plain_auth(), &signed_in),
+                expect("CAPABILITY", &modern()),
+            ],
+        );
+        let session = connect(network, server.port(), Security::Tls, &password()).unwrap();
+        drop(session);
+        server.finish();
+    }
+
     #[test]
     fn signs_in_with_plain_over_implicit_tls() {
         let (server, session) = session(&modern(), vec![]);
@@ -1507,6 +1531,34 @@ mod lifetime {
         assert_eq!(error.kind, RemoteErrorKind::Unreachable, "{error}");
         drop(session);
         assert_eq!(after_sign_in(server.finish()), ["LISTSCRIPTS"]);
+    }
+
+    #[test]
+    fn the_largest_script_is_read_whole() {
+        let largest = "#".repeat(16 * 1024 * 1024);
+        let (server, mut session) = session(
+            &modern(),
+            vec![expect(
+                "GETSCRIPT \"a\"",
+                &format!("{}\r\nOK \"done\"\r\n", literal(&largest)),
+            )],
+        );
+        assert_eq!(session.get("a").unwrap().len(), largest.len());
+        drop(session);
+        server.finish();
+    }
+
+    /// Each string and each line is within its own limit; the response as a
+    /// whole is not.
+    #[test]
+    fn a_response_larger_than_any_script_is_refused() {
+        let name = "a".repeat(9 * 1024 * 1024);
+        let listing = format!("{}\r\n{}\r\nOK\r\n", literal(&name), literal(&name));
+        // The client hangs up in the middle of the listing, so the server is
+        // not waited for: its write may fail.
+        let (_server, mut session) = session(&modern(), vec![expect("LISTSCRIPTS", &listing)]);
+        let error = session.list().unwrap_err();
+        assert!(protocol_error(&error).contains("larger than"), "{error}");
     }
 
     #[test]

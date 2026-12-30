@@ -51,6 +51,80 @@ fn names(saved: &[SavedSearch]) -> Vec<&str> {
 }
 
 #[test]
+fn removing_an_account_removes_the_searches_of_it_and_says_so_once() {
+    let rig = start();
+    add(&rig, "mine", {
+        Search {
+            scope: SearchScope::Account(rig.account),
+            ..search("mine")
+        }
+    })
+    .unwrap();
+    add(&rig, "inboxes", search("inboxes")).unwrap();
+    rig.drain();
+
+    rig.engine
+        .execute(Command::RemoveAccount { id: rig.account })
+        .unwrap();
+
+    let events: Vec<Event> = rig
+        .drain()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                Event::AccountRemoved { .. } | Event::SavedSearchesChanged(_)
+            )
+        })
+        .collect();
+    let [
+        Event::AccountRemoved { .. },
+        Event::SavedSearchesChanged(saved),
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(names(saved), ["inboxes"]);
+    assert_eq!(names(&listed(&rig)), ["inboxes"]);
+}
+
+#[test]
+fn an_account_goes_although_a_saved_search_cannot_be_read() {
+    let rig = start();
+    rig.fx.storage.fail_saved_searches();
+    rig.engine
+        .execute(Command::RemoveAccount { id: rig.account })
+        .unwrap();
+    rig.until(|event| matches!(event, Event::AccountRemoved { .. }));
+}
+
+#[test]
+fn removing_an_account_announces_its_calendars_only_when_it_had_one() {
+    for invited in [true, false] {
+        let rig = start();
+        if invited {
+            crate::storage::Storage::insert_calendar(
+                &mut rig.fx.storage.clone(),
+                "Invitations",
+                fluxmail_proto::KeywordHue::Blue,
+                fluxmail_proto::CalendarKind::Invitations,
+                Some(rig.account),
+                true,
+            )
+            .unwrap();
+        }
+        rig.drain();
+        rig.engine
+            .execute(Command::RemoveAccount { id: rig.account })
+            .unwrap();
+        let events = rig.drain();
+        let said = |wanted: &Event| events.contains(wanted);
+        assert_eq!(said(&Event::CalendarsChanged), invited, "{events:?}");
+        assert_eq!(said(&Event::CalendarEventsChanged), invited, "{events:?}");
+    }
+}
+
+#[test]
 fn saved_searches_are_added_listed_by_name_changed_and_removed_with_an_event_each() {
     let rig = start();
     assert!(listed(&rig).is_empty());

@@ -1,5 +1,5 @@
 use super::fake::Server;
-use crate::testing::{Fixture, imap_settings, manual_sync};
+use crate::testing::{Fixture, PASSWORD, imap_settings, manual_sync};
 use crate::{Clock, Engine, Storage};
 use fluxmail_proto::{
     Command, Endpoint, Event, Query, Response, Security, ServerSettings, SieveScript,
@@ -160,6 +160,33 @@ fn engine_with(fx: &Fixture, server: &Server) -> (Engine, fluxmail_proto::Accoun
 
 fn list(engine: &Engine, account: fluxmail_proto::AccountId) {
     engine.query(Query::SieveScripts { account }).unwrap();
+}
+
+#[test]
+fn script_commands_reach_the_server_through_the_accounts_network_scope() {
+    let fx = Fixture::new();
+    let server = Server::offering(&["fileinto"]);
+    let account = fx.account("ada@example.com").id;
+    let mut services = fx.services();
+    services.sieve = Box::new(server.clone());
+    let engine = Engine::new(services, manual_sync(10));
+    // Settings kept after the engine started leave the account without a
+    // sync thread, which would enter the scope itself.
+    let mut settings = imap_settings();
+    settings.sieve = Some(Endpoint {
+        host: "sieve.example.com".into(),
+        port: 4190,
+        security: Security::StartTls,
+    });
+    fx.secrets.put_password(account, PASSWORD);
+    fx.storage
+        .clone()
+        .set_account_settings(account, &ServerSettings::Imap(settings))
+        .unwrap();
+
+    list(&engine, account);
+
+    assert_eq!(fx.network.entered(), [account]);
 }
 
 #[test]

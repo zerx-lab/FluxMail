@@ -500,6 +500,7 @@ struct RefRow {
     draft: bool,
     forwarded: bool,
     keywords: String,
+    size: u32,
     has_attachments: Option<bool>,
     focused: Option<bool>,
     follow_up_due: Option<i64>,
@@ -522,6 +523,7 @@ impl RefRow {
                 self.forwarded,
             ),
             keywords: decode(&self.keywords)?,
+            size: self.size,
             has_attachments: self.has_attachments,
             focused: self.focused,
             follow_up: follow_up_of(self.follow_up_due, self.follow_up_done),
@@ -548,6 +550,7 @@ fn ref_select(mailbox: MailboxId) -> Select<message::Entity> {
             Column::Draft,
             Column::Forwarded,
             Column::Keywords,
+            Column::Size,
             Column::HasAttachments,
             Column::Focused,
             Column::FollowUpDue,
@@ -945,8 +948,11 @@ fn store_bodies(
     }
 }
 
-/// What files a message by its subject, when it names no other.
+/// What files a message by its subject, when it is known to name no other.
 fn subject_of(new: &NewMessage) -> Option<Subject> {
+    if new.bare {
+        return None;
+    }
     subject_key(&new.subject, &new.links).map(|key| Subject {
         key,
         date: new.date,
@@ -1526,6 +1532,114 @@ pub(crate) fn fill_attachment_flags(
             }
         }
         Ok(changed)
+    })
+}
+
+pub(crate) fn fill_details(
+    db: &DatabaseConnection,
+    read: &[(MessageId, NewMessage)],
+) -> Result<Vec<MessageSummary>, StorageError> {
+    write(db, |txn| {
+        let mut changed = BTreeSet::new();
+        // Those that now name others, with what files them.
+        let mut naming = Vec::new();
+        for (id, new) in read {
+            let id = id.get();
+            let Some(row) = query(
+                txn,
+                &format!(
+                    "SELECT b.account_id AS account, m.subject AS subject, m.date AS date,
+                            m.size AS size, m.list_id AS list_id,
+                            m.unsubscribe_hint AS unsubscribe_hint,
+                            EXISTS (SELECT 1 FROM message_links AS l
+                                    WHERE l.message_id = m.id AND l.kind IN ({}, {})) AS filed
+                     FROM messages AS m JOIN mailboxes AS b ON b.id = m.mailbox_id
+                     WHERE m.id = ?",
+                    message_link::SUBJECT_PLAIN,
+                    message_link::SUBJECT_REPLY
+                ),
+                vec![id.into()],
+            )?
+            .pop() else {
+                continue;
+            };
+            let size = (column::<u32>(&row, "size")? == 0 && new.size != 0).then_some(new.size);
+            let list_id = column::<Option<String>>(&row, "list_id")?
+                .is_none()
+                .then(|| new.list_id.clone())
+                .flatten();
+            let hint = column::<Option<i64>>(&row, "unsubscribe_hint")?
+                .is_none()
+                .then_some(new.unsubscribe_hint)
+                .flatten()
+                .map(crate::convert::unsubscribe_code);
+            if size.is_some() || list_id.is_some() || hint.is_some() {
+                exec(
+                    txn,
+                    "UPDATE messages SET size = COALESCE(?, size),
+                        list_id = COALESCE(?, list_id),
+                        unsubscribe_hint = COALESCE(?, unsubscribe_hint)
+                     WHERE id = ?",
+                    vec![size.into(), list_id.into(), hint.into(), id.into()],
+                )?;
+                changed.insert(id);
+            }
+            let names = !(new.links.in_reply_to.is_empty() && new.links.references.is_empty());
+            if !names && column::<bool>(&row, "filed")? {
+                continue;
+            }
+            let Some(mut links) = links(txn, MessageId::new(id))? else {
+                continue;
+            };
+            if !links.in_reply_to.is_empty() || !links.references.is_empty() {
+                continue;
+            }
+            links.in_reply_to.clone_from(&new.links.in_reply_to);
+            links.references.clone_from(&new.links.references);
+            let read = NewMessage {
+                subject: column(&row, "subject")?,
+                date: column(&row, "date")?,
+                links: ThreadLinks {
+                    in_reply_to: links.in_reply_to.clone(),
+                    references: links.references.clone(),
+                    ..ThreadLinks::default()
+                },
+                ..NewMessage::default()
+            };
+            let subject = subject_of(&read);
+            if !names && subject.is_none() {
+                continue;
+            }
+            // A message that names others is not filed by its subject.
+            exec(
+                txn,
+                &format!(
+                    "DELETE FROM message_links WHERE message_id = ? AND kind IN ({}, {})",
+                    message_link::SUBJECT_PLAIN,
+                    message_link::SUBJECT_REPLY
+                ),
+                vec![id.into()],
+            )?;
+            let account = column::<i64>(&row, "account")?;
+            store_links(txn, account, &[(id, read)])?;
+            naming.push((id, account, links, subject));
+            changed.insert(id);
+        }
+        refile(txn, &changed.iter().copied().collect::<Vec<_>>())?;
+        let batch: HashSet<i64> = naming.iter().map(|(id, ..)| *id).collect();
+        for (id, account, links, subject) in &naming {
+            crate::threads::join(
+                txn,
+                *account,
+                *id,
+                links,
+                subject.as_ref(),
+                &batch,
+                &mut changed,
+            )?;
+        }
+        crate::marks::mute_joined(txn, &batch, &mut changed)?;
+        summaries_in_order(txn, &changed.into_iter().collect::<Vec<_>>())
     })
 }
 

@@ -8,7 +8,7 @@ use crate::{
     store::Message,
     ui::{self, ButtonSize, Icon, Variant},
 };
-use fluxmail_proto::{AttachmentRef, LocalAttachmentPreview};
+use fluxmail_proto::{ArchivedId, AttachmentRef, LocalAttachmentPreview};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
@@ -76,7 +76,7 @@ impl Search {
 
     async fn run(self, term: String) -> Result<Rc<Vec<Row>>, Message> {
         let center = self.center;
-        let Some(((files, 0), messages)) = center.gather_with_messages(true).await else {
+        let Some(((files, 0), messages)) = center.gather_local().await else {
             return Err(Message::Label(CHANGED));
         };
         if files.len() > LocalAttachmentPreview::MAX_FILES
@@ -107,10 +107,14 @@ impl Search {
                 "{date} · {address} · {}",
                 clean_invisible_text(&message.subject)
             );
-            let result = center
-                .actions
-                .find_local_text(source.clone(), file, &term, &mut remaining)
-                .await?;
+            let result = if ArchivedId::of(id).is_some() {
+                TextMatch::NotLocal
+            } else {
+                center
+                    .actions
+                    .find_local_text(source.clone(), file, &term, &mut remaining)
+                    .await?
+            };
             rows.push(Row {
                 source,
                 name,
@@ -119,8 +123,12 @@ impl Search {
             });
             self.done.try_set(rows.len());
         }
-        let files = rows.iter().map(|row| row.source.clone()).collect();
-        if !center.store.attachment_selection_current(files).await? {
+        let files = rows
+            .iter()
+            .filter(|row| ArchivedId::of(row.source.message).is_none())
+            .map(|row| row.source.clone())
+            .collect::<Vec<_>>();
+        if !files.is_empty() && !center.store.attachment_selection_current(files).await? {
             return Err(Message::Label(CHANGED));
         }
         rows.sort_by_key(|row| match row.result {
@@ -319,8 +327,7 @@ fn results(search: Search, rows: Rc<Vec<Row>>, picker: bool) -> impl IntoElement
                             close();
                             search
                                 .center
-                                .nav
-                                .open_attachment_message(file.source.message);
+                                .handle(super::Action::Original(file.source.message));
                         }
                     })
                 }))

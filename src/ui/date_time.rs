@@ -19,6 +19,7 @@ use super::{
     date::{local_zone, now, short_date, short_message_date},
     dialog::scrim,
     field::field_heading,
+    form::setting,
     glass::{Host, material},
     icon::{Icon, IconSize, icon},
     menu::{docked, surface},
@@ -64,12 +65,14 @@ pub(crate) struct DateTimeField {
     label: &'static str,
     value: Signal<Option<i64>>,
     placeholder: &'static str,
-    optional: bool,
+    clearable: bool,
+    inline: bool,
     after: Option<Rc<dyn Fn() -> Option<i64>>>,
     past: bool,
     date_only: Option<Rc<dyn Fn() -> bool>>,
     disabled: Option<Rc<dyn Fn() -> bool>>,
     on_edit: Option<Rc<dyn Fn()>>,
+    on_pick: Option<Rc<dyn Fn(civil::DateTime)>>,
 }
 
 /// A field named by the translation of `label` that edits `value`, showing
@@ -83,19 +86,27 @@ pub(crate) fn date_time_field(
         label,
         value,
         placeholder,
-        optional: false,
+        clearable: false,
+        inline: false,
         after: None,
         past: false,
         date_only: None,
         disabled: None,
         on_edit: None,
+        on_pick: None,
     }
 }
 
 impl DateTimeField {
-    /// Marks the field as one that may stay empty; it gets a clear button.
-    pub(crate) fn optional(mut self) -> Self {
-        self.optional = true;
+    /// Gives a set field a clear button: it may stay empty.
+    pub(crate) fn clearable(mut self) -> Self {
+        self.clearable = true;
+        self
+    }
+
+    /// A form's row: the label at its start, the field at its end.
+    pub(crate) fn inline(mut self) -> Self {
+        self.inline = true;
         self
     }
 
@@ -131,6 +142,14 @@ impl DateTimeField {
         self.on_edit = Some(Rc::new(on_edit));
         self
     }
+
+    /// Sees each wall-clock time the user picks, whether or not the value
+    /// changes: a clock change may make that time occur twice or never, which
+    /// the value settles silently.
+    pub(crate) fn on_pick(mut self, on_pick: impl Fn(civil::DateTime) + 'static) -> Self {
+        self.on_pick = Some(Rc::new(on_pick));
+        self
+    }
 }
 
 impl IntoElement for DateTimeField {
@@ -139,12 +158,14 @@ impl IntoElement for DateTimeField {
             label,
             value,
             placeholder,
-            optional,
+            clearable,
+            inline,
             after,
             past,
             date_only,
             disabled,
             on_edit,
+            on_pick,
         } = self;
         let date_only: Rc<dyn Fn() -> bool> = date_only.unwrap_or_else(|| Rc::new(|| false));
         let reduced = reduce_motion();
@@ -188,7 +209,11 @@ impl IntoElement for DateTimeField {
                         Some(held) if untracked(|| picks_day()) => at.date().and_time(held.time()),
                         _ => at,
                     })
-                    .and_then(unix_seconds);
+                    .and_then(civil_time);
+                if let (Some(on_pick), Some(at)) = (&on_pick, next) {
+                    on_pick(at);
+                }
+                let next = next.and_then(unix_seconds);
                 if value.get_untracked() != next {
                     value.set(next);
                     if let Some(on_edit) = &on_edit {
@@ -213,7 +238,7 @@ impl IntoElement for DateTimeField {
             .time_accessibility_label(move || {
                 Some(SharedString::from(nsh_core::t!("calendar.time")))
             })
-            .cleanable(optional)
+            .cleanable(clearable)
             .clear_button(icon(Icon::Close, IconSize::Sm))
             .clear_button_accessibility_label(move || {
                 Some(SharedString::from(nsh_core::t!("common.clear")))
@@ -270,10 +295,13 @@ impl IntoElement for DateTimeField {
             .segment_class("text-sm tabular-nums px-0.5 rounded-sm focus:bg-accent")
             .render_segment(|entry: &TimeFieldSegmentEntry| time_segment(entry))
             .separator_class("text-sm text-muted-foreground")
-            .trigger(trigger(value, placeholder, optional, date_only));
+            .trigger(trigger(value, placeholder, clearable, date_only));
+        if inline {
+            return setting(tr(label)).field(picker).into_element();
+        }
         view()
             .gap_1()
-            .child(field_heading(label, optional))
+            .child(field_heading(label, false))
             .child(picker)
             .into_element()
     }
@@ -285,7 +313,7 @@ impl IntoElement for DateTimeField {
 fn trigger(
     value: Signal<Option<i64>>,
     placeholder: &'static str,
-    optional: bool,
+    clearable: bool,
     date_only: Rc<dyn Fn() -> bool>,
 ) -> View {
     let shown = move || {
@@ -329,7 +357,7 @@ fn trigger(
                 }),
         )
         .child(view().w(move || {
-            if optional && value.with(Option::is_some) {
+            if clearable && value.with(Option::is_some) {
                 CLEAR_SLOT
             } else {
                 px(0.0)
@@ -410,9 +438,7 @@ fn naive(at: civil::DateTime) -> Option<NaiveDateTime> {
     )
 }
 
-/// A wall-clock moment in the system's time zone as Unix seconds; a time
-/// skipped by a clock change takes the later offset's reading.
-fn unix_seconds(at: NaiveDateTime) -> Option<i64> {
+fn civil_time(at: NaiveDateTime) -> Option<civil::DateTime> {
     civil::DateTime::new(
         i16::try_from(at.year()).ok()?,
         i8::try_from(at.month()).ok()?,
@@ -422,10 +448,15 @@ fn unix_seconds(at: NaiveDateTime) -> Option<i64> {
         0,
         0,
     )
-    .ok()?
-    .to_zoned_datetime(local_zone())
     .ok()
-    .map(|at| at.timestamp().as_second())
+}
+
+/// A wall-clock moment in the system's time zone as Unix seconds; a time
+/// skipped by a clock change takes the later offset's reading.
+fn unix_seconds(at: civil::DateTime) -> Option<i64> {
+    at.to_zoned_datetime(local_zone())
+        .ok()
+        .map(|at| at.timestamp().as_second())
 }
 
 #[cfg(test)]

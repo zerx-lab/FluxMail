@@ -59,6 +59,10 @@ pub enum Query {
     ServerCertificate {
         protocol: ServerProtocol,
         endpoint: Endpoint,
+        /// The account whose server this is: it is reached by that
+        /// account's route. `None` follows the app's proxy.
+        #[serde(default)]
+        account: Option<AccountId>,
     },
     /// Every account's folders, by account in the order they were added.
     Mailboxes,
@@ -72,9 +76,32 @@ pub enum Query {
         /// with an empty list so a recovered account can be queried again.
         #[serde(default)]
         cached_only: Vec<AccountId>,
+        /// Also download the messages whose server does not tell what files
+        /// they hold. It costs a request each, and all but the heaviest are
+        /// transferred whole.
+        #[serde(default)]
+        download: bool,
     },
-    /// A page of complete groups in a stable order. Restart at zero if the
-    /// revision differs from the preceding page.
+    /// How far the account's old mail was looked through. Asks no server.
+    AttachmentArchive {
+        account: AccountId,
+    },
+    /// Looks through one batch of the account's mail that is older than what
+    /// is stored, and answers how far that came. The messages are not stored,
+    /// only the names and sizes of their files. Ask again to go on.
+    ScanAttachmentArchive {
+        account: AccountId,
+    },
+    /// Stores one message of the archive and lists its files, so that they
+    /// can be read like any other's. The answer has no files when they could
+    /// not be listed. `None` when its server has the message no more: the
+    /// archive has forgotten it then.
+    OpenArchived {
+        id: crate::ArchivedId,
+    },
+    /// A page of complete groups in a stable order, of stored mail and of
+    /// the files found in old mail. Restart at zero if the revision differs
+    /// from the preceding page.
     AttachmentResults {
         filter: crate::AttachmentFilter,
         offset: u32,
@@ -776,6 +803,21 @@ pub enum Query {
         source: crate::ArchiveSource,
         path: String,
     },
+    /// Writes messages to a path through the host the engine runs in, a
+    /// piece at a time, so that a folder larger than memory exports. A folder
+    /// or single messages make one mbox file
+    /// ([`ArchiveFormat::Mbox`](crate::ArchiveFormat)) or a Maildir directory
+    /// ([`ArchiveFormat::Maildir`](crate::ArchiveFormat)); an account makes a
+    /// directory with one file per folder, or a Maildir++ tree. A message
+    /// whose text is not stored is fetched from its server first, like
+    /// [`Query::MessageSource`]. A server that cannot be reached for a moment
+    /// is asked again for about two minutes before the export fails. A file
+    /// that is half written then is not left behind. Announces
+    /// [`Event::ExportProgress`] and ends early with
+    /// [`Command::StopExport`]. Refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind) by a host that cannot
+    /// write files.
+    ExportMail(crate::ExportRequest),
     /// A backup of the engine's settings as one JSON file with a format
     /// version: the accounts with their server settings (never a password
     /// or token), identities, rules and automatic replies, the proxy and
@@ -784,11 +826,41 @@ pub enum Query {
     /// new mail settings. Secret keys are in it only with a
     /// `secret_key_passphrase`, protected by it (a locked key, or one the
     /// engine cannot export, is left out and named in the warnings). Mail is
-    /// not part of it: see [`Query::ExportAccount`].
+    /// not part of it: see [`Query::ExportMail`].
     ExportBackup {
         #[serde(default)]
         #[debug(skip)]
         secret_key_passphrase: Option<String>,
+    },
+    /// Whether the settings changed on this device since `state`
+    /// ([`Event::SettingsApplied`]) was written.
+    SettingsEdited {
+        state: Option<Bytes>,
+        #[serde(default)]
+        left_out: Vec<EmailAddress>,
+    },
+    /// Merges this device's settings with the copy that the person's devices
+    /// share, setting by setting: what changed on one side since `state`
+    /// wins, and this device wins where both changed. Where there is no
+    /// `state` to tell, the two stay as they are. Changes nothing here: the
+    /// answer goes to the shared copy, then to [`Command::ApplySettings`].
+    ///
+    /// The shared copy never holds a password, a token, a secret key, or
+    /// what this device trusts (authorities, pins, verified keys). Automatic
+    /// replies and rules that send mail stay out as well: each device would
+    /// send its own. Rules and replies a mail server keeps are not in it,
+    /// because every device sees them there.
+    MergeSettings {
+        /// The shared copy; `None` when there is none yet.
+        cloud: Option<Bytes>,
+        state: Option<Bytes>,
+        /// Accounts of this device that are not shared. What the copy holds
+        /// of them stays as it is.
+        #[serde(default)]
+        left_out: Vec<EmailAddress>,
+        /// Accounts to take out of the shared copy.
+        #[serde(default)]
+        remove: Vec<EmailAddress>,
     },
     /// Which folders announce new mail and which senders are marked.
     NewMailSettings,
@@ -828,6 +900,9 @@ pub enum Response {
     Mailboxes(Vec<Mailbox>),
     Messages(Vec<MessageSummary>),
     RefreshAttachmentIndex(crate::AttachmentProgress),
+    AttachmentArchive(crate::ArchiveProgress),
+    ScanAttachmentArchive(crate::ArchiveProgress),
+    OpenArchived(Option<crate::AttachmentMatch>),
     AttachmentResults(crate::AttachmentResults),
     LocalMessageFiles(Option<crate::AttachmentMatch>),
     CompareAttachments(crate::AttachmentComparison),
@@ -944,7 +1019,10 @@ pub enum Response {
     ExportMailbox(crate::ExportReport),
     ExportAccount(crate::ExportReport),
     ExportArchive(crate::ExportReport),
+    ExportMail(crate::ExportReport),
     ExportBackup(crate::BackupExport),
+    SettingsEdited(bool),
+    MergeSettings(crate::SettingsMerge),
     NewMailSettings(crate::NewMailSettings),
     SenderGroups(Vec<crate::SenderGroup>),
     ScopePage(crate::ScopePage),
@@ -1295,6 +1373,11 @@ pub enum Command {
     /// Answered with [`Event::AttachmentIndexChanged`] when there are any;
     /// [`Query::RefreshAttachmentIndex`] then does the asking.
     RetryAttachments {
+        account: Option<AccountId>,
+    },
+    /// Forgets the files found in old mail that is only on the servers, and
+    /// how far it was looked through.
+    ClearAttachmentArchive {
         account: Option<AccountId>,
     },
     /// Appends the messages of `data` to the folder, with the read, answered,
@@ -2251,6 +2334,11 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checks: Vec<crate::ImportCheck>,
     },
+    /// Ends the running export to `path` ([`Query::ExportMail`]), which then
+    /// fails. Without effect when none runs.
+    StopExport {
+        path: String,
+    },
     /// Restores the settings of a backup ([`Query::ExportBackup`]). Accounts
     /// are matched by address: one the engine lacks is made, with its server
     /// settings and no credentials; one it has keeps its server settings,
@@ -2279,6 +2367,21 @@ pub enum Command {
         #[serde(default)]
         #[debug(skip)]
         secret_key_passphrase: Option<String>,
+    },
+    /// Brings this device up to `data`, the shared copy as
+    /// [`Query::MergeSettings`] made it, with the same `state` and
+    /// `left_out`. An account's server settings are never changed and no
+    /// account is removed; one that is not here is made only when `add`
+    /// names it, without credentials. Tags and keys are added, never
+    /// removed, and a proxy is only set where there is none. Answered with
+    /// [`Event::SettingsApplied`] besides the events of each change.
+    ApplySettings {
+        data: Bytes,
+        state: Option<Bytes>,
+        #[serde(default)]
+        left_out: Vec<EmailAddress>,
+        #[serde(default)]
+        add: Vec<EmailAddress>,
     },
     /// Decides whether new mail in a folder is announced
     /// ([`Event::NewMail`]); `None` goes back to the default, which announces
@@ -2630,8 +2733,13 @@ pub enum Event {
     /// messages stay. One that is refused or fails before that changed no
     /// folder's mail: it is answered with the failure and publishes none.
     MailImported(crate::ImportReport),
+    /// How far an export is ([`Query::ExportMail`]): once its messages are
+    /// counted, about every second from then on, and at its last message.
+    ExportProgress(crate::ExportProgress),
     /// What a restored backup did, after the events of its changes.
     BackupRestored(crate::RestoreReport),
+    /// [`Command::ApplySettings`] ended.
+    SettingsApplied(crate::SettingsApplied),
     /// The new mail settings after a change made here, replacing what was
     /// known.
     NewMailSettingsChanged(crate::NewMailSettings),
@@ -4610,10 +4718,19 @@ mod tests {
     #[test]
     fn network_requests_and_answers_survive_json() {
         round_trip(&Query::NetworkSettings);
-        round_trip(&Query::ServerCertificate {
+        let lookup = |account| Query::ServerCertificate {
             protocol: ServerProtocol::ManageSieve,
             endpoint: endpoint("imap.example.com", 4190, Security::StartTls),
-        });
+            account,
+        };
+        round_trip(&lookup(None));
+        round_trip(&lookup(Some(crate::AccountId::new(2))));
+        let mut unnamed = serde_json::to_value(lookup(None)).unwrap();
+        unnamed["data"].as_object_mut().unwrap().remove("account");
+        assert_eq!(
+            serde_json::from_value::<Query>(unnamed).unwrap(),
+            lookup(None)
+        );
         round_trip(&Response::NetworkSettings(network_settings()));
         round_trip(&Response::NetworkSettings(NetworkSettings::default()));
         round_trip(&Response::ServerCertificate(vec![certificate()]));
@@ -5101,6 +5218,7 @@ mod tests {
             before: None,
             limit: 50,
             cached_only: vec![AccountId::new(1)],
+            download: true,
         });
         round_trip(&Response::AttachmentResults(crate::AttachmentResults {
             revision: 42,
@@ -5765,6 +5883,10 @@ mod tests {
                 text: "> Hi".to_owned(),
                 html: "<blockquote>Hi</blockquote>".to_owned(),
             }),
+            schedule: Some(crate::ScheduledSend {
+                at: 1_900_000_000,
+                server_hold: true,
+            }),
         })));
         round_trip(&Response::RemoteContentRules(vec![
             rule.clone(),
@@ -6144,15 +6266,25 @@ mod tests {
     #[test]
     fn transfer_queries_commands_and_events_round_trip_through_json() {
         use crate::{
-            ArchiveFormat, BackupExport, ExportReport, MailboxNotify, NewMailSettings,
-            RestoreReport,
+            ArchiveFormat, BackupExport, ExportFilter, ExportProgress, ExportReport, ExportRequest,
+            ExportSource, MailboxNotify, NewMailSettings, RestoreReport,
         };
 
         let mailbox = MailboxId::new(3);
         let account = AccountId::new(1);
-        round_trip(&Query::ExportMailbox {
-            mailbox,
-            format: ArchiveFormat::Maildir,
+        for source in [
+            ExportSource::Mailbox(mailbox),
+            ExportSource::Account(account),
+        ] {
+            round_trip(&Query::ExportMail(ExportRequest {
+                source,
+                filter: ExportFilter::default(),
+                format: ArchiveFormat::Maildir,
+                server: true,
+                path: "/tmp/inbox".to_owned(),
+            }));
+        }
+        round_trip(&Command::StopExport {
             path: "/tmp/inbox".to_owned(),
         });
         round_trip(&Query::ExportAccount {
@@ -6176,17 +6308,20 @@ mod tests {
             });
         }
         round_trip(&Response::ExportArchive(ExportReport::default()));
+        round_trip(&Event::ExportProgress(ExportProgress {
+            path: "/tmp/inbox".to_owned(),
+            done: 2,
+            total: 9,
+        }));
         round_trip(&Query::ExportBackup {
             secret_key_passphrase: Some("correct horse".to_owned()),
         });
         round_trip(&Query::NewMailSettings);
-        round_trip(&Response::ExportMailbox(ExportReport::default()));
-        round_trip(&Response::ExportAccount(ExportReport {
+        round_trip(&Response::ExportMail(ExportReport {
             folders: 2,
             messages: 9,
-            skipped: 0,
-            unreadable: 0,
             bytes: 1234,
+            ..ExportReport::default()
         }));
         round_trip(&Response::ExportBackup(BackupExport {
             data: Bytes(b"{}".to_vec()),
@@ -6263,6 +6398,33 @@ mod tests {
             logo: None,
         });
         round_trip(&Event::BackupRestored(RestoreReport::default()));
+        round_trip(&Query::SettingsEdited {
+            state: None,
+            left_out: Vec::new(),
+        });
+        round_trip(&Query::MergeSettings {
+            cloud: Some(Bytes(b"{}".to_vec())),
+            state: None,
+            left_out: vec![EmailAddress::parse("ada@example.com").unwrap()],
+            remove: Vec::new(),
+        });
+        round_trip(&Response::SettingsEdited(true));
+        round_trip(&Response::MergeSettings(crate::SettingsMerge {
+            data: Bytes(b"{}".to_vec()),
+            changed: true,
+            offered: vec![EmailAddress::parse("ada@example.com").unwrap()],
+            withdrawn: Vec::new(),
+        }));
+        round_trip(&Command::ApplySettings {
+            data: Bytes(b"{}".to_vec()),
+            state: Some(Bytes(b"{}".to_vec())),
+            left_out: Vec::new(),
+            add: vec![EmailAddress::parse("ada@example.com").unwrap()],
+        });
+        round_trip(&Event::SettingsApplied(crate::SettingsApplied {
+            state: Bytes(b"{}".to_vec()),
+            unfinished: true,
+        }));
         round_trip(&Event::MailImported(crate::ImportReport {
             request: None,
             local_inbox: None,

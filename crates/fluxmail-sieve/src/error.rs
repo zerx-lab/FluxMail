@@ -51,6 +51,9 @@ pub(crate) fn from_io(error: &io::Error) -> RemoteError {
     if let Some(untrusted) = fluxmail_net::untrusted(error) {
         return RemoteError::new(RemoteErrorKind::UntrustedCertificate, untrusted.to_string());
     }
+    if let Some(message) = fluxmail_net::incompatible(error) {
+        return no_connection(message);
+    }
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
             no_connection("timed out waiting for the server")

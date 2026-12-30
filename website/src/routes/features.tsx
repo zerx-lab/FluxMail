@@ -18,15 +18,21 @@ export const Route = createFileRoute("/features")({
 });
 
 function Features() {
-  const { features } = useCopy();
+  const { features, nav } = useCopy();
   return (
     <>
-      <PageTitle title={features.title} lead={features.lead} />
-      {features.groups.map(({ id, title, lead, items }) => (
+      <PageTitle kicker={nav.features} title={features.title} lead={features.lead} />
+      {features.groups.map(({ id, title, lead, items }, groupIndex) => (
         <section key={id} id={id} aria-labelledby={`${id}-title`} className="border-t border-line">
           <div className="shell grid gap-10 py-16 md:py-24 lg:grid-cols-[1fr_2fr]">
             <div className="lg:sticky lg:top-28 lg:self-start">
-              <h2 id={`${id}-title`} className="text-title">
+              <p className="reveal flex items-center gap-3 font-mono text-xs tracking-[0.18em] text-muted uppercase">
+                <span className="text-accent tabular-nums">
+                  {String(groupIndex + 1).padStart(2, "0")}
+                </span>
+                <span aria-hidden="true" className="h-px w-8 bg-line" />
+              </p>
+              <h2 id={`${id}-title`} className="mt-5 text-title">
                 {title}
               </h2>
               <p className="mt-3 max-w-xs text-lg text-muted">{lead}</p>

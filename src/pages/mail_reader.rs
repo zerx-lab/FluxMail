@@ -22,7 +22,8 @@ use fluxmail_proto::{
     TranslationRequest, attachment_kind,
 };
 use nsh_core::{
-    element::{blocking, open_url, set_clipboard_text},
+    TouchEvent, TouchPhase,
+    element::{blocking, dark, desktop::perform_menu_role, open_url, set_clipboard_text},
     prelude::*,
     web_resource::{WebResource, WebResourceRequest},
 };
@@ -44,6 +45,7 @@ use crate::{
         ensure_extensions,
     },
     i18n::tr,
+    mail_colors::{Look, pixels_message},
     mail_html_translate::{HtmlTranslationPlan, needs_translation},
     mail_security::{
         BridgeMessage, LinkDecision, LinkWarning, PreparedHtml, ZoomStep, build_safe_html_document,
@@ -51,9 +53,9 @@ use crate::{
         inspect_link, is_dangerous_attachment, parse_bridge_message, sanitize_filename,
         truncate_source_preview, visible_attachments,
     },
-    nav::{ComposeRequest, Nav, ensure_nav},
+    nav::{ComposeRequest, Nav, Tab, ensure_nav},
     store::{
-        Message, MoveKind, MoveReceipt, Moved, Store,
+        MailShade, Message, MoveKind, MoveReceipt, Moved, Store,
         folders::{ArchiveTarget, archive_target},
         use_preferences, use_store,
     },
@@ -413,6 +415,30 @@ fn selected_message(
     });
     let (cid_tx, cid_rx) = async_channel::unbounded::<WebResourceRequest>();
     cid_route.connect(cid_tx);
+    // The shade picked for this message, until another opens.
+    let picked_shade = signal(None::<MailShade>);
+    let kept_shade = computed(move || {
+        sender_address.with(|address| {
+            address
+                .as_deref()
+                .and_then(|address| prefs.sender_shade(address))
+        })
+    });
+    let look = styled::mail_look(move || {
+        picked_shade
+            .get()
+            .or_else(|| kept_shade.get())
+            .or_else(|| (!prefs.adapts_mail()).then_some(MailShade::Light))
+    });
+    let page_light = signal(false);
+    let light_paper = computed(move || dark() && page_light.get());
+    let shown_shade = move || {
+        if light_paper.get() {
+            MailShade::Light
+        } else {
+            MailShade::Dark
+        }
+    };
     spawn(async move {
         while let Ok(request) = cid_rx.recv().await {
             if request.is_cancelled() {
@@ -438,7 +464,16 @@ fn selected_message(
                 continue;
             }
             match bytes {
-                Ok(bytes) => request.respond(WebResource::new(mime, Arc::unwrap_or_clone(bytes))),
+                Ok(bytes) => {
+                    if untracked(dark) {
+                        let (url, image) = (request.url().to_owned(), Arc::clone(&bytes));
+                        let pixels = blocking(move || pixels_message(&url, &image)).await;
+                        if let Ok(Some(pixels)) = pixels {
+                            zoom.tell_page(pixels);
+                        }
+                    }
+                    request.respond(WebResource::new(mime, Arc::unwrap_or_clone(bytes)));
+                }
                 Err(_) => request.fail(),
             }
         }
@@ -949,7 +984,7 @@ fn selected_message(
                 .and_then(|body| body.verification_code.as_deref().cloned())
         })
     };
-    let (remote_marked, remote_content) = notices::RemoteContent {
+    let remote_content = notices::RemoteContent {
         store,
         owner: message_owner,
         id,
@@ -1077,6 +1112,52 @@ fn selected_message(
         .child(phone.then(ui::menu_separator))
         .child(message_actions::menu(store, action_targets))
         .child(ui::menu_separator())
+        .child(when(
+            move || dark() && shows_html.get() && !light_paper.get(),
+            move || {
+                ui::menu_item(Some(Icon::Sun), tr("mail.reader.show_light"), move || {
+                    picked_shade.set(Some(MailShade::Light));
+                })
+            },
+        ))
+        .child(when(
+            move || shows_html.get() && light_paper.get(),
+            move || {
+                ui::menu_item(Some(Icon::Moon), tr("mail.reader.show_dark"), move || {
+                    picked_shade.set(Some(MailShade::Dark));
+                })
+            },
+        ))
+        .child(when(
+            move || {
+                dark()
+                    && shows_html.get()
+                    && sender_address.with(Option::is_some)
+                    && (picked_shade.with(Option::is_some) || kept_shade.with(Option::is_some))
+            },
+            move || {
+                let kept = move || kept_shade.get() == Some(shown_shade());
+                ui::toggle_menu_item(
+                    move || {
+                        nsh_core::t!(match shown_shade() {
+                            MailShade::Light => "mail.reader.sender_light",
+                            MailShade::Dark => "mail.reader.sender_dark",
+                        })
+                    },
+                    kept,
+                    move || {
+                        untracked(|| {
+                            let shade = (!kept()).then(shown_shade);
+                            // Forgetting it changes later messages, not this.
+                            picked_shade.set(Some(shown_shade()));
+                            if let Some(address) = sender_address.get() {
+                                prefs.set_sender_shade(&address, shade);
+                            }
+                        });
+                    },
+                )
+            },
+        ))
         .child(when(
             move || shows_html.get() && zoom.can(ZoomStep::Actual),
             move || {
@@ -1220,14 +1301,7 @@ fn selected_message(
     };
     let keep_notices_clear = store.notifications().pin_bottom_bar();
     let reply_height = signal(0.0);
-    effect(move || {
-        let mark = if remote_marked.get() {
-            styled::corner_mark_clearance().0
-        } else {
-            0.0
-        };
-        keep_notices_clear(reply_height.get() + mark);
-    });
+    effect(move || keep_notices_clear(reply_height.get()));
     let extension_actions = extensions.render_slot_with(SlotId::ReaderActions, message_ctx);
     let reading_options = reading_options.into_element();
     if let Some(bars) = ui::phone::Bars::current() {
@@ -1423,6 +1497,8 @@ fn selected_message(
         )
     };
 
+    // The next message's text has not been pressed.
+    cleanup(move || nav.set_pressed_in_reader(false));
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -1434,69 +1510,80 @@ fn selected_message(
         // Unkeyed, the next message reuses these native nodes: its HTML loads
         // into the warm WebView instead of a new one (process, data store and
         // a few frames). `styled::message` resets the scroll offset.
-        .child(styled::message(
-            zoom,
-            hovered_link,
-            extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
-                dynamic(move || {
-                    envelope.with(|envelope| {
-                        envelope.as_ref().map_or_else(
-                            || view().into_element(),
-                            |envelope| envelope.view(store, trust),
-                        )
+        .child(
+            styled::message(
+                zoom,
+                hovered_link,
+                extensions.render_surface_with(SurfaceId::ReaderEnvelope, message_ctx, move || {
+                    dynamic(move || {
+                        envelope.with(|envelope| {
+                            envelope.as_ref().map_or_else(
+                                || view().into_element(),
+                                |envelope| envelope.view(store, trust),
+                            )
+                        })
                     })
-                })
-            }),
-            view()
-                .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
-                .child(notices),
-            focus.body(
-                move || show_loading.get(),
-                styled::body_slot(
+                }),
+                view()
+                    .child(extensions.render_slot_with(SlotId::ReaderHeader, message_ctx))
+                    .child(notices),
+                focus.body(
                     move || show_loading.get(),
-                    view()
-                        .gap_4()
-                        .child(dynamic(move || {
-                            message_content(ReaderContentCtx {
+                    styled::body_slot(
+                        move || show_loading.get(),
+                        view()
+                            .gap_4()
+                            .child(dynamic(move || {
+                                message_content(ReaderContentCtx {
+                                    id,
+                                    body,
+                                    prepared_html,
+                                    shows_html,
+                                    translated,
+                                    show_translated,
+                                    web_unavailable,
+                                    actions,
+                                })
+                            }))
+                            // Outside the region above: the pane's next message
+                            // reconciles onto this web view and only loads its HTML.
+                            .child(message_web(MessageWeb {
+                                look,
+                                page_light,
+                                light_paper,
+                                store,
+                                nav,
                                 id,
-                                body,
                                 prepared_html,
                                 shows_html,
-                                translated,
-                                show_translated,
+                                link_risk,
                                 web_unavailable,
-                                actions,
-                            })
-                        }))
-                        // Outside the region above: the pane's next message
-                        // reconciles onto this web view and only loads its HTML.
-                        .child(message_web(MessageWeb {
-                            store,
-                            nav,
-                            id,
-                            prepared_html,
-                            shows_html,
-                            link_risk,
-                            web_unavailable,
-                            web_height,
-                            zoom,
-                            web_ready,
-                            hovered_link,
-                            pending_link,
-                            cid_route,
-                        })),
+                                web_height,
+                                zoom,
+                                web_ready,
+                                hovered_link,
+                                pending_link,
+                                cid_route,
+                            })),
+                    ),
                 ),
-            ),
-            // Fetch history in parallel, but don't let it flash in the empty
-            // body slot and jump down when the first HTML height arrives.
-            view()
-                .style_when(move || body_loading.get(), |style| style.hidden())
-                .child(super::mail_list::conversation(store, nav, id, selected)),
-            remote_content,
-        ))
+                // Fetch history in parallel, but don't let it flash in the empty
+                // body slot and jump down when the first HTML height arrives.
+                view()
+                    .style_when(move || body_loading.get(), |style| style.hidden())
+                    .child(super::mail_list::conversation(store, nav, id, selected)),
+                remote_content,
+            )
+            // A tab's reader hides the list: nothing there contends for the key.
+            .on_touch(move |event: &TouchEvent| {
+                if is_desktop() && event.phase == TouchPhase::Start && nav.active() == Tab::Mail {
+                    nav.set_pressed_in_reader(true);
+                }
+            }),
+        )
         .child(extensions.render_slot_with(SlotId::ReaderFooter, message_ctx))
         // The reply field sits on the pane's bottom edge, where notices
-        // appear: they keep above it, and above the mark in the corner.
+        // appear: they keep above it.
         .child(if phone {
             phone_commands().into_element()
         } else {
@@ -1688,7 +1775,7 @@ struct ReaderContentCtx {
 }
 
 /// What the message's web view reads and reports to.
-struct MessageWeb {
+struct MessageWeb<L> {
     store: Store,
     nav: Nav,
     id: MessageId,
@@ -1702,6 +1789,9 @@ struct MessageWeb {
     hovered_link: Signal<Option<SharedString>>,
     pending_link: Signal<Option<(SharedString, Vec<LinkWarning>)>>,
     cid_route: CidRoute,
+    look: L,
+    page_light: Signal<bool>,
+    light_paper: Memo<bool>,
 }
 
 /// How long a clicked link waits for the check of the sender before it asks.
@@ -1711,7 +1801,7 @@ const SENDER_CHECK_WAIT: std::time::Duration = std::time::Duration::from_millis(
 /// the tree then too, so the web view outlives plain and loading messages.
 /// Without HTML it loads an empty page: a reused web view never shows the
 /// previous message under this one's envelope while its body loads.
-fn message_web(web: MessageWeb) -> impl IntoElement {
+fn message_web(web: MessageWeb<impl Fn() -> Look + Copy + 'static>) -> impl IntoElement {
     let MessageWeb {
         store,
         nav,
@@ -1726,6 +1816,9 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
         hovered_link,
         pending_link,
         cid_route,
+        look,
+        page_light,
+        light_paper,
     } = web;
     let document = move || {
         prepared_html.with(|prepared| {
@@ -1752,7 +1845,11 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
     view()
         .style_when(move || !shows_html.get(), |style| style.hidden())
         .child(styled::html_body(
-            document,
+            styled::Page {
+                html: document,
+                look,
+                light_paper: move || light_paper.get(),
+            },
             zoom,
             web_height,
             web_ready,
@@ -1790,6 +1887,8 @@ fn message_web(web: MessageWeb) -> impl IntoElement {
                         }
                     }
                     BridgeMessage::Zoom(step) => zoom.zoom_from_page(step),
+                    BridgeMessage::Menu(role) => perform_menu_role(role),
+                    BridgeMessage::Paper { light } => page_light.set(light),
                     BridgeMessage::Hover(href) => hovered_link.set(href.map(SharedString::from)),
                     BridgeMessage::Link { href, text } => {
                         let risk = link_risk.get_untracked();
@@ -2085,10 +2184,13 @@ impl BodyHandle {
 struct Envelope {
     subject: Option<SharedString>,
     sender: Option<Correspondent>,
-    /// The folder of the message, whose being junk hides the logo.
+    /// The folder of the message; one of junk makes it junk too.
     mailbox: MailboxId,
+    /// The message is marked junk. Junk shows no logo, and no avatar at all
+    /// unless the sender's contact has a photo.
+    junk: bool,
     /// The sender may show their domain's logo: they are the message's own
-    /// `From` (not a claim inside it) and the message is not marked junk.
+    /// `From`, not a claim inside it.
     logo: bool,
     to: Vec<Correspondent>,
     cc: Vec<Correspondent>,
@@ -2133,12 +2235,13 @@ impl Envelope {
             subject: (!subject.trim().is_empty()).then(|| SharedString::from(subject.to_owned())),
             sender: from.cloned(),
             mailbox: message.mailbox,
+            junk: message.junk_state() == JunkState::Junk,
             logo: from.is_some_and(|from| {
                 message
                     .from
                     .as_ref()
                     .is_some_and(|own| own.address.eq_ignore_ascii_case(&from.address))
-            }) && message.junk_state() != JunkState::Junk,
+            }),
             to: to.to_vec(),
             cc: cc.to_vec(),
             bcc: body.and_then(|body| addresses(body.bcc.iter())),
@@ -2197,17 +2300,15 @@ impl Envelope {
             .gap_1p5()
             .child(content)
             .child(trust.mark());
+        let (mailbox, marked) = (self.mailbox, self.junk);
+        let junk = move || marked || store.is_junk_folder(mailbox);
         let picture = {
             let address = self.sender.as_ref().map(|from| from.address.clone());
-            let (mailbox, logo) = (self.mailbox, self.logo);
+            let logo = self.logo;
             let prefs = use_preferences();
             move || {
                 let address = address.as_deref()?;
-                store.avatar(
-                    address,
-                    logo && !store.is_junk_folder(mailbox),
-                    prefs.site_icons(),
-                )
+                store.avatar(address, logo && !junk(), prefs.site_icons())
             }
         };
         styled::envelope(
@@ -2218,6 +2319,7 @@ impl Envelope {
             },
             name,
             picture,
+            junk,
             content,
             self.date.clone(),
             fields,

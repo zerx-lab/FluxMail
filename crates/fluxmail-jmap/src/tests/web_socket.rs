@@ -63,6 +63,15 @@ fn a_wait_opens_the_socket_signed_in_and_enables_push() {
 }
 
 #[test]
+fn a_socket_url_without_a_host_gets_the_sessions() {
+    let fake = socket_only();
+    fake.with(|model| model.config.relative_urls = true);
+    let mut session = connect(&fake);
+    session.wait(SHORT).unwrap();
+    fake.await_sockets(1);
+}
+
+#[test]
 fn news_over_the_socket_wakes_a_wait() {
     let fake = socket_only();
     let mut session = connect(&fake);

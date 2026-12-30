@@ -133,6 +133,40 @@ fn sharing_a_mailbox_writes_share_with_and_reads_it_back_as_letters() {
 }
 
 #[test]
+fn a_share_made_meanwhile_is_not_overwritten_by_the_first_one() {
+    let fake = sharing_server();
+    let mut session = connect(&fake);
+    let inbox = fake.with(|model| model.mailbox("Inbox"));
+    // Read as shared with nobody, and shared by somebody else before the
+    // write arrives.
+    fake.with(|model| {
+        model.share_before_set = Some((
+            "Inbox".to_owned(),
+            "p3".to_owned(),
+            json!({"mayReadItems": true}),
+        ));
+    });
+
+    session.set_folder_acl(&inbox, "p2", "lr").unwrap();
+
+    assert_eq!(
+        session.folder_acl(&inbox).unwrap(),
+        [entry("p2", "lr"), entry("p3", "lr")]
+    );
+}
+
+#[test]
+fn stopping_a_share_somebody_else_stopped_already_succeeds() {
+    let fake = sharing_server();
+    let mut session = connect(&fake);
+    let inbox = fake.with(|model| model.mailbox("Inbox"));
+
+    session.delete_folder_acl(&inbox, "p2").unwrap();
+
+    assert_eq!(session.folder_acl(&inbox).unwrap(), []);
+}
+
+#[test]
 fn rights_without_a_letter_are_listed_and_outlast_a_change() {
     let fake = sharing_server();
     let mut session = connect(&fake);

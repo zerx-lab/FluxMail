@@ -9,6 +9,7 @@
 
 use base64::Engine as _;
 
+use super::MAX_UNPACKED_FILES;
 use crate::compose::mime_type_for;
 
 /// A file a text body carried.
@@ -40,9 +41,25 @@ fn candidate(body: &[u8]) -> bool {
         .any(|mark| body.windows(mark.len()).any(|window| window == *mark))
 }
 
+/// What the blocks of a message's text parts may still give together.
+pub(super) struct Budget {
+    files: usize,
+    binhex: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            files: MAX_UNPACKED_FILES,
+            binhex: MAX_BINHEX,
+        }
+    }
+}
+
 /// The files of the encoded blocks in `body`, and what remains of it;
-/// `None` when it holds no block.
-pub(super) fn extract(body: &[u8]) -> Option<Extracted> {
+/// `None` when it holds no block. Blocks past the `budget`, which it lowers
+/// by what it takes, stay in the text.
+pub(super) fn extract(body: &[u8], budget: &mut Budget) -> Option<Extracted> {
     if !candidate(body) {
         return None;
     }
@@ -56,15 +73,19 @@ pub(super) fn extract(body: &[u8]) -> Option<Extracted> {
         .unwrap_or(0);
     let mut rest = Vec::with_capacity(body.len());
     let mut files = Vec::new();
-    let mut binhex_left = MAX_BINHEX;
     let mut at = 0;
     while let Some(line) = lines.get(at) {
-        let block = uu(&lines, at)
-            .or_else(|| (at < yenc_end).then(|| yenc(&lines, at)).flatten())
-            .or_else(|| binhex(&lines, at, &mut binhex_left));
+        let block = (budget.files > 0)
+            .then(|| {
+                uu(&lines, at)
+                    .or_else(|| (at < yenc_end).then(|| yenc(&lines, at)).flatten())
+                    .or_else(|| binhex(&lines, at, &mut budget.binhex))
+            })
+            .flatten();
         match block {
             Some((file, used)) => {
                 files.push(file);
+                budget.files -= 1;
                 at += used;
             }
             None => {
@@ -257,7 +278,7 @@ fn number(text: &[u8]) -> Option<u64> {
 
 // BinHex 4.0
 
-/// How many bytes the BinHex blocks of one text may hold together. Their
+/// How many bytes the BinHex blocks of one message may hold together. Their
 /// run-length coding can make 95 bytes of each character; without it, a
 /// message of 25 MB carries less than a third of this.
 const MAX_BINHEX: usize = 64 << 20;
@@ -392,6 +413,10 @@ fn crc(bytes: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract(body: &[u8]) -> Option<Extracted> {
+        super::extract(body, &mut Budget::default())
+    }
 
     fn uuencode(name: &str, data: &[u8]) -> String {
         let mut out = format!("begin 644 {name}\n");
@@ -662,6 +687,40 @@ mod tests {
         assert!(super::binhex(&lines, 0, &mut left).is_some());
         assert_eq!(left, 1);
         assert_eq!(super::binhex(&lines, 0, &mut left), None);
+    }
+
+    #[test]
+    fn a_listed_file_is_the_one_its_number_opens() {
+        // The first text claims all the room there is for BinHex, so the
+        // block of the second stays in the text and the picture is its first
+        // file.
+        let mut claim = binhex_header("claim", u32::try_from(MAX_BINHEX).unwrap());
+        claim.push(0);
+        let second = format!(
+            "{}{}",
+            binhex("hidden.exe", b"hidden"),
+            uuencode("photo.jpg", b"photo")
+        );
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\n{}\r\n\
+             --b\r\nContent-Type: text/plain\r\n\r\n{second}\r\n--b--\r\n",
+            binhex_text(&claim),
+        );
+        let body = crate::parse::body(fluxmail_proto::MessageId::new(1), raw.as_bytes());
+        let listed: Vec<_> = body
+            .attachments
+            .iter()
+            .map(|file| (file.name.as_deref(), file.part.clone()))
+            .collect();
+        let [(name, part)] = listed.as_slice() else {
+            panic!("{listed:?}");
+        };
+        assert_eq!(*name, Some("photo.jpg"));
+        assert_eq!(
+            crate::parse::part(raw.as_bytes(), part).as_deref(),
+            Some(b"photo".as_slice())
+        );
     }
 
     #[test]

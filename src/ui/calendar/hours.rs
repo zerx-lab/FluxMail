@@ -13,6 +13,7 @@ use super::{
 };
 use crate::ui::{
     date::hour_label,
+    layout::while_laid_out,
     motion::settle,
     tokens::{HAIRLINE, RING_WIDTH, chip_radius, small_radius},
 };
@@ -365,12 +366,12 @@ where
         .child(
             area.flex_1()
                 .min_h(px(0.0))
-                .on_layout(move |bounds: &Bounds<Points>| {
+                .on_layout(while_laid_out(move |bounds| {
                     on_size(Size::new(
                         (bounds.size.width - HOURS_WIDTH).max(Points::ZERO),
                         bounds.size.height,
                     ));
-                })
+                }))
                 .child(
                     scroll()
                         .test_id("calendar-hours")

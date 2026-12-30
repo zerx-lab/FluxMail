@@ -62,8 +62,9 @@ mod worker;
 pub use clock::{Clock, SystemClock};
 pub use contacts::{
     AddressBookConnector, AddressBookSession, BookChanges, BookState, Condition, ContactCandidate,
-    ContactLink, ContactRosterWrite, ContactState, RemoteAddressBook, RemoteCard, RemoteEntry,
-    Removed, Stored, StoredAddressBook, StoredContact, contact_search_text, saved_vcard_details,
+    ContactLink, ContactRosterWrite, ContactState, Fetched, RemoteAddressBook, RemoteCard,
+    RemoteEntry, Removed, Stored, StoredAddressBook, StoredContact, contact_search_text,
+    saved_vcard_details,
 };
 pub use crypto::{
     AutocryptHeader, AutocryptSetupKey, CertificateTrust, CertificateUsage, Crypto, CryptoError,
@@ -110,20 +111,21 @@ pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::CalendarReminderFire;
 pub use storage::InvitationProof;
 pub use storage::{
-    AttachmentListing, AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage,
-    DkimSetup, Filing, FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee,
-    InvitationDispatch, InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess,
-    MailboxRecord, MailboxSwitched, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef,
-    MessageText, NetworkOptions, NewCopy, NewKey, NewMessage, NewOp, NewOutbox, ObjectRef, OpId,
-    OpKind, OutboxCopy, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, RecordChange,
-    RecordSource, Relocated, Relocation, Schedule, SenderLogoRecord, SiteIconRecord, Storage,
-    StorageError, StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts,
-    accepted, partial, undelivered,
+    ARCHIVE_LIMIT, ARCHIVED_BY_DATE, ArchiveCoverage, ArchivedFiles, AttachmentListing,
+    AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage, DkimSetup, Filing,
+    FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee, InvitationDispatch,
+    InvitationRecord, JunkModel, JunkTraining, LocalRules, MailboxAccess, MailboxRecord,
+    MailboxSwitched, MailboxUpdate, MailboxesReplaced, MessageLocation, MessageRef, MessageText,
+    NetworkOptions, NewCopy, NewKey, NewMessage, NewOp, NewOutbox, ObjectRef, OpId, OpKind,
+    OutboxCopy, OutboxEntry, OutboxPhase, QueueImport, QueuedOp, RecordChange, RecordSource,
+    Relocated, Relocation, Schedule, SenderLogoRecord, SiteIconRecord, Storage, StorageError,
+    StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, partial,
+    undelivered,
 };
 pub use store_remote::{
-    BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem, RemoteReceipt,
-    SearchHits, ServerIdentity, ServerRule, StoreConnector, StoreFeatures, StoreSession,
-    SubmissionStatus,
+    ArchivePage, BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem,
+    RemoteReceipt, SearchHits, ServerIdentity, ServerRule, StoreConnector, StoreFeatures,
+    StoreSession, SubmissionStatus,
 };
 pub use submit::{
     Envelope, FutureRelease, SmtpFinalReply, SmtpTransfer, StoredPart, Submission,

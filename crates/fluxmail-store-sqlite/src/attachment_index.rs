@@ -191,7 +191,7 @@ pub(crate) fn retry(
     })
 }
 
-fn folded<'a>(contacts: impl Iterator<Item = &'a Correspondent>) -> String {
+pub(crate) fn folded<'a>(contacts: impl Iterator<Item = &'a Correspondent>) -> String {
     let mut result = String::new();
     for contact in contacts {
         for value in contact.name.iter().chain(std::iter::once(&contact.address)) {

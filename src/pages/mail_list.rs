@@ -26,20 +26,22 @@ pub(super) use split::{reader_handle, reader_in_front, split_options, split_read
 pub(super) use swipes::action_label as swipe_label;
 
 use fluxmail_proto::{
-    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailView,
+    AccountId, Correspondent, Event, FailureKind, GmailView, JunkState, MailCategory, MailView,
     Mailbox as Folder, MailboxId, MailboxRole, MessageId, MessageScope, MessageSummary,
     RemoteSearch, SavedSearchId, Screening, Search, SearchCriteria, SearchCursor, SearchScope,
 };
 use nsh_base::ColumnVisibility;
-use nsh_core::{element::StyleRefinement, prelude::*};
+use nsh_core::{TouchEvent, TouchPhase, prelude::*};
 
 use crate::{
     commands::{ListTarget, MailTargets, OrganizerSection, TriageAction, TriageTarget},
     extensions::{MailboxContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{ComposeRequest, Mailbox, Nav, SettingsSection, Tab, ensure_nav},
-    store::{ColumnLayout, InboxLayout, Load, Message, Store, use_preferences, use_store},
-    ui::{self, ButtonSize, GUTTER, HAIRLINE, Icon, PaneSurface, Variant},
+    store::{
+        ColumnLayout, InboxLayout, Load, Message, Preferences, Store, use_preferences, use_store,
+    },
+    ui::{self, Icon, PaneSurface, RING_WIDTH, Variant},
 };
 
 const PAGE_SIZE: u32 = 50;
@@ -101,6 +103,8 @@ impl ArchiveSource {
 #[derive(PartialEq)]
 struct Page {
     source: Source,
+    /// How many rows were asked for. Changes since may have taken some away.
+    limit: u32,
     rows: Vec<Rc<MessageSummary>>,
     more: bool,
     next: Option<SearchCursor>,
@@ -233,6 +237,7 @@ impl Page {
         }
         Some(Self {
             source: self.source.clone(),
+            limit: self.limit,
             rows,
             more: self.more,
             next: self.next.clone(),
@@ -489,6 +494,9 @@ pub(super) struct MailList {
     revoked: Signal<Option<Source>>,
     blocked: Memo<Option<&'static str>>,
     filter: Signal<Filter>,
+    /// The split-inbox category the unified inbox shows while it is laid out
+    /// by category; `None` shows the whole inbox.
+    inbox_category: Signal<Option<MailCategory>>,
     limit: Signal<u32>,
     selection: Signal<Option<MessageId>>,
     auto_selected: Signal<bool>,
@@ -507,6 +515,20 @@ pub(super) struct MailList {
     /// The messages the groups show, in their order.
     grouped_rows: Signal<Vec<Rc<MessageSummary>>>,
     batch: batch::Selection,
+    /// The message the first click of a double click hit.
+    first_click: Stored<Option<MessageId>>,
+}
+
+/// What a press on a message row is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowPress {
+    /// A first click, or a key.
+    Single,
+    /// The second click of a double click on one message.
+    Double,
+    /// A second click that found another message under the pointer, the
+    /// rows having moved after the first: it does nothing.
+    Stray,
 }
 
 /// Shared reactive coordination handle for the 3-column mail workspace
@@ -584,17 +606,26 @@ impl MailList {
         };
         let draft = signal(String::new());
         let filter = signal(Filter::All);
+        let inbox_category = signal(None::<MailCategory>);
+        let prefs = use_preferences();
         let mailbox_scope = computed(move || {
             if let Some(id) = folder_id.get() {
                 return nav.gmail_view().map_or(MessageScope::Mailbox(id), |view| {
                     MessageScope::Gmail { all: id, view }
                 });
             }
-            nav.unified_mailbox()
+            let scope = nav
+                .unified_mailbox()
                 .and_then(Mailbox::scope)
-                .unwrap_or(MessageScope::Role(MailboxRole::Inbox))
+                .unwrap_or(MessageScope::Role(MailboxRole::Inbox));
+            if prefs.inbox_layout() == InboxLayout::Categories
+                && scope == MessageScope::Role(MailboxRole::Inbox)
+                && let Some(category) = inbox_category.get()
+            {
+                return MessageScope::View(MailView::Category(category));
+            }
+            scope
         });
-        let prefs = use_preferences();
         let smart = computed(move || {
             let Some(Mailbox::SmartFolder(id)) = nav.unified_mailbox() else {
                 return None;
@@ -867,6 +898,7 @@ impl MailList {
                         {
                             Rc::new(Page {
                                 source: page.source.clone(),
+                                limit: PAGE_SIZE,
                                 rows: page.rows.iter().take(PREFIX).cloned().collect(),
                                 more: true,
                                 next: None,
@@ -1008,10 +1040,10 @@ impl MailList {
             };
             // The categories are every account's together, so one account's
             // inbox stays a list, and a category itself needs no groups.
+            // Categories are chips over one list, not groups of their own.
             let fits = match layout {
-                InboxLayout::List => false,
-                InboxLayout::Categories => scope == MessageScope::Role(MailboxRole::Inbox),
                 InboxLayout::Senders | InboxLayout::Domains => inbox.get(),
+                InboxLayout::List | InboxLayout::Categories => false,
             };
             (fits && filter.get() == Filter::All).then_some((scope, layout))
         });
@@ -1082,6 +1114,7 @@ impl MailList {
             revoked,
             blocked,
             filter,
+            inbox_category,
             limit,
             selection,
             auto_selected,
@@ -1096,6 +1129,7 @@ impl MailList {
             grouped,
             grouped_rows,
             batch: selection_batch,
+            first_click: stored(None),
         };
         // A row removed from the current page (moved, deleted, or gone with
         // its account) must not leave the reader pointing at a stale id. One
@@ -1294,6 +1328,24 @@ impl MailList {
         list
     }
 
+    /// Reads a press on the row of message `id`, the `clicks`th in a row.
+    /// Phones and tablets count taps too; there each is its own.
+    fn row_press(self, id: MessageId, clicks: u32) -> RowPress {
+        if !is_desktop() {
+            return RowPress::Single;
+        }
+        if clicks < 2 {
+            self.first_click.replace(Some(id));
+            RowPress::Single
+        } else if self.first_click.get() != Some(id) {
+            RowPress::Stray
+        } else if clicks == 2 {
+            RowPress::Double
+        } else {
+            RowPress::Single
+        }
+    }
+
     fn mail_list_only(self) -> bool {
         self.layout.is_some_and(ColumnLayout::mail_list_only)
     }
@@ -1424,10 +1476,18 @@ impl MailList {
             page.is_some_and(|page| {
                 page.more
                     && (page.remote == RemoteSearch::NotRequested || self.blocked.get().is_none())
-                    && (!self.page.loading()
-                        || u32::try_from(page.rows.len()) == Ok(self.limit.get()))
+                    && (!self.page.loading() || page.limit == self.limit.get())
             })
         })
+    }
+
+    /// Whether the rows after the displayed ones are on their way, which a
+    /// refresh of the displayed ones is not.
+    fn loading_more(self) -> bool {
+        self.page.loading()
+            && self.with_page(|page| {
+                page.is_some_and(|page| page.more && page.limit < self.limit.get())
+            })
     }
 
     fn load_more(self) {
@@ -1435,6 +1495,20 @@ impl MailList {
             self.limit
                 .update(|limit| *limit = limit.saturating_add(PAGE_SIZE));
         }
+    }
+
+    /// Chooses the split-inbox category the unified inbox lists; `None`
+    /// returns to the whole inbox.
+    fn set_inbox_category(self, category: Option<MailCategory>) {
+        if self.inbox_category.get_untracked() == category {
+            return;
+        }
+        batch(|| {
+            self.set_selection(None);
+            self.batch.clear();
+            self.limit.set(PAGE_SIZE);
+            self.inbox_category.set(category);
+        });
     }
 
     fn set_filter(self, kind: Filter) {
@@ -1513,6 +1587,7 @@ async fn load(
     let previous = previous.filter(|page| {
         page.remote == RemoteSearch::NotRequested || source.blocked(store, revoked).is_none()
     });
+    let asked = limit;
     let mut rows = previous.map_or_else(Vec::new, |page| page.rows.clone());
     let prefix = rows.len();
     let remaining = limit
@@ -1530,6 +1605,7 @@ async fn load(
                 rows.truncate(limit);
                 return Ok(Page {
                     source,
+                    limit: asked,
                     rows,
                     more: next.is_some(),
                     next,
@@ -1539,6 +1615,7 @@ async fn load(
             let Some(run) = source.run() else {
                 return Ok(Page {
                     source,
+                    limit: asked,
                     rows: Vec::new(),
                     more: false,
                     next: None,
@@ -1558,6 +1635,7 @@ async fn load(
             if prefix > 0 && cursor.is_none() {
                 return Ok(Page {
                     source,
+                    limit: asked,
                     rows,
                     more: false,
                     next: None,
@@ -1619,6 +1697,7 @@ async fn load(
             rows.truncate(limit);
             return Ok(Page {
                 source,
+                limit: asked,
                 rows,
                 more,
                 next,
@@ -1651,6 +1730,7 @@ async fn load(
     rows.truncate(limit);
     Ok(Page {
         source,
+        limit: asked,
         rows,
         more,
         next: None,
@@ -2051,10 +2131,6 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .back("nav.back", move || list.back_to_mailboxes(nav))
     };
     let above = view()
-        .child(when(
-            move || gmail_categories_available(store, list),
-            move || category_bar(store, nav, list),
-        ))
         .child(
             ui::list_tools()
                 .child(
@@ -2090,6 +2166,14 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                         })
                     },
                     move || ui::caption(tr("mail.advanced.active")),
+                ))
+                .child(when(
+                    move || gmail_categories_available(store, list),
+                    move || category_bar(store, nav, list),
+                ))
+                .child(when(
+                    move || inbox_categories_available(nav, list, prefs),
+                    move || inbox_category_bar(list),
                 ))
                 .child(filter_pills(store, nav, list)),
         )
@@ -2136,6 +2220,12 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
             .relative()
             .flex_1()
             .min_h(px(0.0))
+            // Select All is the list's again.
+            .on_touch(move |event: &TouchEvent| {
+                if event.phase == TouchPhase::Start {
+                    nav.set_pressed_in_reader(false);
+                }
+            })
             .child(above)
             .child(search_dialog)
             .child(organizer::dialog(store, nav, list, organizing))
@@ -2154,6 +2244,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                             scope,
                             layout,
                             compact,
+                            fetching: backfill,
                         },
                         pulling,
                         on_pull,
@@ -2163,57 +2254,12 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                         .flex_1()
                         .min_h(px(0.0))
                         .child((!floats).then(|| pins::heading(list, prefs)))
-                        .child(results(store, nav, list, compact, pulling, on_pull))
+                        .child(results(
+                            store, nav, list, compact, backfill, pulling, on_pull,
+                        ))
                         .into_element(),
                 }))
             }))
-            .child(when(
-                move || {
-                    // Reaching the end loads more by itself where nothing
-                    // is filtered out; a phone has no room to say so.
-                    (!phone || list.filter.get() != Filter::All || list.source.with(Source::remote))
-                        && list.grouped.with(Option::is_none)
-                        && list.with_page(|page| page.is_some_and(|page| page.more))
-                },
-                move || {
-                    ui::foot_bar(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
-                            .disabled(move || !list.can_load_more())
-                            .on_press(move || list.load_more()),
-                    )
-                },
-            ))
-            .child(when(
-                move || {
-                    list.folder
-                        .with(|folder| folder.as_ref().is_some_and(|folder| folder.has_older))
-                        && list.with_page(|page| {
-                            page.is_some_and(|page| {
-                                matches!(page.source, Source::Mailbox(MessageScope::Mailbox(_)))
-                                    && !page.more
-                            })
-                        })
-                },
-                move || {
-                    ui::foot_bar(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.fetch_older"))
-                            .busy(move || backfill.get() == Some(true))
-                            .disabled(move || backfill.get().is_some() || list.page.loading())
-                            .on_press(move || {
-                                let Some(id) = list.folder.with_untracked(|folder| {
-                                    folder.as_ref().map(|folder| folder.id)
-                                }) else {
-                                    return;
-                                };
-                                store.fetch_older(id, PAGE_SIZE, move |answer| {
-                                    if let Err(error) = answer {
-                                        store.report_older_failure(id, error);
-                                    }
-                                });
-                            }),
-                    )
-                },
-            ))
             .child(floating)
             .child(phone.then(|| {
                 when(
@@ -2377,62 +2423,213 @@ fn gmail_categories_available(store: Store, list: MailList) -> bool {
     })
 }
 
-/// The Gmail category chips: the server's inbox tabs. None is current while
-/// the list shows all mail.
+/// One category chip: the quiet pill, or the current one filled solid.
+fn category_chip(
+    glyph: Icon,
+    label: &'static str,
+    current: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    let reduced = reduce_motion();
+    let ink = move || {
+        if current() {
+            nsh_base::theme().background
+        } else {
+            nsh_base::theme().muted_foreground
+        }
+    };
+    let chip = nsh_base::button()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .h(px(30.0))
+        .min_w(px(30.0))
+        .rounded_full()
+        .selected(current)
+        .accessibility_label(move || Some(SharedString::from(tr(label)())))
+        .focus_visible(|s| {
+            s.ring(RING_WIDTH)
+                .ring_color(move || nsh_base::theme().ring)
+        })
+        .style_when(current, |s| s.px_3())
+        .bg(move || {
+            if current() {
+                nsh_base::theme().foreground
+            } else {
+                nsh_base::theme()
+                    .color("pill")
+                    .unwrap_or(nsh_base::theme().muted)
+            }
+        })
+        .hover(|s| {
+            s.bg(move || {
+                if current() {
+                    nsh_base::theme().foreground.opacity(0.9)
+                } else {
+                    nsh_base::theme().secondary
+                }
+            })
+        })
+        .active(|s| {
+            s.bg(move || {
+                if current() {
+                    nsh_base::theme().foreground.opacity(0.8)
+                } else {
+                    nsh_base::theme().secondary
+                }
+            })
+        })
+        .on_press(on_press)
+        .child(ui::icon(glyph, ui::IconSize::Sm).text_color(ink))
+        .child(when(current, move || {
+            let label = text(tr(label))
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink);
+            if reduced {
+                label.into_element()
+            } else {
+                ui::cross_fade(label).into_element()
+            }
+        }));
+    ui::settle(chip, reduced)
+}
+
+/// The strip a category bar sits in: a narrow column scrolls the chips
+/// instead of cutting the last ones; the bar hides the scroll gesture.
+fn category_shelf(bar: impl IntoElement) -> impl IntoElement {
+    scroll().horizontal().scrollbar(false).child(bar)
+}
+
+/// The Gmail category chips: the server's inbox tabs, ending with all mail.
 fn category_bar(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     let folder = move || list.folder.with(|folder| folder.as_ref().map(|f| f.id));
     let chips = [
-        GmailView::Personal,
-        GmailView::Updates,
-        GmailView::Promotions,
-        GmailView::Social,
-        GmailView::Forums,
+        (Some(GmailView::Personal), "mail.gmail.personal"),
+        (Some(GmailView::Updates), "mail.gmail.updates"),
+        (Some(GmailView::Promotions), "mail.gmail.promotions"),
+        (Some(GmailView::Social), "mail.gmail.social"),
+        (Some(GmailView::Forums), "mail.gmail.forums"),
+        (None, "mailbox.all"),
     ];
+    let order = chips.map(|(view, _)| view);
     let bar = view()
         .flex_row()
         .items_center()
         .gap_1()
-        .p_1()
-        .rounded_full()
-        .border(HAIRLINE)
-        .border_color(move || nsh_base::theme().border)
-        .children(chips.into_iter().map(|view| {
+        .children(chips.into_iter().map(|(view, label)| {
             let current = move || {
-                folder().is_some_and(|id| nav.folder(store) == Some(id))
-                    && nav.gmail_view() == Some(view)
+                folder().is_some_and(|id| nav.folder(store) == Some(id)) && nav.gmail_view() == view
             };
-            let label = tr(crate::nav::gmail_view_label(view));
-            ui::button(Variant::Ghost, label)
-                .h(px(30.0))
-                .px_3()
-                .rounded_full()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if current() {
-                        nsh_base::theme().foreground
-                    } else {
-                        nsh_base::theme().muted_foreground
-                    }
-                })
-                .style_with(move |s: StyleRefinement| {
-                    if current() {
-                        s.bg(move || nsh_base::theme().card).shadow_xs()
-                    } else {
-                        s
-                    }
-                })
-                .on_press(move || {
-                    if let Some(id) = folder() {
-                        nav.select_folder_view(id, Some(view));
-                    }
-                })
+            let glyph = view.map_or(Icon::Mail, crate::nav::gmail_view_glyph);
+            category_chip(glyph, label, current, move || {
+                ui::unfold_rows();
+                if let Some(id) = folder() {
+                    nav.select_folder_view(id, view);
+                }
+            })
         }));
-    // A narrow column scrolls the chips instead of cutting the last ones.
-    view()
-        .px(GUTTER)
-        .pt_1()
-        .pb_2()
-        .child(scroll().horizontal().child(bar))
+    // A sideways wheel or two-finger swipe steps to the neighbouring view.
+    ui::turnable(
+        view()
+            .test_id("gmail-categories")
+            .child(category_shelf(bar)),
+        true,
+        move |way, _| {
+            let Some(current) = order.iter().position(|view| *view == nav.gmail_view()) else {
+                return;
+            };
+            let last = order.len().saturating_sub(1);
+            let next = if way < 0 {
+                current.saturating_sub(1)
+            } else if way > 0 {
+                current.saturating_add(1).min(last)
+            } else {
+                current
+            };
+            if next != current
+                && let Some(id) = folder()
+                && let Some(target) = order.get(next)
+            {
+                ui::unfold_rows();
+                nav.select_folder_view(id, *target);
+            }
+        },
+    )
+}
+
+/// Whether the unified inbox lays its categories out as chips over one
+/// list. A category opened as its own place has none: the chips choose
+/// within the inbox only.
+fn inbox_categories_available(nav: Nav, list: MailList, prefs: Preferences) -> bool {
+    prefs.inbox_layout() == InboxLayout::Categories
+        && nav.unified_mailbox() == Some(Mailbox::Inbox)
+        && list.source.with(|source| {
+            matches!(
+                source,
+                Source::Mailbox(
+                    MessageScope::Role(MailboxRole::Inbox)
+                        | MessageScope::View(MailView::Category(_))
+                )
+            )
+        })
+}
+
+/// The unified inbox's category chips: the split inbox's categories and all
+/// mail, each filtering the same list.
+fn inbox_category_bar(list: MailList) -> impl IntoElement {
+    let chips = [
+        (Some(MailCategory::Primary), "mail.gmail.primary"),
+        (Some(MailCategory::Updates), "mail.gmail.updates"),
+        (Some(MailCategory::Promotions), "mail.gmail.promotions"),
+        (Some(MailCategory::Social), "mail.gmail.social"),
+        (Some(MailCategory::Forums), "mail.gmail.forums"),
+        (None, "mailbox.all"),
+    ];
+    let order = chips.map(|(category, _)| category);
+    let bar = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .children(chips.into_iter().map(|(category, label)| {
+            let current = move || list.inbox_category.get() == category;
+            let glyph =
+                category.map_or(Icon::Inbox, |category| Mailbox::Category(category).glyph());
+            category_chip(glyph, label, current, move || {
+                ui::unfold_rows();
+                list.set_inbox_category(category);
+            })
+        }));
+    // A sideways wheel or two-finger swipe steps to the neighbouring category.
+    ui::turnable(
+        view()
+            .test_id("inbox-categories")
+            .child(category_shelf(bar)),
+        true,
+        move |way, _| {
+            let Some(current) = order
+                .iter()
+                .position(|category| *category == list.inbox_category.get())
+            else {
+                return;
+            };
+            let last = order.len().saturating_sub(1);
+            let next = if way < 0 {
+                current.saturating_sub(1)
+            } else if way > 0 {
+                current.saturating_add(1).min(last)
+            } else {
+                current
+            };
+            if next != current
+                && let Some(target) = order.get(next)
+            {
+                ui::unfold_rows();
+                list.set_inbox_category(*target);
+            }
+        },
+    )
 }
 
 fn filter_pills(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
@@ -2493,11 +2690,70 @@ fn filter_pills(store: Store, nav: Nav, list: MailList) -> impl IntoElement {
     )
 }
 
+/// What follows the last row: the next cached rows, then the older mail the
+/// server still holds. A history read locks its account, with the busy
+/// indicator shown only in the mailbox being fetched.
+fn list_end(store: Store, list: MailList, fetching: Memo<Option<bool>>) -> View {
+    let phone = ui::phone::in_phone_shell();
+    view()
+        .child(when(
+            move || {
+                // Reaching the end loads more by itself where nothing is
+                // filtered out.
+                (!phone || list.filter.get() != Filter::All || list.source.with(Source::remote))
+                    && list.grouped.with(Option::is_none)
+                    && list.with_page(|page| page.is_some_and(|page| page.more))
+            },
+            move || {
+                ui::list_end(ui::load_more_button(
+                    move || list.loading_more(),
+                    move || !list.can_load_more(),
+                    move || list.load_more(),
+                ))
+            },
+        ))
+        .child(when(
+            move || {
+                list.folder
+                    .with(|folder| folder.as_ref().is_some_and(|folder| folder.has_older))
+                    && list.with_page(|page| {
+                        page.is_some_and(|page| {
+                            matches!(page.source, Source::Mailbox(MessageScope::Mailbox(_)))
+                                && !page.more
+                        })
+                    })
+            },
+            move || {
+                ui::list_end(
+                    ui::more_button("mail.fetch_older", move || fetching.get() == Some(true))
+                        .disabled(move || fetching.get().is_some() || list.page.loading())
+                        .on_press(move || {
+                            if fetching.get_untracked().is_some() {
+                                return;
+                            }
+                            let Some(id) = list
+                                .folder
+                                .with_untracked(|folder| folder.as_ref().map(|folder| folder.id))
+                            else {
+                                return;
+                            };
+                            store.fetch_older(id, PAGE_SIZE, move |answer| {
+                                if let Err(error) = answer {
+                                    store.report_older_failure(id, error);
+                                }
+                            });
+                        }),
+                )
+            },
+        ))
+}
+
 fn results(
     store: Store,
     nav: Nav,
     list: MailList,
     compact: bool,
+    fetching: Memo<Option<bool>>,
     pulling: Signal<bool>,
     on_pull: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -2507,7 +2763,7 @@ fn results(
         .min_h(px(0.0))
         .child(
             when(populated, move || {
-                rows(store, nav, list, compact, pulling, on_pull)
+                rows(store, nav, list, compact, fetching, pulling, on_pull)
             })
             .otherwise(move || {
                 let scroller = element_ref();
@@ -2516,6 +2772,7 @@ fn results(
                     .refreshing(pulling)
                     .on_refresh(on_pull)
                     .child(view().flex_grow(1.0).child(empty_results(store, nav, list)))
+                    .child(list_end(store, list, fetching))
             }),
         )
         .child(when(
@@ -2799,12 +3056,11 @@ fn build_message_row_data(
                 .map(|account| SharedString::from(account.label().to_owned()))
         })
         .flatten();
+    let junk = message.junk_state() == JunkState::Junk || store.is_junk_folder(message.mailbox);
     // A logo or site icon stands for the sender's domain: never for a
     // recipient, nor on junk.
     let picture = address.and_then(|address| {
-        let domain_pictures = message.from.as_ref() == Some(address)
-            && message.junk_state() != JunkState::Junk
-            && !store.is_junk_folder(message.mailbox);
+        let domain_pictures = message.from.as_ref() == Some(address) && !junk;
         store.avatar(
             &address.address,
             domain_pictures,
@@ -2842,6 +3098,7 @@ fn build_message_row_data(
     }
     ui::MessageRowData {
         correspondent,
+        avatar_hidden: junk && picture.is_none(),
         picture,
         date: ui::list_date(message.date),
         subject: message_subject(message),
@@ -2857,11 +3114,28 @@ fn build_message_row_data(
     }
 }
 
+/// Where a key takes the current row: from it, among so many rows with so
+/// many to a screen; `None` stays.
+type Go = fn(usize, usize, usize) -> Option<usize>;
+
+/// The keys that move the current message.
+const MOVES: [(&str, Go); 6] = [
+    ("up", |from, _, _| from.checked_sub(1)),
+    ("down", |from, _, _| from.checked_add(1)),
+    ("home", |_, _, _| Some(0)),
+    ("end", |_, rows, _| rows.checked_sub(1)),
+    ("pageup", |from, _, page| Some(from.saturating_sub(page))),
+    ("pagedown", |from, rows, page| {
+        Some(from.saturating_add(page).min(rows.saturating_sub(1)))
+    }),
+];
+
 fn rows(
     store: Store,
     nav: Nav,
     list: MailList,
     compact: bool,
+    fetching: Memo<Option<bool>>,
     pulling: Signal<bool>,
     on_pull: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -2913,33 +3187,22 @@ fn rows(
             })
         })
     };
-    // The arrow keys move through the rows while one has the keyboard, and
-    // open each where the reader shows beside the list.
+    // The keys move through the rows while one has the keyboard, and open
+    // each where the reader shows beside the list.
     let focused = signal(None::<MessageId>);
     let focus_target = signal(None::<MessageId>);
     let list_focused = signal(false);
     let viewable = stored(None::<(usize, usize)>);
-    // The row the keyboard went to when its own left, and the step that
-    // would have led there: that step opens it rather than pass it by.
-    let carried = stored(None::<(MessageId, isize)>);
-    let step = move |delta: isize| {
-        let opens = !compact && !list.batch.active.get_untracked();
-        let open = untracked(|| list.open()).map(|message| message.id);
-        let next = list.visible.with_untracked(|rows| {
-            let place = |id: Option<MessageId>| rows.iter().position(|row| Some(row.id) == id);
-            let from =
-                place(focused.get_untracked()).or_else(|| place(list.selection.get_untracked()))?;
-            let unopened = rows.get(from).is_some_and(|row| {
-                opens && open != Some(row.id) && carried.get() == Some((row.id, delta))
-            });
-            let to = if unopened {
-                from
-            } else {
-                from.checked_add_signed(delta)?
-            };
-            rows.get(to).map(|row| (to, row.id))
-        });
-        let Some((to, id)) = next else { return };
+    // The row the keyboard went to when its own left, and the key that
+    // would have led there: that key opens it rather than pass it by.
+    let carried = stored(None::<(MessageId, &'static str)>);
+    // The row the keys go on from, among `rows`.
+    let current = move |rows: &[Rc<MessageSummary>]| {
+        let place = |id: Option<MessageId>| rows.iter().position(|row| Some(row.id) == id);
+        place(focused.get_untracked()).or_else(|| place(list.selection.get_untracked()))
+    };
+    // Gives the keyboard to message `id`, the row at `to`, in view.
+    let go_to = move |to: usize, id: MessageId| {
         carried.replace(None);
         focused.set(Some(id));
         focus_target.set(Some(id));
@@ -2949,6 +3212,27 @@ fn rows(
         if !in_view && let Ok(index) = u32::try_from(to) {
             list_ref.scroll_to_index(index, nsh_core::geometry::percentage(0.5), px(0.0), false);
         }
+    };
+    let step = move |key: &'static str, go: Go| {
+        let opens = !compact && !list.batch.active.get_untracked();
+        let open = untracked(|| list.open()).map(|message| message.id);
+        let page = viewable
+            .get()
+            .map_or(1, |(first, last)| last.saturating_sub(first).max(1));
+        let next = list.visible.with_untracked(|rows| {
+            let from = current(rows)?;
+            let unopened = rows.get(from).is_some_and(|row| {
+                opens && open != Some(row.id) && carried.get() == Some((row.id, key))
+            });
+            let to = if unopened {
+                from
+            } else {
+                go(from, rows.len(), page)?
+            };
+            rows.get(to).map(|row| (to, row.id))
+        });
+        let Some((to, id)) = next else { return };
+        go_to(to, id);
         if opens {
             list.open_row(store, nav, id);
             if let Some(split) = split {
@@ -2956,8 +3240,23 @@ fn rows(
             }
         }
     };
+    // Shift and an arrow take the selection on from its anchor, a row at a
+    // time.
+    let extend = move |delta: isize| {
+        let next = list.visible.with_untracked(|rows| {
+            let from = current(rows)?;
+            let to = from.checked_add_signed(delta)?;
+            Some((rows.get(from)?.id, to, rows.get(to)?.id))
+        });
+        let Some((from, to, id)) = next else { return };
+        list.batch.extend(list, from, id);
+        go_to(to, id);
+    };
     if is_desktop() {
-        list_ref.on_focus_in(move || list_focused.set(true));
+        list_ref.on_focus_in(move || {
+            list_focused.set(true);
+            nav.set_pressed_in_reader(false);
+        });
         list_ref.on_focus_out(move || list_focused.set(false));
         effect(move || {
             if list_focused.get() {
@@ -2967,8 +3266,11 @@ fn rows(
                     for_focus: true,
                     ..Default::default()
                 };
-                on_key_with("down", options, move |_| step(1));
-                on_key_with("up", options, move |_| step(-1));
+                for (key, go) in MOVES {
+                    on_key_with(key, options, move |_| step(key, go));
+                }
+                on_key_with("shift+down", options, move |_| extend(1));
+                on_key_with("shift+up", options, move |_| extend(-1));
             }
         });
     }
@@ -2999,11 +3301,11 @@ fn rows(
                 .iter()
                 .skip(1)
                 .find(stays)
-                .map(|id| (*id, 1))
-                .or_else(|| earlier.iter().rev().find(stays).map(|id| (*id, -1)));
-            let Some((id, step)) = next else { return };
+                .map(|id| (*id, "down"))
+                .or_else(|| earlier.iter().rev().find(stays).map(|id| (*id, "up")));
+            let Some((id, key)) = next else { return };
             focused.set(Some(id));
-            carried.replace(Some((id, step)));
+            carried.replace(Some((id, key)));
             // The cells show their new rows only after this change rendered.
             pane.run(|| {
                 after_answer(move || {
@@ -3071,19 +3373,27 @@ fn rows(
                 ui::message_row(data, selected, separated, drag)
             };
             let opened = opened.flex_1().min_w(px(0.0)).element_ref(&handle);
-            let opened = opened.on_press(move || {
+            let opened = opened.on_press(move |press: &PressEvent| {
                 let Some(message) = row.get_untracked() else {
                     return;
                 };
+                let pressed = list.row_press(message.id, press.clicks);
+                if pressed == RowPress::Stray {
+                    return;
+                }
                 if let Some(pointer) = pointer {
                     if pointer.click(message.id, false) {
+                        // The keys go on from a picked row too.
+                        handle.focus();
                         return;
                     }
                 } else if multi.get_untracked() {
                     list.batch.toggle(list, message.id);
                     return;
                 }
-                if compact {
+                // A double click's first click showed the message in the
+                // reading pane; its second opens it in its own tab.
+                if compact || pressed == RowPress::Double {
                     nav.open_reader(message.id, message_subject(&message));
                 } else {
                     list.open_row(store, nav, message.id);
@@ -3148,6 +3458,10 @@ fn rows(
                         Rc::clone(&targets),
                     ))
                     .child(batch::row_menu(store, list, prefs, pane, chosen))
+                    .child(
+                        ui::reader::can_save_files()
+                            .then(|| crate::pages::settings::export_item(&targets)),
+                    )
                     .child(crate::pages::message_actions::block_item(store, &targets))
                     .child(batch::delete_menu_item(store, list, pane, chosen)),
             );
@@ -3175,7 +3489,7 @@ fn rows(
             .with(|rows| rows.iter().map(|row| row.id.get()).collect::<Vec<_>>())
     })
     // Reaching the end of the whole mailbox's rows shows the next ones. A
-    // filter that hides most rows keeps to the command under the list:
+    // filter that hides most rows keeps to the command after the last row:
     // its few rows always sit at the end, and would walk the whole cache.
     // A fling glides on for several screens while the next page loads; one
     // asked for three screens ahead arrives before the glide meets the end,
@@ -3187,6 +3501,7 @@ fn rows(
             list.load_more();
         }
     })
+    .footer(list_end(store, list, fetching))
     .flex_1()
     .element_ref(&list_ref);
     let rows = if phone {

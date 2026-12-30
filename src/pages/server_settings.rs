@@ -46,7 +46,19 @@ struct PasswordServers<'a> {
     incoming: &'a Endpoint,
     outgoing: &'a Endpoint,
     username: &'a str,
+    sieve: Option<&'a Endpoint>,
 }
+
+impl PasswordServers<'_> {
+    fn filters(&self) -> Option<Filters> {
+        self.sieve
+            .map(|sieve| (self.incoming.host.clone(), sieve.clone()))
+    }
+}
+
+/// A ManageSieve server and the incoming host it came with. It signs in with
+/// the account's password, so it does not follow the fields to another server.
+type Filters = (String, Endpoint);
 
 fn editable(settings: &ServerSettings) -> Option<PasswordServers<'_>> {
     let (protocol, incoming, outgoing, username) = match settings {
@@ -70,6 +82,7 @@ fn editable(settings: &ServerSettings) -> Option<PasswordServers<'_>> {
             incoming,
             outgoing,
             username,
+            sieve: settings.sieve(),
         },
     )
 }
@@ -105,8 +118,11 @@ fn mail_settings(
     outgoing: Endpoint,
     username: String,
     original: Option<&ServerSettings>,
+    filters: Option<&Filters>,
 ) -> ServerSettings {
-    let sieve = original.and_then(ServerSettings::sieve).cloned();
+    let sieve = filters
+        .filter(|(host, _)| host.eq_ignore_ascii_case(&incoming.host))
+        .map(|(_, sieve)| sieve.clone());
     match protocol {
         Protocol::Imap => ServerSettings::Imap(ImapSettings {
             incoming,
@@ -217,6 +233,8 @@ pub(super) struct Fields {
     outgoing: EndpointFields,
     username: Signal<String>,
     pub(super) password: Signal<String>,
+    /// The ManageSieve server of the settings last filled in.
+    filters: Stored<Option<Filters>>,
 }
 
 type EndpointDraft = (String, String, Security);
@@ -236,6 +254,7 @@ impl Fields {
 
     /// Back to blank servers that sign in as `address`; the password stays.
     pub(super) fn reset(self, address: &str) {
+        self.filters.replace(None);
         batch(|| {
             self.protocol.set(Protocol::Imap);
             self.incoming.prefill(&Endpoint {
@@ -259,6 +278,7 @@ impl Fields {
             outgoing: EndpointFields::new(saved.map(|s| s.outgoing), Security::StartTls, 587),
             username: signal(saved.map_or(address, |servers| servers.username).to_owned()),
             password: signal(String::new()),
+            filters: stored(saved.and_then(PasswordServers::filters)),
         }
     }
 
@@ -304,6 +324,7 @@ impl Fields {
     }
 
     fn prefill(self, servers: PasswordServers<'_>) {
+        self.filters.replace(servers.filters());
         self.protocol.set(servers.protocol);
         self.incoming.prefill(servers.incoming);
         self.outgoing.prefill(servers.outgoing);
@@ -339,13 +360,16 @@ impl Fields {
             .username
             .with_untracked(|username| valid_username(username).then(|| username.clone()));
         let username = username.ok_or(Feedback::Invalid("accounts.server.username_error"))?;
-        Ok(mail_settings(
-            self.protocol.get_untracked(),
-            incoming,
-            outgoing,
-            username,
-            original,
-        ))
+        Ok(self.filters.with(|filters| {
+            mail_settings(
+                self.protocol.get_untracked(),
+                incoming,
+                outgoing,
+                username,
+                original,
+                filters.as_ref(),
+            )
+        }))
     }
 }
 
@@ -507,6 +531,12 @@ pub(super) fn server_settings_dialog(
         .settings
         .as_ref()
         .and_then(|settings| Some((settings.clone(), jmap_secret(settings)?.clone())));
+    // One field needs no more than the narrow dialog.
+    let width = if secret.is_some() || !supported {
+        ui::DIALOG_WIDTH
+    } else {
+        ui::FORM_DIALOG_WIDTH
+    };
     let body = if let Some((settings, auth)) = secret {
         credential_form(form, account, original, settings, auth, close).into_element()
     } else if !supported {
@@ -520,14 +550,15 @@ pub(super) fn server_settings_dialog(
     };
     ui::modal(
         title,
-        ui::DIALOG_WIDTH,
+        width,
         ModalPlacement::Center,
         dismiss,
         view()
             .when(supported, |content| {
                 content.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0)))
             })
-            .child(ui::dialog_header(title, dismiss))
+            // An account that cannot be edited here has no footer.
+            .child(ui::dialog_title_when(title, move || supported, dismiss))
             .child(body),
     )
 }
@@ -707,7 +738,7 @@ fn save_footer(
                     .justify_end()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(move || work.get() == Work::Saving)
                             .on_press(move || form.dismiss(close)),
                     )
@@ -849,11 +880,6 @@ fn server_form(
         fields.read(settings)
     });
     let is_note = move || feedback.with(|value| matches!(value, Some(Feedback::Note(_))));
-    let password_hint = if configured {
-        "accounts.server.reenter_password"
-    } else {
-        "accounts.server.shared_password"
-    };
     let content = ui::dialog_body()
         .gap_4()
         .child(ui::note(address.to_string()))
@@ -896,16 +922,25 @@ fn server_form(
             busy,
             edited,
             Rc::clone(&save),
-            view()
-                .gap_3()
-                .child(
-                    ui::text_field("accounts.server.password", fields.password)
-                        .masked()
-                        .disabled(busy)
-                        .on_edit(edited)
-                        .on_submit(on_press(&save)),
-                )
-                .child(ui::note(tr(password_hint))),
+            {
+                let save = Rc::clone(&save);
+                move |sign_in: ui::Form| {
+                    let sign_in = sign_in.row(
+                        ui::text_field("accounts.server.password", fields.password)
+                            .masked()
+                            .inline()
+                            .disabled(busy)
+                            .on_edit(edited)
+                            .on_submit(on_press(&save)),
+                    );
+                    if configured {
+                        // The saved password is not shown: it is asked again.
+                        sign_in.footer(tr("accounts.server.reenter_password"))
+                    } else {
+                        sign_in
+                    }
+                }
+            },
         ));
     // The fields scroll; the error and the actions stay in reach under them.
     view()
@@ -922,15 +957,15 @@ fn server_form(
 }
 
 /// The incoming server and its protocol (fixed while `protocol_fixed`),
-/// the outgoing server, and the sign-in with the username first and
-/// `sign_in` under it. Return in a field runs `submit`.
+/// the outgoing server, and the sign-in with the username first and the
+/// rows `sign_in` adds after it. Return in a field runs `submit`.
 pub(super) fn server_sections(
     fields: Fields,
     protocol_fixed: bool,
     busy: impl Fn() -> bool + Copy + 'static,
     edited: impl Fn() + Copy + 'static,
     submit: Rc<dyn Fn()>,
-    sign_in: impl IntoElement,
+    sign_in: impl FnOnce(ui::Form) -> ui::Form,
 ) -> impl IntoElement {
     let protocol = ui::choice(
         "accounts.server.protocol",
@@ -950,22 +985,30 @@ pub(super) fn server_sections(
         },
     )
     .disabled(move || protocol_fixed || busy());
+    let username = ui::text_field("accounts.server.username", fields.username)
+        .code()
+        .inline()
+        .disabled(busy)
+        .on_edit(edited)
+        .on_submit(on_press(&submit));
     view()
-        .gap_4()
-        .child(ui::section(
+        .gap_6()
+        .child(ui::form_section(
             tr("accounts.server.incoming"),
-            view().gap_3().child(protocol).child(endpoint_fields(
+            endpoint_rows(
+                ui::form().row(protocol.row()),
                 fields.incoming,
                 EndpointRole::Incoming,
                 move |security| fields.protocol.get_untracked().port(security),
                 busy,
                 edited,
                 &submit,
-            )),
+            ),
         ))
-        .child(ui::section(
+        .child(ui::form_section(
             tr("accounts.server.outgoing"),
-            endpoint_fields(
+            endpoint_rows(
+                ui::form(),
                 fields.outgoing,
                 EndpointRole::Outgoing,
                 smtp_port,
@@ -974,18 +1017,9 @@ pub(super) fn server_sections(
                 &submit,
             ),
         ))
-        .child(ui::section(
+        .child(ui::form_section(
             tr("accounts.server.sign_in"),
-            view()
-                .gap_3()
-                .child(
-                    ui::text_field("accounts.server.username", fields.username)
-                        .code()
-                        .disabled(busy)
-                        .on_edit(edited)
-                        .on_submit(on_press(&submit)),
-                )
-                .child(sign_in),
+            sign_in(ui::form().row(username)),
         ))
 }
 
@@ -995,14 +1029,17 @@ enum EndpointRole {
     Outgoing,
 }
 
-fn endpoint_fields(
+/// Adds a server's rows to `form`: host and port on one line, then the
+/// encryption.
+fn endpoint_rows(
+    form: ui::Form,
     fields: EndpointFields,
     role: EndpointRole,
     default_port: impl Fn(Security) -> u16 + 'static,
     busy: impl Fn() -> bool + Copy + 'static,
     edited: impl Fn() + Copy + 'static,
     submit: &Rc<dyn Fn()>,
-) -> impl IntoElement + 'static {
+) -> ui::Form {
     let (host, port, encryption) = match role {
         EndpointRole::Incoming => (
             "accounts.server.incoming_host",
@@ -1015,42 +1052,37 @@ fn endpoint_fields(
             "accounts.server.outgoing_encryption",
         ),
     };
-    view()
-        .gap_3()
-        .child(ui::field_row(
-            ui::text_field(host, fields.host)
-                .code()
-                .disabled(busy)
-                .on_edit(edited)
-                .on_submit(on_press(submit)),
-            ui::text_field(port, fields.port)
-                .code()
-                .disabled(busy)
-                .on_edit(edited)
-                .on_submit(on_press(submit)),
-        ))
-        .child(
-            view()
-                .gap_1()
-                .child(ui::caption(tr("accounts.server.encryption")))
-                .child(
-                    ui::choice(
-                        encryption,
-                        vec![
-                            ui::option(Security::Tls, "accounts.server.tls"),
-                            ui::option(Security::StartTls, "accounts.server.starttls"),
-                        ],
-                        move || fields.security.get(),
-                        move |security| {
-                            let previous = default_port(fields.security.get_untracked());
-                            fields.update_default_port(previous, default_port(security));
-                            fields.security.set(security);
-                            edited();
-                        },
-                    )
-                    .disabled(busy),
-                ),
-        )
+    form.row(ui::field_row(
+        ui::text_field(host, fields.host)
+            .code()
+            .disabled(busy)
+            .on_edit(edited)
+            .on_submit(on_press(submit)),
+        ui::text_field(port, fields.port)
+            .code()
+            .disabled(busy)
+            .on_edit(edited)
+            .on_submit(on_press(submit)),
+    ))
+    .row(
+        ui::setting(tr("accounts.server.encryption")).control(
+            ui::choice(
+                encryption,
+                vec![
+                    ui::option(Security::Tls, "accounts.server.tls"),
+                    ui::option(Security::StartTls, "accounts.server.starttls"),
+                ],
+                move || fields.security.get(),
+                move |security| {
+                    let previous = default_port(fields.security.get_untracked());
+                    fields.update_default_port(previous, default_port(security));
+                    fields.security.set(security);
+                    edited();
+                },
+            )
+            .disabled(busy),
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1109,13 +1141,14 @@ mod tests {
     fn editing_pop_keeps_retention_and_sieve_while_new_setup_keeps_mail_on_server() {
         let saved = pop_settings();
         let original = editable(&saved).unwrap();
-        let build = |source| {
+        let build = |source: Option<&ServerSettings>| {
             mail_settings(
                 original.protocol,
                 original.incoming.clone(),
                 endpoint("smtp2.example.net", 465, Security::Tls),
                 original.username.into(),
                 source,
+                source.and_then(|_| original.filters()).as_ref(),
             )
         };
         let ServerSettings::Pop3(edited) = build(Some(&saved)) else {

@@ -312,11 +312,19 @@ impl NewPassphrase {
         }
     }
 
-    fn fields(self, label: &'static str) -> impl IntoElement {
-        view()
-            .gap_3()
-            .child(ui::text_field(label, self.first).masked())
-            .child(ui::text_field("security.passphrase.again", self.again).masked())
+    fn first_field(self, label: &'static str) -> impl IntoElement {
+        ui::text_field(label, self.first).masked().inline()
+    }
+
+    fn again_field(self) -> impl IntoElement {
+        ui::text_field("security.passphrase.again", self.again)
+            .masked()
+            .inline()
+    }
+
+    /// `form` with both entries as its next rows.
+    fn rows(self, form: ui::Form, label: &'static str) -> ui::Form {
+        form.row(self.first_field(label)).row(self.again_field())
     }
 }
 
@@ -387,12 +395,11 @@ fn my_keys(scope: Scope) -> impl IntoElement {
     });
     view()
         .gap_3()
-        .child(ui::note(tr("security.mine.hint")))
         .child(fed(scope.keys, move || {
             view()
                 .child(when(
                     move || mine.with(Vec::is_empty),
-                    || ui::empty_state("security.mine.empty", "security.mine.empty_hint"),
+                    || ui::empty_line("security.mine.empty", "security.mine.empty_hint"),
                 ))
                 .child(each(
                     move || mine.get(),
@@ -464,7 +471,6 @@ fn contact_keys(scope: Scope) -> impl IntoElement {
     };
     view()
         .gap_3()
-        .child(ui::note(tr("security.contacts.hint")))
         .child(fed(scope.keys, move || {
             when(any, move || {
                 view()
@@ -478,9 +484,7 @@ fn contact_keys(scope: Scope) -> impl IntoElement {
                         .otherwise(rows),
                     )
             })
-            .otherwise(|| {
-                ui::empty_state("security.contacts.empty", "security.contacts.empty_hint")
-            })
+            .otherwise(|| ui::empty_line("security.contacts.empty", "security.contacts.empty_hint"))
             .into_element()
         }))
         .child(
@@ -661,7 +665,7 @@ fn row_button(
         .on_press(on_press)
 }
 
-/// A labelled menu that picks one of `options`.
+/// A form's row whose menu picks one of `options`.
 fn select<T: Copy + PartialEq + 'static>(
     label: &'static str,
     options: impl Fn() -> Vec<(T, String)> + Copy + 'static,
@@ -676,24 +680,21 @@ fn select<T: Copy + PartialEq + 'static>(
             .map(|(_, text)| SharedString::from(text))
             .unwrap_or_default()
     };
-    view()
-        .gap_1()
-        .child(ui::caption(tr(label)))
-        .child(dynamic(move || {
-            let trigger = ui::dropdown_field_trigger(current, tr(label), || true);
-            ui::menu(trigger, false).children(
-                options()
-                    .into_iter()
-                    .map(|(value, text)| {
-                        ui::check_menu_item(
-                            move || text.clone(),
-                            move || selected() == Some(value),
-                            move || on_select(value),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }))
+    ui::setting(tr(label)).field(dynamic(move || {
+        let trigger = ui::dropdown_field_trigger(current, tr(label), || true);
+        ui::menu(trigger, false).children(
+            options()
+                .into_iter()
+                .map(|(value, text)| {
+                    ui::check_menu_item(
+                        move || text.clone(),
+                        move || selected() == Some(value),
+                        move || on_select(value),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    }))
 }
 
 /// A dialog of the section: `body` scrolls between the title and a footer
@@ -702,6 +703,7 @@ fn select<T: Copy + PartialEq + 'static>(
 fn sheet(
     scope: Scope,
     work: Work,
+    width: Points,
     title: impl Fn() -> String + Copy + 'static,
     dismiss: impl Fn() + Copy + 'static,
     body: impl Fn() -> AnyElement + 'static,
@@ -715,9 +717,11 @@ fn sheet(
             let body = Rc::clone(&body);
             let buttons = Rc::clone(&actions);
             let filled = Rc::clone(&actions);
+            // Every step with actions starts them with the way out.
+            let acting = computed(move || !filled().is_empty());
             ui::modal(
                 title,
-                ui::DIALOG_WIDTH,
+                width,
                 ModalPlacement::Adaptive,
                 dismiss,
                 view()
@@ -727,7 +731,7 @@ fn sheet(
                         || !ui::is_compact(),
                         |s| s.max_h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
                     )
-                    .child(ui::dialog_header(title, dismiss))
+                    .child(ui::dialog_title_when(title, move || acting.get(), dismiss))
                     .child(
                         scroll()
                             .flex_shrink(1.0)
@@ -737,7 +741,7 @@ fn sheet(
                             .child(ui::dialog_body().child(dynamic(move || body()))),
                     )
                     .child(when(
-                        move || work.settled() || !filled().is_empty(),
+                        move || work.settled() || acting.get(),
                         move || {
                             let buttons = Rc::clone(&buttons);
                             ui::dialog_footer(view().w_full().gap_2().child(work.outcome()).child(
@@ -770,7 +774,7 @@ fn commit(work: Work, label: &'static str, on_press: impl Fn() + 'static) -> Any
 }
 
 fn quiet(label: &'static str, on_press: impl Fn() + 'static) -> AnyElement {
-    ui::button(Variant::Ghost, tr(label))
+    ui::button(Variant::Outline, tr(label))
         .on_press(on_press)
         .into_element()
 }

@@ -7,13 +7,13 @@ use std::rc::Rc;
 
 use nsh_core::{
     desktop::CloseReason,
-    prelude::{SharedString, Stored, cleanup, is_desktop, stored},
+    prelude::{SharedString, Signal, Stored, cleanup, is_desktop, signal, stored, untracked},
 };
 
 use crate::{
     extensions::{ExtensionId, Extensions},
     nav::{AddStep, ComposeRequest, Mailbox, Nav, SettingsSection, Tab},
-    store::{Preferences, Residency, ThemeMode},
+    store::{Preferences, Residency, Support, ThemeMode},
     ui::UiLabel,
 };
 
@@ -220,6 +220,8 @@ pub(crate) enum Command {
     AddAccount,
     /// Opens the settings at a section.
     Settings(SettingsSection),
+    /// Looks for a newer version, or restarts as the one that is ready.
+    Update,
     /// Shows the app light, dark, or as the system is.
     Theme(ThemeMode),
     /// Closes the pane in focus of the split the tab shows.
@@ -320,6 +322,29 @@ pub(crate) struct ListTarget {
     pub(crate) triage: TriageTarget,
 }
 
+/// Tells what tracks the targets that one came or went: the stores holding
+/// them are not reactive, and the menu bar follows them.
+#[derive(Clone, Copy)]
+struct Changes(Signal<u32>);
+
+impl Changes {
+    fn new() -> Self {
+        Self(signal(0))
+    }
+
+    fn track(self) {
+        let _ = self.0.try_get();
+    }
+
+    fn notify(self) {
+        untracked(|| {
+            if let Some(count) = self.0.try_get() {
+                self.0.try_set(count.wrapping_add(1));
+            }
+        });
+    }
+}
+
 /// The mail the commands act on. The list and every reader name themselves
 /// here while they live, and the one in front takes the command.
 #[derive(Clone, Copy)]
@@ -327,6 +352,7 @@ pub(crate) struct MailTargets {
     readers: Stored<Vec<(u64, MessageTarget)>>,
     list: Stored<Option<ListTarget>>,
     next: Stored<u64>,
+    changes: Changes,
 }
 
 impl MailTargets {
@@ -335,6 +361,7 @@ impl MailTargets {
             readers: stored(Vec::new()),
             list: stored(None),
             next: stored(0),
+            changes: Changes::new(),
         }
     }
 
@@ -345,21 +372,26 @@ impl MailTargets {
             *next
         });
         self.readers.with(|readers| readers.push((id, target)));
+        self.changes.notify();
         cleanup(move || {
             self.readers
                 .try_with(|readers| readers.retain(|(known, _)| *known != id));
+            self.changes.notify();
         });
     }
 
     /// Names the list for as long as the current owner lives.
     pub(crate) fn set_list(self, target: ListTarget) {
         self.list.replace(Some(target));
+        self.changes.notify();
         cleanup(move || {
             self.list.try_with(|list| *list = None);
+            self.changes.notify();
         });
     }
 
     fn reader(self) -> Option<MessageTarget> {
+        self.changes.track();
         self.readers
             .get()
             .into_iter()
@@ -369,6 +401,7 @@ impl MailTargets {
     }
 
     fn list(self) -> Option<ListTarget> {
+        self.changes.track();
         self.list.get().filter(|target| (target.in_front)())
     }
 
@@ -398,7 +431,10 @@ impl MailTargets {
 /// The split a page shows, whose pane in focus `⌘W` / `Ctrl+W` closes
 /// before the tab or the window: the page names it while it shows.
 #[derive(Clone, Copy)]
-pub(crate) struct Panes(Stored<Option<PaneTarget>>);
+pub(crate) struct Panes {
+    target: Stored<Option<PaneTarget>>,
+    changes: Changes,
+}
 
 #[derive(Clone)]
 struct PaneTarget {
@@ -408,27 +444,33 @@ struct PaneTarget {
 
 impl Panes {
     pub(crate) fn new() -> Self {
-        Self(stored(None))
+        Self {
+            target: stored(None),
+            changes: Changes::new(),
+        }
     }
 
     /// While the current owner lives, [`Command::ClosePane`] runs `close`
     /// whenever `closable` holds.
     pub(crate) fn target(self, closable: impl Fn() -> bool + 'static, close: impl Fn() + 'static) {
-        self.0.replace(Some(PaneTarget {
+        self.target.replace(Some(PaneTarget {
             closable: Rc::new(closable),
             close: Rc::new(close),
         }));
+        self.changes.notify();
         cleanup(move || {
-            self.0.try_with(|target| *target = None);
+            self.target.try_with(|target| *target = None);
+            self.changes.notify();
         });
     }
 
     fn closable(self) -> bool {
-        self.0.get().is_some_and(|target| (target.closable)())
+        self.changes.track();
+        self.target.get().is_some_and(|target| (target.closable)())
     }
 
     fn close(self) {
-        if let Some(target) = self.0.get() {
+        if let Some(target) = self.target.get() {
             (target.close)();
         }
     }
@@ -441,6 +483,7 @@ impl Command {
         all.extend(Command::places());
         all.push(Command::AddAccount);
         all.extend(SettingsSection::ALL.map(Command::Settings));
+        all.push(Command::Update);
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
         all.push(Command::ClosePane);
         all.push(Command::CloseTab);
@@ -501,6 +544,7 @@ impl Command {
         for sec in extensions.settings_sections() {
             all.push(Command::Settings(SettingsSection::Extension(sec.id)));
         }
+        all.push(Command::Update);
         push_custom(&mut all, Group::Settings);
 
         all.extend([ThemeMode::System, ThemeMode::Light, ThemeMode::Dark].map(Command::Theme));
@@ -534,6 +578,7 @@ impl Command {
             Command::NewContact => Some("book.new"),
             Command::AddAccount => Some("accounts.add"),
             Command::Settings(section) => section.builtin_label(),
+            Command::Update => Some("update.check"),
             Command::Theme(ThemeMode::System) => Some("appearance.mode.system"),
             Command::Theme(ThemeMode::Light) => Some("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => Some("appearance.mode.dark"),
@@ -575,6 +620,17 @@ impl Command {
                 .map_or_else(|| UiLabel::Text(id.as_str()), |ws| ws.label),
             Command::AddAccount => UiLabel::Key("accounts.add"),
             Command::Settings(section) => section.title(extensions),
+            Command::Update => {
+                let ready = cx
+                    .residency
+                    .and_then(Residency::updates)
+                    .is_some_and(|updates| updates.ready().is_some());
+                UiLabel::Key(if ready {
+                    "update.restart"
+                } else {
+                    "update.check"
+                })
+            }
             Command::Theme(ThemeMode::System) => UiLabel::Key("appearance.mode.system"),
             Command::Theme(ThemeMode::Light) => UiLabel::Key("appearance.mode.light"),
             Command::Theme(ThemeMode::Dark) => UiLabel::Key("appearance.mode.dark"),
@@ -605,7 +661,7 @@ impl Command {
             | Command::NewContact
             | Command::GoToExtension(_) => Group::GoTo,
             Command::AddAccount => Group::Accounts,
-            Command::Settings(_) => Group::Settings,
+            Command::Settings(_) | Command::Update => Group::Settings,
             Command::Theme(_) => Group::Theme,
             Command::ClosePane | Command::CloseTab | Command::CloseWindow | Command::Palette => {
                 Group::View
@@ -645,6 +701,13 @@ impl Command {
         None
     }
 
+    /// Whether its keys are left to a text field that has the focus: typing
+    /// is about the text, never about the message behind it.
+    pub(crate) fn skips_typing(self) -> bool {
+        matches!(self, Command::Message(action) if action.changes_message())
+            || matches!(self, Command::Triage(_))
+    }
+
     /// Whether it acts on the page under an open dialog, which then keeps
     /// the keyboard to itself.
     pub(crate) fn acts_on_page(self) -> bool {
@@ -663,7 +726,9 @@ impl Command {
     /// closing a pane, a tab or the window belongs to the desktops.
     pub(crate) fn available_on_target(self) -> bool {
         match self {
-            Command::ClosePane | Command::CloseTab | Command::CloseWindow => is_desktop(),
+            Command::Update | Command::ClosePane | Command::CloseTab | Command::CloseWindow => {
+                is_desktop()
+            }
             _ => true,
         }
     }
@@ -687,6 +752,10 @@ impl Command {
             Command::ClosePane => is_desktop() && cx.panes.closable(),
             Command::CloseTab => is_desktop() && cx.nav.active().closable_with(cx.extensions),
             Command::CloseWindow => is_desktop() && cx.residency.is_some(),
+            Command::Update => cx
+                .residency
+                .and_then(Residency::updates)
+                .is_some_and(|updates| updates.support() != Support::None),
             Command::GoTo(_) => {
                 crate::store::try_use_store().is_some_and(|store| store.has_accounts())
             }
@@ -795,6 +864,11 @@ impl Command {
             Command::GoToExtension(id) => nav.activate(Tab::Extension(id)),
             Command::AddAccount => nav.open_add_account(AddStep::Choose),
             Command::Settings(section) => nav.open_settings(section),
+            Command::Update => {
+                if let Some(residency) = residency {
+                    residency.update();
+                }
+            }
             Command::Theme(mode) => prefs.set_theme_mode(mode),
             Command::ClosePane => panes.close(),
             Command::CloseTab => nav.close(nav.active()),
@@ -870,7 +944,7 @@ mod tests {
                 | Command::NewContact
                 | Command::GoToExtension(_) => Group::GoTo,
                 Command::AddAccount => Group::Accounts,
-                Command::Settings(_) => Group::Settings,
+                Command::Settings(_) | Command::Update => Group::Settings,
                 Command::Theme(_) => Group::Theme,
                 Command::ClosePane
                 | Command::CloseTab

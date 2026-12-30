@@ -18,6 +18,9 @@ use crate::{
     ui::{self, EmailProvider, Icon, ModalPlacement, OptionMark},
 };
 
+/// The server step's rows fit their fields beside the labels.
+const WIDTH: Points = px(480.0);
+
 /// The dialog while it is open (`nav.adding_account()`), at the step it
 /// opened at.
 pub(crate) fn add_account_dialog() -> impl IntoElement {
@@ -82,10 +85,13 @@ fn dialog(store: Store, nav: Nav, opened_at: AddStep) -> impl IntoElement {
     });
     ui::modal(
         title,
-        ui::DIALOG_WIDTH,
+        WIDTH,
         ModalPlacement::Center,
         close,
-        view().child(ui::dialog_header(title, close)).child(body),
+        view()
+            // While a step runs, the footer's Cancel is the way out.
+            .child(ui::dialog_title_when(title, move || draft.busy(), close))
+            .child(body),
     )
 }
 

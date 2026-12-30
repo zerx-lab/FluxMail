@@ -469,7 +469,8 @@ impl Client {
                 self.line_start = self.current.len();
             }
             self.read_line()?;
-            let announced = literal_length(self.current.get(self.line_start..).unwrap_or_default());
+            let announced = literal_length(self.current.get(self.line_start..).unwrap_or_default())
+                .filter(|_| !ends_in_free_text(&self.current));
             match announced {
                 Some(length) if length > MAX_LITERAL => {
                     return Err(Fault::Failed(
@@ -656,6 +657,31 @@ fn challenge(line: &[u8]) -> Result<Vec<u8>, RemoteError> {
         .map_err(|_| protocol("the server's SASL challenge is not base64"))
 }
 
+/// Whether the end of `answer` is prose for a person, where `{n}` announces
+/// nothing: a continuation request, or a status response (tagged, or an
+/// untagged `OK`, `NO`, `BAD`, `BYE` or `PREAUTH`) outside its `[...]` code.
+/// A server writes mailbox names and the like into that prose, so a sender
+/// could otherwise have the client wait for bytes that never come.
+fn ends_in_free_text(answer: &[u8]) -> bool {
+    if answer.starts_with(b"+") {
+        return true;
+    }
+    let mut words = answer.splitn(3, |byte| *byte == b' ');
+    let (Some(tag), Some(status)) = (words.next(), words.next()) else {
+        return false;
+    };
+    let statuses: [&[u8]; 5] = [b"OK", b"NO", b"BAD", b"BYE", b"PREAUTH"];
+    if tag == b"*"
+        && !statuses
+            .iter()
+            .any(|known| status.eq_ignore_ascii_case(known))
+    {
+        return false;
+    }
+    let rest = words.next().unwrap_or_default();
+    !(rest.starts_with(b"[") && !rest.contains(&b']'))
+}
+
 /// The size of the literal a line announces by ending in `{n}`.
 fn literal_length(line: &[u8]) -> Option<usize> {
     let line = line
@@ -677,7 +703,19 @@ fn literal_length(line: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::literal_length;
+    use super::{ends_in_free_text, literal_length};
+
+    #[test]
+    fn only_a_code_still_open_holds_a_literal_in_a_status_response() {
+        assert!(ends_in_free_text(b"* OK still here {200}\r\n"));
+        assert!(ends_in_free_text(b"* bye gone {1}\r\n"));
+        assert!(ends_in_free_text(b"A1 NO no such mailbox {9}\r\n"));
+        assert!(ends_in_free_text(b"A1 OK [READ-WRITE] done {9}\r\n"));
+        assert!(ends_in_free_text(b"+ send it {9}\r\n"));
+        assert!(!ends_in_free_text(b"A1 NO [BADCHARSET ({5}\r\n"));
+        assert!(!ends_in_free_text(b"* 1 FETCH (BODY[] {342}\r\n"));
+        assert!(!ends_in_free_text(b"* LIST () \"/\" {3}\r\n"));
+    }
 
     #[test]
     fn a_line_ending_in_a_size_announces_a_literal() {

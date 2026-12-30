@@ -9,6 +9,7 @@
 //! (tokens, theme, chrome and styled controls), [`pages`] (independent
 //! context-driven feature modules), and [`bridge`] (`#[native_module]` exports).
 
+mod app_menu;
 mod attachment_actions;
 mod attachment_preview;
 mod attachment_search;
@@ -16,10 +17,13 @@ mod attachment_security;
 mod attachment_transfer;
 mod backend;
 pub mod bridge;
+#[cfg(not(target_arch = "wasm32"))]
+mod cloud;
 mod commands;
 mod csv;
 pub mod extensions;
 mod i18n;
+mod mail_colors;
 mod mail_html_translate;
 mod mail_security;
 mod nav;
@@ -29,6 +33,8 @@ mod private_files;
 mod recipient;
 mod store;
 mod ui;
+#[cfg(not(target_arch = "wasm32"))]
+mod updates;
 
 use nsh_base::theme;
 use nsh_core::element::{
@@ -144,8 +150,23 @@ pub fn test_root_with_extensions(setup: impl FnOnce(Extensions) + Send + 'static
     }))
 }
 
+macro_rules! capabilities {
+    ($more_hosts:literal) => {
+        concat!(
+            r#"{"application":true,"clipboard":true,"audio":true,"fs":{"read":["${cacheDir}/preview"]},"notifications":true,"picker":true,"openUrl":{"schemes":["https","http","tel"]},"network":{"hosts":["cnb.cool","*.cnb.cool","*.fluxmail.cn""#,
+            $more_hosts,
+            r#"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#
+        )
+    };
+}
+
+/// Capabilities declared by FluxMail (kept in sync with `nsh.json`). A
+/// development build also reaches the FluxMail service on this machine.
+#[cfg(debug_assertions)]
+pub const CAPABILITIES_JSON: &str = capabilities!(r#","127.0.0.1""#);
 /// Capabilities declared by FluxMail (kept in sync with `nsh.json`).
-pub const CAPABILITIES_JSON: &str = r#"{"application":true,"clipboard":true,"audio":true,"fs":{"read":["${cacheDir}/preview"]},"notifications":true,"picker":true,"openUrl":{"schemes":["https","http","tel"]},"webview":{"hosts":[]},"windows":{"max":3,"overlay":true}}"#;
+#[cfg(not(debug_assertions))]
+pub const CAPABILITIES_JSON: &str = capabilities!("");
 
 /// Configures any custom [`Root`] with FluxMail's theme tokens, translations,
 /// capabilities, and main window defaults.
@@ -189,15 +210,18 @@ pub struct AppProps {
 pub fn App(props: AppProps) -> impl IntoElement {
     #[cfg(not(target_arch = "wasm32"))]
     let open = if props.ephemeral.get_untracked() {
+        // A test or a preview is nobody's install and has no account.
         backend::open_ephemeral
     } else {
+        if let Some(url) = store::CLOUD_URL {
+            let source: std::rc::Rc<dyn store::CloudSource> =
+                std::rc::Rc::new(cloud::Hosted::new(url));
+            provide_context(source);
+        }
         backend::open_default
     };
     #[cfg(target_arch = "wasm32")]
-    let open = {
-        let _ = props.ephemeral;
-        backend::open_default
-    };
+    let open = { backend::open_default };
     app_shell(open, Some(props.children.get_untracked()), None)
 }
 
@@ -260,12 +284,23 @@ fn app_shell(
     if !is_desktop() {
         pages::provide_planner();
     }
+    pages::provide_export_dialog();
     let extensions = Extensions::new();
     provide_context(extensions);
     if let Some(setup) = setup_extensions {
         setup(extensions);
     }
     let over = pages::provide_over_pages();
+    #[cfg(not(target_arch = "wasm32"))]
+    provide_context(store::Updates::start(
+        std::rc::Rc::new(updates::Packaged),
+        prefs,
+        store.notifications(),
+    ));
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(source) = use_context::<std::rc::Rc<dyn store::CloudSource>>() {
+        provide_context(store::Cloud::start(source, prefs));
+    }
     let residency = Residency::start(store, prefs, nav);
     provide_context(residency);
     let alerts = MailAlerts::start(store, prefs, nav);
@@ -315,6 +350,7 @@ fn app_shell(
             .child(pages::record_dialog())
             .child(pages::workflow_dialog())
             .child(pages::offline_dialog())
+            .child(pages::export_dialog())
             .child(pages::block_sender_dialog())
             // Over any dialog: a refused certificate is judged where the
             // error shows, without losing what that dialog holds.
@@ -336,6 +372,7 @@ fn app_shell(
             }))
             .child(ui::notification_layer(store.notifications(), None))
             .child(ui::macos_dynamic_island_window(alerts))
+            .child(ui::windows_alert_panel_window(alerts))
     };
     app_window()
         .id("main")

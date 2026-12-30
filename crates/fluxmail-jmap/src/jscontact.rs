@@ -24,7 +24,7 @@
 //! - `keywords`: the categories;
 //! - `kind: group` with `members` (keyed by the member's `uid`): a group.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -860,31 +860,72 @@ fn patch_name(patch: &mut Patch<'_>, wanted: &ContactFields) {
     }
 }
 
-/// The keys of `wanted` against the entries of the set `prop` (`members`,
-/// `keywords`): each is a key whose value is `true`.
-fn merge_set(patch: &mut Patch<'_>, prop: &'static str, wanted: &BTreeSet<String>) {
-    let held: Vec<String> = patch
-        .card
-        .get(prop)
+/// The keys of the set property `prop` of `card` (`keywords`, `members`):
+/// those whose value is `true`.
+fn set_keys<'a>(card: &'a Object, prop: &str) -> Vec<&'a str> {
+    card.get(prop)
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
         .filter(|(_, value)| value.as_bool() == Some(true))
-        .map(|(key, _)| key.clone())
-        .collect();
-    let key_of = |key: &str| {
-        if prop == "members" {
-            member_key(key)
-        } else {
-            key.to_owned()
-        }
-    };
-    for key in held.iter().filter(|key| !wanted.contains(&key_of(key))) {
+        .map(|(key, _)| key.as_str())
+        .collect()
+}
+
+/// Brings the set `prop` to the keys `wanted`.
+fn merge_set(patch: &mut Patch<'_>, prop: &'static str, wanted: &BTreeSet<String>) {
+    let held = set_keys(patch.card, prop);
+    for key in held.iter().filter(|key| !wanted.contains(**key)) {
         patch.remove(prop, key);
     }
-    let have: BTreeSet<String> = held.iter().map(|key| key_of(key)).collect();
-    for key in wanted.difference(&have) {
+    for key in wanted.iter().filter(|key| !held.contains(&key.as_str())) {
         patch.add_keyed(prop, key.clone(), Value::Bool(true));
+    }
+}
+
+/// The members of `wanted` whose cards' `uid`s decide what `card` is to list
+/// them by, each with whether it lists them now; none when the membership is
+/// unchanged. A listed key in another form than [`member_key`]'s is a `uid`
+/// somebody wrote; one in that form may be what an earlier FluxMail wrote for
+/// any `uid`.
+pub(crate) fn members_to_find(card: &Object, wanted: &Card) -> BTreeMap<String, bool> {
+    let Some(members) = &wanted.members else {
+        return BTreeMap::new();
+    };
+    let held = set_keys(card, "members");
+    let listed: BTreeSet<String> = held
+        .iter()
+        .map(|key| member_key(key))
+        .filter(|key| !key.is_empty())
+        .collect();
+    if listed == members.iter().cloned().collect() {
+        return BTreeMap::new();
+    }
+    members
+        .iter()
+        .filter_map(|member| {
+            let is_listed = listed.contains(member);
+            (!is_listed || held.contains(&member.as_str())).then(|| (member.clone(), is_listed))
+        })
+        .collect()
+}
+
+/// Brings `members` to `wanted` ([`member_key`]s), each listed by the `uid`
+/// of its card (RFC 9553 §2.1.6), which `uids` has by member key. A member
+/// without one there stays as the card lists it; one the card does not list
+/// is left out, for the caller to report.
+fn merge_members(patch: &mut Patch<'_>, wanted: &BTreeSet<&str>, uids: &BTreeMap<String, String>) {
+    let held = set_keys(patch.card, "members");
+    for key in &held {
+        let member = member_key(key);
+        if !wanted.contains(member.as_str()) || uids.get(&member).is_some_and(|uid| uid != key) {
+            patch.remove("members", key);
+        }
+    }
+    for uid in wanted.iter().filter_map(|member| uids.get(*member)) {
+        if !held.contains(&uid.as_str()) {
+            patch.add_keyed("members", uid.clone(), Value::Bool(true));
+        }
     }
 }
 
@@ -900,9 +941,19 @@ fn splits_as_guessed(fields: &ContactFields) -> bool {
 }
 
 /// The patch that brings `card` to what `wanted` says, changing only what
-/// differs from what `card` reads as. Empty when nothing does.
-pub(crate) fn patch(card: &Object, wanted: &Card) -> Object {
+/// differs from what `card` reads as. Empty when nothing does. `uids` has the
+/// `uid`s of the members [`members_to_find`] names.
+pub(crate) fn patch(card: &Object, wanted: &Card, uids: &BTreeMap<String, String>) -> Object {
     let was = read(card, "");
+    // Of a group the address book keeps the name and the members alone: the
+    // rest of the card is not in the vCard it edits, and stays as it is.
+    let group = (was.members.is_some() && wanted.members.is_some()).then(|| Card {
+        fields: ContactFields {
+            name: wanted.fields.name.clone(),
+            ..was.fields.clone()
+        },
+        ..wanted.clone()
+    });
     // The engine writes a vCard `N` of its own guess when it knows only the
     // name; that guess is not an edit of the structured name.
     let unguessed = (was.fields.given_name.is_empty()
@@ -915,7 +966,7 @@ pub(crate) fn patch(card: &Object, wanted: &Card) -> Object {
         plain.fields.family_name.clear();
         plain
     });
-    let wanted = unguessed.as_ref().unwrap_or(wanted);
+    let wanted = group.as_ref().or(unguessed.as_ref()).unwrap_or(wanted);
     let (was, now) = (&was, wanted);
     let (old, new) = (&was.fields, &wanted.fields);
     let mut patch = Patch::new(card);
@@ -1053,16 +1104,18 @@ pub(crate) fn patch(card: &Object, wanted: &Card) -> Object {
         merge_set(&mut patch, "keywords", &tags_of(new));
     }
     if let (Some(was), Some(now)) = (&was.members, &now.members) {
-        let (was, now): (BTreeSet<_>, BTreeSet<_>) = (was.iter().collect(), now.iter().collect());
+        let was: BTreeSet<&str> = was.iter().map(String::as_str).collect();
+        let now: BTreeSet<&str> = now.iter().map(String::as_str).collect();
         if was != now {
-            merge_set(&mut patch, "members", &now.into_iter().cloned().collect());
+            merge_members(&mut patch, &now, uids);
         }
     }
     patch.finish()
 }
 
-/// A new card for `wanted` in the address book `book`.
-pub(crate) fn create(wanted: &Card, book: &str) -> Object {
+/// A new card for `wanted` in the address book `book`; `uids` as for
+/// [`patch`].
+pub(crate) fn create(wanted: &Card, book: &str, uids: &BTreeMap<String, String>) -> Object {
     let mut card = Object::new();
     card.insert("@type".to_owned(), json!("Card"));
     card.insert("version".to_owned(), json!("1.0"));
@@ -1072,7 +1125,7 @@ pub(crate) fn create(wanted: &Card, book: &str) -> Object {
         card.insert("kind".to_owned(), json!("group"));
     }
     // A card with none of the properties takes each whole.
-    for (prop, value) in patch(&card, wanted) {
+    for (prop, value) in patch(&card, wanted, uids) {
         card.insert(prop, value);
     }
     card

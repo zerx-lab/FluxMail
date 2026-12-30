@@ -1,12 +1,14 @@
-//! The mail window's columns: the sidebar, the message list and the
-//! reading pane, each one of the app's navigation stacks.
+//! The columns of the window's tabs: a sidebar beside what it leads to, and
+//! the mail's message list and reading pane, off the desktops each one of
+//! the app's navigation stacks.
 //!
 //! On the desktops the sidebar lives in a persistent clipped shell whose width
 //! animates cleanly in both directions (the commit's [`animate_layout`], so
 //! the list and the reader's content widen and narrow with it), beside a
 //! dock area holding the list and detail panes. Mail can show a full-width list
 //! instead. The person drags the sidebar and list to the widths they want;
-//! the app keeps those and the desktop mail layout ([`ColumnLayout`]).
+//! the app keeps those and the desktop mail layout ([`ColumnLayout`]). All
+//! tabs share one sidebar width, so switching between them moves nothing.
 //!
 //! Elsewhere they are `nsh_base`'s split view: iOS's
 //! `UISplitViewController`, and its like on an Android tablet. Where one
@@ -31,7 +33,7 @@ use nsh_core::{
 
 use super::{
     appearance::on_shell,
-    layout::clear_sides,
+    layout::{clear_sides, while_laid_out},
     motion::{BASE_MS, settle},
     pane::{PaneSurface, SHEET_MARGIN, sheet},
     tokens::{HAIRLINE, LIST_WIDTH, RING_WIDTH, SIDEBAR_WIDTH},
@@ -44,7 +46,7 @@ const DETAIL: &str = "detail";
 pub(super) const HANDLE_THUMB_CLASS: &str = "w-1 h-8 rounded-full bg-muted-foreground opacity-0 group-hover:opacity-60 group-active:opacity-100";
 /// Points per arrow press or assistive adjustment of a resize handle.
 pub(super) const RESIZE_STEP: f32 = 16.0;
-/// The least width the desktop mail sidebar keeps while dragged: enough for
+/// The least width the desktop sidebar keeps while dragged: enough for
 /// an account row's provider mark, a readable part of its name, its unread
 /// count, disclosure chevron and actions menu trigger.
 const SIDEBAR_MIN_WIDTH: Points = px(168.0);
@@ -189,7 +191,9 @@ pub(crate) fn desktop_mail_columns(
     )
 }
 
-fn desktop_shell(
+/// The sidebar in its resizable shell beside the sheet holding `center`,
+/// which keeps the room of two columns while `split`.
+pub(super) fn desktop_shell(
     layout: ColumnLayout,
     sidebar_open: impl Fn() -> bool + Copy + 'static,
     sidebar: impl Fn() -> AnyElement + 'static,
@@ -335,7 +339,9 @@ fn desktop_shell(
         .flex_row()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .on_layout(move |bounds: &Bounds<Points>| area_width.set(bounds.size.width))
+        .on_layout(while_laid_out(move |bounds| {
+            area_width.set(bounds.size.width);
+        }))
         .child(sidebar_shell)
         .child(sheet(center))
         .into_element()
@@ -394,7 +400,7 @@ fn desktop_dock(
         .flex_1()
         .min_w(Points::ZERO)
         .min_h(Points::ZERO)
-        .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width))
+        .on_layout(while_laid_out(move |bounds| width.set(bounds.size.width)))
         .child(dock)
 }
 

@@ -1714,6 +1714,43 @@ fn a_contact_added_with_a_synced_group_joins_it_in_its_own_book() {
     assert_eq!(groups(&rig).remove(0).members, [ada.id]);
 }
 
+/// A server that looks up a group's members (JMAP) refuses a group listing a
+/// card it does not have, so a group waits for its new members; for one that
+/// is refused for good it waits no longer than until that is settled.
+#[test]
+fn a_group_is_not_uploaded_before_its_new_members() {
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    book.put(
+        BOOK,
+        &href("group"),
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Team\r\nEND:VCARD\r\n",
+    );
+    sync(&rig);
+    let group = groups(&rig).remove(0);
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Ada", "ada@example.org"),
+            account: Some(rig.account),
+            group: Some(group.id),
+        })
+        .unwrap();
+    let lists_a_member = || {
+        book.card(BOOK, &href("group"))
+            .unwrap()
+            .1
+            .contains("MEMBER")
+    };
+
+    book.refuse("FN:Ada", RemoteErrorKind::Denied);
+    sync_conflict(&rig);
+    assert!(!lists_a_member());
+
+    sync(&rig);
+    assert!(lists_a_member());
+}
+
 #[test]
 fn a_file_without_a_contact_is_refused_and_changes_nothing() {
     let rig = rig();
@@ -2438,6 +2475,585 @@ fn a_conflicting_edit_is_kept_as_a_local_recovery_card() {
     assert_eq!(rig.fx.addressbook.count(BOOK), 1);
 }
 
+/// A card the server fails to give is neither gone nor settled: it stays as
+/// it is, an edit of it included, while the others sync, and it is asked for
+/// again.
+#[test]
+fn a_card_the_server_cannot_give_is_kept_and_asked_for_again() {
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    book.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    book.put(BOOK, &href("g"), &card("ug", "Grace", "grace@example.org"));
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    rig.engine
+        .execute(Command::EditContactChecked {
+            original: Box::new(ada.clone()),
+            fields: Box::new(fields("Ada Local", "ada@example.org")),
+        })
+        .unwrap();
+    book.put(
+        BOOK,
+        &href("a"),
+        &card("ua", "Ada Server", "ada@example.org"),
+    );
+    book.put(
+        BOOK,
+        &href("g"),
+        &card("ug", "Grace Server", "grace@example.org"),
+    );
+    book.put(BOOK, &href("e"), &card("ue", "Edsger", "e@example.org"));
+    book.set_unreadable(&href("a"), true);
+    book.set_unreadable(&href("e"), true);
+
+    sync(&rig);
+    assert_eq!(names(&contacts(&rig)), ["Ada Local", "Grace Server"]);
+    assert_eq!(
+        state_of(&rig, ada.id).unwrap().state,
+        ContactState::Modified
+    );
+    assert_eq!(book.count(BOOK), 3, "nothing was uploaded in its place");
+
+    book.set_unreadable(&href("a"), false);
+    book.set_unreadable(&href("e"), false);
+    sync_conflict(&rig);
+    assert_eq!(
+        names(&contacts(&rig)),
+        [
+            "Ada Server",
+            "Edsger",
+            "Grace Server",
+            "Sync conflict: Ada Local"
+        ]
+    );
+}
+
+/// Syncs, expecting the failure of a server that answered an upload with an
+/// HTTP 500.
+fn sync_failed(rig: &Rig) {
+    let result = rig.engine.execute(Command::SyncContacts {
+        account: rig.account,
+    });
+    assert!(
+        matches!(&result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Unreachable),
+        "{result:?}"
+    );
+}
+
+/// An HTTP 500 to one card's upload or removal is neither a refusal nor the
+/// end of the sync: that change waits, the rest goes on, and the sync says
+/// so.
+#[test]
+fn a_change_the_server_fails_at_waits_and_holds_up_nothing_else() {
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    for (name, person) in [("a", "Ada"), ("b", "Bea"), ("d", "Dee Broken")] {
+        let mail = format!("{name}@example.org");
+        book.put(BOOK, &href(name), &card(&format!("u{name}"), person, &mail));
+    }
+    sync(&rig);
+    for (name, local, mail) in [
+        ("Ada", "Ada Broken", "a@example.org"),
+        ("Bea", "Bea Local", "b@example.org"),
+    ] {
+        rig.engine
+            .execute(Command::UpdateContact {
+                id: named(&rig, name).id,
+                fields: fields(local, mail),
+            })
+            .unwrap();
+    }
+    let dee = named(&rig, "Dee Broken");
+    rig.engine
+        .execute(Command::RemoveContact { id: dee.id })
+        .unwrap();
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Grace Broken", "g@example.org"),
+            account: Some(rig.account),
+            group: None,
+        })
+        .unwrap();
+    let grace = named(&rig, "Grace Broken");
+    book.put(BOOK, &href("c"), &card("uc", "Cy", "c@example.org"));
+    book.refuse("Broken", RemoteErrorKind::Unreachable);
+    book.clear_log();
+
+    sync_failed(&rig);
+    let held = ["Ada Broken", "Bea Local", "Cy", "Grace Broken"];
+    assert_eq!(names(&contacts(&rig)), held);
+    let (_, bea) = book.card(BOOK, &href("b")).unwrap();
+    assert!(bea.contains("FN:Bea Local"), "{bea}");
+    for (id, state) in [
+        (named(&rig, "Ada Broken").id, ContactState::Modified),
+        (dee.id, ContactState::Deleted),
+        (grace.id, ContactState::Created),
+    ] {
+        assert_eq!(state_of(&rig, id).unwrap().state, state);
+    }
+
+    // The server took the new card before it failed: it is not read as a
+    // second contact while its upload waits.
+    let taken = book
+        .log()
+        .into_iter()
+        .find_map(|line| {
+            let href = line.strip_prefix("put ")?.strip_suffix(" create")?;
+            Some(href.to_owned())
+        })
+        .unwrap();
+    book.put(
+        BOOK,
+        &taken,
+        &card(&grace.uid, "Grace Broken", "g@example.org"),
+    );
+    sync_failed(&rig);
+    assert_eq!(names(&contacts(&rig)), held);
+}
+
+/// A server that fails at every upload is not sent them all, and is still
+/// read.
+#[test]
+fn a_server_that_fails_every_upload_is_not_sent_them_all() {
+    let rig = rig();
+    dav(&rig);
+    sync(&rig);
+    for index in 0..8 {
+        rig.engine
+            .execute(Command::AddContact {
+                fields: fields(&format!("Broken {index}"), &format!("b{index}@example.org")),
+                account: Some(rig.account),
+                group: None,
+            })
+            .unwrap();
+    }
+    let book = &rig.fx.addressbook;
+    book.put(BOOK, &href("c"), &card("uc", "Cy", "c@example.org"));
+    book.refuse("Broken", RemoteErrorKind::Unreachable);
+    book.clear_log();
+
+    sync_failed(&rig);
+    let puts = book
+        .log()
+        .iter()
+        .filter(|line| line.starts_with("put "))
+        .count();
+    assert_eq!(puts, 5);
+    assert_eq!(contacts(&rig).len(), 9, "the eight and Cy");
+}
+
+/// Cards that fail every time do not keep the others from being uploaded,
+/// and each of them gets its turn.
+#[test]
+fn cards_that_always_fail_do_not_hold_back_the_others() {
+    let rig = rig();
+    dav(&rig);
+    sync(&rig);
+    let add = |name: &str, address: &str| {
+        rig.engine
+            .execute(Command::AddContact {
+                fields: fields(name, address),
+                account: Some(rig.account),
+                group: None,
+            })
+            .unwrap();
+    };
+    for index in 0..7 {
+        add(&format!("Broken {index}"), &format!("b{index}@example.org"));
+    }
+    add("Zoe", "zoe@example.org");
+    let book = &rig.fx.addressbook;
+    book.refuse("Broken", RemoteErrorKind::Unreachable);
+
+    sync_failed(&rig);
+    assert_eq!(book.count(BOOK), 0);
+    sync_failed(&rig);
+    assert_eq!(book.count(BOOK), 1);
+    let puts = || -> HashSet<String> {
+        book.log()
+            .into_iter()
+            .filter(|line| line.starts_with("put "))
+            .collect()
+    };
+    book.clear_log();
+    sync_failed(&rig);
+    let third = puts();
+    book.clear_log();
+    sync_failed(&rig);
+    assert_eq!(third.len(), 5);
+    assert_eq!(third.union(&puts()).count(), 7, "every one had a turn");
+}
+
+/// Nor those of another book, once it has failed at one of them too.
+#[test]
+fn cards_that_always_fail_do_not_hold_back_another_book() {
+    const WORK: &str = "/dav/ada/work/";
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    book.add_book(WORK, "Work");
+    let zoe = format!("{WORK}z.vcf");
+    book.put(WORK, &zoe, &card("uz", "Zoe", "zoe@example.org"));
+    sync(&rig);
+    for index in 0..5 {
+        rig.engine
+            .execute(Command::AddContact {
+                fields: fields(&format!("Broken {index}"), &format!("b{index}@example.org")),
+                account: Some(rig.account),
+                group: None,
+            })
+            .unwrap();
+    }
+    rig.engine
+        .execute(Command::UpdateContact {
+            id: named(&rig, "Zoe").id,
+            fields: fields("Zoe Local", "zoe@example.org"),
+        })
+        .unwrap();
+    book.refuse("Broken", RemoteErrorKind::Unreachable);
+    book.refuse("Zoe", RemoteErrorKind::Unreachable);
+    sync_failed(&rig);
+    sync_failed(&rig);
+
+    book.accept_all();
+    book.refuse("Broken", RemoteErrorKind::Unreachable);
+    sync_failed(&rig);
+
+    let (_, stored) = book.card(WORK, &zoe).unwrap();
+    assert!(stored.contains("FN:Zoe Local"), "{stored}");
+}
+
+/// A sync that ends before the uploads does not forget which cards fail.
+#[test]
+fn an_interrupted_sync_keeps_the_turns_of_the_cards_that_fail() {
+    let rig = rig();
+    dav(&rig);
+    sync(&rig);
+    let names = (0..7).map(|index| format!("Broken {index}"));
+    for name in names.chain(["Zoe".to_owned()]) {
+        rig.engine
+            .execute(Command::AddContact {
+                fields: fields(&name, "someone@example.org"),
+                account: Some(rig.account),
+                group: None,
+            })
+            .unwrap();
+    }
+    let book = &rig.fx.addressbook;
+    book.refuse("Broken", RemoteErrorKind::Unreachable);
+    sync_failed(&rig);
+    assert_eq!(book.count(BOOK), 0);
+
+    book.set_listing_down(true);
+    sync_failed(&rig);
+    book.set_listing_down(false);
+    sync_failed(&rig);
+
+    assert_eq!(book.count(BOOK), 1, "Zoe");
+}
+
+/// The same on a server that names the cards itself: only the UID says that
+/// the card is the contact that waits.
+#[test]
+fn a_new_card_the_server_took_and_then_failed_is_not_a_second_contact() {
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    book.assign_hrefs();
+    sync(&rig);
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Grace", "g@example.org"),
+            account: Some(rig.account),
+            group: None,
+        })
+        .unwrap();
+    let grace = named(&rig, "Grace");
+    let placed = format!("{BOOK}srv1");
+    book.put(BOOK, &placed, &card(&grace.uid, "Grace", "g@example.org"));
+    book.refuse("Grace", RemoteErrorKind::Unreachable);
+
+    sync_failed(&rig);
+    assert_eq!(names(&contacts(&rig)), ["Grace"]);
+
+    // Once the server answers, the contact takes its card over.
+    book.accept_all();
+    rig.engine
+        .execute(Command::SyncContacts {
+            account: rig.account,
+        })
+        .ok();
+    let adopted = state_of(&rig, grace.id).unwrap();
+    assert_eq!(adopted.link.unwrap().href, placed);
+    assert_eq!(book.count(BOOK), 1);
+    sync(&rig);
+    assert_eq!(
+        contacts(&rig)
+            .iter()
+            .filter(|contact| contact.fields.name == "Grace")
+            .count(),
+        1
+    );
+}
+
+/// A card that waits does not hide that another ended in a conflict.
+#[test]
+fn a_conflict_is_told_beside_an_upload_the_server_failed_at() {
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    book.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    sync(&rig);
+    rig.engine
+        .execute(Command::UpdateContact {
+            id: named(&rig, "Ada").id,
+            fields: fields("Ada Local", "ada@example.org"),
+        })
+        .unwrap();
+    book.put(
+        BOOK,
+        &href("a"),
+        &card("ua", "Ada Server", "ada@example.org"),
+    );
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Grace Broken", "g@example.org"),
+            account: Some(rig.account),
+            group: None,
+        })
+        .unwrap();
+    book.refuse("Broken", RemoteErrorKind::Unreachable);
+    sync_conflict(&rig);
+}
+
+/// Every card failing is the server failing, not one card: the sync says
+/// so, and what the server would not take keeps waiting.
+#[test]
+fn a_sync_that_is_given_none_of_several_cards_fails() {
+    const OTHER: &str = "/dav/ada/other/";
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    book.add_book(OTHER, "Other");
+    sync(&rig);
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Grace", "grace@example.org"),
+            account: Some(rig.account),
+            group: None,
+        })
+        .unwrap();
+    let grace = named(&rig, "Grace");
+    book.put(BOOK, &href("a"), &card("ua", "Ada", "ada@example.org"));
+    book.put(BOOK, &href("b"), &card("ub", "Bea", "bea@example.org"));
+    book.put(
+        OTHER,
+        &format!("{OTHER}c.vcf"),
+        &card("uc", "Cy", "cy@example.org"),
+    );
+    book.set_unreadable(&href("a"), true);
+    book.set_unreadable(&href("b"), true);
+    book.refuse("Grace", RemoteErrorKind::Protocol);
+
+    let result = rig.engine.execute(Command::SyncContacts {
+        account: rig.account,
+    });
+    assert!(
+        matches!(&result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Protocol),
+        "{result:?}"
+    );
+    assert_eq!(names(&contacts(&rig)), ["Cy", "Grace"]);
+    assert_eq!(
+        state_of(&rig, grace.id).unwrap().state,
+        ContactState::Created
+    );
+
+    // One card that is not given holds up nothing.
+    book.set_unreadable(&href("b"), false);
+    sync_conflict(&rig);
+    sync(&rig);
+    assert_eq!(
+        names(&contacts(&rig)),
+        ["Bea", "Cy", "Sync conflict: Grace"]
+    );
+}
+
+/// Once the good cards are held, the ones that stay bad are all a sync asks
+/// for. That is not the server failing.
+#[test]
+fn cards_that_stay_bad_do_not_fail_the_syncs_of_a_book_that_gives_others() {
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    for (name, bad) in [("a", true), ("b", true), ("g", false), ("h", false)] {
+        let mail = format!("{name}@example.org");
+        book.put(BOOK, &href(name), &card(&format!("u{name}"), name, &mail));
+        book.set_unreadable(&href(name), bad);
+    }
+    for _ in 0..3 {
+        sync(&rig);
+        assert_eq!(names(&contacts(&rig)), ["g", "h"]);
+    }
+    // What the server refuses is settled as in any other sync.
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Grace", "grace@example.org"),
+            account: Some(rig.account),
+            group: None,
+        })
+        .unwrap();
+    book.refuse("Grace", RemoteErrorKind::Protocol);
+    sync_conflict(&rig);
+    assert_eq!(names(&contacts(&rig)), ["g", "h", "Sync conflict: Grace"]);
+
+    // Not even a card it gave before: now it is the server.
+    book.set_unreadable(&href("g"), true);
+    book.set_unreadable(&href("h"), true);
+    let result = rig.engine.execute(Command::SyncContacts {
+        account: rig.account,
+    });
+    assert!(
+        matches!(&result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Protocol),
+        "{result:?}"
+    );
+}
+
+/// The card a member's upload conflicts with is on the server, given or not.
+#[test]
+fn a_group_does_not_wait_for_a_member_the_server_holds_and_does_not_give() {
+    let rig = rig();
+    dav(&rig);
+    let book = &rig.fx.addressbook;
+    book.put(
+        BOOK,
+        &href("group"),
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Team\r\nEND:VCARD\r\n",
+    );
+    sync(&rig);
+    let group = groups(&rig).remove(0);
+    rig.engine
+        .execute(Command::AddContact {
+            fields: fields("Ada", "ada@example.org"),
+            account: Some(rig.account),
+            group: Some(group.id),
+        })
+        .unwrap();
+    let held = href(named(&rig, "Ada").uid.trim_start_matches("urn:uuid:"));
+    book.put(BOOK, &held, &card("other", "Ada", "ada@example.org"));
+    book.set_unreadable(&held, true);
+
+    sync(&rig);
+    let (_, text) = book.card(BOOK, &href("group")).unwrap();
+    assert!(text.contains("MEMBER"), "{text}");
+}
+
+#[test]
+fn editing_one_field_keeps_what_the_address_book_does_not_show() {
+    let rig = rig();
+    dav(&rig);
+    // The same number under a second label and an address that is none are
+    // left out of the contact, not off the card.
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("a"),
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ua\r\nFN:Ada\r\nEMAIL:ada@example.org\r\n\
+         EMAIL;TYPE=X400:c=gb ada\r\nTEL;TYPE=CELL:555\r\nTEL;TYPE=MAIN:555\r\nEND:VCARD\r\n",
+    );
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    let mut draft = ada.fields.clone();
+    draft.title = "Engineer".to_owned();
+    rig.engine
+        .execute(Command::EditContactChecked {
+            original: Box::new(ada),
+            fields: Box::new(draft),
+        })
+        .unwrap();
+    sync(&rig);
+    let (_, text) = rig.fx.addressbook.card(BOOK, &href("a")).unwrap();
+    for kept in [
+        "TITLE:Engineer",
+        "EMAIL;TYPE=X400:c=gb ada",
+        "TEL;TYPE=CELL:555",
+        "TEL;TYPE=MAIN:555",
+    ] {
+        assert!(text.contains(kept), "{kept} in {text}");
+    }
+
+    // Emptying a field that was shown still empties it on the card.
+    let ada = named(&rig, "Ada");
+    let mut draft = ada.fields.clone();
+    draft.title.clear();
+    draft.phones.clear();
+    rig.engine
+        .execute(Command::EditContactChecked {
+            original: Box::new(ada),
+            fields: Box::new(draft),
+        })
+        .unwrap();
+    sync(&rig);
+    let (_, text) = rig.fx.addressbook.card(BOOK, &href("a")).unwrap();
+    assert!(!text.contains("TITLE"), "{text}");
+    assert!(!text.contains("TEL"), "{text}");
+}
+
+#[test]
+fn editing_a_list_keeps_its_entries_the_address_book_does_not_show() {
+    let rig = rig();
+    dav(&rig);
+    rig.fx.addressbook.put(
+        BOOK,
+        &href("a"),
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ua\r\nFN:Ada\r\nEMAIL:ada@example.org\r\n\
+         EMAIL;TYPE=X400:c=gb ada\r\nTEL;TYPE=CELL:555\r\nTEL;TYPE=MAIN:555\r\n\
+         TEL;TYPE=HOME:777\r\nEND:VCARD\r\n",
+    );
+    sync(&rig);
+    let edit = |change: &dyn Fn(&mut ContactFields)| {
+        let ada = named(&rig, "Ada");
+        let mut draft = ada.fields.clone();
+        change(&mut draft);
+        rig.engine
+            .execute(Command::EditContactChecked {
+                original: Box::new(ada),
+                fields: Box::new(draft),
+            })
+            .unwrap();
+        sync(&rig);
+        rig.fx.addressbook.card(BOOK, &href("a")).unwrap().1
+    };
+
+    let text = edit(&|draft| {
+        draft.emails.push(ContactEmail {
+            address: "ada@work.example.org".to_owned(),
+            label: None,
+        });
+        draft.phones.retain(|phone| phone.number != "777");
+    });
+    for kept in [
+        "ada@work.example.org",
+        "EMAIL;TYPE=X400:c=gb ada",
+        "TEL;TYPE=CELL:555",
+        "TEL;TYPE=MAIN:555",
+    ] {
+        assert!(text.contains(kept), "{kept} in {text}");
+    }
+    assert!(!text.contains("777"), "{text}");
+
+    // The same number under its second label goes with the one shown.
+    let text = edit(&|draft| {
+        draft.phones = vec![ContactPhone {
+            number: "888".to_owned(),
+            label: None,
+        }];
+    });
+    assert!(text.contains("888"), "{text}");
+    assert!(!text.contains("555"), "{text}");
+    assert!(text.contains("EMAIL;TYPE=X400:c=gb ada"), "{text}");
+}
+
 #[test]
 fn an_edit_made_while_a_remote_card_is_downloading_also_gets_a_recovery_copy() {
     let rig = rig();
@@ -2451,12 +3067,15 @@ fn an_edit_made_while_a_remote_card_is_downloading_also_gets_a_recovery_copy() {
     rig.fx.addressbook.during_next_fetch(move || {
         let mut contact = storage.contact(ada.id).unwrap().unwrap();
         contact.contact.fields = fields("Ada During Fetch", "local@example.org");
-        contact.vcard = Some(edited(
-            contact.vcard.as_deref().unwrap(),
-            &contact.contact.uid,
-            &contact.contact.fields,
-            NOW,
-        ));
+        contact.vcard = Some(
+            edited(
+                contact.vcard.as_deref().unwrap(),
+                &contact.contact.uid,
+                &contact.contact.fields,
+                NOW,
+            )
+            .unwrap(),
+        );
         contact.state = ContactState::Modified;
         storage.update_contact(&contact).unwrap();
     });

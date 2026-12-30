@@ -368,6 +368,35 @@ fn a_rate_limited_copy_waits_as_long_as_the_server_asks() {
 }
 
 #[test]
+fn a_server_cannot_hold_a_copy_back_for_more_than_a_day() {
+    for kind in [RemoteErrorKind::RateLimited, RemoteErrorKind::Deferred] {
+        let (fixture, account) = jmap_account();
+        let id = queue_copies(&fixture, account, OutboxPhase::Ready);
+        let limited = RemoteError::new(kind, "slow down")
+            .with_retry_after(std::time::Duration::from_secs(999_999_999));
+        let mut actions = vec![submit_to_bob(), submit_copy(CAROL, Err(limited))];
+        // A refusal for now is Carol's alone: Dave still gets his.
+        if kind == RemoteErrorKind::Deferred {
+            actions.push(submit_copy(DAVE, Ok(())));
+        }
+        let script = Script::new(actions);
+        let now = fixture.clock.now();
+        drain_jmap(&fixture, account, &script);
+        script.assert_done();
+
+        let entry = fixture.storage.outbox_entry(id).unwrap().unwrap();
+        assert_eq!(
+            entry.copies.first().unwrap().state,
+            CopyState::Held {
+                until: now + 86_401,
+                limited: 1,
+            },
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
 fn a_rate_limited_copy_goes_at_once_when_the_person_retries() {
     let (fixture, account, smtp) = setup();
     let id = queue_copies(&fixture, account, OutboxPhase::Filed(None));

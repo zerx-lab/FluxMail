@@ -50,15 +50,15 @@ impl IdentityList {
         list
     }
 
+    /// Asks again. The store runs it: the button that asks for it goes away
+    /// with the failure it stands under.
     pub(crate) fn reload(self) {
         self.snapshot.set(IdentityLoad::Loading);
-        spawn(async move {
+        self.store.run_operation(async move {
             let result = self.store.identities().await;
-            // A snapshot event can arrive while the initial query is in flight.
-            if self
-                .snapshot
-                .with_untracked(|state| *state == IdentityLoad::Loading)
-            {
+            // A snapshot event can arrive while the initial query is in flight,
+            // and the panel can close.
+            if self.snapshot.try_get() == Some(IdentityLoad::Loading) {
                 self.snapshot.set(match result {
                     Ok(identities) => IdentityLoad::Ready(
                         identities

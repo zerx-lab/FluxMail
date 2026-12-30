@@ -7,7 +7,7 @@
 //! still sync the inbox with everything else, so a listener that fails,
 //! gives up or never starts costs latency, not mail.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -30,8 +30,8 @@ struct StopState {
     held: bool,
     /// The listener's connection while it has one: stopping interrupts it.
     connection: Option<Arc<dyn Interrupt>>,
-    /// Listeners that end with this one.
-    linked: Vec<Arc<IdleStop>>,
+    /// Listeners that end with this one, for as long as someone runs them.
+    linked: Vec<Weak<IdleStop>>,
 }
 
 impl IdleStop {
@@ -64,19 +64,22 @@ impl IdleStop {
         if let Some(connection) = connection {
             connection.interrupt();
         }
-        for other in linked {
+        for other in linked.iter().filter_map(Weak::upgrade) {
             other.stop();
         }
     }
 
     /// Has stopping this listener stop `other` as well; `false` when it was
     /// stopped already.
-    pub(crate) fn link(&self, other: Arc<IdleStop>) -> bool {
+    pub(crate) fn link(&self, other: &Arc<IdleStop>) -> bool {
         let mut state = self.state();
         if state.stopped {
             return false;
         }
-        state.linked.push(other);
+        // The handles of listeners that ended go here, or each reconnect
+        // would add its own for as long as this one runs.
+        state.linked.retain(|linked| linked.strong_count() > 0);
+        state.linked.push(Arc::downgrade(other));
         true
     }
 

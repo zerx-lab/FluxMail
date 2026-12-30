@@ -120,12 +120,12 @@ fn a_signing_key_is_made_kept_and_removed() -> Outcome {
     let mut app = desktop(dir.path())?;
     let open = |app: &mut Headless| -> Outcome {
         app.press(TOOLS)?;
-        app.wait_for("role:button[Mail signing (DKIM)]")?;
-        app.press("role:button[Mail signing (DKIM)]")
+        app.wait_for("role:menuitem[Mail signing (DKIM)]")?;
+        app.press("role:menuitem[Mail signing (DKIM)]")
     };
     open(&mut app)?;
     app.wait_for("role:button[Start signing]")?;
-    app.press("role:radio[/^Create an Ed25519 key/]")?;
+    app.press("role:radio[Ed25519]")?;
     app.press("role:button[Start signing]")?;
     app.wait_for_within("fluxmail._domainkey.example.org", TIMEOUT)?;
     app.press("role:button[Copy value]")?;
@@ -167,8 +167,8 @@ fn choosing_the_same_identity_again_keeps_the_signing_form_and_its_guard() -> Ou
     }
     let mut app = desktop(dir.path())?;
     app.press(TOOLS)?;
-    app.wait_for("role:button[Mail signing (DKIM)]")?;
-    app.press("role:button[Mail signing (DKIM)]")?;
+    app.wait_for("role:menuitem[Mail signing (DKIM)]")?;
+    app.press("role:menuitem[Mail signing (DKIM)]")?;
     app.wait_for(DOMAIN)?;
     app.clear(DOMAIN)?;
     app.type_text(DOMAIN, "mail.example.org")?;
@@ -196,13 +196,13 @@ fn a_server_that_cannot_be_reached_says_so_and_can_be_asked_again() -> Outcome {
     prepare(dir.path());
     let mut app = desktop(dir.path())?;
     app.press(TOOLS)?;
-    app.wait_for_within("role:button[Filter scripts]", TIMEOUT)?;
-    app.press("role:button[Filter scripts]")?;
+    app.wait_for_within("role:menuitem[Filter scripts]", TIMEOUT)?;
+    app.press("role:menuitem[Filter scripts]")?;
     app.wait_for_within("Couldn’t load the scripts", TIMEOUT)?;
     app.press("role:button[Try again]")?;
     app.wait_for_within("Couldn’t load the scripts", TIMEOUT)?;
     app.press_key("Escape")?;
-    app.wait_for("role:button[Mail signing (DKIM)]")
+    app.wait_for_gone("Couldn’t load the scripts", TIMEOUT)
 }
 
 #[test]

@@ -26,6 +26,8 @@ struct Method {
     /// The server explains a refused token in a challenge (RFC 7628
     /// section 3.2.2), which is worth quoting.
     explains: bool,
+    /// The password mechanism, when it is one.
+    mechanism: Option<sasl::Mechanism>,
 }
 
 impl Method {
@@ -52,23 +54,7 @@ impl Method {
                     .first()
                     .copied()
                     .ok_or_else(|| no_way("a password", offered))?;
-                let challenges = match mechanism {
-                    sasl::Mechanism::Plain => 0,
-                    sasl::Mechanism::CramMd5 => 1,
-                    _ => 2,
-                };
-                Ok(Self {
-                    name: mechanism.name(),
-                    exchange: sasl::Client::password(
-                        mechanism,
-                        login.username,
-                        password,
-                        binding,
-                        nonce,
-                    )?,
-                    challenges,
-                    explains: false,
-                })
+                Self::password(mechanism, login.username, password, binding, nonce)
             }
             credential @ (Credential::Bearer(token) | Credential::OAuth { token, .. }) => {
                 let mechanism = credential
@@ -90,6 +76,7 @@ impl Method {
                     },
                     challenges: 1,
                     explains: true,
+                    mechanism: None,
                 })
             }
             Credential::ClientCertificate(_) if offered.offers("EXTERNAL") => Ok(Self {
@@ -97,9 +84,31 @@ impl Method {
                 exchange: sasl::Client::external("")?,
                 challenges: 0,
                 explains: false,
+                mechanism: None,
             }),
             Credential::ClientCertificate(_) => Err(no_way("a client certificate", offered)),
         }
+    }
+
+    /// `mechanism` proving `password`.
+    fn password(
+        mechanism: sasl::Mechanism,
+        username: &str,
+        password: &str,
+        binding: Option<sasl::ChannelBinding>,
+        nonce: sasl::Nonce<'_>,
+    ) -> Result<Self, RemoteError> {
+        Ok(Self {
+            name: mechanism.name(),
+            exchange: sasl::Client::password(mechanism, username, password, binding, nonce)?,
+            challenges: match mechanism {
+                sasl::Mechanism::Plain => 0,
+                sasl::Mechanism::CramMd5 => 1,
+                _ => 2,
+            },
+            explains: false,
+            mechanism: Some(mechanism),
+        })
     }
 }
 
@@ -112,7 +121,9 @@ fn no_way(kind: &str, offered: &AuthMechanisms) -> RemoteError {
 
 /// Signs in with `login` using a mechanism from `offered`; `nonce` is where a
 /// SCRAM client nonce comes from. A server that refuses fails the call with
-/// [`RemoteErrorKind::Rejected`].
+/// [`RemoteErrorKind::Rejected`]. When its refusal
+/// [leaves open](sasl::Mechanism::password_may_still_be_right) that the
+/// password is right, that gets one more try as it is.
 pub(crate) fn authenticate(
     wire: &mut Wire,
     login: &Login<'_>,
@@ -126,8 +137,38 @@ pub(crate) fn authenticate(
         encrypted: wire.encrypted(),
         channel_binding: binding.is_some(),
     };
-    let mut method = Method::choose(login, server, offered, protection, binding, nonce)?;
+    let method = Method::choose(login, server, offered, protection, binding, nonce)?;
+    let tried = method.mechanism;
+    let Some(refusal) = run(wire, method)? else {
+        return Ok(());
+    };
+    let Credential::Password(password) = login.credential else {
+        return Err(refusal);
+    };
+    let Some(mechanism) = tried
+        .filter(|tried| {
+            refusal.kind == RemoteErrorKind::Rejected
+                && tried.password_may_still_be_right(protection)
+        })
+        .and_then(|_| sasl::plain_password_mechanism(|name| offered.offers(name)))
+    else {
+        return Err(refusal);
+    };
+    let method = Method::password(mechanism, login.username, password, None, nonce)?;
+    match run(wire, method) {
+        Ok(None) => Ok(()),
+        // A server that hangs up instead of hearing another try has still
+        // refused the login.
+        Err(error) if error.kind == RemoteErrorKind::Unreachable => Err(refusal),
+        // Its answer to the password counts, also that it cannot check it
+        // just now (454, RFC 4954 section 6).
+        Ok(Some(error)) | Err(error) => Err(error),
+    }
+}
 
+/// Runs `method`'s exchange. `Ok(Some(_))` is the server's refusal, after
+/// which it takes another `AUTH`; `Err` leaves no such promise.
+fn run(wire: &mut Wire, mut method: Method) -> Result<Option<RemoteError>, RemoteError> {
     // Send the initial response on the AUTH line only if it fits. Longer
     // credentials (notably OAuth tokens) must wait for an empty challenge.
     let mut command = format!("AUTH {}", method.name);
@@ -150,7 +191,7 @@ pub(crate) fn authenticate(
     let mut reply = wire.exchange(command.as_bytes())?;
     if let Some(mut initial) = pending {
         if reply.code != 334 {
-            return Err(refused(&reply, None));
+            return Ok(Some(refused(&reply, None)));
         }
         if !reply.lines.iter().all(|line| line.trim().is_empty()) {
             return Err(protocol("the server did not send an empty SASL challenge"));
@@ -166,10 +207,10 @@ pub(crate) fn authenticate(
             // A server that says yes without having proved that it knows
             // the password (SCRAM) is not the account's server.
             method.exchange.finish()?;
-            return Ok(());
+            return Ok(None);
         }
         if reply.code != 334 {
-            return Err(refused(&reply, failure.as_deref()));
+            return Ok(Some(refused(&reply, failure.as_deref())));
         }
         if challenges >= method.challenges {
             // A challenge this mechanism has no answer to: cancel.

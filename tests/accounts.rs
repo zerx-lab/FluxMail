@@ -381,6 +381,50 @@ fn google_sign_in_validates_the_address_before_adding_an_account() {
 }
 
 #[test]
+fn google_takes_an_app_password_in_place_of_the_browser() {
+    const APP_PASSWORD: &str = "label:App password";
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.wait_for(WELCOME).unwrap();
+    app.press(GOOGLE_WAY).unwrap();
+    app.wait_for(GOOGLE).unwrap();
+    assert_eq!(app.screen().count(APP_PASSWORD).unwrap(), 0);
+
+    app.press("role:button[Use an app password instead]")
+        .unwrap();
+    app.wait_for(APP_PASSWORD).unwrap();
+    app.wait_for(ADD).unwrap();
+    assert_eq!(app.screen().count(GOOGLE).unwrap(), 0);
+
+    // Spaces alone are no password: nothing is added or sent.
+    app.type_text(ADDRESS, "grace@gmail.com").unwrap();
+    app.type_text(APP_PASSWORD, "  ").unwrap();
+    app.press(ADD).unwrap();
+    app.wait_for("Enter the app password.").unwrap();
+    assert_eq!(app.screen().count(INBOX).unwrap(), 0);
+
+    // The browser's way forgets the password and keeps the address.
+    app.type_text(APP_PASSWORD, "abcd efgh").unwrap();
+    app.press("role:button[Use the browser instead]").unwrap();
+    app.wait_for(GOOGLE).unwrap();
+    app.wait_for_gone(APP_PASSWORD, GONE).unwrap();
+    app.press("role:button[Use an app password instead]")
+        .unwrap();
+    app.wait_for(APP_PASSWORD).unwrap();
+    assert_eq!(
+        app.screen()
+            .input_text(APP_PASSWORD)
+            .unwrap()
+            .unwrap_or_default(),
+        ""
+    );
+    assert_eq!(
+        app.screen().input_text(ADDRESS).unwrap(),
+        Some("grace@gmail.com")
+    );
+}
+
+#[test]
 fn an_empty_address_asks_for_one() {
     let dir = tempdir().unwrap();
     let mut app = start(dir.path());

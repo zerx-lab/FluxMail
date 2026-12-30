@@ -37,6 +37,9 @@ pub(crate) fn from_io(error: &io::Error) -> RemoteError {
     if let Some(untrusted) = fluxmail_net::untrusted(error) {
         return RemoteError::new(RemoteErrorKind::UntrustedCertificate, untrusted.to_string());
     }
+    if let Some(message) = fluxmail_net::incompatible(error) {
+        return no_connection(message);
+    }
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
             no_connection("timed out waiting for the server")
@@ -72,7 +75,7 @@ pub(crate) fn refusal(completion: &Completion) -> Option<RemoteError> {
                     RemoteErrorKind::Denied,
                     format!("the server denies the account this: {text}"),
                 ),
-                Some("OVERQUOTA" | "LIMIT") => RemoteError::new(
+                Some("OVERQUOTA" | "LIMIT" | "MESSAGELIMIT") => RemoteError::new(
                     RemoteErrorKind::OverQuota,
                     format!("the account's quota or a limit of the server is reached: {text}"),
                 ),
@@ -101,8 +104,17 @@ pub(crate) fn refusal(completion: &Completion) -> Option<RemoteError> {
 fn code_name(completion: &Completion) -> Option<&str> {
     match &completion.code {
         Some(Code::Other(name)) => Some(name.as_str()),
+        Some(Code::MessageLimit(_)) => Some("MESSAGELIMIT"),
         _ => None,
     }
+}
+
+/// Whether a `NO` to a `FETCH` may blame one of the messages it names rather
+/// than the command or the server's state: then the others can still be
+/// asked for.
+pub(crate) fn may_blame_a_message(completion: &Completion) -> bool {
+    completion.status == Status::No
+        && refusal(completion).is_some_and(|error| error.kind == RemoteErrorKind::Protocol)
 }
 
 /// What a response code says went wrong, for the codes a person can act on.

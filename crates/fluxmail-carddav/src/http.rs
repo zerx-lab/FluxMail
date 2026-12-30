@@ -75,7 +75,12 @@ impl Reply {
             Some(detail) => format!("the server answered HTTP {status}: {detail}"),
             None => format!("the server answered HTTP {status}"),
         };
-        let error = RemoteError::new(kind, message);
+        let mut error = RemoteError::new(kind, message);
+        // The server failed at what was asked, which can be one card alone.
+        // A gateway's 502 to 504 are the server being away.
+        if status == 500 {
+            error = error.as_answer();
+        }
         match self.retry_after {
             Some(wait) if kind == RemoteErrorKind::Unreachable => error.with_retry_after(wait),
             _ => error,

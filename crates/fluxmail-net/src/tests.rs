@@ -169,6 +169,38 @@ fn a_self_signed_server_is_refused_with_its_fingerprint_until_it_is_pinned() {
 }
 
 #[test]
+fn a_server_with_no_tls_version_or_cipher_suite_in_common_is_named_as_such() {
+    let network = Network::new();
+    // The fatal alerts `handshake_failure` and `protocol_version`, then an
+    // alert about something else, and a hang-up.
+    let answers: [&[u8]; 4] = [
+        &[21, 3, 3, 0, 2, 2, 40],
+        &[21, 3, 3, 0, 2, 2, 70],
+        &[21, 3, 3, 0, 2, 2, 80],
+        &[],
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for answer in answers {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The `ClientHello`'s record, so that closing resets nothing.
+            let mut header = [0u8; 5];
+            stream.read_exact(&mut header).unwrap();
+            let length = u16::from_be_bytes([header[3], header[4]]);
+            let mut hello = vec![0u8; usize::from(length)];
+            stream.read_exact(&mut hello).unwrap();
+            stream.write_all(answer).unwrap();
+        }
+    });
+    for named in [true, true, false, false] {
+        let error = ping(&network, "localhost", port, None).err().unwrap();
+        assert_eq!(incompatible(&error).is_some(), named, "{error:?}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
 fn a_pin_covers_one_host_port_and_one_certificate() {
     let server = Identity::self_signed(&["localhost"]);
     let other = Identity::self_signed(&["localhost"]);
@@ -943,6 +975,93 @@ fn a_leaf_revoked_by_its_issuers_list_is_refused_unless_pinned() {
         served.join().unwrap(),
         [Served::Failed, Served::Request(b"ping".to_vec())]
     );
+}
+
+#[test]
+fn only_certificates_a_trust_anchor_vouches_for_name_lists_to_fetch() {
+    let count_hits = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/ca.crl", listener.local_addr().unwrap());
+        (url, serve_list(listener, Vec::new()))
+    };
+    let (vouched_list, vouched_hits) = count_hits();
+    let (stray_list, stray_hits) = count_hits();
+    let authority = |name: &str, list: Option<&str>| {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params.crl_distribution_points = list
+            .map(|list| CrlDistributionPoint {
+                uris: vec![list.to_owned()],
+            })
+            .into_iter()
+            .collect();
+        (params, KeyPair::generate().unwrap())
+    };
+
+    let (root_params, root_key) = authority("root", None);
+    let root = root_params.self_signed(&root_key).unwrap();
+    let root_issuer = Issuer::new(root_params, &root_key);
+    let (middle_params, middle_key) = authority("middle", Some(&vouched_list));
+    let middle = middle_params.signed_by(&middle_key, &root_issuer).unwrap();
+    let middle_issuer = Issuer::new(middle_params, &middle_key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let mut leaf_params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    leaf_params.is_ca = IsCa::ExplicitNoCa;
+    let leaf = leaf_params.signed_by(&leaf_key, &middle_issuer).unwrap();
+    // A certificate the leaf's key signed: its holder is no authority.
+    let leaf_issuer = Issuer::new(leaf_params, &leaf_key);
+    let (by_leaf_params, by_leaf_key) = authority("by the leaf", Some(&stray_list));
+    let by_leaf = by_leaf_params
+        .signed_by(&by_leaf_key, &leaf_issuer)
+        .unwrap();
+    // Nor is an authority whose key may not sign certificates.
+    let (mut lists_params, lists_key) = authority("lists only", None);
+    lists_params.key_usages = vec![KeyUsagePurpose::CrlSign];
+    let lists_only = lists_params.signed_by(&lists_key, &root_issuer).unwrap();
+    let lists_issuer = Issuer::new(lists_params, &lists_key);
+    let (by_lists_params, by_lists_key) = authority("by the list signer", Some(&stray_list));
+    let by_lists = by_lists_params
+        .signed_by(&by_lists_key, &lists_issuer)
+        .unwrap();
+    // Sent along, on no chain: the one signs itself, the other claims the
+    // root's name with a key the root does not have.
+    let (stray_params, stray_key) = authority("stray", Some(&stray_list));
+    let stray = stray_params.self_signed(&stray_key).unwrap();
+    let (forger_params, forger_key) = authority("root", None);
+    let forger = Issuer::new(forger_params, &forger_key);
+    let (forged_params, forged_key) = authority("forged", Some(&stray_list));
+    let forged = forged_params.signed_by(&forged_key, &forger).unwrap();
+
+    let identity = Identity {
+        der: leaf.der().to_vec(),
+        key_pem: leaf_key.serialize_pem(),
+        key_der: leaf_key.serialize_der(),
+    };
+    // The server sends its own certificate once more, ahead of what it
+    // signed, to have it count as an issuer.
+    let chain = [
+        leaf.der(),
+        leaf.der(),
+        by_leaf.der(),
+        lists_only.der(),
+        by_lists.der(),
+        stray.der(),
+        forged.der(),
+        middle.der(),
+    ]
+    .map(|der| der.to_vec())
+    .to_vec();
+    let (port, served) = serve(identity.server_with(both(), chain), 1, |_| {});
+
+    ping(&trusting(root.der()), "localhost", port, None).unwrap();
+
+    served.join().unwrap();
+    assert_eq!(vouched_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(stray_hits.load(Ordering::SeqCst), 0);
 }
 
 #[test]

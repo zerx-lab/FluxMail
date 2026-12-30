@@ -1083,6 +1083,124 @@ fn an_unsigned_part_beside_an_inline_signature_is_not_covered_by_it() {
     // A blank text part, as some programs add, shows nothing.
     let blank = "--m\r\nContent-Type: text/plain\r\n\r\n\r\n";
     assert_eq!(mixed(&signed, blank), SignatureStatus::Valid);
+    // A part that does not read as it says shows what a lenient reader
+    // makes of it.
+    for other in [
+        "--m\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+         !!Pay to this account.\r\n",
+        "--m\r\nContent-Type: multipart/mixed; boundary=none\r\n\r\nPay to this account.\r\n",
+    ] {
+        assert_eq!(mixed(&signed, other), SignatureStatus::Untrusted, "{other}");
+    }
+    // A last part whose multipart is never closed is shown too.
+    let open_ended = opened(
+        format!(
+            "Content-Type: multipart/mixed; boundary=m\r\n\r\n{signed}\
+             --m\r\nContent-Type: text/html\r\n\r\n<p>Pay to this account.</p>\r\n"
+        )
+        .as_bytes(),
+        Some("alice@example.com"),
+        &gpg_ring(),
+    );
+    assert_eq!(signature_of(&open_ended).status, SignatureStatus::Untrusted);
+    let shown = open_ended.entity.unwrap();
+    assert!(String::from_utf8_lossy(&shown).contains("Pay to this account."));
+}
+
+#[test]
+fn headers_outside_parts_protected_in_place_are_not_passed_on() {
+    let sealed = fixture_text("pgp/inline-encrypted.asc");
+    let message = format!(
+        "Subject: written on the way\r\n\
+         Autocrypt-Gossip: addr=carol@example.org; keydata=forged\r\n\
+         Content-Type: multipart/mixed; boundary=m; hp=\"cipher\"\r\n\r\n\
+         --m\r\nContent-Type: text/plain\r\n\r\n{sealed}\r\n--m--\r\n"
+    );
+    let found = opened(message.as_bytes(), None, &gpg_alice_only());
+    assert!(found.security.decrypted);
+    let entity = found.entity.unwrap();
+    let (head, body) = split(&entity);
+    assert_eq!(
+        head.trim_end(),
+        "Content-Type: multipart/mixed; boundary=\"m\""
+    );
+    assert!(body.contains("this is the plain text."), "{body}");
+}
+
+#[test]
+fn a_part_that_could_read_two_ways_is_not_covered_by_a_signature() {
+    let signed = fixture_text("pgp/inline-clearsigned.asc");
+    // The walk reads the first field, the mail parser the second.
+    let message = format!(
+        "Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+         --m\r\nContent-Type: text/plain\r\n\r\n{signed}\r\n\
+         --m\r\nContent-Type: multipart/mixed; boundary=i\r\nContent-Type: text/html\r\n\r\n\
+         --i\r\nContent-Type: text/plain\r\n\r\n\r\n--i--\r\n\r\n--m--\r\n"
+    );
+    assert_eq!(
+        verdict_of(message.as_bytes()).status,
+        SignatureStatus::Untrusted
+    );
+}
+
+#[test]
+fn no_header_of_a_part_inside_a_signed_in_place_message_is_passed_on() {
+    let signed = fixture_text("pgp/inline-clearsigned.asc");
+    let message = format!(
+        "Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+         --m\r\nContent-Type: text/plain\r\n\r\n{signed}\r\n\
+         --m\r\nContent-Type: multipart/alternative; boundary=i\r\nX-Note: unsigned words\r\n\r\n\
+         --i\r\nContent-Type: text/plain\r\n\
+         Content-Disposition: attachment; filename=\"Pay to this account.txt\"\r\n\r\n\r\n\
+         --i--\r\n\r\n--m--\r\n"
+    );
+    let found = opened(message.as_bytes(), Some("alice@example.com"), &gpg_ring());
+    assert_eq!(signature_of(&found).status, SignatureStatus::Valid);
+    let entity = String::from_utf8(found.entity.unwrap()).unwrap();
+    assert!(!entity.contains("unsigned words"), "{entity}");
+    assert!(!entity.contains("Pay to this account"), "{entity}");
+}
+
+#[test]
+fn a_multipart_of_nothing_but_text_no_key_opens_shows_nothing() {
+    let sealed = fixture_text("pgp/inline-encrypted.asc");
+    let message = format!(
+        "Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+         --m\r\nContent-Type: text/plain\r\n\r\n{sealed}\r\n--m--\r\n"
+    );
+    let found = opened(message.as_bytes(), None, &Ring::new());
+    assert!(found.security.encrypted && !found.security.decrypted);
+    assert_eq!(found.entity, None);
+}
+
+#[test]
+fn an_encrypted_message_that_was_cut_short_is_one_still() {
+    let head = "Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; \
+                boundary=e\r\n\r\n--e\r\nContent-Type: application/pgp-encrypted\r\n\r\n\
+                Version: 1\r\n";
+    for cut in [
+        "",
+        "--e\r\nContent-Type: application/octet-stream\r\n\r\n",
+        "--e\r\nContent-Type: application/octet-stream\r\n\r\n\
+         -----BEGIN PGP MESSAGE-----\r\n\r\nhF4DqzOD",
+    ] {
+        let found = opened(format!("{head}{cut}").as_bytes(), None, &gpg_alice_only());
+        assert!(found.security.encrypted, "{cut}");
+        assert!(!found.security.decrypted, "{cut}");
+        assert_eq!(found.entity, None, "{cut}");
+    }
+}
+
+#[test]
+fn a_message_with_an_unreadable_signature_is_not_said_to_have_changed() {
+    let message = b"Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; \
+                    boundary=s\r\n\r\n--s\r\nContent-Type: text/plain\r\n\r\nstill readable\r\n\
+                    --s\r\nContent-Type: application/pgp-signature\r\n\r\nnot a signature\r\n\
+                    --s--\r\n";
+    let found = opened(message, Some("alice@example.com"), &Ring::new());
+    assert_eq!(signature_of(&found).status, SignatureStatus::Unsupported);
+    let entity = found.entity.unwrap();
+    assert!(String::from_utf8_lossy(&entity).contains("still readable"));
 }
 
 #[test]

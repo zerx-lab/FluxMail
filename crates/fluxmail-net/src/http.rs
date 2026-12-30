@@ -25,15 +25,18 @@ use ureq::unversioned::transport::{
 };
 use ureq::{Agent, Error, Timeout};
 
-use crate::{Allow, ClientIdentity, ConnectError, Network, Timeouts, UntrustedCertificate};
+use crate::{Allow, ClientIdentity, ConnectError, Network, Timeouts, UntrustedCertificate, scope};
 
 /// An agent configured by `config` whose connections go through `network`,
 /// offering `identity` to servers that ask for a client certificate.
 ///
 /// Settings of `network` apply to each new connection, so a change reaches
 /// the agent without rebuilding it (a connection already pooled keeps what
-/// it was opened with). The proxy of `config`, including the one ureq reads
-/// from the environment, is replaced by the network's.
+/// it was opened with). A pooled connection serves only the
+/// [scope](Network::enter) it was opened in, so an agent shared by several
+/// accounts cannot take one account's route for another. The proxy of
+/// `config`, including the one ureq reads from the environment, is replaced
+/// by the network's.
 pub fn agent(
     network: &Network,
     identity: Option<&ClientIdentity>,
@@ -170,6 +173,7 @@ impl Connector<()> for NetConnector {
             connect: budget.unwrap_or(defaults.connect),
             io: defaults.io,
         };
+        let scope = scope::current();
         let stream = match &self.resolve {
             Some(resolve) => {
                 self.network
@@ -193,6 +197,7 @@ impl Connector<()> for NetConnector {
         let plain = Plain {
             stream,
             buffers: buffers(),
+            scope,
         };
         if !tls {
             return Ok(Some(Box::new(plain)));
@@ -235,6 +240,8 @@ fn dial_failure(error: ConnectError) -> Error {
 struct Plain {
     stream: Arc<TcpStream>,
     buffers: LazyBuffers,
+    /// The scope the connection was routed in.
+    scope: Option<Arc<str>>,
 }
 
 impl Plain {
@@ -288,6 +295,11 @@ impl Transport for Plain {
     }
 
     fn is_open(&mut self) -> bool {
+        // ureq's pool knows nothing of scopes and asks this before it hands a
+        // connection out: one routed for another scope is as good as closed.
+        if scope::current() != self.scope {
+            return false;
+        }
         // An idle connection has nothing to read: a read that would block
         // means it is open, bytes or an error mean it is not.
         if self.stream.set_nonblocking(true).is_err() {

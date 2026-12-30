@@ -22,9 +22,9 @@ mod write;
 use contacts::ContactSession;
 use failures::Failures;
 use fluxmail_engine::{
-    AddressBookSession, BackfillPage, Clock, Delta, Envelope, IdleOutcome, Interrupt, Login,
-    Lookup, PubSub, RemoteEdit, RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem, ServerRule,
-    StoreConnector, StoreFeatures, StoreSession, SystemClock,
+    AddressBookSession, ArchivePage, BackfillPage, Clock, Delta, Envelope, IdleOutcome, Interrupt,
+    Login, Lookup, PubSub, RemoteEdit, RemoteError, RemoteErrorKind, RemoteFolder, RemoteItem,
+    ServerRule, StoreConnector, StoreFeatures, StoreSession, SystemClock,
 };
 use fluxmail_net::Network;
 use fluxmail_proto::{
@@ -354,6 +354,23 @@ impl StoreSession for Session {
         self.http
             .background(|| sync::older(&self.http, &mut self.sync_cache, folder, boundary, count))
     }
+    fn archive_total(&mut self, folder: &str) -> Result<Option<u32>, RemoteError> {
+        self.http
+            .background(|| sync::count_with_files(&self.http, folder))
+            .map(Some)
+    }
+
+    fn archive_page(
+        &mut self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        count: u32,
+    ) -> Result<ArchivePage, RemoteError> {
+        self.http
+            .background(|| sync::archive_page(&self.http, folder, until, skip, count))
+    }
+
     fn items(&mut self, folder: &str, ids: &[&str]) -> Result<Vec<Lookup>, RemoteError> {
         self.http
             .background(|| sync::items(&self.http, self.sync_cache.user_labels(), folder, ids))
@@ -396,10 +413,10 @@ impl StoreSession for Session {
     fn list_ids(
         &mut self,
         folder: &str,
-        before: i64,
+        criteria: &SearchCriteria,
         page: Option<&str>,
     ) -> Result<(Vec<String>, Option<String>), RemoteError> {
-        sync::list_ids(&self.http, folder, before, page)
+        sync::list_ids(&self.http, folder, criteria, page)
     }
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {
         self.sync_cache.invalidate();

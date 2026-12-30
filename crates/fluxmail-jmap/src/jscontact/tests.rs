@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+
+use fluxmail_engine::vcard::VCard;
 use fluxmail_proto::{
     Bytes, ContactAddress, ContactDate, ContactEmail, ContactFields, ContactPhone, ContactPhoto,
     ContactUrl,
 };
 use serde_json::{Value, json};
 
-use super::{Card, Object, create, etag, from_vcard, patch, read, to_vcard};
+use super::{Card, Object, create, etag, from_vcard, members_to_find, patch, read, to_vcard};
 
 fn object(value: Value) -> Object {
     match value {
@@ -185,7 +188,7 @@ fn a_group_lists_its_members_by_the_keys_the_engine_keeps() {
 #[test]
 fn an_unchanged_card_needs_no_patch() {
     let card = server_card();
-    assert!(patch(&card, &same_fields(&card)).is_empty());
+    assert!(patch(&card, &same_fields(&card), &BTreeMap::new()).is_empty());
 }
 
 #[test]
@@ -195,7 +198,7 @@ fn a_patch_touches_the_changed_entry_and_keeps_what_the_book_does_not_know() {
     wanted.fields.emails[0].address = "countess@example.org".into();
     wanted.fields.notes = "Met twice.".into();
     wanted.fields.categories = vec!["friends".into()];
-    let patch = patch(&card, &wanted);
+    let patch = patch(&card, &wanted, &BTreeMap::new());
     let mut paths: Vec<&str> = patch.keys().map(String::as_str).collect();
     paths.sort_unstable();
     assert_eq!(paths, ["emails/e1", "keywords/vip", "notes/k1"]);
@@ -221,7 +224,7 @@ fn entries_are_added_and_removed_by_key() {
         number: "555".into(),
         label: Some("work".into()),
     });
-    let patch = patch(&card, &wanted);
+    let patch = patch(&card, &wanted, &BTreeMap::new());
     assert_eq!(patch["emails/e2"], Value::Null);
     let added = patch
         .iter()
@@ -241,7 +244,7 @@ fn removing_every_entry_removes_the_property() {
     wanted.fields.emails.clear();
     wanted.fields.nickname.clear();
     wanted.fields.photo = None;
-    let patch = patch(&card, &wanted);
+    let patch = patch(&card, &wanted, &BTreeMap::new());
     assert_eq!(patch["emails"], Value::Null);
     assert_eq!(patch["nicknames"], Value::Null);
     // The logo stays: only the photo entry goes.
@@ -257,7 +260,7 @@ fn a_property_the_card_lacks_is_set_whole() {
         address: "bob@example.org".into(),
         label: None,
     }];
-    let patch = patch(&card, &wanted);
+    let patch = patch(&card, &wanted, &BTreeMap::new());
     assert_eq!(
         patch["emails"],
         json!({ "fm1": { "@type": "EmailAddress", "address": "bob@example.org" } })
@@ -273,9 +276,10 @@ fn group_members_are_patched_by_key() {
     }));
     let mut wanted = read(&card, "g1");
     wanted.members = Some(vec!["aaa".into(), "ccc".into()]);
-    let patch = patch(&card, &wanted);
+    let uids = BTreeMap::from([("ccc".to_owned(), "urn:uuid:CCC".to_owned())]);
+    let patch = patch(&card, &wanted, &uids);
     assert_eq!(patch["members/bbb"], Value::Null);
-    assert_eq!(patch["members/ccc"], json!(true));
+    assert_eq!(patch["members/urn:uuid:CCC"], json!(true));
     assert_eq!(patch.len(), 2);
 }
 
@@ -294,11 +298,11 @@ fn department_changes_keep_the_full_jscontact_hierarchy_and_extra_organizations(
     let mut saved = from_vcard(&text).unwrap();
     assert_eq!(saved.fields.department.as_deref(), Some("R&D; Lab"));
     assert_eq!(saved.subunits, ["Team, A", "West"]);
-    assert!(patch(&card, &saved).is_empty());
-    let copy = read(&create(&saved, "b2"), "x");
+    assert!(patch(&card, &saved, &BTreeMap::new()).is_empty());
+    let copy = read(&create(&saved, "b2", &BTreeMap::new()), "x");
     assert_eq!(copy.subunits, saved.subunits);
     saved.fields.department = Some("Finance".into());
-    let change = patch(&card, &saved);
+    let change = patch(&card, &saved, &BTreeMap::new());
     assert_eq!(change.len(), 1);
     assert_eq!(
         change["organizations/o1"],
@@ -309,14 +313,39 @@ fn department_changes_keep_the_full_jscontact_hierarchy_and_extra_organizations(
     );
     saved.fields.department = Some(String::new());
     assert_eq!(
-        patch(&card, &saved)["organizations/o1"]["units"][0]["name"],
+        patch(&card, &saved, &BTreeMap::new())["organizations/o1"]["units"][0]["name"],
         ""
     );
     saved.fields.department = None;
     saved.fields.organization = "New name".into();
     assert_eq!(
-        patch(&card, &saved)["organizations/o1"]["units"],
+        patch(&card, &saved, &BTreeMap::new())["organizations/o1"]["units"],
         card["organizations"]["o1"]["units"]
+    );
+}
+
+#[test]
+fn renaming_a_group_keeps_what_its_vcard_does_not_hold() {
+    let card = object(json!({
+        "id": "g1", "uid": "g", "kind": "group", "name": { "full": "Team" },
+        "members": { "aaa": true },
+        "emails": { "e1": { "address": "team@example.org" } },
+        "notes": { "n1": { "note": "Meets on Mondays" } },
+        "keywords": { "work": true },
+    }));
+    // As the engine renames it.
+    let mut kept = VCard::parse_all(&to_vcard(&card, "g1")).unwrap().remove(0);
+    let mut fields = kept.fields();
+    fields.name = "Crew".into();
+    kept.apply(&fields, 0);
+    let patch = patch(
+        &card,
+        &from_vcard(&kept.serialize()).unwrap(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        Value::Object(patch),
+        json!({ "name": { "@type": "Name", "full": "Crew" } })
     );
 }
 
@@ -330,9 +359,32 @@ fn an_organization_can_have_only_a_department() {
     let mut wanted = from_vcard(&to_vcard(&card, "x")).unwrap();
     assert_eq!(wanted.fields.organization, "");
     assert_eq!(wanted.fields.department.as_deref(), Some("Field"));
-    assert!(patch(&card, &wanted).is_empty());
+    assert!(patch(&card, &wanted, &BTreeMap::new()).is_empty());
     wanted.fields.department = Some(String::new());
-    assert!(patch(&card, &wanted)["organizations"].is_null());
+    assert!(patch(&card, &wanted, &BTreeMap::new())["organizations"].is_null());
+}
+
+#[test]
+fn a_member_listed_by_a_normalized_key_is_listed_by_its_uid() {
+    let card = object(json!({
+        "id": "g1", "uid": "g", "kind": "group", "name": { "full": "Team" },
+        // `aaa` is what an earlier FluxMail wrote for `urn:uuid:AAA`, next to
+        // the key another client wrote for the same card.
+        "members": { "aaa": true, "urn:uuid:AAA": true, "bbb": true, "urn:uuid:CCC": true },
+    }));
+    let mut wanted = read(&card, "g1");
+    wanted.members = Some(vec!["aaa".into(), "bbb".into()]);
+    // `urn:uuid:CCC` leaves; a key that is no member key needs no looking up.
+    assert_eq!(
+        members_to_find(&card, &wanted),
+        BTreeMap::from([("aaa".to_owned(), true), ("bbb".to_owned(), true)])
+    );
+    let uids = BTreeMap::from([("aaa".to_owned(), "urn:uuid:AAA".to_owned())]);
+    let patch = patch(&card, &wanted, &uids);
+    assert_eq!(
+        Value::Object(patch),
+        json!({ "members/aaa": null, "members/urn:uuid:CCC": null })
+    );
 }
 
 #[test]
@@ -374,7 +426,7 @@ fn a_new_card_reads_back_as_what_it_was_made_from() {
         subunits: Vec::new(),
         updated: 0,
     };
-    let card = create(&wanted, "b1");
+    let card = create(&wanted, "b1", &BTreeMap::new());
     assert_eq!(card["addressBookIds"], json!({ "b1": true }));
     assert_eq!(card["uid"], "urn:uuid:n-1");
     let back = read(&card, "x");
@@ -394,9 +446,10 @@ fn a_new_group_is_a_group_card() {
         subunits: Vec::new(),
         updated: 0,
     };
-    let card = create(&wanted, "b1");
+    let uids = BTreeMap::from([("aaa".to_owned(), "urn:uuid:AAA".to_owned())]);
+    let card = create(&wanted, "b1", &uids);
     assert_eq!(card["kind"], "group");
-    assert_eq!(card["members"], json!({ "aaa": true }));
+    assert_eq!(card["members"], json!({ "urn:uuid:AAA": true }));
 }
 
 #[test]
@@ -420,13 +473,13 @@ fn the_name_split_the_vcard_writer_guesses_is_not_an_edit() {
     let back = from_vcard(&to_vcard(&card, "x")).unwrap();
     // The writer made up a given and family name from the full one.
     assert!(!back.fields.given_name.is_empty() || !back.fields.family_name.is_empty());
-    assert!(patch(&card, &back).is_empty());
+    assert!(patch(&card, &back, &BTreeMap::new()).is_empty());
     // A name the person edited is written, split as the writer split it.
     let renamed = from_vcard(&to_vcard(
         &object(json!({ "id": "x", "uid": "u", "name": { "full": "Ada Byron" } })),
         "x",
     ))
     .unwrap();
-    let patch = patch(&card, &renamed);
+    let patch = patch(&card, &renamed, &BTreeMap::new());
     assert_eq!(patch["name"]["full"], "Ada Byron");
 }

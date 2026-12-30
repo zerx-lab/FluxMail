@@ -175,7 +175,28 @@ fn local_message_files_are_exact_account_scoped_and_do_not_mark_a_file_used() {
         .fx
         .storage
         .seed_mailbox(rig.account, "More", MailboxRole::Other, 1);
+    // The global catalog also holds server-only files, which have no
+    // stored message and must never stand in for this particular message.
+    let mut storage = rig.fx.storage.clone();
+    let archived = crate::ArchivedFiles {
+        remote: "25".to_owned(),
+        date: group.group.message.date.saturating_add(1),
+        subject: "File".to_owned(),
+        from: None,
+        to: Vec::new(),
+        files: group.group.attachments.clone(),
+    };
+    assert!(
+        storage
+            .archive_attachments(mailbox, &crate::ArchiveCoverage::default(), vec![archived])
+            .unwrap()
+    );
+    assert_eq!(
+        storage.message_files(message).unwrap().as_ref(),
+        Some(group)
+    );
     let missing = rig.fx.storage.seed_message(mailbox, 3, "File", 1).id;
+    assert!(storage.message_files(missing).unwrap().is_none());
     assert_eq!(
         rig.engine
             .query(Query::LocalMessageFiles {
@@ -367,6 +388,7 @@ fn local_attachment_preview_uses_only_this_generation_and_charges_the_actual_sou
             before: None,
             limit: 5,
             cached_only: vec![rig.account],
+            download: false,
         })
         .unwrap();
     assert!(rig.fx.storage.attachment_member(&source).unwrap());

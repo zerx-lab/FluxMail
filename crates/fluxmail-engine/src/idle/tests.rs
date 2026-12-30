@@ -106,6 +106,20 @@ fn a_new_listener_replaces_and_ends_the_old_one() {
 }
 
 #[test]
+fn a_linked_listener_that_ended_is_let_go_and_a_running_one_is_still_stopped() {
+    let stop = IdleStop::new();
+    let ended = Arc::new(IdleStop::new());
+    let running = Arc::new(IdleStop::new());
+    stop.link(&ended);
+    drop(ended);
+    stop.link(&running);
+
+    assert_eq!(stop.state().linked.len(), 1);
+    stop.stop();
+    assert!(running.is_stopped());
+}
+
+#[test]
 fn a_listener_registered_after_the_account_stopped_ends_at_once() {
     let signals = Signals::default();
     signals.stop();
@@ -521,7 +535,9 @@ fn without_notify_junk_all_mail_and_trash_follow_sent_within_the_connection_limi
         listener.join().unwrap();
     });
 
-    assert_eq!(rig.fx.server.connects(), 4);
+    // Each connection goes through the account's proxy, the extra ones on
+    // their own threads too.
+    assert_eq!(rig.fx.server.connect_scopes(), [Some(rig.account); 4]);
     assert!(
         !rig.fx
             .server

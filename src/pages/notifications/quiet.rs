@@ -12,65 +12,53 @@ use crate::{
 const STEP: u16 = 30;
 const TIMES: u16 = 24 * 60 / STEP;
 
-pub(super) fn hours(prefs: Preferences) -> impl IntoElement {
+pub(super) fn hours(prefs: Preferences) -> ui::Form {
     let hours = move || prefs.alert_rules().quiet;
     let set = move |edit: &dyn Fn(&mut QuietHours)| {
         let mut rules: AlertRules = untracked(|| prefs.alert_rules());
         edit(&mut rules.quiet);
         prefs.set_alert_rules(rules);
     };
-    view()
-        .gap_3()
-        .child(ui::switch_row(
+    ui::form()
+        .row(ui::switch_row(
             "notifications.quiet.enabled",
-            Some("notifications.quiet.hint"),
+            None,
             move || hours().enabled,
             move |enabled| set(&|quiet| quiet.enabled = enabled),
         ))
-        .child(when(
+        .row_when(
             move || hours().enabled,
             move || {
-                ui::cross_fade(
-                    view()
-                        .gap_3()
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_6()
-                                .child(time_menu(
-                                    "notifications.quiet.start",
-                                    move || hours().start,
-                                    move |minute| set(&|quiet| quiet.start = minute),
-                                ))
-                                .child(time_menu(
-                                    "notifications.quiet.end",
-                                    move || hours().end,
-                                    move |minute| set(&|quiet| quiet.end = minute),
-                                )),
-                        )
-                        .child(ui::note(move || {
-                            let hours = hours();
-                            let (start, end) =
-                                (ui::clock_time(hours.start), ui::clock_time(hours.end));
-                            if hours.start == hours.end {
-                                nsh_core::t!("notifications.quiet.all_day")
-                            } else if hours.overnight() {
-                                nsh_core::t!(
-                                    "notifications.quiet.overnight",
-                                    start = start,
-                                    end = end
-                                )
-                            } else {
-                                nsh_core::t!(
-                                    "notifications.quiet.same_day",
-                                    start = start,
-                                    end = end
-                                )
-                            }
-                        })),
+                time_menu(
+                    "notifications.quiet.start",
+                    move || hours().start,
+                    move |minute| set(&|quiet| quiet.start = minute),
                 )
             },
-        ))
+        )
+        .row_when(
+            move || hours().enabled,
+            move || {
+                time_menu(
+                    "notifications.quiet.end",
+                    move || hours().end,
+                    move |minute| set(&|quiet| quiet.end = minute),
+                )
+            },
+        )
+        .footer(move || {
+            let hours = hours();
+            let (start, end) = (ui::clock_time(hours.start), ui::clock_time(hours.end));
+            if !hours.enabled {
+                String::new()
+            } else if hours.start == hours.end {
+                nsh_core::t!("notifications.quiet.all_day")
+            } else if hours.overnight() {
+                nsh_core::t!("notifications.quiet.overnight", start = start, end = end)
+            } else {
+                nsh_core::t!("notifications.quiet.same_day", start = start, end = end)
+            }
+        })
 }
 
 fn time_menu(
@@ -83,7 +71,7 @@ fn time_menu(
         move || format!("{}, {}", nsh_core::t!(label), ui::clock_time(value())),
         || true,
     );
-    view().flex_1().gap_1().child(ui::caption(tr(label))).child(
+    ui::setting(tr(label)).field(
         ui::menu(trigger, false).children(
             (0..TIMES)
                 .map(|step| {

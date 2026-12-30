@@ -196,6 +196,35 @@ fn unified_sidebar_shows_the_new_sections_and_rows() -> Result<(), String> {
 }
 
 #[test]
+fn a_folded_sidebar_group_stays_folded_after_a_restart() -> Result<(), String> {
+    const HEADING: &str = "id:pane-sidebar >> role:button[Mailboxes]";
+    const SENT: &str = "id:pane-sidebar >> role:tab[Sent]";
+    const NEW_TAG: &str = "id:pane-sidebar >> role:button[New tag]";
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(SENT)?;
+    // The group of the place that shows folds as well.
+    app.press(SENT)?;
+    app.press(HEADING)?;
+    app.wait_for_gone(SENT, GONE)?;
+    app.press("id:pane-sidebar >> role:button[Tags]")?;
+    app.wait_for_gone(NEW_TAG, GONE)?;
+    app.wait_for(INBOX)?;
+    drop(app);
+
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.wait_for("id:pane-sidebar >> role:button[New smart folder]")?;
+    if app.screen().matches(SENT)? || app.screen().matches(NEW_TAG)? {
+        return Err("A folded group opened again with the app".into());
+    }
+    app.press(HEADING)?;
+    app.wait_for(SENT)?;
+    Ok(())
+}
+
+#[test]
 fn phone_tag_editor_keeps_create_above_the_keyboard() {
     let dir = tempdir().unwrap();
     seed(dir.path());
@@ -243,6 +272,52 @@ fn creating_a_tag_and_tagging_a_message_lists_it_under_the_tag() -> Result<(), S
     app.press("id:pane-sidebar >> role:button[Work]")?;
     expect_message(&mut app, "Alpha report")?;
     app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)?;
+    Ok(())
+}
+
+#[test]
+fn the_tags_submenu_draws_a_separator_only_below_tags() -> Result<(), String> {
+    /// The open submenu, whose last row is "New tag…", has `count` rows, and
+    /// a separator among them or not.
+    fn expect_rows(app: &Headless, count: usize, separated: bool) {
+        let screen = app.screen();
+        let item = screen
+            .press_target("role:menuitem[New tag…] >> nth=1")
+            .unwrap()
+            .unwrap();
+        let nodes = screen.layout_nodes();
+        let parent = nodes.iter().find(|node| node.id == item).unwrap().parent;
+        let rows: Vec<f32> = nodes
+            .iter()
+            .filter(|node| node.parent == parent)
+            .map(|node| f32::from(node.bounds.size.height))
+            .collect();
+        assert_eq!(rows.len(), count, "{rows:?}");
+        let separator = rows.iter().any(|height| *height <= 1.0);
+        assert_eq!(separator, separated, "{rows:?}");
+    }
+
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Tags]")?;
+    app.wait_for("role:menuitem[New tag…] >> nth=1")?;
+    expect_rows(&app, 1, false);
+    drop(app);
+
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX)?;
+    app.press("role:button[New tag]")?;
+    app.wait_for("role:button[Create tag]")?;
+    app.type_text("label:Name", "Work")?;
+    app.press("role:button[Create tag]")?;
+    app.wait_for("id:pane-sidebar >> role:button[Work]")?;
+    open_reader(&mut app, "Alpha report")?;
+    app.press("role:menuitem[Tags]")?;
+    app.wait_for("role:menuitemradio[Work]")?;
+    expect_rows(&app, 3, true);
     Ok(())
 }
 

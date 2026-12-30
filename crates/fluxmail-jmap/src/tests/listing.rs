@@ -224,6 +224,55 @@ fn older_messages_follow_an_anchor_in_one_request() {
 }
 
 #[test]
+fn old_mail_with_files_is_paged_by_date_without_images_of_the_text() {
+    let fake = Fake::start();
+    let ids: Vec<String> = [100, 200, 200, 300]
+        .into_iter()
+        .enumerate()
+        .map(|(n, at)| {
+            fake.with(|model| {
+                // The position is a receive time, whatever the date says.
+                let mail = Mail::new(&format!("f{n}"))
+                    .at(1_700_000_000 + at)
+                    .sent_at(1_600_000_000);
+                let id = model.add_email(&["Inbox"], mail.attachment());
+                model.bodies.insert(
+                    id.clone(),
+                    json!({ "attachments": [
+                        { "blobId": "B1", "type": "application/pdf", "name": format!("f{n}.pdf"),
+                          "size": 7, "disposition": "attachment" },
+                        { "blobId": "B2", "type": "image/png", "name": "logo.png",
+                          "size": 7, "disposition": "inline", "cid": "logo" },
+                    ] }),
+                );
+                id
+            })
+        })
+        .collect();
+    fake.with(|model| model.add_email(&["Inbox"], Mail::new("none").at(1_700_000_900)));
+    let mut session = connect(&fake);
+    let folder = inbox(&fake);
+    assert_eq!(session.archive_total(&folder).unwrap(), Some(4));
+    let first = session.archive_page(&folder, None, 0, 2).unwrap();
+    assert!(first.more);
+    assert_eq!(first.messages[0].as_ref().unwrap().remote, ids[3]);
+    assert_eq!(first.oldest, Some((1_700_000_200, 1)));
+    let rest = session
+        .archive_page(&folder, Some(1_700_000_200), 1, 5)
+        .unwrap();
+    assert!(!rest.more);
+    let mut names: Vec<String> = first
+        .messages
+        .iter()
+        .chain(&rest.messages)
+        .flat_map(|found| &found.as_ref().unwrap().files)
+        .filter_map(|file| file.name.clone())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["f0.pdf", "f1.pdf", "f2.pdf", "f3.pdf"]);
+}
+
+#[test]
 fn an_anchor_that_left_the_folder_still_orders_by_arrival() {
     let fake = Fake::start();
     let ids = seed(&fake, 5);
@@ -525,6 +574,137 @@ fn a_deleted_checkpoint_anchor_revisits_ties_without_skipping_mail() {
         session.checkpoint_has_older(older.state.as_deref()),
         Some(false)
     );
+}
+
+/// A server as Apache James is: no `anchor`, a low limit on queries and no
+/// query changes.
+fn without_anchor(limit: usize) -> Fake {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.config.refuse_anchor = true;
+        model.config.max_query_limit = Some(limit);
+        model.config.query_changes = false;
+    });
+    fake
+}
+
+/// The `Email/query` calls so far that named an anchor.
+fn anchored(fake: &Fake) -> usize {
+    fake.api_requests()
+        .iter()
+        .flat_map(|request| request.calls())
+        .filter(|(method, args)| method == "Email/query" && !args["anchor"].is_null())
+        .count()
+}
+
+#[test]
+fn a_folder_past_the_query_limit_keeps_syncing_without_anchors() {
+    let fake = without_anchor(3);
+    let ids = seed(&fake, 8);
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    let first = session.changes(&folder, None, 3).unwrap();
+    assert_eq!(subjects(&first.upserted), ["m8", "m7", "m6"]);
+
+    let new = fake.with(|model| {
+        let new = model.add_email(&["Inbox"], Mail::new("m9"));
+        model.edit(&ids[7], |email| {
+            email.keywords.insert("$seen".to_owned());
+        });
+        model.remove(&ids[6]);
+        new
+    });
+    fake.clear_log();
+    let delta = session.changes(&folder, Some(&first.state), 3).unwrap();
+    assert_eq!(subjects(&delta.upserted), ["m9", "m8"]);
+    assert!(delta.arrived.contains(&new));
+    assert_eq!(delta.removed, [ids[6].clone()]);
+    assert!(!delta.reset);
+    assert_eq!(anchored(&fake), 1);
+
+    // Mail older than the newest page changes: it is not news.
+    fake.with(|model| {
+        model.edit(&ids[1], |email| {
+            email.keywords.insert("$flagged".to_owned());
+        });
+    });
+    let delta = session.changes(&folder, Some(&delta.state), 3).unwrap();
+    assert_eq!(subjects(&delta.upserted), ["m2"]);
+    assert!(delta.arrived.is_empty());
+
+    // Older mail is paged by date.
+    let older = session.older(&folder, &delta.state, 3).unwrap();
+    assert_eq!(subjects(&older.items), ["m5", "m4", "m3"]);
+    let older = session
+        .older(&folder, older.state.as_deref().unwrap(), 3)
+        .unwrap();
+    assert_eq!(subjects(&older.items), ["m2", "m1"]);
+    assert_eq!(
+        session.checkpoint_has_older(older.state.as_deref()),
+        Some(false)
+    );
+    // The refusal was remembered.
+    assert_eq!(anchored(&fake), 1);
+}
+
+#[test]
+fn a_listing_longer_than_one_page_goes_on_by_date_without_anchors() {
+    let fake = without_anchor(3);
+    seed(&fake, 8);
+    let mut session = connect(&fake);
+    let first = session.changes(&inbox(&fake), None, 7).unwrap();
+    assert_eq!(
+        subjects(&first.upserted),
+        ["m8", "m7", "m6", "m5", "m4", "m3", "m2"]
+    );
+    let older = session.older(&inbox(&fake), &first.state, 7).unwrap();
+    assert_eq!(subjects(&older.items), ["m1"]);
+}
+
+#[test]
+fn mail_of_one_second_is_all_paged_without_anchors() {
+    let fake = without_anchor(2);
+    let ids = seed(&fake, 6);
+    fake.with(|model| {
+        for id in &ids {
+            model.edit(id, |email| email.received = 1_700_000_000);
+        }
+    });
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    let first = session.changes(&folder, None, 2).unwrap();
+    let mut listed: Vec<String> = first.upserted.iter().map(|i| i.subject.clone()).collect();
+    let mut state = first.state;
+    // A message the next page starts after leaves: nothing is skipped.
+    fake.with(|model| model.remove(&ids[4]));
+    for _ in 0..6 {
+        if session.checkpoint_has_older(Some(&state)) == Some(false) {
+            break;
+        }
+        let older = session.older(&folder, &state, 2).unwrap();
+        listed.extend(older.items.iter().map(|i| i.subject.clone()));
+        state = older.state.unwrap();
+    }
+    assert_eq!(session.checkpoint_has_older(Some(&state)), Some(false));
+    listed.sort_unstable();
+    listed.dedup();
+    assert_eq!(listed, ["m1", "m2", "m3", "m4", "m5", "m6"]);
+}
+
+#[test]
+fn another_invalid_argument_is_not_taken_for_a_refused_anchor() {
+    let fake = Fake::start();
+    let ids = seed(&fake, 4);
+    let folder = inbox(&fake);
+    let mut session = connect(&fake);
+    fake.with(|model| model.config.fail_method = Some(("Email/query", "invalidArguments")));
+    let error = session.older(&folder, &ids[2], 2).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    fake.with(|model| model.config.fail_method = None);
+    fake.clear_log();
+    let older = session.older(&folder, &ids[2], 2).unwrap();
+    assert_eq!(subjects(&older.items), ["m2", "m1"]);
+    assert_eq!(anchored(&fake), 1);
 }
 
 #[test]

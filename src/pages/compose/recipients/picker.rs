@@ -196,7 +196,12 @@ pub(super) fn recipient_picker(
     let compact = ui::is_compact();
     let body = view()
         .min_h(px(0.0))
-        .child(ui::dialog_header(title, close))
+        // The review's footer goes back, so its corner still closes.
+        .child(ui::dialog_title_when(
+            title,
+            move || !reviewing.get(),
+            close,
+        ))
         .child(when(changed, || {
             view()
                 .px_5()
@@ -553,7 +558,7 @@ fn browse_contacts(
                 }
             })))
             .child(view().flex_row().gap_2()
-                .child(ui::sized_button(Variant::Ghost, ButtonSize::Sm, tr("common.cancel")).on_press(close))
+                .child(ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("common.cancel")).on_press(close))
                 .child(ui::sized_button(Variant::Primary, ButtonSize::Sm, tr("compose.picker_review"))
                     .disabled(move || !selected.with(|s| s.can_review(store.contacts_revision())))
                     .on_press(review)))))

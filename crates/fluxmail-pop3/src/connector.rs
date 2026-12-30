@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fluxmail_engine::{Credential, Login, PopConnector, PopSession, RemoteError, sasl};
+use fluxmail_engine::{
+    Credential, Login, PopConnector, PopSession, RemoteError, RemoteErrorKind, sasl,
+};
 use fluxmail_net::{ClientIdentity, Network, Timeouts, Transport};
 use fluxmail_proto::{Endpoint, Security};
 
@@ -127,15 +129,34 @@ impl Pop3Connector {
         nonce: sasl::Nonce<'_>,
     ) -> Result<fluxmail_engine::PopFeatures, RemoteError> {
         let capabilities = login::capabilities(conn)?.unwrap_or_else(Capabilities::legacy);
+        login::enable_utf8(conn, &capabilities)?;
         // `CAPA` has been answered, so the TLS handshake has run and a
         // channel binding exists.
-        let method = capa::choose(
-            &capabilities,
-            login.credential,
-            timestamp,
-            conn.protection(),
-        )?;
-        login::authenticate(conn, &capabilities, method, login, server, timestamp, nonce)?;
+        let protection = conn.protection();
+        let method = capa::choose(&capabilities, login.credential, timestamp, protection)?;
+        if let Err(refusal) = login::authenticate(conn, method, login, server, timestamp, nonce) {
+            let fallback = capa::fallback(&capabilities, method, protection).filter(|_| {
+                // Only what the server itself answered: not a refusal that
+                // may be about timing, nor an exchange left in the middle.
+                refusal.kind == RemoteErrorKind::Rejected
+                    && refusal.retry_after.is_none()
+                    && !conn.desynced()
+            });
+            let Some(fallback) = fallback else {
+                return Err(refusal);
+            };
+            login::authenticate(conn, fallback, login, server, timestamp, nonce).map_err(
+                |error| {
+                    // A server that hangs up instead of hearing another try
+                    // has still refused the login.
+                    if error.kind == RemoteErrorKind::Unreachable && error.retry_after.is_none() {
+                        refusal
+                    } else {
+                        error
+                    }
+                },
+            )?;
+        }
         login::features(conn)
     }
 }

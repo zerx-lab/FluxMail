@@ -20,7 +20,7 @@ use crate::threading;
 use crate::{Abandon, BodyState, Error, MessageLocation, cut};
 
 /// What storage says to a request about one message.
-enum Stored {
+pub(super) enum Stored {
     Reply(Reply),
     Missing(AccountId, Request),
 }
@@ -481,7 +481,7 @@ impl Engine {
 
     /// What storage has to answer `request` with, else the request and the
     /// account whose server to ask.
-    fn stored_or_request(
+    pub(super) fn stored_or_request(
         &self,
         id: MessageId,
         request: impl FnOnce(MessageId, MessageLocation) -> Request,
@@ -663,8 +663,16 @@ impl Engine {
                     // server before a retry encountered the changed target.
                     remote = RemoteSearch::Failed(Error::SearchTargetChanged.into());
                 }
+                // Nor can one that cannot be signed in to.
                 Err(
-                    error @ (Error::Remote(_) | Error::SyncUnavailable(_) | Error::FetchTimedOut),
+                    error @ (Error::Remote(_)
+                    | Error::SyncUnavailable(_)
+                    | Error::FetchTimedOut
+                    | Error::Auth(_)
+                    | Error::PasswordMissing(_)
+                    | Error::EmptyToken
+                    | Error::KeyNotFound(_)
+                    | Error::Secrets(_)),
                 ) => {
                     log::warn!("account {account}: the server search failed: {error}");
                     if remote == RemoteSearch::Complete {

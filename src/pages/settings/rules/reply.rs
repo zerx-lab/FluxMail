@@ -42,21 +42,20 @@ pub(super) fn section(scope: EditorScope, dirty: Signal<bool>) -> impl IntoEleme
             Load::Ready(_) => Load::Ready(()),
         })
     });
-    ui::section(
-        tr("rules.reply"),
-        dynamic(move || match presentation.get() {
-            Load::Loading => ui::loading_state("rules.reply.loading").into_element(),
-            Load::Failed(error) => view()
+    dynamic(move || match presentation.get() {
+        Load::Loading => ui::section(tr("rules.reply"), ui::loading_state("rules.reply.loading")),
+        Load::Failed(error) => ui::section(
+            tr("rules.reply"),
+            view()
                 .gap_2()
                 .child(ui::note(tr("rules.reply.load_failed")))
                 .child(ui::inline_error(move || error.text()))
                 .child(
                     ui::button(Variant::Ghost, tr("common.retry")).on_press(move || pane.reload()),
-                )
-                .into_element(),
-            Load::Ready(()) => untracked(|| pane.body().into_element()),
-        }),
-    )
+                ),
+        ),
+        Load::Ready(()) => untracked(|| pane.body().into_element()),
+    })
 }
 
 impl ReplyPane {
@@ -189,86 +188,77 @@ impl ReplyPane {
         let clear_error = move || self.error.set(None);
         let busy = move || self.scope.saving.get();
         let outlook = self.scope.provider == Provider::Outlook;
-        view()
-            .gap_3()
-            .child(
-                view()
-                    .gap_1()
-                    .child(ui::caption(tr("rules.reply.state")))
-                    .child(
-                        ui::choice(
-                            "rules.reply.state",
-                            vec![
-                                ui::option(false, "rules.reply.off"),
-                                ui::option(true, "rules.reply.on"),
-                            ],
-                            move || self.enabled.get(),
-                            move |next| {
-                                self.enabled.set(next);
-                                clear_error();
-                            },
-                        )
-                        .disabled(busy),
-                    ),
+        let dated = move || !outlook || self.enabled.get();
+        let mut form = ui::form().row(
+            ui::choice(
+                "rules.reply.state",
+                vec![
+                    ui::option(false, "rules.reply.off"),
+                    ui::option(true, "rules.reply.on"),
+                ],
+                move || self.enabled.get(),
+                move |next| {
+                    self.enabled.set(next);
+                    clear_error();
+                },
             )
-            .child((!outlook).then(|| {
+            .disabled(busy)
+            .row(),
+        );
+        if !outlook {
+            form = form.row(
                 ui::text_field("rules.reply.subject", self.subject)
-                    .optional()
+                    .inline()
+                    .placeholder("common.optional")
                     .disabled(busy)
-                    .on_edit(clear_error)
-            }))
-            .child(
+                    .on_edit(clear_error),
+            );
+        }
+        form = form
+            .row(
                 ui::text_field("rules.reply.text", self.text)
                     .multiline()
                     .disabled(busy)
                     .on_edit(clear_error),
             )
-            .child(when(
-                move || !outlook || self.enabled.get(),
-                move || {
-                    view()
-                        .gap_3()
-                        .child(
-                            ui::date_time_field(
-                                "rules.reply.from",
-                                self.from,
-                                if outlook {
-                                    "rules.reply.unscheduled"
-                                } else {
-                                    "rules.reply.from_now"
-                                },
-                            )
-                            .optional()
-                            .disabled(busy)
-                            .on_edit(clear_error),
-                        )
-                        .child(
-                            ui::date_time_field(
-                                "rules.reply.until",
-                                self.until,
-                                if outlook {
-                                    "rules.reply.unscheduled"
-                                } else {
-                                    "rules.reply.until_off"
-                                },
-                            )
-                            .optional()
-                            .after(move || self.from.get())
-                            .disabled(busy)
-                            .on_edit(clear_error),
-                        )
-                },
-            ))
-            .child(ui::note(tr(if outlook {
-                "rules.reply.outlook_dates"
-            } else {
-                "rules.reply.dates"
-            })))
-            .child(feedback(self.error))
-            .child(
+            .row_when(dated, move || {
+                ui::date_time_field(
+                    "rules.reply.from",
+                    self.from,
+                    if outlook {
+                        "rules.reply.unscheduled"
+                    } else {
+                        "rules.reply.from_now"
+                    },
+                )
+                .inline()
+                .disabled(busy)
+                .on_edit(clear_error)
+            })
+            .row_when(dated, move || {
+                ui::date_time_field(
+                    "rules.reply.until",
+                    self.until,
+                    if outlook {
+                        "rules.reply.unscheduled"
+                    } else {
+                        "rules.reply.until_off"
+                    },
+                )
+                .inline()
+                .after(move || self.from.get())
+                .disabled(busy)
+                .on_edit(clear_error)
+            });
+        if outlook {
+            form = form.footer(tr("rules.reply.outlook_dates"));
+        }
+        form = form.row(
+            view().gap_3().child(feedback(self.error)).child(
                 view()
                     .flex_row()
                     .flex_wrap()
+                    .justify_end()
                     .gap_2()
                     .child(reload_button(
                         self.scope,
@@ -280,6 +270,8 @@ impl ReplyPane {
                             .disabled(move || busy() || !self.dirty())
                             .on_press(move || self.save()),
                     ),
-            )
+            ),
+        );
+        ui::form_section(tr("rules.reply"), form)
     }
 }

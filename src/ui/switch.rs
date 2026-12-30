@@ -2,11 +2,14 @@
 //! optional line of explanation) at the start, the switch at the end. The
 //! whole row is the switch, so a press on the label toggles it too.
 
+use std::rc::Rc;
+
 use nsh_base::{SwitchElement, switch, theme};
 use nsh_core::prelude::*;
 
 use super::{
     account_tools::color_dot,
+    form::{optional_hint, row_label},
     motion::settle,
     tokens::{
         DISABLED_OPACITY, RING_WIDTH, SWITCH_HEIGHT, SWITCH_INSET, SWITCH_WIDTH, THUMB_SIZE,
@@ -24,21 +27,30 @@ pub(crate) fn switch_row(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> SwitchElement {
-    frame(tr(label), hint, checked, on_change).child(
+    named_switch_row(
+        tr(label),
+        move || hint.map(|hint| nsh_core::t!(hint)).unwrap_or_default(),
+        checked,
+        on_change,
+    )
+}
+
+/// A [`switch_row`] for something the person named: `label` and `hint` are
+/// tracked texts. An empty hint takes no room.
+pub(crate) fn named_switch_row(
+    label: impl Fn() -> String + Copy + 'static,
+    hint: impl Fn() -> String + 'static,
+    checked: impl Fn() -> bool + 'static,
+    on_change: impl Fn(bool) + 'static,
+) -> SwitchElement {
+    let hint: Rc<dyn Fn() -> String> = Rc::new(hint);
+    frame(label, Rc::clone(&hint), checked, on_change).child(
         view()
             .flex_1()
-            .gap_1()
-            .child(
-                text(tr(label))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || theme().foreground),
-            )
-            .child(hint.map(|hint| {
-                text(tr(hint))
-                    .text_sm()
-                    .text_color(move || theme().muted_foreground)
-            })),
+            .min_w(px(0.0))
+            .gap_0p5()
+            .child(row_label(label))
+            .child(optional_hint(hint)),
     )
 }
 
@@ -50,29 +62,31 @@ pub(crate) fn color_switch_row(
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> SwitchElement {
-    frame(label, None, checked, on_change).px_2().child(
-        view()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex_row()
-            .items_center()
-            .gap_2p5()
-            .child(dynamic(move || color_dot(color())))
-            .child(
-                text(label)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_sm()
-                    .text_color(move || theme().sidebar_foreground),
-            ),
-    )
+    frame(label, Rc::new(String::new), checked, on_change)
+        .px_2()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap_2p5()
+                .child(dynamic(move || color_dot(color())))
+                .child(
+                    text(label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_sm()
+                        .text_color(move || theme().sidebar_foreground),
+                ),
+        )
 }
 
 /// The switch at the end of its row, without what the row shows before it.
 fn frame(
     name: impl Fn() -> String + 'static,
-    hint: Option<&'static str>,
+    hint: Rc<dyn Fn() -> String>,
     checked: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + 'static,
 ) -> SwitchElement {
@@ -82,7 +96,11 @@ fn frame(
         .checked(checked)
         // Named by the label alone; the hint is what screen readers add after.
         .accessibility_label(move || Some(SharedString::from(name())))
-        .accessibility_hint(move || hint.map(|hint| SharedString::from(nsh_core::t!(hint))))
+        .accessibility_hint(move || {
+            Some(hint())
+                .filter(|hint| !hint.is_empty())
+                .map(SharedString::from)
+        })
         .on_change(move |next: &bool| on_change(*next))
         .flex_row_reverse()
         .items_center()

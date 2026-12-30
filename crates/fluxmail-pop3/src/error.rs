@@ -30,10 +30,15 @@ pub(crate) fn unsupported(message: impl Into<String>) -> RemoteError {
 /// A failed read or write. TLS failures (an untrusted or mismatched
 /// certificate, a bad handshake) arrive here too, as `io::Error`s wrapping
 /// rustls's; a certificate that is not trusted is told apart, with the
-/// fingerprint that pins it.
+/// fingerprint that pins it. A server that shares no TLS version or cipher
+/// suite with us is asked again like one that is away, but the reason says
+/// so.
 pub(crate) fn from_io(error: &io::Error) -> RemoteError {
     if let Some(untrusted) = fluxmail_net::untrusted(error) {
         return RemoteError::new(RemoteErrorKind::UntrustedCertificate, untrusted.to_string());
+    }
+    if let Some(message) = fluxmail_net::incompatible(error) {
+        return no_connection(message);
     }
     match error.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
@@ -67,6 +72,15 @@ const TEMPORARY_WAIT: Duration = Duration::from_secs(5 * 60);
 /// say it this way, often after a session that broke off.
 const LOCKED: [&str; 2] = ["unable to lock maildrop", "maildrop already locked"];
 
+/// Words of a refused sign-in that names, among its reasons, one that passes
+/// by itself: QQ answers a wrong password, too many sign-ins and a busy
+/// server with one text.
+const MAY_PASS: [&str; 2] = ["frequency limited", "system is busy"];
+
+/// How long to wait before signing in again after such a refusal: QQ asks
+/// for 10 to 15 minutes.
+const THROTTLED_WAIT: Duration = Duration::from_secs(15 * 60);
+
 /// What the server announced that tells how to read its refusals.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Announced {
@@ -87,7 +101,9 @@ pub(crate) struct Announced {
 ///   (`Unreachable`, with the wait that suggests: a minute, the announced
 ///   delay, five minutes).
 /// - `[AUTH]`, and any other refusal of a sign-in command by a server that
-///   does not promise that code: `Rejected`.
+///   does not promise that code: `Rejected`. When its words leave open that
+///   it was not about the credentials, with the wait before trying them
+///   again.
 /// - Anything else, `[SYS/PERM]` included: `Protocol`.
 pub(crate) fn from_err(text: &str, login: bool, announced: Announced) -> RemoteError {
     let message = if text.is_empty() {
@@ -103,20 +119,23 @@ pub(crate) fn from_err(text: &str, login: bool, announced: Announced) -> RemoteE
         no_connection(message).with_retry_after(announced.login_delay.unwrap_or(TEMPORARY_WAIT))
     } else if is("SYS/TEMP") {
         no_connection(message).with_retry_after(TEMPORARY_WAIT)
-    } else if is("AUTH") {
-        rejected(message)
-    } else if is("IN-USE") || (login && says_locked(text)) {
+    } else if is("IN-USE") || (login && !is("AUTH") && says(text, &LOCKED)) {
         no_connection(message).with_retry_after(IN_USE_WAIT)
-    } else if login && !announced.auth_codes {
-        rejected(message)
+    } else if is("AUTH") || (login && !announced.auth_codes) {
+        let error = rejected(message);
+        if says(text, &MAY_PASS) {
+            error.with_retry_after(THROTTLED_WAIT)
+        } else {
+            error
+        }
     } else {
         protocol(message)
     }
 }
 
-fn says_locked(text: &str) -> bool {
+fn says(text: &str, phrases: &[&str]) -> bool {
     let text = text.to_ascii_lowercase();
-    LOCKED.iter().any(|words| text.contains(words))
+    phrases.iter().any(|words| text.contains(words))
 }
 
 /// The `[CODE]` an answer starts with, without the brackets.
@@ -207,6 +226,20 @@ mod tests {
         assert_eq!(
             kind("maildrop already locked"),
             RemoteErrorKind::Unreachable
+        );
+    }
+
+    #[test]
+    fn a_refusal_that_names_a_passing_reason_says_when_to_try_again() {
+        // QQ's one text for a wrong password, a login limit and a busy server.
+        let text = "Login fail. Account is abnormal, service is not open, password is \
+                    incorrect, login frequency limited, or system is busy.";
+        let error = from_err(text, true, Announced::default());
+        assert_eq!(error.kind, RemoteErrorKind::Rejected);
+        assert_eq!(error.retry_after, Some(THROTTLED_WAIT));
+        assert_eq!(
+            from_err("password is incorrect", true, Announced::default()).retry_after,
+            None
         );
     }
 

@@ -19,11 +19,14 @@ use super::{
     pane::{count_badge, selection_stop, shares_selection, sidebar_layout, unread_value},
     theme::primary_hover,
     tokens::{
-        GROUP_INSET, HAIRLINE, RING_WIDTH, control_height, small_radius, touch_slop,
-        touch_slop_across,
+        GROUP_INSET, HAIRLINE, RING_WIDTH, TAB_BAND_HEIGHT, control_height, small_radius,
+        touch_slop, touch_slop_across,
     },
 };
 use crate::i18n::tr;
+
+/// The room between two groups of a sidebar's places.
+const GROUP_GAP: Points = px(14.0);
 
 /// How a list looks, which follows where it sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,7 @@ pub(crate) struct TabItem<T> {
     label: UiLabel,
     badge: Option<BadgeFn>,
     menu: Option<MenuFn>,
+    apart: bool,
 }
 
 pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: impl Into<UiLabel>) -> TabItem<T> {
@@ -80,6 +84,7 @@ pub(crate) fn tab_item<T>(value: T, glyph: Icon, label: impl Into<UiLabel>) -> T
         label: label.into(),
         badge: None,
         menu: None,
+        apart: false,
     }
 }
 
@@ -88,6 +93,12 @@ impl<T> TabItem<T> {
     /// end while there are any; screen readers hear it as the tab's value.
     pub(crate) fn badge(mut self, count: impl Fn() -> u32 + 'static) -> Self {
         self.badge = Some(BadgeFn(Rc::new(count)));
+        self
+    }
+
+    /// Starts another group of a sidebar's places: room above the item.
+    pub(crate) fn apart(mut self, apart: bool) -> Self {
+        self.apart = apart;
         self
     }
 
@@ -121,6 +132,7 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                 glyph,
                 badge,
                 menu,
+                apart,
                 ..
             } = entry.get_untracked();
             let current = {
@@ -131,6 +143,7 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
             let item = tab()
                 .selected(current.clone())
                 .on_press(move |_: &()| on_select(value))
+                .when(apart, |item| item.mt(GROUP_GAP))
                 .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring));
             let item = match variant {
                 TabsVariant::Sidebar => {
@@ -170,7 +183,7 @@ pub(crate) fn tab_list<T: Copy + Eq + Hash + 'static>(
                     .flex_shrink(1.0)
                     .gap_2()
                     .px_1()
-                    .min_h(px(44.0))
+                    .min_h(TAB_BAND_HEIGHT)
                     .hover(|s| s.bg(move || theme().foreground.opacity(0.035)))
                     .active(|s| s.bg(move || theme().foreground.opacity(0.07))),
             };

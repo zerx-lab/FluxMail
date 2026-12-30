@@ -76,10 +76,10 @@ pub use account::{
 pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
 pub use attachment_catalog::{
-    ATTACHMENT_CHUNK_BYTES, AttachmentCategory, AttachmentChange, AttachmentComparison,
-    AttachmentFilter, AttachmentKind, AttachmentMatch, AttachmentOrder, AttachmentProgress,
-    AttachmentRef, AttachmentResults, LocalAttachmentPreview, MAX_COMPARE_FILES, StagedProbe,
-    attachment_kind,
+    ATTACHMENT_CHUNK_BYTES, ArchiveProgress, ArchiveState, ArchivedId, AttachmentCategory,
+    AttachmentChange, AttachmentComparison, AttachmentFilter, AttachmentKind, AttachmentMatch,
+    AttachmentOrder, AttachmentProgress, AttachmentRef, AttachmentResults, LocalAttachmentPreview,
+    MAX_COMPARE_FILES, StagedProbe, attachment_kind,
 };
 pub use attachment_security::{
     AttachmentAction, AttachmentFinding, AttachmentLocation, AttachmentRiskLevel,
@@ -105,7 +105,7 @@ pub use compose::{
     DraftHeader, DraftSource, DsnNotify, DsnRequest, DsnReturn, EditableDraft, Identity,
     IdentityFields, IdentityId, InvitationReply, NewAttachment, OutboxId, OutboxItem, OutboxKind,
     OutboxState, Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
-    QuotedBody, Scheduled, SendUndo, Sensitivity, SignaturePosition,
+    QuotedBody, Scheduled, ScheduledSend, SendUndo, Sensitivity, SignaturePosition,
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
@@ -180,9 +180,10 @@ pub use tag::{Tag, TagId, is_keyword_atom};
 pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
-    BackupItem, BackupReason, ExportReport, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION,
-    MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox,
-    RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    BackupItem, BackupReason, ExportFilter, ExportProgress, ExportReport, ExportRequest,
+    ExportSource, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS,
+    MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox, RestoreReport,
+    RestoredAccount, RestoredAccountOutcome, SettingsApplied, SettingsMerge,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

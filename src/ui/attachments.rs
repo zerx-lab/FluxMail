@@ -11,17 +11,18 @@ use std::rc::Rc;
 
 use fluxmail_proto::{Attachment, MessageId, PartId};
 pub(crate) use fluxmail_proto::{AttachmentCategory as Kind, AttachmentOrder as Sort};
-use nsh_base::{CheckboxElement, checkbox, theme};
+use nsh_base::{CheckboxElement, MenuElement, checkbox, theme};
 use nsh_core::prelude::*;
 
 pub(crate) use crate::attachment_search::{Direction, Filters, Period};
 use crate::i18n::tr;
 use crate::store::AttachmentBatch;
 use crate::ui::appearance::content_surface;
+use crate::ui::menu::toolbar_menu_button;
 use crate::ui::tokens::{DISABLED_OPACITY, RING_WIDTH, control_height};
 use crate::ui::{
     ButtonSize, GUTTER, HAIRLINE, Icon, IconSize, Variant, check_menu_item, icon, menu_button,
-    settle, sized_button, trailing_menu,
+    more_button, settle, sized_button, trailing_menu,
 };
 pub(crate) use columns::columns;
 pub(crate) use cursor::Cursor;
@@ -69,7 +70,7 @@ pub(crate) struct Row {
 }
 
 /// A row by what it stands for, wherever it is in the list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Place {
     Group(MessageId),
     File(MessageId, PartId),
@@ -91,10 +92,14 @@ pub(crate) struct Status {
     pub selected: Memo<usize>,
     pub single_message: Memo<bool>,
     pub all: Memo<bool>,
+    /// The one message every selected file comes from.
+    pub letter: Memo<Option<MessageId>>,
     /// What a batch would save is not settled yet.
     pub unready: Memo<bool>,
     /// No batch can start now.
     pub busy: Memo<bool>,
+    /// Files are being kept offline or released, which holds saves.
+    pub holding: Memo<bool>,
     /// The rows answer the previous search; the next ones are on their way.
     pub stale: Memo<bool>,
     /// There are rows.
@@ -108,7 +113,16 @@ pub(crate) enum Note {
     Quiet,
     Scope,
     Scanning,
-    Incomplete(u32),
+    /// Messages are being downloaded for their files; so many are left.
+    Fetching(u32),
+    /// The files of `count` messages are not known; `fetch` if downloading
+    /// may tell.
+    Incomplete {
+        count: u32,
+        fetch: bool,
+    },
+    /// So many messages a download could not get.
+    Missed(u32),
     Failed(&'static str),
 }
 
@@ -116,7 +130,17 @@ pub(crate) enum Note {
 pub(crate) enum Action {
     ToggleGroup(MessageId),
     ToggleMore(MessageId),
+    /// Adds a row's files to the selection, or takes them out.
     Select(MessageId, Option<PartId>),
+    /// Selects a row's files alone.
+    SelectOnly(Place),
+    /// Selects the rows from the anchor to `to`; `from` starts the range
+    /// where there is no anchor, and `additive` keeps the rest selected.
+    Extend {
+        from: Option<Place>,
+        to: Place,
+        additive: bool,
+    },
     Preview(MessageId, PartId),
     Original(MessageId),
     Save(MessageId, Option<PartId>),
@@ -134,7 +158,32 @@ pub(crate) enum Action {
     LoadMore,
     ClearSelection,
     Refresh,
+    /// Downloads the messages whose files are not known.
+    FetchMissing,
+    StopFetching,
+    /// What the footer offers for mail that is only on the servers.
+    Look(LookStep),
     Reset,
+}
+
+/// What can be done about a look through mail that is only on the servers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LookStep {
+    Start,
+    Resume,
+    Stop,
+    /// Forgets what looks found.
+    Clear,
+}
+
+/// Where such a look stands.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Look {
+    pub note: String,
+    pub step: Option<LookStep>,
+    /// It runs or has just failed: that comes before what else there is to
+    /// say of the list.
+    pub urgent: bool,
 }
 
 fn count_label(count: usize) -> String {
@@ -157,7 +206,7 @@ fn choices<T: Copy + Eq + 'static>(
     options: &'static [(T, &'static str)],
     current: impl Fn() -> T + Copy + 'static,
     change: impl Fn(T) + Copy + 'static,
-) -> impl IntoElement {
+) -> MenuElement {
     let value = move || {
         let selected = current();
         options
@@ -166,9 +215,12 @@ fn choices<T: Copy + Eq + 'static>(
             .map(|(_, key)| tr(key)())
             .unwrap_or_default()
     };
-    let trigger = menu_button(ButtonSize::Sm, value, move || {
-        nsh_core::t!(name, value = value())
-    });
+    let spoken = move || nsh_core::t!(name, value = value());
+    let trigger = if is_desktop() {
+        toolbar_menu_button(value, spoken)
+    } else {
+        menu_button(ButtonSize::Sm, value, spoken)
+    };
     options
         .iter()
         .fold(trailing_menu(trigger), |menu, &(v, key)| {
@@ -185,8 +237,8 @@ const DATE: Points = px(90.0);
 const COMMAND: Points = px(32.0);
 /// What a row can do, at its end: open the letter, then save.
 const ACTIONS: Points = px(64.0);
-/// The column of the line that ties the files of a letter together.
-const GUIDE: Points = px(44.0);
+/// The column of the branch from a letter's chevron to each of its files.
+const GUIDE: Points = px(28.0);
 
 /// The page under the list, on the surface the other columns of mail have.
 pub(crate) fn page() -> View {
@@ -279,12 +331,33 @@ pub(crate) fn subdued(stale: Memo<bool>) -> View {
 pub(crate) fn footer(
     note: Memo<Note>,
     more: Memo<bool>,
+    loading_more: Memo<bool>,
     more_disabled: impl Fn() -> bool + 'static,
+    look: Memo<Option<Look>>,
     cursor: Cursor,
     act: impl Fn(Action) + Copy + 'static,
 ) -> View {
     let failed = move || matches!(note.get(), Note::Failed(_));
+    let fetching = move || matches!(note.get(), Note::Fetching(_));
+    let fetchable = move || {
+        matches!(
+            note.get(),
+            Note::Fetching(_) | Note::Missed(_) | Note::Incomplete { fetch: true, .. }
+        )
+    };
     let more_disabled = Rc::new(more_disabled);
+    let step = computed(move || look.with(|look| look.as_ref().and_then(|look| look.step)));
+    let looked = move || {
+        look.with(|look| {
+            let look = look.as_ref()?;
+            let shown = match note.get() {
+                Note::Quiet | Note::Scope => true,
+                Note::Failed(_) | Note::Fetching(_) => false,
+                _ => look.urgent,
+            };
+            shown.then(|| look.note.clone())
+        })
+    };
     view()
         .element_ref(&cursor.beside())
         .flex_shrink_0()
@@ -298,11 +371,18 @@ pub(crate) fn footer(
         .border_color(move || theme().border)
         .child(
             text(move || match note.get() {
+                _ if let Some(looked) = looked() => looked,
                 Note::Quiet => String::new(),
                 Note::Scope => nsh_core::t!("attachments.scope"),
                 Note::Scanning => nsh_core::t!("attachments.scanning"),
-                Note::Incomplete(1) => nsh_core::t!("attachments.incomplete_one"),
-                Note::Incomplete(count) => nsh_core::t!("attachments.incomplete", count = count),
+                Note::Fetching(1) => nsh_core::t!("attachments.fetching_one"),
+                Note::Fetching(count) => nsh_core::t!("attachments.fetching", count = count),
+                Note::Incomplete { count: 1, .. } => nsh_core::t!("attachments.incomplete_one"),
+                Note::Incomplete { count, .. } => {
+                    nsh_core::t!("attachments.incomplete", count = count)
+                }
+                Note::Missed(1) => nsh_core::t!("attachments.missed_one"),
+                Note::Missed(count) => nsh_core::t!("attachments.missed", count = count),
                 Note::Failed(key) => tr(key)(),
             })
             .flex_1()
@@ -321,13 +401,63 @@ pub(crate) fn footer(
                 .test_id("attachment-retry")
                 .on_press(move || act(Action::Refresh))
         }))
+        // One button for both, which keeps the focus.
+        .child(when(fetchable, move || {
+            let label = move || {
+                if fetching() {
+                    nsh_core::t!("attachments.fetch_stop")
+                } else {
+                    nsh_core::t!("attachments.fetch")
+                }
+            };
+            sized_button(Variant::Outline, ButtonSize::Sm, label)
+                .test_id("attachment-fetch")
+                .on_press(move || {
+                    act(if untracked(fetching) {
+                        Action::StopFetching
+                    } else {
+                        Action::FetchMissing
+                    });
+                })
+        }))
+        // Starting and stopping is one button too. What forgets the finds is
+        // another, so that a press meant to stop cannot land on it.
+        .child(when(
+            move || !matches!(step.get(), None | Some(LookStep::Clear)),
+            move || {
+                let label = move || match step.get() {
+                    Some(LookStep::Stop) => nsh_core::t!("attachments.fetch_stop"),
+                    Some(LookStep::Resume) => nsh_core::t!("attachments.older.resume"),
+                    _ => nsh_core::t!("attachments.older.start"),
+                };
+                sized_button(Variant::Outline, ButtonSize::Sm, label)
+                    .test_id("attachment-older-scan")
+                    .on_press(move || {
+                        if let Some(step) = step.get_untracked() {
+                            act(Action::Look(step));
+                        }
+                    })
+            },
+        ))
+        .child(when(
+            move || step.get() == Some(LookStep::Clear),
+            move || {
+                sized_button(
+                    Variant::Ghost,
+                    ButtonSize::Sm,
+                    tr("attachments.older.clear"),
+                )
+                .test_id("attachment-older-clear")
+                .on_press(move || act(Action::Look(LookStep::Clear)))
+            },
+        ))
         .child(when(
             move || more.get(),
             move || {
                 let disabled = Rc::clone(&more_disabled);
-                sized_button(Variant::Ghost, ButtonSize::Sm, tr("mail.load_more"))
+                more_button("mail.load_more", move || loading_more.get())
                     .test_id("attachment-load-more")
-                    .disabled(move || disabled())
+                    .disabled(move || !loading_more.get() && disabled())
                     .on_press(move || act(Action::LoadMore))
             },
         ))

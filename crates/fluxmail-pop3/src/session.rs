@@ -1,5 +1,6 @@
 //! The transaction state (RFC 1939): listing, downloading and deleting.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use fluxmail_engine::{Interrupt, PopEntry, PopFeatures, PopSession, RemoteError,
 
 use crate::error::{from_io, no_connection, protocol, unsupported};
 use crate::transport::Link;
-use crate::wire::{Conn, MAX_LISTING, MAX_MESSAGE};
+use crate::wire::{Conn, MAX_LISTING, MAX_MESSAGE, Reply};
 
 /// How many commands go out before their answers are read. A batch must fit
 /// in the socket's send buffer: if the server stops reading while it waits
@@ -28,6 +29,9 @@ pub(crate) struct Pop3Session {
     /// refused before issuing RETR, so a message that cannot fit does not
     /// end this session.
     sizes: HashMap<u32, usize>,
+    /// Whether the last listing left a message out for want of a usable
+    /// unique-id.
+    partial: bool,
     /// The session has ended or can no longer be trusted: a call fails at
     /// once.
     closed: bool,
@@ -40,6 +44,7 @@ impl Pop3Session {
             link,
             features,
             sizes: HashMap::new(),
+            partial: false,
             closed: false,
         }
     }
@@ -71,33 +76,36 @@ impl PopSession for Pop3Session {
     }
 
     fn list(&mut self) -> Result<Vec<PopEntry>, RemoteError> {
-        let entries = self.guard(|conn, features| {
-            let (uidl, sizes) = if features.pipelining {
-                conn.write(b"UIDL\r\nLIST\r\n")?;
-                let uidl = listing(conn);
-                // Unless the connection is gone, the second answer is on its
-                // way even when the first is a refusal: it must be read to
-                // keep the replies in step.
-                if let Err(error) = &uidl
-                    && broken(conn, error)
-                {
-                    return Err(error.clone());
+        let (entries, partial) = self.guard(|conn, features| {
+            let (uidl, sizes) = conn.patiently(|conn| {
+                if features.pipelining {
+                    conn.write(b"UIDL\r\nLIST\r\n")?;
+                    let uidl = listing(conn);
+                    // Unless the connection is gone, the second answer is on
+                    // its way even when the first is a refusal: it must be
+                    // read to keep the replies in step.
+                    if let Err(error) = &uidl
+                        && broken(conn, error)
+                    {
+                        return Err(error.clone());
+                    }
+                    let sizes = listing(conn);
+                    if let Err(error) = &sizes
+                        && broken(conn, error)
+                    {
+                        return Err(error.clone());
+                    }
+                    Ok((uidl?, sizes?))
+                } else {
+                    conn.send("UIDL")?;
+                    let uidl = listing(conn)?;
+                    conn.send("LIST")?;
+                    Ok((uidl, listing(conn)?))
                 }
-                let sizes = listing(conn);
-                if let Err(error) = &sizes
-                    && broken(conn, error)
-                {
-                    return Err(error.clone());
-                }
-                (uidl?, sizes?)
-            } else {
-                conn.send("UIDL")?;
-                let uidl = listing(conn)?;
-                conn.send("LIST")?;
-                (uidl, listing(conn)?)
-            };
+            })?;
             merge(&uidl, &sizes)
         })?;
+        self.partial = partial;
         self.sizes = entries
             .iter()
             .map(|entry| {
@@ -106,6 +114,10 @@ impl PopSession for Pop3Session {
             })
             .collect();
         Ok(entries)
+    }
+
+    fn listing_is_partial(&self) -> bool {
+        self.partial
     }
 
     fn headers(&mut self, numbers: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, RemoteError> {
@@ -129,15 +141,33 @@ impl PopSession for Pop3Session {
 
     fn retrieve(&mut self, number: u32) -> Result<Vec<u8>, RemoteError> {
         let listed = self.sizes.get(&number).copied().filter(|size| *size > 0);
-        self.guard(|conn, _| {
+        let result = self.guard(|conn, _| {
             if listed.is_some_and(|size| size > MAX_MESSAGE) {
                 return Err(protocol(format!(
                     "message {number} is longer than {MAX_MESSAGE} octets"
                 )));
             }
             conn.send(&format!("RETR {number}"))?;
-            let text = conn.ok(false)?;
-            conn.message(announced_size(&text).or(listed), MAX_MESSAGE)
+            match conn.reply()? {
+                Reply::Ok(text) => conn.message(announced_size(&text).or(listed), MAX_MESSAGE),
+                // Whatever its response code says, the refusal is of this
+                // message: the session goes on with the others.
+                Reply::Err(text) => Err(protocol(format!(
+                    "the server refused message {number}: -ERR {text}"
+                ))),
+                Reply::Continue(_) => {
+                    Err(conn.violation("the server asked for more where it should have answered"))
+                }
+            }
+        });
+        // A message that breaks the framing takes the connection with it,
+        // as one that drops it does.
+        result.map_err(|error| {
+            if self.conn.desynced() {
+                no_connection(error.message)
+            } else {
+                error
+            }
         })
     }
 
@@ -242,76 +272,96 @@ fn batch<T>(
     }
 }
 
-/// Pairs the `UIDL` answer with the `LIST` answer by message number.
-fn merge(uidl: &[u8], sizes: &[u8]) -> Result<Vec<PopEntry>, RemoteError> {
-    let mut sizes: Vec<(u32, u32)> = lines(sizes, "LIST")
-        .map(|line| {
-            let (number, size) = line?;
-            let size = size.parse().map_err(|_| {
-                protocol(format!(
-                    "LIST gives a bad size for message {number}: {size:?}"
-                ))
-            })?;
-            Ok((number, size))
+/// Pairs the `UIDL` answer with the `LIST` answer by message number. A
+/// message without a usable unique-id cannot be told from the others across
+/// sessions: it is left out and logged, and the second value says that one
+/// was. An answer with no usable id at all is an error.
+fn merge(uidl: &[u8], sizes: &[u8]) -> Result<(Vec<PopEntry>, bool), RemoteError> {
+    // A size that cannot be read is one that is not known.
+    let mut sizes: HashMap<u32, u32> = lines(sizes)
+        .filter_map(|(number, size)| {
+            // More about the message may follow (RFC 1939 section 5).
+            let size = size.and_then(|value| value.split_ascii_whitespace().next());
+            let size = size.and_then(|size| size.parse().ok()).unwrap_or(0);
+            Some((number?, size))
         })
-        .collect::<Result<_, RemoteError>>()?;
-    let mut entries = Vec::with_capacity(sizes.len());
-    for line in lines(uidl, "UIDL") {
-        let (number, uid) = line?;
-        if uid.len() > 70 || !uid.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(protocol(format!(
-                "UIDL gives a bad unique-id for message {number}"
-            )));
+        .collect();
+    let mut partial = false;
+    let mut listed = Vec::with_capacity(sizes.len());
+    for (number, uid) in lines(uidl) {
+        match (number, uid.and_then(unique_id)) {
+            (Some(number), Some(uid)) => listed.push((number, uid)),
+            _ => {
+                log::warn!("UIDL gives no usable unique-id for message {number:?}");
+                partial = true;
+            }
         }
-        entries.push(PopEntry {
-            number,
-            uid: uid.to_owned(),
-            size: 0,
-        });
     }
-    // The two listings need not use the same order. Sort each by message
-    // number; the common case of an already sorted listing is linear.
-    entries.sort_unstable_by_key(|entry| entry.number);
-    sizes.sort_unstable_by_key(|(number, _)| *number);
-    let mismatch = || protocol("the server's UIDL and LIST answers do not match");
-    if entries.len() != sizes.len() {
-        return Err(mismatch());
-    }
-    let mut previous = 0;
-    for (entry, (number, size)) in entries.iter_mut().zip(sizes) {
-        if entry.number != number || number == previous {
-            return Err(mismatch());
+    // The answers need not use the same order; the common case of an already
+    // sorted one is linear.
+    listed.sort_unstable();
+    listed.dedup();
+    let mut entries = Vec::with_capacity(listed.len());
+    for group in listed.chunk_by(|one, other| one.0 == other.0) {
+        // Two ids for one number: which of them is the message is anyone's
+        // guess, and a wrong one could have another deleted.
+        if let [(number, uid)] = group {
+            entries.push(PopEntry {
+                number: *number,
+                uid: uid.clone().into_owned(),
+                size: sizes.remove(number).unwrap_or(0),
+            });
+        } else if let Some((number, _)) = group.first() {
+            log::warn!("UIDL gives message {number} several unique-ids");
+            sizes.remove(number);
+            partial = true;
         }
-        entry.size = size;
-        previous = number;
     }
-    Ok(entries)
+    if !sizes.is_empty() {
+        log::warn!("UIDL leaves out {} of the messages LIST names", sizes.len());
+        partial = true;
+    }
+    if partial && entries.is_empty() {
+        return Err(protocol("UIDL gives no usable unique-id for any message"));
+    }
+    Ok((entries, partial))
 }
 
-/// The `number value` lines of a `UIDL` or `LIST` answer. After the size,
-/// a `LIST` line may go on with more about the message (RFC 1939 section 5),
-/// which is skipped.
-fn lines<'a>(
-    body: &'a [u8],
-    command: &'static str,
-) -> impl Iterator<Item = Result<(u32, &'a str), RemoteError>> {
+/// The `number value` lines of a `UIDL` or `LIST` answer, each part `None`
+/// where it cannot be read. The value is all that follows the number.
+fn lines(body: &[u8]) -> impl Iterator<Item = (Option<u32>, Option<&str>)> {
     body.split(|byte| *byte == b'\n')
-        .filter(|line| !line.trim_ascii().is_empty())
-        .map(move |line| {
-            let text = std::str::from_utf8(line)
-                .map_err(|_| protocol(format!("{command} answered with text that is not UTF-8")))?;
-            let mut words = text.split_ascii_whitespace();
-            let number = words
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut parts = line
+                .splitn(2, u8::is_ascii_whitespace)
+                .map(|part| std::str::from_utf8(part).ok());
+            let number = parts
                 .next()
+                .flatten()
                 .and_then(|word| word.parse::<u32>().ok())
                 .filter(|number| *number > 0);
-            let value = words.next();
-            let whole = command == "LIST" || words.next().is_none();
-            match (number, value) {
-                (Some(number), Some(value)) if whole => Ok((number, value)),
-                _ => Err(protocol(format!(
-                    "{command} answered with a bad line: {text:?}"
-                ))),
-            }
+            (number, parts.next().flatten())
         })
+}
+
+/// The unique-id a `UIDL` line gives as `value`; `None` when it is unusable.
+/// RFC 1939 has 1 to 70 printable characters and nothing after them. Some
+/// servers make longer ones, which serve just as well, and an id with spaces
+/// in it is taken whole: its first word alone could be that of another
+/// message too, which would then be deleted without having been downloaded.
+/// The engine ends an id at a space, so tabs take their place.
+fn unique_id(value: &str) -> Option<Cow<'_, str>> {
+    let value = value.trim_ascii();
+    let mut words = value.split_ascii_whitespace();
+    if value.is_empty() || !words.all(|word| word.bytes().all(|byte| byte.is_ascii_graphic())) {
+        return None;
+    }
+    Some(if value.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        let words: Vec<&str> = value.split_ascii_whitespace().collect();
+        Cow::Owned(words.join("\t"))
+    } else {
+        Cow::Borrowed(value)
+    })
 }

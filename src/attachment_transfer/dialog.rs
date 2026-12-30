@@ -43,7 +43,7 @@ impl Transfer {
                         .min_h(px(0.0))
                         .style_when(|| !ui::is_compact(), |v| v.max_h(px(540.0)))
                         .style_when(ui::is_compact, |v| v.flex_1())
-                        .child(ui::dialog_header(title, close))
+                        .child(ui::dialog_title(title, close))
                         .child(dynamic(move || self.content(self.phase.get())))
                         .child(
                             ui::dialog_footer(

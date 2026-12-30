@@ -1,5 +1,6 @@
-//! The settings' accounts section: add, configure and remove accounts, and
-//! see where each account's synchronization stands.
+//! The settings' accounts section: add, configure and remove accounts, see
+//! where each account's synchronization stands, and the way to the FluxMail
+//! account.
 //!
 //! It reads the store and sends commands through it; the list changes when
 //! the engine's events arrive, never when a button is pressed.
@@ -29,17 +30,18 @@ use nsh_core::prelude::*;
 use self::{
     receipts::{receipt_picker, receipt_row},
     sign_in::sign_in_panel,
-    tools::{Tool, has_tools, tool_host},
+    tools::{Tool, has_tools, tool_host, tools_menu},
 };
 use super::{
     confirm_remove_account,
     server_settings::{credential_action, server_settings_dialog},
+    settings::cloud_settings_surface,
 };
 use crate::{
     extensions::{SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{AddStep, Nav, SettingsSection, ensure_nav},
-    store::{Load, Store, describe, use_preferences, use_store},
+    store::{Cloud, CloudStanding, Load, Store, describe, use_preferences, use_store},
     ui::{self, Icon, Variant},
 };
 
@@ -73,6 +75,13 @@ fn accounts_settings_view() -> impl IntoElement {
             .into_element(),
         Load::Ready => view()
             .gap_6()
+            // Before the accounts, whose cards fill screens.
+            .child(use_context::<Cloud>().map(|_| {
+                ui::group(
+                    ui::nav_row(Icon::Account, tr("settings.cloud"))
+                        .on_press(move || nav.open_settings(SettingsSection::Cloud)),
+                )
+            }))
             .child(account_list(store, nav))
             .child(extensions.render_slot(SlotId::SettingsAccountsAfter))
             .into_element(),
@@ -153,10 +162,14 @@ fn sync_interval_name(account: ReadSignal<Account>) -> String {
 }
 
 fn sync_interval_picker(store: Store, account: ReadSignal<Account>) -> impl IntoElement {
-    let trigger = ui::menu_button(
-        ui::ButtonSize::Md,
-        move || sync_interval_label(account.with(|account| account.sync_interval_secs)),
+    let trigger = ui::dropdown_field_trigger(
+        move || {
+            SharedString::from(sync_interval_label(
+                account.with(|account| account.sync_interval_secs),
+            ))
+        },
         move || sync_interval_name(account),
+        || true,
     );
     sync_interval_menu(store, account, trigger)
 }
@@ -165,43 +178,84 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
     let accounts = computed(move || store.accounts());
     let selected = computed(move || accounts.with(|items| nav.shown_settings_account(items)));
     let signatures = signal(false);
-    let sidebar = list(
-        move || accounts.with(Vec::len),
-        move |at| {
-            let id = move || accounts.with(|items| items.get(at.index()).map(|a| a.id));
-            let address = move || {
-                accounts.with(|items| {
-                    items
-                        .get(at.index())
-                        .map(|a| a.address.to_string())
-                        .unwrap_or_default()
-                })
-            };
-            let failed = move || {
-                id().is_some_and(|id| {
-                    matches!(
-                        store.account_sync(id).map(|s| s.state),
-                        Some(SyncState::Failed(f)) if f.kind != FailureKind::RateLimited
+    let cloud = use_context::<Cloud>();
+    let has_fluxmail = cloud.is_some();
+    let on_fluxmail =
+        computed(move || has_fluxmail && nav.settings_section() == SettingsSection::Cloud);
+    let list = ui::paper_places(move |places| {
+        places
+            .pt_2()
+            .pb_2()
+            .gap_1()
+            .child(each(
+                move || accounts.get(),
+                |account: &Account| account.id,
+                move |account, _| {
+                    let id = account.with_untracked(|a| a.id);
+                    let address = move || account.with(|a| a.address.to_string());
+                    ui::accounts::account_row(
+                        ui::provider_badge(address, ui::accounts::ACCOUNT_ROW_MARK),
+                        address,
+                        move || account.with(|a| sync_status(store, a)),
+                        move || account.with(|a| sync_failed(store, a)),
+                        move || !on_fluxmail.get() && selected.get() == Some(id),
                     )
-                })
-            };
-            ui::sidebar_row_with_leading(
-                ui::provider_badge(address, px(18.0)),
-                address,
-                move || id() == selected.get(),
-            )
-            .accessibility_label(move || Some(address().into()))
-            .accessibility_hint(move || {
-                failed().then(|| nsh_core::t!("accounts.sync.failed").into())
-            })
-            .child(when(failed, ui::accounts::error_mark))
-            .on_press(move || nav.select_settings_account(id()))
-        },
+                    .on_press(move || {
+                        batch(|| {
+                            nav.select_settings_account(Some(id));
+                            nav.select_settings_section(SettingsSection::Accounts);
+                        });
+                    })
+                },
+            ))
+            .child(cloud.map(|cloud| {
+                view()
+                    .child(when(
+                        move || accounts.with(|items| !items.is_empty()),
+                        ui::accounts::account_divider,
+                    ))
+                    .child(
+                        ui::accounts::account_row(
+                            ui::app_mark(ui::accounts::ACCOUNT_ROW_MARK),
+                            tr("settings.cloud"),
+                            move || match cloud.standing() {
+                                CloudStanding::SignedIn(account) => account.email,
+                                _ => nsh_core::t!("cloud.list.about"),
+                            },
+                            || false,
+                            move || on_fluxmail.get(),
+                        )
+                        .on_press(move || nav.select_settings_section(SettingsSection::Cloud)),
+                    )
+            }))
+    });
+    let details = view().flex_1().min_h(px(0.0)).child(
+        when(
+            move || on_fluxmail.get(),
+            || {
+                scroll()
+                    .flex_1()
+                    .keyboard_taps(KeyboardTaps::Handled)
+                    .child(ui::column().p_5().child(cloud_settings_surface()))
+            },
+        )
+        .otherwise(move || account_details(store, selected, signatures)),
+    );
+    ui::accounts::inspector(
+        list,
+        ui::header_button(Icon::Plus, "accounts.add", || false)
+            .on_press(move || nav.open_add_account(AddStep::Choose)),
+        details,
     )
-    .keys(move || accounts.with(|items| items.iter().map(|a| a.id.get()).collect::<Vec<_>>()))
-    .estimated_item_size(ui::sidebar_row_height())
-    .flex_1();
-    let details = view()
+}
+
+/// The selected mail account's information and its signatures.
+fn account_details(
+    store: Store,
+    selected: Memo<Option<AccountId>>,
+    signatures: Signal<bool>,
+) -> impl IntoElement {
+    view()
         .flex_1()
         .min_h(px(0.0))
         .child(when(
@@ -242,13 +296,7 @@ fn desktop_accounts(store: Store, nav: Nav) -> impl IntoElement {
                     .otherwise(move || account_info(store, account)),
                 )
             },
-        ));
-    ui::accounts::inspector(
-        sidebar,
-        ui::icon_label_button(Variant::Ghost, Icon::Plus, tr("accounts.add"))
-            .on_press(move || nav.open_add_account(AddStep::Choose)),
-        details,
-    )
+        ))
 }
 
 /// The color the person marked the account with, beside its name.
@@ -294,7 +342,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
         })
     };
     scroll().flex_1().child(
-        view()
+        ui::column()
             .px_5()
             .pb_5()
             .child(ui::accounts::identity(
@@ -311,58 +359,65 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                 .accessibility_label(move || profile_label(account))
                 .on_press(move || tool.set(Some(Tool::Profile))),
             ))
-            .child(ui::accounts::property(
-                "accounts.service",
-                ui::caption(service),
-            ))
-            .child(ui::accounts::property(
-                "accounts.status",
-                view()
-                    .w_full()
-                    .gap_1()
-                    .child(ui::accounts::status(
-                        move || account.with(|a| sync_status(store, a)),
-                        move || account.with(|a| sync_failed(store, a)),
+            .child(
+                ui::form()
+                    .row(ui::accounts::property(
+                        "accounts.service",
+                        ui::note(service),
                     ))
-                    .child(dynamic(move || {
-                        let failure = match store.account_sync(id).map(|s| s.state) {
-                            Some(SyncState::Failed(failure)) => failure,
-                            _ => return None,
-                        };
-                        let message = store.sync_message(id, &failure);
-                        Some(ui::note(move || message.text()))
-                    }))
-                    .child(recovery(store, id, move || servers.set(true)))
-                    .child(sign_in_again(store, id))
-                    .child(
-                        ui::sized_icon_label_button(
-                            Variant::Ghost,
-                            ui::ButtonSize::Sm,
-                            Icon::Layers,
-                            tr("accounts.history.title"),
-                        )
-                        .on_press(move || history.set(true)),
-                    ),
-            ))
-            .child(ui::accounts::property(
-                "accounts.interval",
-                sync_interval_picker(store, account),
-            ))
-            .child(ui::accounts::property(
-                "accounts.receipts.title",
-                receipt_picker(store, account),
-            ))
-            .child(domains::setting(store, account, true))
-            .child(ui::accounts::property(
-                "accounts.card_dav.title",
-                card_dav::property_value(store, account, move || card_dav.set(true)),
-            ))
+                    .row(
+                        view()
+                            .gap_1()
+                            .child(ui::accounts::property(
+                                "accounts.status",
+                                ui::accounts::status(
+                                    move || account.with(|a| sync_status(store, a)),
+                                    move || account.with(|a| sync_failed(store, a)),
+                                ),
+                            ))
+                            .child(dynamic(move || {
+                                let failure = match store.account_sync(id).map(|s| s.state) {
+                                    Some(SyncState::Failed(failure)) => failure,
+                                    _ => return None,
+                                };
+                                let message = store.sync_message(id, &failure);
+                                Some(ui::note(move || message.text()))
+                            }))
+                            .child(recovery(store, id, move || servers.set(true)))
+                            .child(sign_in_again(store, id))
+                            .child(
+                                ui::sized_icon_label_button(
+                                    Variant::Ghost,
+                                    ui::ButtonSize::Sm,
+                                    Icon::Layers,
+                                    tr("accounts.history.title"),
+                                )
+                                .on_press(move || history.set(true)),
+                            ),
+                    )
+                    .row(
+                        ui::setting(tr("accounts.interval"))
+                            .field(sync_interval_picker(store, account)),
+                    )
+                    .row(
+                        ui::setting(tr("accounts.receipts.title"))
+                            .field(receipt_picker(store, account)),
+                    )
+                    .row_when(
+                        move || account.with(|a| a.settings.is_some()),
+                        move || domains::setting(store, account, true),
+                    )
+                    .row(ui::accounts::property(
+                        "accounts.card_dav.title",
+                        card_dav::property_value(store, account, move || card_dav.set(true)),
+                    )),
+            )
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .flex_wrap()
-                    .justify_between()
+                    .when(!is_desktop(), |row| row.justify_between())
                     .gap_2()
                     .pt_4()
                     .child(when(
@@ -380,16 +435,13 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                     ))
                     .child(when(
                         move || account.with(has_tools),
-                        move || {
-                            ui::icon_label_button(
-                                Variant::Ghost,
-                                Icon::More,
-                                tr("accounts.tools.title"),
-                            )
-                            .on_press(move || tool.set(Some(Tool::List)))
-                        },
+                        move || tools_menu(store, account, tool),
                     ))
-                    .child(remove_button(store, account)),
+                    .child(
+                        view()
+                            .when(is_desktop(), |end| end.flex_grow(1.0).items_end())
+                            .child(remove_button(store, account)),
+                    ),
             )
             .child(tool_host(store, account, tool))
             .child(when(history, move || {

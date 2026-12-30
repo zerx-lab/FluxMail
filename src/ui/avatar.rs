@@ -42,32 +42,58 @@ pub(super) fn lit_tile<S: Styled>(tile: S) -> S {
         .gradient_to(AdaptiveColor::TRANSPARENT)
 }
 
-/// A message row's avatar with an optional unread dot overlaid at its top-left corner.
+/// A message row's avatar with an optional unread dot overlaid at its top-left
+/// corner. While `hidden`, only the dot's own narrow column is left, the dot
+/// beside the row's first line.
 pub(crate) fn list_avatar(
     name: impl Fn() -> SharedString + 'static,
     picture: impl Fn() -> Option<ImageSrc> + 'static,
     unread: impl Fn() -> bool + Copy + 'static,
+    hidden: impl Fn() -> bool + Copy + 'static,
 ) -> impl IntoElement {
     let reduced = reduce_motion();
+    let first_line = if is_desktop() { px(20.0) } else { px(24.0) };
+    let beside = px((first_line.0 - UNREAD_DOT.0) / 2.0);
+    let name = Rc::new(name);
+    let picture = Rc::new(picture);
     let dot = settle(
         view()
             .absolute()
-            .top(px(-2.0))
-            .left(px(-2.0))
+            .top(move || if hidden() { beside } else { px(-2.0) })
+            .left(move || if hidden() { px(0.0) } else { px(-2.0) })
             .size(UNREAD_DOT)
             .rounded_full()
             .bg(move || theme().primary)
             .border(px(1.5))
-            .border_color(move || theme().card)
+            .border_color(move || {
+                if hidden() {
+                    theme().primary
+                } else {
+                    theme().card
+                }
+            })
             .opacity(move || if unread() { 1.0_f32 } else { 0.0 })
             .scale(move || if unread() { 1.0_f32 } else { 0.4 }),
         reduced,
     );
     view()
         .relative()
-        .size(list_avatar_size())
+        .w(move || {
+            if hidden() {
+                UNREAD_DOT
+            } else {
+                list_avatar_size()
+            }
+        })
+        .h(list_avatar_size())
         .flex_shrink(0.0)
-        .child(sized(name, picture, list_avatar_size()))
+        .child(when(
+            move || !hidden(),
+            move || {
+                let (name, picture) = (Rc::clone(&name), Rc::clone(&picture));
+                sized(move || name(), move || picture(), list_avatar_size())
+            },
+        ))
         .child(dot)
 }
 

@@ -18,5 +18,5 @@ verified: 2026-12-22
 
 ## 证据
 - NSH 0.9.0 `element/host.rs` 的 `close_on_escape`、`nsh-testing` 的 `Headless::go_back`；文件夹颜色页按 Escape 原先整个对话框消失，改为返回列表后可按 Enter 重开菜单。
-- `nsh-core-0.9.0/src/core/overlay.rs`:`ESCAPE_BINDING`、`overlay_key_binding`("Escape's binding, while an overlay listens to `onCancel`")。
+- `nsh-core-0.11.0/src/core/overlay.rs`:`ESCAPE_BINDING`、`escape_binding`("The binding id of Escape while an overlay listens to `onCancel`")。
 - 2026-12-10 实机探针:带通知时 `mod+k` → Escape,命令面板的 `on_cancel` 未触发;去掉通知层的 `.on_cancel(dismiss)` 后一次 Escape 即关闭,有查询时仍是先清空再关闭。

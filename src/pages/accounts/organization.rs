@@ -105,15 +105,15 @@ fn destinations(
     let or_missing = |value: Option<String>| {
         value.unwrap_or_else(|| nsh_core::t!("accounts.organization.not_filled"))
     };
-    view()
-        .child(ui::accounts::property(
-            "accounts.organization.signs_in_at",
-            ui::caption(move || or_missing(organization.host())),
-        ))
-        .child(ui::accounts::property(
-            "accounts.organization.mail_servers",
-            ui::caption(move || or_missing(mail_servers())),
-        ))
+    ui::form()
+        .row(
+            ui::setting(tr("accounts.organization.signs_in_at"))
+                .control(ui::note(move || or_missing(organization.host()))),
+        )
+        .row(
+            ui::setting(tr("accounts.organization.mail_servers"))
+                .control(ui::note(move || or_missing(mail_servers()))),
+        )
 }
 
 /// The fields that take the password's place, and the servers the account

@@ -11,7 +11,8 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, Error, OtherError, SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, Error, OtherError,
+    SignatureScheme,
 };
 
 use crate::revocation::{Refusal, Revocation};
@@ -54,6 +55,31 @@ impl std::error::Error for UntrustedCertificate {}
 /// what it is.
 pub fn untrusted(error: &io::Error) -> Option<&UntrustedCertificate> {
     untrusted_in(error.get_ref()?.downcast_ref::<Error>()?)
+}
+
+/// What to say when the handshake inside `error` failed because the server
+/// and FluxMail have no TLS version or cipher suite in common: unlike an
+/// outage, waiting does not mend it. `None` for any other failure.
+pub fn incompatible(error: &io::Error) -> Option<String> {
+    let error = error.get_ref()?.downcast_ref::<Error>()?;
+    // What the handshake found itself, and what a server says when it finds
+    // nothing it can use in the client's offer.
+    let none_in_common = matches!(
+        error,
+        Error::PeerIncompatible(_)
+            | Error::AlertReceived(
+                AlertDescription::HandshakeFailure
+                    | AlertDescription::ProtocolVersion
+                    | AlertDescription::InsufficientSecurity
+            )
+    );
+    none_in_common.then(|| {
+        format!(
+            "the server and FluxMail share no TLS version or cipher suite, most likely because \
+             the server's TLS is too old (FluxMail needs TLS 1.2 or 1.3 with ECDHE and AES-GCM \
+             or ChaCha20): {error}"
+        )
+    })
 }
 
 /// The refusal inside a TLS error.

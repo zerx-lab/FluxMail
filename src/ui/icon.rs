@@ -28,6 +28,10 @@ pub enum Icon {
     More,
     Search,
     Close,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
     Sun,
     Moon,
     Check,
@@ -48,6 +52,7 @@ pub enum Icon {
     Outbox,
     ChevronDown,
     ChevronRight,
+    ChevronsUpDown,
     ArrowRight,
     ArrowUp,
     Download,
@@ -120,6 +125,8 @@ pub enum Icon {
     Repeat,
     MapPin,
     SlidersHorizontal,
+    /// A letter i in a circle: what the app is.
+    Info,
     /// A globe: the network settings.
     Globe,
     /// Stacked disks: the mail data on this device.
@@ -138,6 +145,10 @@ pub enum Icon {
     Lock,
     /// Three lines: opens the drawer of mailboxes on a phone.
     Menu,
+    /// Four tiles: the inbox's views, and the categories group.
+    LayoutGrid,
+    /// A listed layout: the list beside its rows.
+    LayoutList,
 }
 
 /// How large an icon draws.
@@ -180,6 +191,9 @@ fn paths(icon: Icon) -> &'static str {
             r#"<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/>"#
         }
         Icon::Ban => r#"<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>"#,
+        Icon::Info => {
+            r#"<circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>"#
+        }
         Icon::Globe => {
             r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#
         }
@@ -238,6 +252,12 @@ fn paths(icon: Icon) -> &'static str {
         }
         Icon::Search => r#"<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>"#,
         Icon::Close => r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#,
+        Icon::WindowMinimize => r#"<path d="M4 12h16"/>"#,
+        Icon::WindowMaximize => r#"<rect x="4.5" y="4.5" width="15" height="15" rx="0.5"/>"#,
+        Icon::WindowRestore => {
+            r#"<rect x="4" y="8" width="12" height="12" rx="0.5"/><path d="M8 4h12v12"/>"#
+        }
+        Icon::WindowClose => r#"<path d="M4.5 4.5 19.5 19.5"/><path d="M19.5 4.5 4.5 19.5"/>"#,
         Icon::Sun => {
             r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>"#
         }
@@ -281,6 +301,7 @@ fn paths(icon: Icon) -> &'static str {
         }
         Icon::ChevronDown => r#"<path d="m6 9 6 6 6-6"/>"#,
         Icon::ChevronRight => r#"<path d="m9 18 6-6-6-6"/>"#,
+        Icon::ChevronsUpDown => r#"<path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/>"#,
         Icon::ArrowRight => r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#,
         Icon::ArrowUp => r#"<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>"#,
         Icon::Download => {
@@ -435,6 +456,12 @@ fn paths(icon: Icon) -> &'static str {
         Icon::Pencil => {
             r#"<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>"#
         }
+        Icon::LayoutGrid => {
+            r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/>"#
+        }
+        Icon::LayoutList => {
+            r#"<rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/><path d="M14 4h7"/><path d="M14 9h7"/><path d="M14 15h7"/><path d="M14 20h7"/>"#
+        }
     }
 }
 
@@ -451,6 +478,14 @@ fn markup(icon: Icon) -> String {
 pub(crate) fn icon(icon: Icon, size: IconSize) -> Svg {
     svg(ImageSrc::svg_markup(&markup(icon)))
         .size(size.points())
+        .flex_shrink(0.0)
+        .accessibility_elements_hidden(true)
+}
+
+/// A caption button's glyph, drawn at 12pt for the custom Windows title bar.
+pub(crate) fn caption_icon(icon: Icon) -> Svg {
+    svg(ImageSrc::svg_markup(&markup(icon)))
+        .size(px(12.0))
         .flex_shrink(0.0)
         .accessibility_elements_hidden(true)
 }

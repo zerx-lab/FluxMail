@@ -52,7 +52,7 @@ export function MailDemo() {
   const { demo } = useCopy();
   const { accounts, mails } = demo;
   const [mode, setMode] = useState<"light" | "dark">();
-  const [sidebar, setSidebar] = useState(true);
+  const [sidebar, setSidebar] = useState(false);
   const [account, setAccount] = useState<string>();
   const [place, setPlace] = useState<PlaceId>("inbox");
   const [filter, setFilter] = useState<Filter>("all");

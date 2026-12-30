@@ -22,6 +22,7 @@ use fluxmail_proto::{
     SearchCriteria, SearchScope, ServerSettings,
 };
 
+use super::export::{folder_names, is_unreadable};
 use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
 use super::{MAX_IMPORT_MESSAGE, Tally, import_target, mbox};
 use crate::driver::Placement;
@@ -135,7 +136,7 @@ impl Engine {
         // folder after writing the first could count a move twice or omit
         // it entirely without reporting a skipped message. The lock is
         // released before any file or network access.
-        let folders: Vec<(StoredMailbox, ArchiveMessages)> = {
+        let (folders, selections): (Vec<StoredMailbox>, Vec<ArchiveMessages>) = {
             let storage = self.shared.lock()?;
             storage
                 .account(account)?
@@ -155,43 +156,27 @@ impl Engine {
                 })
                 .collect::<Result<_, Error>>()?
         };
+        let names = folder_names(format, &folders);
         let files = &*self.shared.files;
         files.create_dir_all(path)?;
         let mut report = ExportReport::default();
-        match format {
-            ArchiveFormat::Mbox => {
-                for (stored, messages) in &folders {
-                    let file = files.join(path, &maildir::mbox_file(&stored.mailbox.path));
+        if format == ArchiveFormat::Maildir {
+            // The root is a Maildir even when the account has no inbox.
+            for part in [CUR, NEW, TMP] {
+                files.create_dir_all(&files.join(path, part))?;
+            }
+        }
+        for (name, messages) in names.into_iter().zip(&selections) {
+            match format {
+                ArchiveFormat::Mbox => {
+                    let file = files.join(path, &format!("{name}.mbox"));
                     self.export_mbox(messages, &file, &mut report)?;
                 }
-            }
-            ArchiveFormat::Maildir => {
-                let inbox = folders
-                    .iter()
-                    .map(|(stored, _)| stored)
-                    .find(|stored| stored.mailbox.role == MailboxRole::Inbox);
-                // The root is a Maildir even when the account has no inbox.
-                for part in [CUR, NEW, TMP] {
-                    files.create_dir_all(&files.join(path, part))?;
+                ArchiveFormat::Maildir if name.is_empty() => {
+                    self.export_maildir(messages, path, false, &mut report)?;
                 }
-                let paths: HashSet<&[String]> = folders
-                    .iter()
-                    .map(|(stored, _)| stored.mailbox.path.as_slice())
-                    .collect();
-                for (stored, messages) in &folders {
-                    if inbox.is_some_and(|inbox| inbox.mailbox.id == stored.mailbox.id) {
-                        self.export_maildir(messages, path, false, &mut report)?;
-                        continue;
-                    }
-                    // A folder below the inbox is named without it, unless
-                    // that is the path of another folder: every folder has a
-                    // directory of its own.
-                    let relative = inbox
-                        .map(|inbox| inbox.mailbox.path.as_slice())
-                        .and_then(|prefix| stored.mailbox.path.strip_prefix(prefix))
-                        .filter(|rest| !rest.is_empty() && !paths.contains(rest))
-                        .unwrap_or(&stored.mailbox.path);
-                    let dir = files.join(path, &maildir::folder_dir(relative));
+                ArchiveFormat::Maildir => {
+                    let dir = files.join(path, &name);
                     self.export_maildir(messages, &dir, true, &mut report)?;
                     files.create(&files.join(&dir, FOLDER_MARKER))?.finish()?;
                 }
@@ -342,7 +327,11 @@ impl Engine {
         }
         let tmp = files.join(path, TMP);
         self.each_message(messages, report, |summary, raw| {
-            let (directory, name) = maildir::file_name(summary.date, summary.id, summary.flags);
+            let (directory, name) = maildir::file_name(
+                summary.date,
+                &format!("M{}", summary.id.get()),
+                summary.flags,
+            );
             let staged = files.join(&tmp, &name);
             let mut writer = files.create(&staged)?;
             writer.write_all(raw)?;
@@ -665,16 +654,6 @@ impl Engine {
             });
         }
         parent.ok_or_else(|| Error::InvalidTransfer("a folder has no name".to_owned()))
-    }
-}
-
-/// Whether `error`, which asking for one message gave, says nothing of the
-/// others: they can still be exported.
-fn is_unreadable(error: &Error) -> bool {
-    match error {
-        Error::MessageBusy(_) | Error::MessageMoved(_) => true,
-        Error::Remote(remote) => remote.is_refusal(),
-        _ => false,
     }
 }
 

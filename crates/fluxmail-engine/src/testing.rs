@@ -3,6 +3,7 @@
 //! so a test keeps a handle while the engine owns another.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -29,6 +30,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---------------------------------------------------------------- storage
 
+mod account_semantics;
 mod addressbook;
 mod directory;
 mod files;
@@ -44,7 +46,7 @@ pub(crate) use memory::MemoryStorage;
 pub(crate) use pgp::ScriptedPgp;
 use unused::UnusedService;
 
-/// The storage [`mark_semantics`] tests.
+/// The storage [`account_semantics`] and [`mark_semantics`] test.
 fn empty_storage() -> impl Storage {
     MemoryStorage::default()
 }
@@ -162,7 +164,7 @@ pub(crate) struct FakeNetwork(Arc<Mutex<NetworkData>>);
 struct NetworkData {
     applied: Vec<NetworkConfig>,
     presented: HashMap<String, Vec<CertificateInfo>>,
-    inspected: Vec<(ServerProtocol, Endpoint)>,
+    inspected: Vec<(ServerProtocol, Endpoint, Option<AccountId>)>,
     entered: Vec<AccountId>,
 }
 
@@ -199,8 +201,9 @@ impl FakeNetwork {
         locked(&self.0).presented.insert(host.to_owned(), chain);
     }
 
-    /// The servers whose certificates were asked for.
-    pub(crate) fn inspected(&self) -> Vec<(ServerProtocol, Endpoint)> {
+    /// The servers whose certificates were asked for, each with the account
+    /// whose scope the asking thread was in.
+    pub(crate) fn inspected(&self) -> Vec<(ServerProtocol, Endpoint, Option<AccountId>)> {
         locked(&self.0).inspected.clone()
     }
 
@@ -235,7 +238,8 @@ impl Network for FakeNetwork {
         endpoint: &Endpoint,
     ) -> Result<Vec<CertificateInfo>, RemoteError> {
         let mut data = locked(&self.0);
-        data.inspected.push((protocol, endpoint.clone()));
+        let scope = SCOPES.with_borrow(|scopes| scopes.last().copied());
+        data.inspected.push((protocol, endpoint.clone(), scope));
         data.presented.get(&endpoint.host).cloned().ok_or_else(|| {
             RemoteError::new(RemoteErrorKind::Unreachable, "no server answers there")
         })
@@ -254,7 +258,26 @@ impl Network for FakeNetwork {
 
     fn enter(&self, account: AccountId) -> Box<dyn Any> {
         locked(&self.0).entered.push(account);
-        Box::new(())
+        SCOPES.with_borrow_mut(|scopes| scopes.push(account));
+        Box::new(Entered)
+    }
+}
+
+thread_local! {
+    /// The accounts whose scopes this thread holds, innermost last.
+    static SCOPES: RefCell<Vec<AccountId>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The account whose scope this thread holds innermost.
+fn held_scope() -> Option<AccountId> {
+    SCOPES.with_borrow(|scopes| scopes.last().copied())
+}
+
+struct Entered;
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        SCOPES.with_borrow_mut(|scopes| scopes.pop());
     }
 }
 
@@ -452,6 +475,8 @@ struct ServerData {
     /// Mailboxes whose next `UID FETCH from:*` answers empty even when newer
     /// messages exist.
     empty_fetch_from: Vec<String>,
+    /// `LSUB` is refused: listings do not tell what is subscribed.
+    lsub_refused: bool,
     /// The next command that adds a message or a mailbox, or renames one, is
     /// carried out, and the connection is lost before its answer arrives.
     lose_reply: bool,
@@ -475,6 +500,8 @@ struct ServerData {
     /// unreachable, new connections work.
     epoch: u64,
     connects: usize,
+    /// The account scope each connecting thread held, in order.
+    connect_scopes: Vec<Option<AccountId>>,
     /// The most connections the server takes; the next ones are refused
     /// like a server at its limit (`[LIMIT]`).
     connect_limit: Option<usize>,
@@ -509,6 +536,11 @@ struct FakeMailbox {
     /// The uids every `FETCH` of envelopes or flags leaves out, as when the
     /// client cannot read the server's answer for them.
     withheld: Vec<Uid>,
+    /// Messages the server leaves out of everything it says for a while (see
+    /// [`FakeServer::hide`]).
+    hidden: Vec<FakeMessage>,
+    /// The messages whose structure the server cannot describe.
+    unreadable: Vec<Uid>,
     role: Option<MailboxRole>,
     selectable: bool,
     subscribed: bool,
@@ -640,6 +672,8 @@ impl FakeMailbox {
             remote: remote.to_owned(),
             holds_once: false,
             withheld: Vec::new(),
+            hidden: Vec::new(),
+            unreadable: Vec::new(),
             role,
             selectable: true,
             subscribed: true,
@@ -792,6 +826,7 @@ impl FakeServer {
                 stale_selects: Vec::new(),
                 stale_statuses: Vec::new(),
                 empty_fetch_from: Vec::new(),
+                lsub_refused: false,
                 lose_reply: false,
                 room: None,
                 keep_messages: false,
@@ -802,6 +837,7 @@ impl FakeServer {
                 login_failure: None,
                 epoch: 0,
                 connects: 0,
+                connect_scopes: Vec::new(),
                 connect_limit: None,
                 interrupts: 0,
                 append_limit: None,
@@ -885,6 +921,12 @@ impl FakeServer {
     /// the others.
     pub(crate) fn refuse_store(&self, which: Option<fn(&FlagUpdate) -> Option<RemoteErrorKind>>) {
         self.update(|data| data.refuse_store = which);
+    }
+
+    /// The server refuses `LSUB` from here on, and still takes `SUBSCRIBE`
+    /// and `UNSUBSCRIBE`.
+    pub(crate) fn refuse_lsub(&self) {
+        self.update(|data| data.lsub_refused = true);
     }
 
     /// The server answers LIST with each mailbox's status (LIST-STATUS).
@@ -1045,6 +1087,34 @@ impl FakeServer {
     /// [`withhold`](Self::withhold) named included.
     pub(crate) fn answer_for_all(&self, remote: &str) {
         self.with_mailbox(remote, |mailbox, _| mailbox.withheld.clear());
+    }
+
+    /// Leaves the messages out of the count, `SEARCH` and `FETCH`, as QQ Mail
+    /// does for a while, until [`show_hidden`](Self::show_hidden).
+    pub(crate) fn hide(&self, remote: &str, uids: &[Uid]) {
+        self.with_mailbox(remote, |mailbox, _| {
+            let (hidden, shown) = std::mem::take(&mut mailbox.messages)
+                .into_iter()
+                .partition::<Vec<_>, _>(|message| uids.contains(&message.uid));
+            mailbox.hidden.extend(hidden);
+            mailbox.messages = shown;
+            mailbox.activity += 1;
+        });
+    }
+
+    /// Lists the hidden messages again, under their old uids.
+    pub(crate) fn show_hidden(&self, remote: &str) {
+        self.with_mailbox(remote, |mailbox, _| {
+            mailbox.messages.append(&mut mailbox.hidden);
+            mailbox.messages.sort_by_key(|message| message.uid);
+            mailbox.activity += 1;
+        });
+    }
+
+    /// Answers no structure for the message, as for a `BODYSTRUCTURE` that
+    /// cannot be read.
+    pub(crate) fn garble_structure(&self, remote: &str, uid: Uid) {
+        self.with_mailbox(remote, |mailbox, _| mailbox.unreadable.push(uid));
     }
 
     /// `COPY` and `MOVE` take this many more messages, and refuse the rest
@@ -1299,6 +1369,10 @@ impl FakeServer {
         self.data().connects
     }
 
+    pub(crate) fn connect_scopes(&self) -> Vec<Option<AccountId>> {
+        self.data().connect_scopes.clone()
+    }
+
     /// The color the server keeps for a mailbox (METADATA).
     pub(crate) fn color_of(&self, remote: &str) -> Option<fluxmail_proto::MailboxColor> {
         self.data()
@@ -1482,8 +1556,10 @@ impl Connector for FakeConnector {
         if let Some(held) = held {
             held.recv().ok();
         }
+        let scope = held_scope();
         let epoch = self.0.update(|data| {
             data.connects += 1;
+            data.connect_scopes.push(scope);
             if data
                 .connect_limit
                 .is_some_and(|limit| data.connects > limit)
@@ -2031,7 +2107,7 @@ impl MailSession for FakeSession {
                     delimiter: Some('/'),
                     role: mailbox.role,
                     selectable: mailbox.selectable,
-                    subscribed: mailbox.subscribed,
+                    subscribed: (!data.lsub_refused).then_some(mailbox.subscribed),
                     shared: mailbox.shared,
                     rights: mailbox.rights,
                     color: features.metadata.then(|| mailbox.color.clone()).flatten(),
@@ -2387,7 +2463,7 @@ impl MailSession for FakeSession {
             Ok(mailbox
                 .messages
                 .iter()
-                .find(|message| message.uid == uid)
+                .find(|message| message.uid == uid && !mailbox.unreadable.contains(&uid))
                 .map(|message| message.structure.clone()))
         })
     }
@@ -3215,6 +3291,8 @@ struct MailAuthData {
     receiving: Vec<Vec<String>>,
     arrivals: Vec<Option<i64>>,
     logo_lookups: usize,
+    /// The account scope held at each call that goes to the network.
+    scopes: Vec<Option<AccountId>>,
     /// TXT records by name.
     dns: std::collections::HashMap<String, String>,
     keys: u32,
@@ -3236,6 +3314,7 @@ impl FakeMailAuth {
             receiving: Vec::new(),
             arrivals: Vec::new(),
             logo_lookups: 0,
+            scopes: Vec::new(),
             dns: std::collections::HashMap::new(),
             keys: 0,
             signed: Vec::new(),
@@ -3308,6 +3387,12 @@ impl FakeMailAuth {
         locked(&self.0).logo_lookups
     }
 
+    /// The account whose scope each `authenticate`, `sender_logo` and
+    /// `dkim_publication` call since the last take ran in.
+    pub(crate) fn take_scopes(&self) -> Vec<Option<AccountId>> {
+        std::mem::take(&mut locked(&self.0).scopes)
+    }
+
     /// Publishes `record` at `name`.
     pub(crate) fn publish(&self, name: &str, record: &str) {
         locked(&self.0)
@@ -3337,6 +3422,7 @@ impl crate::MailAuth for FakeMailAuth {
         arrived_at: Option<i64>,
     ) -> fluxmail_proto::MessageAuthentication {
         let mut data = locked(&self.0);
+        data.scopes.push(held_scope());
         data.receiving.push(receiving.to_vec());
         data.arrivals.push(arrived_at);
         data.authentication.clone()
@@ -3348,6 +3434,7 @@ impl crate::MailAuth for FakeMailAuth {
         _: &fluxmail_proto::MessageAuthentication,
     ) -> Result<Option<fluxmail_proto::SenderLogo>, RemoteError> {
         let mut data = locked(&self.0);
+        data.scopes.push(held_scope());
         data.logo_lookups += 1;
         if data.logo_error {
             return Err(RemoteError::new(
@@ -3407,7 +3494,9 @@ impl crate::MailAuth for FakeMailAuth {
         name: &str,
         record: &str,
     ) -> Result<fluxmail_proto::DkimPublication, RemoteError> {
-        Ok(match locked(&self.0).dns.get(name) {
+        let mut data = locked(&self.0);
+        data.scopes.push(held_scope());
+        Ok(match data.dns.get(name) {
             None => fluxmail_proto::DkimPublication::Missing,
             Some(found) if found == record => fluxmail_proto::DkimPublication::Published,
             Some(_) => fluxmail_proto::DkimPublication::Different,
@@ -3946,7 +4035,11 @@ mod fake_server_tests {
             .collect();
         assert_eq!(
             subscribed,
-            [("INBOX", true), ("Projects", false), ("Projects/Old", true)]
+            [
+                ("INBOX", Some(true)),
+                ("Projects", Some(false)),
+                ("Projects/Old", Some(true))
+            ]
         );
         assert_eq!(listing[2].path, ["Projects", "Old"]);
         assert_eq!(listing[2].delimiter, Some('/'));

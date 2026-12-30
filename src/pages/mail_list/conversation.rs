@@ -4,7 +4,6 @@ use fluxmail_proto::{
     AccountId, Correspondence, CorrespondenceCursor, CorrespondenceDirection, Event, MessageId,
     MessageSummary, SearchCursor, ServerSettings, ThreadId,
 };
-use nsh_base::ButtonElement;
 use nsh_core::{element::list, prelude::*};
 
 use super::{MailWorkspace, message_row_data, message_subject};
@@ -367,11 +366,11 @@ fn history_row(
     index: impl Fn() -> usize + Copy + 'static,
     separated: impl Fn() -> bool + Copy + 'static,
     select: impl Fn(&MessageSummary) + Copy + 'static,
-) -> ButtonElement {
+) -> View {
     let data = history_data(store, rows, index);
     ui::message_row(data, || false, separated, None)
         .min_h(ui::MessageRowData::envelope_height())
-        .accessibility_label(move || data.with(|value| Some(value.subject.clone())))
+        .label(move || data.with(|value| value.subject.clone()))
         .on_press(move || open_at(rows, index(), select))
 }
 

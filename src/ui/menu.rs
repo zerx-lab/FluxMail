@@ -2,13 +2,13 @@
 //! holds. Every menu shares one popup surface and one motion: it grows out
 //! of the side its trigger is on, and leaves the same way.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use nsh_base::{
-    ContextMenuElement, MenuElement, MenuItemElement, MenuSeparatorElement, PopoverElement,
-    SubmenuElement, context_menu as base_context_menu, menu as base_menu,
-    menu_item as base_menu_item, menu_separator as base_menu_separator, popover as base_popover,
-    submenu as base_submenu, theme,
+    ContextMenuElement, MenuElement, MenuEvent, MenuItemElement, MenuSeparatorElement,
+    OpenChangeReason, PopoverElement, SubmenuElement, context_menu as base_context_menu,
+    menu as base_menu, menu_item as base_menu_item, menu_separator as base_menu_separator,
+    popover as base_popover, submenu as base_submenu, theme,
 };
 use nsh_core::{
     element::{IntoChild, Style, StyleRefinement},
@@ -88,10 +88,104 @@ pub(crate) fn trailing_menu(trigger: impl IntoElement) -> MenuElement {
     anchored(trigger, false, Align::End)
 }
 
-/// A menu opening above `trigger` with its trailing edge on the trigger's:
-/// the menu of a trigger floating in a pane's bottom trailing corner.
-pub(crate) fn corner_menu(trigger: impl IntoElement) -> MenuElement {
-    anchored(trigger, true, Align::End)
+/// How long the pointer rests on a [`hover_menu`]'s trigger before it opens:
+/// passing over it opens nothing.
+const HOVER_OPEN_DELAY: Duration = Duration::from_millis(120);
+
+/// How long a [`hover_menu`] waits for the pointer to come back, or to cross
+/// the gap between the trigger and the rows.
+const HOVER_CLOSE_DELAY: Duration = Duration::from_millis(250);
+
+/// What keeps a [`hover_menu`] open.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    trigger: bool,
+    rows: bool,
+    /// Opened or pressed on purpose: the pointer leaving does not close it.
+    pinned: bool,
+}
+
+/// A [`trailing_menu`] that also opens while the pointer rests on `trigger`
+/// and closes once it left both the trigger and the rows. A press or the
+/// keyboard opens it as any menu, and a press while it is open by hover
+/// keeps it open. Without a mouse only a press opens it. `rows` are made
+/// afresh on each opening.
+pub(crate) fn hover_menu(
+    trigger: View,
+    rows: impl Fn() -> Vec<AnyElement> + 'static,
+) -> MenuElement {
+    let open = signal(false);
+    let held = stored(Held::default());
+    let pending = stored(None::<Spawned<()>>);
+    let stop = move || {
+        if let Some(task) = pending.replace(None) {
+            task.cancel();
+        }
+    };
+    let entered = move || {
+        stop();
+        if !open.get_untracked() {
+            pending.replace(Some(set_timeout(HOVER_OPEN_DELAY, move || {
+                pending.replace(None);
+                held.with(|held| held.pinned = false);
+                open.set(true);
+            })));
+        }
+    };
+    let left = move || {
+        stop();
+        let holds = held.with(|held| held.trigger || held.rows || held.pinned);
+        if open.get_untracked() && !holds {
+            pending.replace(Some(set_timeout(HOVER_CLOSE_DELAY, move || {
+                pending.replace(None);
+                open.set(false);
+            })));
+        }
+    };
+    let trigger = trigger.when(is_desktop(), |trigger| {
+        trigger
+            .on_mouse_enter(move |_: &MouseEvent| {
+                held.with(|held| held.trigger = true);
+                entered();
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                held.with(|held| held.trigger = false);
+                left();
+            })
+    });
+    trailing_menu(trigger)
+        .open(move || Some(open.get()))
+        .on_open_change(move |event: &MenuEvent| {
+            let MenuEvent::OpenChange(next, reason) = event else {
+                return;
+            };
+            stop();
+            let pressed = *reason == OpenChangeReason::TriggerPress;
+            let was_pinned = held.with(|held| std::mem::replace(&mut held.pinned, pressed));
+            // Pressing what the hover just opened must not close it.
+            if !*next && pressed && !was_pinned {
+                return;
+            }
+            open.set(*next);
+        })
+        .child(dynamic(move || {
+            // Rows that go with the pointer on them hear no leave.
+            cleanup(move || held.with(|held| held.rows = false));
+            Some(
+                view()
+                    .gap(HAIRLINE)
+                    .on_mouse_enter(move |_: &MouseEvent| {
+                        held.with(|held| held.rows = true);
+                        stop();
+                    })
+                    .on_mouse_leave(move |_: &MouseEvent| {
+                        held.with(|held| held.rows = false);
+                        left();
+                    })
+                    .children(rows())
+                    .into_element(),
+            )
+        }))
 }
 
 fn anchored(trigger: impl IntoElement, opens_up: bool, align: Align) -> MenuElement {
@@ -163,17 +257,59 @@ pub(crate) fn popover(
         .child(content)
 }
 
-/// How far a field trigger's hover wash reaches past its text on each side.
-const FIELD_TRIGGER_INSET: Points = px(8.0);
-
-/// Full-width clickable dropdown trigger for form fields such as the compose
-/// sender. Its text starts where the fields around it start: the wash it
-/// takes under the pointer reaches [`FIELD_TRIGGER_INSET`] past it. While
-/// `interactive` (tracked) does not hold it is dimmed and opens nothing.
+/// A select: the field-shaped button that shows what is chosen and opens the
+/// choices, full width in its column. It has a field's frame at rest, and the
+/// double chevron tells it from one that is typed in. While `interactive`
+/// (tracked) does not hold it is dimmed and opens nothing.
 pub(crate) fn dropdown_field_trigger(
     label: impl Fn() -> SharedString + 'static,
     name: impl Fn() -> String + 'static,
     interactive: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    field_trigger(label, name, interactive, Icon::ChevronsUpDown)
+        .px_3()
+        .rounded(move || theme().radius)
+        .bg(move || theme().card)
+        .border(HAIRLINE)
+        .border_color(move || theme().input)
+        .shadow_xs()
+        .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().border_color(move || theme().ring),
+        ))
+}
+
+/// How far a field trigger's hover wash reaches past its text on each side.
+const FIELD_TRIGGER_INSET: Points = px(8.0);
+
+/// A [`dropdown_field_trigger`] without a frame, for a message's header,
+/// whose fields have none. Its text starts where the fields around it start:
+/// the wash it takes under the pointer reaches [`FIELD_TRIGGER_INSET`] past
+/// it.
+pub(crate) fn header_field_trigger(
+    label: impl Fn() -> SharedString + 'static,
+    name: impl Fn() -> String + 'static,
+    interactive: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    field_trigger(label, name, interactive, Icon::ChevronDown)
+        .px(FIELD_TRIGGER_INSET)
+        .mx(px(-FIELD_TRIGGER_INSET.0))
+        .rounded(small_radius)
+        .bg(move || theme().background.opacity(0.0))
+        .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().secondary),
+        ))
+}
+
+/// What the field triggers share: the value, the glyph and the states.
+fn field_trigger(
+    label: impl Fn() -> SharedString + 'static,
+    name: impl Fn() -> String + 'static,
+    interactive: impl Fn() -> bool + Copy + 'static,
+    glyph: Icon,
 ) -> View {
     view()
         .role(AccessibilityRole::Button)
@@ -184,18 +320,9 @@ pub(crate) fn dropdown_field_trigger(
         .justify_between()
         .gap_2()
         .min_h(control_height())
-        .px(FIELD_TRIGGER_INSET)
-        .mx(px(-FIELD_TRIGGER_INSET.0))
-        .rounded(small_radius)
-        .bg(move || theme().background.opacity(0.0))
         .text_color(move || theme().foreground)
         .disabled(move || !interactive())
         .disabled_style(|s| s.opacity(DISABLED_OPACITY))
-        .hover(|s| s.bg(move || theme().secondary.opacity(0.7)))
-        .active(|s| s.bg(move || theme().secondary))
-        .expanded_style(Style::from(
-            StyleRefinement::default().bg(move || theme().secondary),
-        ))
         .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
         .transition_colors()
         .duration(INSTANT_MS)
@@ -207,7 +334,7 @@ pub(crate) fn dropdown_field_trigger(
                 .text_sm()
                 .text_color(move || theme().foreground),
         )
-        .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
+        .child(icon(glyph, IconSize::Sm).text_color(move || theme().muted_foreground))
 }
 
 /// What opens a menu: a quiet square of `size` showing `glyph`, named
@@ -307,6 +434,46 @@ pub(crate) fn menu_button(
                 .font_weight(FontWeight::MEDIUM),
         )
         .child(icon(Icon::ChevronDown, IconSize::Sm))
+}
+
+/// A toolbar's trigger for a menu that narrows what is shown: a tracked
+/// `label` and a trailing chevron at the control height, named `name`
+/// for screen readers. Nothing frames it at rest; it is washed under the
+/// pointer and while its menu is open. Forms take [`menu_button`].
+pub(crate) fn toolbar_menu_button(
+    label: impl Fn() -> String + 'static,
+    name: impl Fn() -> String + 'static,
+) -> View {
+    view()
+        .role(AccessibilityRole::Button)
+        .label(move || SharedString::from(name()))
+        .focusable(true)
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
+        .min_h(control_height())
+        .px_2()
+        .rounded(small_radius)
+        .text_color(move || theme().secondary_foreground)
+        .hover(|s| s.bg(move || theme().accent))
+        .active(|s| s.bg(move || theme().secondary))
+        .expanded_style(Style::from(
+            StyleRefinement::default().bg(move || theme().accent),
+        ))
+        .focus_visible(|s| s.ring(RING_WIDTH).ring_color(move || theme().ring))
+        .transition_colors()
+        .duration(INSTANT_MS)
+        .child(
+            text(label)
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .child(icon(Icon::ChevronDown, IconSize::Sm).text_color(move || theme().muted_foreground))
 }
 
 /// The frame every row shares: the row height, the popup's inner corners,

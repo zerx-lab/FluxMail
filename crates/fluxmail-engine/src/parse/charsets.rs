@@ -103,20 +103,21 @@ pub(super) fn undeclared(bytes: &[u8], declared: Declared<'_>) -> Option<String>
 
 /// A header block in UTF-8; `None` when it is to be read as it is. Only the
 /// lines that are not UTF-8 change: they need not come from the same program
-/// as the others.
-pub(super) fn utf8_headers(block: &[u8], declared: Declared<'_>) -> Option<String> {
+/// as the others. Their charset is told from those in `sample`, the block
+/// itself or some of its lines.
+pub(super) fn utf8_headers(block: &[u8], sample: &[u8], declared: Declared<'_>) -> Option<String> {
     if std::str::from_utf8(block).is_ok() {
         return None;
     }
-    let lines = || block.split_inclusive(|byte| *byte == b'\n');
-    let foreign: Vec<u8> = lines()
+    let foreign: Vec<u8> = sample
+        .split_inclusive(|byte| *byte == b'\n')
         .filter(|line| std::str::from_utf8(line).is_err())
         .flatten()
         .copied()
         .collect();
     let charset = guess(&foreign, declared)?;
     let mut out = String::with_capacity(block.len());
-    for line in lines() {
+    for line in block.split_inclusive(|byte| *byte == b'\n') {
         match std::str::from_utf8(line) {
             Ok(line) => out.push_str(line),
             Err(_) => out.push_str(&charset.decode_checked(line).0),
@@ -602,7 +603,7 @@ mod tests {
         block.extend_from_slice(b"\xC4\xE3\xBA\xC3\r\n");
         let gbk = || vec![legacy("gbk").unwrap()];
         assert_eq!(
-            utf8_headers(&block, &gbk).as_deref(),
+            utf8_headers(&block, &block, &gbk).as_deref(),
             Some("X-A: é\r\nSubject: 你好\r\n")
         );
     }

@@ -341,7 +341,12 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
             close,
             view()
                 .when(placement == ModalPlacement::Fill, |body| body.flex_1())
-                .child(ui::dialog_header(title, close))
+                // A form's footer has Cancel; the list's has no such button.
+                .child(ui::dialog_title_when(
+                    title,
+                    move || self.panel.get() != Panel::Browse,
+                    close,
+                ))
                 .child(dynamic(move || {
                     let panel = self.panel.get();
                     untracked(move || match panel {

@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::slice;
 
-use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId};
+use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId, SearchCriteria};
 
 use super::{
     Emptying, Placement, Protected, Round, Step, announce_mailboxes, announce_removals,
@@ -16,8 +16,9 @@ use crate::engine::moves::{announce_handoffs, release_sources};
 use crate::ops::{self, CopyPhase, Op, Origin, Started};
 use crate::shared::Locked;
 use crate::{
-    DirtyMessage, Error, FlagEdits, MailboxUpdate, NewMessage, QueuedOp, Relocation, RemoteEdit,
-    RemoteError, RemoteErrorKind, RemoteItem, Storage, StoredMailbox, ThreadLinks, parse,
+    DirtyMessage, Error, FlagEdits, MailboxUpdate, NewMessage, OpId, QueuedOp, Relocation,
+    RemoteEdit, RemoteError, RemoteErrorKind, RemoteItem, Storage, StoredMailbox, ThreadLinks,
+    parse,
 };
 
 /// How many messages of an emptied folder are deleted between checkpoints:
@@ -27,6 +28,15 @@ pub(super) const EXPUNGE_BATCH: usize = 1_000;
 /// How often an operation may fail before its messages are no longer looked
 /// up one by one to take it back.
 pub(super) const LOOKUP_ATTEMPTS: u32 = 3;
+
+/// How many rounds wait for the same thing that the server may have made
+/// although it failed. One that never gets through must not keep new mail
+/// away for good.
+const HELD_ROUNDS: u32 = 3;
+
+/// After how many changes in a row that the server failed at the others are
+/// left for the next round.
+const FAILED_CHANGES: u32 = 3;
 
 impl Round<'_, '_, '_> {
     pub(super) fn replay(&mut self) -> Step {
@@ -94,18 +104,23 @@ impl Round<'_, '_, '_> {
                         || !matches!(&op, Op::Copy { items, .. } if !items.is_empty())
                     {
                         ops::finish(&mut self.ctx.lock()?, &entry)?;
+                        self.driver.holds.remove(&entry.id);
                     }
                     if let Some(error) = refused {
                         self.report(op.is_quiet(), error);
                     }
                 }
                 Ok(ControlFlow::Break(())) => return Ok(ControlFlow::Break(())),
-                Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Deferred => {
+                Err(Error::Remote(error)) if error.is_put_off() => {
                     {
                         let mut storage = self.ctx.lock()?;
                         ops::fail(&mut storage, &entry, &error.to_string())?;
                         put_off.add(&mut *storage, self.ctx.account, &op)?;
                     }
+                    // The server failed, possibly once it had done what was
+                    // asked. One that merely puts it off says nothing of an
+                    // earlier try.
+                    self.await_adoption(entry.id, &op);
                     self.put_off(error);
                 }
                 Err(error) => {
@@ -117,6 +132,41 @@ impl Round<'_, '_, '_> {
         self.stop_asking = false;
         self.marking = put_off.marking;
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Keeps the rest of the round from listing where what `op` makes would
+    /// appear: it may be on the server already, under an id nothing here has,
+    /// and a listing would store it a second time. The next replay adopts it
+    /// first. Other operations are about ids that are known. Only so many
+    /// rounds wait for the same folder or message ([`HELD_ROUNDS`]); what
+    /// else the operation failed at before does not count.
+    fn await_adoption(&mut self, id: OpId, op: &Op) {
+        let at = match op {
+            Op::CreateMailbox { .. } => None,
+            Op::Append { items, .. } => items.first().copied(),
+            _ => return,
+        };
+        let held = self.driver.holds.entry(id).or_insert((at, 0));
+        if held.0 != at {
+            *held = (at, 0);
+        }
+        if held.1 >= HELD_ROUNDS {
+            return;
+        }
+        if let Op::Append { mailbox, .. } = op {
+            self.unadopted.entry(*mailbox).or_default().push(id);
+        } else {
+            self.unadopted_folders.push(id);
+        }
+    }
+
+    /// Counts a listing that waited for what `ops` may have made.
+    pub(super) fn held(&mut self, ops: &[OpId]) {
+        for id in ops {
+            if let Some((_, rounds)) = self.driver.holds.get_mut(id) {
+                *rounds = rounds.saturating_add(1);
+            }
+        }
     }
 
     /// Notes what the server refused for the person to hear of, unless the
@@ -159,7 +209,12 @@ impl Round<'_, '_, '_> {
                             )?;
                             self.report(quiet, error);
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            // The others go first next time.
+                            items.rotate_right(1);
+                            op.checkpoint(&mut *self.ctx.lock()?, entry.id)?;
+                            return Err(error);
+                        }
                     }
                     items.pop();
                     !items.is_empty()
@@ -180,7 +235,11 @@ impl Round<'_, '_, '_> {
                                 self.restore_deleted(item)?;
                                 self.refusal.get_or_insert(error);
                             }
-                            Err(error) => return Err(error.into()),
+                            Err(error) => {
+                                items.rotate_right(1);
+                                op.checkpoint(&mut *self.ctx.lock()?, entry.id)?;
+                                return Err(error.into());
+                            }
                         }
                     }
                     items.pop();
@@ -436,11 +495,15 @@ impl Round<'_, '_, '_> {
                 ids: BTreeSet::new(),
                 page: None,
             });
+        let criteria = SearchCriteria {
+            before: Some(entry.queued_at),
+            ..SearchCriteria::default()
+        };
         loop {
-            let listed =
-                self.driver
-                    .session
-                    .list_ids(remote, entry.queued_at, listing.page.as_deref());
+            let listed = self
+                .driver
+                .session
+                .list_ids(remote, &criteria, listing.page.as_deref());
             let (ids, next) = match listed {
                 Ok(page) => page,
                 Err(error) => {
@@ -1227,10 +1290,7 @@ impl Round<'_, '_, '_> {
         };
         match answer {
             Ok(item) => Ok(Some((stored, item))),
-            Err(error)
-                if error.is_refusal()
-                    || (self.stop_asking && error.kind == RemoteErrorKind::Deferred) =>
-            {
+            Err(error) if error.is_refusal() || (self.stop_asking && error.is_put_off()) => {
                 Reset::relist(&mut self.ctx.lock()?, mailbox)?;
                 self.repair.insert(mailbox);
                 Ok(None)
@@ -1413,6 +1473,10 @@ impl Round<'_, '_, '_> {
                     .is_none_or(|remote| !waiting.contains(remote))
             });
         }
+        // Those the server failed at go last, so that they hold back no others.
+        if !self.driver.stuck.is_empty() {
+            dirty.sort_by_key(|item| self.driver.stuck.contains(&item.id));
+        }
         // Keep batches bounded so a large local edit leaves room for requests.
         for batch in dirty.chunks(100) {
             let changes: Vec<_> = batch.iter().filter_map(flag_change).collect();
@@ -1422,20 +1486,31 @@ impl Round<'_, '_, '_> {
             if self.pause() {
                 return Ok(ControlFlow::Break(()));
             }
-            let result = self.driver.session.set_flags(&changes);
-            if let Err(error) = &result
-                && error.kind == RemoteErrorKind::Deferred
-            {
-                // The edits stay for the next round.
-                self.put_off(error.clone());
-                continue;
-            }
-            if self.accept(result)?.is_some() {
-                self.ctx.lock()?.clear_dirty(batch)?;
-                continue;
+            match self.driver.session.set_flags(&changes) {
+                Ok(()) => {
+                    for item in batch {
+                        self.driver.stuck.remove(&item.id);
+                    }
+                    self.ctx.lock()?.clear_dirty(batch)?;
+                    continue;
+                }
+                Err(error) if error.is_refusal() => {
+                    self.refusal.get_or_insert(error);
+                }
+                Err(error) if error.is_put_off() => {
+                    // The edits stay for the next round, but for those that
+                    // go well on their own.
+                    self.put_off(error);
+                    if let [item] = batch {
+                        self.driver.stuck.insert(item.id);
+                        continue;
+                    }
+                }
+                Err(error) => return Err(error.into()),
             }
             // A batch can partially succeed. Retry the idempotent writes
             // individually to identify the states that need repairing.
+            let mut failed = 0_u32;
             for item in batch {
                 let Some(change) = flag_change(item) else {
                     continue;
@@ -1445,19 +1520,27 @@ impl Round<'_, '_, '_> {
                 }
                 let refused = match self.driver.session.set_flags(slice::from_ref(&change)) {
                     Ok(()) => {
+                        failed = 0;
+                        self.driver.stuck.remove(&item.id);
                         self.ctx.lock()?.clear_dirty(slice::from_ref(item))?;
                         continue;
                     }
                     Err(error) if error.is_refusal() => error,
-                    Err(error) if error.kind == RemoteErrorKind::Deferred => {
+                    Err(error) if error.is_put_off() => {
+                        self.driver.stuck.insert(item.id);
+                        failed = failed.saturating_add(1);
                         self.put_off(error);
+                        if failed >= FAILED_CHANGES {
+                            // It is not the messages, but the server.
+                            return Ok(ControlFlow::Continue(()));
+                        }
                         continue;
                     }
                     Err(error) => return Err(error.into()),
                 };
                 let found = match self.look_up(item.mailbox, &change.id) {
                     Ok(found) => found,
-                    Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Deferred => {
+                    Err(Error::Remote(error)) if error.is_put_off() => {
                         // Sent again, the change would only be refused again.
                         let mut storage = self.ctx.lock()?;
                         undo_edits(&mut storage, item)?;

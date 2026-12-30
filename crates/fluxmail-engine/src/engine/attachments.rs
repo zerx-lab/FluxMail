@@ -12,8 +12,9 @@ use fluxmail_proto::{
 
 use super::Engine;
 use crate::driver::{Reply, Request, StructureOf, Structures, imap::structure};
-use crate::{AttachmentListing, Error, MessageLocation, ops, parse};
+use crate::{AttachmentListing, Error, MessageLocation, RemoteErrorKind, ops, parse};
 
+mod archive;
 mod compare;
 mod leases;
 pub(super) use leases::Leases;
@@ -29,6 +30,18 @@ const REQUESTS_PER_PAGE: usize = 8;
 /// every page is done with its first message, so the scan always advances.
 const STRUCTURES_PER_REQUEST: usize = 32;
 
+/// How many messages a page downloads whole. Between two pages the scan can
+/// be stopped and tells how far it is.
+const DOWNLOADS_PER_PAGE: usize = 4;
+
+/// What a scan knows of an account whose server it may ask.
+struct Asked {
+    /// The server describes a message without sending it.
+    describes: bool,
+    /// The messages with operations still queued.
+    busy: HashSet<MessageId>,
+}
+
 #[derive(Default)]
 struct Scan {
     offline: HashSet<AccountId>,
@@ -43,8 +56,8 @@ struct Scan {
     described: HashMap<AccountId, Wanted>,
     /// Messages the server hung up on when asked for each alone.
     dropped: Vec<Wanted>,
-    /// The messages of each account asked with operations still queued.
-    busy: HashMap<AccountId, HashSet<MessageId>>,
+    /// The accounts whose servers may be asked.
+    asked: HashMap<AccountId, Asked>,
 }
 
 impl Scan {
@@ -67,10 +80,27 @@ impl Scan {
     }
 }
 
-/// A message only its server can describe.
+/// Whether a failed download may be for what the message is, and says
+/// nothing of the others of its account.
+fn concerns_message(error: &Error) -> bool {
+    match error {
+        Error::MessageBusy(_) => true,
+        Error::Remote(error) => matches!(
+            error.kind,
+            RemoteErrorKind::Protocol
+                | RemoteErrorKind::InvalidInput
+                | RemoteErrorKind::Unsupported
+        ),
+        _ => false,
+    }
+}
+
+/// A message only its server knows the files of.
 struct Wanted {
     /// Its place among the page's candidates.
     position: usize,
+    /// The server describes it; else it has to be downloaded.
+    described: bool,
     id: MessageId,
     has_files: bool,
     location: MessageLocation,
@@ -93,13 +123,16 @@ impl Engine {
 
     /// Lists the files of up to `limit` waiting messages. A message leaves
     /// the queue with its listing, even an empty or incomplete one; only a
-    /// failure that may pass keeps it waiting.
+    /// failure that may pass keeps it waiting. Only IMAP servers describe a
+    /// message: those of other accounts wait for a body, which `download`
+    /// asks for.
     pub(super) fn refresh_attachment_index(
         &self,
         account: Option<AccountId>,
         before: Option<MessageId>,
         limit: u32,
         cached_only: Vec<AccountId>,
+        download: bool,
     ) -> Result<AttachmentProgress, Error> {
         if limit == 0 {
             return Ok(AttachmentProgress {
@@ -126,19 +159,28 @@ impl Engine {
         };
         let mut failed = Vec::new();
         let mut wanted = Vec::new();
+        let mut whole = Vec::new();
+        let mut cut = None;
         for (position, message) in candidates.iter().take(limit).enumerate() {
+            if whole.len() == DOWNLOADS_PER_PAGE {
+                cut = Some(position);
+                break;
+            }
             match self.list_local(message.id, message.has_attachments == Some(true), None)? {
                 Local::Listed => {}
                 Local::Changed => failed.push(position),
-                Local::Missing => match self.locate(position, message, &mut scan)? {
-                    Some(message) => wanted.push(message),
+                Local::Missing => match self.locate(position, message, download, &mut scan)? {
+                    Some(message) if message.described => wanted.push(message),
+                    Some(message) => whole.push(message),
                     None => failed.push(position),
                 },
             }
         }
         let unasked = self.list_remote(batches(wanted), &mut scan, &mut failed)?;
+        self.download(whole, &mut scan, &mut failed)?;
         // Messages from the first unasked one on are visited again.
-        let end = unasked.unwrap_or(limit);
+        let unasked = unasked.into_iter().chain(cut).min();
+        let end = unasked.unwrap_or(limit).min(candidates.len());
         let more = unasked.is_some() || candidates.len() > limit;
         let next = more
             .then(|| candidates.get(end.checked_sub(1)?).map(|last| last.id))
@@ -149,6 +191,7 @@ impl Engine {
         Ok(AttachmentProgress {
             next,
             unavailable: u32::try_from(unavailable).unwrap_or(u32::MAX),
+            listed: u32::try_from(end.saturating_sub(unavailable)).unwrap_or(u32::MAX),
             cached_only,
         })
     }
@@ -267,12 +310,14 @@ impl Engine {
         })
     }
 
-    /// Where to ask for the structure of `message`; `None` when there is no
-    /// asking at present.
+    /// Where to ask for the structure of `message`, or for the whole of it
+    /// if its server tells no structure and `download` allows it; `None`
+    /// when there is no asking at present.
     fn locate(
         &self,
         position: usize,
         message: &MessageSummary,
+        download: bool,
         scan: &mut Scan,
     ) -> Result<Option<Wanted>, Error> {
         let (id, account) = (message.id, message.account);
@@ -280,19 +325,21 @@ impl Engine {
             return Ok(None);
         }
         let storage = self.shared.lock()?;
-        let busy = match scan.busy.entry(account) {
+        let asked = match scan.asked.entry(account) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(unknown) => {
-                if !matches!(
-                    storage
-                        .account(account)?
-                        .and_then(|account| account.settings),
-                    Some(ServerSettings::Imap(_))
-                ) {
+                let settings = storage
+                    .account(account)?
+                    .and_then(|account| account.settings);
+                let describes = matches!(settings, Some(ServerSettings::Imap(_)));
+                if !describes && !(download && settings.is_some()) {
                     scan.offline.insert(account);
                     return Ok(None);
                 }
-                unknown.insert(ops::busy(&*storage, account)?)
+                unknown.insert(Asked {
+                    describes,
+                    busy: ops::busy(&*storage, account)?,
+                })
             }
         };
         let (Some(location), Some(generation), Some(token)) = (
@@ -305,19 +352,52 @@ impl Engine {
         // A body stored since says more than the server's description.
         if location.local
             || location.account != account
-            || busy.contains(&id)
+            || asked.busy.contains(&id)
             || storage.body_len(id)?.is_some()
         {
             return Ok(None);
         }
         Ok(Some(Wanted {
             position,
+            described: asked.describes,
             id,
             has_files: message.has_attachments == Some(true),
             location,
             generation,
             token,
         }))
+    }
+
+    /// Downloads `messages`, which lists their files. One that fails for
+    /// what it is does not keep the others waiting; a second one in a row
+    /// says that it is the account's server.
+    fn download(
+        &self,
+        messages: Vec<Wanted>,
+        scan: &mut Scan,
+        failed: &mut Vec<usize>,
+    ) -> Result<(), Error> {
+        let mut faltering = HashSet::new();
+        for message in messages {
+            let account = message.location.account;
+            if scan.offline.contains(&account) {
+                failed.push(message.position);
+                continue;
+            }
+            let request = Request::Body {
+                id: message.id,
+                location: message.location,
+            };
+            let Err(error) = self.shared.ask(account, request) else {
+                faltering.remove(&account);
+                continue;
+            };
+            failed.push(message.position);
+            if !concerns_message(&error) || !faltering.insert(account) {
+                scan.give_up(account, error)?;
+            }
+        }
+        Ok(())
     }
 
     /// Asks the server for the structures of `messages`, all of the mailbox

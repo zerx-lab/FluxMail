@@ -1,5 +1,6 @@
 import type { ProviderSlug } from "./providers";
 import type { DemoAccount, DemoMail, Folder, PlaceId } from "./demo";
+import type { InstallerId } from "./site";
 
 export interface TextItem {
   title: string;
@@ -42,11 +43,18 @@ export interface Copy {
     skip: string;
     product: string;
     addMailbox: string;
+    policy: string;
     trademarks: string;
   };
   motion: { pause: string; play: string };
+  theme: { toLight: string; toDark: string };
   home: PageCopy & {
+    badge: string;
+    eyebrow: string;
     headline: readonly [string, string];
+    facts: { desktop: string; mobile: string; mobileValue: string };
+    /** Name of the chapter navigation on the home page. */
+    chapters: string;
     lead: string;
     get: string;
     explore: string;
@@ -91,6 +99,8 @@ export interface Copy {
     title: string;
     lead: string;
     more: string;
+    /** Why the app asks for access to Google data. Google wants it told on the home page. */
+    google: string;
     /** Told on the home page too, beside the lock, the shield and the envelope. */
     points: readonly [TextItem, TextItem, TextItem];
     details: readonly TextItem[];
@@ -101,7 +111,21 @@ export interface Copy {
       rows: readonly { what: string; where: string; leaves: string }[];
     };
   };
+  /** What the app and its service do with data. Google reviews it: keep it true to the code. */
+  policy: PageCopy & {
+    title: string;
+    lead: string;
+    updated: string;
+    sections: readonly { id: string; title: string; items: readonly string[] }[];
+    google: { title: string; text: string; link: string };
+    contact: TextItem;
+  };
   download: PageCopy & {
+    /** Android and iOS, still being built. */
+    mobile: string;
+    mobileTitle: string;
+    inDevelopment: string;
+    versionLabel: string;
     soon: string;
     soonLead: string;
     title: string;
@@ -110,6 +134,7 @@ export interface Copy {
     platforms: string;
     current: string;
     missing: string;
+    files: Record<InstallerId, string>;
     button: (platform: string) => string;
     version: (version: string) => string;
   };

@@ -9,7 +9,8 @@ use fluxmail_proto::{
     Account, AccountId, Command, Event, FlagChange, Mailbox, MailboxId, MailboxRole, MessageId,
     MessageSummary,
 };
-use nsh_core::prelude::*;
+use nsh_base::ColumnVisibility;
+use nsh_core::{keymap::When, prelude::*};
 
 use super::MailList;
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
     store::{
         Message, MoveKind, MoveReceipt, Moved, Preferences, Store,
         folders::{ArchiveTarget, archive_target},
+        surface_shown,
         triage::Ran,
         use_preferences,
     },
@@ -220,6 +222,31 @@ impl Selection {
             self.select(ids, rows.get(start).map(|row| row.id));
         });
     }
+
+    /// Takes the selection on to `to`, as Shift and an arrow do; without a
+    /// listed anchor it starts from `from`, the row the keyboard was on.
+    pub(super) fn extend(self, list: MailList, from: MessageId, to: MessageId) {
+        if self.busy.get_untracked() {
+            return;
+        }
+        let anchored = self.anchor.get().is_some_and(|anchor| {
+            list.visible
+                .with_untracked(|rows| rows.iter().any(|row| row.id == anchor))
+        });
+        if !anchored {
+            self.anchor.replace(Some(from));
+        }
+        self.range(list, to, false);
+    }
+
+    /// Picks every listed message, keeping the anchor a range starts from.
+    fn choose_all(self, list: MailList) {
+        let anchor = self.anchor.get().or_else(|| list.selection.get_untracked());
+        let ids = list
+            .visible
+            .with_untracked(|rows| rows.iter().map(|row| row.id).collect());
+        self.select(ids, anchor);
+    }
 }
 
 impl ui::BandRows for MailList {
@@ -234,20 +261,22 @@ impl ui::BandRows for MailList {
         self.batch.busy.get_untracked()
     }
 
-    fn checking(self) -> bool {
-        self.batch.check_mode()
-    }
-
-    fn active(self) -> bool {
-        self.batch.active.get_untracked()
-    }
-
     fn base(self, additive: bool) -> HashSet<MessageId> {
         self.batch.base(self, additive)
     }
 
     fn select(self, ids: HashSet<MessageId>, anchor: Option<MessageId>) {
         self.batch.select(ids, anchor);
+    }
+}
+
+impl ui::ClickRows for MailList {
+    fn checking(self) -> bool {
+        self.batch.check_mode()
+    }
+
+    fn active(self) -> bool {
+        self.batch.active.get_untracked()
     }
 
     fn toggle(self, id: MessageId) {
@@ -1167,6 +1196,54 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                 .collect::<Vec<_>>()
         })
     };
+    let over = crate::pages::provide_over_pages();
+    let book = crate::pages::provide_book();
+    let hotkey = KeyOptions {
+        when: When::NotEditing,
+        ..KeyOptions::default()
+    };
+    // Whether the list's shortcuts are its to take (tracked).
+    let can_act = move || {
+        nav.active() == Tab::Mail
+            && !over.open()
+            && nav.standalone_page().is_none()
+            && !nav.modal_owns_keyboard()
+            && !book.editing()
+            && store.notifications().open_dialogs() == 0
+            && picker.get().is_none()
+            && selection.choosing_archive.get().is_none()
+            && selection.archiving.account.get().is_none()
+            && !selection.busy.get()
+    };
+    // Another tab ends what a press in the reader chose.
+    effect(move || {
+        nav.active();
+        nav.set_pressed_in_reader(false);
+    });
+    // On the desktops Select All works before anything is picked; elsewhere
+    // once picking. Bound only while the list can answer: a bound key is
+    // taken from whatever is in front.
+    let shown = surface_shown();
+    effect(move || {
+        let from_rest = || {
+            is_desktop()
+                && list.grouped.with(Option::is_none)
+                // A narrow window's reader hides the list.
+                && !(ui::is_compact() && nav.columns() == ColumnVisibility::DetailOnly)
+        };
+        // Text the pointer chose in the reader takes Select All itself.
+        if (selection.active.get() || from_rest())
+            && !nav.pressed_in_reader()
+            && shown()
+            && can_act()
+        {
+            on_key_with("mod+a", hotkey, move |_| {
+                if can_act() {
+                    selection.choose_all(list);
+                }
+            });
+        }
+    });
     let batch_action_targets = Rc::clone(&action_targets);
     // A modal over the selection (for example, the project review) owns
     // Escape. A registered shortcut would swallow it even if it did nothing.
@@ -1174,35 +1251,6 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
         move || selection.active.get() && store.notifications().open_dialogs() == 0;
     view()
         .child(when(keyboard_active, move || {
-            use nsh_core::{
-                element::{KeyOptions, on_key_with},
-                keymap::When,
-            };
-            let over = crate::pages::provide_over_pages();
-            let book = crate::pages::provide_book();
-            let hotkey = KeyOptions {
-                when: When::NotEditing,
-                ..KeyOptions::default()
-            };
-            let can_act = move || {
-                nav.active() == Tab::Mail
-                    && !over.open()
-                    && nav.standalone_page().is_none()
-                    && !nav.modal_owns_keyboard()
-                    && !book.editing()
-                    && picker.get_untracked().is_none()
-                    && selection.choosing_archive.get_untracked().is_none()
-                    && selection.archiving.account.get_untracked().is_none()
-                    && !selection.busy.get_untracked()
-            };
-            on_key_with("mod+a", hotkey, move |_| {
-                if can_act() {
-                    selection.ids.set(
-                        list.visible
-                            .with_untracked(|rows| rows.iter().map(|row| row.id).collect()),
-                    );
-                }
-            });
             on_key_with("escape", hotkey, move |_| {
                 if can_act() {
                     selection.clear();
@@ -1290,6 +1338,10 @@ pub(super) fn controls(store: Store, nav: Nav, list: MailList) -> impl IntoEleme
                             picker.set(Some(false))
                         })
                         .disabled(move || no_target(false)),
+                    )
+                    .child(
+                        ui::reader::can_save_files()
+                            .then(|| crate::pages::settings::export_item(&more_targets)),
                     )
                     .child(when(
                         move || {

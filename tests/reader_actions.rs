@@ -163,6 +163,58 @@ const PREVIEW: &str = "role:button[Preview notes.txt]";
 const OPEN: &str = "role:button[Open]";
 const CLOSE: &str = "role:button[Close]";
 
+/// Gatekeeper checks what carries this mark before it runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn files_saved_or_opened_out_of_mail_are_quarantined() {
+    let marked = |path: &Path| {
+        path.exists()
+            && xattr::get(path, "com.apple.quarantine")
+                .unwrap()
+                .is_some_and(|mark| mark.starts_with(b"0081;"))
+    };
+    let dir = tempdir().unwrap();
+    seed_files(dir.path());
+    let folder = tempdir().unwrap();
+    let chosen = folder.path().join("chosen.txt");
+    let mut app = desktop(dir.path());
+
+    // Gives the test platform a file manager, which opens the file.
+    app.on_open_dialog(Vec::new()).unwrap();
+    app.wait_for(PREVIEW).unwrap();
+    app.press(PREVIEW).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_until("the opened file", GONE, |screen| {
+        matches!(
+            screen.file_requests().last(),
+            Some(FileRequest::OpenPath(_))
+        )
+    })
+    .unwrap();
+    let Some(FileRequest::OpenPath(path)) = app.screen().file_requests().last().cloned() else {
+        panic!("a file was to open");
+    };
+    let path = Path::new(&path);
+    assert!(marked(path), "{}", path.display());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    app.press(CLOSE).unwrap();
+    app.wait_for_gone(OPEN, GONE).unwrap();
+
+    app.on_save_dialog(Some(chosen.clone())).unwrap();
+    app.press(SAVE_ONE).unwrap();
+    app.wait_until("the marked copy", GONE, |_| marked(&chosen))
+        .unwrap();
+
+    app.on_open_dialog(vec![folder.path().to_owned()]).unwrap();
+    app.press(SAVE_ALL).unwrap();
+    let both = ["notes.txt", "log.txt"].map(|name| folder.path().join(name));
+    app.wait_until("both marked files", GONE, |_| {
+        both.iter().all(|path| marked(path))
+    })
+    .unwrap();
+}
+
 #[test]
 fn android_opens_attachments_but_offers_no_save_that_would_be_lost() {
     let dir = tempdir().unwrap();
@@ -206,8 +258,9 @@ fn ios_previews_attachments_and_says_which_it_cannot_open() {
                 Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n\
                 Calibration readings\r\n\
                 --files\r\nContent-Type: application/octet-stream; name=\"readings.bin\"\r\n\
-                Content-Disposition: attachment; filename=\"readings.bin\"\r\n\r\n\
-                raw\r\n--files--\r\n";
+                Content-Disposition: attachment; filename=\"readings.bin\"\r\n\
+                Content-Transfer-Encoding: base64\r\n\r\n\
+                AAEC\r\n--files--\r\n";
     seed(dir.path(), false, vec![message(1, FILES, mime)]);
     // Headless draws iOS's split view with its columns over each other, so
     // the message is opened before the platform changes.
@@ -867,6 +920,103 @@ fn opening_a_cancellation_updates_the_previously_read_invitation() {
     app.wait_for("Original invitation details").unwrap();
     app.wait_for("Meeting cancelled").unwrap();
     assert!(!app.screen().matches("role:button[Accept]").unwrap());
+}
+
+#[test]
+fn on_the_dark_theme_a_message_shows_as_sent_on_request_and_its_sender_is_remembered() {
+    use nsh_core::{Command, EventKind, EventPayload, PayloadValue, platform::ColorScheme};
+
+    const HTML: &str = "id:reader-html";
+    const PAPER: &str = "id:reader-paper";
+    const MORE: &str = "role:button[More reading options]";
+    const KEEP_LIGHT: &str = "Always light for this sender";
+    let dir = tempdir().unwrap();
+    let html = |uid, subject| {
+        message(
+            uid,
+            subject,
+            "Content-Type: text/html; charset=utf-8\r\n\r\n<p>Visible at sunset.</p>",
+        )
+    };
+    seed(
+        dir.path(),
+        false,
+        vec![html(2, "Sky chart"), html(1, "Star chart")],
+    );
+    let mut app = desktop(dir.path());
+    app.wait_for(HTML).unwrap();
+    let load = |app: &mut Headless| {
+        let web = app.screen().id(HTML).unwrap();
+        app.engine()
+            .control()
+            .dispatch_event(web, EventKind::Load, EventPayload::None);
+        app.settle();
+    };
+    let report = |app: &mut Headless, light: bool| {
+        let web = app.screen().id(HTML).unwrap();
+        let data = format!(r#"{{"type":"paper","light":{light}}}"#);
+        app.engine().control().dispatch_event(
+            web,
+            EventKind::Message,
+            EventPayload::Map(vec![("data", PayloadValue::Str(data))]),
+        );
+        app.settle();
+    };
+    let last_look = |app: &Headless| {
+        app.screen()
+            .commands()
+            .iter()
+            .rev()
+            .find_map(|(_, command)| match command {
+                Command::PostMessage(value) => value.strip_prefix("colors ").map(str::to_owned),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let inset = |app: &Headless| {
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        bounds(HTML).origin.x - bounds(PAPER).origin.x
+    };
+
+    // A light app leaves mail alone and offers no other shade.
+    load(&mut app);
+    assert_eq!(last_look(&app), "off");
+    app.press(MORE).unwrap();
+    app.wait_for("Print…").unwrap();
+    assert!(!app.screen().matches("Show in light colors").unwrap());
+    app.press_key("Escape").unwrap();
+
+    app.set_environment("dark appearance", |env| {
+        env.color_scheme = ColorScheme::Dark;
+    })
+    .unwrap();
+    app.settle();
+    assert!(last_look(&app).starts_with("auto #"));
+    report(&mut app, false);
+    assert_eq!(inset(&app), px(0.0));
+
+    app.press(MORE).unwrap();
+    app.wait_for("Show in light colors").unwrap();
+    assert!(!app.screen().matches(KEEP_LIGHT).unwrap());
+    app.press("Show in light colors").unwrap();
+    app.settle();
+    assert!(last_look(&app).starts_with("light #"));
+    report(&mut app, true);
+    assert!(inset(&app) > px(0.0));
+
+    app.press(MORE).unwrap();
+    app.wait_for("Show in dark colors").unwrap();
+    app.press(KEEP_LIGHT).unwrap();
+    app.settle();
+    app.press_key("Escape").unwrap();
+
+    // The sender's next message opens that way.
+    app.press("id:pane-mailbox >> text:Star chart").unwrap();
+    app.wait_for("id:pane-reader >> role:header[Star chart]")
+        .unwrap();
+    app.wait_for(HTML).unwrap();
+    load(&mut app);
+    assert!(last_look(&app).starts_with("light #"));
 }
 
 #[test]

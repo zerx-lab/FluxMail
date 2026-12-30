@@ -92,6 +92,7 @@ pub(super) fn sheet(scope: Scope, id: KeyId) -> impl IntoElement {
     super::sheet(
         scope,
         page.work,
+        ui::FORM_DIALOG_WIDTH,
         move || match page.task.get() {
             Some(task) => nsh_core::t!(task.title()),
             None => page.read(owner_name),
@@ -276,22 +277,33 @@ impl Page {
         );
     }
 
-    /// Opens a protected key for the step at hand. Nothing when the key has
-    /// no passphrase.
+    /// The row that opens a protected key for the step at hand.
     fn unlock_field(self) -> impl IntoElement {
-        when(
-            move || self.is(|key| key.protected),
-            move || {
-                view()
-                    .gap_1()
-                    .child(
-                        ui::text_field("security.passphrase.current", self.current)
-                            .masked()
-                            .disabled(self.work.locks()),
-                    )
-                    .child(ui::note(tr("security.passphrase.unlock_hint")))
-            },
-        )
+        ui::text_field("security.passphrase.current", self.current)
+            .masked()
+            .placeholder("security.passphrase.unlock_hint")
+            .disabled(self.work.locks())
+            .inline()
+    }
+
+    /// What `content` makes of a form that starts with the
+    /// [`unlock_field`](Self::unlock_field) while the key is protected.
+    fn unlocking<E: IntoElement + 'static>(
+        self,
+        content: impl Fn(ui::Form) -> E + 'static,
+    ) -> impl IntoElement {
+        let protected = computed(move || self.is(|key| key.protected));
+        dynamic(move || {
+            let protected = protected.get();
+            untracked(|| {
+                let form = ui::form();
+                content(if protected {
+                    form.row(self.unlock_field())
+                } else {
+                    form
+                })
+            })
+        })
     }
 
     /// Hands out a text the engine makes: copied, and saved as `filename`
@@ -352,8 +364,9 @@ fn overview(page: Page) -> impl IntoElement {
             .map(|account| account.address.as_str().to_owned())
     };
     view()
-        .gap_5()
-        .child(
+        .gap_6()
+        .child(ui::section(
+            tr("security.key.details"),
             view()
                 .gap_2()
                 .child(when(
@@ -384,7 +397,7 @@ fn overview(page: Page) -> impl IntoElement {
                         })
                     },
                 )),
-        )
+        ))
         .child(when(
             move || page.is(|key| !key.pending),
             move || fingerprint(page),
@@ -402,41 +415,48 @@ fn overview(page: Page) -> impl IntoElement {
 
 fn fingerprint(page: Page) -> impl IntoElement {
     view()
-        .gap_2()
-        .child(ui::caption(tr("security.key.fingerprint")))
-        .child(ui::code_block(move || {
-            page.read(|key| grouped(&key.fingerprint))
-        }))
-        .child(
-            ui::sized_icon_label_button(
-                Variant::Ghost,
-                ButtonSize::Sm,
-                Icon::Copy,
-                tr("security.key.copy_fingerprint"),
-            )
-            .self_start()
-            .on_press(move || {
-                let text = untracked(|| page.read(|key| grouped(&key.fingerprint)));
-                page.work.run_notice("security.copied", files::copy(text));
-            }),
-        )
+        .gap_3()
+        .child(ui::section(
+            tr("security.key.fingerprint"),
+            view()
+                .gap_3()
+                .child(ui::code_block(move || {
+                    page.read(|key| grouped(&key.fingerprint))
+                }))
+                .child(
+                    ui::sized_icon_label_button(
+                        Variant::Ghost,
+                        ButtonSize::Sm,
+                        Icon::Copy,
+                        tr("security.key.copy_fingerprint"),
+                    )
+                    .self_start()
+                    .on_press(move || {
+                        let text = untracked(|| page.read(|key| grouped(&key.fingerprint)));
+                        page.work.run_notice("security.copied", files::copy(text));
+                    }),
+                ),
+        ))
         .child(when(
             move || page.is(|key| !key.secret),
             move || {
-                ui::switch_row(
-                    "security.key.verified",
-                    Some("security.key.verified_hint"),
-                    move || page.is(|key| key.verification.is_verified()),
-                    move |verified| {
-                        let store = page.scope.store;
-                        let fingerprint = untracked(|| page.read(|key| key.fingerprint.clone()));
-                        page.work.run(
-                            async move { store.set_key_verified(fingerprint, verified).await },
-                            |()| {},
-                        );
-                    },
+                ui::form().row(
+                    ui::switch_row(
+                        "security.key.verified",
+                        Some("security.key.verified_hint"),
+                        move || page.is(|key| key.verification.is_verified()),
+                        move |verified| {
+                            let store = page.scope.store;
+                            let fingerprint =
+                                untracked(|| page.read(|key| key.fingerprint.clone()));
+                            page.work.run(
+                                async move { store.set_key_verified(fingerprint, verified).await },
+                                |()| {},
+                            );
+                        },
+                    )
+                    .disabled(page.work.busy),
                 )
-                .disabled(page.work.busy)
             },
         ))
 }
@@ -445,26 +465,26 @@ fn fingerprint(page: Page) -> impl IntoElement {
 fn request(page: Page) -> impl IntoElement {
     let store = page.scope.store;
     let id = page.id;
-    view()
-        .gap_3()
-        .child(ui::note(tr("security.request.hint")))
-        .child(page.unlock_field())
-        .child(page.hand_out("certificate-request.csr", move || {
-            let passphrase = entered(page.current);
-            async move {
-                store.unlock_for(id, passphrase).await?;
-                store.certificate_request(id).await
-            }
-        }))
-        .child(
-            ui::button(Variant::Primary, tr("security.request.import"))
-                .self_start()
-                .on_press(move || {
-                    page.scope.leave(untracked(|| page.typed()), move || {
-                        page.scope.open(super::Sheet::New { import: true });
-                    });
-                }),
+    page.unlocking(move |form| {
+        form.row(
+            ui::setting(tr("security.request.title"))
+                .hint(tr("security.request.hint"))
+                .control(page.hand_out("certificate-request.csr", move || {
+                    let passphrase = entered(page.current);
+                    async move {
+                        store.unlock_for(id, passphrase).await?;
+                        store.certificate_request(id).await
+                    }
+                })),
         )
+        .row(ui::setting(tr("security.request.issued")).control(
+            ui::button(Variant::Primary, tr("security.request.import")).on_press(move || {
+                page.scope.leave(untracked(|| page.typed()), move || {
+                    page.scope.open(super::Sheet::New { import: true });
+                });
+            }),
+        ))
+    })
 }
 
 /// Accepts a certificate no authority vouches for, address by address.
@@ -475,74 +495,72 @@ fn trusted_senders(page: Page) -> impl IntoElement {
             .with(|key| key.as_ref().map(|key| key.addresses.clone()))
             .unwrap_or_default()
     };
-    view()
-        .gap_2()
-        .child(ui::caption(tr("security.accept.title")))
-        .child(ui::note(tr("security.accept.hint")))
-        .child(fed(page.trust, move || {
-            view()
-                .children(
-                    addresses()
-                        .into_iter()
-                        .map(|address| {
-                            let known = address.clone();
-                            let trusted = computed(move || {
-                                let fingerprint = page.read(|key| key.fingerprint.clone());
-                                page.trust
-                                    .ready(|trust| {
-                                        trust.certificates.iter().any(|entry| {
-                                            entry.address == known
-                                                && entry.fingerprint == fingerprint
-                                        })
+    let rows = move || {
+        view()
+            .children(
+                addresses()
+                    .into_iter()
+                    .map(|address| {
+                        let known = address.clone();
+                        let trusted = computed(move || {
+                            let fingerprint = page.read(|key| key.fingerprint.clone());
+                            page.trust
+                                .ready(|trust| {
+                                    trust.certificates.iter().any(|entry| {
+                                        entry.address == known && entry.fingerprint == fingerprint
                                     })
-                                    .unwrap_or(false)
-                            });
-                            let title = address.clone();
-                            ui::entry_row(
-                                move || title.clone(),
-                                move || {
-                                    nsh_core::t!(if trusted.get() {
-                                        "security.accept.on"
+                                })
+                                .unwrap_or(false)
+                        });
+                        let title = address.clone();
+                        ui::entry_row(
+                            move || title.clone(),
+                            move || {
+                                nsh_core::t!(if trusted.get() {
+                                    "security.accept.on"
+                                } else {
+                                    "security.accept.off"
+                                })
+                            },
+                            dynamic(move || {
+                                let accept = !trusted.get();
+                                let name = address.clone();
+                                let address = address.clone();
+                                row_button(
+                                    if accept {
+                                        "security.accept.add"
                                     } else {
-                                        "security.accept.off"
-                                    })
-                                },
-                                dynamic(move || {
-                                    let accept = !trusted.get();
-                                    let name = address.clone();
-                                    let address = address.clone();
-                                    row_button(
-                                        if accept {
-                                            "security.accept.add"
-                                        } else {
-                                            "security.accept.remove"
-                                        },
-                                        move || name.clone(),
-                                        move || {
-                                            let fingerprint =
-                                                untracked(|| page.read(|k| k.fingerprint.clone()));
-                                            let address = address.clone();
-                                            page.work.run(
-                                                async move {
-                                                    store
-                                                        .set_smime_trusted(
-                                                            fingerprint,
-                                                            address,
-                                                            accept,
-                                                        )
-                                                        .await
-                                                },
-                                                |()| {},
-                                            );
-                                        },
-                                    )
-                                }),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .into_element()
-        }))
+                                        "security.accept.remove"
+                                    },
+                                    move || name.clone(),
+                                    move || {
+                                        let fingerprint =
+                                            untracked(|| page.read(|k| k.fingerprint.clone()));
+                                        let address = address.clone();
+                                        page.work.run(
+                                            async move {
+                                                store
+                                                    .set_smime_trusted(fingerprint, address, accept)
+                                                    .await
+                                            },
+                                            |()| {},
+                                        );
+                                    },
+                                )
+                            }),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .into_element()
+    };
+    ui::section(
+        tr("security.accept.title"),
+        view()
+            .gap_2()
+            .child(ui::note(tr("security.accept.hint")))
+            .child(fed(page.trust, rows)),
+    )
 }
 
 fn tasks(page: Page) -> impl IntoElement {
@@ -624,104 +642,109 @@ fn export(page: Page) -> impl IntoElement {
         "public-key.asc"
     };
     view()
-        .gap_5()
-        .child(ui::section(
-            tr("security.export.public"),
-            view()
-                .gap_3()
-                .child(ui::note(tr("security.export.public_hint")))
-                .child(page.hand_out(filename, move || store.export_key(id))),
-        ))
+        .gap_6()
+        .child(
+            ui::form().row(
+                ui::setting(tr("security.export.public"))
+                    .hint(tr("security.export.public_hint"))
+                    .control(page.hand_out(filename, move || store.export_key(id))),
+            ),
+        )
         .child(untracked(|| page.is(|key| key.secret)).then(|| {
-            ui::section(
-                tr("security.export.secret"),
-                // A .p12 is binary: only a file can hold it.
-                if smime && !files::can_save() {
-                    ui::note(tr("security.export.secret_desktop")).into_element()
-                } else {
-                    backup(page).into_element()
-                },
-            )
+            // A .p12 is binary: only a file can hold it.
+            if smime && !files::can_save() {
+                ui::form_section(
+                    tr("security.export.secret"),
+                    ui::form().row(ui::note(tr("security.export.secret_desktop"))),
+                )
+            } else {
+                backup(page).into_element()
+            }
         }))
 }
 
 fn backup(page: Page) -> impl IntoElement {
     let store = page.scope.store;
     let id = page.id;
-    view()
-        .gap_3()
-        .child(ui::note(tr("security.export.secret_hint")))
-        .child(page.unlock_field())
-        .child(page.new.fields("security.export.passphrase"))
-        .child(
-            ui::button(
-                Variant::Primary,
-                tr(if files::can_save() {
-                    "security.export.save_secret"
-                } else {
-                    "security.export.copy_secret"
-                }),
-            )
-            .self_start()
-            .disabled(page.work.busy)
-            .busy(page.work.busy)
-            .on_press(move || {
-                let new = match page.new.value() {
-                    Ok(new) => new,
-                    Err(message) => return page.work.refuse(message),
-                };
-                let current = entered(page.current);
-                page.work.run_telling(
-                    async move {
-                        store.unlock_for(id, current).await?;
-                        let export = store.export_secret_key(id, new).await?;
-                        if files::can_save() {
-                            return files::save(export.filename, export.data.0).await;
-                        }
-                        match export.format {
-                            SecretKeyFormat::OpenPgpArmor => {
-                                let text = String::from_utf8(export.data.0)
-                                    .map_err(|error| Message::Internal(error.to_string()))?;
-                                files::copy(text).await?;
-                                Ok(true)
-                            }
-                            SecretKeyFormat::Pkcs12 => {
-                                Err(Message::Label("security.export.secret_desktop"))
-                            }
-                        }
-                    },
-                    |kept| kept.then_some("security.export.secret_done"),
-                    move |kept| {
-                        if kept {
-                            page.forget();
-                        }
-                    },
-                );
-            }),
+    let save = move || {
+        let new = match page.new.value() {
+            Ok(new) => new,
+            Err(message) => return page.work.refuse(message),
+        };
+        let current = entered(page.current);
+        page.work.run_telling(
+            async move {
+                store.unlock_for(id, current).await?;
+                let export = store.export_secret_key(id, new).await?;
+                if files::can_save() {
+                    return files::save(export.filename, export.data.0).await;
+                }
+                match export.format {
+                    SecretKeyFormat::OpenPgpArmor => {
+                        let text = String::from_utf8(export.data.0)
+                            .map_err(|error| Message::Internal(error.to_string()))?;
+                        files::copy(text).await?;
+                        Ok(true)
+                    }
+                    SecretKeyFormat::Pkcs12 => {
+                        Err(Message::Label("security.export.secret_desktop"))
+                    }
+                }
+            },
+            |kept| kept.then_some("security.export.secret_done"),
+            move |kept| {
+                if kept {
+                    page.forget();
+                }
+            },
+        );
+    };
+    page.unlocking(move |form| {
+        ui::form_section(
+            tr("security.export.secret"),
+            page.new
+                .rows(form, "security.export.passphrase")
+                .row(
+                    view().flex_row().justify_end().child(
+                        ui::button(
+                            Variant::Primary,
+                            tr(if files::can_save() {
+                                "security.export.save_secret"
+                            } else {
+                                "security.export.copy_secret"
+                            }),
+                        )
+                        .disabled(page.work.busy)
+                        .busy(page.work.busy)
+                        .on_press(save),
+                    ),
+                )
+                .footer(tr("security.export.secret_hint")),
         )
+    })
 }
 
 fn passphrase(page: Page) -> impl IntoElement {
     let store = page.scope.store;
     let id = page.id;
     view()
-        .gap_4()
-        .child(ui::note(tr("security.passphrase.hint")))
+        .gap_6()
         .child(when(
             move || page.is(|key| key.protected),
             move || {
-                view()
-                    .gap_3()
-                    .child(
+                ui::form()
+                    .row(
                         ui::text_field("security.passphrase.current", page.current)
                             .masked()
                             .auto_focus()
-                            .disabled(page.work.locks()),
+                            .disabled(page.work.locks())
+                            .inline(),
                     )
-                    .child(
+                    .row(
                         view()
                             .flex_row()
                             .flex_wrap()
+                            .justify_end()
                             .gap_2()
                             .child(
                                 ui::button(Variant::Outline, tr("security.passphrase.unlock"))
@@ -767,23 +790,29 @@ fn passphrase(page: Page) -> impl IntoElement {
                     )
             },
         ))
-        .child(page.new.fields("security.passphrase.new"))
+        .child(
+            page.new
+                .rows(ui::form(), "security.passphrase.new")
+                .footer(tr("security.passphrase.hint")),
+        )
 }
 
 fn expiration(page: Page) -> impl IntoElement {
-    view()
-        .gap_4()
-        .child(ui::fact_row(tr("security.expiry.now"), move || {
+    ui::form()
+        .row(ui::fact_row(tr("security.expiry.now"), move || {
             page.read(expiry)
         }))
-        .child(ui::note(tr("security.expiry.hint")))
-        .child(select(
+        .row(select(
             "security.expiry.new",
             expiry_options,
             move || Some(page.days.get()),
             move |days| page.days.set(days),
         ))
-        .child(page.unlock_field())
+        .row_when(
+            move || page.is(|key| key.protected),
+            move || page.unlock_field(),
+        )
+        .footer(tr("security.expiry.hint"))
 }
 
 pub(super) fn expiry_options() -> Vec<(Option<u32>, String)> {
@@ -833,7 +862,7 @@ fn publish(page: Page) -> impl IntoElement {
         .into_element()
     };
     view()
-        .gap_4()
+        .gap_6()
         .child(ui::note(tr("security.publish.hint")))
         .child(ui::section(
             tr("security.publish.provider"),
@@ -929,17 +958,18 @@ fn revoke(page: Page) -> impl IntoElement {
     when(
         move || page.is(|key| key.revoked),
         move || {
-            view()
-                .gap_3()
-                .child(ui::note(tr("security.revoke.certificate_hint")))
-                .child(page.hand_out("revocation.asc", move || store.revocation_certificate(id)))
+            ui::form().row(
+                ui::setting(tr("security.revoke.certificate"))
+                    .hint(tr("security.revoke.certificate_hint"))
+                    .control(
+                        page.hand_out("revocation.asc", move || store.revocation_certificate(id)),
+                    ),
+            )
         },
     )
     .otherwise(move || {
-        view()
-            .gap_4()
-            .child(ui::note(tr("security.revoke.hint")))
-            .child(select(
+        ui::form()
+            .row(select(
                 "security.revoke.reason",
                 || {
                     [
@@ -964,11 +994,16 @@ fn revoke(page: Page) -> impl IntoElement {
                 move || Some(page.reason.get()),
                 move |reason| page.reason.set(reason),
             ))
-            .child(
+            .row(
                 ui::text_field("security.revoke.description", page.description)
-                    .optional()
-                    .disabled(page.work.locks()),
+                    .placeholder("common.optional")
+                    .disabled(page.work.locks())
+                    .inline(),
             )
-            .child(page.unlock_field())
+            .row_when(
+                move || page.is(|key| key.protected),
+                move || page.unlock_field(),
+            )
+            .footer(tr("security.revoke.hint"))
     })
 }

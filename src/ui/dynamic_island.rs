@@ -499,7 +499,7 @@ fn header_row(alerts: MailAlerts) -> impl IntoElement {
 
 /// How long ago the mail was sent: "now", minutes within the hour, else its
 /// date as the mail list shows it.
-fn age_label(sent: Option<i64>) -> String {
+pub(super) fn age_label(sent: Option<i64>) -> String {
     let Some((sent, now)) = sent.zip(date::now_seconds()) else {
         return nsh_core::t!("notifications.island.now");
     };

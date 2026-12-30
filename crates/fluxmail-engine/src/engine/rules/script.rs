@@ -64,6 +64,12 @@
 //! * Where the server has the `mailbox` extension, `fileinto` carries
 //!   `:create`, so that a folder the server lacks is made instead of the
 //!   mail landing in the inbox.
+//! * A server's Sieve takes folder names in UTF-8 or, by a setting it does
+//!   not advertise (Cyrus `sieve_utf8fileinto`), in IMAP's modified UTF-7.
+//!   Where the two differ and the server has `mailbox`, `fileinto` picks at
+//!   run time: the modified UTF-7 name when only that one is a folder (`if
+//!   allof (not mailboxexists "<name>", mailboxexists "<utf-7>")`), else the
+//!   UTF-8 one. Both read back as the folder of the UTF-8 name.
 //! * Line breaks in text read back as `\n`.
 //! * Where the server names folders by id (JMAP), a `fileinto` is `fileinto
 //!   :mailboxid "<id>" "<id>"` (RFC 9042, [`Naming::MailboxId`]) and the script
@@ -462,7 +468,19 @@ impl Writer<'_> {
         Ok(match self.naming {
             Naming::Name => {
                 let create = if create { self.create() } else { "" };
-                format!("fileinto{copy}{create} {};", quote(folder)?)
+                let name = quote(folder)?;
+                let plain = format!("fileinto{copy}{create} {name};");
+                match super::utf7_name(folder).filter(|_| self.capabilities.tests_mailbox_names()) {
+                    Some(utf7) => {
+                        self.extensions.insert("mailbox");
+                        let utf7 = quote(&utf7)?;
+                        // Indented as the lines of a rule's block are.
+                        format!(
+                            "if allof (not mailboxexists {name}, mailboxexists {utf7}) {{\n        fileinto{copy} {utf7};\n    }} else {{\n        {plain}\n    }}"
+                        )
+                    }
+                    None => plain,
+                }
             }
             Naming::MailboxId => {
                 self.need("mailboxid", who)?;

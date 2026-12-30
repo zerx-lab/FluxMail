@@ -4,6 +4,7 @@ description = "An MCP server over FluxMail's mail engine: reads, searches and se
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No `nsh-*` dependency. The async runtime serves the MCP transport only; the
 # engine blocks, so its calls run on blocking threads.
@@ -33,6 +34,9 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 fluxmail-store-sqlite.workspace = true
 rmcp = { version = "3.17", default-features = false, features = ["client"] }
 tempfile.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+xattr.workspace = true
 
 [lints]
 workspace = true

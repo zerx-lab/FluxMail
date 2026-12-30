@@ -49,7 +49,7 @@ IMAP, POP3, JMAP, Gmail REST and Microsoft Graph, with SMTP or native submission
 <td width="50%" valign="top">
 
 ### Sign in once
-Type an address; discovery finds the servers. OAuth for Google, Microsoft and Yahoo, device-code sign-in for Microsoft. Secrets live in the system keychain.
+Type an address; discovery finds the servers. OAuth for Google, Microsoft and Yahoo, device-code sign-in for Microsoft. Secrets live in the system keychain; with settings sync on, FluxMail's server keeps the Gmail and Outlook sign-ins, encrypted, for your other devices.
 
 </td>
 </tr>
@@ -57,7 +57,7 @@ Type an address; discovery finds the servers. OAuth for Google, Microsoft and Ya
 <td valign="top">
 
 ### Private by default
-Scripts and tracking pixels blocked, remote images on request. DKIM, SPF, DMARC, ARC and BIMI checks. One-click unsubscribe only after verifying the signature.
+Scripts and tracking pixels blocked, remote images on request. DKIM, SPF, DMARC, ARC and BIMI checks. One-click unsubscribe only after verifying the signature. Official builds may send an anonymous usage report once a day (random number, system, architecture, version); turn it off in Settings. With a FluxMail account you can choose to sync mail settings: no passwords or messages, stored encrypted, viewable by the administrator.
 
 </td>
 <td valign="top">
@@ -78,15 +78,17 @@ Undo send, send later (held by the server when it can), templates, signatures an
 
 ### Organized inbox
 Conversations, full-text search, saved searches and a local spam filter that learns from you. Pin, set aside or mute mail, screen new senders, group by category, sender or domain, and choose who may notify you.
-Search Attachment Center by filename, contact or subject. Previously indexed attachments remain searchable offline. Refresh to retry missing details. Expand related files from the same message, preview them together, open the original email or save a selection on desktop. Large selections of files that require confirmation are reviewed in batches.
+Search Attachment Center by filename, contact or subject. Previously indexed attachments remain searchable offline. Refresh to retry missing details, or choose Get details to download the remaining messages and complete the list. Check older mail looks through messages that are still only on the server and adds their files to the same list, keeping just names and sizes; stop at any time and continue later without repeating what was checked. A message is fetched when you preview, open or save one of its files. POP3 accounts do not offer this. Expand related files from the same message, preview them together, open the original email or save a selection on desktop. Drag the mouse across files to select them; hold Ctrl or Cmd to add to the selection. Large selections of files that require confirmation are reviewed in batches.
 
 Use the filters or combine terms such as `report type:pdf size:>10MB from:Ada to:Sam after:2026-01-01 is:local`. Recent shows the last 50 files used on this device. Clearing that history leaves the messages and files alone.
 
 **To find the same supplier’s invoices each month**, enter `invoice from:Acme type:pdf`, choose **Last 30 days**, then open the bookmark button **Saved filters** and give the filter a name. Apply it again in Attachment Center when composing from the same source. The date window moves with today. Each account and **All accounts** hold up to 20 filters separately. Search terms and addresses stay on this device. Saving a filter doesn’t save selections or download files.
 
+Preview files in received mail, in Attachment Center and, before sending, in Compose: PDF and OFD, Microsoft Office including the older `.doc`, `.xls` and `.ppt`, OpenDocument, RTF, images including TIFF and Photoshop, audio, video, mail (`.eml`, `.msg`), calendars, contacts, text and code, and ZIP, 7z, RAR and TAR archives. Older Office files, presentations and RTF show their text, not their layout.
+
 In Compose, choose Attachment Center from the attachment menu to reuse files. Or select files in Attachment Center and start a blank email containing just those attachments. Check the sending identity when copying across accounts. Nothing is sent automatically. The sending server sets the message size limit, including encoding. If the limit is unknown, a warning for large messages lets you decide whether to continue.
 
-Cached files can be evicted automatically. Choose **Keep offline** to prevent that, or release the file to let the cache manage it again. Cancel stops the remaining downloads. Offline files belong to their messages: removing the account, deleting or replacing the original message, or the mail server rebuilding its folder can remove them. Save a separate copy for an independent backup.
+Cached files can be evicted automatically. Choose **Keep offline** to prevent that, or release the file to let the cache manage it again. Stop ends the remaining downloads. Offline files belong to their messages: removing the account, deleting or replacing the original message, or the mail server rebuilding its folder can remove them. Save a separate copy for an independent backup.
 
 </td>
 </tr>
@@ -100,7 +102,7 @@ CardDAV, JMAP Contacts, Google People and Outlook contacts, kept in sync both wa
 <td valign="top">
 
 ### Your data, portable
-Export selected messages, a folder or an account. Import mbox, EML or Maildir. A settings backup includes rules and contacts and can include private keys protected by a passphrase. It excludes passwords and tokens.
+Export selected messages, folders or accounts to mbox or Maildir, narrowed by date, sender, status or attachments, including mail that is still only on the server; import mbox, eml or Maildir. Backups carry settings, rules and contacts, and private keys only if you ask, under a passphrase. Never passwords or tokens.
 
 </td>
 </tr>
@@ -204,11 +206,21 @@ cargo run          # native desktop window, straight from the Rust root
 nsh run            # same app through NSH; add --target ios | android | macos | linux | windows
 ```
 
-Package a release:
+Build an installer for the machine you are on, with [Task](https://taskfile.dev) and [Bun](https://bun.sh):
 
 ```sh
-nsh package --target macos    # or ios, android, linux, windows
+task package                  # the shipping build, fully optimized, written to .nsh/out
+task package -- --fast        # without fat LTO: compiles much faster, for local tries
 ```
+
+| System | Installer | Also needs |
+|---|---|---|
+| macOS | `.dmg` with the signed app | A signing identity (`FLUXMAIL_SIGN` picks one); without any, the app is signed ad hoc and opens on that Mac only |
+| Windows | `FluxMail-setup.exe`, per user, no administrator rights | [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup` |
+| Debian, Ubuntu / Fedora, openSUSE | `.deb` / `.rpm` | |
+| Arch | `.pkg.tar.zst` | `base-devel` |
+
+Without Task, run `bun scripts/package.ts`. Mobile apps are packaged with `nsh package --target ios` or `android`.
 
 The app is Rust and native code from start to end: `cargo run`, `nsh run` and `nsh package` mount the root without a JavaScript VM.
 
@@ -261,7 +273,7 @@ See [`AGENTS.md`](AGENTS.md) for the full architecture and [`DESIGN.md`](DESIGN.
 
 ## Configuration
 
-Password accounts need no setup. OAuth sign-in needs an application registration per provider, kept out of source control.
+Password accounts need no setup. OAuth sign-in needs an application registration per provider, kept out of source control. Google and Microsoft need none where the FluxMail service is available, as described below.
 
 ```sh
 export FLUXMAIL_OAUTH_CLIENTS='{
@@ -272,6 +284,8 @@ export FLUXMAIL_OAUTH_CLIENTS='{
 ```
 
 A missing entry only disables sign-in through that provider.
+
+The FluxMail account, settings sync and anonymous statistics need the FluxMail service. Debug builds use `https://cloud.fluxmail.cn` and send no statistics to it; building with `FLUXMAIL_CLOUD_URL=http://127.0.0.1:8090` uses a service on this machine instead. Release builds have these features only when `FLUXMAIL_CLOUD_URL` is set while packaging, as in `FLUXMAIL_CLOUD_URL=https://… task package`. The release workflow takes it from the repository variable of that name. Google and Microsoft accounts sign in through that service, with or without a FluxMail account, using its own web registrations; the ones above serve the other providers, and Google and Microsoft when the service cannot be reached.
 
 <details>
 <summary><b>Where the registration comes from</b></summary>
@@ -302,7 +316,7 @@ Sign-in listens on a free loopback port by default. An entry may instead set **o
 <summary><b>Provider setup</b></summary>
 <br>
 
-- **Google**: in the OAuth client's Cloud project, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) and, for contacts, the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com). Sign in with the mailbox's primary address.
+- **Google**: in the OAuth client's Cloud project, enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) and, for contacts, the [People API](https://console.cloud.google.com/apis/library/people.googleapis.com). Sign in with the mailbox's primary address. Without a registration, switch the Google form to an [app password](https://myaccount.google.com/apppasswords); mail then goes over IMAP and SMTP.
 - **Microsoft**: grant the delegated `Contacts.ReadWrite` permission, plus `Contacts.ReadWrite.Shared` for shared mailboxes.
 - Accounts signed in before contacts were requested keep their mail; sign in again to enable contacts.
 
@@ -413,3 +427,7 @@ cargo fmt
 > ```
 
 Contributors: read [`AGENTS.md`](AGENTS.md) for conventions, lints and test layout before opening a change.
+
+## License
+
+FluxMail is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). If you distribute a modified version, or let others use one over a network, you must offer them its source code under the same license.

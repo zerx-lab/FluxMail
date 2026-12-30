@@ -53,8 +53,9 @@
 //!   `contacts/delta`; `contacts.rs` says how a contact maps to a card and
 //!   what Graph cannot hold. Outlook has no contact groups.
 //!
-//! Throttling (429) is `RateLimited`; server failures (5xx) are `Unreachable`.
-//! Both carry the wait Graph asked for. A refused token (401) is `Rejected`.
+//! Throttling (429) is `RateLimited`; timeouts (408) and server failures (5xx)
+//! are `Unreachable`. All carry the wait Graph asked for. A refused token (401)
+//! is `Rejected`.
 //! Sessions block on the network; [`StoreSession::interrupter`](fluxmail_engine::StoreSession::interrupter)
 //! ends one from another thread. TLS is rustls on `ring`; the proxy, the
 //! trusted certificate authorities and the pins are those of the

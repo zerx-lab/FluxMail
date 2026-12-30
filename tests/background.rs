@@ -28,7 +28,8 @@ const OPEN_SETTINGS: &str = "role:button[Settings]";
 const GENERAL_TAB: &str = "role:tab[General]";
 const KEEP_RUNNING: &str = "role:radio[Keep running]";
 const QUIT: &str = "role:radio[Quit FluxMail]";
-const IN_BACKGROUND: &str = "FluxMail keeps syncing and notifying you of new mail in the background. Reopen the window from the FluxMail icon in the menu bar or system tray.";
+const IN_BACKGROUND: &str =
+    "Mail keeps syncing. Reopen the window from the menu bar or system tray.";
 
 fn start(os: Os, idiom: Idiom, data_dir: &Path) -> Headless {
     let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
@@ -149,7 +150,7 @@ fn choosing_quit_makes_closing_the_window_quit_and_survives_a_restart() {
 
         app.press(QUIT).unwrap();
         assert!(app.screen().selected(QUIT).unwrap());
-        app.wait_for("FluxMail doesn’t sync or notify you of new mail until you open it again.")
+        app.wait_for("No syncing or alerts until you open FluxMail again.")
             .unwrap();
         assert!(!app.screen().matches(IN_BACKGROUND).unwrap());
 

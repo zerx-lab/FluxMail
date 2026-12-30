@@ -130,36 +130,36 @@ fn ensure_default_identity(
     }))
 }
 
-pub(crate) fn delete(db: &impl ConnectionTrait, id: AccountId) -> Result<bool, StorageError> {
-    let deleted = account::Entity::delete_by_id(id.get())
-        .exec(db)
-        .map_err(backend)?;
-    // Its messages went with it, and what the trigger kept of them.
-    kept_mark::Entity::delete_many()
-        .filter(kept_mark::Column::AccountId.eq(id.get()))
-        .exec(db)
-        .map_err(backend)?;
-    // Its invitation calendar and its events. An event id can be reused
-    // immediately, so remove the associated reminder history first.
-    exec(
-        db,
-        "DELETE FROM calendar_reminder_fires WHERE event_id IN \
-         (SELECT e.id FROM calendar_events e JOIN calendars c ON c.id = e.calendar_id \
-          WHERE c.account_id = ?)",
-        vec![id.get().into()],
-    )?;
-    exec(
-        db,
-        "DELETE FROM calendar_events WHERE calendar_id IN \
-         (SELECT id FROM calendars WHERE account_id = ?)",
-        vec![id.get().into()],
-    )?;
-    exec(
-        db,
-        "DELETE FROM calendars WHERE account_id = ?",
-        vec![id.get().into()],
-    )?;
-    Ok(deleted.rows_affected > 0)
+/// The next account may get the id again, so what no foreign key removes goes
+/// in the same transaction: left behind, it would be that account's.
+pub(crate) fn delete(db: &DatabaseConnection, id: AccountId) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        let deleted = account::Entity::delete_by_id(id.get())
+            .exec(txn)
+            .map_err(backend)?;
+        // Its messages went with it, and what the trigger kept of them.
+        kept_mark::Entity::delete_many()
+            .filter(kept_mark::Column::AccountId.eq(id.get()))
+            .exec(txn)
+            .map_err(backend)?;
+        // Its invitation calendar, its events and their fired reminders,
+        // whose ids are given out again too.
+        for sql in [
+            "DELETE FROM calendar_reminder_fires WHERE event_id IN \
+             (SELECT e.id FROM calendar_events AS e \
+              JOIN calendars AS c ON c.id = e.calendar_id WHERE c.account_id = ?)",
+            "DELETE FROM calendar_events WHERE calendar_id IN \
+             (SELECT id FROM calendars WHERE account_id = ?)",
+            "DELETE FROM calendars WHERE account_id = ?",
+            // A saved search names the account inside its JSON.
+            "DELETE FROM saved_searches WHERE CASE WHEN json_valid(search) THEN \
+             json_extract(search, '$.scope.type') = 'account' \
+             AND json_extract(search, '$.scope.data') = ? END",
+        ] {
+            exec(txn, sql, vec![id.get().into()])?;
+        }
+        Ok(deleted.rows_affected > 0)
+    })
 }
 
 pub(crate) fn set_display_name(

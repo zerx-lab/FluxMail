@@ -7,6 +7,7 @@ use fluxmail_engine::{FutureRelease, RemoteError, RemoteErrorKind};
 use fluxmail_proto::JmapAccount;
 use serde::Deserialize;
 use serde_json::Value;
+use ureq::http::Uri;
 
 use crate::api::{
     CONTACTS, CORE, MAIL, MDN, PRINCIPALS, QUOTA, SIEVE, SUBMISSION, VACATION, WEBSOCKET, protocol,
@@ -27,6 +28,9 @@ pub(crate) struct Limits {
     pub(crate) max_calls: usize,
     /// `maxObjectsInGet`: ids in one `/get`.
     pub(crate) max_get: usize,
+    /// `maxObjectsInGet` as the server gives it, before it is fitted to
+    /// `maxSizeRequest`: where a server that truncates a `/get` cuts it.
+    pub(crate) server_max_get: usize,
     /// `maxObjectsInSet`: changes in one `/set`.
     pub(crate) max_set: usize,
     /// `maxSizeUpload`, when the server says.
@@ -209,9 +213,46 @@ struct CoreCapability {
 }
 
 impl Session {
-    /// Fetches the session resource at `url`.
+    /// Fetches the session resource at `url`. The URLs it names are taken
+    /// relative to where it was found, after redirects.
     pub(crate) fn fetch(http: &Http, url: &str, wanted: Option<&str>) -> Result<Self, RemoteError> {
-        Self::parse(&http.get_json(url)?, wanted)
+        let (bytes, found_at) = http.get_json(url)?;
+        let mut session = Self::parse(&bytes, wanted)?;
+        // A redirect to another host went without the credential. A URL that
+        // names no host would send it there after all.
+        let elsewhere = http.authorization().is_some() && host(url) != host(&found_at);
+        session.resolve_urls(&found_at, elsewhere)?;
+        Ok(session)
+    }
+
+    /// Makes the URLs of the resource absolute against `base`, where it was
+    /// found. `elsewhere` when the host of `base` may not be borrowed.
+    fn resolve_urls(&mut self, base: &str, elsewhere: bool) -> Result<(), RemoteError> {
+        // `ws` for `http` and `wss` for `https`.
+        let socket_base = base.replacen("http", "ws", 1);
+        let urls = [
+            Some(&mut self.api_url),
+            Some(&mut self.download_url),
+            Some(&mut self.upload_url),
+            self.event_source_url.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|url| (url, base))
+        .chain(
+            self.web_socket_push
+                .as_mut()
+                .map(|url| (url, socket_base.as_str())),
+        );
+        for (url, base) in urls {
+            if elsewhere && !names_host(url) {
+                return Err(protocol(format!(
+                    "the server redirected to another host, whose session names no host in {url}"
+                )));
+            }
+            *url = resolve(base, url);
+        }
+        Ok(())
     }
 
     /// The session in `bytes`, for the mail account `wanted` when named,
@@ -331,6 +372,7 @@ impl Session {
             limits: Limits {
                 max_calls: limit(core.max_calls_in_request, DEFAULT_MAX_CALLS),
                 max_get: limit(core.max_objects_in_get, DEFAULT_MAX_OBJECTS),
+                server_max_get: limit(core.max_objects_in_get, DEFAULT_MAX_OBJECTS),
                 max_set: limit(core.max_objects_in_set, DEFAULT_MAX_OBJECTS),
                 max_upload: core.max_size_upload,
                 max_request: core.max_size_request,
@@ -454,6 +496,87 @@ pub(crate) fn session_url(endpoint: &str) -> String {
     }
 }
 
+/// The host of `url`, lowercase.
+fn host(url: &str) -> Option<String> {
+    url.parse::<Uri>().ok()?.host().map(str::to_ascii_lowercase)
+}
+
+/// The scheme `reference` starts with, if it has one, and what follows.
+fn split_scheme(reference: &str) -> (Option<&str>, &str) {
+    match reference.split_once(':') {
+        Some((scheme, rest))
+            if scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte)) =>
+        {
+            (Some(scheme), rest)
+        }
+        _ => (None, reference),
+    }
+}
+
+/// Whether the URL `reference` names a host of its own.
+fn names_host(reference: &str) -> bool {
+    split_scheme(reference)
+        .1
+        .strip_prefix("//")
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '?', '#']))
+}
+
+/// `reference`, a URL the session resource names, made absolute against
+/// `base`, where the resource was found (RFC 3986 §5.2). The text is joined
+/// as it is, so the `{variables}` of a template stay. A URL with a scheme and
+/// no host, as Cyrus names its WebSocket (`wss:/jmap/ws/`), gets the base's
+/// host.
+fn resolve(base: &str, reference: &str) -> String {
+    let (scheme, rest) = split_scheme(reference);
+    let (base_scheme, base_rest) = base.split_once("://").unwrap_or(("https", base));
+    if names_host(reference) {
+        return match scheme {
+            Some(_) => reference.to_owned(),
+            None => format!("{base_scheme}:{rest}"),
+        };
+    }
+    let (authority, base_path) =
+        base_rest.split_at(base_rest.find(['/', '?', '#']).unwrap_or(base_rest.len()));
+    let base_path = base_path.split(['?', '#']).next().unwrap_or_default();
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let path = if rest.starts_with('/') {
+        rest.to_owned()
+    } else if rest.is_empty() || rest.starts_with(['?', '#']) {
+        format!("{base_path}{rest}")
+    } else {
+        let directory = base_path
+            .rsplit_once('/')
+            .map_or("", |(directory, _)| directory);
+        format!("{directory}/{rest}")
+    };
+    let scheme = scheme.unwrap_or(base_scheme);
+    format!("{scheme}://{authority}{}", without_dot_segments(&path))
+}
+
+/// `path`, with its query, without `.` and `..` segments (RFC 3986 §5.2.4).
+fn without_dot_segments(path: &str) -> String {
+    let (path, query) = path.split_at(path.find(['?', '#']).unwrap_or(path.len()));
+    let mut kept: Vec<&str> = Vec::new();
+    let mut segments = path.split('/').skip(1).peekable();
+    while let Some(segment) = segments.next() {
+        if segment != "." && segment != ".." {
+            kept.push(segment);
+            continue;
+        }
+        if segment == ".." {
+            kept.pop();
+        }
+        // A last one leaves the slash of its directory.
+        if segments.peek().is_none() {
+            kept.push("");
+        }
+    }
+    format!("/{}{query}", kept.join("/"))
+}
+
 /// Expands the level-1 URI template `template` (RFC 6570 simple string
 /// expansion, all JMAP needs): each `{name}` becomes the percent-encoded
 /// value of the variable of that name, nothing when there is none.
@@ -527,6 +650,51 @@ mod tests {
     }
 
     #[test]
+    fn urls_resolve_against_where_the_session_was_found() {
+        let base = "https://mail.example.com:8443/.well-known/jmap?x=1";
+        for (reference, resolved) in [
+            ("/jmap/", "https://mail.example.com:8443/jmap/"),
+            (
+                "api/{accountId}/",
+                "https://mail.example.com:8443/.well-known/api/{accountId}/",
+            ),
+            (
+                "../up/./{accountId}?type={type}",
+                "https://mail.example.com:8443/up/{accountId}?type={type}",
+            ),
+            (
+                "//files.example.com/{blobId}",
+                "https://files.example.com/{blobId}",
+            ),
+            (
+                "https://files.example.com/{blobId}",
+                "https://files.example.com/{blobId}",
+            ),
+            // Left as it is, for the HTTPS-only client to refuse.
+            ("http://plain.example.com/", "http://plain.example.com/"),
+            ("wss:/jmap/ws/", "wss://mail.example.com:8443/jmap/ws/"),
+            ("wss:///jmap/ws/", "wss://mail.example.com:8443/jmap/ws/"),
+        ] {
+            assert_eq!(resolve(base, reference), resolved, "{reference}");
+        }
+    }
+
+    #[test]
+    fn a_session_from_another_host_lends_it_to_no_url() {
+        let mut session = Session::parse(&doc(json!({})), None).unwrap();
+        // URLs that name their host were never taken from the redirect.
+        session
+            .resolve_urls("https://other.example.com/jmap/session", true)
+            .unwrap();
+        assert_eq!(session.api_url, "https://x/api");
+        "/jmap/api".clone_into(&mut session.api_url);
+        let error = session
+            .resolve_urls("https://other.example.com/jmap/session", true)
+            .unwrap_err();
+        assert!(error.message.contains("another host"), "{}", error.message);
+    }
+
+    #[test]
     fn limits_and_capabilities_are_read() {
         let session = Session::parse(&doc(json!({})), None).unwrap();
         assert_eq!(session.account_id, "A1");
@@ -535,6 +703,7 @@ mod tests {
             Limits {
                 max_calls: 4,
                 max_get: 10,
+                server_max_get: 10,
                 max_set: 20,
                 max_upload: Some(1000),
                 max_request: None,

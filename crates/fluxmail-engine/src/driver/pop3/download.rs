@@ -8,7 +8,7 @@ use mail_parser::{DateTime, MessageParser};
 use sha2::{Digest, Sha256};
 
 use super::super::{Between, Reply, Request, Scope};
-use super::{Transaction, check_maildrop, is_refusal, protocol, unsupported};
+use super::{Transaction, check_maildrop, protocol, unsupported};
 use crate::driver::{keep_body, text_of, unread};
 use crate::engine::senders::Admission;
 use crate::engine::{notify, senders};
@@ -18,17 +18,31 @@ use crate::pop::History;
 use crate::shared::{Ctx, Locked};
 use crate::{
     BodyState, Error, MailboxRecord, MessageLocation, MessageText, NewMessage, PopEntry,
-    ThreadLinks,
+    RemoteError, RemoteErrorKind, ThreadLinks,
 };
 
-const INBOX: &str = "INBOX";
+pub(super) const INBOX: &str = "INBOX";
+
+/// After this many downloads of one message in a row have ended the
+/// connection, the others are taken without it.
+const STALL_LIMIT: u32 = 3;
+
+/// How long such a message waits (in seconds) for its next try.
+const STALL_RETRY: i64 = 60 * 60;
 
 impl History {
     fn is_historical(&self, uid: &str) -> bool {
         self.deferred.contains(uid) || self.initial.contains(uid)
     }
 
-    fn save(&self, ctx: &Ctx<'_>, inbox: MailboxId) -> Result<(), Error> {
+    /// Whether the sync goes on without the message `uid`.
+    fn is_stalled(&self, uid: &str) -> bool {
+        self.stalled
+            .get(uid)
+            .is_some_and(|stall| stall.failures >= STALL_LIMIT)
+    }
+
+    pub(super) fn save(&self, ctx: &Ctx<'_>, inbox: MailboxId) -> Result<(), Error> {
         let state = self.sync_state()?;
         let mut storage = ctx.lock()?;
         check_maildrop(&storage, ctx.account, &self.maildrop)?;
@@ -43,12 +57,13 @@ impl History {
         present: &HashSet<&str>,
         downloaded: &HashMap<String, i64>,
     ) -> Result<(), Error> {
-        let before = self.deferred.len() + self.initial.len();
+        let before = self.deferred.len() + self.initial.len() + self.stalled.len();
         let outstanding =
             |uid: &String| present.contains(uid.as_str()) && !downloaded.contains_key(uid);
         self.deferred.retain(outstanding);
         self.initial.retain(outstanding);
-        if self.deferred.len() + self.initial.len() != before {
+        self.stalled.retain(|uid, _| outstanding(uid));
+        if self.deferred.len() + self.initial.len() + self.stalled.len() != before {
             self.save(ctx, inbox)?;
         }
         Ok(())
@@ -175,7 +190,7 @@ impl Transaction<'_> {
         ctx: &Ctx<'_>,
         inbox: MailboxId,
         between: &mut Between<'_>,
-    ) -> Result<ControlFlow<(), Option<Error>>, Error> {
+    ) -> Result<ControlFlow<Option<RemoteError>, Option<RemoteError>>, Error> {
         self.fetch_page(
             ctx,
             inbox,
@@ -192,11 +207,13 @@ impl Transaction<'_> {
         count: u32,
     ) -> Result<(), Error> {
         match self.fetch_page(ctx, inbox, count, true, &mut |_| ControlFlow::Continue(()))? {
-            ControlFlow::Continue(refusal) => refusal.map_or(Ok(()), Err),
-            ControlFlow::Break(()) => Err(Error::SyncStopped),
+            ControlFlow::Continue(refusal) => refusal.map_or(Ok(()), |error| Err(error.into())),
+            ControlFlow::Break(_) => Err(Error::SyncStopped),
         }
     }
 
+    /// Downloads the next `count` messages. What it returns either way is the
+    /// first refusal of one of them; it breaks when the round is over.
     fn fetch_page(
         &mut self,
         ctx: &Ctx<'_>,
@@ -204,7 +221,7 @@ impl Transaction<'_> {
         count: u32,
         older: bool,
         between: &mut Between<'_>,
-    ) -> Result<ControlFlow<(), Option<Error>>, Error> {
+    ) -> Result<ControlFlow<Option<RemoteError>, Option<RemoteError>>, Error> {
         self.prepare_history(ctx, inbox)?;
         let page = self.page_kind(older);
         let mut cursor = 0;
@@ -217,20 +234,93 @@ impl Transaction<'_> {
             }
             for entry in entries {
                 if between(self).is_break() || self.signals.is_stopped() {
-                    return Ok(ControlFlow::Break(()));
+                    return Ok(ControlFlow::Break(refusal));
                 }
                 let announce = !older && !self.is_historical(&entry.uid);
                 match self.download_one(ctx, inbox, entry, announce) {
                     Ok(()) => remaining -= 1,
-                    Err(error) if is_refusal(&error) => {
+                    Err(Error::Remote(error)) if error.is_refusal() => {
                         refusal.get_or_insert(error);
                     }
                     Err(error) => return Err(error),
                 }
             }
         }
+        let retried = if older {
+            ControlFlow::Continue(())
+        } else {
+            self.retry_stalled(ctx, inbox, between, &mut refusal)?
+        };
         self.update_older(ctx, inbox)?;
-        Ok(ControlFlow::Continue(refusal))
+        Ok(match retried {
+            ControlFlow::Continue(()) => ControlFlow::Continue(refusal),
+            ControlFlow::Break(()) => ControlFlow::Break(refusal),
+        })
+    }
+
+    /// Tries the messages the others were taken without, now that those are
+    /// in: the one that has waited longest once its time has come and, when
+    /// it comes through, the rest. Breaks when the round is over: `between`
+    /// said so, or one of them ended the connection again, which is no news
+    /// about the account. The next round then does without, or a message that
+    /// always does so would keep the server from ever deleting anything.
+    fn retry_stalled(
+        &mut self,
+        ctx: &Ctx<'_>,
+        inbox: MailboxId,
+        between: &mut Between<'_>,
+        refusal: &mut Option<RemoteError>,
+    ) -> Result<ControlFlow<()>, Error> {
+        let Some((_, history)) = self
+            .history
+            .as_ref()
+            .filter(|(_, history)| !history.stalled.is_empty() && !history.unsettled)
+        else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let mut waiting: Vec<(i64, PopEntry)> = self
+            .entries
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| {
+                !self.downloaded.contains_key(&entry.uid) && history.is_stalled(&entry.uid)
+            })
+            .filter_map(|entry| Some((history.stalled.get(&entry.uid)?.at, entry.clone())))
+            .collect();
+        waiting.sort_by_key(|(at, _)| *at);
+        let now = ctx.shared.clock.now();
+        if waiting
+            .first()
+            .is_none_or(|(at, _)| now.saturating_sub(*at) < STALL_RETRY)
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
+        for (_, entry) in waiting {
+            if between(self).is_break() || self.signals.is_stopped() {
+                return Ok(ControlFlow::Break(()));
+            }
+            let announce = !self.is_historical(&entry.uid);
+            match self.download_one(ctx, inbox, entry, announce) {
+                Ok(()) => {}
+                Err(Error::Remote(error)) if error.is_refusal() => {
+                    refusal.get_or_insert(error);
+                }
+                Err(Error::Remote(error)) if error.kind == RemoteErrorKind::Unreachable => {
+                    log::warn!(
+                        "account {}: a message still cannot be downloaded: {error}",
+                        ctx.account
+                    );
+                    if let Some((inbox, history)) = &mut self.history {
+                        history.unsettled = true;
+                        history.save(ctx, *inbox)?;
+                    }
+                    return Ok(ControlFlow::Break(()));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     pub(super) fn prepare_history(&mut self, ctx: &Ctx<'_>, inbox: MailboxId) -> Result<(), Error> {
@@ -239,9 +329,13 @@ impl Transaction<'_> {
             return Ok(());
         }
         let state = ctx.lock()?.mailbox(inbox)?.and_then(|row| row.sync_state);
-        if let Some(history) = History::read(state.as_deref())?
+        if let Some(mut history) = History::read(state.as_deref())?
             && history.maildrop == self.prefix
         {
+            // The server has taken the sign-in: earlier doubts are over.
+            if history.refused_since.take().is_some() {
+                history.save(ctx, inbox)?;
+            }
             self.history = Some((inbox, history));
             return Ok(());
         }
@@ -251,6 +345,10 @@ impl Transaction<'_> {
             maildrop: self.prefix.clone(),
             deferred: HashSet::new(),
             initial: HashSet::new(),
+            stalled: HashMap::new(),
+            refused_since: None,
+            refused_at: None,
+            unsettled: false,
         };
         // Migrate the former "synced" marker using the old paging boundary.
         // With no surviving anchor, the next page is treated as history.
@@ -282,7 +380,7 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    fn is_historical(&self, uid: &str) -> bool {
+    pub(super) fn is_historical(&self, uid: &str) -> bool {
         self.history
             .as_ref()
             .is_some_and(|(_, history)| history.is_historical(uid))
@@ -297,6 +395,12 @@ impl Transaction<'_> {
             .unwrap_or(0)
     }
 
+    pub(super) fn is_stalled(&self, uid: &str) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|(_, history)| history.is_stalled(uid))
+    }
+
     fn is_deferred(&self, uid: &str) -> bool {
         self.history
             .as_ref()
@@ -307,16 +411,18 @@ impl Transaction<'_> {
         let entries = self.entries.as_deref().unwrap_or_default();
         if older {
             if entries.iter().any(|entry| {
-                self.is_deferred(&entry.uid) && !self.downloaded.contains_key(&entry.uid)
+                self.is_deferred(&entry.uid)
+                    && !self.downloaded.contains_key(&entry.uid)
+                    && !self.is_stalled(&entry.uid)
             }) {
                 Page::History
             } else {
                 Page::Missing(self.newest_downloaded())
             }
-        } else if entries
-            .iter()
-            .any(|entry| self.downloaded.contains_key(&entry.uid) || !self.is_deferred(&entry.uid))
-        {
+        } else if entries.iter().any(|entry| {
+            self.downloaded.contains_key(&entry.uid)
+                || !self.is_deferred(&entry.uid) && !self.is_stalled(&entry.uid)
+        }) {
             Page::Arrivals
         } else {
             // Retention or remote deletion removed every downloaded message.
@@ -339,6 +445,7 @@ impl Transaction<'_> {
                 break;
             };
             if !self.downloaded.contains_key(&entry.uid)
+                && !self.is_stalled(&entry.uid)
                 && match kind {
                     Page::Arrivals => !self.is_deferred(&entry.uid),
                     Page::History => self.is_deferred(&entry.uid),
@@ -364,6 +471,7 @@ impl Transaction<'_> {
             .enumerate()
             .any(|(index, entry)| {
                 !self.downloaded.contains_key(&entry.uid)
+                    && !self.is_stalled(&entry.uid)
                     && (index < newest || self.is_historical(&entry.uid))
             });
         let mut storage = ctx.lock()?;
@@ -384,10 +492,25 @@ impl Transaction<'_> {
         if self.downloaded.contains_key(&entry.uid) {
             return Ok(());
         }
-        let raw = self.session.retrieve(entry.number)?;
+        let raw = match self.session.retrieve(entry.number) {
+            Ok(raw) => raw,
+            Err(error) => {
+                // A download cut off by a stop says nothing about the
+                // message.
+                if error.kind == RemoteErrorKind::Unreachable && !self.signals.is_stopped() {
+                    self.note_stall(ctx, entry.uid)?;
+                }
+                return Err(error.into());
+            }
+        };
+        if let Some((inbox, history)) = &mut self.history
+            && history.stalled.remove(&entry.uid).is_some()
+        {
+            history.save(ctx, *inbox)?;
+        }
         let listing = parse::listing(&raw);
         let text = message_text(&raw);
-        let (news, admission) = self.store(
+        self.take_in(
             ctx,
             inbox,
             Download {
@@ -397,7 +520,34 @@ impl Transaction<'_> {
                 text,
             },
             announce,
-        )?;
+        )
+    }
+
+    /// Counts a download of the message `uid` that ended the connection.
+    fn note_stall(&mut self, ctx: &Ctx<'_>, uid: String) -> Result<(), Error> {
+        let Some((inbox, history)) = &mut self.history else {
+            return Ok(());
+        };
+        let stall = history.stalled.entry(uid).or_default();
+        stall.failures = stall.failures.saturating_add(1);
+        stall.at = ctx.shared.clock.now();
+        if stall.failures == STALL_LIMIT {
+            *self.incomplete = true;
+        }
+        history.save(ctx, *inbox)
+    }
+
+    /// Stores a downloaded message and, when it is one to `announce` (it
+    /// arrived, rather than being read back from the history), screens it,
+    /// notes it for the rules and announces it.
+    pub(super) fn take_in(
+        &mut self,
+        ctx: &Ctx<'_>,
+        inbox: MailboxId,
+        download: Download,
+        announce: bool,
+    ) -> Result<(), Error> {
+        let (news, admission) = self.store(ctx, inbox, download, announce)?;
         if announce {
             let mut storage = ctx.lock()?;
             let news = senders::settle(ctx.shared, &mut storage, ctx.account, admission, news);
@@ -412,7 +562,7 @@ impl Transaction<'_> {
     /// Stores a downloaded message in the inbox. Returns the ids of the
     /// unread messages that were stored (none when it was stored before),
     /// and, for one that `arrived` just now, what its sender made of it.
-    pub(super) fn store(
+    fn store(
         &mut self,
         ctx: &Ctx<'_>,
         inbox: MailboxId,
@@ -431,6 +581,11 @@ impl Transaction<'_> {
         let remote_id = format!("{key} {:x}", Sha256::digest(&raw));
         let now = ctx.shared.clock.now();
         let date = date_of(&raw, &listing, now);
+        // `LIST` did not say for every message.
+        let size = match entry.size {
+            0 => u32::try_from(raw.len()).unwrap_or(u32::MAX),
+            size => size,
+        };
         let mut storage = ctx.lock()?;
         check_maildrop(&storage, ctx.account, &self.prefix)?;
         let mut inserted = storage.insert_messages(
@@ -443,7 +598,7 @@ impl Transaction<'_> {
                 to: listing.to,
                 cc: listing.cc,
                 date,
-                size: entry.size,
+                size,
                 has_attachments: Some(text.has_attachments),
                 links: ThreadLinks {
                     message_id: listing.message_id,

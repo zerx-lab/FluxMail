@@ -5,7 +5,11 @@
 //! trusted that very certificate for the sender; holding a certificate, or
 //! having learned it from an earlier message, trusts nothing.
 
-use fluxmail_engine::{Crypto, KeyMaterial, Protect, Unprotected};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use fluxmail_crypto::Cryptography;
+use fluxmail_engine::{Clock, Crypto, KeyMaterial, Protect, Unprotected};
 use fluxmail_proto::{CryptoScheme, SignatureStatus};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CrlDistributionPoint,
@@ -13,7 +17,7 @@ use rcgen::{
     RevocationReason, RevokedCertParams, SanType, SerialNumber, date_time_ymd,
 };
 
-use crate::ring::{Ring, crypto, import_one, inner, public_only, stored};
+use crate::ring::{NOW, Ring, crypto, import_one, inner, public_only, stored};
 
 const CRL_URL: &str = "http://ca.example/ca.crl";
 
@@ -611,6 +615,130 @@ fn an_intermediate_the_message_leaves_out_is_fetched_from_the_certificate() {
     // When the issuer cannot be fetched the path cannot be built.
     let found = open(&message, ALICE, &Ring::new().authority(&root.der));
     assert_eq!(status(&found), SignatureStatus::Untrusted);
+}
+
+#[test]
+fn certificates_that_all_issued_one_another_end_the_search() {
+    // Seven certificates of one name and key: every order of six of them
+    // is a path, and a message can carry as many as it likes.
+    let loop_key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.distinguished_name.push(DnType::CommonName, "Loop");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    params.not_before = date_time_ymd(2025, 1, 1);
+    params.not_after = date_time_ymd(2035, 1, 1);
+    let people: Vec<KeyMaterial> = (1..=7_u64)
+        .map(|serial| {
+            params.serial_number = Some(SerialNumber::from(serial));
+            let issuer = params.self_signed(&loop_key).unwrap();
+            let key = KeyPair::generate().unwrap();
+            let cert = leaf_params(ALICE)
+                .signed_by(&key, &Issuer::from_params(&params, &loop_key))
+                .unwrap();
+            let data = [cert.pem(), key.serialize_pem(), issuer.pem()].concat();
+            import_one(data.as_bytes(), None)
+        })
+        .collect();
+    let ring = people
+        .iter()
+        .fold(Ring::new(), |ring, person| ring.held(&public_only(person)));
+
+    let found = open(&sign(people.first().unwrap()), ALICE, &ring);
+    assert_eq!(status(&found), SignatureStatus::Untrusted);
+    assert!(
+        note(&found).contains("too many certificates"),
+        "{}",
+        note(&found)
+    );
+}
+
+/// Ten people certified by ten certificates of one authority's name and key,
+/// each naming its own place to fetch the authority above, which nobody has.
+fn certified_by_ten_places() -> Vec<KeyMaterial> {
+    let above = authority("Above", None, BasicConstraints::Unconstrained);
+    let loop_key = KeyPair::generate().unwrap();
+    (1..=10_u64)
+        .map(|serial| {
+            let mut params = pointing_to(&format!("http://ca.example/{serial}.cer"));
+            params.subject_alt_names.clear();
+            params.extended_key_usages.clear();
+            params.distinguished_name = rcgen::DistinguishedName::new();
+            params.distinguished_name.push(DnType::CommonName, "Loop");
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+            params.serial_number = Some(SerialNumber::from(serial));
+            let issuer = params
+                .signed_by(&loop_key, &Issuer::from_params(&above.params, &above.key))
+                .unwrap();
+            let key = KeyPair::generate().unwrap();
+            let cert = leaf_params(ALICE)
+                .signed_by(&key, &Issuer::from_params(&params, &loop_key))
+                .unwrap();
+            let data = [cert.pem(), key.serialize_pem(), issuer.pem()].concat();
+            import_one(data.as_bytes(), None)
+        })
+        .collect()
+}
+
+#[test]
+fn one_search_for_a_chain_asks_the_network_a_handful_of_times() {
+    let people = certified_by_ten_places();
+    let message = sign(people.first().unwrap());
+    let ring = people
+        .iter()
+        .fold(Ring::new(), |ring, person| ring.held(&public_only(person)));
+    let found = open(&message, ALICE, &ring);
+    assert_eq!(status(&found), SignatureStatus::Untrusted);
+    assert_eq!(ring.requested().len(), 8, "{:?}", ring.requested());
+}
+
+/// Twenty seconds pass between one look and the next.
+struct SlowClock(AtomicI64);
+
+impl Clock for SlowClock {
+    fn now(&self) -> i64 {
+        self.0.fetch_add(20, Ordering::Relaxed)
+    }
+}
+
+#[test]
+fn a_search_for_a_chain_stops_asking_when_its_time_is_up() {
+    let people = certified_by_ten_places();
+    let message = sign(people.first().unwrap());
+    let ring = people
+        .iter()
+        .fold(Ring::new(), |ring, person| ring.held(&public_only(person)));
+    Cryptography::new(Arc::new(SlowClock(AtomicI64::new(NOW))))
+        .unprotect(&message, Some(ALICE), &ring)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ring.requested().len(), 1, "{:?}", ring.requested());
+}
+
+#[test]
+fn nothing_is_fetched_once_no_more_certificates_would_be_tried() {
+    let real = ca();
+    let signer = issued(
+        &pointing_to("http://ca.example/real.cer"),
+        Some(&real),
+        false,
+    );
+    let message = sign(&signer);
+    // More certificates of the issuer's name than are ever tried, none of
+    // which issued the signer's.
+    let mut crowded = public_only(&signer);
+    for _ in 0..129 {
+        crowded.public.extend(ca().der);
+    }
+    let ring = Ring::new().held(&crowded);
+    let found = open(&message, ALICE, &ring);
+    assert!(
+        note(&found).contains("too many certificates"),
+        "{}",
+        note(&found)
+    );
+    assert_eq!(ring.requested(), Vec::<String>::new());
 }
 
 #[test]

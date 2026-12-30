@@ -18,6 +18,19 @@ use crate::client::JmapSession;
 use crate::state::{Backfill, DeltaState};
 
 impl StoreSession for JmapSession {
+    fn archive_total(&mut self, folder: &str) -> Result<Option<u32>, RemoteError> {
+        self.count_with_files(folder).map(Some)
+    }
+
+    fn archive_page(
+        &mut self,
+        folder: &str,
+        until: Option<i64>,
+        skip: u32,
+        count: u32,
+    ) -> Result<fluxmail_engine::ArchivePage, RemoteError> {
+        self.files_page(folder, until, skip, count)
+    }
     fn features(&self) -> StoreFeatures {
         StoreFeatures {
             push: self.session.event_source_url.is_some() || self.session.web_socket_push.is_some(),
@@ -110,6 +123,15 @@ impl StoreSession for JmapSession {
 
     fn unread_ids(&mut self, folder: &str, before: i64) -> Result<Vec<String>, RemoteError> {
         self.unread_ids(folder, before)
+    }
+
+    fn list_ids(
+        &mut self,
+        folder: &str,
+        criteria: &SearchCriteria,
+        _page: Option<&str>,
+    ) -> Result<(Vec<String>, Option<String>), RemoteError> {
+        self.matching_ids(folder, criteria).map(|ids| (ids, None))
     }
 
     fn mark_read(&mut self, ids: &[String]) -> Result<(), RemoteError> {

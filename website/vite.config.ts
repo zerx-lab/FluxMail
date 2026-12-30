@@ -6,7 +6,12 @@ import { defineConfig } from "vite";
 
 export default defineConfig(({ mode }) => ({
   server: { port: 3000 },
-  resolve: { tsconfigPaths: true },
+  resolve: {
+    tsconfigPaths: true,
+    // ESA runs V8 isolates without `node:module`, which React's Node build needs.
+    alias:
+      mode === "esa" ? [{ find: "react-dom/server", replacement: "react-dom/server.edge" }] : [],
+  },
   plugins:
     mode === "test"
       ? []
@@ -17,7 +22,10 @@ export default defineConfig(({ mode }) => ({
             server: { build: { inlineCss: true } },
           }),
           nitro({
-            preset: "bun",
+            // `--mode esa` builds a plain fetch handler for Alibaba Cloud ESA (see `esa.jsonc`).
+            preset: mode === "esa" ? "standard" : "bun",
+            // esa-cli joins the server into one file and breaks the load order of separate chunks.
+            inlineDynamicImports: mode === "esa",
             // Every page is static except /download, which reads the visitor's system per request.
             // Addresses without a language are answered per request too, by `src/start.ts`.
             // Nitro renders them, not Start: its pages are compressed and served as files.
@@ -34,9 +42,12 @@ export default defineConfig(({ mode }) => ({
               ],
               crawlLinks: true,
               failOnError: true,
+              // ESA answers /zh/help from `help.html`, but sends it to /zh/help/ for `help/index.html`.
+              autoSubfolderIndex: mode !== "esa",
               ignore: [/\/download$/],
             },
-            compressPublicAssets: { gzip: true, brotli: true },
+            // ESA compresses at the edge and would publish the extra files as pages of their own.
+            compressPublicAssets: mode !== "esa" && { gzip: true, brotli: true },
             routeRules: {
               "/**": {
                 headers: {

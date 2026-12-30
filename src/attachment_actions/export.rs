@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use fluxmail_host::quarantine;
 use fluxmail_proto::{Attachment, AttachmentAction, AttachmentRef, MessageId, PartId};
 use nsh_core::element::{blocking, open_path};
 use nsh_core::prelude::{file_dialog, spawn, untracked};
@@ -128,7 +129,7 @@ impl AttachmentActions {
                 .map_or(name, str::to_owned);
             data.validate(self.store).await?;
             // The system dialog already asked about replacing a file there.
-            blocking(move || write_file(&dest, &data.bytes))
+            blocking(move || save_as(&dest, &data.bytes))
                 .await
                 .map_err(|e| Message::Internal(e.to_string()))??;
             if let Some(source) = &data.source {
@@ -154,7 +155,7 @@ impl AttachmentActions {
         let open = self.exclusive(message, part, async move {
             let actions = self.bind_source(message, &source).await?;
             let data = actions.load(message, source).await?;
-            match policy(
+            let confirmed = match policy(
                 self.extensions,
                 message,
                 &data,
@@ -168,21 +169,32 @@ impl AttachmentActions {
                     ));
                 }
                 PolicyDecision::Confirm => {
-                    if !ui::confirm_destructive(
-                        nsh_core::t!("mail.reader.attachment_security_confirm_title"),
-                        "mail.reader.attachment_security_confirm_body",
-                        "mail.reader.attachment_security_confirm_action",
-                    )
-                    .await?
-                    {
+                    if !confirm_open().await? {
                         return Ok(());
                     }
+                    true
                 }
-                PolicyDecision::Allow | PolicyDecision::Warn => {}
-            }
+                PolicyDecision::Allow | PolicyDecision::Warn => false,
+            };
             let file_name = automatic_name(&attachment_filename(&data.attachment), 0);
             data.validate(self.store).await?;
-            let path = private_files::write(Purpose::Attachment, file_name, data.bytes).await?;
+            let path =
+                private_files::write(Purpose::Attachment, file_name, data.bytes.clone()).await?;
+            let copy = path.clone();
+            let marked = blocking(move || quarantine::mark(&copy))
+                .await
+                .map_err(|e| Message::Internal(e.to_string()))?;
+            // The system runs an unmarked program without asking.
+            if !marked && !confirmed {
+                let decision = match confirm_open().await {
+                    Ok(true) => data.validate(self.store).await.map(|()| true),
+                    result => result,
+                };
+                if !matches!(decision, Ok(true)) {
+                    private_files::discard(path).await;
+                    return decision.map(|_| ());
+                }
+            }
             if let Err(error) = open_path(path.clone()).await {
                 private_files::discard(path).await;
                 return Err(Message::Unavailable(error));
@@ -206,6 +218,22 @@ pub(super) async fn policy(
 ) -> Result<PolicyDecision, Message> {
     let report = data.inspect(extensions, message, action, false).await?;
     Ok(evaluate_action(&report, action))
+}
+
+async fn confirm_open() -> Result<bool, Message> {
+    ui::confirm_destructive(
+        nsh_core::t!("mail.reader.attachment_security_confirm_title"),
+        "mail.reader.attachment_security_confirm_body",
+        "mail.reader.attachment_security_confirm_action",
+    )
+    .await
+}
+
+/// Writes a file taken out of mail to the place the person chose.
+fn save_as(dest: &Path, bytes: &[u8]) -> Result<(), Message> {
+    write_file(dest, bytes)?;
+    quarantine::mark(dest);
+    Ok(())
 }
 
 pub(super) fn attachment_filename(attachment: &Attachment) -> String {
@@ -283,6 +311,7 @@ fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf
                     }
                     return Err(error);
                 }
+                quarantine::mark(&path);
                 return Ok(path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -322,6 +351,19 @@ mod tests {
         assert_eq!(std::fs::read(first).unwrap(), b"first");
         assert_eq!(std::fs::read(second).unwrap(), b"second");
         assert!(write_unique(dir, "../report.csv", b"escape").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_is_saved_out_of_mail_is_quarantined() {
+        let folder = tempfile::tempdir().unwrap();
+        let chosen = folder.path().join("chosen.command");
+        save_as(&chosen, b"#!/bin/sh\n").unwrap();
+        let beside = write_unique(folder.path(), "beside.command", b"#!/bin/sh\n").unwrap();
+        for path in [chosen, beside] {
+            let mark = xattr::get(&path, "com.apple.quarantine").unwrap();
+            assert!(mark.is_some(), "{}", path.display());
+        }
     }
 
     #[test]

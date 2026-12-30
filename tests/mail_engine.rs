@@ -859,7 +859,10 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() {
         let ada = account(&mut storage, "Ada", "ada@example.org");
         let inbox = mailbox(&mut storage, ada, "INBOX", MailboxRole::Inbox);
         let messages = (1..=51)
-            .map(|uid| cached_message(uid, &format!("Dispatch {uid:02}"), &format!("Body {uid}.")))
+            .map(|uid| NewMessage {
+                flags: MessageFlags::default(),
+                ..cached_message(uid, &format!("Dispatch {uid:02}"), &format!("Body {uid}."))
+            })
             .collect();
         storage.insert_messages(inbox, messages).unwrap();
     }
@@ -871,13 +874,33 @@ fn load_more_keeps_newest_mail_and_reaches_the_oldest_cached_row() {
         screen.enabled(LOAD_MORE) == Ok(true)
     })
     .unwrap();
-    app.press(LOAD_MORE).unwrap();
-    app.wait_for_gone(LOAD_MORE, GONE).unwrap();
-    app.wait_for("Dispatch 51").unwrap();
     const TOP: &str = "role:button[Back to top]";
     const NEWEST: &str = "id:pane-mailbox >> text:Dispatch 51";
     const OLDEST: &str = "id:pane-mailbox >> text:Dispatch 01";
-    assert!(!app.screen().matches(TOP).unwrap());
+    const UNREAD: &str = "id:pane-mailbox >> role:button[/^Unread/]";
+    const LOADING: &str = "id:pane-mailbox >> role:button[Loading…]";
+    // The command waits after the last row, out of view.
+    let bottom = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap().unwrap();
+        layout.bounds.bottom()
+    };
+    assert!(bottom(&app, LOAD_MORE) > bottom(&app, "id:pane-mailbox"));
+    // Under a filter only a press loads more, and it shows that it does.
+    app.press(UNREAD).unwrap();
+    app.settle();
+    // Rows are measured on the way, so the end moves on.
+    while app.scroll(LOAD_MORE, px(5000.0)).is_ok() {}
+    assert!(bottom(&app, LOAD_MORE) <= bottom(&app, "id:pane-mailbox"));
+    app.press(LOAD_MORE).unwrap();
+    app.wait_for(LOADING).unwrap();
+    app.wait_for_gone(LOADING, GONE).unwrap();
+    app.wait_for_gone(LOAD_MORE, GONE).unwrap();
+    app.press("id:pane-mailbox >> role:button[/^All/]").unwrap();
+    if app.screen().matches(TOP).unwrap() {
+        app.press(TOP).unwrap();
+    }
+    app.wait_for(NEWEST).unwrap();
+    app.wait_for_gone(TOP, GONE).unwrap();
     app.scroll(NEWEST, px(5000.0)).unwrap();
     app.press(OLDEST).unwrap();
     app.wait_for("id:pane-reader >> text:Body 1.").unwrap();
@@ -1012,7 +1035,7 @@ fn html_message_shows_complete_source_without_changing_remote_content_policy() {
     app.wait_for(
         "<html><body><p>HTML body</p><img src=\"https://cdn.example.org/banner.png\"><img src=\"http://leak.example.org/p.gif\"></body></html>",
     ).unwrap();
-    app.press("role:button[Close] >> nth=1").unwrap();
+    app.press("role:button[Close]").unwrap();
     app.wait_for_gone("Blocked content and raw HTML", GONE)
         .unwrap();
     assert!(!app.screen().matches("role:button[Mark as spam]").unwrap());
@@ -1081,7 +1104,7 @@ fn gmail_views_use_all_mail_without_showing_inbox_copies_in_archive() -> Result<
     if app.screen().matches(CURRENT)? {
         return Err("Gmail archive included a message still in Inbox".into());
     }
-    app.press("role:button[All Mail]")?;
+    app.press("id:pane-sidebar >> role:button[All Mail]")?;
     app.wait_for(CURRENT)?;
     app.wait_for(SAVED)?;
     app.press("role:button[Categories]")?;
@@ -1526,13 +1549,15 @@ fn attachment_center_filters_expand_without_changing_the_selected_files() -> Res
     app.type_text("id:attachment-search", "Observatory quote")?;
     app.wait_for_gone("address.txt", GONE)?;
     app.wait_for("quote.txt")?;
+    // A click selects the row and leaves the keyboard on it; Return opens.
     app.press("role:button[Preview quote.txt]")?;
+    app.press_key("enter")?;
     app.wait_for("Quarterly quotation")?;
     if app.screen().matches("role:button[Save all]")? {
         return Err("A filtered preview must not export hidden siblings".into());
     }
     app.press_key("escape")?;
-    app.press("id:attachment-select-all")?;
+    app.wait_for("1 selected")?;
     app.press("id:attachment-more")?;
     app.wait_for("address.txt")?;
     app.on_open_dialog(vec![output.path().to_owned()])?;
@@ -1544,6 +1569,7 @@ fn attachment_center_filters_expand_without_changing_the_selected_files() -> Res
         return Err("Expanding the group changed the files exported".into());
     }
     app.press("role:button[Preview quote.txt]")?;
+    app.press_key("enter")?;
     app.wait_for("Quarterly quotation")?;
     app.press("role:button[Next attachment]")?;
     app.wait_for("Terms of purchase")?;
@@ -1569,6 +1595,7 @@ fn a_long_attachment_name_stays_inside_its_tab_in_the_preview() -> Result<(), St
     app.press("role:tab[Attachment Center]")?;
     app.wait_for(LONG)?;
     app.press(&format!("role:button[Preview {LONG}]"))?;
+    app.press_key("enter")?;
     app.wait_for("Incident details")?;
     let tab = format!("role:button[{LONG}]");
     app.wait_for(&tab)?;
@@ -1756,6 +1783,7 @@ fn attachment_center_shows_unavailable_metadata_alongside_cached_results() -> Re
     app.press("role:button[Refresh attachments]")?;
     app.wait_for("text:/Attachment details unavailable/")?;
     app.press("role:button[Preview local.txt]")?;
+    app.press_key("enter")?;
     app.wait_for("Read offline")?;
     Ok(())
 }
@@ -2012,6 +2040,48 @@ fn an_svg_file_has_no_preview_where_there_is_no_web_view() -> Result<(), String>
         }
         if app.screen().matches(NO_PREVIEW)? == web_views {
             return Err(format!("web views {web_views}: the wrong stage shows"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_document_preview_says_it_is_loading_until_its_page_is_there() -> Result<(), String> {
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    const PAGE: &str = "id:attachment-page";
+    const LOADING: &str = "Opening preview…";
+    let pdf = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+    for fails in [false, true] {
+        let dir = tempdir().unwrap();
+        message_with_files(dir.path(), "Field trip", &[("plan.pdf", pdf)]);
+        let mut config = desktop_config(dir.path(), nsh_app_fluxmail::test_root(), Os::MacOs);
+        config.environment.web_views = true;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Field trip")?;
+        app.press("Field trip")?;
+        app.wait_for("role:button[Preview plan.pdf]")?;
+        app.press("role:button[Preview plan.pdf]")?;
+        app.wait_for(PAGE)?;
+        app.wait_for(LOADING)?;
+
+        let page = app.screen().id(PAGE)?;
+        let (kind, payload) = if fails {
+            (
+                EventKind::Error,
+                EventPayload::Map(vec![("message", PayloadValue::Str("gone".into()))]),
+            )
+        } else {
+            (EventKind::Load, EventPayload::None)
+        };
+        app.engine().control().dispatch_event(page, kind, payload);
+        app.run_for(Duration::from_millis(400))?;
+        if app.shows(LOADING) {
+            return Err(format!("still loading, fails {fails}"));
+        }
+        // A page that failed gives way to the document's text.
+        if app.screen().matches(PAGE)? == fails {
+            return Err(format!("the wrong view shows, fails {fails}"));
         }
     }
     Ok(())

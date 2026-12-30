@@ -4,6 +4,7 @@ description = "LDAPv3 (RFC 4511) directory client for FluxMail's mail engine, ov
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No `nsh-*` dependency, no async runtime and no C TLS stack: rustls runs on
 # the `ring` provider, which cross-builds to iOS and Android without cmake

@@ -7,10 +7,10 @@ use nsh_core::{geometry::Axis, prelude::*};
 use crate::ui::{
     button::{ButtonSize, Variant, sized_button, sized_icon_button},
     icon::Icon,
+    layout::while_laid_out,
     motion::settle,
     tokens::{
-        GROUP_INSET, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, control_height,
-        small_radius, touch_slop,
+        GROUP_INSET, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, small_radius, touch_slop,
     },
     tooltip::tip,
 };
@@ -32,7 +32,7 @@ pub(crate) fn calendar_toolbar(
         .py_2()
         .border_b(HAIRLINE)
         .border_color(move || theme().border)
-        .on_layout(move |bounds: &Bounds<Points>| on_width(bounds.size.width))
+        .on_layout(while_laid_out(move |bounds| on_width(bounds.size.width)))
         .child(
             view()
                 .flex_1()
@@ -110,7 +110,8 @@ pub(crate) fn period_switcher<T: Copy + PartialEq + 'static, const N: usize>(
     selected: impl Fn() -> T + Copy + 'static,
     on_select: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
-    let height = px(control_height().0 - 2.0 * GROUP_INSET.0);
+    // As tall as the buttons beside it.
+    let height = px(ButtonSize::Sm.height().0 - 2.0 * GROUP_INSET.0);
     tabs()
         .orientation(Axis::Horizontal)
         .accessibility_label(move || Some(SharedString::from(nsh_core::t!(label))))

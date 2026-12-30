@@ -507,8 +507,8 @@ fn the_rail_manages_folders_without_the_sidebar_or_the_mail() {
     }
     let mut app = desktop(dir.path());
     app.wait_for(ADA).unwrap();
-    app.press("role:button[Hide mailbox sidebar]").unwrap();
-    app.wait_for("role:button[Show mailbox sidebar]").unwrap();
+    app.press("role:button[Hide sidebar]").unwrap();
+    app.wait_for("role:button[Show sidebar]").unwrap();
     app.right_click(ADA).unwrap();
     app.press("text:Manage folders…").unwrap();
     app.wait_for("id:folder-management-list").unwrap();
@@ -1126,6 +1126,11 @@ fn a_gmail_category_chip_opens_its_category_and_shows_it_in_the_sidebar() {
         app.press(CATEGORIES).unwrap();
         app.wait_for_gone(&row, GONE).unwrap();
     }
+    app.press("id:pane-mailbox >> role:button[All Mail]")
+        .unwrap();
+    let all = "id:pane-sidebar >> role:button[All Mail]";
+    app.wait_for(all).unwrap();
+    assert!(app.screen().accessibility_state(all).unwrap().selected);
 }
 fn phone_with_root(dir: &Path, root: Root) -> Headless {
     let mut config = EngineConfig {
@@ -1321,7 +1326,13 @@ fn load_more_in_a_phones_correspondence_clears_the_navigation_bar() -> Result<()
     show_navigation_bar(&mut app)?;
     open_standalone_correspondence(&mut app)?;
     app.wait_for("role:button[Load more]")?;
+    // Rows are measured on the way, so the end moves on.
+    while app.scroll("role:button[Load more]", px(20_000.0)).is_ok() {}
     clears_the_navigation_bar(&app, "role:button[Load more]");
+    app.press("role:button[Load more]")?;
+    app.wait_for("role:button[Loading…]")?;
+    app.wait_for_gone("role:button[Load more]", GONE)?;
+    app.wait_for_gone("role:button[Loading…]", GONE)?;
     Ok(())
 }
 

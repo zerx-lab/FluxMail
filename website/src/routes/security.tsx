@@ -18,11 +18,11 @@ export const Route = createFileRoute("/security")({
 });
 
 function Security() {
-  const { security } = useCopy();
+  const { security, nav } = useCopy();
   const { data } = security;
   return (
     <>
-      <PageTitle title={security.title} lead={security.lead} />
+      <PageTitle kicker={nav.security} title={security.title} lead={security.lead} />
       <section aria-labelledby="places" className="shell pb-20 md:pb-28">
         <h2 id="places" className="text-title">
           {data.title}

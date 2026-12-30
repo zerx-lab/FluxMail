@@ -8,10 +8,10 @@ use std::collections::{HashMap, HashSet};
 use fluxmail_proto::SearchCriteria;
 use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, QuotaRoot};
 
-use super::{structure, sync};
+use super::{archive, export, structure, sync};
 use crate::driver::{Reply, Request, SearchApproval, StructureOf, Structures, keep_body, text_of};
 use crate::engine::keys;
-use crate::shared::Ctx;
+use crate::shared::{Ctx, Locked};
 use crate::{
     BodyPart, Error, MailSession, MessageLocation, NewMessage, RemoteError, RemoteErrorKind,
     RemoteMessage, Storage, StoredMailbox, ThreadLinks, Uid, parse,
@@ -49,6 +49,19 @@ pub(super) fn answer(
         Request::Older { mailbox, count } => {
             older(session, ctx, *mailbox, *count).map(|()| Reply::Done)
         }
+        Request::Archive { mailbox, count } => {
+            archive::batch(session, ctx, *mailbox, *count).map(Reply::Archived)
+        }
+        Request::OpenArchived { mailbox, remote } => {
+            open_archived(session, ctx, *mailbox, remote).map(Reply::Found)
+        }
+        Request::List {
+            mailbox, criteria, ..
+        } => export::list(session, ctx, *mailbox, criteria).map(|ids| Reply::Listed(ids, None)),
+        Request::Heads { mailbox, ids } => {
+            export::heads(session, ctx, *mailbox, ids).map(Reply::Heads)
+        }
+        Request::Raw { mailbox, id } => export::raw(session, ctx, *mailbox, id).map(Reply::Raw),
         Request::Search {
             mailboxes,
             criteria,
@@ -243,6 +256,11 @@ fn body(
         return whole(session, ctx, id, location, generation);
     }
     let (root, generation) = structure_of(session, ctx, id, location)?;
+    // One the server cannot describe is read whole; a message that is gone
+    // then says so.
+    let Some(root) = root else {
+        return whole(session, ctx, id, location, generation);
+    };
     if let Some((media, subtype)) = root.mime_type.split_once('/')
         && parse::protected_type(
             media,
@@ -280,9 +298,9 @@ pub(super) fn prefetch_body(
         return Ok(());
     }
     let (root, generation) = structure_of(session, ctx, id, location)?;
-    if root.parts.is_empty() {
+    let Some(root) = root.filter(|root| !root.parts.is_empty()) else {
         return Ok(());
-    }
+    };
     if let Some((media, subtype)) = root.mime_type.split_once('/')
         && parse::protected_type(
             media,
@@ -426,12 +444,14 @@ fn text_only(
 
 /// Select the message and return its structure and matching generation.
 /// Take the snapshot before SELECT, which can itself race a replacement.
+/// No structure when the server gives none: the message is gone, or the
+/// server cannot describe it.
 fn structure_of(
     session: &mut dyn MailSession,
     ctx: &Ctx<'_>,
     id: MessageId,
     location: &MessageLocation,
-) -> Result<(BodyPart, u64), Error> {
+) -> Result<(Option<BodyPart>, u64), Error> {
     let (cached, generation) = {
         let storage = ctx.lock()?;
         (
@@ -443,7 +463,7 @@ fn structure_of(
     };
     enter_message(session, ctx, id, location)?;
     if let Some(root) = cached.as_deref().and_then(structure::decode) {
-        return Ok((root, generation));
+        return Ok((Some(root), generation));
     }
     fetch_structure(session, ctx, id, location, generation)
 }
@@ -456,21 +476,21 @@ fn fetch_structure(
     id: MessageId,
     location: &MessageLocation,
     generation: u64,
-) -> Result<(BodyPart, u64), Error> {
-    let root = session
-        .fetch_structure(location.uid)?
-        .ok_or(Error::MessageGone(id))?;
+) -> Result<(Option<BodyPart>, u64), Error> {
+    let Some(root) = session.fetch_structure(location.uid)? else {
+        return Ok((None, generation));
+    };
     let bytes = structure::encode(&root);
     let mut storage = ctx.lock()?;
     if storage.attachment_generation(id)? != Some(generation) {
-        return Ok((root, generation));
+        return Ok((Some(root), generation));
     }
     if let Some(bytes) = bytes {
         storage.set_message_structure(id, bytes)?;
     }
     // Replacing a cached structure that could not be read changes it.
     let generation = storage.attachment_generation(id)?.unwrap_or(generation);
-    Ok((root, generation))
+    Ok((Some(root), generation))
 }
 
 /// Cache a decoded part only if requested and its source is still current.
@@ -483,6 +503,7 @@ fn fetch_part(
     cache: bool,
 ) -> Result<Vec<u8>, Error> {
     let (root, generation) = structure_of(session, ctx, id, location)?;
+    let root = root.ok_or(Error::MessageGone(id))?;
     let found = structure::find(&root, &part.0)
         .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
     let data = session
@@ -512,6 +533,7 @@ fn fetch_part_range(
     length: u64,
 ) -> Result<Vec<u8>, Error> {
     let (root, _) = structure_of(session, ctx, id, location)?;
+    let root = root.ok_or(Error::MessageGone(id))?;
     let found = structure::find(&root, &part.0)
         .ok_or_else(|| protocol(format!("message {id} has no part {}", part.0)))?;
     session
@@ -731,6 +753,40 @@ fn search(
     Ok(found)
 }
 
+/// Stores the message an archive batch found under the uid `remote`.
+fn open_archived(
+    session: &mut dyn MailSession,
+    ctx: &Ctx<'_>,
+    mailbox: MailboxId,
+    remote: &str,
+) -> Result<Vec<MessageSummary>, Error> {
+    let (stored, coverage) = {
+        let storage = ctx.lock()?;
+        let Some(stored) = storage.mailbox(mailbox)? else {
+            return Err(Error::MailboxNotFound(mailbox));
+        };
+        (stored, storage.archive_coverage(mailbox)?)
+    };
+    let uid_validity = session.enter(&stored.remote)?;
+    let numbered = |epoch: Option<String>| epoch == Some(uid_validity.to_string());
+    let mut found = Vec::new();
+    // Under another numbering the uid names another message, or none.
+    if stored.uid_validity != Some(uid_validity) || !numbered(coverage.map(|known| known.epoch)) {
+        return Ok(found);
+    }
+    let uid = remote
+        .parse()
+        .map_err(|_| protocol(format!("{remote} is no uid")))?;
+    let hits = Hits {
+        uid_validity,
+        uids: vec![uid],
+        chained: None,
+        selected: true,
+    };
+    store_hits(session, ctx, &stored, hits, &mut found, &mut None, None)?;
+    Ok(found)
+}
+
 /// What a search found in one mailbox.
 struct Hits {
     uid_validity: u32,
@@ -808,7 +864,9 @@ fn store_hits(
     }
     found.extend(storage.summaries(&known_ids)?);
     if !fetched.is_empty() {
+        let uids = arrived_since(stored, &fetched);
         let inserted = storage.insert_messages(mailbox, fetched)?;
+        note_ahead(ctx, &storage, stored, &uids)?;
         let announced: Vec<MessageSummary> = inserted
             .added
             .iter()
@@ -820,6 +878,41 @@ fn store_hits(
         }
         found.extend(inserted.added);
     }
+    Ok(())
+}
+
+/// The uids of those of `fetched` that arrived after what the last sync of
+/// `stored` read. A mailbox never synced has no news.
+fn arrived_since(stored: &StoredMailbox, fetched: &[NewMessage]) -> Vec<Uid> {
+    let Some(status) = stored.status else {
+        return Vec::new();
+    };
+    let from = status.uid_next.unwrap_or(1);
+    fetched
+        .iter()
+        .map(|message| message.uid)
+        .filter(|&uid| uid >= from)
+        .collect()
+}
+
+/// Notes the messages just stored at `uids` of `stored`, which the round that
+/// reads them is to treat as news all the same.
+fn note_ahead(
+    ctx: &Ctx<'_>,
+    storage: &Locked<'_>,
+    stored: &StoredMailbox,
+    uids: &[Uid],
+) -> Result<(), Error> {
+    let (Some(&lowest), Some(&highest)) = (uids.iter().min(), uids.iter().max()) else {
+        return Ok(());
+    };
+    let noted: Vec<(MessageId, u64)> = storage
+        .refs_in(stored.mailbox.id, lowest..=highest)?
+        .into_iter()
+        .filter(|message| uids.contains(&message.uid))
+        .map(|message| (message.id, u64::from(message.uid)))
+        .collect();
+    ctx.signals.ahead.note_numbered(stored.mailbox.id, noted);
     Ok(())
 }
 
@@ -928,8 +1021,10 @@ fn thread(
             .iter()
             .map(parse::envelope)
             .collect();
+        let uids = arrived_since(&stored, &fetched);
         let mut storage = ctx.lock()?;
         let inserted = storage.insert_messages(mailbox, fetched)?;
+        note_ahead(ctx, &storage, &stored, &uids)?;
         let announced: Vec<MessageSummary> = inserted
             .added
             .into_iter()

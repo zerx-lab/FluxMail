@@ -24,24 +24,16 @@ pub(super) fn dialog(
     });
     let secret_keys = backup.secret_keys;
     let name = SharedString::from(backup.name.clone());
-    let accounts = backup
-        .accounts
-        .iter()
-        .cloned()
-        .map(|address| {
-            let title = SharedString::from(address.to_string());
-            view()
-                .gap_0p5()
-                .child(ui::caption(title))
-                .child(ui::note(move || {
-                    nsh_core::t!(if store.has_address(&address) {
-                        "data.restore.will_keep"
-                    } else {
-                        "data.restore.will_add"
-                    })
-                }))
-        })
-        .collect::<Vec<_>>();
+    let accounts = backup.accounts.iter().cloned().map(|address| {
+        let title = address.to_string();
+        ui::setting(move || title.clone()).control(ui::note(move || {
+            nsh_core::t!(if store.has_address(&address) {
+                "data.restore.will_keep"
+            } else {
+                "data.restore.will_add"
+            })
+        }))
+    });
     let counts = [
         ("data.restore.contacts", backup.contacts),
         ("data.restore.searches", backup.saved_searches),
@@ -50,8 +42,22 @@ pub(super) fn dialog(
     ]
     .into_iter()
     .filter(|(_, count)| *count > 0)
-    .map(|(key, count)| ui::note(move || nsh_core::t!(key, count = count)))
-    .collect::<Vec<_>>();
+    .map(|(key, count)| ui::setting(tr(key)).control(ui::note(count.to_string())));
+    let contents = accounts.chain(counts).fold(ui::form(), ui::Form::row);
+    let contents = if secret_keys {
+        contents.row(
+            view()
+                .gap_1()
+                .child(
+                    ui::text_field("data.restore.passphrase", passphrase)
+                        .masked()
+                        .inline(),
+                )
+                .child(ui::note(tr("data.restore.passphrase_hint"))),
+        )
+    } else {
+        contents
+    };
     let restore = move || {
         let secret = passphrase.get_untracked();
         batch(|| {
@@ -80,27 +86,10 @@ pub(super) fn dialog(
     form_dialog(
         "data.restore.title",
         close,
-        ui::dialog_body()
-            .gap_4()
-            .child(ui::note(name))
-            .children(accounts)
-            .child((!counts.is_empty()).then(|| view().gap_1().children(counts)))
-            .child(secret_keys.then(|| {
-                view()
-                    .gap_2()
-                    .child(
-                        ui::text_field("data.restore.passphrase", passphrase)
-                            .masked()
-                            .optional(),
-                    )
-                    .child(ui::note(tr("data.restore.passphrase_hint")))
-            }))
-            .child(
-                view()
-                    .gap_2()
-                    .child(ui::note(tr("data.restore.effect")))
-                    .child(ui::note(tr("data.restore.trust"))),
-            ),
+        ui::dialog_body().child(ui::form_section(
+            name,
+            contents.footer(tr("data.restore.effect")),
+        )),
         view()
             .flex_1()
             .gap_2()
@@ -118,7 +107,7 @@ pub(super) fn dialog(
                     .flex_row()
                     .justify_end()
                     .gap_2()
-                    .child(ui::button(Variant::Ghost, tr("common.cancel")).on_press(close))
+                    .child(ui::button(Variant::Outline, tr("common.cancel")).on_press(close))
                     .child(
                         ui::button(Variant::Primary, tr("data.restore.submit"))
                             .disabled(move || store.transferring())

@@ -68,7 +68,9 @@ fn pushed(nav: Nav, book: Book, place: Place) -> Vec<Pushed> {
             .into_iter()
             .filter(|page| match page {
                 MobileOver::ContactDetail => place == Place::Contacts,
-                MobileOver::SettingsSection | MobileOver::Extension(_) => true,
+                MobileOver::SettingsSection
+                | MobileOver::FluxMailAccount
+                | MobileOver::Extension(_) => true,
                 MobileOver::Contacts
                 | MobileOver::Attachments
                 | MobileOver::Calendar

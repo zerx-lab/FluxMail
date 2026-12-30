@@ -206,7 +206,6 @@ pub(super) fn mailboxes_dialog(
     };
     let body = ui::dialog_body()
         .gap_4()
-        .child(ui::note(tr("accounts.mailboxes.hint")))
         .child(server_view(
             move || known.get(),
             "accounts.mailboxes.loading",
@@ -269,7 +268,7 @@ pub(super) fn mailboxes_dialog(
                 view()
                     .gap_3()
                     .child(status)
-                    .child(choice)
+                    .child(ui::form().row(choice))
                     .child(when(
                         move || !default && picked.with(Option::is_none),
                         || ui::note(tr("accounts.mailboxes.first")),
@@ -280,16 +279,16 @@ pub(super) fn mailboxes_dialog(
         .child(when(needs_secret, move || {
             let on_submit = on_submit.clone();
             ui::cross_fade(
-                view()
-                    .gap_2()
-                    .child(
+                ui::form()
+                    .row(
                         ui::text_field(secret_label, secret)
                             .masked()
+                            .inline()
                             .disabled(move || saving.get())
                             .on_edit(move || error.set(None))
                             .on_submit(on_submit),
                     )
-                    .child(ui::note(tr("accounts.mailboxes.secret_hint"))),
+                    .footer(tr("accounts.mailboxes.secret_hint")),
             )
         }));
     let footer = ui::dialog_footer(
@@ -299,7 +298,7 @@ pub(super) fn mailboxes_dialog(
                 .justify_end()
                 .gap_2()
                 .child(
-                    ui::button(Variant::Ghost, tr("common.cancel"))
+                    ui::button(Variant::Outline, tr("common.cancel"))
                         .disabled(move || saving.get())
                         .on_press(dismiss.clone()),
                 )
@@ -313,7 +312,7 @@ pub(super) fn mailboxes_dialog(
     );
     tool_dialog(
         tr("accounts.mailboxes.title"),
-        ui::DIALOG_WIDTH,
+        ui::FORM_DIALOG_WIDTH,
         dismiss,
         body,
         footer,

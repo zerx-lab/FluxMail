@@ -13,6 +13,9 @@ pub(crate) const CONTENT_MAX_WIDTH: Points = px(560.0);
 /// The widest the welcome's column grows: a short form and its greeting.
 pub(crate) const WELCOME_MAX_WIDTH: Points = px(400.0);
 
+/// The widest a form of one short task grows, such as signing in.
+pub(crate) const TASK_MAX_WIDTH: Points = px(340.0);
+
 /// The widest an empty pane's explanation runs before it wraps.
 pub(crate) const PLACEHOLDER_MAX_WIDTH: Points = px(280.0);
 
@@ -68,17 +71,21 @@ pub(crate) fn main_min_size() -> Size<Points> {
     Size::new(px(900.0), px(560.0))
 }
 
-/// The mail's sidebar and message list as they first open, before the
+/// The tabs' sidebar and the message list as they first open, before the
 /// person drags them wider or narrower.
 pub(crate) const SIDEBAR_WIDTH: Points = px(248.0);
 pub(crate) const LIST_WIDTH: Points = px(380.0);
 
-/// The settings' column of sections.
-pub(crate) const SETTINGS_NAV_WIDTH: Points = px(220.0);
-
 /// How wide a dialog's panel grows: a short form, and the command palette.
 pub(crate) const DIALOG_WIDTH: Points = px(440.0);
 pub(crate) const PALETTE_WIDTH: Points = px(560.0);
+
+/// How wide a dialog of grouped rows grows: a label and its control fit
+/// beside each other.
+pub(crate) const FORM_DIALOG_WIDTH: Points = px(560.0);
+
+/// The width every select and field at the end of a form's row shares.
+pub(crate) const SELECT_WIDTH: Points = px(240.0);
 
 /// The column a short value's field keeps beside a wider one on its line
 /// (a port beside its host name): its label and five digits fit.
@@ -99,6 +106,9 @@ pub(crate) fn sidebar_row_height() -> Points {
         touch_target()
     }
 }
+
+/// The height of a band of underlined tabs, without the hairline under it.
+pub(crate) const TAB_BAND_HEIGHT: Points = px(44.0);
 
 /// The desktop mailbox row's least height: compact sender and date, subject,
 /// and one line of excerpt. The virtual list reserves this height before it
@@ -170,6 +180,15 @@ pub(crate) fn control_height() -> Points {
         px(28.0)
     } else {
         touch_target()
+    }
+}
+
+/// The least height of a grouped form's row, its padding included.
+pub(crate) fn form_row_height() -> Points {
+    if is_desktop() {
+        px(44.0)
+    } else {
+        px(touch_target().0 + 8.0)
     }
 }
 

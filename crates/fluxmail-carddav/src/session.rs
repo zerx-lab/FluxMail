@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use fluxmail_engine::{
-    AddressBookSession, BookChanges, BookState, Condition, RemoteAddressBook, RemoteCard,
+    AddressBookSession, BookChanges, BookState, Condition, Fetched, RemoteAddressBook, RemoteCard,
     RemoteEntry, RemoteError, RemoteErrorKind, Removed, Stored,
 };
 
@@ -157,7 +157,7 @@ impl CardDavSession {
             )?;
             match reply.status {
                 207 => {}
-                403 | 409 if names_precondition(&reply, "valid-sync-token") => {
+                403 | 409 | 412 if names_precondition(&reply, "valid-sync-token") => {
                     return Ok(Sync::UnknownToken);
                 }
                 403 | 404 | 405 | 415 | 501 => return Ok(Sync::Unsupported),
@@ -179,15 +179,14 @@ impl CardDavSession {
                 if href.ends_with('/') {
                     continue;
                 }
-                match member.status {
-                    Some(404) => {
-                        cards.insert(href, None);
-                    }
-                    Some(code) if !(200..300).contains(&code) => {}
-                    _ => {
-                        cards.insert(href, Some(member.props.etag.unwrap_or_default()));
-                    }
-                }
+                let etag = match member.status {
+                    Some(404 | 410) => None,
+                    // Any other failure is about a card that is there: it is
+                    // listed as changed, of a version unknown, to be read.
+                    Some(code) if !(200..300).contains(&code) => Some(String::new()),
+                    _ => Some(member.props.etag.unwrap_or_default()),
+                };
+                cards.insert(href, etag);
             }
             token = next;
             if !truncated {
@@ -215,12 +214,17 @@ impl CardDavSession {
         let mut entries = Vec::new();
         for member in self.propfind(book, "1", ETAG_PROPS)?.members {
             let href = resolve(book, &member.href);
-            if member.props.collection || href.ends_with('/') || same_resource(&href, book) {
+            if member.props.collection
+                || href.ends_with('/')
+                || same_resource(&href, book)
+                || matches!(member.status, Some(404 | 410))
+            {
                 continue;
             }
-            if let Some(etag) = member.props.etag {
-                entries.push(RemoteEntry { href, etag });
-            }
+            // A card whose entity tag the server failed to give is there
+            // all the same.
+            let etag = member.props.etag.unwrap_or_default();
+            entries.push(RemoteEntry { href, etag });
         }
         Ok(BookChanges::Full {
             state: BookState {
@@ -231,20 +235,26 @@ impl CardDavSession {
         })
     }
 
-    /// The card at `href` by `GET`; `None` when there is none.
-    fn get_card(&self, href: &str) -> Result<Option<RemoteCard>, RemoteError> {
+    /// Asks for the card at `href` by itself (`GET`) and adds what comes of
+    /// it to `found`: nothing when there is none.
+    fn get_card(&self, href: &str, found: &mut Fetched) -> Result<(), RemoteError> {
         let reply = self
             .http
             .call("GET", href, &[("Accept", "text/vcard")], &[])?;
         match reply.status {
-            200 => Ok(Some(RemoteCard {
+            200 => found.cards.push(RemoteCard {
                 href: href.to_owned(),
                 etag: reply.etag.unwrap_or_default(),
                 vcard: crlf(&String::from_utf8_lossy(&reply.body)),
-            })),
-            404 | 410 => Ok(None),
-            _ => Err(reply.error()),
+            }),
+            404 | 410 => {}
+            // The login, a rate limit or a server that is away: that is
+            // about every card, and ends the sync.
+            401 | 408 | 429 | 502..=504 => return Err(reply.error()),
+            // Anything else is about this card alone.
+            _ => found.unread.push(href.to_owned()),
         }
+        Ok(())
     }
 }
 
@@ -343,8 +353,11 @@ impl AddressBookSession for CardDavSession {
         }
     }
 
-    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Vec<RemoteCard>, RemoteError> {
-        let mut cards = Vec::with_capacity(hrefs.len());
+    fn fetch(&mut self, book: &str, hrefs: &[String]) -> Result<Fetched, RemoteError> {
+        let mut found = Fetched {
+            cards: Vec::with_capacity(hrefs.len()),
+            unread: Vec::new(),
+        };
         for batch in hrefs.chunks(MULTIGET_BATCH) {
             let mut body = String::from(
                 r#"<?xml version="1.0" encoding="utf-8"?>
@@ -362,22 +375,25 @@ impl AddressBookSession for CardDavSession {
                 &[("Depth", "1"), ("Content-Type", XML)],
                 body.as_bytes(),
             )?;
-            match reply.status {
-                207 => {}
+            let report = match reply.status {
+                // A report that is no XML may be so for one card alone (a
+                // control character in it), so each is asked for by itself.
+                207 => xml::parse(&reply.body).ok(),
                 // A server without `addressbook-multiget`.
-                403 | 405 | 415 | 501 => {
-                    for href in batch {
-                        cards.extend(self.get_card(href)?);
-                    }
-                    continue;
-                }
+                // A 500 too: sabre/dav answers the whole report with one for
+                // a card it cannot read. Asked for alone, only that card
+                // fails.
+                403 | 405 | 415 | 500 | 501 => None,
                 _ => return Err(reply.error()),
-            }
-            for member in xml::parse(&reply.body)?.members {
-                if member
-                    .status
-                    .is_some_and(|code| !(200..300).contains(&code))
-                {
+            };
+            let Some(report) = report else {
+                for href in batch {
+                    self.get_card(href, &mut found)?;
+                }
+                continue;
+            };
+            for member in report.members {
+                if matches!(member.status, Some(404 | 410)) {
                     continue;
                 }
                 let href = resolve(book, &member.href);
@@ -388,17 +404,21 @@ impl AddressBookSession for CardDavSession {
                     .find(|asked| same_resource(asked, &href))
                     .cloned()
                     .unwrap_or(href);
-                match (member.props.address_data, member.props.etag) {
-                    (Some(vcard), Some(etag)) => cards.push(RemoteCard {
-                        href,
-                        etag,
-                        vcard: crlf(&vcard),
-                    }),
-                    _ => cards.extend(self.get_card(&href)?),
+                match (member.status, member.props.address_data, member.props.etag) {
+                    (None | Some(200..=299), Some(vcard), Some(etag)) => {
+                        found.cards.push(RemoteCard {
+                            href,
+                            etag,
+                            vcard: crlf(&vcard),
+                        });
+                    }
+                    // A server may fail one card of a report and still give
+                    // it when asked for that one alone.
+                    _ => self.get_card(&href, &mut found)?,
                 }
             }
         }
-        Ok(cards)
+        Ok(found)
     }
 
     fn put(

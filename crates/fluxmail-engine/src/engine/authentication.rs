@@ -94,6 +94,7 @@ impl Engine {
         if let Some(results) = self.shared.authentications.get(id, self.shared.clock.now()) {
             return Ok(results);
         }
+        let _scope = self.shared.network.enter(account.id);
         let source = self.message_source(id)?;
         authenticate(&self.shared, id, &account, &source.raw)
     }
@@ -109,15 +110,17 @@ impl Engine {
             .first()
             .and_then(|summary| summary.from.as_ref())
             .and_then(|from| author_domain(&from.address));
+        let _scope = self.shared.network.enter(account.id);
         let source = self.message_source(message)?;
         let authentication = authentication_of(&self.shared, message, &account, &source.raw)?;
         let logo = self
             .shared
             .mail_auth
             .sender_logo(&source.raw, &authentication)?;
-        if let Some(domain) = domain {
-            remember_logo(&self.shared, &domain, &authentication, logo.clone())?;
-        }
+        let Some(domain) = domain.filter(|domain| speaks_for(&authentication, domain)) else {
+            return Ok(None);
+        };
+        remember_logo(&self.shared, &domain, &authentication, logo.clone())?;
         Ok(logo)
     }
 
@@ -154,6 +157,7 @@ impl Engine {
             return Ok(());
         };
         let account = self.message_account(message)?;
+        let _scope = self.shared.network.enter(account.id);
         let source = self.message_source(message)?;
         let authentication = authentication_of(&self.shared, message, &account, &source.raw)?;
         let logo = self
@@ -238,15 +242,30 @@ fn due_domain(
     Ok((!fresh).then_some(domain))
 }
 
+/// Whether the results are about mail of `domain`, the author's domain as the
+/// list shows it. The checks read the author from the message itself, and a
+/// forger may write one that is read in two ways.
+fn speaks_for(authentication: &MessageAuthentication, domain: &str) -> bool {
+    authentication
+        .dmarc
+        .from_domain
+        .as_deref()
+        .is_some_and(|checked| checked.eq_ignore_ascii_case(domain.trim_end_matches('.')))
+}
+
 /// Keeps what a checked message of `domain` says of the domain's logo:
-/// `found` is the logo the message earned. Tells the subscribers when what
-/// the domain shows changed.
+/// `found` is the logo the message earned. A message that turned out to be of
+/// another domain says nothing. Tells the subscribers when what the domain
+/// shows changed.
 fn remember_logo(
     shared: &Shared,
     domain: &str,
     authentication: &MessageAuthentication,
     found: Option<SenderLogo>,
 ) -> Result<(), Error> {
+    if !speaks_for(authentication, domain) {
+        return Ok(());
+    }
     let mut storage = shared.lock()?;
     let previous = storage.sender_logo(domain)?.and_then(|record| record.logo);
     let logo = match found {

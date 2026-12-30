@@ -221,10 +221,8 @@ impl StoreSession for Server {
         Ok(Delta {
             arrived: mail.iter().map(|item| item.id.clone()).collect(),
             upserted: mail,
-            removed: Vec::new(),
             state: "unchanged".into(),
-            more: false,
-            reset: false,
+            ..Delta::default()
         })
     }
 

@@ -29,13 +29,10 @@ pub(super) fn content(scope: Scope) -> impl IntoElement {
             ui::cross_fade(
                 view()
                     .gap_6()
-                    .child(ui::section(
-                        tr("security.autocrypt.title"),
-                        automatic_encryption(scope),
-                    ))
-                    .child(ui::section(
+                    .child(automatic_encryption(scope))
+                    .child(ui::form_section(
                         tr("security.revocation.title"),
-                        revocation(scope),
+                        ui::form().row(revocation(scope)),
                     ))
                     .child(ui::section(
                         tr("security.keyservers.title"),
@@ -105,46 +102,51 @@ fn automatic_encryption(scope: Scope) -> impl IntoElement {
             }
         });
     };
-    when(
-        move || account().is_some(),
-        move || {
-            view()
-                .gap_3()
-                .child(account_picker(store, account, move |id| {
-                    picked.set(Some(id));
-                }))
-                .child(
-                    when(
-                        move || preference.error().is_some(),
-                        move || {
-                            ui::error_state(
-                                "security.load_failed",
-                                move || {
-                                    preference
-                                        .error()
-                                        .map(|error| error.text())
-                                        .unwrap_or_default()
-                                },
-                                "common.retry",
-                                move || preference.refetch(),
-                            )
-                        },
-                    )
-                    .otherwise(move || {
-                        ui::switch_row(
-                            "security.autocrypt.mutual",
-                            Some("security.autocrypt.mutual_hint"),
-                            move || {
-                                preference.with(|value| value == Some(&AutocryptPreference::Mutual))
-                            },
-                            set,
-                        )
-                        .disabled(move || busy.get() || preference.loading())
-                    }),
+    let setting = move || {
+        when(
+            move || preference.error().is_some(),
+            move || {
+                ui::error_state(
+                    "security.load_failed",
+                    move || {
+                        preference
+                            .error()
+                            .map(|error| error.text())
+                            .unwrap_or_default()
+                    },
+                    "common.retry",
+                    move || preference.refetch(),
                 )
-        },
-    )
-    .otherwise(|| ui::note(tr("security.new.no_account")))
+            },
+        )
+        .otherwise(move || {
+            ui::switch_row(
+                "security.autocrypt.mutual",
+                Some("security.autocrypt.mutual_hint"),
+                move || preference.with(|value| value == Some(&AutocryptPreference::Mutual)),
+                set,
+            )
+            .disabled(move || busy.get() || preference.loading())
+        })
+    };
+    // No account, one, or a choice of them.
+    let accounts = computed(move || store.accounts().len().min(2));
+    dynamic(move || {
+        let accounts = accounts.get();
+        untracked(|| {
+            let form = ui::form();
+            let form = match accounts {
+                0 => form.row(ui::note(tr("security.new.no_account"))),
+                1 => form.row(setting()),
+                _ => form
+                    .row(account_picker(store, account, move |id| {
+                        picked.set(Some(id));
+                    }))
+                    .row(setting()),
+            };
+            ui::form_section(tr("security.autocrypt.title"), form)
+        })
+    })
 }
 
 fn revocation(scope: Scope) -> impl IntoElement {
@@ -183,7 +185,6 @@ fn keyservers(scope: Scope) -> impl IntoElement {
     let store = scope.store;
     view()
         .gap_3()
-        .child(ui::note(tr("security.keyservers.hint")))
         .child(fed(scope.keyservers, move || {
             each(
                 move || scope.keyservers.ready(Clone::clone).unwrap_or_default(),
@@ -218,7 +219,6 @@ fn authorities(scope: Scope) -> impl IntoElement {
     let trust = store.watch_smime_trust();
     view()
         .gap_3()
-        .child(ui::note(tr("security.authorities.hint")))
         .child(fed(trust, move || {
             view()
                 .child(each(
@@ -308,7 +308,6 @@ fn directories(scope: Scope) -> impl IntoElement {
     let store = scope.store;
     view()
         .gap_3()
-        .child(ui::note(tr("security.directories.hint")))
         .child(fed(scope.directories, move || {
             each(
                 move || scope.directories.ready(Clone::clone).unwrap_or_default(),

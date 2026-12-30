@@ -1,0 +1,107 @@
+# 发布后把 GitHub Release 同步到 CNB（cnb.cool/zerx-lab/FluxMail）：
+# 1. 从已发布的 Release 收集 6 个更新归档，用 UPDATE_SIGNING_KEY 生成签名清单
+#    latest.json + latest.json.sig 并补传到 GitHub Release；
+# 2. 镜像全部 Release 资产到 CNB 同名 Release（源码不同步）。
+# 漏传/补发可手动运行：gh workflow run cnb-mirror.yml -f tag=v0.0.2
+name: CNB Release Mirror
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to mirror (blank = latest release)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cnb-mirror-${{ github.event.release.tag_name || inputs.tag || 'latest' }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Build update manifest and mirror to CNB
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EVENT_TAG: ${{ github.event.release.tag_name }}
+      INPUT_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Resolve release tag
+        id: tag
+        run: |
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          fi
+          [ -n "$TAG" ] || { echo "::error::no release tag"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release: $TAG"
+
+      # Check out the release's own commit: its nsh.json version and nsh CLI pin
+      # are what the manifest and update archives must match (also for backfills).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+
+      # nsh-* crates must match the nsh CLI version: install the release the lockfile pins.
+      - name: Resolve nsh version
+        id: nsh
+        run: |
+          NSH_CRATE=$(awk '$3 == "\"nsh-core\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
+          [ -n "$NSH_CRATE" ] || { echo "::error::nsh-core not found in Cargo.lock"; exit 1; }
+          echo "version=v$NSH_CRATE" >> "$GITHUB_OUTPUT"
+
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh.outputs.version }}
+
+      - name: Build and upload update manifest
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p updates
+          gh release download "$TAG" --repo "$GH_REPO" --dir updates --clobber \
+            --pattern 'FluxMail-*-macos-aarch64.tar.gz' \
+            --pattern 'FluxMail-*-macos-x86_64.tar.gz' \
+            --pattern 'FluxMail-*-windows-x86_64.zip' \
+            --pattern 'FluxMail-*-windows-aarch64.zip' \
+            --pattern 'FluxMail-*-linux-x86_64.tar.gz' \
+            --pattern 'FluxMail-*-linux-aarch64.tar.gz' || true
+          count=$(find updates -maxdepth 1 -type f | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::$TAG has no update archives; skipping update manifest for this legacy release"
+            exit 0
+          fi
+          if [ "$count" -ne 6 ]; then
+            echo "::error::$TAG has $count update archives (need 6)"
+            exit 1
+          fi
+          [ -n "$UPDATE_SIGNING_KEY" ] || { echo "::error::UPDATE_SIGNING_KEY is not set"; exit 1; }
+          KEY="$RUNNER_TEMP/update.secret"
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY"
+          NOTES="$RUNNER_TEMP/notes.md"
+          gh release view "$TAG" --repo "$GH_REPO" --json body --jq .body > "$NOTES"
+          args=(updates/*.tar.gz updates/*.zip --entry . --key "$KEY" --out updates)
+          if [ -s "$NOTES" ]; then
+            args+=(--notes "$NOTES")
+          fi
+          nsh update-manifest "${args[@]}" \
+            --base-url "https://cnb.cool/zerx-lab/FluxMail/-/releases/download/$TAG"
+          rm -f "$KEY"
+          gh release upload "$TAG" updates/latest.json updates/latest.json.sig --clobber --repo "$GH_REPO"
+          cat updates/latest.json
+
+      - name: Mirror release to CNB
+        uses: ./.github/actions/cnb-mirror
+        with:
+          tag: ${{ steps.tag.outputs.tag }}
+          cnb-token: ${{ secrets.CNB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}

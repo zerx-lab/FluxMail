@@ -15,6 +15,9 @@ pub(in crate::tests) struct Contacts {
     /// The next `ContactCard/set` finds this card changed by somebody
     /// else first, and refuses with `stateMismatch`.
     pub(in crate::tests) race: Option<String>,
+    /// Somebody else removes this card before the next query for a later
+    /// page is answered.
+    pub(in crate::tests) removed_between_pages: Option<String>,
     cards: BTreeMap<String, Value>,
     log: History,
 }
@@ -132,12 +135,19 @@ impl Model {
 
     /// `ContactCard/query` filtered by `inAddressBook` and `uid`, in id
     /// order, a page at a time.
-    pub(super) fn card_query(&self, args: &Value) -> Result<Value, Fault> {
+    pub(super) fn card_query(&mut self, args: &Value) -> Result<Value, Fault> {
         let filter = &args["filter"];
         for key in filter.as_object().into_iter().flat_map(Map::keys) {
             if !matches!(key.as_str(), "inAddressBook" | "uid") {
                 return Err(fault("unsupportedFilter", key));
             }
+        }
+        if args["position"]
+            .as_u64()
+            .is_some_and(|position| position > 0)
+            && let Some(id) = self.contacts.removed_between_pages.take()
+        {
+            self.contacts.remove_card(&id);
         }
         let hits: Vec<&String> = self
             .contacts

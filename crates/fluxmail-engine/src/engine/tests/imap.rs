@@ -6,9 +6,9 @@ use std::sync::{
 };
 
 use fluxmail_proto::{
-    Failure, MailView, MailboxColor, MailboxId, MailboxRights, MessageFlags, MessageMove,
-    OperationId, OperationKind, PartId, Search, SearchCriteria, SearchScope, ThreadNode,
-    UndoOutcome,
+    Auth, Failure, KeyId, MailView, MailboxColor, MailboxId, MailboxRights, MessageFlags,
+    MessageMove, OperationId, OperationKind, PartId, Search, SearchCriteria, SearchScope,
+    ServerSettings, ThreadNode, UndoOutcome,
 };
 
 use super::{
@@ -20,6 +20,7 @@ use super::{
 use crate::engine::rig::undo;
 use crate::{
     BodyPart, BodyState, Disposition, ListVerifier, PartEncoding, RemoteError, RemoteErrorKind,
+    SecretSlot, Secrets,
 };
 
 fn mailbox(engine: &Engine, path: &[&str]) -> Mailbox {
@@ -87,6 +88,63 @@ fn account_coverage_remembers_the_last_success_across_disconnect_and_recovery() 
         .unwrap();
     wait_for(&events, is_idle);
     assert_eq!(last_sync(), Some(3000));
+}
+
+#[test]
+fn a_remote_search_keeps_the_stored_hits_of_an_account_that_cannot_sign_in() {
+    let certificate = Auth::ClientCertificate(KeyId::new(7));
+    for (auth, secret, kind) in [
+        (Auth::Password, None, FailureKind::Unauthenticated),
+        (Auth::Token, Some(""), FailureKind::InvalidInput),
+        (certificate, None, FailureKind::NotFound),
+    ] {
+        let fx = Fixture::new();
+        fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+        fx.server.deliver("INBOX", "Old report", seen());
+        let (engine, _events, account) = synced(&fx, manual_sync(50));
+        drop(engine);
+        let Some(ServerSettings::Imap(mut settings)) =
+            fx.storage.accounts().unwrap()[0].settings.clone()
+        else {
+            panic!("not an IMAP account");
+        };
+        settings.auth = auth;
+        fx.storage
+            .clone()
+            .set_account_settings(account, &ServerSettings::Imap(settings))
+            .unwrap();
+        match secret {
+            Some(secret) => fx.secrets.put_password(account, secret),
+            None => fx.secrets.delete(SecretSlot::Password(account)).unwrap(),
+        }
+        let (engine, _events) = start(&fx, manual_sync(50));
+
+        let response = engine
+            .query(Query::Search(Search {
+                scope: SearchScope::All,
+                criteria: SearchCriteria {
+                    subject: Some("report".into()),
+                    ..SearchCriteria::default()
+                },
+                remote: true,
+                limit: 10,
+                cursor: None,
+            }))
+            .unwrap();
+        let Response::Search(found) = response else {
+            panic!("{response:?}");
+        };
+
+        assert_eq!(found.messages.len(), 1, "{kind:?}");
+        assert!(
+            matches!(
+                &found.remote,
+                fluxmail_proto::RemoteSearch::Failed(failure) if failure.kind == kind
+            ),
+            "{kind:?}: {:?}",
+            found.remote
+        );
+    }
 }
 
 #[test]
@@ -1554,6 +1612,7 @@ fn refresh_page(
             before,
             limit,
             cached_only,
+            download: false,
         })
         .unwrap();
     let Response::RefreshAttachmentIndex(progress) = response else {
@@ -1577,6 +1636,68 @@ fn indexed_files(engine: &Engine, account: AccountId) -> fluxmail_proto::Attachm
         panic!("{response:?}")
     };
     results
+}
+
+#[test]
+fn a_check_of_old_mail_adds_to_the_list_once_and_opening_gives_files_to_read() {
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for subject in ["a", "b", "c", "d"] {
+        let uid = fx.server.deliver("INBOX", subject, seen());
+        fx.server
+            .set_structure("INBOX", uid, catalog_file("1"), Vec::new());
+    }
+    let (engine, _, account) = synced(&fx, manual_sync(2));
+    refresh_index(&engine, account, None, Vec::new());
+    assert_eq!(indexed_files(&engine, account).total, 2);
+    let check = || {
+        let response = engine
+            .query(Query::ScanAttachmentArchive { account })
+            .unwrap();
+        let Response::ScanAttachmentArchive(progress) = response else {
+            panic!("{response:?}")
+        };
+        progress
+    };
+    let first = check();
+    assert_eq!(first.state, fluxmail_proto::ArchiveState::Complete);
+    assert_eq!((first.examined, first.found), (2, 2));
+    let listed = indexed_files(&engine, account);
+    assert_eq!(listed.total, 4);
+
+    // Checked again: what is known is not asked for.
+    fx.server.clear_calls();
+    assert_eq!(check(), first);
+    assert!(fx.server.calls().is_empty());
+
+    let old = listed
+        .groups
+        .iter()
+        .find_map(|hit| {
+            let id = fluxmail_proto::ArchivedId::of(hit.group.message.id)?;
+            (hit.group.message.subject == "a").then_some(id)
+        })
+        .unwrap();
+    let response = engine.query(Query::OpenArchived { id: old }).unwrap();
+    let Response::OpenArchived(Some(opened)) = response else {
+        panic!("{response:?}")
+    };
+    assert_eq!(opened.group.message.subject, "a");
+    assert_eq!(
+        fluxmail_proto::ArchivedId::of(opened.group.message.id),
+        None
+    );
+    let names: Vec<_> = opened.group.attachments.iter().map(|f| &f.name).collect();
+    assert_eq!(names, [&Some("same.pdf".to_owned())]);
+    let generation = engine
+        .query(Query::AttachmentGeneration {
+            message: opened.group.message.id,
+        })
+        .unwrap();
+    assert_eq!(
+        generation,
+        Response::AttachmentGeneration(Some(opened.generation))
+    );
 }
 
 #[test]
@@ -1679,6 +1800,7 @@ fn attachment_index_asks_in_bounded_batches_and_a_refused_message_fails_alone() 
             before: Some(MessageId::new(9999)),
             limit: 1,
             cached_only: Vec::new(),
+            download: false,
         }),
         Err(Error::MessageNotFound(_))
     ));

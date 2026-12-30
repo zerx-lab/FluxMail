@@ -96,22 +96,25 @@ fn open_for(
     settings: &GmailSettings,
     purpose: TokenPurpose,
 ) -> Result<Box<dyn StoreSession>, Error> {
-    let secret = credentials::resolve_for(shared, account, &GmailSettings::AUTH, None, purpose)?;
-    let login = Login {
-        username: address,
-        credential: secret.credential(),
-    };
-    Ok(match &settings.pubsub {
-        Some(pubsub) => shared.gmail.connect_pubsub(
-            "",
-            &login,
-            &PubSub {
-                topic: &pubsub.topic,
-                subscription: &pubsub.subscription,
-            },
-        )?,
-        None => shared.gmail.connect("", &login)?,
-    })
+    let auth = GmailSettings::AUTH;
+    let (session, _) = credentials::sign_in_for(shared, account, &auth, purpose, |credential| {
+        let login = Login {
+            username: address,
+            credential,
+        };
+        match &settings.pubsub {
+            Some(pubsub) => shared.gmail.connect_pubsub(
+                "",
+                &login,
+                &PubSub {
+                    topic: &pubsub.topic,
+                    subscription: &pubsub.subscription,
+                },
+            ),
+            None => shared.gmail.connect("", &login),
+        }
+    })?;
+    Ok(session)
 }
 
 /// `projects/{project}/{kind}/{name}`, each part one token: what Google

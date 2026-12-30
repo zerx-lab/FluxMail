@@ -6,7 +6,7 @@
 //! [`Preferences`] owns the values; `ui::appearance` applies them to the
 //! surface (color scheme, locale, tokens, window attributes).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fluxmail_proto::{AccountId, KeywordHue, MailboxId};
 use nsh_core::{element::os, platform::Os, prelude::*, storage::Storage};
@@ -289,16 +289,18 @@ impl Default for TranslationPreferences {
     }
 }
 
-/// How newly arrived mail notifies the user. Only macOS has a choice.
+/// How newly arrived mail notifies the user. Only the macOS and Windows
+/// desktops have a choice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum MailNotificationMode {
     /// The system's notifications only.
     System,
-    /// Floating notch Dynamic Island only.
+    /// The in-app alert panel only: the macOS Dynamic Island or the Windows
+    /// notification panel.
     #[default]
     DynamicIsland,
-    /// Both system notifications and the Dynamic Island.
+    /// Both system notifications and the alert panel.
     Both,
 }
 
@@ -332,6 +334,25 @@ pub(crate) enum CloseAction {
 pub(crate) enum SiteIcons {
     #[default]
     Fetch,
+    Off,
+}
+
+/// Whether the app looks for newer versions by itself and installs a
+/// downloaded one as it quits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AutoUpdate {
+    #[default]
+    On,
+    Off,
+}
+
+/// Whether the app counts itself in FluxMail's anonymous statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum UsageReport {
+    #[default]
+    On,
     Off,
 }
 
@@ -401,6 +422,19 @@ pub(crate) enum InboxLayout {
     Domains,
 }
 
+/// A group of the mail sidebar the person can fold away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SidebarGroup {
+    SplitInbox,
+    Mailboxes,
+    /// The accounts' own folders.
+    Folders,
+    Tags,
+    SmartFolders,
+    Workspaces,
+}
+
 /// How much of the calendar shows at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -434,6 +468,28 @@ impl Default for CalendarLook {
     }
 }
 
+/// Which way a message's HTML shows on the dark theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MailShade {
+    /// As sent, on light paper.
+    Light,
+    /// Its colors fitted to the theme.
+    Dark,
+}
+
+/// Whether messages are fitted to the dark theme on their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MailColors {
+    #[default]
+    Adapt,
+    Sent,
+}
+
+/// The senders whose shade is remembered; the longest unchanged go first.
+const MOST_SENDER_SHADES: usize = 500;
+
 /// What is saved: every preference, each its default when the saved JSON
 /// leaves it out (one saved by an older version).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -445,6 +501,9 @@ struct Saved {
     glass: Glass,
     translation: TranslationPreferences,
     mail_notification: MailNotificationMode,
+    /// Whether the person picked `mail_notification`. Versions without the
+    /// Windows panel saved the default there with any other change.
+    mail_notification_chosen: bool,
     alert_rules: AlertRules,
     close_action: CloseAction,
     archive_folders: BTreeMap<AccountId, MailboxId>,
@@ -453,8 +512,24 @@ struct Saved {
     swipes: Swipes,
     inbox_layout: InboxLayout,
     pinned_folded: bool,
+    folded_groups: BTreeSet<SidebarGroup>,
     calendar: CalendarLook,
     workflows: Vec<Workflow>,
+    mail_colors: MailColors,
+    sender_shades: Vec<(String, MailShade)>,
+    auto_update: AutoUpdate,
+    usage_report: UsageReport,
+}
+
+impl Saved {
+    /// What is saved as `os` takes it: Windows announces new mail through
+    /// system notifications until the person picks the panel.
+    fn for_platform(mut self, os: Os) -> Self {
+        if os == Os::Windows && !self.mail_notification_chosen {
+            self.mail_notification = MailNotificationMode::System;
+        }
+        self
+    }
 }
 
 /// A `Copy` handle to the preferences. [`provide_context`] it once, at the
@@ -469,6 +544,7 @@ pub(crate) struct Preferences {
     reduced_transparency: Signal<bool>,
     translation: Signal<TranslationPreferences>,
     mail_notification: Signal<MailNotificationMode>,
+    mail_notification_chosen: Signal<bool>,
     alert_rules: Signal<AlertRules>,
     close_action: Signal<CloseAction>,
     archive_folders: Signal<BTreeMap<AccountId, MailboxId>>,
@@ -477,8 +553,14 @@ pub(crate) struct Preferences {
     swipes: Signal<Swipes>,
     inbox_layout: Signal<InboxLayout>,
     pinned_folded: Signal<bool>,
+    folded_groups: Signal<BTreeSet<SidebarGroup>>,
     calendar: Signal<CalendarLook>,
     workflows: Signal<Vec<Workflow>>,
+    mail_colors: Signal<MailColors>,
+    /// By address in lower case, the last changed at the end.
+    sender_shades: Signal<Vec<(String, MailShade)>>,
+    auto_update: Signal<AutoUpdate>,
+    usage_report: Signal<UsageReport>,
     notifications: Option<super::Notifications>,
     save_failed: Stored<bool>,
 }
@@ -506,7 +588,8 @@ impl Preferences {
                     .inspect_err(|error| log::warn!("preferences: {error}; using the defaults"))
                     .ok()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .for_platform(os());
         Self {
             theme_mode: signal(saved.theme_mode),
             palette: signal(saved.palette),
@@ -515,6 +598,7 @@ impl Preferences {
             reduced_transparency: system_transparency(),
             translation: signal(saved.translation),
             mail_notification: signal(saved.mail_notification),
+            mail_notification_chosen: signal(saved.mail_notification_chosen),
             alert_rules: signal(saved.alert_rules.checked()),
             close_action: signal(saved.close_action),
             archive_folders: signal(saved.archive_folders),
@@ -523,8 +607,13 @@ impl Preferences {
             swipes: signal(saved.swipes),
             inbox_layout: signal(saved.inbox_layout),
             pinned_folded: signal(saved.pinned_folded),
+            folded_groups: signal(saved.folded_groups),
             calendar: signal(saved.calendar),
             workflows: signal(saved.workflows),
+            mail_colors: signal(saved.mail_colors),
+            sender_shades: signal(saved.sender_shades),
+            auto_update: signal(saved.auto_update),
+            usage_report: signal(saved.usage_report),
             notifications: super::try_use_store().map(super::Store::notifications),
             save_failed: stored(false),
         }
@@ -554,10 +643,10 @@ impl Preferences {
         self.translation.get()
     }
 
-    /// How new mail is announced here: without a Dynamic Island, by the
+    /// How new mail is announced here: without an alert panel, by the
     /// system.
     pub(crate) fn mail_notification(self) -> MailNotificationMode {
-        if super::dynamic_island_supported() {
+        if super::alert_panel_supported() {
             self.mail_notification.get()
         } else {
             MailNotificationMode::System
@@ -609,6 +698,42 @@ impl Preferences {
         self.change(self.calendar, look);
     }
 
+    /// Whether messages are fitted to the dark theme on their own.
+    pub(crate) fn adapts_mail(self) -> bool {
+        self.mail_colors.get() == MailColors::Adapt
+    }
+
+    pub(crate) fn set_adapts_mail(self, adapts: bool) {
+        let value = if adapts {
+            MailColors::Adapt
+        } else {
+            MailColors::Sent
+        };
+        self.change(self.mail_colors, value);
+    }
+
+    /// The shade the person keeps the messages of `address` in.
+    pub(crate) fn sender_shade(self, address: &str) -> Option<MailShade> {
+        self.sender_shades.with(|shades| {
+            shades
+                .iter()
+                .find(|(sender, _)| sender.eq_ignore_ascii_case(address))
+                .map(|(_, shade)| *shade)
+        })
+    }
+
+    pub(crate) fn set_sender_shade(self, address: &str, shade: Option<MailShade>) {
+        self.sender_shades.update(|shades| {
+            shades.retain(|(sender, _)| !sender.eq_ignore_ascii_case(address));
+            if let Some(shade) = shade {
+                shades.push((address.to_ascii_lowercase(), shade));
+                let extra = shades.len().saturating_sub(MOST_SENDER_SHADES);
+                shades.drain(..extra);
+            }
+        });
+        self.save();
+    }
+
     /// Whether the pinned messages over a list are folded away.
     pub(crate) fn pinned_folded(self) -> bool {
         self.pinned_folded.get()
@@ -616,6 +741,20 @@ impl Preferences {
 
     pub(crate) fn set_pinned_folded(self, folded: bool) {
         self.change(self.pinned_folded, folded);
+    }
+
+    /// Whether a group of the mail sidebar is folded away.
+    pub(crate) fn group_folded(self, group: SidebarGroup) -> bool {
+        self.folded_groups.with(|folded| folded.contains(&group))
+    }
+
+    pub(crate) fn toggle_group(self, group: SidebarGroup) {
+        self.folded_groups.update(|folded| {
+            if !folded.remove(&group) {
+                folded.insert(group);
+            }
+        });
+        self.save();
     }
 
     /// Whether senders' website icons are fetched and shown.
@@ -630,6 +769,30 @@ impl Preferences {
             SiteIcons::Off
         };
         self.change(self.site_icons, value);
+    }
+
+    /// Whether newer versions are fetched and installed without asking.
+    pub(crate) fn auto_update(self) -> bool {
+        self.auto_update.get() == AutoUpdate::On
+    }
+
+    pub(super) fn set_auto_update(self, on: bool) {
+        let value = if on { AutoUpdate::On } else { AutoUpdate::Off };
+        self.change(self.auto_update, value);
+    }
+
+    /// Whether the anonymous usage report is sent.
+    pub(crate) fn usage_report(self) -> bool {
+        self.usage_report.get() == UsageReport::On
+    }
+
+    pub(super) fn set_usage_report(self, on: bool) {
+        let value = if on {
+            UsageReport::On
+        } else {
+            UsageReport::Off
+        };
+        self.change(self.usage_report, value);
     }
 
     pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
@@ -726,6 +889,7 @@ impl Preferences {
     }
 
     pub(crate) fn set_mail_notification(self, mode: MailNotificationMode) {
+        self.mail_notification_chosen.set(true);
         self.change(self.mail_notification, mode);
     }
 
@@ -798,6 +962,7 @@ impl Preferences {
             glass: self.glass.get_untracked(),
             translation: self.translation.get_untracked(),
             mail_notification: self.mail_notification.get_untracked(),
+            mail_notification_chosen: self.mail_notification_chosen.get_untracked(),
             alert_rules: self.alert_rules.get_untracked(),
             close_action: self.close_action.get_untracked(),
             archive_folders: self.archive_folders.get_untracked(),
@@ -806,8 +971,13 @@ impl Preferences {
             swipes: self.swipes.get_untracked(),
             inbox_layout: self.inbox_layout.get_untracked(),
             pinned_folded: self.pinned_folded.get_untracked(),
+            folded_groups: self.folded_groups.get_untracked(),
             calendar: self.calendar.get_untracked(),
             workflows: self.workflows.get_untracked(),
+            mail_colors: self.mail_colors.get_untracked(),
+            sender_shades: self.sender_shades.get_untracked(),
+            auto_update: self.auto_update.get_untracked(),
+            usage_report: self.usage_report.get_untracked(),
         };
         let result = serde_json::to_string(&saved)
             .map_err(|error| error.to_string())
@@ -863,6 +1033,29 @@ mod tests {
         assert_eq!(saved.theme_mode, ThemeMode::System);
         assert_eq!(saved.mail_notification, MailNotificationMode::DynamicIsland);
         assert_eq!(saved.close_action, CloseAction::Background);
+    }
+
+    #[test]
+    fn windows_takes_only_a_picked_notification_mode() {
+        let mode = |json: &str, os| {
+            serde_json::from_str::<Saved>(json)
+                .unwrap()
+                .for_platform(os)
+                .mail_notification
+        };
+        // Saved by a version that offered no choice on Windows.
+        let unpicked = r#"{"mailNotification":"dynamicIsland"}"#;
+        assert_eq!(mode(unpicked, Os::Windows), MailNotificationMode::System);
+        assert_eq!(mode("{}", Os::Windows), MailNotificationMode::System);
+        assert_eq!(
+            mode(unpicked, Os::MacOs),
+            MailNotificationMode::DynamicIsland
+        );
+        let picked = r#"{"mailNotification":"dynamicIsland","mailNotificationChosen":true}"#;
+        assert_eq!(
+            mode(picked, Os::Windows),
+            MailNotificationMode::DynamicIsland
+        );
     }
 
     #[test]

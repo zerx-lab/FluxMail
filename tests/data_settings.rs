@@ -12,9 +12,9 @@ use std::{
 use fluxmail_crypto::Cryptography;
 use fluxmail_engine::{Crypto, Generate, MailboxRecord, NewMessage, Storage, ThreadLinks};
 use fluxmail_proto::{
-    AccountId, Auth, Bytes, CryptoScheme, EmailAddress, Endpoint, MailboxId, MailboxRole,
-    MessageFlags, MessageScope, NewAccount, OpenPgpVersion, Pop3Retention, Pop3Settings,
-    RetentionAction, RetentionPolicy, Security, ServerSettings,
+    AccountId, Auth, Bytes, Correspondent, CryptoScheme, EmailAddress, Endpoint, MailboxId,
+    MailboxRole, MessageFlags, MessageScope, NewAccount, OpenPgpVersion, Pop3Retention,
+    Pop3Settings, RetentionAction, RetentionPolicy, Security, ServerSettings,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::{
@@ -34,9 +34,10 @@ const SAVE_RECORDS: &str = "role:button[Export account records…]";
 const LOAD_RECORDS: &str = "role:button[Import records…]";
 const PASTE_RECORDS: &str = "role:button[Paste records…]";
 const COPY_RECORDS: &str = "role:button[Copy account records…]";
-const RESTORE_FROM: &str = "role:button[Restore from backup…]";
+const RESTORE_FROM: &str = "role:button[Choose file…]";
 const RESTORE: &str = "role:button[Restore]";
 const EXPORT: &str = "role:button[Export…]";
+const ON_SERVER: &str = "role:switch[Include mail that’s only on the server]";
 const IMPORT_FILES: &str = "role:button[Import files…]";
 const IMPORT_MAILDIR: &str = "role:button[Import Maildir…]";
 const RETRY_FILES: &str = "role:button[Retry failed files]";
@@ -44,7 +45,8 @@ const RETRY_MAILDIR: &str = "role:button[Retry Maildir]";
 /// The page's folder field, or the one of the dialog over it.
 const FOLDER: &str = "role:button[Folder] >> nth=0";
 const DISMISS: &str = "role:button[Dismiss]";
-const ADD_RULE: &str = "role:button[Add cleanup rule…]";
+const DISMISS_NOTIFICATION: &str = "role:button[Dismiss notification]";
+const ADD_RULE: &str = "role:button[Add rule…]";
 const TURN_ON: &str = "role:button[Turn on…]";
 const DAYS: &str = "label:Older than (days)";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -341,10 +343,7 @@ fn a_backup_is_saved_shown_and_restored_after_a_preview() {
     let mut app = open(other.path());
     app.on_open_dialog(vec![file]).unwrap();
     app.press(RESTORE_FROM).unwrap();
-    wait_for(
-        &mut app,
-        "Will be added. You sign in again after the restore.",
-    );
+    wait_for(&mut app, "Will be added; sign in afterwards");
     app.press("role:button[Cancel]").unwrap();
     app.wait_for_gone(RESTORE, TIMEOUT).unwrap();
     assert_eq!(storage(other.path()).accounts().unwrap().len(), 1);
@@ -564,6 +563,9 @@ fn export_counts_originals_in_the_chosen_scope_before_filtering() {
     let mut app = open(dir.path());
     wait_for(&mut app, "Local originals 2 of 3 · Missing originals 1");
     let older = "Folders with older mail excluded from this export (1). Load older mail in Accounts under Local mail and sync history.";
+    // Server-only messages are in scope until their switch is turned off.
+    assert!(!app.screen().shows(older));
+    app.press(ON_SERVER).unwrap();
     wait_for(&mut app, older);
     choose_folder(&mut app, "Receipts");
     wait_for(&mut app, "Local originals 2 of 2 · Missing originals 0");
@@ -572,6 +574,9 @@ fn export_counts_originals_in_the_chosen_scope_before_filtering() {
     let filtered = "Before filtering · Local originals 2 of 2 · Missing originals 0";
     wait_for(&mut app, filtered);
     app.press("role:radio[Folder (Maildir)]").unwrap();
+    // Maildir supports unread and starred too. Retain the chosen filter.
+    wait_for(&mut app, filtered);
+    app.press("role:radio[All]").unwrap();
     wait_for(&mut app, "Local originals 2 of 2 · Missing originals 0");
     assert!(!app.screen().shows(filtered));
     assert!(app.screen().enabled(EXPORT).unwrap());
@@ -589,7 +594,30 @@ fn reselecting_the_same_account_does_not_expand_a_folder_transfer() {
     app.wait_for(IMPORT_FILES).unwrap();
     app.wait_for("role:radio[Unread]").unwrap();
     choose_folder(&mut app, "All folders");
-    assert!(!app.screen().matches(IMPORT_FILES).unwrap());
+    assert!(!app.screen().enabled(IMPORT_FILES).unwrap());
+}
+
+#[test]
+fn offline_export_never_broadens_filtered_mail_or_enables_a_server_fetch() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Receipts");
+    app.press("role:radio[Unread]").unwrap();
+    app.press("role:switch[Export local originals only]")
+        .unwrap();
+    assert!(!app.screen().enabled(ON_SERVER).unwrap());
+    assert!(app.screen().enabled(EXPORT).unwrap());
+    app.press("role:radio[Folder (Maildir)]").unwrap();
+    assert!(!app.screen().enabled(EXPORT).unwrap());
+    app.press("role:radio[All]").unwrap();
+    assert!(app.screen().enabled(EXPORT).unwrap());
+    app.type_text("label:Sender", "ada").unwrap();
+    assert!(!app.screen().enabled(EXPORT).unwrap());
+    app.press("role:switch[Export local originals only]")
+        .unwrap();
+    assert!(app.screen().enabled(ON_SERVER).unwrap());
+    assert!(app.screen().enabled(EXPORT).unwrap());
 }
 
 #[test]
@@ -624,12 +652,55 @@ fn a_folder_is_exported_whole_filtered_or_as_a_maildir() {
     );
     assert!(!starred.exists());
 
+    // The marks narrow a Maildir too.
     let parent = tempdir().unwrap();
     app.on_open_dialog(vec![parent.path().to_owned()]).unwrap();
     app.press("role:radio[Folder (Maildir)]").unwrap();
+    app.press("role:radio[Unread]").unwrap();
     app.press(EXPORT).unwrap();
-    wait_for(&mut app, "Export finished. Messages: 2, folders: 1");
-    assert!(parent.path().join("Receipts").join("cur").is_dir());
+    wait_for(&mut app, "Export finished. Messages: 1, folders: 1");
+    let written = parent.path().join("Receipts");
+    assert_eq!(entries(&written.join("new")).len(), 1);
+    assert_eq!(entries(&written.join("cur")).len(), 0);
+}
+
+#[test]
+fn an_export_takes_the_dates_and_the_sender_chosen() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    storage(dir.path())
+        .insert_messages(
+            folders.receipts,
+            vec![NewMessage {
+                date: i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).unwrap(),
+                from: Some(Correspondent {
+                    name: Some("Observatory".to_owned()),
+                    address: "sky@example.org".to_owned(),
+                }),
+                ..message("Fresh note", true)
+            }],
+        )
+        .unwrap();
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Receipts");
+    app.press("role:button[Date, Any date]").unwrap();
+    app.press("role:menuitemradio[Last 7 days]").unwrap();
+    let recent = files.path().join("recent.mbox");
+    app.on_save_dialog(Some(recent.clone())).unwrap();
+    app.press(EXPORT).unwrap();
+    wait_for(&mut app, "Export finished. Messages: 1, folders: 1");
+    let text = fs::read_to_string(&recent).unwrap();
+    assert!(text.contains("Subject: Fresh note") && !text.contains("Subject: Read note"));
+
+    app.type_text("label:Sender", "nobody").unwrap();
+    let none = files.path().join("none.mbox");
+    app.on_save_dialog(Some(none.clone())).unwrap();
+    app.press(EXPORT).unwrap();
+    wait_for(
+        &mut app,
+        "No messages match. Choose other messages to export.",
+    );
+    assert!(!none.exists());
 }
 
 #[test]
@@ -766,7 +837,13 @@ fn an_account_is_exported_and_its_maildirs_come_back() {
     let folders = seed(dir.path());
     let mut app = open(dir.path());
     app.on_open_dialog(vec![parent.path().to_owned()]).unwrap();
+    // The failed sync's notification lies over the foot of the page.
+    app.wait_for(DISMISS_NOTIFICATION).unwrap();
+    app.press(DISMISS_NOTIFICATION).unwrap();
+    app.wait_for_gone(DISMISS_NOTIFICATION, TIMEOUT).unwrap();
     app.press("role:radio[Folder (Maildir)]").unwrap();
+    // Its server cannot be reached.
+    app.press(ON_SERVER).unwrap();
     app.press(EXPORT).unwrap();
     app.wait_for_within("text:/^Export finished. Messages: 2/", TIMEOUT)
         .unwrap();
@@ -848,6 +925,10 @@ fn a_pop3_account_restores_the_inbox_separately_from_its_namesake_and_keeps_down
     let mut app = open(source.path());
     app.on_open_dialog(vec![files.path().to_owned()]).unwrap();
     app.press("role:radio[Folder (Maildir)]").unwrap();
+    // Back up this account's downloaded messages without opening the
+    // intentionally unreachable POP3 server.
+    app.press("role:switch[Export local originals only]")
+        .unwrap();
     app.press(EXPORT).unwrap();
     wait_for(&mut app, "text:/^Export finished. Messages: 2/");
     let tree = entries(files.path()).first().unwrap().clone();
@@ -1363,8 +1444,6 @@ fn cleanup_is_confirmed_applied_changed_and_turned_off() {
     let dir = tempdir().unwrap();
     let folders = seed(dir.path());
     let mut app = open(dir.path());
-    app.wait_for("No folder is cleaned up automatically.")
-        .unwrap();
     app.press(ADD_RULE).unwrap();
     assert!(!app.screen().enabled(TURN_ON).unwrap());
     choose_folder(&mut app, "Receipts");
@@ -1427,7 +1506,8 @@ fn cleanup_is_confirmed_applied_changed_and_turned_off() {
 
     app.press("role:button[Turn off cleanup of Receipts]")
         .unwrap();
-    wait_for(&mut app, "No folder is cleaned up automatically.");
+    app.wait_for_gone("Delete permanently after 30 days", TIMEOUT)
+        .unwrap();
     assert_eq!(storage(dir.path()).retention_policies().unwrap(), []);
 }
 
@@ -1512,13 +1592,13 @@ fn cleanup_names_and_uses_the_archive_folder_the_person_chose() {
     app.type_text(DAYS, "1").unwrap();
     app.press("role:radio[Archive]").unwrap();
     app.wait_for(
-        "Matching mail moves to “Receipts”, now and as more of it gets old. You can move it back at any time.",
+        "Moves matching mail to “Receipts” now and as it comes due. You can move it back.",
     )
     .unwrap();
     wait_for(&mut app, "Messages that match right now: 1");
     app.on_dialog(|dialog| {
         let message = dialog.message.as_deref().unwrap();
-        assert!(message.contains("moves to “Receipts”"), "{message}");
+        assert!(message.contains("to “Receipts”"), "{message}");
         DialogAnswer::Press("Turn on cleanup".to_owned())
     });
     app.press(TURN_ON).unwrap();
@@ -1626,8 +1706,7 @@ fn a_phone_imports_and_restores_but_offers_no_saving() {
     app.wait_for(LOAD_RECORDS).unwrap();
     assert!(!app.screen().matches(EXPORT).unwrap());
     assert!(!app.screen().matches(IMPORT_MAILDIR).unwrap());
-    app.wait_for("This device can’t save files from FluxMail. Export mail on a computer.")
-        .unwrap();
+    app.wait_for("Export mail on a computer.").unwrap();
 
     choose_folder(&mut app, "Receipts");
     let copy = write(files.path(), "picked.mbox", MBOX);

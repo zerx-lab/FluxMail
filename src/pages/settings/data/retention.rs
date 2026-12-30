@@ -152,39 +152,56 @@ fn confirm_action(action: RetentionAction) -> &'static str {
 pub(super) fn section(store: Store) -> impl IntoElement {
     let editing = signal(None::<Editing>);
     let failed = signal(None::<Message>);
+    // The Retry button goes away as soon as the rules are loading again.
+    let owner = Owner::current();
     let load = move || {
         failed.set(None);
-        spawn(async move {
-            if let Err(message) = store.load_retention().await {
-                failed.set(Some(message));
-            }
+        owner.run(|| {
+            spawn(async move {
+                if let Err(message) = store.load_retention().await {
+                    failed.set(Some(message));
+                }
+            });
         });
     };
     load();
     let loaded = computed(move || store.retention().is_some());
-    ui::section(
+    let none = move || store.retention().is_some_and(|rules| rules.is_empty());
+    ui::form_section(
         tr("data.retention.title"),
-        view()
-            .gap_4()
-            .child(ui::note(tr("data.retention.about")))
-            .child(dynamic(move || {
-                if loaded.get() {
-                    return untracked(|| rules(store, editing).into_element());
-                }
-                match failed.get() {
-                    Some(message) => view()
-                        .gap_2()
-                        .child(ui::inline_error(move || message.text()))
-                        .child(
-                            ui::button(Variant::Outline, tr("common.retry"))
-                                .self_start()
-                                .on_press(load),
-                        )
-                        .into_element(),
-                    None => ui::loading_state("data.retention.loading").into_element(),
-                }
-            }))
-            .child(when(
+        ui::form()
+            .row(
+                ui::setting(tr("data.retention.row"))
+                    .hint(tr("data.retention.about"))
+                    .control(
+                        ui::button(Variant::Outline, tr("data.retention.add"))
+                            .disabled(move || !loaded.get())
+                            .on_press(move || editing.set(Some(Editing::New))),
+                    ),
+            )
+            .row_when(
+                move || !none(),
+                move || {
+                    dynamic(move || {
+                        if loaded.get() {
+                            return untracked(|| rules(store, editing).into_element());
+                        }
+                        match failed.get() {
+                            Some(message) => view()
+                                .gap_2()
+                                .child(ui::inline_error(move || message.text()))
+                                .child(
+                                    ui::button(Variant::Outline, tr("common.retry"))
+                                        .self_start()
+                                        .on_press(load),
+                                )
+                                .into_element(),
+                            None => ui::loading_state("data.retention.loading").into_element(),
+                        }
+                    })
+                },
+            )
+            .overlay(when(
                 move || editing.with(Option::is_some),
                 move || {
                     editing
@@ -201,27 +218,11 @@ pub(super) fn section(store: Store) -> impl IntoElement {
 }
 
 fn rules(store: Store, editing: Signal<Option<Editing>>) -> impl IntoElement {
-    let policies = move || store.retention().unwrap_or_default();
-    view()
-        .gap_4()
-        .child(
-            when(
-                move || policies().is_empty(),
-                || ui::note(tr("data.retention.empty")),
-            )
-            .otherwise(move || {
-                ui::list(each(
-                    policies,
-                    |policy: &RetentionPolicy| policy.mailbox.get(),
-                    move |policy, index| row(store, policy, index, editing),
-                ))
-            }),
-        )
-        .child(
-            ui::button(Variant::Outline, tr("data.retention.add"))
-                .self_start()
-                .on_press(move || editing.set(Some(Editing::New))),
-        )
+    ui::list(each(
+        move || store.retention().unwrap_or_default(),
+        |policy: &RetentionPolicy| policy.mailbox.get(),
+        move |policy, index| row(store, policy, index, editing),
+    ))
 }
 
 fn row(
@@ -421,100 +422,90 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
     form_dialog(
         title,
         dismiss,
-        ui::dialog_body()
-            .gap_4()
-            .child(match editing {
-                Editing::New => folder_field(store, mailbox).into_element(),
-                Editing::Rule(policy) => view()
-                    .gap_1()
-                    .child(ui::caption(tr("data.mail.folder")))
-                    .child(ui::note(move || folder_name(store, policy.mailbox)))
-                    .into_element(),
-            })
-            .child(ui::text_field("data.retention.days", days))
-            .child(when(
-                move || {
-                    days.with(|days| {
-                        !days
-                            .trim()
-                            .parse::<u32>()
-                            .is_ok_and(|days| (1..=RetentionPolicy::MAX_DAYS).contains(&days))
-                    })
-                },
-                || ui::inline_error(tr("data.retention.days_invalid")),
-            ))
-            .child(
-                view()
-                    .gap_1()
-                    .child(ui::caption(tr("data.retention.action")))
-                    .child(
-                        ui::choice(
-                            "data.retention.action",
-                            [
-                                RetentionAction::Archive,
-                                RetentionAction::Trash,
-                                RetentionAction::Delete,
-                            ]
-                            .into_iter()
-                            .map(|action| ui::option(action, action_label(action)))
-                            .collect(),
-                            move || action.get(),
-                            move |next| action.set(next),
-                        )
-                        .stacked(),
-                    )
-                    .child(ui::note(move || {
-                        consequence(store, action.get(), target.get().ok().flatten())
-                    })),
-            )
-            .child(when(
-                move || refusal.get().is_some(),
-                move || {
-                    ui::inline_error(move || {
-                        refusal
-                            .get()
-                            .map(|key| nsh_core::t!(key))
-                            .unwrap_or_default()
-                    })
-                },
-            ))
-            .child(ui::switch_row(
-                "data.retention.only_read",
-                None,
-                move || only_read.get(),
-                move |next| only_read.set(next),
-            ))
-            .child(ui::switch_row(
-                "data.retention.skip_flagged",
-                None,
-                move || skip_flagged.get(),
-                move |next| skip_flagged.set(next),
-            ))
-            .child(when(
-                move || ready.get().is_some(),
-                move || {
-                    ui::note(move || {
-                        if matches.loading() {
-                            return nsh_core::t!("data.retention.counting");
-                        }
-                        if let Some(error) =
-                            matches.with_error(|error| error.map(|message| message.text()))
-                        {
-                            return error;
-                        }
-                        matches.with(|found| match found {
-                            None => nsh_core::t!("data.retention.counting"),
-                            Some((0, _)) => nsh_core::t!("data.retention.matches_none"),
-                            Some((count, true)) => {
-                                nsh_core::t!("data.retention.matches_more", count = *count)
-                            }
-                            Some((count, false)) => {
-                                nsh_core::t!("data.retention.matches", count = *count)
-                            }
+        ui::dialog_body().child(
+            ui::form()
+                .row(match editing {
+                    Editing::New => folder_field(store, mailbox),
+                    Editing::Rule(policy) => ui::setting(tr("data.mail.folder"))
+                        .control(ui::note(move || folder_name(store, policy.mailbox))),
+                })
+                .row(ui::text_field("data.retention.days", days).inline())
+                .row_when(
+                    move || {
+                        days.with(|days| {
+                            !days
+                                .trim()
+                                .parse::<u32>()
+                                .is_ok_and(|days| (1..=RetentionPolicy::MAX_DAYS).contains(&days))
                         })
+                    },
+                    || ui::inline_error(tr("data.retention.days_invalid")),
+                )
+                .row(
+                    ui::choice(
+                        "data.retention.action",
+                        [
+                            RetentionAction::Archive,
+                            RetentionAction::Trash,
+                            RetentionAction::Delete,
+                        ]
+                        .into_iter()
+                        .map(|action| ui::option(action, action_label(action)))
+                        .collect(),
+                        move || action.get(),
+                        move |next| action.set(next),
+                    )
+                    .stacked()
+                    .row()
+                    .hint(move || consequence(store, action.get(), target.get().ok().flatten())),
+                )
+                .row_when(
+                    move || refusal.get().is_some(),
+                    move || {
+                        ui::inline_error(move || {
+                            refusal
+                                .get()
+                                .map(|key| nsh_core::t!(key))
+                                .unwrap_or_default()
+                        })
+                    },
+                )
+                .row(ui::switch_row(
+                    "data.retention.only_read",
+                    None,
+                    move || only_read.get(),
+                    move |next| only_read.set(next),
+                ))
+                .row(ui::switch_row(
+                    "data.retention.skip_flagged",
+                    None,
+                    move || skip_flagged.get(),
+                    move |next| skip_flagged.set(next),
+                ))
+                .footer(move || {
+                    if ready.get().is_none() {
+                        return String::new();
+                    }
+                    if matches.loading() {
+                        return nsh_core::t!("data.retention.counting");
+                    }
+                    if let Some(error) =
+                        matches.with_error(|error| error.map(|message| message.text()))
+                    {
+                        return error;
+                    }
+                    matches.with(|found| match found {
+                        None => nsh_core::t!("data.retention.counting"),
+                        Some((0, _)) => nsh_core::t!("data.retention.matches_none"),
+                        Some((count, true)) => {
+                            nsh_core::t!("data.retention.matches_more", count = *count)
+                        }
+                        Some((count, false)) => {
+                            nsh_core::t!("data.retention.matches", count = *count)
+                        }
                     })
-                },
-            )),
+                }),
+        ),
         view()
             .flex_1()
             .gap_2()
@@ -532,7 +523,7 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
                     .justify_end()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(busy)
                             .on_press(dismiss),
                     )
@@ -547,7 +538,7 @@ fn editor(store: Store, editing: Editing, close: impl Fn() + Copy + 'static) -> 
 }
 
 /// The folders that have no rule yet.
-fn folder_field(store: Store, mailbox: Signal<Option<MailboxId>>) -> impl IntoElement {
+fn folder_field(store: Store, mailbox: Signal<Option<MailboxId>>) -> ui::Setting {
     let folders = computed(move || {
         let taken = store.retention().unwrap_or_default();
         let accounts = store.accounts();
@@ -579,39 +570,36 @@ fn folder_field(store: Store, mailbox: Signal<Option<MailboxId>>) -> impl IntoEl
             })
             .collect::<Vec<_>>()
     });
-    view()
-        .gap_1()
-        .child(ui::caption(tr("data.mail.folder")))
-        .child(dynamic(move || {
-            let trigger = ui::dropdown_field_trigger(
-                move || {
-                    folders.with(|folders| {
-                        folders
-                            .iter()
-                            .find(|(id, _)| Some(*id) == mailbox.get())
-                            .map_or_else(
-                                || nsh_core::t!("data.retention.choose_folder").into(),
-                                |(_, name)| name.clone(),
-                            )
-                    })
-                },
-                tr("data.mail.folder"),
-                || true,
-            );
-            ui::menu(trigger, false).children(
-                folders
-                    .get()
-                    .into_iter()
-                    .map(|(id, name)| {
-                        ui::check_menu_item(
-                            move || name.to_string(),
-                            move || mailbox.get() == Some(id),
-                            move || mailbox.set(Some(id)),
+    ui::setting(tr("data.mail.folder")).field(dynamic(move || {
+        let trigger = ui::dropdown_field_trigger(
+            move || {
+                folders.with(|folders| {
+                    folders
+                        .iter()
+                        .find(|(id, _)| Some(*id) == mailbox.get())
+                        .map_or_else(
+                            || nsh_core::t!("data.retention.choose_folder").into(),
+                            |(_, name)| name.clone(),
                         )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }))
+                })
+            },
+            tr("data.mail.folder"),
+            || true,
+        );
+        ui::menu(trigger, false).children(
+            folders
+                .get()
+                .into_iter()
+                .map(|(id, name)| {
+                    ui::check_menu_item(
+                        move || name.to_string(),
+                        move || mailbox.get() == Some(id),
+                        move || mailbox.set(Some(id)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    }))
 }
 
 #[cfg(test)]

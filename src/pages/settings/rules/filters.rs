@@ -172,16 +172,15 @@ impl RulesPane {
 
     fn body(self, host: RuleHost, editable: bool) -> impl IntoElement {
         let support = RuleSupport::of(host, self.scope.provider);
+        // Said only where the rules do not simply run on the server as listed.
         let note = match (host, editable) {
-            (RuleHost::Sieve, false) => "rules.read_only",
-            (_, false) => "rules.unavailable",
-            (RuleHost::Local, true) => "rules.local",
-            (RuleHost::Sieve, true) => "rules.sieve",
-            (RuleHost::Server, true) if support == RuleSupport::Gmail => "rules.gmail",
-            (RuleHost::Server, true) if support == RuleSupport::Sieve => "rules.sieve",
-            _ => "rules.server",
+            (RuleHost::Sieve, false) => Some("rules.read_only"),
+            (_, false) => Some("rules.unavailable"),
+            (RuleHost::Local, true) => Some("rules.local"),
+            (RuleHost::Server, true) if support == RuleSupport::Gmail => Some("rules.gmail"),
+            _ => None,
         };
-        let panel = view().gap_3().child(ui::note(tr(note)));
+        let panel = view().gap_3().child(note.map(|note| ui::note(tr(note))));
         if !editable {
             return panel.child(reload_button(self.scope, || false, move || self.reload()));
         }
@@ -192,7 +191,7 @@ impl RulesPane {
                     || ui::note(tr("rules.empty")),
                 )
                 .otherwise(move || {
-                    ui::list(each(
+                    view().child(each(
                         self.entries,
                         |entry: &RuleEntry| entry.key,
                         move |entry, index| self.row(entry, index, support),
@@ -220,6 +219,7 @@ impl RulesPane {
                         move || self.dirty(),
                         move || self.reload(),
                     ))
+                    .child(view().flex_1())
                     .child(
                         ui::button(Variant::Primary, tr("rules.save"))
                             .disabled(move || self.scope.saving.get() || !self.dirty())

@@ -24,7 +24,7 @@ use nsh_core::{
 };
 
 use self::island::IslandState;
-pub(crate) use self::island::{IslandPhase, dynamic_island_supported};
+pub(crate) use self::island::{IslandPhase, alert_panel_supported, dynamic_island_supported};
 use super::{
     Message, Preferences, Residency, Store,
     alert_rules::{self, AlertContent, LISTED},
@@ -124,8 +124,8 @@ impl IncomingMailAlert {
     }
 
     /// Sample alert used by the Settings preview button so users can try the
-    /// Dynamic Island animation, quick reply, and undo flow without waiting
-    /// for a real incoming email.
+    /// alert panel, quick reply, verification copy, and undo flow without
+    /// waiting for a real incoming email.
     pub(crate) fn preview_sample() -> Self {
         let sender = nsh_core::t!("notifications.island.preview_sender");
         let short = short_sender_name(&sender, "sam@fluxmail.app");

@@ -197,6 +197,37 @@ impl Http {
         read(response)
     }
 
+    /// Asks FluxMail's own service at `url`, as the device `session` belongs
+    /// to if there is one: posts `body`, or gets without one.
+    pub(crate) fn json(
+        &self,
+        url: &str,
+        session: Option<&str>,
+        body: Option<&serde_json::Value>,
+    ) -> Result<(StatusCode, Vec<u8>), AuthError> {
+        let session = session.map(|session| format!("Bearer {session}"));
+        let response = match body {
+            Some(body) => {
+                let mut request = self
+                    .agent
+                    .post(url)
+                    .header("Content-Type", "application/json");
+                if let Some(session) = session {
+                    request = request.header("Authorization", session);
+                }
+                request.send(body.to_string())
+            }
+            None => {
+                let mut request = self.agent.get(url);
+                if let Some(session) = session {
+                    request = request.header("Authorization", session);
+                }
+                request.call()
+            }
+        };
+        read(response.map_err(transport)?)
+    }
+
     /// Posts `form` to the revocation endpoint at `url` (RFC 7009). A token
     /// the provider calls invalid is as good as revoked: the grant is gone
     /// either way.

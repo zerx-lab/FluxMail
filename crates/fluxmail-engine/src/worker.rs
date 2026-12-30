@@ -80,6 +80,7 @@ pub(crate) fn run(
         next_inbox_poll: None,
         quota_retry: None,
         resend: Resend::default(),
+        refetch: Resend::default(),
         refiling: senders::Refiling::default(),
         listener: None,
         index_due: true,
@@ -111,6 +112,9 @@ struct Worker<'a> {
     quota_retry: Option<Instant>,
     /// The next attempt at the queued operations the server put off.
     resend: Resend,
+    /// The next attempt at the folders, or their listing, that the server
+    /// failed at (see [`Driver::unsynced`]).
+    refetch: Resend,
     /// The blocked mail that is yet to reach the junk folder.
     refiling: senders::Refiling,
     /// The listener started last; it may have ended by itself.
@@ -299,6 +303,7 @@ impl Worker<'_> {
                 .chain(self.pending.next_outbox)
                 .chain(self.pending.outbox_retry.at)
                 .chain(self.resend.at)
+                .chain(self.refetch.at)
                 .min();
             match wait(self.inbox, deadline) {
                 Wake::Elapsed if !quota_wait => self.on_elapsed(),
@@ -328,6 +333,20 @@ impl Worker<'_> {
         if self.resend.at.is_some_and(|due| current >= due) {
             self.resend.at = None;
             self.pending.push = true;
+        }
+        if self.refetch.at.is_some_and(|due| current >= due) {
+            self.refetch.at = None;
+            // Only a full round lists the folders.
+            match self
+                .driver
+                .as_ref()
+                .and_then(|driver| driver.live.unsynced())
+            {
+                Some(unsynced) if !unsynced.listing => {
+                    self.pending.mailboxes.extend(unsynced.mailboxes);
+                }
+                _ => self.pending.sync = true,
+            }
         }
         if self.next_poll.is_some_and(|due| current >= due) {
             self.pending.sync = true;
@@ -429,6 +448,19 @@ impl Worker<'_> {
             .map(|_| wall_time.saturating_add(ceil_seconds(wait)))
     }
 
+    /// Schedules the next try at what the rounds could not sync, after a wait
+    /// that grows with each round that failed at it. Returns when it is due
+    /// (Unix seconds).
+    fn refetch_later(&mut self, tried: bool) -> Option<i64> {
+        if tried || self.refetch.at.is_none() {
+            self.refetch.later(&self.ctx, None);
+        }
+        let wall_time = self.shared.clock.now();
+        self.refetch
+            .at
+            .map(|due| wall_time.saturating_add(ceil_seconds(due.saturating_duration_since(now()))))
+    }
+
     fn hang_up(&mut self) {
         if let Some(mut connection) = self.driver.take() {
             connection.live.hang_up();
@@ -445,6 +477,11 @@ impl Worker<'_> {
             .as_mut()
             .filter(|_| outcome.is_ok())
             .and_then(|driver| driver.live.take_refusal());
+        let unsynced = self
+            .driver
+            .as_ref()
+            .filter(|_| outcome.is_ok())
+            .and_then(|driver| driver.live.unsynced());
         let quota_wait = outcome.as_ref().err().and_then(quota_delay);
         let quota_retry = quota_wait.and_then(after);
         // Being told to stop or to log in again cuts a round short: what it
@@ -484,6 +521,13 @@ impl Worker<'_> {
                     retry_at = self.resend_later();
                 } else {
                     caught_up = mem::take(&mut self.resend).rounds > 0;
+                }
+                if let Some(unsynced) = unsynced {
+                    let due = self.refetch_later(unsynced.tried);
+                    retry_at = retry_at.into_iter().chain(due).min();
+                    caught_up = false;
+                } else {
+                    caught_up |= mem::take(&mut self.refetch).rounds > 0;
                 }
                 let state = match refusal.map(Error::Remote).or(unruled) {
                     Some(error) => Some(SyncState::Failed(error.into())),
@@ -530,6 +574,9 @@ impl Worker<'_> {
                 self.next_inbox_poll = None;
                 // The full round that follows sends what is queued.
                 self.resend = Resend::default();
+                // It also syncs what is left; the waits keep growing until
+                // nothing is.
+                self.refetch.at = None;
                 let transient_limit = matches!(
                     &error,
                     Error::Remote(remote) if remote.kind == RemoteErrorKind::RateLimited
@@ -1161,12 +1208,18 @@ fn reply(ctx: &Ctx<'_>, job: Job, result: Result<Reply, Error>) {
     }
 }
 
+/// Whether the connection was lost, which logging in again may mend: not
+/// when the server answered that it failed, or asked for a wait.
 fn is_unreachable<T>(result: &Result<T, Error>) -> bool {
-    matches!(result, Err(Error::Remote(remote)) if remote.kind == RemoteErrorKind::Unreachable)
+    matches!(result, Err(Error::Remote(remote))
+        if remote.kind == RemoteErrorKind::Unreachable
+            && !remote.answered
+            && remote.retry_after.is_none())
 }
 
 fn invalidates_connection(error: &RemoteError) -> bool {
     !error.is_refusal()
+        && !error.answered
         && !matches!(
             error.kind,
             RemoteErrorKind::Paced | RemoteErrorKind::RateLimited | RemoteErrorKind::Deferred
@@ -1181,7 +1234,7 @@ fn quota_delay(error: &Error) -> Option<Duration> {
         error.kind,
         RemoteErrorKind::Paced | RemoteErrorKind::RateLimited
     ) {
-        error.retry_after
+        error.retry_after.map(retry::honored)
     } else {
         None
     }

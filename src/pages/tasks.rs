@@ -355,6 +355,7 @@ fn active_task_row(
                 )
                 .child(
                     text(status)
+                        .selectable(move || is_desktop() && failed())
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(move || {
@@ -548,13 +549,18 @@ fn change_row(
                 .text_xs()
                 .text_color(move || nsh_base::theme().muted_foreground),
         )
-        .child(text(waits).text_xs().text_color(move || {
-            if failed() {
-                nsh_base::theme().destructive
-            } else {
-                nsh_base::theme().muted_foreground
-            }
-        }))
+        .child(
+            text(waits)
+                .selectable(move || is_desktop() && failed())
+                .text_xs()
+                .text_color(move || {
+                    if failed() {
+                        nsh_base::theme().destructive
+                    } else {
+                        nsh_base::theme().muted_foreground
+                    }
+                }),
+        )
         .child(when(
             move || change.with(can_discard),
             move || {
@@ -613,6 +619,7 @@ fn discard_consequence(kind: OperationKind) -> &'static str {
 /// that a screen reader says the address together with its state.
 fn undelivered_row(copy: ReadSignal<BlindCopy>) -> impl IntoElement {
     text(move || copy.with(undelivered_text))
+        .selectable(is_desktop())
         .text_xs()
         .text_color(move || {
             if copy.with(|copy| copy.state == BlindCopyState::Waiting) {

@@ -3,13 +3,34 @@
 //! message. Both are in the system's time zone and hour cycle, and their
 //! patterns are translations (`mail.date.*`, `time.*`).
 
-use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Time, tz::TimeZone};
+use jiff::{
+    SignedDuration, Timestamp, ZonedDateTime, civil::Time, fmt::temporal::DateTimeParser,
+    tz::TimeZone,
+};
 use nsh_core::prelude::*;
 
-/// The system's time zone: the platform's IANA name, else UTC (headless,
-/// or a name the bundled database lacks).
+/// The system's time zone, `None` where the platform's name for it names no
+/// zone the bundled database has and no offset.
+pub(crate) fn system_zone() -> Option<TimeZone> {
+    zone_named(locale_settings().time_zone.as_str())
+}
+
+/// The system's time zone, else UTC (headless, or a name that cannot be
+/// read).
 pub(crate) fn local_zone() -> TimeZone {
-    TimeZone::get(locale_settings().time_zone.as_str()).unwrap_or(TimeZone::UTC)
+    system_zone().unwrap_or(TimeZone::UTC)
+}
+
+/// The zone a platform calls `name`: an IANA name, or an offset from UTC.
+fn zone_named(name: &str) -> Option<TimeZone> {
+    // Android's `GMT+01:00` is an hour east of UTC; read whole it would be a
+    // POSIX `TZ` string, whose sign runs the other way.
+    let offset = name
+        .strip_prefix("GMT")
+        .filter(|offset| offset.contains(':'));
+    DateTimeParser::new()
+        .parse_time_zone(offset.unwrap_or(name))
+        .ok()
 }
 
 /// `seconds` since the Unix epoch in the system's time zone.
@@ -316,4 +337,29 @@ pub(crate) fn message_date(seconds: i64) -> Option<SharedString> {
     let at = zoned(seconds, local_zone())?;
     let date = at.strftime(&nsh_core::t!("mail.date.full")).to_string();
     Some(format!("{date} {}", time_of_day(&at)).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::{self, TimeZone};
+
+    use super::zone_named;
+
+    #[test]
+    fn a_platform_zone_is_a_name_or_an_offset() {
+        let named = zone_named("Europe/Berlin");
+        assert_eq!(
+            named.as_ref().and_then(TimeZone::iana_name),
+            Some("Europe/Berlin")
+        );
+        assert_eq!(
+            zone_named("GMT+01:00"),
+            Some(TimeZone::fixed(tz::offset(1)))
+        );
+        assert_eq!(
+            zone_named("GMT-05:00"),
+            Some(TimeZone::fixed(tz::offset(-5)))
+        );
+        assert_eq!(zone_named("Mars/Olympus_Mons"), None);
+    }
 }

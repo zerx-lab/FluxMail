@@ -9,12 +9,12 @@ use fluxmail_proto::{
 };
 
 use super::{
-    active, announce_keys, keys_for, new_key, own_key, own_key_for, peer_for, renew_key,
-    require_secret, serves, vouched_for,
+    active, announce_keys, keys_for, new_key, own_key, own_key_for, peer_for, preference,
+    renew_key, require_secret, serves, stands_for_address, vouched_for,
 };
 use crate::engine::Engine;
 use crate::shared::Shared;
-use crate::{Abandon, AutocryptPeer, CryptoError, Error, parse};
+use crate::{Abandon, AutocryptPeer, CryptoError, Error, HeldKey, parse};
 
 /// A key whose latest `Autocrypt` header is older than this, measured from
 /// the newest message seen from the peer, may be out of date.
@@ -173,7 +173,11 @@ impl Engine {
 /// headers say the recipient wants mutual encryption. A key that came with an `Autocrypt`
 /// header is current while no more than [`AUTOCRYPT_FRESHNESS`] separates
 /// its header from the newest message seen from the peer; a key only a third
-/// party's gossip gave is never more than a discouraged one.
+/// party's gossip gave is never more than a discouraged one. When the header
+/// gives another key than the verified one mail goes to, encryption is not
+/// turned on for that; but as anybody can write such a header, it does not
+/// speak against encrypting to the verified key either, which would send the
+/// answer to encrypted mail in the clear.
 fn recommend(
     shared: &Shared,
     account: AccountId,
@@ -183,15 +187,24 @@ fn recommend(
 ) -> Result<EncryptionRecommendation, Error> {
     let held = keys_for(&*shared.lock()?, address, None)?;
     let mut chosen = false;
+    // The verified OpenPGP key mail goes to, when there is one.
+    let mut verified: Option<&HeldKey> = None;
     for key in &held {
-        if key.info.origin != KeyOrigin::Autocrypt
+        let compared =
+            key.info.scheme == CryptoScheme::OpenPgp && key.info.verification.is_verified();
+        if (!chosen || compared)
+            && stands_for_address(&key.info)
             && !key.info.pending
             && active(&key.info, now)
             && serves(shared, key, |usage| usage.encrypt)?
             && vouched_for(shared, account, key, address)?
         {
             chosen = true;
-            break;
+            if compared
+                && verified.is_none_or(|best| preference(&best.info) < preference(&key.info))
+            {
+                verified = Some(key);
+            }
         }
     }
     let storage = shared.lock()?;
@@ -207,6 +220,10 @@ fn recommend(
     if let Some(peer) = &peer
         && usable(peer.key)?
     {
+        // The peer may have replaced the key: mail still goes to the old one.
+        if verified.is_some_and(|key| peer.key != Some(key.info.id)) {
+            return Ok(EncryptionRecommendation::Available);
+        }
         let current =
             peer.last_seen.saturating_sub(peer.autocrypt_timestamp) <= AUTOCRYPT_FRESHNESS;
         return Ok(if current {

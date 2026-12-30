@@ -4,11 +4,13 @@ description = "FluxMail's mail engine: account state, commands, queries, events 
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 # No `nsh-*` dependency: the engine runs in the native app and, later, in a
 # server, and is tested on its own with `cargo nt -p fluxmail-engine`.
 [dependencies]
 fluxmail-proto.workspace = true
+fluxmail-rtf.workspace = true
 ammonia.workspace = true
 async-channel.workspace = true
 base64.workspace = true

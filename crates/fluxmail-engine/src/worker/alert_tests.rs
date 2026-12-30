@@ -133,6 +133,7 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
         next_inbox_poll: None,
         quota_retry: None,
         resend: Resend::default(),
+        refetch: Resend::default(),
         refiling: crate::engine::senders::Refiling::default(),
         listener: None,
         index_due: false,
@@ -159,6 +160,16 @@ fn what_the_server_says_must_be_shown_is_announced_once_and_in_order() {
 
     worker.answer(&Request::Quota).unwrap();
     assert_eq!(alerts(&events, account), ["Over quota"]);
+}
+
+#[test]
+fn a_rate_limit_silences_an_account_for_a_day_at_most() {
+    let limited = RemoteError::new(RemoteErrorKind::RateLimited, "test: come back never")
+        .with_retry_after(Duration::MAX);
+    assert_eq!(
+        super::quota_delay(&crate::Error::Remote(limited)),
+        Some(Duration::from_secs(24 * 60 * 60))
+    );
 }
 
 #[test]
@@ -201,6 +212,7 @@ fn quota_delays_keep_foreground_requests_available_and_only_server_limits_surfac
             next_inbox_poll: None,
             quota_retry: None,
             resend: Resend::default(),
+            refetch: Resend::default(),
             refiling: crate::engine::senders::Refiling::default(),
             listener: None,
             index_due: false,
@@ -287,6 +299,7 @@ fn brief_server_rate_limits_retry_silently_before_surfacing() {
         next_inbox_poll: None,
         quota_retry: None,
         resend: Resend::default(),
+        refetch: Resend::default(),
         refiling: crate::engine::senders::Refiling::default(),
         listener: None,
         index_due: false,
