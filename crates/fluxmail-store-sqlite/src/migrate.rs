@@ -718,6 +718,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         GROUP BY 1, 2, 3, 4;",
     CONTACT_DEPARTMENT_STEP,
     CONTACT_DIRECTORY_STEP,
+    // There is no safe way to infer local authorship from existing iTIP mail.
+    "ALTER TABLE invitations ADD COLUMN organizer_proof TEXT;",
 ];
 
 /// Make directory queries independent of the size of photos and notes.

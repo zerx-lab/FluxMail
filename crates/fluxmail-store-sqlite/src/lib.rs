@@ -1659,9 +1659,10 @@ impl Storage for SqliteStorage {
         copies: Vec<NewCopy>,
         dispatch: Option<fluxmail_engine::InvitationDispatch>,
         supersedes: Option<OutboxId>,
+        meeting: Option<fluxmail_engine::InvitationProof>,
     ) -> Result<OutboxEntry, StorageError> {
         self.worker
-            .run(move |db| outbox::enqueue(db, new, copies, dispatch, supersedes))
+            .run(move |db| outbox::enqueue(db, new, copies, dispatch, supersedes, meeting))
     }
 
     fn outbox_copy_raw(
@@ -2033,6 +2034,27 @@ impl Storage for SqliteStorage {
     fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError> {
         let record = record.clone();
         self.worker.run(move |db| invitations::put(db, &record))
+    }
+
+    fn invitation_proof(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<fluxmail_engine::InvitationProof>, StorageError> {
+        let (uid, instance) = (uid.to_owned(), instance.to_owned());
+        self.worker
+            .run(move |db| invitations::proof(db, account, &uid, &instance))
+    }
+
+    fn confirm_invitation(
+        &mut self,
+        record: &InvitationRecord,
+        proof: fluxmail_engine::InvitationProof,
+    ) -> Result<bool, StorageError> {
+        let record = record.clone();
+        self.worker
+            .run(move |db| invitations::confirm(db, &record, proof))
     }
 
     fn calendars(&self) -> Result<Vec<Calendar>, StorageError> {

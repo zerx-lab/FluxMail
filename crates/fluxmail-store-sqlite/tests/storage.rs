@@ -7980,7 +7980,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
         ..queued(account.id, 0, "Invitation", 10)
     };
     let original = storage
-        .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), None)
+        .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), None, None)
         .unwrap();
     let id = original.item.id;
     drop(storage);
@@ -7995,7 +7995,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
     });
     assert!(
         storage
-            .enqueue_outbox_work(mail(), vec![], Some(wrong), Some(id))
+            .enqueue_outbox_work(mail(), vec![], Some(wrong), Some(id), None)
             .is_err()
     );
     assert_eq!(storage.outbox(None).unwrap(), [original]);
@@ -8003,7 +8003,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
     changed.choice.response = InvitationResponse::Declined;
     changed.attendee.status = ParticipationStatus::Declined;
     let updated = storage
-        .enqueue_outbox_work(mail(), vec![], Some(changed.clone()), Some(id))
+        .enqueue_outbox_work(mail(), vec![], Some(changed.clone()), Some(id), None)
         .unwrap();
     assert_ne!(updated.item.id, id);
     assert!(!storage.delete_outbox(id).unwrap());
@@ -8013,7 +8013,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
         .unwrap();
     assert!(
         storage
-            .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), Some(next))
+            .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), Some(next), None)
             .is_err()
     );
     storage
@@ -8021,7 +8021,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
         .unwrap();
     assert!(
         storage
-            .enqueue_outbox_work(mail(), vec![], Some(reply), Some(next))
+            .enqueue_outbox_work(mail(), vec![], Some(reply), Some(next), None)
             .is_err()
     );
     drop(storage);
@@ -8031,6 +8031,103 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
     let remaining = all.first().unwrap();
     assert!(remaining.item.accepted);
     assert_eq!(remaining.dispatch.as_ref(), Some(&changed));
+    assert_eq!(remaining.meeting, None);
+}
+
+#[test]
+fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let (ada, identity) = storage
+        .insert_account_with_identity(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.org"))
+        .unwrap();
+    let proof = engine::InvitationProof {
+        identity: identity.id,
+        digest: [7; 32],
+    };
+    let event = invitation_record(ada.id, "");
+    let theirs = invitation_record(bob.id, "");
+    let other = invitation_record(ada.id, "20261215T090000Z");
+    assert!(!storage.confirm_invitation(&event, proof).unwrap());
+    for record in [&event, &theirs, &other] {
+        assert!(storage.put_invitation(record).unwrap());
+    }
+    let mail = storage
+        .enqueue_outbox_work(
+            queued(ada.id, 0, "Meeting", 10),
+            vec![],
+            None,
+            None,
+            Some(proof),
+        )
+        .unwrap();
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        storage.outbox_entry(mail.item.id).unwrap().unwrap().meeting,
+        Some(proof)
+    );
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        None
+    );
+    let confirmed = engine::InvitationProof {
+        digest: [8; 32],
+        ..proof
+    };
+    assert!(storage.confirm_invitation(&event, confirmed).unwrap());
+    assert!(storage.delete_outbox(mail.item.id).unwrap());
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        Some(confirmed)
+    );
+    assert_eq!(
+        storage
+            .invitation_proof(ada.id, &other.uid, &other.instance)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        storage.invitation_proof(bob.id, &theirs.uid, "").unwrap(),
+        None
+    );
+
+    let mut updated = event.clone();
+    updated.attendees.first_mut().unwrap().participant.status = ParticipationStatus::Accepted;
+    assert!(storage.put_invitation(&updated).unwrap());
+    assert_eq!(
+        storage.invitation_proof(ada.id, &updated.uid, "").unwrap(),
+        Some(confirmed)
+    );
+    updated.sequence += 1;
+    assert!(storage.put_invitation(&updated).unwrap());
+    assert_eq!(
+        storage.invitation_proof(ada.id, &updated.uid, "").unwrap(),
+        None
+    );
+    assert!(!storage.confirm_invitation(&event, confirmed).unwrap());
+    assert!(storage.confirm_invitation(&updated, confirmed).unwrap());
+    updated.cancelled = true;
+    assert!(storage.put_invitation(&updated).unwrap());
+    assert_eq!(
+        storage.invitation_proof(ada.id, &updated.uid, "").unwrap(),
+        None
+    );
+    assert!(!storage.confirm_invitation(&updated, confirmed).unwrap());
+    assert!(storage.confirm_invitation(&other, confirmed).unwrap());
+    assert!(storage.delete_account(ada.id).unwrap());
+    assert_eq!(
+        storage
+            .invitation_proof(ada.id, &other.uid, &other.instance)
+            .unwrap(),
+        None
+    );
 }
 
 #[test]

@@ -108,6 +108,7 @@ pub use services::{
 pub use shared::Abandon;
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::CalendarReminderFire;
+pub use storage::InvitationProof;
 pub use storage::{
     AttachmentListing, AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage,
     DkimSetup, Filing, FlagEdits, HeldKey, HiddenCopy, Inserted, InvitationAttendee,

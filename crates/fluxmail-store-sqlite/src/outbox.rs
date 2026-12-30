@@ -26,6 +26,8 @@ use crate::entity::{account, outbox, outbox_copy};
 struct EnvelopeRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dispatch: Option<InvitationDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meeting: Option<fluxmail_engine::InvitationProof>,
     from: String,
     recipients: Vec<String>,
     dsn: Option<DsnRow>,
@@ -89,9 +91,11 @@ fn envelope_text(
     phase: OutboxPhase,
     schedule: Option<Schedule>,
     dispatch: Option<InvitationDispatch>,
+    meeting: Option<fluxmail_engine::InvitationProof>,
 ) -> Result<String, StorageError> {
     encode(&EnvelopeRow {
         dispatch,
+        meeting,
         from: envelope.from,
         recipients: envelope.recipients,
         require_tls: envelope.require_tls,
@@ -223,6 +227,7 @@ impl Row {
                 }
             },
             dispatch: envelope.dispatch.take(),
+            meeting: envelope.meeting,
             receipt_for: envelope.receipt_for,
             schedule: envelope.schedule,
             filing: envelope.filing,
@@ -296,6 +301,7 @@ pub(crate) fn enqueue(
     copies: Vec<NewCopy>,
     dispatch: Option<InvitationDispatch>,
     supersedes: Option<OutboxId>,
+    meeting: Option<fluxmail_engine::InvitationProof>,
 ) -> Result<OutboxEntry, StorageError> {
     write(db, |txn| {
         let known = account::Entity::find_by_id(new.account.get())
@@ -321,6 +327,7 @@ pub(crate) fn enqueue(
             new.phase,
             new.schedule,
             dispatch,
+            meeting,
         )?;
         let row = outbox::ActiveModel {
             compose: Set(compose_to_db(new.compose)),

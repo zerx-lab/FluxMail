@@ -1472,7 +1472,7 @@ fn store_copies<'a>(
         Some(reply) => reply.replacement(&storage, account)?,
         None => None,
     };
-    let entry = storage.enqueue_outbox_work(new, copies, dispatch, supersedes)?;
+    let entry = storage.enqueue_outbox_work(new, copies, dispatch, supersedes, None)?;
     // Link under the same lock as enqueue: even a worker already draining
     // this account cannot claim the message before the links are recorded.
     if !sources.is_empty()

@@ -77,6 +77,7 @@ struct StorageData {
     duplicate_ids: HashMap<(AccountId, String), i64>,
     receipt_policies: HashMap<AccountId, ReceiptPolicy>,
     invitations: HashMap<(AccountId, String, String), InvitationRecord>,
+    invitation_proofs: HashMap<(AccountId, String, String), crate::InvitationProof>,
     calendars: Vec<Calendar>,
     calendar_events: Vec<CalendarEvent>,
     calendar_reminder_fires: HashMap<(CalendarEventId, i64, u32), crate::CalendarReminderFire>,
@@ -1551,6 +1552,8 @@ impl Storage for MemoryStorage {
         data.duplicate_ids.retain(|(owner, _), _| *owner != id);
         data.receipt_policies.remove(&id);
         data.invitations.retain(|(owner, _, _), _| *owner != id);
+        data.invitation_proofs
+            .retain(|(owner, _, _), _| *owner != id);
         let gone: Vec<CalendarId> = data
             .calendars
             .iter()
@@ -5501,6 +5504,7 @@ impl Storage for MemoryStorage {
         copies: Vec<NewCopy>,
         dispatch: Option<crate::InvitationDispatch>,
         supersedes: Option<OutboxId>,
+        meeting: Option<crate::InvitationProof>,
     ) -> Result<OutboxEntry, StorageError> {
         let mut data = locked(&self.0);
         if !data.account_exists(new.account) {
@@ -5548,6 +5552,7 @@ impl Storage for MemoryStorage {
                 invitation_reply: dispatch.as_ref().map(|reply| reply.choice.clone()),
             },
             dispatch,
+            meeting,
             envelope: new.envelope,
             replaces: new.replaces,
             reply_of: new.reply_of,
@@ -6377,9 +6382,45 @@ impl Storage for MemoryStorage {
         }
         let key = (record.account, record.uid.clone(), record.instance.clone());
         if data.invitations.get(&key) != Some(record) {
+            if record.cancelled
+                || data.invitations.get(&key).is_none_or(|held| {
+                    held.sequence != record.sequence
+                        || held.stamp != record.stamp
+                        || held.organizer != record.organizer
+                })
+            {
+                data.invitation_proofs.remove(&key);
+            }
             data.invitations.insert(key, record.clone());
             data.writes += 1;
         }
+        Ok(true)
+    }
+
+    fn invitation_proof(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<crate::InvitationProof>, StorageError> {
+        Ok(locked(&self.0)
+            .invitation_proofs
+            .get(&(account, uid.to_owned(), instance.to_owned()))
+            .copied())
+    }
+
+    fn confirm_invitation(
+        &mut self,
+        record: &InvitationRecord,
+        proof: crate::InvitationProof,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let key = (record.account, record.uid.clone(), record.instance.clone());
+        if record.cancelled || data.invitations.get(&key) != Some(record) {
+            return Ok(false);
+        }
+        data.invitation_proofs.insert(key, proof);
+        data.writes += 1;
         Ok(true)
     }
 

@@ -33,6 +33,9 @@ pub struct Model {
     /// from none, `NULL` when that is not known.
     #[sea_orm(column_type = "Text", nullable)]
     pub sender: Option<String>,
+    /// Device-local fingerprint of a confirmed outgoing meeting, as JSON.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub organizer_proof: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

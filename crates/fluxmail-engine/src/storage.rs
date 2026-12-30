@@ -1469,18 +1469,21 @@ pub trait Storage: Send {
         new: NewOutbox,
         copies: Vec<NewCopy>,
     ) -> Result<OutboxEntry, StorageError> {
-        self.enqueue_outbox_work(new, copies, None, None)
+        self.enqueue_outbox_work(new, copies, None, None, None)
     }
 
     /// Persist a reply's booking information with the bytes. An unsent
     /// earlier choice for the same instance can be replaced, atomically,
     /// under a fresh id. A stale cancel must never remove its successor.
+    /// A new meeting's local fingerprint is queued with the same bytes.
+    /// It cannot establish ownership until delivery has been confirmed.
     fn enqueue_outbox_work(
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
         dispatch: Option<InvitationDispatch>,
         supersedes: Option<OutboxId>,
+        meeting: Option<InvitationProof>,
     ) -> Result<OutboxEntry, StorageError>;
 
     /// The raw bytes of the copy `recipient` gets of the entry's message.
@@ -1811,6 +1814,23 @@ pub trait Storage: Send {
     /// Keeps what is known of an event, replacing the earlier record of its
     /// account, `uid` and `instance`. `Ok(false)` when the account is gone.
     fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError>;
+
+    /// Only a successful local submission can supply a proof. An inbound
+    /// message or an older database supplies none, even for our address.
+    fn invitation_proof(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<InvitationProof>, StorageError>;
+
+    /// Bind the accepted meeting to the current, uncancelled version.
+    /// Changing versions or removing its account clears the proof.
+    fn confirm_invitation(
+        &mut self,
+        record: &InvitationRecord,
+        proof: InvitationProof,
+    ) -> Result<bool, StorageError>;
 
     // Calendars
 
@@ -2170,6 +2190,15 @@ pub struct CalendarReminderFire {
     /// A fresh identifier for each notification, independent of reusable row ids.
     pub notice_token: Option<String>,
     pub snoozed_until: Option<i64>,
+}
+
+/// Device-only fingerprint of an invitation, with no copies of the title,
+/// addresses or attendee list. The outbox and confirmed event use distinct
+/// fingerprints. Neither is exposed to clients or included in mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationProof {
+    pub identity: IdentityId,
+    pub digest: [u8; 32],
 }
 
 /// What an account remembers of one calendar event, or one instance of a
@@ -2814,6 +2843,8 @@ impl InvitationDispatch {
 pub struct OutboxEntry {
     pub item: OutboxItem,
     pub dispatch: Option<InvitationDispatch>,
+    /// Newly authored meeting awaiting proof of full submission.
+    pub meeting: Option<InvitationProof>,
     /// A durable delivery checkpoint, including a split SMTP group whose
     /// remaining recipients are still pending. Does not change retryability.
     pub delivered: bool,

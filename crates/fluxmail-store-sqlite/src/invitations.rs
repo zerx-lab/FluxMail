@@ -1,6 +1,6 @@
 //! What accounts remember of calendar events (`invitations`).
 
-use fluxmail_engine::{InvitationRecord, StorageError};
+use fluxmail_engine::{InvitationProof, InvitationRecord, StorageError};
 use fluxmail_proto::{AccountId, InvitationResponse};
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 
@@ -89,7 +89,13 @@ pub(crate) fn put(
                  organizer = excluded.organizer, sent_by = excluded.sent_by,
                  sender = excluded.sender, stamp = excluded.stamp,
                  response = excluded.response,
-                 attendees = excluded.attendees",
+                 attendees = excluded.attendees,
+                 organizer_proof = CASE
+                     WHEN excluded.cancelled = 0
+                     AND invitations.sequence = excluded.sequence
+                     AND invitations.stamp IS excluded.stamp
+                     AND invitations.organizer IS excluded.organizer
+                     THEN invitations.organizer_proof END",
             vec![
                 record.account.get().into(),
                 record.uid.as_str().into(),
@@ -105,5 +111,50 @@ pub(crate) fn put(
             ],
         )?;
         Ok(true)
+    })
+}
+
+pub(crate) fn proof(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    uid: &str,
+    instance: &str,
+) -> Result<Option<InvitationProof>, StorageError> {
+    let rows = query(
+        db,
+        "SELECT organizer_proof FROM invitations
+         WHERE account_id = ? AND uid = ? AND instance = ? AND organizer_proof IS NOT NULL",
+        vec![account.get().into(), uid.into(), instance.into()],
+    )?;
+    rows.first()
+        .map(|row| {
+            let encoded: String = column(row, "organizer_proof")?;
+            decode(&encoded)
+        })
+        .transpose()
+}
+
+pub(crate) fn confirm(
+    db: &DatabaseConnection,
+    record: &InvitationRecord,
+    proof: InvitationProof,
+) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        if record.cancelled
+            || get(txn, record.account, &record.uid, &record.instance)?.as_ref() != Some(record)
+        {
+            return Ok(false);
+        }
+        Ok(exec(
+            txn,
+            "UPDATE invitations SET organizer_proof = ?
+             WHERE account_id = ? AND uid = ? AND instance = ?",
+            vec![
+                encode(&proof)?.into(),
+                record.account.get().into(),
+                record.uid.as_str().into(),
+                record.instance.as_str().into(),
+            ],
+        )? == 1)
     })
 }
