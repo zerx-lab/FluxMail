@@ -69,6 +69,9 @@ struct Server {
     queued: Cell<u32>,
     /// The server holds a message of the mailbox that is gone.
     strands: Cell<bool>,
+    /// The actual mailbox behind this login's server-default mode.
+    opened: Cell<Option<&'static str>>,
+    fail_opened: Cell<bool>,
     /// How often DNS was asked for the DKIM record.
     lookups: Cell<u32>,
     /// While set, sign-in servers, history reads and removals of someone's
@@ -447,6 +450,15 @@ impl Server {
                 }])
             }
             Query::StrandedOutgoing { .. } => Response::Outbox(Vec::new()),
+            Query::JmapOpenedAccount { account: ACCOUNT } if is_jmap => {
+                if self.fail_opened.take() {
+                    return Err(Failure::new(
+                        FailureKind::Internal,
+                        "failed to read https://jmap.example.net/session",
+                    ));
+                }
+                Response::JmapOpenedAccount(self.opened.get().map(str::to_owned))
+            }
             Query::JmapAccounts { .. } if is_jmap => Response::JmapAccounts(vec![
                 JmapAccount {
                     id: "own".to_owned(),
@@ -810,6 +822,14 @@ fn app() -> impl IntoElement {
     on_host_event("approve", |_| server().answer_sign_in(true));
     on_host_event("decline", |_| server().answer_sign_in(false));
     on_host_event("refuse", |_| server().refuses.set(true));
+    on_host_event("opened-team", |_| server().opened.set(Some("team")));
+    on_host_event("opened-gone", |_| {
+        server().opened.set(Some("private-delegate-id"))
+    });
+    on_host_event("opened-failed", |_| server().fail_opened.set(true));
+    on_host_event("other-mailbox", |_| {
+        server().update(|account| account.settings = Some(jmap(Some("team"))));
+    });
     on_host_event("queue", |count| {
         let count = count.as_u64().and_then(|count| count.try_into().ok());
         server().queued.set(count.unwrap());
@@ -957,6 +977,12 @@ fn BareServer() -> impl IntoElement {
 #[component]
 fn JmapServer() -> impl IntoElement {
     server().add(Some(jmap(None)));
+    app()
+}
+
+#[component]
+fn JmapServerOnTeam() -> impl IntoElement {
+    server().add(Some(jmap(Some("team"))));
     app()
 }
 
@@ -1739,6 +1765,115 @@ fn a_signing_key_is_set_up_copied_replaced_and_deleted() -> Outcome {
     app.press(REMOVE)?;
     app.wait_for(ENABLE)?;
     logged(&mut app, "remove key")
+}
+
+#[test]
+fn a_bound_jmap_default_shows_the_verified_name_on_both_layouts_and_retries_a_lookup() -> Outcome {
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<JmapServer>(), desktop);
+        app.wait_for(TOOLS)?;
+        send(&mut app, "opened-team")?;
+        if desktop {
+            send(&mut app, "opened-failed")?;
+        }
+        open_tool(&mut app, "Mailbox to open")?;
+        if desktop {
+            app.wait_for("Couldn’t check which mailbox this sign-in opened.")?;
+            absent(&mut app, "text:/jmap.example.net/")?;
+            absent(&mut app, "role:radio[Ann]")?;
+            app.press("role:button[Try again]")?;
+        }
+        app.wait_for("text:/^Current mailbox · Support/")?;
+        app.wait_for("text:/keeps this mailbox even if the server changes/")?;
+        app.wait_for("role:radio[The server’s default]")?;
+        same(
+            app.screen().enabled("role:button[Open this mailbox]")?,
+            false,
+        )?;
+        absent(&mut app, "label:API token")?;
+        absent(&mut app, "text:/jmap.example.net/")?;
+        send(&mut app, "log")?;
+        absent(&mut app, "text:/^configure mailbox/")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unavailable_bound_jmap_default_names_no_private_id_and_requires_an_explicit_choice() -> Outcome
+{
+    const SAVE: &str = "role:button[Open this mailbox]";
+    let mut app = start(Root::of::<JmapServer>(), true);
+    app.wait_for(TOOLS)?;
+    send(&mut app, "opened-gone")?;
+    open_tool(&mut app, "Mailbox to open")?;
+    app.wait_for("text:/^The original default mailbox is unavailable/")?;
+    absent(&mut app, "text:/private-delegate-id|jmap.example.net/")?;
+    same(app.screen().enabled(SAVE)?, false)?;
+    app.press("role:radio[Ann]")?;
+    app.type_text("label:API token", "token")?;
+    app.answer_dialogs_myself();
+    app.press(SAVE)?;
+    let question = asked(&mut app)?;
+    if !question.contains("Mailbox to open · Ann") || question.contains("private-delegate-id") {
+        return Err(format!("unexpected mailbox confirmation {question:?}"));
+    }
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
+    app.wait_for(SAVE)?;
+    send(&mut app, "log")?;
+    absent(&mut app, "text:/^configure mailbox/")?;
+    app.press(SAVE)?;
+    asked(&mut app)?;
+    app.answer_dialog(DialogAnswer::Press("Switch mailbox".to_owned()))?;
+    app.wait_for_gone(SAVE, GONE)?;
+    logged(
+        &mut app,
+        "configure mailbox Some(\"own\") secret Some(\"token\")",
+    )
+}
+
+#[test]
+fn switching_an_explicit_jmap_mailbox_back_to_the_default_requires_confirmation() -> Outcome {
+    const SAVE: &str = "role:button[Open this mailbox]";
+    let mut app = start(Root::of::<JmapServerOnTeam>(), true);
+    app.wait_for(TOOLS)?;
+    // Explicit settings already name a destination and need no binding lookup.
+    send(&mut app, "opened-failed")?;
+    open_tool(&mut app, "Mailbox to open")?;
+    app.wait_for("role:radio[The server’s default]")?;
+    same(app.screen().enabled(SAVE)?, false)?;
+    app.press("role:radio[The server’s default]")?;
+    app.wait_for("text:/^FluxMail keeps the first default mailbox/")?;
+    app.type_text("label:API token", "token")?;
+    app.answer_dialogs_myself();
+    app.press(SAVE)?;
+    let question = asked(&mut app)?;
+    if !question.contains("Mailbox to open · The server’s default") {
+        return Err(format!("unexpected mailbox confirmation {question:?}"));
+    }
+    app.answer_dialog(DialogAnswer::Press("Switch mailbox".to_owned()))?;
+    app.wait_for_gone(SAVE, GONE)?;
+    logged(&mut app, "configure mailbox None secret Some(\"token\")")
+}
+
+#[test]
+fn a_new_jmap_binding_or_different_sign_in_invalidates_a_pending_mailbox_confirmation() -> Outcome {
+    const SAVE: &str = "role:button[Open this mailbox]";
+    for event in ["opened-team", "other-mailbox"] {
+        let mut app = start(Root::of::<JmapServer>(), true);
+        open_tool(&mut app, "Mailbox to open")?;
+        app.wait_for("text:/^FluxMail keeps the first default mailbox/")?;
+        app.press("role:radio[Ann]")?;
+        app.type_text("label:API token", "token")?;
+        app.answer_dialogs_myself();
+        app.press(SAVE)?;
+        asked(&mut app)?;
+        send(&mut app, event)?;
+        app.answer_dialog(DialogAnswer::Press("Switch mailbox".to_owned()))?;
+        app.wait_for("text:/^The mailbox or sign-in settings changed/")?;
+        send(&mut app, "log")?;
+        absent(&mut app, "text:/^configure mailbox/")?;
+    }
+    Ok(())
 }
 
 #[test]
