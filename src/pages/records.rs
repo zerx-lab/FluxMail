@@ -46,6 +46,7 @@ struct Request {
     account: AccountId,
     subject: String,
     kind: Kind,
+    checklist: Option<Rc<replies::Prepared>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -125,6 +126,7 @@ impl Records {
             account: message.account,
             subject: message.subject.clone(),
             kind,
+            checklist: None,
         }));
     }
 }
@@ -226,6 +228,16 @@ pub(crate) fn record_dialog() -> impl IntoElement {
                                 ui::button(Variant::Outline, tr("common.retry")).on_press(reload),
                             )
                             .into_element(),
+                        Some(Ok(record))
+                            if request
+                                .checklist
+                                .as_ref()
+                                .is_some_and(|checklist| checklist.before != record) =>
+                        {
+                            ui::dialog_body()
+                                .child(ui::inline_error(tr("organizer.conflict")))
+                                .into_element()
+                        }
                         Some(Ok(record)) => untracked(|| {
                             form(state, request.clone(), record, busy, close).into_element()
                         }),
@@ -503,6 +515,13 @@ fn form(
     };
     let subject = request.subject;
     let fields = Fields::new(kind, &record);
+    let checklist = request.checklist;
+    let from_replies = checklist.is_some();
+    if let Some(review) = &checklist {
+        fields
+            .steps
+            .update(|items| items.extend(review.steps.iter().cloned()));
+    }
     let others = copies::count(kind, &record);
     // Keep the original CAS snapshot separate from edits, including any
     // alternatives the user has removed or promoted in this dialog.
@@ -518,6 +537,7 @@ fn form(
             return;
         }
         let before = record.clone();
+        let checklist = checklist.clone();
         let updated = match fields.record(draft.get_untracked(), kind, remove) {
             Ok(value) => value,
             Err(problem) => {
@@ -548,6 +568,16 @@ fn form(
             }
             if busy.try_get() != Some(true) || !state.matches_mailbox() {
                 return;
+            }
+            if !remove && let Some(review) = checklist {
+                if let Err(problem) = review.verify(store).await {
+                    busy.try_set(false);
+                    error.try_set(Some(problem));
+                    return;
+                }
+                if busy.try_get() != Some(true) || !state.matches_mailbox() {
+                    return;
+                }
             }
             let result = store.save_record(id, before, updated).await;
             if busy.try_get().is_none() {
@@ -598,6 +628,7 @@ fn form(
             ))
             .child(related_button)
             .child(ui::caption(tr("organizer.team.local")))
+            .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
             .child(steps_button)
             .child(
                 ui::text_field("organizer.task.due", fields.due)
@@ -711,7 +742,7 @@ fn form(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .child(old.then(|| {
+                .child((old && !from_replies).then(|| {
                     ui::button(Variant::Ghost, tr(remove_label))
                         .disabled(busy)
                         .on_press(move || remove(true))

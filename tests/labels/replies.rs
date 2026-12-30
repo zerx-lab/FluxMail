@@ -2,7 +2,10 @@
 //! question in the same conversation must stay separate from this one.
 
 use super::*;
-use fluxmail_proto::{IdentityFields, OutboxKind, SignaturePosition};
+use fluxmail_proto::{IdentityFields, MessageId, OutboxKind, SignaturePosition};
+
+#[path = "replies/checklist.rs"]
+mod checklist;
 
 const OPEN: &str = "role:menuitem[Review replies by person…]";
 const PANEL: &str = "id:recipient-replies";
@@ -36,6 +39,14 @@ fn answer(uid: u32, from: &str, subject: &str, parent: &str) -> NewMessage {
 }
 
 fn fixture(dir: &Path, alias: bool) -> MailboxId {
+    fixture_with(dir, alias, |_| {}).0
+}
+
+fn fixture_with(
+    dir: &Path,
+    alias: bool,
+    customize: impl FnOnce(&mut NewMessage),
+) -> (MailboxId, MessageId) {
     let mut storage = db(dir);
     let account = account(&mut storage, "ada@example.org", true);
     if alias {
@@ -80,7 +91,14 @@ fn fixture(dir: &Path, alias: bool) -> MailboxId {
         person(ALIAS),
     ];
     outbound.bcc = vec![person("blind@example.org")];
-    storage.insert_messages(sent, vec![outbound]).unwrap();
+    customize(&mut outbound);
+    let id = storage
+        .insert_messages(sent, vec![outbound])
+        .unwrap()
+        .added
+        .first()
+        .unwrap()
+        .id;
     storage
         .insert_messages(
             inbox,
@@ -101,10 +119,16 @@ fn fixture(dir: &Path, alias: bool) -> MailboxId {
         .unwrap();
     storage.set_mailbox_counts(sent, 1, 0).unwrap();
     storage.set_mailbox_counts(inbox, 4, 0).unwrap();
-    inbox
+    (inbox, id)
 }
 
 fn review(app: &mut Headless, phone: bool) {
+    open_review(app, phone);
+    app.wait_for("No mail found 1 · Linked 1 · Check 1")
+        .unwrap();
+}
+
+fn open_review(app: &mut Headless, phone: bool) {
     if phone {
         app.wait_for("label:Search mail").unwrap();
         app.press("role:button[Mailboxes]").unwrap();
@@ -119,8 +143,6 @@ fn review(app: &mut Headless, phone: bool) {
     app.wait_for(OPEN).unwrap();
     app.press(OPEN).unwrap();
     app.wait_for(PANEL).unwrap();
-    app.wait_for("No mail found 1 · Linked 1 · Check 1")
-        .unwrap();
 }
 
 #[test]
@@ -266,9 +288,24 @@ fn phone_group_replies_filter_and_do_not_substitute_a_deleted_alias() {
     app.clear(input).unwrap();
     app.type_text(input, "lin@").unwrap();
     app.wait_for(READ).unwrap();
-    let bounds = app.screen().layout(READ).unwrap().unwrap();
-    assert!(!bounds.hidden && !bounds.clipped, "{bounds:?}");
+    assert!(
+        !app.screen()
+            .matches("role:button[Review checklist…]")
+            .unwrap()
+    );
+    check_phone_result(&app, READ);
     app.press(READ).unwrap();
     app.wait_for_gone(PANEL, GONE).unwrap();
     app.wait_for("Body of Actual reply.").unwrap();
+}
+
+fn check_phone_result(app: &Headless, result: &str) {
+    let bounds = app.screen().layout(result).unwrap().unwrap();
+    assert!(
+        !bounds.hidden && !bounds.clipped,
+        "{result} {bounds:?} list {:?} search {:?} panel {:?}",
+        app.screen().layout("id:recipient-reply-list"),
+        app.screen().layout("label:Find recipient address"),
+        app.screen().layout(PANEL)
+    );
 }

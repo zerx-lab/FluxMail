@@ -75,12 +75,17 @@ pub(super) async fn load(store: Store, sent: Rc<MessageSummary>) -> Result<Rc<Re
         .find(|a| a.id == sent.account)
         .ok_or(CHANGED)?;
     let identities = store.identities().await?;
+    // An address for a second local account is still the same person's.
+    // Never offer the user's other identities as reviewers.
     let mut own: HashSet<_> = identities
         .iter()
-        .filter(|identity| identity.account == sent.account)
         .filter_map(|identity| key(identity.address.as_str()))
+        .chain(
+            accounts
+                .iter()
+                .filter_map(|account| key(account.address.as_str())),
+        )
         .collect();
-    own.extend(key(account.address.as_str()));
     let from = sent.from.as_ref().and_then(|from| key(&from.address));
     own.extend(from.clone());
     let mut matching = identities.iter().filter(|sender| {

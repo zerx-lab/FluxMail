@@ -1,6 +1,7 @@
 //! Review a sent group message without treating a first reply as an answer
 //! from every recipient. No recipient is ever selected for bulk follow-up.
 
+mod checklist;
 mod model;
 
 use std::rc::Rc;
@@ -16,6 +17,7 @@ use crate::{
     store::{Message, Store},
     ui::{self, ButtonSize, Icon, Variant},
 };
+pub(super) use checklist::Prepared;
 use model::{CHANGED, Person, Review, eligible};
 
 pub(super) fn action(store: Store, state: Records, targets: Targets) -> impl IntoElement {
@@ -216,32 +218,39 @@ impl Panel {
             }
         });
         let sender = review.with(|r| r.sender.clone());
-        let header = scroll().min_h(px(0.0)).max_h(percentage(32.0)).child(
-            view()
-                .gap_2()
-                .child(ui::group_heading(self.sent.with(|sent| subject(sent))).truncate())
-                .child(ui::group_heading(move || {
-                    nsh_core::t!(
-                        "office.replies.counts",
-                        waiting = waiting,
-                        linked = linked,
-                        other = other
-                    )
-                }))
-                .child((skipped > 0).then(|| {
-                    ui::note(move || nsh_core::t!("office.replies.skipped", count = skipped))
-                }))
-                .child(if let Some(sender) = sender {
-                    ui::caption(move || {
-                        nsh_core::t!("office.replies.from", address = sender.address.clone())
+        // The parent can have an auto height while the list is measured.
+        // Use a window-relative cap so a long warning stays scrollable and
+        // the list retains a complete first row even on a phone.
+        let header = scroll()
+            .min_h(px(0.0))
+            .max_h(|| px((window().height.0 * 0.22).min(180.0)))
+            .child(
+                view()
+                    .gap_2()
+                    .child(ui::group_heading(self.sent.with(|sent| subject(sent))).truncate())
+                    .child(ui::group_heading(move || {
+                        nsh_core::t!(
+                            "office.replies.counts",
+                            waiting = waiting,
+                            linked = linked,
+                            other = other
+                        )
+                    }))
+                    .child((skipped > 0).then(|| {
+                        ui::note(move || nsh_core::t!("office.replies.skipped", count = skipped))
+                    }))
+                    .child(if let Some(sender) = sender {
+                        ui::caption(move || {
+                            nsh_core::t!("office.replies.from", address = sender.address.clone())
+                        })
+                        .truncate()
+                        .into_element()
+                    } else {
+                        ui::caution(tr("office.replies.missing")).into_element()
                     })
-                    .truncate()
-                    .into_element()
-                } else {
-                    ui::caution(tr("office.replies.missing")).into_element()
-                })
-                .child(ui::note(tr("office.replies.hint"))),
-        );
+                    .child(ui::note(tr("office.replies.hint")))
+                    .child(ui::note(tr("office.replies.write_hint"))),
+            );
         let controls = view()
             .gap_2()
             .child(ui::search_field(
@@ -318,13 +327,40 @@ pub(super) fn dialog(
         move |(), _| model::load(store, panel.sent.get()),
     );
     let close = move || state.current.set(None);
+    let choosing = signal(None::<Rc<Review>>);
+    let checklist = when(
+        move || {
+            loaded
+                .get()
+                .is_some_and(|review| review.sender.is_some() && !review.people.is_empty())
+        },
+        move || {
+            ui::sized_button(
+                Variant::Primary,
+                ButtonSize::Sm,
+                tr("office.replies.checklist.open"),
+            )
+            .disabled(move || {
+                panel.busy.get() || panel.error.with(Option::is_some) || loaded.loading()
+            })
+            .on_press(move || {
+                if let Some(review) = untracked(|| loaded.get()) {
+                    choosing.set(Some(review));
+                }
+            })
+        },
+    );
     let title = tr("office.replies.title");
-    let refresh = ui::button(Variant::Outline, tr("office.replies.refresh"))
-        .disabled(move || panel.busy.get() || loaded.loading())
-        .on_press(move || {
-            panel.error.set(None);
-            loaded.refetch();
-        });
+    let refresh = ui::sized_button(
+        Variant::Outline,
+        ButtonSize::Sm,
+        tr("office.replies.refresh"),
+    )
+    .disabled(move || panel.busy.get() || loaded.loading())
+    .on_press(move || {
+        panel.error.set(None);
+        loaded.refetch();
+    });
     ui::modal(
         title,
         px(640.0),
@@ -360,14 +396,21 @@ pub(super) fn dialog(
                             .map(|e| ui::inline_error(e.text()).into_element())
                     })),
             )
-            .child(
-                ui::dialog_footer(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(ui::note(tr("office.replies.write_hint"))),
-                )
-                .child(refresh),
-            ),
+            .child(ui::dialog_footer(
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .justify_end()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(refresh)
+                    .child(checklist),
+            ))
+            .child(dynamic(move || {
+                let review = choosing.get()?;
+                Some(untracked(|| {
+                    checklist::dialog(panel, review, move || choosing.set(None))
+                }))
+            })),
     )
 }
