@@ -157,7 +157,11 @@ Automatic cleanup checks other labels for snoozed messages, pending reply remind
 
 **Before sending**, you can enable **External recipients** in account settings. It is off by default and applies to one mailbox at a time. List subdomains separately. FluxMail checks To, Cc and Bcc. After changing a shared mailbox, review the sender and existing attachments again. If a merge stops partway through, retry only rows known to have stayed out of the queue. For uncertain rows, check Outbox and Sent first.
 
-Projects, actions and review records stay on this device. Switching JMAP mailboxes hides the previous invitation calendar and its snoozed reminders until the original mailbox is identified again. Check what you can share before copying, exporting or including details in email. Drafts may sync to the mail server according to account settings.
+Projects, actions and review records stay on this device. Check what you can share before copying, exporting or including details in email. Drafts may sync to the mail server according to account settings.
+
+**For shared JMAP mailboxes**, check **Advanced → Mailbox to open** in account settings. **The server’s default** selects a mailbox on first connection. If an administrator changes the default later, FluxMail keeps sending and receiving through the original mailbox. If that mailbox becomes unavailable, select another one and review the switch before confirming.
+
+Switching hides the previous invitation calendar and its snoozed reminders until the original mailbox is identified again. Once the original mail syncs back, FluxMail reconnects each meeting to its verified invitation. A rescheduled occurrence can have a different source message from the series.
 
 ### Check a backup before switching devices
 
@@ -172,7 +176,7 @@ Projects, actions and review records stay on this device. Switching JMAP mailbox
 3. Add the same account on the new device and sync original messages and replies. Choose **Import records…** or **Paste records…**. Review the account, additions and skipped items before confirming. FluxMail fills gaps in follow-ups, receipts, set-aside mail, snoozes and reply reminders while preserving existing records. Expired snoozes and reminders stay off. Reply reminders are skipped if an answer has arrived or the original is outside Sent.
 4. Matching uses the account, Message-ID, sender and date. Multiple copies also need a matching folder. Drafts, Spam, Trash and ambiguous messages are skipped. If messages are missing, load older mail and import again. A single entry restored under All Mail stays there on repeat imports even if Inbox syncs later. Separate entries for different folders still match independently.
 
-If one JMAP login opens several mailboxes, export and import with the same mailbox open. Switching away keeps its follow-ups, receipts and one-click request history on this device and pauses reminders. They return when you reopen that mailbox and sync the original mail. Removing the entire account also removes the saved records.
+If one JMAP login opens several mailboxes, export and import with the same mailbox open. Switching away keeps its follow-ups, receipts and one-click request history on this device and pauses reminders. The export preview counts records for this account that still need their original mail, including records from other shared mailboxes. Both file and clipboard exports skip those records. Reopen each mailbox and let the original mail sync before exporting again. Removing the entire account also removes the saved records.
 
 ## Platforms
 
