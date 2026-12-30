@@ -90,6 +90,22 @@ impl Engine {
         driver::session_accounts(&self.shared, account, &settings)
     }
 
+    pub(super) fn jmap_opened_account(&self, account: AccountId) -> Result<Option<String>, Error> {
+        let storage = self.shared.lock()?;
+        let settings = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?
+            .settings
+            .ok_or(Error::AccountNotConfigured(account))?;
+        let ServerSettings::Jmap(settings) = settings else {
+            return Err(Error::Remote(crate::RemoteError::new(
+                crate::RemoteErrorKind::Unsupported,
+                "this account has no JMAP mailbox",
+            )));
+        };
+        driver::jmap::selected(&*storage, account, &settings)
+    }
+
     /// The principals a mailbox of `account` can be shared with.
     pub(super) fn sharing_principals(
         &self,

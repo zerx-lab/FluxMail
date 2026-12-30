@@ -41,6 +41,11 @@ pub(super) struct ServerState {
     pub(super) accounts: Vec<JmapAccount>,
     /// The mailbox the server chooses when the person asks for its default.
     pub(super) preferred: Option<String>,
+    /// Simulates a connector returning the wrong account despite a selection.
+    pub(super) forced: Option<String>,
+    /// Enables body reads, flag edits and submission on this fake while
+    /// recording the account used by each mail operation.
+    pub(super) accesses: Option<Vec<(&'static str, String)>>,
     /// The mail in the inbox of each of `accounts`, by the account's id.
     pub(super) mail: BTreeMap<String, Vec<RemoteItem>>,
     /// The server shares mailboxes (JMAP principals).
@@ -74,6 +79,15 @@ impl Server {
 
     pub(super) fn state(&self) -> MutexGuard<'_, ServerState> {
         self.state.lock().unwrap()
+    }
+
+    fn accessed(&self, operation: &'static str) -> bool {
+        let mut state = self.state();
+        let Some(accesses) = state.accesses.as_mut() else {
+            return false;
+        };
+        accesses.push((operation, self.opened.clone().unwrap_or_default()));
+        true
     }
 
     /// Refuses `account` once the person may not open it any more.
@@ -130,9 +144,14 @@ impl StoreConnector for Server {
         login: &Login<'_>,
         account: Option<&str>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
-        let opened = account
-            .map(str::to_owned)
-            .or_else(|| self.state().preferred.clone());
+        let opened = {
+            let state = self.state();
+            state
+                .forced
+                .clone()
+                .or_else(|| account.map(str::to_owned))
+                .or_else(|| state.preferred.clone())
+        };
         self.available(opened.as_deref())?;
         Self {
             state: Arc::clone(&self.state),
@@ -159,6 +178,7 @@ impl StoreSession for Server {
     }
 
     fn folders(&mut self) -> Result<Vec<RemoteFolder>, RemoteError> {
+        self.accessed("folders");
         self.available(self.opened.as_deref())?;
         let mut folders = vec![RemoteFolder {
             id: "inbox".to_owned(),
@@ -189,9 +209,12 @@ impl StoreSession for Server {
         Ok(folders)
     }
 
-    fn changes(&mut self, _: &str, since: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
+    fn changes(&mut self, folder: &str, since: Option<&str>, _: u32) -> Result<Delta, RemoteError> {
+        self.accessed("changes");
         let mail = match &self.opened {
-            Some(opened) if since.is_none() => self.state().mail.get(opened).cloned(),
+            Some(opened) if folder == "inbox" && since.is_none() => {
+                self.state().mail.get(opened).cloned()
+            }
             _ => None,
         }
         .unwrap_or_default();
@@ -210,6 +233,9 @@ impl StoreSession for Server {
     }
 
     fn fetch_raw(&mut self, _: &str) -> Result<Option<Vec<u8>>, RemoteError> {
+        if self.accessed("body") {
+            return Ok(Some(b"Subject: review\r\n\r\nMinutes".to_vec()));
+        }
         unexpected()
     }
 
@@ -218,6 +244,9 @@ impl StoreSession for Server {
     }
 
     fn set_flags(&mut self, _: &[crate::RemoteEdit]) -> Result<(), RemoteError> {
+        if self.accessed("flags") {
+            return Ok(());
+        }
         unexpected()
     }
 
@@ -252,6 +281,7 @@ impl StoreSession for Server {
         name: &str,
         role: Option<MailboxRole>,
     ) -> Result<String, RemoteError> {
+        self.accessed("create");
         let mut state = self.state();
         if let Some(refusal) = state.refusal.clone() {
             return Err(refusal);
@@ -285,6 +315,9 @@ impl StoreSession for Server {
     }
 
     fn submit(&mut self, _: &[u8], _: &Envelope, _: Option<&str>) -> Result<(), RemoteError> {
+        if self.accessed("submit") {
+            return Ok(());
+        }
         unexpected()
     }
 

@@ -6,19 +6,15 @@ use super::credentials;
 use super::store::StoreDriver;
 use super::{Driver, Placement};
 use crate::idle::IdleStop;
-use crate::shared::{Control, Ctx, Shared};
-use crate::{AddressBookSession, Error, IdleOutcome, Login, StoreSession};
+use crate::shared::{Control, Ctx, Locked, Shared};
+use crate::{
+    AddressBookSession, Error, IdleOutcome, Login, RemoteError, RemoteErrorKind, Storage,
+    StoreSession,
+};
 
 /// Opens the account's worker session.
 pub(super) fn connect(ctx: &Ctx<'_>, settings: &JmapSettings) -> Result<Box<dyn Driver>, Error> {
-    let session = open(ctx.shared, ctx.account, settings, None)?;
-    if let Some(opened) = session.opened_account() {
-        let mut storage = ctx.lock()?;
-        if storage.set_opened_mailbox(ctx.account, &mailbox_name(settings, opened))? {
-            storage.publish(Event::CalendarsChanged);
-            storage.wake_snooze();
-        }
-    }
+    let session = open(ctx, settings)?;
     Ok(Box::new(StoreDriver::new(
         session,
         Placement::Direct,
@@ -61,27 +57,143 @@ pub(super) fn verify(
     settings: &JmapSettings,
     supplied: Option<&str>,
 ) -> Result<(), Error> {
-    open(shared, account, settings, supplied)?.close();
+    // Renewing the login should check the very mailbox that will use it.
+    // Selecting the default *instead* of a named mailbox is an explicit
+    // switch, so the server can choose anew in that case.
+    let wanted = {
+        let storage = shared.lock()?;
+        if settings.account_id.is_none()
+            && let Some(ServerSettings::Jmap(current)) =
+                storage.account(account)?.and_then(|a| a.settings)
+            && same_mailbox(&current, settings)
+        {
+            selected(&*storage, account, settings)?
+        } else {
+            settings.account_id.clone()
+        }
+    };
+    login(shared, account, settings, supplied, wanted.as_deref())?.close();
     Ok(())
 }
 
-/// Opens a session to the account's JMAP server.
-pub(crate) fn open(
+pub(crate) fn same_mailbox(a: &JmapSettings, b: &JmapSettings) -> bool {
+    a.session_url == b.session_url && a.username == b.username && a.account_id == b.account_id
+}
+
+fn mismatch() -> Error {
+    // An inconsistent session does not show that the old mailbox is gone.
+    // MailboxUnavailable would permit discarding unsynced operations.
+    Error::Remote(RemoteError::new(
+        RemoteErrorKind::Protocol,
+        "the JMAP session did not open the mailbox used by this account",
+    ))
+}
+
+/// A server's default is a choice at first use. Subsequent sessions must
+/// address the original mailbox explicitly, including those for submission.
+pub(crate) fn selected(
+    storage: &dyn Storage,
+    account: AccountId,
+    settings: &JmapSettings,
+) -> Result<Option<String>, Error> {
+    let Some(name) = storage.opened_mailbox(account)? else {
+        return Ok(None);
+    };
+    let id = name
+        .strip_prefix(&mailbox_name(settings, ""))
+        .filter(|id| {
+            !id.is_empty()
+                && settings
+                    .account_id
+                    .as_deref()
+                    .is_none_or(|expected| expected == *id)
+        })
+        .ok_or_else(mismatch)?;
+    Ok(Some(id.to_owned()))
+}
+
+fn current(
+    storage: &dyn Storage,
+    account: AccountId,
+    settings: &JmapSettings,
+) -> Result<Option<String>, Error> {
+    if !matches!(
+        storage.account(account)?.and_then(|a| a.settings),
+        Some(ServerSettings::Jmap(current)) if same_mailbox(&current, settings)
+    ) {
+        return Err(Error::SyncStopped);
+    }
+    selected(storage, account, settings)
+}
+
+pub(crate) fn open(ctx: &Ctx<'_>, settings: &JmapSettings) -> Result<Box<dyn StoreSession>, Error> {
+    bound(ctx.shared, ctx.account, settings, || ctx.lock())
+}
+
+pub(crate) fn open_for_rules(
+    shared: &Shared,
+    account: AccountId,
+    settings: &JmapSettings,
+) -> Result<Box<dyn StoreSession>, Error> {
+    bound(shared, account, settings, || shared.lock())
+}
+
+fn bound<'a>(
+    shared: &Shared,
+    account: AccountId,
+    settings: &JmapSettings,
+    lock: impl Fn() -> Result<Locked<'a>, Error>,
+) -> Result<Box<dyn StoreSession>, Error> {
+    let cached = current(&*lock()?, account, settings)?;
+    let wanted = cached.as_deref().or(settings.account_id.as_deref());
+    let mut session = login(shared, account, settings, None, wanted)?;
+    // Outbox, worker and subscription can race to establish the first
+    // binding. Resolve a concurrent choice under the same lock as the save.
+    let accept = || -> Result<(), Error> {
+        let mut storage = lock()?;
+        let active = current(&*storage, account, settings)?;
+        let opened = session.opened_account();
+        if active.is_some() && active.as_deref() != opened {
+            return Err(mismatch());
+        }
+        if active.is_none()
+            && let Some(opened) = opened
+            && storage.set_opened_mailbox(account, &mailbox_name(settings, opened))?
+        {
+            storage.publish(Event::CalendarsChanged);
+            storage.wake_snooze();
+        }
+        Ok(())
+    };
+    if let Err(error) = accept() {
+        session.close();
+        return Err(error);
+    }
+    Ok(session)
+}
+
+fn login(
     shared: &Shared,
     account: AccountId,
     settings: &JmapSettings,
     supplied: Option<&str>,
+    wanted: Option<&str>,
 ) -> Result<Box<dyn StoreSession>, Error> {
     let secret = credentials::resolve(shared, account, &settings.auth, supplied)?;
     let login = Login {
         username: &settings.username,
         credential: secret.credential(),
     };
-    Ok(shared.jmap.connect_account(
-        &settings.session_url,
-        &login,
-        settings.account_id.as_deref(),
-    )?)
+    let mut session = shared
+        .jmap
+        .connect_account(&settings.session_url, &login, wanted)?;
+    if session.opened_account() == Some("")
+        || (wanted.is_some() && session.opened_account() != wanted)
+    {
+        session.close();
+        return Err(mismatch());
+    }
+    Ok(session)
 }
 
 /// The mail accounts the login may open (RFC 8620 §2).
@@ -126,7 +238,7 @@ fn listen(ctx: &Ctx<'_>, stop: &IdleStop) -> Result<(), Error> {
     if stop.is_stopped() {
         return Ok(());
     }
-    let mut session = open(ctx.shared, ctx.account, &settings, None)?;
+    let mut session = open(ctx, &settings)?;
     let result = if session.features().push && stop.attach(session.interrupter()) {
         wait_for_changes(ctx, stop, session.as_mut())
     } else {

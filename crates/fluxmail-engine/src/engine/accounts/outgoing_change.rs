@@ -27,9 +27,7 @@ impl Change {
         let (Some(before), Some(after)) = (previous.smtp(), next.smtp()) else {
             let changed = match (previous, next) {
                 (ServerSettings::Jmap(old), ServerSettings::Jmap(new)) => {
-                    old.session_url != new.session_url
-                        || old.username != new.username
-                        || old.account_id != new.account_id
+                    !crate::driver::jmap::same_mailbox(old, new)
                 }
                 (ServerSettings::Graph(old), ServerSettings::Graph(new)) => {
                     old.mailbox != new.mailbox

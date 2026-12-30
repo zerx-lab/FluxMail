@@ -478,6 +478,9 @@ impl Engine {
             Query::JmapAccounts { account } => {
                 self.jmap_accounts(account).map(Response::JmapAccounts)
             }
+            Query::JmapOpenedAccount { account } => self
+                .jmap_opened_account(account)
+                .map(Response::JmapOpenedAccount),
             Query::SharingPrincipals { account } => self
                 .sharing_principals(account)
                 .map(Response::SharingPrincipals),

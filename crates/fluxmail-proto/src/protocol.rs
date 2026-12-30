@@ -676,6 +676,12 @@ pub enum Query {
     JmapAccounts {
         account: AccountId,
     },
+    /// The JMAP mailbox selected for this account's local cache. Only
+    /// the opaque id within this login is returned. None before the
+    /// server has resolved an initial default.
+    JmapOpenedAccount {
+        account: AccountId,
+    },
     /// The messages the server holds for later of an `account` whose mailbox
     /// is no longer available: nothing can cancel them or learn what becomes
     /// of them. Empty while the mailbox is available. Answered with
@@ -920,6 +926,7 @@ pub enum Response {
     RemoteContentRules(Vec<RemoteContentRule>),
     RevocationCertificate(String),
     JmapAccounts(Vec<JmapAccount>),
+    JmapOpenedAccount(Option<String>),
     SharingPrincipals(Vec<SharingPrincipal>),
     KeywordColors(Vec<crate::KeywordColor>),
     SavedSearches(Vec<SavedSearch>),
@@ -3447,6 +3454,9 @@ mod tests {
             }],
         }]));
         round_trip(&Query::JmapAccounts { account });
+        round_trip(&Query::JmapOpenedAccount { account });
+        round_trip(&Response::JmapOpenedAccount(None));
+        round_trip(&Response::JmapOpenedAccount(Some("A2".to_owned())));
         round_trip(&Query::StrandedOutgoing { account });
         round_trip(&Query::SharingPrincipals { account });
         round_trip(&Response::JmapAccounts(vec![crate::JmapAccount {

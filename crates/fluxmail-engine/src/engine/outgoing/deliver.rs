@@ -2384,35 +2384,30 @@ fn store_session(
     account: &Account,
     settings: &ServerSettings,
 ) -> Result<Box<dyn StoreSession>, Error> {
-    let (connector, endpoint, username, account_id, purpose) = match settings {
-        ServerSettings::Jmap(jmap) => (
-            &ctx.shared.jmap,
-            jmap.session_url.as_str(),
-            jmap.username.as_str(),
-            jmap.account_id.as_deref(),
-            TokenPurpose::Mail,
-        ),
-        ServerSettings::Graph(graph) => (
-            &ctx.shared.graph,
-            "",
-            graph.mailbox.as_ref().map_or("", EmailAddress::as_str),
-            None,
-            TokenPurpose::Graph,
-        ),
+    let session = match settings {
+        ServerSettings::Jmap(jmap) => driver::jmap::open(ctx, jmap)?,
+        ServerSettings::Graph(graph) => {
+            let secret = credentials::resolve_for(
+                ctx.shared,
+                account.id,
+                &settings.auth(),
+                None,
+                TokenPurpose::Graph,
+            )?;
+            ctx.shared.graph.connect_account(
+                "",
+                &Login {
+                    username: graph.mailbox.as_ref().map_or("", EmailAddress::as_str),
+                    credential: secret.credential(),
+                },
+                None,
+            )?
+        }
         ServerSettings::Gmail(gmail) => {
             return driver::gmail::open(ctx.shared, account.id, account.address.as_str(), gmail);
         }
         _ => return Err(protocol("the account no longer uses an object store")),
     };
-    let secret = credentials::resolve_for(ctx.shared, account.id, &settings.auth(), None, purpose)?;
-    let session = connector.connect_account(
-        endpoint,
-        &Login {
-            username,
-            credential: secret.credential(),
-        },
-        account_id,
-    )?;
     ctx.shared
         .submissions
         .store(account.id, session.features(), ctx.shared.clock.now());

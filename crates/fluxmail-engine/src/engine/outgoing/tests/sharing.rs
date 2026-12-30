@@ -10,6 +10,7 @@ use super::identity::{Harness, Server};
 use super::*;
 
 mod calendars;
+mod defaults;
 
 fn jmap() -> ServerSettings {
     ServerSettings::Jmap(JmapSettings {
