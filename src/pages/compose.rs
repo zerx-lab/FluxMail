@@ -125,6 +125,7 @@ struct ComposeSnapshot {
     show_bcc: bool,
     subject: String,
     meeting: Option<NewInvitation>,
+    meeting_source: Option<meeting::Source>,
     editor_mode: EditorMode,
     md_preview: bool,
     markdown: String,
@@ -709,6 +710,7 @@ impl ComposeSession {
                 show_bcc: fields.show_bcc.try_get()?,
                 subject: fields.subject.try_get()?,
                 meeting: fields.meeting.try_get()?,
+                meeting_source: fields.meeting_source.try_get()?,
                 editor_mode: self.editor_mode.try_get()?,
                 md_preview: self.md_preview.try_get()?,
                 markdown: fields.markdown.try_get()?,
@@ -1214,6 +1216,9 @@ struct ComposeFields {
     show_bcc: Signal<bool>,
     subject: Signal<String>,
     meeting: Signal<Option<NewInvitation>>,
+    // Only the original calendar handoff owns this exclusion. An editor
+    // restored after a tab switch or Undo keeps its current association.
+    meeting_source: Signal<Option<meeting::Source>>,
     rich_doc: RichDocSession,
     markdown: Signal<String>,
     attachments: Signal<Vec<AttachedFile>>,
@@ -1290,6 +1295,7 @@ impl ComposeFields {
             show_cc: signal(show_cc),
             show_bcc: signal(show_bcc),
             meeting: signal(original.and_then(|draft| draft.invitation.clone())),
+            meeting_source: signal(None),
             subject: signal(
                 original
                     .map(|draft| draft.subject.clone())
@@ -1322,6 +1328,7 @@ impl ComposeFields {
             show_bcc: signal(snap.show_bcc),
             subject: signal(snap.subject.clone()),
             meeting: signal(snap.meeting.clone()),
+            meeting_source: signal(snap.meeting_source),
             rich_doc: snap.rich_doc.clone(),
             markdown: signal(snap.markdown.clone()),
             attachments: signal(snap.attachments.clone()),
@@ -1489,6 +1496,12 @@ fn compose_surface(
                                     );
                                     if let ComposeRequest::Edit(edited) = &*s.request.borrow() {
                                         editing::resume(&fields, edited);
+                                        if let crate::nav::ReviewSource::Meeting(id, instance) =
+                                            &edited.source
+                                            && edited.draft.invitation.is_some()
+                                        {
+                                            fields.meeting_source.set(Some((*id, *instance)));
+                                        }
                                     }
                                     files::receive_handoff(&s, &fields);
                                     fields
@@ -1639,17 +1652,14 @@ fn compose_editor_body(
     let picker = signal(None);
     let schedule_open = signal(false);
     let templates_open = signal(false);
-    let (meeting_source, receipts) = match &*session.request.borrow() {
+    let receipts = match &*session.request.borrow() {
         ComposeRequest::Edit(edited) => match &edited.source {
-            crate::nav::ReviewSource::Meeting(id, start) => (Some((*id, *start)), None),
             crate::nav::ReviewSource::Receipts(rows) => {
-                (None, Some((edited.draft.account, stored(Rc::clone(rows)))))
+                Some((edited.draft.account, stored(Rc::clone(rows))))
             }
-            crate::nav::ReviewSource::Letter | crate::nav::ReviewSource::FollowUp(_) => {
-                (None, None)
-            }
+            _ => None,
         },
-        _ => (None, None),
+        _ => None,
     };
     let meeting = meeting::Control::new(
         fields.meeting,
@@ -1659,7 +1669,7 @@ fn compose_editor_body(
                 .as_ref()
                 .is_none_or(|draft| draft.reply_of.is_none() && draft.forward_of.is_none())
         }),
-        meeting_source,
+        fields.meeting_source,
     );
     let fields_for_submit = fields.clone();
     let session_for_submit = session.clone();
@@ -3325,6 +3335,7 @@ mod tests {
             show_bcc: false,
             subject: "Re: Observation request".to_owned(),
             meeting: None,
+            meeting_source: None,
             editor_mode: EditorMode::RichText,
             md_preview: false,
             markdown: String::new(),

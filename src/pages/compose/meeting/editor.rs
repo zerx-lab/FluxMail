@@ -107,6 +107,7 @@ pub(super) fn dialog(
                     batch(|| {
                         if remove {
                             control.invite.set(None);
+                            control.source.set(None);
                             dirty();
                         }
                         close();
@@ -227,7 +228,7 @@ pub(super) fn dialog(
         }))
         .child(super::conflicts::notice(
             store,
-            control.source,
+            control.source.get_untracked(),
             start,
             end,
             all_day,

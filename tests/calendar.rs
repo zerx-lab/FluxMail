@@ -4469,6 +4469,112 @@ fn a_new_invitation_reviews_a_moved_local_meeting_without_sending_or_changing_th
 }
 
 #[test]
+fn removing_an_invitation_forgets_only_its_calendar_exclusion_even_after_undo_and_reopening() {
+    let dir = tempdir().unwrap();
+    let calendar = offer_calendar(dir.path(), false);
+    let original = database(dir.path())
+        .insert_calendar_event(&CalendarEvent {
+            attendees: vec![person(
+                "guest@example.org",
+                ParticipationStatus::NeedsAction,
+            )],
+            ..hour_long(calendar, "Roadmap", 9)
+        })
+        .unwrap();
+    // The next new meeting is at 9 as well, so its title, guest and time
+    // will match the original. They are not an association with its event.
+    let launch = || {
+        let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+        cfg.clock =
+            Clock::manual(UNIX_EPOCH + Duration::from_secs((NEW_YEAR + 8 * HOUR).unsigned_abs()));
+        Headless::start(cfg).unwrap()
+    };
+    let mut app = launch();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Roadmap, /]";
+    app.wait_for(event).unwrap();
+    app.right_click(event).unwrap();
+    app.press("role:menuitem[New invitation]").unwrap();
+    app.wait_for("role:button[Open draft]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    let edit = "role:button[Edit meeting]";
+    let add = "role:button[Add meeting…]";
+    let remove = "role:button[Remove meeting]";
+    let clear = "text:/^No other overlaps on your visible calendars/";
+    let conflict = "Other events at this time on your visible calendars · 1";
+    let switch_tabs = |app: &mut Headless| {
+        app.press("role:tablist[Places] >> role:tab[Calendar]")
+            .unwrap();
+        app.wait_for_gone("label:Subject", TIMEOUT).unwrap();
+        app.press("role:tab[Roadmap]").unwrap();
+        app.wait_for("role:button[Remove guest@example.org]")
+            .unwrap();
+        assert_eq!(
+            app.screen().input_text("label:Subject").unwrap(),
+            Some("Roadmap")
+        );
+    };
+    app.wait_for(edit).unwrap();
+    app.type_text("label:Message", "Please join").unwrap();
+    switch_tabs(&mut app);
+    app.press(edit).unwrap();
+    app.wait_for(clear).unwrap();
+    app.answer_dialogs_myself();
+    for answer in ["Cancel", "Remove meeting"] {
+        app.wait_until("can remove the meeting", TIMEOUT, |s| {
+            s.enabled(remove) == Ok(true)
+        })
+        .unwrap();
+        app.wait_for(clear).unwrap();
+        choose_reply(
+            &mut app,
+            remove,
+            "Remove the meeting from this message?",
+            "This removes the invitation.",
+            answer,
+        );
+    }
+    app.wait_for(add).unwrap();
+    switch_tabs(&mut app);
+    app.press(add).unwrap();
+    app.wait_for(conflict).unwrap();
+    app.press("role:button[Add meeting]").unwrap();
+    app.wait_for(edit).unwrap();
+    switch_tabs(&mut app);
+    app.wait_for("Please join").unwrap();
+    choose_reply(
+        &mut app,
+        "role:button[Send]",
+        "Organize this meeting as ada@example.org?",
+        conflict,
+        "Send invitation",
+    );
+    app.wait_for_gone(edit, TIMEOUT).unwrap();
+    app.wait_for(UNDO).unwrap();
+    app.press(UNDO).unwrap();
+    app.wait_for(edit).unwrap();
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    app.press(edit).unwrap();
+    app.wait_for(conflict).unwrap();
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone(remove, TIMEOUT).unwrap();
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    drop(app);
+    let mut app = launch();
+    app.wait_for("role:button[Outbox]").unwrap();
+    app.press("role:button[Outbox]").unwrap();
+    app.wait_for("role:button[Edit]").unwrap();
+    app.press("role:button[Edit]").unwrap();
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(conflict).unwrap();
+    drop(app);
+    assert_eq!(stored(dir.path()), [original]);
+}
+
+#[test]
 fn an_empty_local_meeting_on_a_phone_can_be_reviewed_cancelled_and_opened_as_a_draft() {
     use fluxmail_proto::{GmailSettings, ServerSettings};
 
@@ -4848,7 +4954,10 @@ mod meeting_submission {
     }
 
     #[derive(Clone)]
-    struct Mail(mpsc::Sender<()>);
+    struct Mail {
+        submitted: mpsc::Sender<(Envelope, Vec<u8>)>,
+        closed: mpsc::Sender<()>,
+    }
     impl Submitter for Mail {
         fn connect(&self, _: &Endpoint, _: &Login<'_>) -> Result<Box<dyn Submission>, RemoteError> {
             Ok(Box::new(self.clone()))
@@ -4860,19 +4969,16 @@ mod meeting_submission {
         }
 
         fn send(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
-            assert_eq!(envelope.from, "support@example.org");
-            assert_eq!(envelope.recipients.len(), 5);
-            let request = fluxmail_engine::parse::invitation(message).unwrap();
-            assert_eq!(request.method, InvitationMethod::Request);
-            assert_eq!(request.attendees.len(), 5);
-            Ok(())
+            self.submitted
+                .send((envelope.clone(), message.to_vec()))
+                .map_err(|_| RemoteError::new(RemoteErrorKind::Unreachable, "test receiver gone"))
         }
 
         fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
             None
         }
         fn quit(&mut self) {
-            let _ = self.0.send(());
+            self.closed.send(()).unwrap();
         }
     }
 
@@ -4917,8 +5023,9 @@ mod meeting_submission {
             .unwrap();
         invitations(&mut db, "Invites", Some(account.id));
         let mut services = fluxmail_host::services(Box::new(db), Box::new(Offline), false);
-        let (mail, closed) = mpsc::channel();
-        services.submitter = Box::new(Mail(mail));
+        let (submitted, deliveries) = mpsc::channel();
+        let (closed, quit) = mpsc::channel();
+        services.submitter = Box::new(Mail { submitted, closed });
         services.pop3 = Box::new(Offline);
         let engine = Engine::new(services, EngineOptions::default());
         let guests = [
@@ -4979,8 +5086,19 @@ mod meeting_submission {
                 replaces: None,
             })
             .unwrap();
-        closed.recv_timeout(TIMEOUT).unwrap();
+        quit.recv_timeout(TIMEOUT).unwrap();
         drop(engine);
+        let (envelope, message) = deliveries.try_recv().unwrap();
+        assert!(deliveries.try_recv().is_err());
+        assert_eq!(envelope.from, "support@example.org");
+        assert_eq!(envelope.recipients.len(), guests.len());
+        let request = fluxmail_engine::parse::invitation(&message).unwrap();
+        assert_eq!(request.method, InvitationMethod::Request);
+        assert_eq!(request.attendees.len(), guests.len());
+        for address in guests {
+            assert!(envelope.recipients.iter().any(|to| to == address));
+            assert!(request.attendees.iter().any(|to| to.address == address));
+        }
 
         let mut db = database(dir);
         assert!(db.outbox(None).unwrap().is_empty());

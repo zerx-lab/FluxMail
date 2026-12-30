@@ -110,9 +110,11 @@ pub(super) fn review(draft: &Draft, invitation: &NewInvitation) -> String {
     lines.join("\n")
 }
 
+pub(super) type Source = (fluxmail_proto::CalendarEventId, i64);
+
 #[derive(Clone, Copy)]
 pub(super) struct Control {
-    source: Option<(fluxmail_proto::CalendarEventId, i64)>,
+    source: Signal<Option<Source>>,
     invite: Signal<Option<NewInvitation>>,
     open: Signal<bool>,
     busy: Signal<bool>,
@@ -124,7 +126,7 @@ impl Control {
         invite: Signal<Option<NewInvitation>>,
         busy: Signal<bool>,
         available: bool,
-        source: Option<(fluxmail_proto::CalendarEventId, i64)>,
+        source: Signal<Option<Source>>,
     ) -> Self {
         Self {
             source,
@@ -140,7 +142,7 @@ impl Control {
     }
 
     pub(super) async fn conflict(self, store: Store, invite: &NewInvitation) -> Option<String> {
-        conflicts::warning(store, self.source, invite).await
+        conflicts::warning(store, self.source.try_get().flatten(), invite).await
     }
 
     pub(super) fn editing(self) -> bool {
