@@ -156,6 +156,47 @@ fn a_shared_mailbox_never_gets_the_other_mailboxes_snoozed_meeting() {
 }
 
 #[test]
+fn a_plain_invitation_reconnects_to_its_mail_on_sync_and_refreshes_the_calendar() {
+    let (server, harness) = two_mailboxes("A2");
+    server.state().mail.insert(
+        "A1".to_owned(),
+        vec![crate::RemoteItem {
+            from: Some(fluxmail_proto::Correspondent {
+                name: None,
+                address: "host@example.org".to_owned(),
+            }),
+            ..item("Review")
+        }],
+    );
+    open(&harness, "A1").unwrap();
+    synced(&harness, |state| *state == SyncState::Idle);
+    let original = only_message(&harness).id;
+    let mut expected = meeting(&harness, "Review", false);
+    expected.message = Some(original);
+    assert!(
+        harness
+            .fixture
+            .storage
+            .clone()
+            .update_calendar_event(&expected)
+            .unwrap()
+    );
+    open(&harness, "A2").unwrap();
+    synced(&harness, |state| *state == SyncState::Idle);
+    let changes = harness.engine.subscribe();
+    open(&harness, "A1").unwrap();
+    synced(&harness, |state| *state == SyncState::Idle);
+    let returned = only_message(&harness).id;
+    assert_ne!(original, returned);
+    expected.message = Some(returned);
+    assert!(visible(&harness, &expected));
+    assert!(
+        std::iter::from_fn(|| changes.try_recv().ok())
+            .any(|event| matches!(event, Event::CalendarEventsChanged))
+    );
+}
+
+#[test]
 fn a_default_mailbox_waits_for_the_server_before_restoring_its_invitation_calendar() {
     let (server, harness) = two_mailboxes("A1");
     let private = meeting(&harness, "Private", false);

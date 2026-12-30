@@ -2,6 +2,7 @@
 //! switched away from. No local alarm should fire while its mailbox is
 //! closed, or be mistaken for mail in a different shared mailbox.
 
+pub(crate) mod calendar_sources;
 mod calendars;
 
 use std::collections::{BTreeSet, HashMap};

@@ -155,6 +155,12 @@ pub trait Storage: Send {
     /// by id.
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// Reconnect the invitations of the open mailbox to the same server
+    /// messages in their original folders. Includes detached occurrences
+    /// even when their mail had no local annotations. A newer source wins.
+    /// Returns whether any meeting's message link changed.
+    fn restore_calendar_sources(&mut self, account: AccountId) -> Result<bool, StorageError>;
+
     /// Count the account's local data without reading originals or cards.
     /// Return the newest at-risk copy's id as well, so replacing it without
     /// changing the count still invalidates a removal review.

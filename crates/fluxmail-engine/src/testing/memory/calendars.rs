@@ -3,7 +3,7 @@
 
 use super::{
     AccountId, Calendar, CalendarEvent, CalendarEventId, CalendarKind, HashMap, HashSet,
-    InvitationRecord, StorageData,
+    InvitationRecord, StorageData, calendar_sources,
 };
 use crate::{CalendarReminderFire, InvitationProof, StorageError};
 use fluxmail_proto::CalendarId;
@@ -18,6 +18,7 @@ pub(super) struct ParkedCalendar {
     opened: Option<String>,
     calendars: Vec<Calendar>,
     meetings: Vec<CalendarEvent>,
+    sources: calendar_sources::Links,
     fires: HashMap<(CalendarEventId, i64, u32), CalendarReminderFire>,
     invitations: HashMap<InvitationKey, InvitationRecord>,
     proofs: HashMap<InvitationKey, InvitationProof>,
@@ -66,6 +67,7 @@ impl StorageData {
             .extract_if(.., |event| ids.contains(&event.calendar))
             .collect();
         let events: HashSet<_> = meetings.iter().map(|event| event.id).collect();
+        let sources = self.park_sources(account, opened, &meetings, &events);
         let fires = self
             .calendar_reminder_fires
             .extract_if(|(id, _, _), _| events.contains(id))
@@ -83,6 +85,7 @@ impl StorageData {
             opened: opened.map(str::to_owned),
             calendars,
             meetings,
+            sources,
             fires,
             invitations,
             proofs,
@@ -135,6 +138,7 @@ impl StorageData {
         self.calendars.extend(held.calendars);
         self.calendars.sort_by_key(|calendar| calendar.id);
         self.calendar_events.extend(held.meetings);
+        self.calendar_sources.extend(held.sources);
         self.calendar_reminder_fires.extend(held.fires);
         self.invitations.extend(held.invitations);
         self.invitation_proofs.extend(held.proofs);

@@ -474,16 +474,17 @@ impl Engine {
 /// after a complete round: a reminder that is due by now must see the
 /// answers that came with it.
 pub(crate) fn restore_parked(ctx: &Ctx<'_>) -> Result<(), Error> {
-    {
-        let mut storage = ctx.lock()?;
-        let restored = storage.restore_parked(ctx.account)?;
-        if restored.is_empty() {
-            return Ok(());
-        }
+    let mut storage = ctx.lock()?;
+    let restored = storage.restore_parked(ctx.account)?;
+    if !restored.is_empty() {
         storage.publish(Event::MessagesUpserted(restored));
         reminders::announce(&storage)?;
+        storage.wake_snooze();
     }
-    ctx.shared.wake_snooze_timer();
+    // A plain invitation can have no tags, snooze or saved record at all.
+    if storage.restore_calendar_sources(ctx.account)? {
+        storage.publish(Event::CalendarEventsChanged);
+    }
     Ok(())
 }
 

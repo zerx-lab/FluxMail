@@ -43,6 +43,9 @@ pub(super) fn park(
     {
         return Ok(false);
     }
+    if let Some(name) = previous {
+        super::calendar_sources::park(db, account, name)?;
+    }
     // An older snapshot with a colliding name must not be merged by UID.
     exec(
         db,

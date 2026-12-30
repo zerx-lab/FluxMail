@@ -396,6 +396,9 @@ mod organizer;
 #[path = "parked_semantics.rs"]
 mod parked;
 
+#[path = "calendar_sources.rs"]
+mod calendar_sources;
+
 #[path = "delegated_marks.rs"]
 mod delegated_marks;
 

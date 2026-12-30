@@ -282,6 +282,11 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| parked::restore(db, account))
     }
 
+    fn restore_calendar_sources(&mut self, account: AccountId) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| parked::calendar_sources::restore(db, account))
+    }
+
     fn account_removal_data(
         &self,
         account: &Account,

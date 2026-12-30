@@ -2,6 +2,7 @@
 //! keeps the semantics of the SQLite implementation, by plain scans.
 
 mod attachments;
+mod calendar_sources;
 mod calendars;
 mod organizer;
 mod removal;
@@ -81,6 +82,7 @@ struct StorageData {
     invitation_proofs: HashMap<(AccountId, String, String), crate::InvitationProof>,
     calendars: Vec<Calendar>,
     calendar_events: Vec<CalendarEvent>,
+    calendar_sources: calendar_sources::Links,
     calendar_reminder_fires: HashMap<(CalendarEventId, i64, u32), crate::CalendarReminderFire>,
     last_calendar: i64,
     last_calendar_event: i64,
@@ -638,6 +640,8 @@ impl StorageData {
         self.calendar_events
             .retain(|event| !gone.contains(&event.calendar));
         let held: HashSet<_> = self.calendar_events.iter().map(|event| event.id).collect();
+        self.calendar_sources
+            .retain(|(event, _), _| held.contains(event));
         self.calendar_reminder_fires
             .retain(|(event, _, _), _| held.contains(event));
     }
@@ -5119,6 +5123,10 @@ impl Storage for MemoryStorage {
         Ok(locked(&self.0).opened_calendars(id, opened))
     }
 
+    fn restore_calendar_sources(&mut self, account: AccountId) -> Result<bool, StorageError> {
+        Ok(locked(&self.0).restore_calendar_sources(account))
+    }
+
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError> {
         let mut data = locked(&self.0);
         let data = &mut *data;
@@ -6669,6 +6677,7 @@ impl Storage for MemoryStorage {
         if data.calendar_events.len() == before {
             return Ok(None);
         }
+        data.calendar_sources.retain(|(event, _), _| *event != id);
         let fires = data
             .calendar_reminder_fires
             .extract_if(|(event, _, _), _| *event == id)
