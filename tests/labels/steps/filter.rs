@@ -19,6 +19,10 @@ fn status(app: &mut Headless, choice: &str) {
     press(app, &format!("role:menuitemradio[{choice}]"));
 }
 
+fn named<'a>(steps: &'a mut [TaskStep], title: &str) -> &'a mut TaskStep {
+    steps.iter_mut().find(|step| step.title == title).unwrap()
+}
+
 #[test]
 fn filtered_edits_undo_and_paste_preserve_hidden_actions_and_original_order() {
     let dir = tempdir().unwrap();
@@ -51,7 +55,7 @@ fn filtered_edits_undo_and_paste_preserve_hidden_actions_and_original_order() {
     app.type_text(TITLE, "Ask finance").unwrap();
     press(&mut app, KEEP);
     app.wait_for(EMPTY).unwrap();
-    expected.get_mut(5).unwrap().title = "Ask finance".into();
+    named(&mut expected, "Reconcile rates").title = "Ask finance".into();
     add(&mut app, "Archive quotes");
     expected.push(action("Archive quotes", false));
     app.wait_for("Actions done · 3/9").unwrap();
@@ -89,16 +93,15 @@ fn filtered_edits_undo_and_paste_preserve_hidden_actions_and_original_order() {
 #[test]
 fn phone_filters_a_scrolled_full_list_and_toggles_only_the_matching_source_rows() {
     let dir = tempdir().unwrap();
+    let review = "Review the revised budget with the procurement team";
     let mut expected: Vec<_> = (1..=MailTask::MAX_STEPS)
-        .map(|n| owned(&format!("Action {n}"), "Jo", false))
+        .map(|n| match n {
+            2 => action("Action 2", true),
+            49 => owned(review, "Mia", false),
+            50 => action("Action 50", false),
+            _ => owned(&format!("Action {n}"), "Jo", false),
+        })
         .collect();
-    *expected.get_mut(1).unwrap() = action("Action 2", true);
-    *expected.get_mut(48).unwrap() = owned(
-        "Review the revised budget with the procurement team",
-        "Mia",
-        false,
-    );
-    *expected.last_mut().unwrap() = action("Action 50", false);
     let id = setup(dir.path(), expected.clone());
     let mut cfg = EngineConfig::new(nsh_app_fluxmail::test_root());
     cfg.clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(MORNING));
@@ -120,7 +123,7 @@ fn phone_filters_a_scrolled_full_list_and_toggles_only_the_matching_source_rows(
         assert!(layout.bounds.left() >= px(0.0) && layout.bounds.right() <= px(360.0));
     }
     press(&mut app, "label:Complete action 50, Action 50");
-    expected.last_mut().unwrap().done = true;
+    named(&mut expected, "Action 50").done = true;
     app.wait_for(EMPTY).unwrap();
     app.wait_for("Actions done · 2/50").unwrap();
     press(&mut app, CLEAR);
@@ -134,14 +137,14 @@ fn phone_filters_a_scrolled_full_list_and_toggles_only_the_matching_source_rows(
     app.clear(TITLE).unwrap();
     app.type_text(TITLE, "Check revision").unwrap();
     press(&mut app, KEEP);
-    expected.get_mut(48).unwrap().title = "Check revision".into();
+    named(&mut expected, review).title = "Check revision".into();
     app.wait_for("label:Complete action 49, Check revision")
         .unwrap();
     press(&mut app, CLEAR);
     status(&mut app, "Completed");
     app.wait_for("Showing 2").unwrap();
     press(&mut app, "label:Complete action 2, Action 2");
-    expected.get_mut(1).unwrap().done = false;
+    named(&mut expected, "Action 2").done = false;
     app.wait_for("Showing 1").unwrap();
     app.wait_for("label:Complete action 50, Action 50").unwrap();
     press(&mut app, APPLY);
