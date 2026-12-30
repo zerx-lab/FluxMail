@@ -205,6 +205,7 @@ impl PartialEq for UndoOffer {
 pub(crate) struct Notifications {
     queue: Signal<VecDeque<Rc<Notice>>>,
     sync_deferrals: Signal<usize>,
+    sync_cards: Signal<Vec<AccountId>>,
     outbox_deferrals: Signal<Vec<u64>>,
     movement: Signal<Option<Rc<MoveReceipt>>>,
     offer: Signal<Option<(u64, Rc<UndoOffer>)>>,
@@ -219,6 +220,7 @@ impl Notifications {
         Self {
             queue: signal(VecDeque::new()),
             sync_deferrals: signal(0),
+            sync_cards: signal(Vec::new()),
             outbox_deferrals: signal(Vec::new()),
             movement: signal(None),
             offer: signal(None),
@@ -500,6 +502,28 @@ impl Notifications {
         });
     }
 
+    /// While the account's recovery controls are on screen, show its
+    /// background error on that card. Leave it in the queue until dismissed
+    /// or resolved. Answers to explicit retries and sign-ins stay on top.
+    pub(crate) fn card_sync(self, account: AccountId) -> Memo<Option<Rc<Notice>>> {
+        self.sync_cards.update(|cards| cards.push(account));
+        cleanup(move || {
+            if let Some(mut cards) = self.sync_cards.try_get()
+                && let Some(at) = cards.iter().position(|id| *id == account)
+            {
+                cards.swap_remove(at);
+                self.sync_cards.try_set(cards);
+            }
+        });
+        computed(move || {
+            self.queue.with(|q| {
+                q.iter()
+                    .find(|n| n.background_sync && n.sync_account == Some(account))
+                    .cloned()
+            })
+        })
+    }
+
     /// A dialog reviewing the unqueued part of a merge must keep its
     /// controls clear of delivery failures from the queued part. Leave the
     /// notices in their queue, including on a switch to another surface.
@@ -536,6 +560,10 @@ impl Notifications {
             q.iter()
                 .find(|n| {
                     (!defer || n.sync_account.is_none())
+                        && !(n.background_sync
+                            && n.sync_account.is_some_and(|account| {
+                                self.sync_cards.with(|cards| cards.contains(&account))
+                            }))
                         && (!defer_reader || n.title != "mail.reader.failed")
                         && (!defer_outbox || n.outbox.is_none())
                         && (dialog.is_none() || (n.task.is_none() && n.calendar.is_none()))

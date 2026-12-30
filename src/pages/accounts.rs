@@ -460,10 +460,6 @@ enum AccountDialog {
 /// A recovery action opens just the affected account on phones and tablets.
 /// If it goes away, return to the list without picking another account.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
-    // Each mobile card already shows its sync status and how to fix it.
-    // A second, floating error can cover Advanced or the credential repair.
-    // Keep it queued until the user leaves this page.
-    store.notifications().defer_sync();
     effect(move || {
         if let Some(id) = nav.settings_account()
             && !store.account_ids().contains(&id)
@@ -649,6 +645,7 @@ fn account_header(
     on_credentials: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let id = account.with_untracked(|account| account.id);
+    let nav = ensure_nav();
     view()
         .gap_3()
         .px_3()
@@ -660,6 +657,13 @@ fn account_header(
             move || SharedString::from(account.with(|account| sync_status(store, account))),
             move || account.with(|account| sync_failed(store, account)),
             color_mark(id),
+        ))
+        .child(when(
+            move || {
+                nav.settings_section_page_open()
+                    && nav.settings_section() == SettingsSection::Accounts
+            },
+            move || ui::accounts::sync_notice(store, id),
         ))
         .child(recovery(store, id, on_credentials))
         .child(sign_in_again(store, id))

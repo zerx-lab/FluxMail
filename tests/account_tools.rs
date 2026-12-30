@@ -221,10 +221,11 @@ fn a_phone_reaches_every_tool_from_the_accounts_card() -> Outcome {
     app.wait_for(EDIT)?;
     app.wait_for(RECEIPTS)?;
     // Let the unreachable account fail while its recovery controls are on
-    // screen. The background toast must not intercept the Advanced button.
+    // screen. Its error should be readable without intercepting Advanced.
     app.wait_for_within("Sync failed", TIMEOUT)?;
-    if app.screen().matches("Couldn’t sync mail")? {
-        return Err("a duplicate sync notice covered the account's recovery controls".into());
+    app.wait_for("Couldn’t sync mail")?;
+    if app.screen().count("role:button[Dismiss notification]")? != 1 {
+        return Err("expected one dismissible sync error on the account card".into());
     }
     app.press(TOOLS)?;
     app.wait_for("role:button[Mail signing (DKIM)]")?;
