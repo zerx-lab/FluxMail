@@ -560,7 +560,9 @@ impl Store {
         let since_start = crate::ui::now_seconds().map_or(0, |now| now.saturating_sub(start));
         let body_key = reminder_text(since_start, all_day);
         let id = format!("calendar:{}", token.as_deref().unwrap_or_default());
-        self.notifications
+        let tracked = token.as_ref().is_some_and(|token| !token.is_empty());
+        let notice = self
+            .notifications
             .calendar(account, token, end, subject, body_key);
         let mut body = nsh_core::t!(body_key);
         if let Some(location) = location.filter(|location| !location.trim().is_empty()) {
@@ -570,8 +572,15 @@ impl Store {
         let title = nsh_core::t!("notifications.calendar");
         spawn(async move {
             let permission = notification_permission().await;
-            if permission == NotificationPermission::Granted && scope.current(self, account) {
-                let _ = show_notification(Notification::new(id, title, body)).await;
+            let current =
+                || scope.current(self, account) && self.notifications.calendar_waiting(notice);
+            if permission != NotificationPermission::Granted || !current() {
+                return;
+            }
+            let shown = show_notification(Notification::new(id.clone(), title, body)).await;
+            if shown && tracked && !current() {
+                // Some platforms finish showing it after our first withdrawal.
+                close_notification(id);
             }
         });
     }

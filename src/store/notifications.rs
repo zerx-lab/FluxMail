@@ -50,6 +50,14 @@ pub(crate) struct CalendarNotice {
     pub(crate) end: i64,
 }
 
+impl CalendarNotice {
+    fn system_id(&self) -> Option<String> {
+        // Older reminders without a token shared one system identifier.
+        // It could now refer to a different calendar.
+        (!self.token.is_empty()).then(|| format!("calendar:{}", self.token))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FollowUpNotice {
     pub(crate) message: MessageId,
@@ -327,7 +335,7 @@ impl Notifications {
         end: i64,
         subject: SharedString,
         body: &'static str,
-    ) {
+    ) -> u64 {
         let notice = Notice {
             calendar_account: account,
             calendar: token.map(|token| CalendarNotice { token, end }),
@@ -337,28 +345,50 @@ impl Notifications {
                 Message::Label(body),
             )
         };
+        let id = notice.id;
         if notice.calendar.is_some() {
             self.enqueue_answer(notice);
         } else {
             self.enqueue(notice);
         }
+        id
+    }
+
+    pub(super) fn calendar_waiting(self, id: u64) -> bool {
+        self.queue
+            .with_untracked(|q| q.iter().any(|notice| notice.id == id))
     }
 
     pub(super) fn clear_calendar_account(self, account: AccountId) {
-        self.queue
-            .update(|queue| queue.retain(|notice| notice.calendar_account != Some(account)));
+        self.clear_calendar_notices(|notice| notice.calendar_account == Some(account));
     }
 
     /// Opening a system notification also acknowledges its in-app copy.
     pub(crate) fn dismiss_calendar(self, token: &str) {
+        self.clear_calendar_notices(|notice| {
+            notice
+                .calendar
+                .as_ref()
+                .is_some_and(|item| item.token == token)
+        });
+    }
+
+    fn clear_calendar_notices(self, gone: impl Fn(&Notice) -> bool) {
+        let mut withdrawn = Vec::new();
         self.queue.update(|queue| {
             queue.retain(|notice| {
-                notice
-                    .calendar
-                    .as_ref()
-                    .is_none_or(|item| item.token != token)
+                if !gone(notice) {
+                    return true;
+                }
+                if let Some(id) = notice.calendar.as_ref().and_then(CalendarNotice::system_id) {
+                    withdrawn.push(id);
+                }
+                false
             })
         });
+        for id in withdrawn {
+            close_notification(id);
+        }
     }
 
     /// News from the engine, after everything already waiting.
@@ -624,18 +654,21 @@ impl Notifications {
     }
 
     pub(crate) fn dismiss(self, id: u64) {
-        let mut reminder = None;
+        let mut system_id = None;
         self.queue.update(|q| {
             q.retain(|notice| {
                 if notice.id == id {
-                    reminder = notice.task;
+                    system_id = notice
+                        .task
+                        .map(FollowUpNotice::system_id)
+                        .or_else(|| notice.calendar.as_ref().and_then(CalendarNotice::system_id));
                     return false;
                 }
                 true
             })
         });
-        if let Some(item) = reminder {
-            close_notification(item.system_id());
+        if let Some(id) = system_id {
+            close_notification(id);
         }
     }
 

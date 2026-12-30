@@ -168,6 +168,9 @@ impl Backend for HoldingBackend {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if team::calendar::reply(&command) {
+            return Box::pin(async { Ok(()) });
+        }
         if let Some(store) = SYNC_FIXTURE.get()
             && let Command::Sync { account } = &command
         {

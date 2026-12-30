@@ -22,6 +22,17 @@ thread_local! {
     static HELD_RANGE: Cell<bool> = const { Cell::new(false) };
     static RESTORED: Cell<bool> = const { Cell::new(false) };
     static START: Cell<i64> = const { Cell::new(0) };
+    static SERIES: Cell<bool> = const { Cell::new(false) };
+}
+
+static REPLIES: AtomicU32 = AtomicU32::new(0);
+
+pub(in crate::store::list_view_tests) fn reply(command: &Command) -> bool {
+    if SERIES.get() && matches!(command, Command::RespondToCalendarInvitation { .. }) {
+        REPLIES.fetch_add(1, Ordering::SeqCst);
+        return true;
+    }
+    false
 }
 
 fn calendars() -> Vec<Calendar> {
@@ -44,7 +55,7 @@ fn calendars() -> Vec<Calendar> {
 }
 
 fn meeting(id: i64, summary: &str, start: i64) -> CalendarOccurrence {
-    CalendarOccurrence {
+    let mut event = CalendarOccurrence {
         event: CalendarEventId::new(id),
         calendar: CalendarId::new(id),
         uid: "weekly".into(),
@@ -67,6 +78,49 @@ fn meeting(id: i64, summary: &str, start: i64) -> CalendarOccurrence {
         attendees: Vec::new(),
         message: None,
         reminders: Vec::new(),
+    };
+    if id == 1 && SERIES.get() {
+        event.recurring = true;
+        event.message = Some(MESSAGE);
+        event.attendees.push(Participant {
+            address: "ada@example.org".into(),
+            name: None,
+            role: ParticipantRole::Required,
+            status: ParticipationStatus::NeedsAction,
+            rsvp: true,
+        });
+    }
+    event
+}
+
+fn series() -> fluxmail_proto::CalendarEvent {
+    use fluxmail_proto::{CalendarEvent, EventTime, EventZone};
+    let time = |seconds| EventTime {
+        seconds,
+        zone: EventZone::Utc,
+        all_day: false,
+    };
+    let first = if RESTORED.get() { REFRESHED } else { ALPHA };
+    let row = meeting(1, first, START.get());
+    CalendarEvent {
+        id: row.event,
+        calendar: row.calendar,
+        uid: row.uid,
+        summary: row.summary,
+        description: row.description,
+        location: None,
+        start: time(row.start),
+        end: time(row.end),
+        recurrence: Some("FREQ=WEEKLY".to_owned()),
+        exdates: Vec::new(),
+        overrides: Vec::new(),
+        status: row.status,
+        organizer: row.organizer,
+        attendees: row.attendees,
+        reminders: Vec::new(),
+        message: row.message,
+        created: row.start,
+        updated: row.start,
     }
 }
 
@@ -81,6 +135,9 @@ pub(in crate::store::list_view_tests) fn response(
 ) -> Option<BoxFuture<Result<Response, Failure>>> {
     let store = OWNER.get()?;
     let answer = match query {
+        Query::CalendarEvent { id } if SERIES.get() && *id == CalendarEventId::new(1) => {
+            Response::CalendarEvent(Some(Box::new(series())))
+        }
         Query::Calendars => {
             if CHANGE.replace(false) {
                 switch_back(store);
@@ -128,6 +185,10 @@ fn check_history(store: Store) {
 }
 
 pub(super) fn fixture(store: Store) {
+    on_host_event("recurring-invitation", move |_| {
+        SERIES.set(true);
+        store.apply(Event::CalendarEventsChanged);
+    });
     on_host_event("mock-calendars", move |_| {
         OWNER.set(Some(store));
         START.set(crate::ui::now_seconds().unwrap() + 300);
@@ -309,4 +370,108 @@ fn an_open_invitation_reminder_closes_on_a_switch_even_if_the_same_calendar_retu
     app.wait_for_gone(detail, GONE).unwrap();
     app.wait_for(BETA).unwrap();
     assert!(!app.shows(ALPHA));
+}
+
+#[test]
+fn a_mailbox_switch_withdraws_only_its_own_system_reminder() {
+    use nsh_core::{
+        Command::Notification,
+        EventKind, EventPayload, PayloadValue, ROOT_ID,
+        notifications::{NotificationCommand, NotificationEvent},
+    };
+
+    let dir = tempdir().unwrap();
+    let mut app = setup(dir.path());
+    app.set_environment("Notification support", |env| env.notifications = true)
+        .unwrap();
+    app.clear_commands();
+    app.send_host_event("calendar-burst", json!(false)).unwrap();
+    app.wait_for(ALPHA).unwrap();
+    let permissions = |screen: &nsh_testing::Screen| {
+        screen
+            .commands()
+            .iter()
+            .filter_map(|(_, command)| match command {
+                Notification(NotificationCommand::Permission { id, .. }) => Some(*id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    app.wait_until("three permission checks", GONE, |s| {
+        permissions(s).len() == 3
+    })
+    .unwrap();
+    let ids = permissions(app.screen());
+    for id in ids {
+        app.engine().control().dispatch_event(
+            ROOT_ID,
+            EventKind::Notification,
+            EventPayload::Map(vec![
+                (NotificationEvent::ID, PayloadValue::Number(id.into())),
+                (
+                    NotificationEvent::PERMISSION,
+                    PayloadValue::Str("granted".into()),
+                ),
+            ]),
+        );
+    }
+    app.wait_until("all three notices were sent to the platform", GONE, |s| {
+        ["calendar:alert-1", "calendar:alert-2", "calendar:alert-3"].iter().all(|id| {
+            s.commands().iter().any(|(_, command)| matches!(command,
+                Notification(NotificationCommand::Show { notification, .. }) if notification.id == *id))
+        })
+    }).unwrap();
+    let close = |id: &str| Notification(NotificationCommand::Close(id.into()));
+    update(&mut app, "first", "Ada renamed");
+    assert!(!app.screen().sent(&close("calendar:alert-1")));
+    update(&mut app, "second", "Ada");
+    app.wait_until("the former mailbox alert was withdrawn", GONE, |s| {
+        s.sent(&close("calendar:alert-1"))
+    })
+    .unwrap();
+    assert!(!app.screen().sent(&close("calendar:alert-2")));
+    assert!(!app.screen().sent(&close("calendar:alert-3")));
+    assert!(
+        !app.screen()
+            .sent(&Notification(NotificationCommand::CloseAll))
+    );
+}
+
+#[test]
+fn a_series_confirmation_from_the_previous_mailbox_cannot_send_a_reply() {
+    let dir = tempdir().unwrap();
+    let mut app = setup(dir.path());
+    REPLIES.store(0, Ordering::SeqCst);
+    app.send_host_event("recurring-invitation", json!(null))
+        .unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:tab[Agenda]").unwrap();
+    app.press("role:tab[Agenda]").unwrap();
+    app.answer_dialogs_myself();
+    let choose = |app: &mut Headless, row: &str| {
+        app.wait_for(row).unwrap();
+        app.press(row).unwrap();
+        let button = "role:button[Decline]";
+        app.wait_for(button).unwrap();
+        let before = app.screen().dialogs().len();
+        app.press(button).unwrap();
+        app.wait_until("choose reply scope", GONE, |s| s.dialogs().len() > before)
+            .unwrap();
+    };
+    choose(&mut app, ALPHA_ROW);
+    hold_after_return(&mut app);
+    app.answer_dialog(DialogAnswer::Press("Entire series".into()))
+        .unwrap();
+    app.wait_for_gone(ALPHA_ROW, GONE).unwrap();
+    app.wait(SETTLED).unwrap();
+    assert_eq!(REPLIES.load(Ordering::SeqCst), 0);
+    app.send_host_event("release-calendar", json!(null))
+        .unwrap();
+    choose(&mut app, "role:button[/, Revised budget meeting, /]");
+    app.answer_dialog(DialogAnswer::Press("This meeting only".into()))
+        .unwrap();
+    app.wait_until("a fresh choice submits exactly one reply", GONE, |_| {
+        REPLIES.load(Ordering::SeqCst) == 1
+    })
+    .unwrap();
 }

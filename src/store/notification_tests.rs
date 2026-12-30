@@ -951,7 +951,10 @@ fn an_external_quick_reply_moves_the_actual_recipient_and_unsent_text_to_the_com
     app.wait_for("External · Partner")?;
     app.wait_for("text:/^1 outside your organization/")?;
     app.wait_for("Unsent reply")?;
-    if !app.window_state("main")?.is_some_and(|window| window.visible) {
+    if !app
+        .window_state("main")?
+        .is_some_and(|window| window.visible)
+    {
         return Err("expected the main window to reopen for review".into());
     }
     if app.screen().matches("id:dynamic-island-undo")? || app.screen().matches("Sent!")? {
