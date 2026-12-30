@@ -388,6 +388,19 @@ fn three_pages(data: &Path) -> Headless {
     app
 }
 
+// The footer keeps focus while it says "Loading…". Its old label goes
+// away at press time, before a network or local page is requested.
+fn next_page(app: &mut Headless) {
+    const LOADING: &str = "id:pane-mailbox >> role:button[Loading…]";
+    app.wait_until("ready to continue the search", GONE, |screen| {
+        screen.enabled(MORE) == Ok(true)
+    })
+    .unwrap();
+    app.press(MORE).unwrap();
+    app.wait_for(LOADING).unwrap();
+    app.wait_for_gone(LOADING, GONE).unwrap();
+}
+
 #[test]
 fn failed_server_pages_continue_locally_and_retry_from_the_first_page_only_on_request() {
     let dir = tempdir().unwrap();
@@ -399,9 +412,8 @@ fn failed_server_pages_continue_locally_and_retry_from_the_first_page_only_on_re
     app.wait_for(MORE).unwrap();
     app.send_host_event("search-online", json!(true)).unwrap();
     app.send_host_event("indexed", json!(null)).unwrap();
-    app.press(MORE).unwrap();
-    app.wait(SETTLED).unwrap();
-    app.press(MORE).unwrap();
+    next_page(&mut app);
+    next_page(&mut app);
     app.wait_for_gone(MORE, GONE).unwrap();
     app.wait_for(TRY).unwrap();
     assert_eq!(SERVER_PAGES.lock().unwrap().as_slice(), &[(true, 50)]);
@@ -412,10 +424,10 @@ fn failed_server_pages_continue_locally_and_retry_from_the_first_page_only_on_re
     app.wait_for(REPEAT).unwrap();
     app.wait_for(MORE).unwrap();
     app.send_host_event("search-online", json!(false)).unwrap();
-    app.press(MORE).unwrap();
+    next_page(&mut app);
     app.wait_for(TRY).unwrap();
     app.send_host_event("search-online", json!(true)).unwrap();
-    app.press(MORE).unwrap();
+    next_page(&mut app);
     app.wait_for_gone(MORE, GONE).unwrap();
     app.wait_for(TRY).unwrap();
     app.press(TRY).unwrap();
@@ -442,7 +454,7 @@ fn a_worker_target_conflict_keeps_paging_local_until_the_user_chooses_again() {
     // A provider change reaches the worker before the UI. Its old settings
     // still appear eligible, even after the worker reconnects.
     app.send_host_event("search-conflict", json!(true)).unwrap();
-    app.press(MORE).unwrap();
+    next_page(&mut app);
     app.wait_for(CHANGED).unwrap();
     app.wait_for("On this device · ada@example.org").unwrap();
     app.wait_for("id:pane-mailbox >> text:Dome 001").unwrap();
@@ -452,7 +464,7 @@ fn a_worker_target_conflict_keeps_paging_local_until_the_user_chooses_again() {
     app.wait(SETTLED).unwrap();
     assert!(!app.screen().matches(TRY).unwrap());
     assert!(!app.screen().matches(REPEAT).unwrap());
-    app.press(MORE).unwrap();
+    next_page(&mut app);
     app.wait_for_gone(MORE, GONE).unwrap();
     app.wait_for(CHANGED).unwrap();
     assert_eq!(CONFLICT_CALLS.load(Ordering::SeqCst), 2);
