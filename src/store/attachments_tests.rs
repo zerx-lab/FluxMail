@@ -1492,7 +1492,9 @@ fn a_replaced_original_cannot_overwrite_a_destination_from_the_preview_cache() {
     std::fs::write(&path, b"keep me").unwrap();
     let mut app = center(&[(1, &["note.txt"])]).unwrap();
     app.press(&preview("note.txt")).unwrap();
+    app.press_key("enter").unwrap();
     app.wait_for("Contents of note.txt").unwrap();
+    app.wait_for("id:attachment-center >> text:20 B").unwrap();
     app.send_host_event("replace", 1.into()).unwrap();
     app.on_save_dialog(Some(path.clone())).unwrap();
     app.press("role:button[Save as…]").unwrap();
