@@ -2,6 +2,7 @@
 //! reviewed checklist. A local person label is never a recipient.
 
 mod expense;
+mod owners;
 
 use std::rc::Rc;
 
@@ -72,7 +73,20 @@ pub(super) fn dialog(state: Center) -> impl IntoElement {
     dynamic(move || {
         let Selection { kind, rows } = state.handoff.get()?;
         let id = team::account(&rows).ok()?;
-        Some(untracked(|| form(state, id, kind, rows).into_element()))
+        state.store.notifications().defer_sync();
+        let scope = owners::Scope::new(if kind == Kind::Task { &rows } else { &[] });
+        let picked = signal(None::<ComposeSender>);
+        Some(dynamic(move || {
+            if scope.picking.get() {
+                return untracked(|| scope.picker().into_element());
+            }
+            let owner = scope.selected.get();
+            // Re-enter the review with private fields off, but keep any
+            // explicit choice of sender when selecting another owner.
+            untracked(|| {
+                form(state, id, kind, Rc::clone(&rows), picked, scope, owner).into_element()
+            })
+        }))
     })
 }
 
@@ -200,12 +214,18 @@ enum Action {
     Draft(ComposeSender),
 }
 
+#[derive(Clone, Copy)]
+enum Review {
+    Full(Include),
+    Owner { subjects: bool },
+}
+
 async fn prepare(
     state: Center,
     kind: Kind,
     rows: &[OrganizerItem],
     action: &Action,
-    include: Include,
+    review: Review,
     text: &str,
 ) -> Result<bool, Message> {
     let id = team::account(rows)?;
@@ -217,15 +237,24 @@ async fn prepare(
     };
     match action {
         Action::Copy => {
-            let mut detail = match (expense, include.notes) {
-                (true, true) => nsh_core::t!("office.claim.private"),
-                (true, false) => nsh_core::t!("office.claim.clipboard"),
-                (false, _) => include.clipboard(),
-            };
-            let title = if expense {
-                "office.claim.confirm"
-            } else {
-                "organizer.team.handoff_confirm"
+            let (title, mut detail) = match review {
+                Review::Full(include) if expense => (
+                    "office.claim.confirm",
+                    nsh_core::t!(if include.notes {
+                        "office.claim.private"
+                    } else {
+                        "office.claim.clipboard"
+                    }),
+                ),
+                Review::Full(include) => ("organizer.team.handoff_confirm", include.clipboard()),
+                Review::Owner { subjects } => (
+                    "office.nudge.confirm",
+                    nsh_core::t!(if subjects {
+                        "office.nudge.copy_sources"
+                    } else {
+                        "office.nudge.copy"
+                    }),
+                ),
             };
             if let Some(warning) = warning {
                 detail.push_str(&format!("\n\n{warning}"));
@@ -276,8 +305,16 @@ pub(super) fn sender_picker(
     id: AccountId,
     disabled: impl Fn() -> bool + Copy + 'static,
 ) -> (Memo<Option<ComposeSender>>, impl IntoElement) {
+    sender_choices(store, id, signal(None), disabled)
+}
+
+fn sender_choices(
+    store: Store,
+    id: AccountId,
+    picked: Signal<Option<ComposeSender>>,
+    disabled: impl Fn() -> bool + Copy + 'static,
+) -> (Memo<Option<ComposeSender>>, impl IntoElement) {
     let options = resource(|| Some(()), move |(), _| senders(store, id));
-    let picked = signal(None::<ComposeSender>);
     let from = computed(move || {
         let senders = options.get()?;
         if let Some(chosen) = picked.get() {
@@ -340,11 +377,20 @@ fn form(
     id: AccountId,
     kind: Kind,
     rows: Rc<Vec<OrganizerItem>>,
+    picked: Signal<Option<ComposeSender>>,
+    scope: owners::Scope,
+    owner: Option<owners::Owner>,
 ) -> impl IntoElement {
     let store = state.store;
-    store.notifications().defer_sync();
     let disabled = move || state.busy.get() || store.folder_account_address(id).is_empty();
-    let (from, choices) = sender_picker(store, id, disabled);
+    let (from, choices) = sender_choices(store, id, picked, disabled);
+    let owner = owner.map(stored);
+    let subjects = signal(false);
+    let subject_key = if owner.is_some() {
+        "office.nudge.subject"
+    } else {
+        subject(kind)
+    };
     let expense = kind == Kind::Expense;
     let warning = if expense {
         expense::warning(&rows)
@@ -368,6 +414,9 @@ fn form(
     let attach = signal(false);
     let rows = stored(rows);
     let body = computed(move || {
+        if let Some(owner) = owner {
+            return rows.with(|rows| owner.with(|owner| owner.text(rows, subjects.get())));
+        }
         rows.with(|rows| match kind {
             Kind::Task => {
                 let (counts, items) = checklist(rows, options.get());
@@ -388,12 +437,19 @@ fn form(
         }
         let rows = rows.get();
         let include = options.get_untracked();
+        let review = if owner.is_some() {
+            Review::Owner {
+                subjects: subjects.get_untracked(),
+            }
+        } else {
+            Review::Full(include)
+        };
         let text = body.get_untracked();
-        let subject = nsh_core::t!(subject(kind));
+        let subject = nsh_core::t!(subject_key);
         let csv = expense && attach.get_untracked() && matches!(action, Action::Draft(_));
         state.start();
         store.run_operation(async move {
-            let result = prepare(state, kind, &rows, &action, include, &text).await;
+            let result = prepare(state, kind, &rows, &action, review, &text).await;
             if state.stopped() || matches!(result, Ok(false)) {
                 state.finish(Ok(false));
                 return;
@@ -440,7 +496,7 @@ fn form(
             });
         });
     };
-    let title = tr(subject(kind));
+    let title = tr(subject_key);
     let content = view()
         .min_h(px(0.0))
         .style_when(ui::is_compact, |style| style.flex_1())
@@ -456,12 +512,16 @@ fn form(
                     .child(ui::caption(move || store.folder_account_address(id)).truncate())
                     .child(ui::note(tr(if expense {
                         "office.claim.hint"
+                    } else if owner.is_some() {
+                        "office.nudge.hint"
                     } else {
                         "organizer.team.handoff_hint"
                     })))
                     .child(warning.map(ui::caution))
                     .child(choices)
-                    .child(has_notes.then(|| {
+                    .child((scope.available() && owner.is_none()).then(|| scope.button(disabled)))
+                    .child(owner.map(|owner| scope.controls(owner, subjects, disabled)))
+                    .child((has_notes && owner.is_none()).then(|| {
                         ui::switch_row(
                             if expense {
                                 "office.claim.notes"
@@ -474,7 +534,9 @@ fn form(
                         )
                         .disabled(disabled)
                     }))
-                    .child(has_actions.then(|| action_switch(options, disabled)))
+                    .child(
+                        (has_actions && owner.is_none()).then(|| action_switch(options, disabled)),
+                    )
                     .child(expense.then(|| {
                         ui::switch_row(
                             "office.claim.attach",
