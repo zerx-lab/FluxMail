@@ -245,7 +245,7 @@ fn unfilled_template_fields_are_reviewed_before_send_and_schedule_but_do_not_pre
             replace(&mut app, SUBJECT, "Shift for Grace");
             replace(&mut app, BODY, "Please check {{desk}}.");
             app.press(SEND_LATER).unwrap();
-            replace(&mut app, DATE, "2090-01-19 22:17");
+            app.press(NEXT_WEEK).unwrap();
             app.press("role:button[Schedule]").unwrap();
         } else {
             app.press(SEND).unwrap();

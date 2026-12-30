@@ -84,13 +84,14 @@ fn office_request_checks_fields_and_keeps_every_recipient_and_attached_file_on_r
     app.wait_for("quote.txt").unwrap();
     assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
     press(&mut app, SEND_LATER);
-    replace(&mut app, DATE, "2090-01-19 22:17");
+    press(&mut app, NEXT_WEEK);
     press(&mut app, "role:button[Schedule]");
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
     let db = storage(dir.path());
     let queue = db.outbox(None).unwrap();
     let item = &queue.first().unwrap().item;
     assert_eq!(queue.len(), 1);
+    assert!(item.scheduled.is_some());
     assert_eq!(item.to.first().unwrap().address, "lee@example.org");
     let data = db.outbox_raw(item.id).unwrap().unwrap();
     let parsed = mail_parser::MessageParser::default().parse(&data).unwrap();

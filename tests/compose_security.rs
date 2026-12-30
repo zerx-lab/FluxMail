@@ -244,10 +244,8 @@ fn external_addresses_are_checked_on_send_and_schedule_without_disclosing_bcc() 
         let before = app.screen().dialogs().len();
         if schedule {
             app.press(SEND_LATER).unwrap();
-            let when = "label:Local date and time";
-            app.wait_for(when).unwrap();
-            app.clear(when).unwrap();
-            app.type_text(when, "2090-01-19 22:17").unwrap();
+            app.wait_for("id:schedule-next-week").unwrap();
+            app.press("id:schedule-next-week").unwrap();
             app.press("role:button[Schedule]").unwrap();
         } else {
             app.press(SEND).unwrap();

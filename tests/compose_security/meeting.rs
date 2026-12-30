@@ -232,25 +232,32 @@ fn self_and_missing_titles_are_refused_and_only_earlier_delivery_times_are_allow
     app.clear(TO).unwrap();
     app.type_text(TO, GRACE).unwrap();
     app.answer_dialogs_myself();
-    for (i, when) in ["2030-01-01 01:00", "2030-01-01 00:30"].iter().enumerate() {
+    // The US picker starts in AM. Half past midnight is entered as
+    // 12:30. The meeting itself starts at 01:00 UTC.
+    for (time, too_late) in [("0100", true), ("1230", false)] {
         app.press(SEND_LATER).unwrap();
-        let input = "label:Local date and time";
-        app.wait_for(input).unwrap();
-        app.clear(input).unwrap();
-        app.type_text(input, when).unwrap();
-        if i == 0 {
+        app.press("label:Local date and time").unwrap();
+        app.wait_for("label:Time").unwrap();
+        app.type_text("label:Time", time).unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("label:Time", GONE).unwrap();
+        if too_late {
             app.press("role:button[Schedule]").unwrap();
             app.wait_for("text:/^Schedule the invitation before/")
                 .unwrap();
             assert_eq!(queued(dir.path()), 0);
         } else {
+            app.wait_for("Jan 1 12:30 AM").unwrap();
             alert(&mut app, "role:button[Schedule]");
             answer(&mut app, "Schedule invitation");
         }
     }
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
     let entries = storage(dir.path()).outbox(None).unwrap();
-    assert!(entries.first().unwrap().item.scheduled.is_some());
+    assert_eq!(
+        entries.first().unwrap().schedule.as_ref().unwrap().at,
+        i64::try_from(NOW + 30 * 60).unwrap()
+    );
     assert!(calendar(dir.path()).is_some());
 }
 
