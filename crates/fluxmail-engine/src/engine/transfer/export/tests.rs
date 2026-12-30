@@ -303,7 +303,7 @@ fn exact_archive_cancellation_unblocks_a_download_and_releases_the_shared_path()
         if first && matches!(call, Call::FetchRaw(_)) {
             first = false;
             reached.send(()).unwrap();
-            let _ = released.recv_timeout(Duration::from_secs(10));
+            released.recv_timeout(Duration::from_secs(10)).unwrap();
         }
         false
     });
