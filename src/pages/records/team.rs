@@ -152,7 +152,10 @@ fn input(
             if !MailTask::valid_label(&text) {
                 return Ok::<_, Message>((text, Vec::new()));
             }
-            let options = store.task_labels(account, field, text.clone()).await?;
+            let mut options = store.task_labels(account, field, text.clone()).await?;
+            if field == TaskLabelField::StepOwner {
+                options.retain(|name| TaskStep::has_visible_text(name));
+            }
             Ok((text, options))
         },
     );

@@ -7,7 +7,7 @@ mod owners;
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, AttachmentContent, Bytes, NewAttachment, OrganizerItem, TaskStatus,
+    AccountId, AttachmentContent, Bytes, NewAttachment, OrganizerItem, TaskStatus, TaskStep,
 };
 use nsh_core::prelude::*;
 
@@ -107,6 +107,26 @@ pub(super) fn line(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A legacy owner can contain nothing but formatting characters. Such
+/// actions still belong to a group and must not appear unassigned.
+pub(super) fn owner_label(value: &str) -> String {
+    if value.is_empty() {
+        nsh_core::t!("office.nudge.unassigned")
+    } else if TaskStep::has_visible_text(value) {
+        line(value)
+    } else {
+        nsh_core::t!("office.nudge.unknown")
+    }
+}
+
+pub(super) fn action_label(value: &str) -> String {
+    if TaskStep::has_visible_text(value) {
+        line(value)
+    } else {
+        nsh_core::t!("office.nudge.untitled")
+    }
 }
 
 /// A draft attachment is built only from the fields in its own review.

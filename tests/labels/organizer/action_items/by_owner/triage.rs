@@ -3,6 +3,9 @@
 
 use super::*;
 
+#[path = "recurring.rs"]
+mod recurring;
+
 const FILTER: &str = "role:button[Filter messages]";
 const OPEN_ACTIONS: &str = "role:menuitemradio[Open actions]";
 const UNASSIGNED_ACTIONS: &str = "role:menuitemradio[Unassigned actions]";
@@ -253,4 +256,146 @@ fn owner_filter_keeps_global_action_numbers_across_scroll_and_search_until_cance
     app.press_key("escape").unwrap();
     app.wait_for_gone(LIST, GONE).unwrap();
     assert_eq!(saved(&db), before);
+}
+
+#[test]
+fn same_named_actions_are_reviewed_by_project_and_effective_due_date_before_assigning() {
+    let dir = tempdir().unwrap();
+    let mut db = seed_owners(dir.path(), false);
+    let mut hotel = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    hotel.record.task.as_mut().unwrap().project = "Orion launch".into();
+    db.set_message_record(hotel.message.id, &hotel.record)
+        .unwrap();
+    let mut expected = saved(&db);
+    let flags = || {
+        waiting_tasks(&db)
+            .into_iter()
+            .map(|row| (row.message.id, row.message.follow_up))
+            .collect::<Vec<_>>()
+    };
+    let original_flags = flags();
+
+    let mut app = desktop(dir.path());
+    review_page(&mut app, OPEN_ACTIONS);
+    let budget = "label:/Select action .*Check budget/";
+    app.type_text(SEARCH, "Check budget").unwrap();
+    app.wait_until("both budget checks", GONE, |s| s.count(budget) == Ok(2))
+        .unwrap();
+    let inspect = |app: &mut Headless, project: &str, subject: &str, date: &str| {
+        app.clear(SEARCH).unwrap();
+        app.type_text(SEARCH, &format!("Check budget {project}"))
+            .unwrap();
+        app.wait_until("one budget check in this project", GONE, |s| {
+            s.count(budget) == Ok(1) && s.count("label:/Select action /") == Ok(1)
+        })
+        .unwrap();
+        press(app, budget);
+        press(app, PREVIEW);
+        for detail in ["Check budget", project, subject, date] {
+            app.wait_for(&format!("id:triage-preview >> text:/{detail}/"))
+                .unwrap();
+        }
+    };
+
+    // The desktop fixture uses UTC. Train inherits its flag. Hotel has a
+    // local date two days before its flag. Only Hotel changes hands.
+    inspect(&mut app, "Private travel", "Train receipt", "2030-01-03");
+    press(&mut app, "role:button[Back]");
+    press(&mut app, budget);
+    assert!(!app.screen().enabled(PREVIEW).unwrap());
+    inspect(&mut app, "Orion launch", "Hotel receipt", "2030-01-02");
+    for excluded in [
+        "Train receipt",
+        "Private travel",
+        "2030-01-03",
+        "2030-01-04",
+    ] {
+        assert!(
+            !app.screen()
+                .matches(&format!("id:triage-preview >> text:/{excluded}/"))
+                .unwrap()
+        );
+    }
+    app.type_text(PERSON, "Morgan").unwrap();
+    press(&mut app, ASSIGN);
+    app.wait_for("role:button[Undo changes (1)]").unwrap();
+    let (_, record, _) = expected
+        .iter_mut()
+        .find(|(id, _, _)| *id == hotel.message.id)
+        .unwrap();
+    let task = record.task.as_mut().unwrap();
+    task.steps
+        .iter_mut()
+        .find(|step| step.title == "Check budget")
+        .unwrap()
+        .person = "Morgan".into();
+    assert_eq!(saved(&db), expected);
+    assert_eq!(flags(), original_flags);
+}
+
+#[test]
+fn an_unreadable_legacy_owner_is_neither_unassigned_nor_an_assignment_suggestion() {
+    let dir = tempdir().unwrap();
+    let mut db = seed_owners(dir.path(), false);
+    let hidden = "\u{200b}";
+    for mut row in waiting_tasks(&db) {
+        let task = row.record.task.as_mut().unwrap();
+        task.steps = if row.message.subject == "Hotel receipt" {
+            vec![step("\u{200d}", hidden, false)]
+        } else {
+            vec![step("Check rates", "Robin", false)]
+        };
+        db.set_message_record(row.message.id, &row.record).unwrap();
+    }
+    let original = saved(&db);
+    let mut app = desktop(dir.path());
+    review_page(&mut app, OPEN_ACTIONS);
+    app.wait_for("label:/Select action .*Untitled action/")
+        .unwrap();
+    app.wait_for("id:triage-actions >> text:/Unreadable owner label/")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:triage-actions >> text:/Unassigned/")
+            .unwrap()
+    );
+    press(&mut app, ALL_MATCHES);
+    press(&mut app, PREVIEW);
+    let suggest = "role:button[Choose an existing action owner]";
+    app.wait_until("load only readable suggestions", GONE, |s| {
+        s.enabled(suggest) == Ok(true)
+    })
+    .unwrap();
+    press(&mut app, suggest);
+    app.wait_for("role:menuitem[Robin]").unwrap();
+    assert!(
+        !app.screen()
+            .matches(&format!("role:menuitem[{hidden}]"))
+            .unwrap()
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("role:menuitem[Robin]", GONE).unwrap();
+    app.type_text(PERSON, hidden).unwrap();
+    press(&mut app, ASSIGN);
+    app.wait_for("text:Unreadable owner label").unwrap();
+    assert!(app.screen().matches(PERSON).unwrap());
+    assert_eq!(saved(&db), original);
+
+    app.clear(PERSON).unwrap();
+    app.type_text(PERSON, "Kai").unwrap();
+    press(&mut app, ASSIGN);
+    app.wait_for(UNDO_TWO).unwrap();
+    let mut assigned = original.clone();
+    for (_, record, _) in &mut assigned {
+        for action in &mut record.task.as_mut().unwrap().steps {
+            action.person = "Kai".into();
+        }
+    }
+    assert_eq!(saved(&db), assigned);
+    press(&mut app, UNDO_TWO);
+    app.wait_for("Follow-ups restored · 2.").unwrap();
+    assert_eq!(saved(&db), original);
 }

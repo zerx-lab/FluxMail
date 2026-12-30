@@ -1,6 +1,8 @@
 //! Review individual open actions across selected messages. The source
 //! rows never move with a search, and the only write is a checked batch.
 
+mod source;
+
 use std::{collections::HashSet, rc::Rc};
 
 use fluxmail_proto::{
@@ -8,7 +10,7 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
-use super::{Center, handoff::line, model, schedule, team};
+use super::{Center, handoff, model, schedule, team};
 use crate::{
     i18n::tr,
     pages::records::team as labels,
@@ -20,11 +22,11 @@ const CHANGED: Message = Message::Label("organizer.changed_selection");
 
 #[derive(PartialEq)]
 struct Action {
-    source: usize,
+    source: Rc<source::Source>,
     index: u32,
     title: String,
     owner: String,
-    subject: Rc<str>,
+    search: String,
 }
 
 #[derive(PartialEq)]
@@ -41,25 +43,26 @@ impl Review {
         let view = state.query().view;
         let limit = model::action_owner(&view);
         let mut actions = Vec::new();
-        for (source, row) in rows.iter().enumerate() {
+        for (source, row) in source::sources(&rows).into_iter().zip(&rows) {
             let task = row
                 .record
                 .task
                 .as_ref()
                 .filter(|t| t.status != TaskStatus::Done)
                 .ok_or(CHANGED)?;
-            let subject: Rc<str> = line(&model::title(row, false)).into();
             let before = actions.len();
             for (index, step) in task.steps.iter().enumerate() {
                 if step.done || limit.is_some_and(|name| !step.person.eq_ignore_ascii_case(name)) {
                     continue;
                 }
+                let title = handoff::action_label(&step.title);
+                let owner = handoff::owner_label(&step.person);
                 actions.push(Action {
-                    source,
+                    source: Rc::clone(&source),
                     index: u32::try_from(index).map_err(|_| CHANGED)?,
-                    title: line(&step.title),
-                    owner: line(&step.person),
-                    subject: Rc::clone(&subject),
+                    search: format!("{title}\n{owner}").to_lowercase(),
+                    title,
+                    owner,
                 });
             }
             if actions.len() == before {
@@ -78,7 +81,7 @@ impl Review {
         for (id, action) in self.actions.iter().enumerate() {
             if chosen.contains(&id) {
                 indices
-                    .get_mut(action.source)
+                    .get_mut(action.source.index)
                     .ok_or(CHANGED)?
                     .push(action.index);
             }
@@ -168,21 +171,18 @@ impl Form {
     fn pick(self) -> impl IntoElement {
         let visible = computed(move || {
             let search = self.search.get().to_lowercase();
+            let words = search.split_whitespace().collect::<Vec<_>>();
             self.review.with(|review| {
                 review
                     .actions
                     .iter()
                     .enumerate()
                     .filter_map(|(id, action)| {
-                        if search.trim().is_empty() {
-                            return Some(id);
-                        }
-                        let words =
-                            format!("{}\n{}\n{}", action.title, action.owner, action.subject)
-                                .to_lowercase();
-                        search
-                            .split_whitespace()
-                            .all(|word| words.contains(word))
+                        words
+                            .iter()
+                            .all(|word| {
+                                action.search.contains(word) || action.source.search.contains(word)
+                            })
                             .then_some(id)
                     })
                     .collect::<Vec<_>>()
@@ -284,14 +284,16 @@ impl Form {
                     self.review.with(|review| {
                         let action = review.actions.get(id)?;
                         let title = action.title.clone();
-                        let label = if action.owner.is_empty() {
-                            nsh_core::t!("office.nudge.unassigned")
-                        } else {
-                            action.owner.clone()
-                        };
-                        let subject = Rc::clone(&action.subject);
+                        let label = action.owner.clone();
+                        let source = Rc::clone(&action.source);
+                        let details =
+                            (!source.details.is_empty()).then(|| ui::note(source.details.clone()));
                         let check = picking.then(|| {
-                            let name = title.clone();
+                            let name = if source.repeated {
+                                format!("{title} · {}", source.details)
+                            } else {
+                                title.clone()
+                            };
                             ui::selection_box(
                                 "triage-select",
                                 move || {
@@ -330,9 +332,10 @@ impl Form {
                                             nsh_core::t!(
                                                 "office.triage.source",
                                                 owner = &label,
-                                                subject = subject.as_ref()
+                                                subject = &source.subject
                                             )
-                                        })),
+                                        }))
+                                        .child(details),
                                 ),
                         )
                     })
@@ -341,7 +344,7 @@ impl Form {
         )
         .keys(move || visible.get())
         .element_ref(&handle)
-        .estimated_item_size(px(66.0))
+        .estimated_item_size(px(84.0))
         .keyboard_taps(KeyboardTaps::Handled)
         .test_id(if picking {
             "triage-actions"

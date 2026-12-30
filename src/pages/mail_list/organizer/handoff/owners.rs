@@ -16,15 +16,7 @@ pub(super) struct Owner {
 
 impl Owner {
     fn name(&self) -> String {
-        if self.label.is_empty() {
-            return nsh_core::t!("office.nudge.unassigned");
-        }
-        let name = line(&self.label);
-        if name.is_empty() {
-            nsh_core::t!("office.nudge.unknown")
-        } else {
-            name
-        }
+        super::owner_label(&self.label)
     }
 
     fn action(&self) -> String {
@@ -53,13 +45,8 @@ impl Owner {
                 .iter()
                 .filter(|s| !s.done && s.person == self.label)
             {
-                let title = line(&step.title);
                 items.push(Item {
-                    title: if title.is_empty() {
-                        nsh_core::t!("office.nudge.untitled")
-                    } else {
-                        title
-                    },
+                    title: super::action_label(&step.title),
                     due: due.clone(),
                     subject: subject.clone(),
                 });
