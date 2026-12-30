@@ -14,8 +14,13 @@ pub(super) struct CheckIn {
 impl CheckIn {
     pub(super) fn offer(review: &Review, event: &CalendarOccurrence, now: i64) -> Option<Self> {
         let account = review.invitation_account?;
+        let identity = review.confirmed_organizer?;
         let (starts, _) = When::of(event).instants()?;
-        if event.status == EventStatus::Cancelled || starts <= now {
+        if event.status == EventStatus::Cancelled
+            || starts <= now
+            || event.recurring
+            || event.instance != event.start
+        {
             return None;
         }
         let organizer = mailbox_key(&event.organizer.as_ref()?.address)?;
@@ -25,6 +30,7 @@ impl CheckIn {
             .enumerate()
             .filter(|(_, from)| {
                 from.account == account
+                    && from.identity == identity
                     && mailbox_key(&from.address).is_some_and(|address| address == organizer)
             })
             .map(|(index, _)| index)

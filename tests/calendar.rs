@@ -4752,7 +4752,7 @@ fn find_a_time_leaves_room_before_and_after_invitations_but_only_saves_meeting_t
     }
 }
 
-fn check_in_meeting(dir: &Path) -> CalendarEvent {
+fn unverified_check_in_claim(dir: &Path) -> CalendarEvent {
     use fluxmail_proto::{GmailSettings, ServerSettings};
 
     let mut db = database(dir);
@@ -4809,7 +4809,213 @@ fn check_in_meeting(dir: &Path) -> CalendarEvent {
     .unwrap()
 }
 
-fn start_check_in(app: &mut Headless) {
+// Exercise the real submission and calendar mirror, then reopen the
+// temporary database in the UI. No network or system credentials.
+mod meeting_submission {
+    use super::*;
+    use fluxmail_engine::{
+        Engine, EngineOptions, Envelope, Interrupt, Login, PopConnector, PopSession, RemoteError,
+        RemoteErrorKind, SecretSlot, Secrets, SecretsError, Submission, SubmissionFeatures,
+        Submitter,
+    };
+    use fluxmail_proto::{
+        Auth, ComposeId, Correspondent, Draft, Endpoint, GmailSettings, InvitationMethod,
+        NewInvitation, Pop3Retention, Pop3Settings, Security, ServerSettings,
+    };
+    use std::sync::{Arc, mpsc};
+
+    struct Offline;
+
+    impl Secrets for Offline {
+        fn get(&self, slot: SecretSlot) -> Result<Option<String>, SecretsError> {
+            Ok(matches!(slot, SecretSlot::Password(_)).then(|| "test".to_owned()))
+        }
+        fn set(&self, _: SecretSlot, _: &str) -> Result<(), SecretsError> {
+            Ok(())
+        }
+        fn delete(&self, _: SecretSlot) -> Result<(), SecretsError> {
+            Ok(())
+        }
+    }
+
+    impl PopConnector for Offline {
+        fn connect(&self, _: &Endpoint, _: &Login<'_>) -> Result<Box<dyn PopSession>, RemoteError> {
+            Err(RemoteError::new(
+                RemoteErrorKind::Unreachable,
+                "offline inbox",
+            ))
+        }
+    }
+
+    #[derive(Clone)]
+    struct Mail(mpsc::Sender<()>);
+    impl Submitter for Mail {
+        fn connect(&self, _: &Endpoint, _: &Login<'_>) -> Result<Box<dyn Submission>, RemoteError> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl Submission for Mail {
+        fn features(&self) -> SubmissionFeatures {
+            SubmissionFeatures::default()
+        }
+
+        fn send(&mut self, envelope: &Envelope, message: &[u8]) -> Result<(), RemoteError> {
+            assert_eq!(envelope.from, "support@example.org");
+            assert_eq!(envelope.recipients.len(), 5);
+            let request = fluxmail_engine::parse::invitation(message).unwrap();
+            assert_eq!(request.method, InvitationMethod::Request);
+            assert_eq!(request.attendees.len(), 5);
+            Ok(())
+        }
+
+        fn interrupter(&self) -> Option<Arc<dyn Interrupt>> {
+            None
+        }
+        fn quit(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    pub(super) fn check_in_meeting(dir: &Path) -> CalendarEvent {
+        let mut db = database(dir);
+        let (account, _) = db
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Ada".into(),
+                address: EmailAddress::parse("ada@example.org").unwrap(),
+            })
+            .unwrap();
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port: 1,
+            security: Security::Tls,
+        };
+        db.set_account_settings(
+            account.id,
+            &ServerSettings::Pop3(Pop3Settings {
+                incoming: endpoint.clone(),
+                outgoing: endpoint,
+                username: "ada@example.org".to_owned(),
+                auth: Auth::Password,
+                retention: Pop3Retention::Keep,
+                sieve: None,
+            }),
+        )
+        .unwrap();
+        let from = db
+            .insert_identity(
+                account.id,
+                &IdentityFields {
+                    name: "Support".into(),
+                    address: EmailAddress::parse("support@example.org").unwrap(),
+                    reply_to: None,
+                    signature: String::new(),
+                    signature_html: None,
+                    is_default: false,
+                    signature_position: Default::default(),
+                },
+            )
+            .unwrap();
+        invitations(&mut db, "Invites", Some(account.id));
+        let mut services = fluxmail_host::services(Box::new(db), Box::new(Offline), false);
+        let (mail, closed) = mpsc::channel();
+        services.submitter = Box::new(Mail(mail));
+        services.pop3 = Box::new(Offline);
+        let engine = Engine::new(services, EngineOptions::default());
+        let guests = [
+            "lee@example.org",
+            "sam@example.org",
+            "accepted@example.org",
+            "declined@example.org",
+            "ada@example.org",
+        ];
+        let draft = Draft {
+            compose: ComposeId(1),
+            account: account.id,
+            identity: Some(from.id),
+            expected_sender: Some(from.address.as_str().to_owned()),
+            to: guests
+                .iter()
+                .map(|address| Correspondent {
+                    address: (*address).to_owned(),
+                    name: None,
+                })
+                .collect(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Launch review".to_owned(),
+            text: None,
+            html: None,
+            attachments: Vec::new(),
+            reply_of: None,
+            forward_of: None,
+            request_receipt: false,
+            protection: None,
+            dsn: None,
+            require_tls: false,
+            priority: None,
+            sensitivity: None,
+            reply_to: None,
+            headers: Vec::new(),
+            deliver_by: None,
+            invitation: Some(NewInvitation {
+                method: InvitationMethod::Request,
+                uid: None,
+                sequence: 0,
+                summary: None,
+                recurrence: None,
+                location: None,
+                description: Some("Confidential".to_owned()),
+                start: at(14),
+                end: Some(at(15)),
+                attendees: guests
+                    .iter()
+                    .map(|address| person(address, ParticipationStatus::NeedsAction))
+                    .collect(),
+            }),
+        };
+        engine
+            .execute(fluxmail_proto::Command::SendMessage {
+                draft,
+                replaces: None,
+            })
+            .unwrap();
+        closed.recv_timeout(TIMEOUT).unwrap();
+        drop(engine);
+
+        let mut db = database(dir);
+        assert!(db.outbox(None).unwrap().is_empty());
+        let mut events = db.calendar_events(NEW_YEAR, NEW_YEAR + DAY).unwrap();
+        assert_eq!(events.len(), 1);
+        let mut event = events.pop().unwrap();
+        assert!(
+            db.invitation_proof(account.id, &event.uid, "")
+                .unwrap()
+                .is_some()
+        );
+        let mut record = db.invitation(account.id, &event.uid, "").unwrap().unwrap();
+        for guest in event
+            .attendees
+            .iter_mut()
+            .chain(record.attendees.iter_mut().map(|row| &mut row.participant))
+        {
+            guest.status = match guest.address.as_str() {
+                "accepted@example.org" => ParticipationStatus::Accepted,
+                "declined@example.org" => ParticipationStatus::Declined,
+                _ => ParticipationStatus::NeedsAction,
+            };
+        }
+        assert!(db.put_invitation(&record).unwrap());
+        assert!(db.update_calendar_event(&event).unwrap());
+        // The subsequent headless composer has no configured credentials.
+        db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+            .unwrap();
+        event
+    }
+}
+
+use meeting_submission::check_in_meeting;
+
+fn open_meeting_mail(app: &mut Headless) {
     app.wait_for("role:tab[Calendar]").unwrap();
     // A desktop with an open draft also has a Calendar workspace tab.
     let rail = "role:tablist[Places] >> role:tab[Calendar]";
@@ -4824,12 +5030,63 @@ fn start_check_in(app: &mut Headless) {
     app.press(meeting).unwrap();
     app.wait_for("role:button[Email participants]").unwrap();
     app.press("role:button[Email participants]").unwrap();
+}
+
+fn start_check_in(app: &mut Headless) {
+    open_meeting_mail(app);
     app.wait_for("role:button[Ask about attendance]").unwrap();
     app.press("role:button[Ask about attendance]").unwrap();
     app.wait_for("Choose one guest").unwrap();
     app.wait_for("role:button[lee@example.org, No reply recorded]")
         .unwrap();
     assert!(!app.screen().enabled("role:button[Draft email]").unwrap());
+}
+
+#[test]
+fn unverified_organizer_claims_keep_ordinary_mail_but_never_offer_attendance_check_ins() {
+    let dir = tempdir().unwrap();
+    let original = unverified_check_in_claim(dir.path());
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    open_meeting_mail(&mut app);
+    let choose = "role:button[From: Choose a sender]";
+    app.wait_for(choose).unwrap();
+    assert!(!has(&app, "role:button[Ask about attendance]"));
+    assert!(!app.screen().enabled("role:button[Open draft]").unwrap());
+    app.press(choose).unwrap();
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    app.wait_for("role:button[From: ada@example.org]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    app.wait_for("label:Subject").unwrap();
+    assert!(!has(&app, "role:button[Edit meeting]"));
+    drop(app);
+    assert_eq!(stored(dir.path()), [original]);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn attendance_check_ins_recheck_the_submitted_version_when_opening_the_draft() {
+    let dir = tempdir().unwrap();
+    let original = check_in_meeting(dir.path());
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    start_check_in(&mut app);
+    app.press("role:button[lee@example.org, No reply recorded]")
+        .unwrap();
+    app.wait_for("To · lee@example.org").unwrap();
+    let mut db = database(dir.path());
+    let account = db.accounts().unwrap().first().unwrap().id;
+    let mut changed = db.invitation(account, &original.uid, "").unwrap().unwrap();
+    changed.sequence += 1;
+    assert!(db.put_invitation(&changed).unwrap());
+    drop(db);
+    app.press("role:button[Draft email]").unwrap();
+    app.wait_for(
+        "The meeting or sending account changed. Reopen the meeting to check the latest details.",
+    )
+    .unwrap();
+    assert!(!has(&app, "label:Subject"));
+    drop(app);
+    assert_eq!(stored(dir.path()), [original]);
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }
 
 #[test]

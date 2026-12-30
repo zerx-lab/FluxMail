@@ -115,6 +115,7 @@ fn time_suggestions_require_an_active_invited_identity_and_an_external_organizer
         let review = Review {
             time: String::new(),
             invitation_account: target,
+            confirmed_organizer: None,
             roster: people::roster(event, &own),
             senders: vec![ComposeSender {
                 account,
@@ -173,6 +174,8 @@ fn attendance_check_ins_only_offer_unanswered_rsvps_for_the_organizers_account()
         ..person(address)
     };
     let mut event = meeting();
+    event.instance = event.start;
+    event.recurring = false;
     event.attendees = vec![
         awaiting("ada@example.org"),
         awaiting("chair@example.org"),
@@ -206,10 +209,11 @@ fn attendance_check_ins_only_offer_unanswered_rsvps_for_the_organizers_account()
         },
         awaiting("malformed"),
     ];
-    let offer = |event: &CalendarOccurrence, target: Option<AccountId>, now: i64| {
-        let review = Review {
+    let make_review =
+        |event: &CalendarOccurrence, target: Option<AccountId>, confirmed_organizer| Review {
             time: String::new(),
             invitation_account: target,
+            confirmed_organizer,
             roster: people::roster(event, &own),
             senders: vec![ComposeSender {
                 account,
@@ -219,8 +223,20 @@ fn attendance_check_ins_only_offer_unanswered_rsvps_for_the_organizers_account()
             labels: Vec::new(),
             suggested: None,
         };
-        checkin::CheckIn::offer(&review, event, now)
+    let offer = |event: &CalendarOccurrence, target: Option<AccountId>, now: i64| {
+        checkin::CheckIn::offer(
+            &make_review(event, target, Some(IdentityId::new(2))),
+            event,
+            now,
+        )
     };
+    for proof in [None, Some(IdentityId::new(9))] {
+        assert!(
+            checkin::CheckIn::offer(&make_review(&event, Some(account), proof), &event, 49)
+                .is_none()
+        );
+    }
+    assert!(offer(&meeting(), Some(account), 49).is_none());
     let guests = offer(&event, Some(account), 49).unwrap().guests;
     let addresses: Vec<_> = guests.iter().map(|guest| guest.address.as_str()).collect();
     assert_eq!(addresses, ["guest@example.org", "optional@example.org"]);

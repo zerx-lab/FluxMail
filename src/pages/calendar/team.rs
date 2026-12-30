@@ -224,6 +224,7 @@ fn meeting_time(when: When) -> Option<String> {
 struct Review {
     time: String,
     invitation_account: Option<fluxmail_proto::AccountId>,
+    confirmed_organizer: Option<fluxmail_proto::IdentityId>,
     senders: Vec<ComposeSender>,
     labels: Vec<String>,
     suggested: Option<usize>,
@@ -274,7 +275,30 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
         )
         .collect();
     let roster = people::roster(event, &own);
-    let suggested = people::suggested_sender(&senders, calendar.account, &roster.people);
+    let invitation_account = calendar
+        .account
+        .filter(|_| calendar.kind == CalendarKind::Invitations);
+    // An incoming REQUEST can name any of our aliases as ORGANIZER.
+    // That alone must not select a sender or unlock an organizer action.
+    let claiming = invitation_account.filter(|_| {
+        event
+            .organizer
+            .as_ref()
+            .and_then(|who| mailbox_key(&who.address))
+            .is_some_and(|key| own.contains(&key))
+    });
+    let confirmed_organizer = match claiming {
+        Some(account) => store.calendar_organizer(account, event).await,
+        None => None,
+    };
+    let suggested = match claiming {
+        Some(account) => confirmed_organizer.and_then(|identity| {
+            senders
+                .iter()
+                .position(|from| from.account == account && from.identity == identity)
+        }),
+        None => people::suggested_sender(&senders, calendar.account, &roster.people),
+    };
     let labels = sender_labels(&senders, &accounts);
     let zone = ui::local_zone().iana_name().map(str::to_owned);
     let current = store
@@ -285,9 +309,8 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
     }
     Ok(Review {
         time: meeting_time(When::of(event)).ok_or(CHANGED)?,
-        invitation_account: calendar
-            .account
-            .filter(|_| calendar.kind == CalendarKind::Invitations),
+        invitation_account,
+        confirmed_organizer,
         roster,
         suggested,
         labels,

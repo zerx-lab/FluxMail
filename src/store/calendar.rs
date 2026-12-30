@@ -331,6 +331,26 @@ impl Store {
         }
     }
 
+    /// Ordinary email remains available when a backend has no proof.
+    /// An unsupported query or failed lookup never grants organizer actions.
+    pub(crate) async fn calendar_organizer(
+        self,
+        account: AccountId,
+        event: &CalendarOccurrence,
+    ) -> Option<fluxmail_proto::IdentityId> {
+        match self
+            .request(Query::CalendarOrganizer {
+                account,
+                event: event.event,
+                instance: event.instance,
+            })
+            .await
+        {
+            Ok(Response::CalendarOrganizer(identity)) => identity,
+            _ => None,
+        }
+    }
+
     pub(crate) async fn save_calendar_event(
         self,
         draft: CalendarEventDraft,

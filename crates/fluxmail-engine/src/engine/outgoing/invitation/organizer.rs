@@ -178,19 +178,6 @@ impl<'a> Meeting<'a> {
     }
 }
 
-impl InvitationProof {
-    /// Fingerprint of a stored version for comparison with the proof of
-    /// submission. Computing one does not establish that a send occurred.
-    #[must_use]
-    pub fn for_event(
-        identity: IdentityId,
-        record: &InvitationRecord,
-        event: &CalendarEvent,
-    ) -> Option<Self> {
-        Meeting::held(record, event)?.fingerprint(identity, Some(event.id))
-    }
-}
-
 pub(in crate::engine::outgoing) fn queued(
     account: AccountId,
     identity: IdentityId,
