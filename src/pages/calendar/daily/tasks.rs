@@ -1,0 +1,313 @@
+//! A calendar day filters the effective deadline, never the mail's date.
+//! Keep only what the plan shows. Notes, receipts and message contents do
+//! not join the calendar, its exports or any invitation.
+
+use std::rc::Rc;
+
+use fluxmail_proto::{
+    AccountId, MessageId, OrganizerCursor, OrganizerItem, OrganizerQuery, OrganizerView,
+    TaskFilter, TaskStatus,
+};
+use jiff::{civil::Date, tz::TimeZone};
+use nsh_core::prelude::*;
+
+use super::{Planner, Row};
+use crate::{
+    pages::records,
+    store::{Message, Store, task_views::MailboxKey},
+    ui,
+};
+
+const PAGE: u32 = 25;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Group {
+    Day,
+    Late,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Bounds {
+    first: i64,
+    last: i64,
+}
+
+impl Bounds {
+    pub(super) fn of(date: Date, zone: &TimeZone) -> Option<Self> {
+        let midnight = |day: Date| {
+            day.at(0, 0, 0, 0)
+                .to_zoned_datetime(zone.clone())
+                .ok()
+                .map(|at| at.timestamp().as_second())
+        };
+        let first = midnight(date)?;
+        let last = midnight(date.tomorrow().ok()?)?.checked_sub(1)?;
+        (first <= last).then_some(Self { first, last })
+    }
+
+    pub(super) fn filter(self, group: Group, now: i64) -> Option<TaskFilter> {
+        let today = (self.first..=self.last).contains(&now);
+        match group {
+            Group::Late => today.then_some(TaskFilter::DueBy(now)),
+            Group::Day => Some(TaskFilter::DueWithin {
+                after: if today {
+                    now
+                } else {
+                    self.first.checked_sub(1)?
+                },
+                through: self.last,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Mailbox {
+    pub(super) account: AccountId,
+    pub(super) key: MailboxKey,
+    pub(super) label: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Task {
+    pub(super) mailbox: Rc<Mailbox>,
+    pub(super) message: MessageId,
+    pub(super) subject: String,
+    pub(super) due: i64,
+    pub(super) status: TaskStatus,
+}
+
+/// Changes to any included delegation must hide the old page immediately,
+/// even for "All accounts" and even when the numeric account ID is reused.
+#[derive(Clone, PartialEq)]
+struct Scope {
+    mailboxes: Rc<Vec<Rc<Mailbox>>>,
+    account: Option<AccountId>,
+    bounds: Bounds,
+    revision: u64,
+}
+
+impl Scope {
+    fn task(&self, item: OrganizerItem) -> Option<Rc<Task>> {
+        let (status, due) = records::team::effective(&item);
+        let mailbox = self
+            .mailboxes
+            .iter()
+            .find(|m| m.account == item.message.account)?;
+        Some(Rc::new(Task {
+            mailbox: Rc::clone(mailbox),
+            message: item.message.id,
+            subject: item.message.subject,
+            due: due?,
+            status,
+        }))
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Request {
+    scope: Rc<Scope>,
+    filter: TaskFilter,
+    cursors: Vec<OrganizerCursor>,
+}
+
+#[derive(Clone, PartialEq)]
+struct Page {
+    request: Request,
+    total: u32,
+    tasks: Vec<Rc<Task>>,
+    next: Option<OrganizerCursor>,
+}
+
+impl Request {
+    async fn read(self, store: Store) -> Result<Rc<Page>, Message> {
+        let page = store
+            .organizer_page(OrganizerQuery {
+                account: self.scope.account,
+                view: OrganizerView::Tasks(self.filter),
+                text: String::new(),
+                dated: None,
+                after: self.cursors.last().copied(),
+                limit: PAGE,
+            })
+            .await?;
+        let tasks = page
+            .items
+            .into_iter()
+            .map(|row| self.scope.task(row).ok_or(Message::MailOperation))
+            .collect::<Result<_, _>>()?;
+        Ok(Rc::new(Page {
+            request: self,
+            total: page.rows,
+            tasks,
+            next: page.next,
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Pager {
+    active: Signal<Option<Request>>,
+    refresh: Signal<u64>,
+}
+
+impl Pager {
+    fn new() -> Self {
+        Self {
+            active: signal(None),
+            refresh: signal(0),
+        }
+    }
+
+    pub(super) fn retry(self) {
+        self.refresh.update(|n| *n = n.wrapping_add(1));
+    }
+
+    fn rows(
+        self,
+        store: Store,
+        scope: Memo<Result<Rc<Scope>, &'static str>>,
+        now: Signal<Option<i64>>,
+        group: Group,
+    ) -> Memo<Vec<Row>> {
+        let request = computed(move || {
+            let scope = scope.get().ok()?;
+            let filter = scope.bounds.filter(group, now.get()?)?;
+            let cursors = self.active.with(|active| {
+                active
+                    .as_ref()
+                    .filter(|previous| previous.scope == scope)
+                    .map(|previous| previous.cursors.clone())
+                    .unwrap_or_default()
+            });
+            Some(Request {
+                scope,
+                filter,
+                cursors,
+            })
+        });
+        let pages = resource(
+            move || Some((request.get()?, self.refresh.get())),
+            move |(request, _), _| async move { request.read(store).await },
+        );
+        computed(move || {
+            let Some(expected) = request.get() else {
+                return Vec::new();
+            };
+            let bounds = expected.scope.bounds;
+            let today = now
+                .get()
+                .is_some_and(|at| (bounds.first..=bounds.last).contains(&at));
+            let mut rows = vec![Row::Tasks(group, today, None)];
+            if pages.error().is_some() {
+                rows.push(Row::Retry(group));
+            } else if let Some(page) = pages.get().filter(|page| page.request == expected) {
+                rows = vec![Row::Tasks(group, today, Some(page.total))];
+                if page.total == 0 {
+                    rows.push(Row::Note(match group {
+                        Group::Day => "calendar.team.daily.none",
+                        Group::Late => "calendar.team.daily.no_late",
+                    }));
+                }
+                rows.extend(
+                    page.tasks
+                        .iter()
+                        .cloned()
+                        .map(|task| Row::Task(group, task)),
+                );
+                if !expected.cursors.is_empty() || page.next.is_some() {
+                    rows.push(Row::Turn(group, Turn(page)));
+                }
+            } else {
+                rows.push(Row::Loading(group));
+            }
+            rows
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct Turn(Rc<Page>);
+
+impl Turn {
+    pub(super) fn index(&self) -> usize {
+        self.0.request.cursors.len() + 1
+    }
+
+    pub(super) fn can_advance(&self) -> bool {
+        self.0.next.is_some()
+    }
+
+    pub(super) fn turn(&self, pager: Pager, forward: bool) {
+        let mut request = self.0.request.clone();
+        if forward {
+            if let Some(next) = self.0.next {
+                request.cursors.push(next);
+            }
+        } else {
+            request
+                .cursors
+                .truncate(request.cursors.len().saturating_sub(1));
+        }
+        pager.active.set(Some(request));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Tasks {
+    pub(super) rows: Memo<Vec<Row>>,
+    day: Pager,
+    late: Pager,
+}
+
+impl Tasks {
+    pub(super) fn pager(self, group: Group) -> Pager {
+        match group {
+            Group::Day => self.day,
+            Group::Late => self.late,
+        }
+    }
+
+    pub(super) fn new(planner: Planner, mailboxes: Memo<Rc<Vec<Rc<Mailbox>>>>) -> Self {
+        let store = planner.store;
+        let scope = computed(move || {
+            let all = mailboxes.get();
+            let (mailboxes, account) = if let Some(key) = planner.daily.selected.get() {
+                let one = all
+                    .iter()
+                    .find(|m| m.key == key)
+                    .ok_or("calendar.team.daily.changed")?;
+                (Rc::new(vec![Rc::clone(one)]), Some(one.account))
+            } else {
+                (all, None)
+            };
+            if mailboxes.is_empty() {
+                return Err("calendar.team.daily.no_accounts");
+            }
+            Ok(Rc::new(Scope {
+                mailboxes,
+                account,
+                bounds: Bounds::of(planner.anchor.get(), &ui::local_zone())
+                    .ok_or("calendar.team.daily.no_date")?,
+                revision: store.mail_revision(),
+            }))
+        });
+        let now = planner.daily.now;
+        let day = Pager::new();
+        let late = Pager::new();
+        let due = day.rows(store, scope, now, Group::Day);
+        let overdue = late.rows(store, scope, now, Group::Late);
+        let rows = computed(move || {
+            if let Err(reason) = scope.get() {
+                return vec![Row::Note(reason)];
+            }
+            if now.get().is_none() {
+                return vec![Row::Note("calendar.team.daily.no_date")];
+            }
+            let mut rows = due.get();
+            rows.extend(overdue.get());
+            rows
+        });
+        Self { rows, day, late }
+    }
+}

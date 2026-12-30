@@ -57,6 +57,7 @@ pub(super) fn sidebar(planner: Planner) -> impl IntoElement {
             .pb_3()
             .gap_0p5()
             .child(super::team::offer_button(planner))
+            .child(super::daily::button(planner))
             .child(ui::sidebar_heading(
                 tr("calendar.mine"),
                 Some(add.into_element()),

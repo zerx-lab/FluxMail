@@ -4,6 +4,7 @@
 
 mod agenda;
 mod cursor;
+mod daily;
 mod drags;
 mod editor;
 mod events;
@@ -93,6 +94,7 @@ pub(crate) struct Planner {
     period: Memo<Period>,
     /// The phone opens on the agenda, independently of the wide layout.
     phone_period: Signal<Period>,
+    daily: daily::State,
     browsing: Signal<bool>,
     anchor: Signal<Date>,
     today: Signal<Date>,
@@ -144,17 +146,21 @@ pub(crate) fn provide_planner() -> Planner {
         let today = signal(model::today());
         let minute = signal(0);
         let phone_period = signal(Period::Agenda);
+        let daily = daily::State::new();
         let planner = Planner {
             store: use_store(),
             preferences,
             period: computed(move || {
-                if ui::is_cramped() {
+                if daily.open.get() {
+                    Period::Day
+                } else if ui::is_cramped() {
                     phone_period.get()
                 } else {
                     preferences.calendar().period
                 }
             }),
             phone_period,
+            daily,
             browsing: signal(false),
             anchor: signal(today.get_untracked()),
             today,
@@ -257,6 +263,10 @@ impl Planner {
 
     fn set_period(self, period: Period) {
         let period = mobile::period(period);
+        if self.daily.open.get_untracked() {
+            self.put_away_with_days();
+            self.daily.close();
+        }
         if self.period.get_untracked() == period {
             self.put_away();
         } else {
@@ -333,12 +343,19 @@ impl Planner {
     /// Follows the clock.
     fn tick(self) {
         let today = model::today();
-        if self.today.get_untracked() != today {
+        let previous = self.today.get_untracked();
+        if previous != today {
+            if self.daily.open.get_untracked() && self.anchor.get_untracked() == previous {
+                self.anchor.set(today);
+            }
             self.today.set(today);
         }
         let minute = ui::minute_of_day().unwrap_or_default();
         if self.minute.get_untracked() != minute {
             self.minute.set(minute);
+        }
+        if self.daily.open.get_untracked() {
+            self.daily.tick();
         }
     }
 
@@ -698,6 +715,12 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     let ready = move || matches!(store.load(), Load::Ready);
     planner.tick();
     set_interval(Duration::from_secs(30), move || planner.tick());
+    effect(move || {
+        if planner.daily.open.get() {
+            let _awake = (lifecycle(), wake_count(), ui::local_zone());
+            untracked(|| planner.tick());
+        }
+    });
     // A card belongs to what is on screen, which goes with the tab.
     cleanup(move || {
         peek::leave(planner);
@@ -789,8 +812,10 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
         ))
         .child(dynamic(move || {
             let period = planner.period.get();
+            let plan = planner.daily.open.get();
             untracked(move || {
                 ui::cross_fade(match period {
+                    Period::Day if plan => daily::plan(planner, schedule).into_element(),
                     Period::Day | Period::Week => {
                         hours::hours(planner, schedule, period).into_element()
                     }
@@ -1060,6 +1085,7 @@ fn bind_keys(planner: Planner) {
             return;
         }
         on_key_with("t", once, move |_| planner.show_today());
+        on_key_with("p", once, move |_| daily::toggle(planner));
         on_key_with("n", once, move |_| planner.create());
         on_key_with("mod+f", once, move |_| planner.find());
         for (period, _, key) in PERIODS {

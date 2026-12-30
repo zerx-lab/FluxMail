@@ -5431,6 +5431,223 @@ fn follow_up_never_invents_mail_for_an_unlinked_local_meeting() {
     assert!(!has(&app, FOLLOW_UP));
 }
 
+fn daily_mail(
+    db: &mut SqliteStorage,
+    address: &str,
+    tasks: &[(&str, i64, fluxmail_proto::TaskStatus)],
+) -> Vec<fluxmail_proto::MessageId> {
+    use fluxmail_engine::{MailboxRecord, NewMessage};
+    use fluxmail_proto::{Correspondent, MailTask, MailboxRole, MessageRecord};
+    let (account, _) = db
+        .insert_account_with_identity(&NewAccount {
+            display_name: address.into(),
+            address: EmailAddress::parse(address).unwrap(),
+        })
+        .unwrap();
+    let inbox = db
+        .insert_mailbox(
+            account.id,
+            &MailboxRecord {
+                remote: "INBOX".to_owned(),
+                path: vec!["INBOX".to_owned()],
+                role: MailboxRole::Inbox,
+                subscribed: true,
+                selectable: true,
+                parent_remote: None,
+            },
+        )
+        .unwrap()
+        .mailbox;
+    let arrivals = tasks
+        .iter()
+        .enumerate()
+        .map(|(index, (subject, _, _))| {
+            let uid = u32::try_from(index + 1).unwrap();
+            let raw = format!("From: team@example.org\r\nTo: {address}\r\nSubject: {subject}\r\nMessage-ID: <{uid}.{address}>\r\n\r\nOriginal message for {subject}\r\n");
+            NewMessage {
+                uid,
+                subject: (*subject).to_owned(),
+                date: NEW_YEAR - 30 * DAY - i64::from(uid),
+                from: Some(Correspondent { name: None, address: "team@example.org".into() }),
+                raw: Some(raw.into_bytes()),
+                ..NewMessage::default()
+            }
+        })
+        .collect();
+    let inserted = db.insert_messages(inbox.id, arrivals).unwrap().added;
+    assert_eq!(inserted.len(), tasks.len());
+    for (row, &(_, due, status)) in inserted.iter().zip(tasks) {
+        assert!(
+            db.set_message_record(
+                row.id,
+                &MessageRecord {
+                    task: Some(MailTask {
+                        status,
+                        due: Some(due),
+                        project: "Privately held".to_owned(),
+                        note: "Internal budget".to_owned(),
+                        ..MailTask::default()
+                    }),
+                    ..MessageRecord::default()
+                }
+            )
+            .unwrap()
+        );
+    }
+    inserted.into_iter().map(|item| item.id).collect()
+}
+
+#[test]
+fn day_plan_shows_only_visible_meetings_and_edits_the_original_scoped_follow_up() {
+    use fluxmail_proto::TaskStatus::{Done, Open, Waiting};
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    let review = db
+        .insert_calendar_event(&hour_long(calendar, "Review", 9))
+        .unwrap();
+    let hidden = db
+        .insert_calendar("Hidden", KeywordHue::Blue, CalendarKind::Local, None, false)
+        .unwrap();
+    db.insert_calendar_event(&hour_long(hidden.id, "Hidden meeting", 10))
+        .unwrap();
+    let ids = daily_mail(
+        &mut db,
+        "ada@example.org",
+        &[
+            ("Brief for Lee", NEW_YEAR + 12 * HOUR, Open),
+            ("Old request", NEW_YEAR - HOUR, Waiting),
+            ("Already done", NEW_YEAR + HOUR, Done),
+            ("Tomorrow at midnight", NEW_YEAR + DAY, Open),
+        ],
+    );
+    daily_mail(
+        &mut db,
+        "sam@example.org",
+        &[("Travel funding", NEW_YEAR + 14 * HOUR, Open)],
+    );
+    drop(db);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:button[Day plan]").unwrap();
+    app.press_key("p").unwrap();
+    app.wait_for("Visible calendars · 1").unwrap();
+    app.wait_for(REVIEW).unwrap();
+    app.wait_for("Mail due later today · 2").unwrap();
+    app.wait_for("Overdue mail tasks · 1").unwrap();
+    app.wait_for("text:Old request").unwrap();
+    app.wait_for("text:Travel funding").unwrap();
+    for text in [
+        "Hidden meeting",
+        "Already done",
+        "Tomorrow at midnight",
+        "Internal budget",
+        "Privately held",
+    ] {
+        assert!(!has(&app, &format!("text:{text}")), "{text}");
+    }
+    app.press("role:button[Mail tasks · All local mail accounts]")
+        .unwrap();
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    let one = "role:button[Mail tasks · ada@example.org]";
+    app.wait_for(one).unwrap();
+    app.wait_for("Mail due later today · 1").unwrap();
+    assert!(!has(&app, "text:Travel funding"));
+    assert!(has(&app, REVIEW));
+    let edit = "role:button[/^Edit follow-up for Brief for Lee .*12:00 PM/]";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(SAVE_FOLLOW_UP).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Note").unwrap(),
+        Some("Internal budget")
+    );
+    let due = "label:Due date (YYYY-MM-DD)";
+    app.clear(due).unwrap();
+    app.type_text(due, "2030-01-02").unwrap();
+    app.press(SAVE_FOLLOW_UP).unwrap();
+    app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
+    app.wait_for("Mail due later today · 0").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("Mail due this day · 2").unwrap();
+    app.wait_for("text:Tomorrow at midnight").unwrap();
+    assert!(has(&app, one));
+    assert!(!has(&app, "text:Old request"));
+    assert!(!has(&app, "Overdue mail tasks · 1"));
+    app.press("role:button[Open original message Brief for Lee]")
+        .unwrap();
+    app.wait_for("text:/Original message for Brief for Lee/")
+        .unwrap();
+    drop(app);
+    let db = database(dir.path());
+    let changed = db
+        .message_record(*ids.first().unwrap())
+        .unwrap()
+        .unwrap()
+        .task
+        .unwrap();
+    assert_eq!(changed.due, Some(NEW_YEAR + 2 * DAY - 1));
+    assert_eq!(changed.note, "Internal budget");
+    assert_eq!(changed.project, "Privately held");
+    assert_eq!(db.calendar_event(review.id).unwrap(), Some(review));
+    assert!(db.outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn phone_day_plan_remains_usable_when_calendars_are_hidden_and_closes_to_the_agenda() {
+    use fluxmail_proto::TaskStatus::Open;
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let hidden = db
+        .insert_calendar(
+            "Personal",
+            KeywordHue::Blue,
+            CalendarKind::Local,
+            None,
+            false,
+        )
+        .unwrap();
+    let event = db
+        .insert_calendar_event(&hour_long(hidden.id, "Private review", 9))
+        .unwrap();
+    daily_mail(
+        &mut db,
+        "ada@example.org",
+        &[("Review quote", NEW_YEAR + 12 * HOUR, Open)],
+    );
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    // At startup the engine also adds this account's invitation calendar.
+    // Hide that one too and keep the same account's mail tasks in scope.
+    press_option(&mut app, "role:switch[ada@example.org]");
+    press_option(&mut app, "role:button[Day plan]");
+    app.wait_for("text:/^All calendars are hidden/").unwrap();
+    let edit = "role:button[/^Edit follow-up for Review quote /]";
+    app.wait_for(edit).unwrap();
+    let layout = app.screen().layout(edit).unwrap().unwrap();
+    assert!(
+        !layout.hidden && !layout.clipped && layout.bounds.right() <= px(360.0),
+        "{layout:?}"
+    );
+    assert!(!has(&app, "text:Private review"));
+    app.press(edit).unwrap();
+    app.wait_for(SAVE_FOLLOW_UP).unwrap();
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
+    app.press("role:button[Close day plan]").unwrap();
+    app.wait_for("Nothing planned").unwrap();
+    assert!(!has(&app, edit));
+    drop(app);
+    assert_eq!(stored(dir.path()), [event]);
+}
+
 fn offer_calendar(dir: &Path, alias: bool) -> CalendarId {
     use fluxmail_proto::{GmailSettings, ServerSettings};
 
@@ -5689,4 +5906,128 @@ fn time_options_display_and_write_both_offsets_across_both_clock_changes() {
         let text = save_times(app, dir.path(), false, "ada@example.org");
         assert!(text.contains(&first), "{text}");
     }
+}
+
+#[test]
+fn day_plan_follows_the_second_local_hour_and_midnight_but_keeps_a_chosen_date() {
+    use fluxmail_proto::TaskStatus::Open;
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    // November 3 in New York has two 01:30s. It lasts 25 hours.
+    let midnight = NEW_YEAR + 306 * DAY + 4 * HOUR;
+    let tomorrow = midnight + 25 * HOUR;
+    daily_mail(
+        &mut db,
+        "ada@example.org",
+        &[
+            ("First shipment", midnight + 105 * 60, Open),
+            ("Second shipment", midnight + 165 * 60, Open),
+            ("Next delivery", tomorrow + 60 * 60, Open),
+        ],
+    );
+    let start = EventTime {
+        seconds: tomorrow - HOUR,
+        ..at(0)
+    };
+    db.insert_calendar_event(&CalendarEvent {
+        end: EventTime {
+            seconds: tomorrow + HOUR,
+            ..start.clone()
+        },
+        start,
+        ..hour_long(calendar, "Night shift", 0)
+    })
+    .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "America/New_York");
+    cfg.clock =
+        Clock::manual(UNIX_EPOCH + Duration::from_secs((midnight + 90 * 60).unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Day plan]");
+    app.wait_for("role:header[Sunday, Nov 3, 2030]").unwrap();
+    app.wait_for("Mail due later today · 2").unwrap();
+    app.wait_for("Overdue mail tasks · 0").unwrap();
+    let shift = "role:button[/, Night shift, /]";
+    app.wait_for(shift).unwrap();
+    app.wait_for("text:/1:45 AM .*UTC-04:00/").unwrap();
+    app.wait_for("text:/1:45 AM .*UTC-05:00/").unwrap();
+    assert!(!has(&app, "text:Next delivery"));
+    app.fast_forward(Duration::from_secs(3600)).unwrap();
+    app.wait_for("Mail due later today · 1").unwrap();
+    app.wait_for("Overdue mail tasks · 1").unwrap();
+    app.fast_forward(Duration::from_secs(22 * 3600 + 30 * 60 + 5))
+        .unwrap();
+    app.wait_for("role:header[Monday, Nov 4, 2030]").unwrap();
+    app.wait_for("text:Next delivery").unwrap();
+    app.wait_for("Overdue mail tasks · 2").unwrap();
+    app.wait_for(shift).unwrap();
+    app.wait_for("text:Until 1:00 AM").unwrap();
+    app.wait_for("role:button[/, Night shift, .*continues on Monday, Nov 4, 2030 until 1:00 AM/]")
+        .unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("Mail due this day · 2").unwrap();
+    app.fast_forward(Duration::from_secs(86400)).unwrap();
+    app.wait_for("role:header[Sunday, Nov 3, 2030]").unwrap();
+    assert!(has(&app, "text:First shipment"));
+    assert!(!has(&app, "text:Next delivery"));
+}
+
+#[test]
+fn phone_day_plan_pages_real_tasks_and_never_reuses_a_cursor_in_another_mailbox() {
+    use fluxmail_proto::TaskStatus::Open;
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    personal(&mut db);
+    let titles: Vec<_> = (1..=26).map(|n| format!("Shipment {n:02}")).collect();
+    let tasks: Vec<_> = titles
+        .iter()
+        .zip(1_i64..)
+        .map(|(title, n)| (title.as_str(), NEW_YEAR + 60 * n, Open))
+        .collect();
+    daily_mail(&mut db, "ada@example.org", &tasks);
+    daily_mail(
+        &mut db,
+        "sam@example.org",
+        &[("Separate account", NEW_YEAR + 2 * HOUR, Open)],
+    );
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    press_option(&mut app, "role:button[Day plan]");
+    app.wait_for("Mail due later today · 27").unwrap();
+    app.wait_for("text:Shipment 01").unwrap();
+    app.scroll("text:Shipment 01", px(10_000.0)).unwrap();
+    app.wait_for("text:Shipment 25").unwrap();
+    assert!(!has(&app, "text:Shipment 26"));
+    press_option(&mut app, "role:button[Next page]");
+    app.wait_for("text:Shipment 26").unwrap();
+    app.wait_for("text:Separate account").unwrap();
+    assert!(!has(&app, "text:Shipment 25"));
+    press_option(
+        &mut app,
+        "role:button[Mail tasks · All local mail accounts]",
+    );
+    app.press("role:menuitemradio[ada@example.org]").unwrap();
+    app.wait_for("Mail due later today · 26").unwrap();
+    app.wait_for("text:Shipment 01").unwrap();
+    app.scroll("text:Shipment 01", px(10_000.0)).unwrap();
+    press_option(&mut app, "role:button[Next page]");
+    app.wait_for("text:Shipment 26").unwrap();
+    assert!(!has(&app, "text:Separate account"));
+    press_option(&mut app, "role:button[Previous page]");
+    app.wait_for("text:Shipment 01").unwrap();
+    press_option(&mut app, "role:button[Close day plan]");
+    press_option(&mut app, "role:button[Date and calendars]");
+    press_option(&mut app, "role:button[Day plan]");
+    app.wait_for("Mail due later today · 27").unwrap();
+    app.wait_for("role:button[Mail tasks · All local mail accounts]")
+        .unwrap();
 }

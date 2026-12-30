@@ -104,22 +104,12 @@ fn day(planner: Planner, shown: Memo<Option<Day>>, date: Date) -> impl IntoEleme
             move |entry, _| {
                 let entry = move || entry.get();
                 let key: Key = untracked(entry).key();
-                let anchor = element_ref();
-                cleanup(move || planner.peeks.forget(anchor));
-                let look = events::look(planner, entry);
-                let text = events::text(planner, entry, Some(date));
                 view()
                     .child(when(
                         move || present.get() == Some(Some(key)),
                         move || ui::agenda_now(now),
                     ))
-                    .child(events::with_menu(
-                        planner,
-                        entry,
-                        ui::agenda_event(text, move || look.get())
-                            .element_ref(&anchor)
-                            .on_press(events::opens(planner, entry, anchor, || CardPlace::Below)),
-                    ))
+                    .child(line(planner, entry, date))
             },
         ))
         .child(when(
@@ -139,5 +129,40 @@ fn day(planner: Planner, shown: Memo<Option<Day>>, date: Date) -> impl IntoEleme
         move || model::day_title(date),
         move || planner.show(Period::Day, date),
         events,
+    )
+}
+
+pub(super) fn line(
+    planner: Planner,
+    entry: impl Fn() -> Rc<Entry> + Copy + 'static,
+    date: Date,
+) -> impl IntoElement {
+    let anchor = element_ref();
+    cleanup(move || planner.peeks.forget(anchor));
+    let look = events::look(planner, entry);
+    let text = events::text(planner, entry, Some(date));
+    let text = if date > untracked(entry).last_line() {
+        computed(move || {
+            let mut label = text.get();
+            let time = ui::day_time(entry().event.end);
+            label.hours = nsh_core::t!("calendar.team.daily.until", time = &time).into();
+            label.name = nsh_core::t!(
+                "calendar.team.daily.continues",
+                meeting = label.name,
+                date = model::day_title(date),
+                time = time
+            )
+            .into();
+            label
+        })
+    } else {
+        text
+    };
+    events::with_menu(
+        planner,
+        entry,
+        ui::agenda_event(text, move || look.get())
+            .element_ref(&anchor)
+            .on_press(events::opens(planner, entry, anchor, || CardPlace::Below)),
     )
 }
