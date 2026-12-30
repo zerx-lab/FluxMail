@@ -5,12 +5,15 @@ mod editor;
 
 pub(super) use editor::{button, dialog};
 
-use super::{Center, Section, model, scope};
+use super::{Center, Kind, Section, model, scope};
 use crate::{
     store::Message,
     ui::{self, ButtonSize, Variant},
 };
-use fluxmail_proto::{AccountId, MailTask, MessageId, MessageRecord, OrganizerItem, TaskStatus};
+use fluxmail_proto::{
+    AccountId, MailTask, MessageId, MessageRecord, OrganizerItem, TaskStatus, TaskStepChange,
+    TaskStepSelection,
+};
 use jiff::{Span, Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
 use std::rc::Rc;
@@ -241,6 +244,67 @@ pub(super) fn label_edits(rows: &[OrganizerItem], values: &super::team::Values) 
             (task != before).then(|| Edit::new(row, task))
         })
         .collect()
+}
+
+/// Build the undo snapshots with the same position checks and operation
+/// as the engine. Unchanged records are checked but do not need undo.
+pub(super) fn step_edits(
+    selections: &[TaskStepSelection],
+    change: &TaskStepChange,
+) -> Option<Vec<Edit>> {
+    let mut edits = Vec::new();
+    for selection in selections {
+        let task = selection.edited_task(change)?;
+        if selection.expected.record.task.as_ref() != Some(&task) {
+            edits.push(Edit::new(&selection.expected, task));
+        }
+    }
+    Some(edits)
+}
+
+pub(super) async fn save_steps(
+    state: Center,
+    account: AccountId,
+    selections: Vec<TaskStepSelection>,
+    change: TaskStepChange,
+    edits: Vec<Edit>,
+) -> Result<bool, Message> {
+    let rows = selections
+        .iter()
+        .map(|selection| selection.expected.clone())
+        .collect::<Vec<_>>();
+    if !state.current(Kind::Task, &rows).await? {
+        return Ok(false);
+    }
+    let count = edits.len();
+    match state
+        .store
+        .change_task_steps(account, selections, change)
+        .await
+    {
+        Err(Message::Conflict | Message::NotFound) => {
+            if state.owner.is_live() {
+                state.refresh();
+            }
+            return Err(Message::Label("organizer.changed_selection"));
+        }
+        result => result?,
+    }
+    if state.owner.is_live() && state.guard.valid(state.store) {
+        batch(|| {
+            state
+                .guard
+                .undo
+                .set(scope::Targets::capture(state.store, [account]));
+            state.task_undo.set(Rc::new(edits));
+            state.summary.set(if count == 1 {
+                nsh_core::t!("organizer.updated_one")
+            } else {
+                nsh_core::t!("organizer.updated", count = count)
+            });
+        });
+    }
+    Ok(true)
 }
 
 pub(super) async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Message> {

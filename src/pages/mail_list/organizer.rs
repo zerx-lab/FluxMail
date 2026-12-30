@@ -12,6 +12,7 @@ mod schedule;
 mod scope;
 mod steps;
 mod team;
+mod triage;
 mod views;
 
 use super::MailList;
@@ -78,6 +79,7 @@ struct Center {
     progress_open: Signal<bool>,
     view_source: Signal<Option<crate::store::task_views::MailboxKey>>,
     handoff: Signal<Option<handoff::Selection>>,
+    triage: Signal<Option<Rc<triage::Review>>>,
     customizing: Signal<bool>,
     task_undo: Signal<Rc<Vec<schedule::Edit>>>,
     guard: scope::Guard,
@@ -127,6 +129,7 @@ impl Center {
             progress_open: signal(false),
             view_source: signal(None),
             handoff: signal(None),
+            triage: signal(None),
             customizing: signal(false),
             task_undo: signal(Rc::new(Vec::new())),
             guard: scope::Guard::new(),
@@ -378,6 +381,7 @@ fn panel(state: Center) -> impl IntoElement {
                 state.team_target.set(None);
                 state.scheduling.set(None);
                 state.handoff.set(None);
+                state.triage.set(None);
                 state.task_undo.set(Rc::new(Vec::new()));
                 state.guard.undo.set(scope::Targets::default());
                 state.clear_filter();
@@ -397,6 +401,7 @@ fn panel(state: Center) -> impl IntoElement {
             || state.scheduling.with(Option::is_some)
             || state.editing_team.with(Option::is_some)
             || state.handoff.with(Option::is_some)
+            || state.triage.with(Option::is_some)
         {
             return;
         }
@@ -680,6 +685,7 @@ fn panel(state: Center) -> impl IntoElement {
         .child(views::dialog(state))
         .child(progress::dialog(state))
         .child(handoff::dialog(state))
+        .child(triage::dialog(state))
         .child(cleanup::dialog(state))
         // A changed filter, account or page clears the rows synchronously.
         // A background refresh of the same page keeps its checkboxes and
@@ -1081,7 +1087,17 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
         },
     )
     .disabled(move || disabled() || available.get() == 0);
+    // Every row in these views has open actions. A whole-task completion
+    // would always be rejected. Offer the narrower action review instead.
+    let actions_only = move || {
+        state.section.get() == Section::Tasks
+            && matches!(
+                state.filter.get(),
+                Filter::OpenSteps | Filter::UnassignedSteps
+            )
+    };
     let action = move || match state.section.get() {
+        Section::Tasks if actions_only() => "office.triage.open",
         Section::Tasks if state.filter.get() == Filter::Done => "organizer.reopen",
         Section::Tasks if state.filter.get() == Filter::Deferred => "organizer.restore",
         Section::Tasks => "organizer.complete",
@@ -1094,7 +1110,11 @@ fn footer(state: Center, disabled: impl Fn() -> bool + Copy + 'static) -> impl I
         if disabled() || count() == 0 {
             return;
         }
-        actions::run(state);
+        if actions_only() {
+            triage::open(state);
+        } else {
+            actions::run(state);
+        }
     };
     view()
         .flex_row()

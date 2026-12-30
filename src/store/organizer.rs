@@ -6,6 +6,7 @@ use super::{Message, Store};
 use fluxmail_proto::{
     AccountId, AttachmentCache, Command, LocalMailCoverage, MailTask, MessageId, MessageRecord,
     OrganizerItem, OrganizerPage, OrganizerQuery, Query, Response, SearchScope, TaskLabelField,
+    TaskStepChange, TaskStepSelection,
 };
 
 impl Store {
@@ -97,6 +98,20 @@ impl Store {
         self.send(Command::SetSelectedTask {
             expected: Box::new(expected),
             task,
+        })
+        .await
+    }
+
+    pub(crate) async fn change_task_steps(
+        self,
+        account: AccountId,
+        selections: Vec<TaskStepSelection>,
+        change: TaskStepChange,
+    ) -> Result<(), Message> {
+        self.send(Command::ChangeTaskSteps {
+            account,
+            selections,
+            change,
         })
         .await
     }

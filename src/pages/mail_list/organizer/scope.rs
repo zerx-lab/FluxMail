@@ -78,6 +78,7 @@ pub(super) fn watch(state: Center) {
     effect(move || {
         if state.busy.get()
             || state.handoff.with(Option::is_some)
+            || state.triage.with(Option::is_some)
             || state.scheduling.with(Option::is_some)
             || state.editing_team.with(Option::is_some)
         {
@@ -103,6 +104,7 @@ pub(super) fn watch(state: Center) {
             batch(|| {
                 guard.selected.set(Targets::default());
                 state.handoff.set(None);
+                state.triage.set(None);
                 state.scheduling.set(None);
                 if lost_source {
                     state.group.set(None);
