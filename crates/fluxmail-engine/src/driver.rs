@@ -587,6 +587,8 @@ impl Job {
             self.request,
             Request::Part { .. }
                 | Request::PartRange { .. }
+                | Request::Source { .. }
+                | Request::Search { .. }
                 | Request::List { .. }
                 | Request::Heads { .. }
                 | Request::Raw { .. }

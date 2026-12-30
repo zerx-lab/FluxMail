@@ -519,14 +519,14 @@ impl Engine {
                 format,
                 path,
             } => self
-                .export_mailbox(mailbox, format, &path)
+                .export_mailbox(mailbox, format, &path, abandon)
                 .map(Response::ExportMailbox),
             Query::ExportAccount {
                 account,
                 format,
                 path,
             } => self
-                .export_account(account, format, &path)
+                .export_account(account, format, &path, abandon)
                 .map(Response::ExportAccount),
             Query::ExportArchive {
                 scope,
@@ -534,7 +534,7 @@ impl Engine {
                 source,
                 path,
             } => self
-                .export_archive(scope, format, source, &path)
+                .export_archive(scope, format, source, &path, abandon)
                 .map(Response::ExportArchive),
             Query::ExportMail(request) => self
                 .export_mail(&request, abandon)

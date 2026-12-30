@@ -277,6 +277,77 @@ fn a_stopped_export_ends_during_a_download_and_leaves_no_file() {
 }
 
 #[test]
+fn exact_archive_cancellation_unblocks_a_download_and_releases_the_shared_path() {
+    use fluxmail_proto::{ArchiveScope, ArchiveSource, Query, Response};
+    let (rig, inbox) = launch(sixty());
+    let messages = rig.messages(inbox);
+    let id = messages.first().unwrap().id;
+    let cached = messages.last().unwrap().id;
+    assert_ne!(id, cached);
+    rig.fx
+        .storage
+        .clone()
+        .set_message_body(cached, raw(10), String::new())
+        .unwrap();
+    let path = "out/inbox.mbox";
+    let request = |source, id| Query::ExportArchive {
+        scope: ArchiveScope::Messages(vec![id, id]),
+        format: ArchiveFormat::Mbox,
+        source,
+        path: path.to_owned(),
+    };
+    let (reached, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let mut first = true;
+    rig.fx.server.drop_on(move |call| {
+        if first && matches!(call, Call::FetchRaw(_)) {
+            first = false;
+            reached.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        }
+        false
+    });
+    let events = rig.engine.subscribe();
+    let (finished, result) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let answer = rig.engine.query(request(ArchiveSource::FetchMissing, id));
+            finished.send(answer).unwrap();
+        });
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = export_mail(&rig.engine, with_server(inbox, ExportFilter::default()));
+        assert!(matches!(second, Err(Error::InvalidTransfer(_))));
+        rig.engine
+            .execute(Command::StopExport {
+                path: path.to_owned(),
+            })
+            .unwrap();
+        // The query must finish without waiting for the blocked server.
+        let stopped = result.recv_timeout(Duration::from_secs(3));
+        release.send(()).unwrap();
+        assert!(
+            matches!(stopped, Ok(Err(Error::ExportStopped))),
+            "{stopped:?}"
+        );
+    });
+    assert_eq!(rig.fx.files.paths(), ["out/.keep"]);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, Event::ExportProgress(progress)
+            if progress.path == path && (progress.done, progress.total) == (0, 1))
+    }));
+    let resumed = rig
+        .engine
+        .query(request(ArchiveSource::LocalOnly, cached))
+        .unwrap();
+    assert!(matches!(resumed, Response::ExportArchive(report)
+        if (report.messages, report.unreadable) == (1, 0)));
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        matches!(event, Event::ExportProgress(progress)
+            if progress.path == path && (progress.done, progress.total) == (1, 1))
+    }));
+}
+
+#[test]
 fn a_filtered_account_export_writes_only_the_folders_with_matches() {
     let fx = server();
     fx.server.deliver_raw("INBOX", &raw(1), unseen());

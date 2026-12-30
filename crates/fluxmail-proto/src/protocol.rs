@@ -796,7 +796,8 @@ pub enum Query {
     },
     /// Streams a folder, account or explicit selection through the host's
     /// file writer. The caller supplies a new staging path and decides
-    /// whether to keep the result after inspecting the report.
+    /// whether to keep the result after inspecting the report. Use that same
+    /// path for [progress](Event::ExportProgress) and [cancellation](Command::StopExport).
     ExportArchive {
         scope: crate::ArchiveScope,
         format: crate::ArchiveFormat,
@@ -2334,8 +2335,9 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         checks: Vec<crate::ImportCheck>,
     },
-    /// Ends the running export to `path` ([`Query::ExportMail`]), which then
-    /// fails. Without effect when none runs.
+    /// Stops the export writing to `path` ([`Query::ExportMail`],
+    /// [`Query::ExportArchive`], [`Query::ExportMailbox`] or [`Query::ExportAccount`]).
+    /// The query then fails. Without effect when none runs.
     StopExport {
         path: String,
     },
@@ -2733,8 +2735,9 @@ pub enum Event {
     /// messages stay. One that is refused or fails before that changed no
     /// folder's mail: it is answered with the failure and publishes none.
     MailImported(crate::ImportReport),
-    /// How far an export is ([`Query::ExportMail`]): once its messages are
-    /// counted, about every second from then on, and at its last message.
+    /// Progress of an export that can be stopped by [`Command::StopExport`].
+    /// Sent once its messages are counted, about every second from then on,
+    /// and at its last message.
     ExportProgress(crate::ExportProgress),
     /// What a restored backup did, after the events of its changes.
     BackupRestored(crate::RestoreReport),

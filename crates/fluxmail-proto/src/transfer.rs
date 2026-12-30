@@ -176,7 +176,8 @@ pub struct ExportRequest {
 /// How far a running export is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportProgress {
-    /// The [`ExportRequest::path`] of the export.
+    /// The output path supplied to the export query. For staged exports
+    /// this identifies the temporary file or directory.
     pub path: String,
     /// Messages dealt with, those left out included.
     pub done: u32,

@@ -32,7 +32,7 @@ use super::{add, mbox};
 use crate::driver::{self, Head, RemoteHead, Reply, Request};
 use crate::engine::Engine;
 use crate::engine::read::Stored;
-use crate::shared::{STOP_CHECK, Shared};
+use crate::shared::STOP_CHECK;
 use crate::{Abandon, Error, RemoteErrorKind, Storage, StoredMailbox, Uid, ops, parse, retry};
 
 /// How many stored messages are looked up at a time.
@@ -74,22 +74,17 @@ impl Engine {
         request: &ExportRequest,
         abandon: &Abandon,
     ) -> Result<ExportReport, Error> {
-        let _running = Running::start(&self.shared, &request.path, abandon)?;
+        let running = Running::start(self, &request.path, abandon)?;
         let mut filter = request.filter.clone();
         filter.from = filter
             .from
             .map(|from| from.trim().to_lowercase())
             .filter(|from| !from.is_empty());
         Export {
-            engine: self,
+            running,
             request,
             filter,
-            abandon,
             report: ExportReport::default(),
-            done: 0,
-            total: 0,
-            announced: None,
-            reached: Cell::new(false),
         }
         .run()
     }
@@ -101,15 +96,37 @@ impl Engine {
 }
 
 /// An export that can be stopped by its path, for as long as this lives.
-struct Running<'a> {
-    shared: &'a Shared,
+pub(super) struct Running<'a> {
+    engine: &'a Engine,
     path: &'a str,
+    abandon: &'a Abandon,
+    done: u32,
+    total: u32,
+    /// The second of the last progress announced.
+    announced: Option<i64>,
+    /// Whether a server answered a request of this export.
+    reached: Cell<bool>,
 }
 
 impl<'a> Running<'a> {
-    fn start(shared: &'a Shared, path: &'a str, abandon: &Abandon) -> Result<Self, Error> {
-        if shared.begin_export(path, abandon) {
-            Ok(Self { shared, path })
+    pub(super) fn start(
+        engine: &'a Engine,
+        path: &'a str,
+        abandon: &'a Abandon,
+    ) -> Result<Self, Error> {
+        if abandon.is_abandoned() {
+            return Err(Error::ExportStopped);
+        }
+        if engine.shared.begin_export(path, abandon) {
+            Ok(Self {
+                engine,
+                path,
+                abandon,
+                done: 0,
+                total: 0,
+                announced: None,
+                reached: Cell::new(false),
+            })
         } else {
             Err(Error::InvalidTransfer(
                 "another export writes to this path".to_owned(),
@@ -120,7 +137,7 @@ impl<'a> Running<'a> {
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.shared.end_export(self.path);
+        self.engine.shared.end_export(self.path);
     }
 }
 
@@ -159,18 +176,11 @@ struct Entry {
 type Visit<'a> = dyn FnMut(&Entry, &[u8]) -> Result<(), Error> + 'a;
 
 struct Export<'a> {
-    engine: &'a Engine,
+    running: Running<'a>,
     request: &'a ExportRequest,
     /// The request's, with `from` in lowercase and absent when empty.
     filter: ExportFilter,
-    abandon: &'a Abandon,
     report: ExportReport,
-    done: u32,
-    total: u32,
-    /// The second of the last progress announced.
-    announced: Option<i64>,
-    /// Whether a server answered a request of this export.
-    reached: Cell<bool>,
 }
 
 impl Export<'_> {
@@ -180,6 +190,7 @@ impl Export<'_> {
             ExportSource::Account(account) => self.account(*account)?,
             ExportSource::Mailbox(mailbox) => {
                 let stored = self
+                    .running
                     .engine
                     .shared
                     .lock()?
@@ -189,7 +200,7 @@ impl Export<'_> {
                     return Err(Error::MailboxUnusable(*mailbox));
                 }
                 let selection = self.select(&stored)?;
-                self.count(selection.len())?;
+                self.running.count(selection.len())?;
                 self.write(&selection, &request.path, true)?;
                 self.report.folders = 1;
             }
@@ -207,7 +218,7 @@ impl Export<'_> {
                     unfiltered: true,
                     server: None,
                 };
-                self.count(selection.len())?;
+                self.running.count(selection.len())?;
                 self.write(&selection, &request.path, true)?;
             }
         }
@@ -220,7 +231,7 @@ impl Export<'_> {
     fn account(&mut self, account: AccountId) -> Result<(), Error> {
         let path = self.request.path.as_str();
         let folders: Vec<StoredMailbox> = {
-            let storage = self.engine.shared.lock()?;
+            let storage = self.running.engine.shared.lock()?;
             storage
                 .account(account)?
                 .ok_or(Error::AccountNotFound(account))?;
@@ -243,9 +254,9 @@ impl Export<'_> {
                 chosen.push((name, selection));
             }
         }
-        self.count(total)?;
+        self.running.count(total)?;
 
-        let files = &*self.engine.shared.files;
+        let files = &*self.running.engine.shared.files;
         files.create_dir_all(path)?;
         match self.request.format {
             ArchiveFormat::Mbox => {
@@ -278,7 +289,7 @@ impl Export<'_> {
     /// The messages of the folder the export takes, newest first, those its
     /// list hides (snoozed, set aside, held or blocked senders) included.
     fn select(&mut self, stored: &StoredMailbox) -> Result<Selection, Error> {
-        self.check()?;
+        self.running.check()?;
         let (account, mailbox) = (stored.mailbox.account, stored.mailbox.id);
         let on_server =
             self.request.server && !stored.local && !ops::is_placeholder(&stored.remote);
@@ -295,7 +306,7 @@ impl Export<'_> {
             from: self.filter.from.clone(),
             ..SearchCriteria::default()
         };
-        let storage = self.engine.shared.lock()?;
+        let storage = self.running.engine.shared.lock()?;
         let held = message_ids(&*storage, mailbox, &criteria)?;
         if !ids.is_empty() {
             // Read again: a first sync may have numbered it meanwhile.
@@ -324,7 +335,7 @@ impl Export<'_> {
     /// server that refuses to list the folder is counted, and the export goes
     /// on with what is here.
     fn listed(&mut self, account: AccountId, mailbox: MailboxId) -> Result<Vec<String>, Error> {
-        let row = self.engine.shared.lock()?.account(account)?;
+        let row = self.running.engine.shared.lock()?.account(account)?;
         let Some(settings) = row.and_then(|row| row.settings) else {
             return Ok(Vec::new());
         };
@@ -349,7 +360,7 @@ impl Export<'_> {
         let mut ids = Vec::new();
         if driver::stores_what_it_lists(&settings) {
             let stored = self.patiently(|export| {
-                export.ask(
+                export.running.ask(
                     account,
                     Request::Search {
                         approval: None,
@@ -368,7 +379,7 @@ impl Export<'_> {
         loop {
             let listed = self
                 .patiently(|export| {
-                    export.ask(
+                    export.running.ask(
                         account,
                         Request::List {
                             mailbox,
@@ -411,7 +422,7 @@ impl Export<'_> {
 
     /// One mbox file at `path`. Dropped half written, the file goes.
     fn mbox(&mut self, selection: &Selection, path: &str) -> Result<(), Error> {
-        let mut writer = self.engine.shared.files.create(path)?;
+        let mut writer = self.running.engine.shared.files.create(path)?;
         let mut buffer = Vec::new();
         self.each(selection, &mut |entry, raw| {
             let sender = entry.sender.as_deref();
@@ -432,7 +443,7 @@ impl Export<'_> {
     /// The Maildir `path`; `make_dirs` when its `cur`, `new` and `tmp` are
     /// not made yet.
     fn maildir(&mut self, selection: &Selection, path: &str, make_dirs: bool) -> Result<(), Error> {
-        let files = &*self.engine.shared.files;
+        let files = &*self.running.engine.shared.files;
         if make_dirs {
             files.create_dir_all(path)?;
             for part in [CUR, NEW, TMP] {
@@ -457,14 +468,14 @@ impl Export<'_> {
     /// to place it) as unreadable.
     fn each(&mut self, selection: &Selection, visit: &mut Visit<'_>) -> Result<(), Error> {
         for ids in selection.held.chunks(PAGE) {
-            let page = self.engine.shared.lock()?.summaries(ids)?;
+            let page = self.running.engine.shared.lock()?.summaries(ids)?;
             let gone = ids.len().saturating_sub(page.len());
             add(&mut self.report.skipped, gone);
-            self.advance(gone)?;
+            self.running.advance(gone)?;
             for summary in &page {
-                self.check()?;
+                self.running.check()?;
                 self.held(summary, selection.unfiltered, visit)?;
-                self.advance(1)?;
+                self.running.advance(1)?;
             }
         }
         let Some(server) = &selection.server else {
@@ -473,13 +484,13 @@ impl Export<'_> {
         for ids in server.ids.chunks(HEADS) {
             let heads = self.heads(server, ids)?;
             for (id, head) in ids.iter().zip(heads) {
-                self.check()?;
+                self.running.check()?;
                 match head {
                     Head::Found(head) => self.remote(server, id, &head, visit)?,
                     Head::Gone => add(&mut self.report.skipped, 1),
                     Head::Unreadable => add(&mut self.report.unreadable, 1),
                 }
-                self.advance(1)?;
+                self.running.advance(1)?;
             }
         }
         Ok(())
@@ -497,7 +508,7 @@ impl Export<'_> {
         if left_out || !self.takes_files(files) {
             return Ok(());
         }
-        let raw = match self.patiently(|export| export.source(summary.id)) {
+        let raw = match self.patiently(|export| export.running.source(summary.id)) {
             Ok(raw) => raw,
             Err(error) => return self.left_out(error),
         };
@@ -525,7 +536,7 @@ impl Export<'_> {
         }
         let raw = self
             .patiently(|export| {
-                export.ask(
+                export.running.ask(
                     server.account,
                     Request::Raw {
                         mailbox: server.mailbox,
@@ -628,7 +639,7 @@ impl Export<'_> {
     fn heads(&self, server: &ServerMail, ids: &[String]) -> Result<Vec<Head>, Error> {
         let heads = self
             .patiently(|export| {
-                export.ask(
+                export.running.ask(
                     server.account,
                     Request::Heads {
                         mailbox: server.mailbox,
@@ -653,34 +664,17 @@ impl Export<'_> {
         }
     }
 
-    fn source(&self, id: MessageId) -> Result<Vec<u8>, Error> {
-        let source = |id, location| Request::Source { id, location };
-        match self.engine.stored_or_request(id, source)? {
-            Stored::Reply(reply) => reply.source(),
-            Stored::Missing(account, request) => self.ask(account, request)?.source(),
-        }
-    }
-
-    fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
-        let reply = self
-            .engine
-            .shared
-            .ask_until_stopped(account, request, self.abandon)?;
-        self.reached.set(true);
-        Ok(reply)
-    }
-
     /// What `attempt` gives, tried again while its server holds requests back
     /// or, after one has answered, cannot be reached. Without any answer yet
     /// the person is offline and hears so at once.
     fn patiently<T>(&self, attempt: impl Fn(&Self) -> Result<T, Error>) -> Result<T, Error> {
         let mut pauses = PAUSES.into_iter();
         loop {
-            self.check()?;
+            self.running.check()?;
             let remote = match attempt(self) {
                 Err(Error::Remote(remote))
                     if match remote.kind {
-                        RemoteErrorKind::Unreachable => self.reached.get(),
+                        RemoteErrorKind::Unreachable => self.running.reached.get(),
                         RemoteErrorKind::RateLimited | RemoteErrorKind::Paced => true,
                         _ => false,
                     } =>
@@ -699,15 +693,34 @@ impl Export<'_> {
 
     fn pause(&self, mut left: Duration) -> Result<(), Error> {
         while !left.is_zero() {
-            self.check()?;
+            self.running.check()?;
             let step = left.min(STOP_CHECK);
             std::thread::park_timeout(step);
             left = left.saturating_sub(step);
         }
         Ok(())
     }
+}
 
-    fn check(&self) -> Result<(), Error> {
+impl Running<'_> {
+    pub(super) fn source(&self, id: MessageId) -> Result<Vec<u8>, Error> {
+        let source = |id, location| Request::Source { id, location };
+        match self.engine.stored_or_request(id, source)? {
+            Stored::Reply(reply) => reply.source(),
+            Stored::Missing(account, request) => self.ask(account, request)?.source(),
+        }
+    }
+
+    fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
+        let reply = self
+            .engine
+            .shared
+            .ask_until_stopped(account, request, self.abandon)?;
+        self.reached.set(true);
+        Ok(reply)
+    }
+
+    pub(super) fn check(&self) -> Result<(), Error> {
         if self.abandon.is_abandoned() {
             Err(Error::ExportStopped)
         } else {
@@ -716,12 +729,12 @@ impl Export<'_> {
     }
 
     /// Announces how many messages there are to deal with.
-    fn count(&mut self, total: usize) -> Result<(), Error> {
+    pub(super) fn count(&mut self, total: usize) -> Result<(), Error> {
         add(&mut self.total, total);
         self.announce()
     }
 
-    fn advance(&mut self, by: usize) -> Result<(), Error> {
+    pub(super) fn advance(&mut self, by: usize) -> Result<(), Error> {
         if by == 0 {
             return Ok(());
         }
@@ -730,6 +743,7 @@ impl Export<'_> {
     }
 
     fn announce(&mut self) -> Result<(), Error> {
+        self.check()?;
         let shared = &self.engine.shared;
         let now = Some(shared.clock.now());
         if self.announced == now && self.done < self.total {
@@ -739,7 +753,7 @@ impl Export<'_> {
         shared
             .lock()?
             .publish(Event::ExportProgress(ExportProgress {
-                path: self.request.path.clone(),
+                path: self.path.to_owned(),
                 done: self.done,
                 total: self.total,
             }));
