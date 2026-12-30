@@ -3110,6 +3110,8 @@ fn private_records_and_one_click_requests_return_only_with_their_own_mailbox() {
     let found = db.message_record(back).unwrap().unwrap();
     assert_eq!(found.task, original.task);
     assert_eq!(found.expense, edited.expense);
+    assert!(found.other_tasks.is_empty());
+    assert_eq!(found.other_expenses, [original.expense.unwrap()]);
     assert_eq!(db.next_task_reminder().unwrap(), Some((back, 260)));
     assert_eq!(
         db.organizer(&groups).unwrap().items[0].unsubscribe_requested_at,

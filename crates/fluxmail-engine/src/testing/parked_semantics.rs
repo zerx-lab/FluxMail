@@ -1,7 +1,10 @@
 //! A mailbox may come back a page or a label at a time.
 
 use super::*;
-use fluxmail_proto::{Auth, JmapSettings, MailTask, MessageRecord, ServerSettings, TaskStatus};
+use fluxmail_proto::{
+    Auth, Expense, ExpenseStatus, JmapSettings, MailTask, MessageRecord, ServerSettings,
+    TaskStatus, TaskStep,
+};
 
 fn item(uid: Uid, remote: &str) -> NewMessage {
     NewMessage {
@@ -133,4 +136,100 @@ fn parked_rows_competing_for_a_single_weak_match_wait_for_stronger_evidence() {
         Some(follow("two", 5000))
     );
     assert_eq!(db.message_record(weak).unwrap(), Some(follow("one", 5000)));
+}
+
+#[test]
+fn parked_reviews_keep_new_edits_active_and_previous_checklists_and_receipts_once() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let sent = folder(&mut db, who, MailboxRole::Sent);
+    let old = insert(&mut db, sent, item(1, "review"));
+    let mut parked = follow("Quarterly review", 5000);
+    parked.task.as_mut().unwrap().steps = (0..MailTask::MAX_STEPS)
+        .map(|i| TaskStep {
+            title: "Confirm the review".to_owned(),
+            person: format!("reviewer-{i}@example.org"),
+            done: false,
+        })
+        .collect();
+    let prior = follow("A different draft", 4000).task.unwrap();
+    parked.other_tasks.push(prior.clone());
+    parked.expense = Some(Expense {
+        status: ExpenseStatus::Pending,
+        number: "Q4".into(),
+        hundredths: Some(4800),
+        currency: "USD".into(),
+        note: "Room".into(),
+    });
+    db.set_message_record(old, &parked).unwrap();
+
+    // The same sent item reappears before the sync round ends. A person
+    // has already checked one action and submitted the updated amount.
+    let mut edited = parked.clone();
+    let live = edited.task.as_mut().unwrap();
+    live.remind_at = Some(8000);
+    live.steps.first_mut().unwrap().done = true;
+    let receipt = edited.expense.as_mut().unwrap();
+    receipt.status = ExpenseStatus::Submitted;
+    receipt.hundredths = Some(5000);
+
+    // Repeating the switch can bring back a primary already present in
+    // the new row and one of the alternatives in both copies.
+    for _ in 0..2 {
+        reopen(&mut db, who);
+        assert_eq!(db.next_task_reminder().unwrap(), None);
+        let sent = folder(&mut db, who, MailboxRole::Sent);
+        let back = insert(&mut db, sent, item(1, "review"));
+        db.set_message_record(back, &edited).unwrap();
+        assert_eq!(ids(&db.restore_parked(who).unwrap()), [back]);
+        let kept = db.message_record(back).unwrap().unwrap();
+        assert_eq!(kept.task, edited.task);
+        assert_eq!(kept.expense, edited.expense);
+        assert_eq!(
+            kept.other_tasks,
+            [prior.clone(), parked.task.clone().unwrap()]
+        );
+        assert_eq!(kept.other_expenses, [parked.expense.clone().unwrap()]);
+        assert_eq!(db.next_task_reminder().unwrap(), Some((back, 8000)));
+        assert!(db.restore_parked(who).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn parked_reviews_fill_missing_fields_but_never_revive_work_removed_after_restore() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let old = insert(&mut db, inbox, item(1, "missing"));
+    let task = follow("Confirm payment", 3000);
+    db.set_message_record(old, &task).unwrap();
+    reopen(&mut db, who);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let back = insert(&mut db, inbox, item(1, "missing"));
+    let mut current = MessageRecord {
+        expense: Some(Expense {
+            status: ExpenseStatus::Pending,
+            number: "R1".into(),
+            hundredths: None,
+            currency: String::new(),
+            note: String::new(),
+        }),
+        ..Default::default()
+    };
+    db.set_message_record(back, &current).unwrap();
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [back]);
+    current.task = task.task;
+    assert_eq!(db.message_record(back).unwrap(), Some(current.clone()));
+
+    current.task = None;
+    db.set_message_record(back, &current).unwrap();
+    assert!(db.restore_parked(who).unwrap().is_empty());
+    reopen(&mut db, who);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let again = insert(&mut db, inbox, item(1, "missing"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [again]);
+    assert_eq!(db.message_record(again).unwrap(), Some(current));
+    assert_eq!(db.next_task_reminder().unwrap(), None);
 }

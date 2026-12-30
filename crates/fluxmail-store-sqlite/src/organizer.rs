@@ -1080,19 +1080,14 @@ pub(crate) fn hand_over(
     Ok(())
 }
 
-/// An edit made while sync was running takes priority, field by field.
+/// Keep edits made during sync active. A different parked version stays
+/// available for review, without ringing or adding to the expense total.
 pub(crate) fn merge_record(
     db: &impl ConnectionTrait,
     to: MessageId,
-    mut source: MessageRecord,
+    source: MessageRecord,
 ) -> Result<(), StorageError> {
     if let Some(mut held) = record(db, to)? {
-        if held.task.is_some() {
-            source.task = None;
-        }
-        if held.expense.is_some() {
-            source.expense = None;
-        }
         held.merge_copies(&source);
         put(db, to, &held)?;
     }

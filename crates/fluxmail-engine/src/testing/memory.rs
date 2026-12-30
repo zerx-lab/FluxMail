@@ -5117,14 +5117,7 @@ impl Storage for MemoryStorage {
                 left.push(parked);
                 continue;
             };
-            let mut record = parked.record;
-            if message.record.task.is_some() {
-                record.task = None;
-            }
-            if message.record.expense.is_some() {
-                record.expense = None;
-            }
-            message.record.merge_copies(&record);
+            message.record.merge_copies(&parked.record);
             message.unsubscribe_requested_at = message
                 .unsubscribe_requested_at
                 .max(parked.unsubscribe_requested_at);
