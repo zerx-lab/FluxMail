@@ -558,22 +558,28 @@ impl Merge {
         // Runs on the store: closing the composer's tab does not stop it.
         self.store.run_operation(async move {
             // Read first: what is in the outbox by now is not of these rows.
+            let mut submitted = false;
             let result = match self.store.current_outbox().await {
                 Ok(outbox) => {
-                    self.edit_run(|run| run.follow(&rows, first, &outbox));
-                    self.store.send_merge(request, &policy, selection).await
+                    self.store
+                        .send_merge(request, &policy, selection, || {
+                            submitted = true;
+                            self.edit_run(|run| run.follow(&rows, first, &outbox));
+                        })
+                        .await
                 }
                 Err(error) => Err(error),
             };
-            let outbox = self.store.current_outbox().await;
+            let outbox = if submitted {
+                Some(self.store.current_outbox().await)
+            } else {
+                None
+            };
             batch(|| {
                 self.edit_run(|run| {
-                    if let Ok(items) = &outbox {
-                        run.fill(items);
-                    }
-                    run.settle(result.is_err());
+                    run.finish(result.is_err(), outbox.as_ref().map(Result::as_deref));
                 });
-                if let Err(error) = result {
+                if let Some(error) = result.err().or_else(|| outbox.and_then(Result::err)) {
                     self.issue.try_set(Some(error.text().into()));
                 }
                 self.busy.try_set(false);

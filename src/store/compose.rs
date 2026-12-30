@@ -655,13 +655,14 @@ impl Store {
         }
     }
 
-    /// Queues one message per row. A failure may leave the rows before the
-    /// refused one queued.
+    /// Queues one message per row. Only after `submitting` can a failure
+    /// leave some messages in the outbox. Preflight checks never queue any.
     pub(crate) async fn send_merge(
         self,
         request: MergeRequest,
         reviewed: &RecipientPolicy,
         selection: Option<fluxmail_proto::ContactMergeSelection>,
+        submitting: impl FnOnce(),
     ) -> Result<(), Message> {
         if let Some(address) = &request.expected_sender
             && !self.compose_senders().await?.iter().any(|sender| {
@@ -673,6 +674,10 @@ impl Store {
             return Err(Message::Label("compose.merge.retry_sender.unavailable"));
         }
         self.check_recipient_policy(request.account, reviewed)?;
+        if self.backend.get().is_none() {
+            return Err(Message::NotReady);
+        }
+        submitting();
         match selection {
             Some(selection) => self
                 .send(Command::SendContactMerge {

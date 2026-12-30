@@ -20,7 +20,7 @@ pub(super) enum Outcome {
     Sent,
     /// Sent, without the copy in the Sent folder.
     SentUnfiled(Failure),
-    /// Given up after an attempt that may have reached the recipient.
+    /// Delivery could not be verified. Never offer an automatic retry.
     Unsure,
     Canceled,
     /// The merge stopped before this row: it can be handed over again.
@@ -128,14 +128,44 @@ impl Run {
 
     /// Whether nothing is left to happen to any row, or to do about one.
     pub(super) fn settled(&self) -> bool {
-        self.outcomes.iter().all(|outcome| match outcome {
-            Outcome::Sent | Outcome::SentUnfiled(_) | Outcome::Unsure | Outcome::Canceled => true,
-            Outcome::Pending
-            | Outcome::Queued(_)
-            | Outcome::Sending(_)
-            | Outcome::Failed(..)
-            | Outcome::NotQueued => false,
-        })
+        self.outcomes
+            .iter()
+            .enumerate()
+            .all(|(at, outcome)| match outcome {
+                Outcome::Sent | Outcome::SentUnfiled(_) | Outcome::Canceled => true,
+                // A failed attempt that disappeared from the outbox is final.
+                // One we could never check may still be reported by the engine.
+                Outcome::Unsure => self.entries.values().any(|entry| *entry == at),
+                Outcome::Pending
+                | Outcome::Queued(_)
+                | Outcome::Sending(_)
+                | Outcome::Failed(..)
+                | Outcome::NotQueued => false,
+            })
+    }
+
+    /// No submission means all pending rows can safely be retried. If the
+    /// command did run, trust explicit events, but never infer success or a
+    /// refusal from a failed outbox read. A later event can still resolve it.
+    pub(super) fn finish(
+        &mut self,
+        refused: bool,
+        outbox: Option<Result<&[OutboxItem], &crate::store::Message>>,
+    ) {
+        match outbox {
+            None => self.settle(true),
+            Some(Ok(items)) => {
+                self.fill(items);
+                self.settle(refused);
+            }
+            Some(Err(_)) => {
+                for outcome in &mut self.outcomes {
+                    if *outcome == Outcome::Pending {
+                        *outcome = Outcome::Unsure;
+                    }
+                }
+            }
+        }
     }
 
     /// The request that hands over `rows` alone, numbered from `first`.
@@ -231,7 +261,7 @@ impl Run {
 
     /// Takes the outbox as it was when asked for. Events may have told of a
     /// later one since, so it speaks only for rows no event has named.
-    pub(super) fn fill(&mut self, items: &[OutboxItem]) {
+    fn fill(&mut self, items: &[OutboxItem]) {
         for (at, item) in self.take_entries(items) {
             if let Some(outcome) = self.outcomes.get_mut(at)
                 && *outcome == Outcome::Pending
@@ -267,7 +297,7 @@ impl Run {
     /// Rows are queued in order: when it `refused` one, those before the last
     /// one seen went out in between, and those after it were never queued.
     /// Only observations from rows in this attempt establish this boundary.
-    pub(super) fn settle(&mut self, refused: bool) {
+    fn settle(&mut self, refused: bool) {
         let queued = if refused {
             self.attempt
                 .iter()
@@ -391,6 +421,61 @@ mod tests {
                 Outcome::Queued(OutboxId::new(51)),
             ]
         );
+    }
+
+    #[test]
+    fn preflight_failure_is_retryable_but_an_unreadable_outbox_is_not() {
+        let mut before_command = run(2);
+        before_command.finish(true, None);
+        assert_eq!(before_command.unqueued(), [0, 1]);
+
+        // An acknowledged command says the rows entered the queue, not
+        // whether they were sent. A refused command can also queue a prefix.
+        for refused in [false, true] {
+            let mut submitted = run(2);
+            submitted.finish(refused, Some(Err(&crate::store::Message::NotReady)));
+            assert_eq!(submitted.outcomes, [Outcome::Unsure, Outcome::Unsure]);
+            assert!(submitted.unqueued().is_empty());
+            assert!(!submitted.settled());
+            submitted.observe(&[item(10, OutboxState::Queued)]);
+            assert_eq!(submitted.cancelable(0), Some(OutboxId::new(10)));
+            assert_eq!(submitted.cancelable(1), None);
+            submitted.cancel(0);
+            submitted.observe(&[]);
+            submitted.canceled(OutboxId::new(10));
+            assert_eq!(submitted.outcomes, [Outcome::Canceled, Outcome::Unsure]);
+            assert!(submitted.unqueued().is_empty());
+            assert!(!submitted.settled());
+            submitted.observe(&[item(11, OutboxState::Working)]);
+            submitted.sent(OutboxId::new(11));
+            assert_eq!(submitted.outcomes, [Outcome::Canceled, Outcome::Sent]);
+            assert!(submitted.settled());
+        }
+    }
+
+    #[test]
+    fn losing_the_outbox_read_preserves_observed_and_intentionally_skipped_rows() {
+        let mut run = run(5);
+        run.finish(true, Some(Ok(&[item(10, OutboxState::Queued)])));
+        assert_eq!(run.unqueued(), [1, 2, 3, 4]);
+        run.hand_over(&[1, 2, 4], ComposeId(30));
+        run.follow(&[1, 2, 4], ComposeId(30), &[item(10, OutboxState::Queued)]);
+        run.observe(&[
+            item(10, OutboxState::Working),
+            item(30, OutboxState::Queued),
+        ]);
+        run.finish(true, Some(Err(&crate::store::Message::NotReady)));
+        assert_eq!(
+            run.outcomes,
+            [
+                Outcome::Sending(OutboxId::new(10)),
+                Outcome::Queued(OutboxId::new(30)),
+                Outcome::Unsure,
+                Outcome::NotQueued,
+                Outcome::Unsure,
+            ]
+        );
+        assert_eq!(run.unqueued(), [3]);
     }
 
     #[test]
