@@ -57,6 +57,9 @@ struct FakeEngine {
     codes: Cell<u32>,
     waiting: RefCell<HashSet<AccountId>>,
     secrets: RefCell<Vec<Option<String>>>,
+    /// A draft that will be uploaded to a changed IMAP server.
+    waiting_draft: Cell<Option<AccountId>>,
+    inspected: RefCell<Option<(AccountId, ImapSettings)>>,
     /// Lookups of `@slow.example` addresses, answered once dropped.
     lookups: RefCell<Vec<Sender<()>>>,
     /// Queries that were refused their first time.
@@ -111,6 +114,14 @@ fn jmap(address: &EmailAddress) -> ServerSettings {
 }
 
 impl FakeEngine {
+    fn affected(&self, account: AccountId) -> Vec<OutboxId> {
+        if self.waiting_draft.get() == Some(account) {
+            vec![OutboxId::new(42)]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn publish(&self, event: &Event) {
         self.subscribers
             .borrow_mut()
@@ -148,6 +159,49 @@ impl FakeEngine {
 
     fn execute(&self, command: Command) -> Result<bool, Failure> {
         let gone = || Failure::new(FailureKind::NotFound, "no such account");
+        let command = match command {
+            Command::ConfigureAccountChecked {
+                id,
+                previous,
+                settings,
+                secret,
+                expected,
+            } => {
+                let reviewed = self
+                    .inspected
+                    .take()
+                    .is_some_and(|(account, mut inspected)| {
+                        // Discovery can fill in ManageSieve after the review, but
+                        // must not change the reviewed mail servers or sign-in.
+                        inspected.sieve = settings.sieve().cloned();
+                        account == id && ServerSettings::Imap(inspected) == settings
+                    });
+                let current = self.accounts.borrow().iter().any(|account| {
+                    account.id == id && account.settings.as_ref() == Some(previous.as_ref())
+                });
+                if !reviewed || !current || expected != self.affected(id) {
+                    return Err(Failure::new(FailureKind::Conflict, "review changed"));
+                }
+                Command::ConfigureAccount {
+                    id,
+                    settings,
+                    secret,
+                }
+            }
+            Command::ConfigureAccount {
+                id,
+                settings: ServerSettings::Imap(ref next),
+                ..
+            } if self.accounts.borrow().iter().any(|account| {
+                account.id == id
+                    && matches!(&account.settings, Some(ServerSettings::Imap(old))
+                        if old.incoming.host != next.incoming.host)
+            }) =>
+            {
+                return Err(Failure::new(FailureKind::Conflict, "missing review"));
+            }
+            other => other,
+        };
         match command {
             Command::AddAccount(new) => {
                 let known = self
@@ -242,6 +296,16 @@ impl Backend for Connection {
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
             Query::Outbox => Response::Outbox(Vec::new()),
+            Query::OutgoingServerChange { account, settings } => {
+                let ServerSettings::Imap(next) = *settings else {
+                    return Box::pin(ready(Err(Failure::new(
+                        FailureKind::Unsupported,
+                        "expected IMAP",
+                    ))));
+                };
+                self.0.inspected.replace(Some((account, next)));
+                Response::OutgoingServerChange(self.0.affected(account))
+            }
             Query::SenderLogos => Response::SenderLogos(Vec::new()),
             Query::SiteIcons => Response::SiteIcons(Vec::new()),
             Query::Tags => Response::Tags(Vec::new()),
@@ -431,7 +495,8 @@ fn FilteredAccount() -> impl IntoElement {
 fn MovedAccount() -> impl IntoElement {
     let address = EmailAddress::parse("ann@moved.example").unwrap();
     let settings = filtered(&address);
-    engine().insert(address, Some(settings));
+    let account = engine().insert(address, Some(settings));
+    engine().waiting_draft.set(Some(account.id));
     app(true)
 }
 
@@ -514,12 +579,43 @@ fn new_servers_are_saved_although_their_filter_server_is_not_found_in_time() -> 
 
 #[test]
 fn a_renamed_incoming_server_brings_its_own_filter_server() -> Result<(), String> {
+    const SAVE: &str = "role:button[Save settings]";
     let mut app = start(Root::of::<MovedAccount>());
     app.wait_for(SERVERS)?;
     app.press(SERVERS)?;
     app.type_text(INCOMING, ".org")?;
     app.type_text("label:Password", "renewed")?;
-    app.press("role:button[Save settings]")?;
+    app.answer_dialogs_myself();
+    for (number, choice) in [(1, "Cancel"), (2, "Use new settings")] {
+        app.press(SAVE)?;
+        app.wait_until("review the draft upload", GONE, |screen| {
+            screen.dialogs().len() == number
+        })?;
+        let question = app.pending_dialog().ok_or("no server change review")?;
+        same(
+            question.title.as_deref(),
+            Some("Use these settings for mail already in Outbox?"),
+        )?;
+        let detail = question.message.as_deref().ok_or("missing destination")?;
+        if !detail.contains("Saving mail on imap.example.net.org")
+            || !detail.contains("Items affected in Outbox (1)")
+            || detail.contains("Sending through")
+            || detail.contains("renewed")
+        {
+            return Err(
+                "the review must name only the changed destination and affected draft".into(),
+            );
+        }
+        app.answer_dialog(DialogAnswer::Press(choice.to_owned()))?;
+        if choice == "Cancel" {
+            app.wait_until("save available again", GONE, |screen| {
+                screen.enabled(SAVE) == Ok(true)
+            })?;
+            send(&mut app, "filters")?;
+            app.wait_for("filters [\"sieve.example.net\"]")?;
+            tally(&mut app, "pages 0 removals 0 accounts 1 secrets []")?;
+        }
+    }
     app.wait_for_gone(INCOMING, GONE)?;
     send(&mut app, "filters")?;
     app.wait_for("filters [\"sieve.example.org\"]")

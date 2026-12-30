@@ -1941,8 +1941,19 @@ fn another_mailbox_is_only_opened_once_agreed_and_with_nothing_waiting() -> Outc
     app.answer_dialogs_myself();
     app.press(SAVE)?;
     let asked = asked(&mut app)?;
-    if !asked.contains("with the chosen mailbox") {
-        return Err(format!("does not say what happens: {asked}"));
+    for told in [
+        "Mailbox to open · Support · Shared with you, read only",
+        "removes its copy of this account’s mail from this device and downloads the mailbox you chose",
+        "Mail on the server and folders kept only on this device stay",
+        "Snoozes, reply reminders, tags, follow-ups, receipts and one-click request history return",
+        "once you reopen the current mailbox and download the matching mail",
+        "Its reminders stay silent until then",
+        "Automatic cleanup and alert settings of its folders are reset",
+        "If the current mailbox is no longer available, changes that haven’t synced are lost",
+    ] {
+        if !asked.contains(told) {
+            return Err(format!("does not say {told:?}: {asked}"));
+        }
     }
     if asked.contains("may send them") {
         return Err(format!("warns of mail nobody holds: {asked}"));
