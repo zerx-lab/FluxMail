@@ -1,5 +1,7 @@
 //! Composition commands and typed query results. The engine owns messages and delivery state.
 
+mod merge;
+
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -692,14 +694,17 @@ impl Store {
         request: MergeRequest,
         reviewed: &RecipientPolicy,
         selection: Option<fluxmail_proto::ContactMergeSelection>,
+        sender: &ComposeSender,
         submitting: impl FnOnce(),
-    ) -> Result<(), Message> {
-        if let Some(address) = &request.expected_sender
-            && !self.compose_senders().await?.iter().any(|sender| {
-                sender.account == request.account
-                    && Some(sender.identity) == request.identity
-                    && sender.address.as_str() == address.as_str()
-            })
+    ) -> Result<merge::Submission, Message> {
+        let senders = self.compose_senders().await?;
+        if !self.sender_current(sender) {
+            return Err(Message::Label("compose.mailbox.changed"));
+        }
+        if sender.account != request.account
+            || Some(sender.identity) != request.identity
+            || Some(sender.address.as_str()) != request.expected_sender.as_deref()
+            || !senders.contains(sender)
         {
             return Err(Message::Label("compose.merge.retry_sender.unavailable"));
         }
@@ -708,28 +713,7 @@ impl Store {
             return Err(Message::NotReady);
         }
         submitting();
-        match selection {
-            Some(selection) => self
-                .send(Command::SendContactMerge {
-                    request,
-                    selection: Box::new(selection),
-                    receipt: None,
-                })
-                .await
-                .map_err(|error| match error {
-                    Message::Conflict | Message::NotFound => {
-                        Message::Label("contacts.team.merge_changed")
-                    }
-                    other => other,
-                }),
-            None => {
-                self.send(Command::SendMerge {
-                    request,
-                    receipt: None,
-                })
-                .await
-            }
-        }
+        Ok(self.queue_merge(request, selection).await)
     }
 
     /// The outbox as the engine has it now, ahead of events still arriving.

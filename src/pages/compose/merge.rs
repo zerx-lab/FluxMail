@@ -103,8 +103,10 @@ impl Merge {
         };
         let subscription = store.subscribe_events(move |event| match event {
             Event::OutboxChanged(items) => merge.follow(|run| run.observe(items)),
-            Event::MessageSent { id, .. } => merge.follow(|run| run.sent(*id)),
-            Event::OutgoingCanceled { id, .. } => merge.follow(|run| run.canceled(*id)),
+            Event::MessageSent { account, id } => merge.follow(|run| run.sent(*account, *id)),
+            Event::OutgoingCanceled { account, id } => {
+                merge.follow(|run| run.canceled(*account, *id))
+            }
             Event::TemplatesChanged(templates) => merge.accept(templates.clone()),
             _ => {}
         });
@@ -339,16 +341,24 @@ impl Merge {
             return;
         };
         let sender = self.sender.get_untracked();
-        self.review_before_files(Run::new(MergeRequest {
-            template,
-            checked_attachments: Vec::new(),
-            account: sender.account,
-            identity: Some(sender.identity),
-            expected_sender: Some(sender.address.to_string()),
-            // Numbered as its rows are handed over.
-            compose: ComposeId(0),
-            rows: self.plan.get_untracked().rows.clone(),
-        }));
+        if !self.store.sender_current(&sender) {
+            self.issue
+                .set(Some(nsh_core::t!("compose.mailbox.changed").into()));
+            return;
+        }
+        self.review_before_files(Run::new(
+            MergeRequest {
+                template,
+                checked_attachments: Vec::new(),
+                account: sender.account,
+                identity: Some(sender.identity),
+                expected_sender: Some(sender.address.to_string()),
+                // Numbered as its rows are handed over.
+                compose: ComposeId(0),
+                rows: self.plan.get_untracked().rows.clone(),
+            },
+            sender.mailbox,
+        ));
     }
 
     /// Hands over the rows the merge stopped before, and no others.
@@ -359,6 +369,11 @@ impl Merge {
         let Some(run) = self.run.get_untracked() else {
             return;
         };
+        if !self.store.sender_current(&self.sender.get_untracked()) {
+            self.issue
+                .set(Some(nsh_core::t!("compose.mailbox.changed").into()));
+            return;
+        }
         if self.directory.active() {
             self.review_retry();
             return;
@@ -463,7 +478,7 @@ impl Merge {
         let Some(policy) = self
             .store
             .recipient_policy(sender.account)
-            .filter(|_| run.uses_sender(&sender))
+            .filter(|_| self.store.sender_current(&sender) && run.uses_sender(&sender))
         else {
             self.issue.set(Some(
                 nsh_core::t!("compose.merge.retry_sender.unavailable").into(),
@@ -536,6 +551,12 @@ impl Merge {
                 .set(Some(nsh_core::t!("office.review.merge_changed").into()));
             return;
         }
+        let sender = self.sender.get_untracked();
+        if !self.store.sender_current(&sender) || !run.uses_sender(&sender) {
+            self.issue
+                .set(Some(nsh_core::t!("compose.mailbox.changed").into()));
+            return;
+        }
         let selection = match self.merge_selection(&rows, checked.as_ref()) {
             Ok(selection) => selection,
             Err(error) => {
@@ -558,28 +579,31 @@ impl Merge {
         // Runs on the store: closing the composer's tab does not stop it.
         self.store.run_operation(async move {
             // Read first: what is in the outbox by now is not of these rows.
-            let mut submitted = false;
             let result = match self.store.current_outbox().await {
                 Ok(outbox) => {
                     self.store
-                        .send_merge(request, &policy, selection, || {
-                            submitted = true;
-                            self.edit_run(|run| run.follow(&rows, first, &outbox));
+                        .send_merge(request, &policy, selection, &sender, || {
+                            self.edit_run(|run| run.follow(&outbox));
                         })
                         .await
                 }
                 Err(error) => Err(error),
             };
-            let outbox = if submitted {
-                Some(self.store.current_outbox().await)
-            } else {
-                None
+            let (queued, error, snapshot) = match result {
+                // Only local preflight failures prove there was no command.
+                Err(error) => (Some(Vec::new()), Some(error), None),
+                Ok(report) => (
+                    report.queued,
+                    report.error,
+                    Some(self.store.current_outbox().await),
+                ),
             };
             batch(|| {
                 self.edit_run(|run| {
-                    run.finish(result.is_err(), outbox.as_ref().map(Result::as_deref));
+                    let items = snapshot.as_ref().and_then(|read| read.as_deref().ok());
+                    run.finish(first, queued.as_deref(), items);
                 });
-                if let Some(error) = result.err().or_else(|| outbox.and_then(Result::err)) {
+                if let Some(error) = error.or_else(|| snapshot.and_then(Result::err)) {
                     self.issue.try_set(Some(error.text().into()));
                 }
                 self.busy.try_set(false);

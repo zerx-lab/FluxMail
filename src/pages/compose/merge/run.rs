@@ -5,7 +5,9 @@ use std::{
     rc::Rc,
 };
 
-use fluxmail_proto::{ComposeId, Failure, MergeRequest, OutboxId, OutboxItem, OutboxState};
+use fluxmail_proto::{
+    AccountId, ComposeId, Failure, MergeRequest, OutboxId, OutboxItem, OutboxKind, OutboxState,
+};
 
 use crate::store::{ComposeSender, outbox_failure, outbox_reason};
 
@@ -67,33 +69,43 @@ impl Outcome {
     }
 }
 
+/// The receipt is the only link between a row and an outbox id. During
+/// submission we may already hear the worker finish, so retain its evidence
+/// temporarily until the receipt identifies which entries are ours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Attempt {
+    first: ComposeId,
+    rows: Vec<usize>,
+    existing: HashSet<OutboxId>,
+    observed: HashMap<OutboxId, (ComposeId, Outcome)>,
+    terminal: HashMap<OutboxId, Outcome>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entry {
+    account: AccountId,
+    compose: ComposeId,
+    at: usize,
+}
+
 /// A merge that was handed to the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Run {
-    /// What was asked for, with every row.
     request: Rc<MergeRequest>,
+    mailbox: u64,
     pub(super) outcomes: Vec<Outcome>,
-    /// The latest attempt may have skipped some unqueued rows after review.
-    attempt: Vec<usize>,
-    /// The row each message handed over is of.
-    composes: HashMap<ComposeId, usize>,
-    /// What the outbox held of others before the rows were handed over.
-    others: HashSet<OutboxId>,
-    /// The row of each entry seen in the outbox.
-    entries: HashMap<OutboxId, usize>,
-    /// Rows being taken back, unless the engine refused: leaving the outbox
-    /// does not mean sent for them.
+    attempt: Option<Attempt>,
+    entries: HashMap<OutboxId, Entry>,
     canceling: HashSet<usize>,
 }
 
 impl Run {
-    pub(super) fn new(request: MergeRequest) -> Self {
+    pub(super) fn new(request: MergeRequest, mailbox: u64) -> Self {
         Self {
             outcomes: vec![Outcome::NotQueued; request.rows.len()],
-            attempt: Vec::new(),
+            mailbox,
+            attempt: None,
             request: Rc::new(request),
-            composes: HashMap::new(),
-            others: HashSet::new(),
             entries: HashMap::new(),
             canceling: HashSet::new(),
         }
@@ -104,73 +116,48 @@ impl Run {
     }
 
     pub(super) fn uses_sender(&self, sender: &ComposeSender) -> bool {
-        self.request.account == sender.account
+        self.mailbox == sender.mailbox
+            && self.request.account == sender.account
             && self.request.identity == Some(sender.identity)
             && self.request.expected_sender.as_deref() == Some(sender.address.as_str())
     }
 
     /// Only rows not yet queued will use this choice.
     pub(super) fn change_sender(&mut self, sender: &ComposeSender) {
+        self.mailbox = sender.mailbox;
         let request = Rc::make_mut(&mut self.request);
         request.account = sender.account;
         request.identity = Some(sender.identity);
         request.expected_sender = Some(sender.address.to_string());
     }
 
-    /// The rows the merge stopped before.
     pub(super) fn unqueued(&self) -> Vec<usize> {
-        (0..)
-            .zip(&self.outcomes)
-            .filter(|(_, outcome)| **outcome == Outcome::NotQueued)
-            .map(|(at, _)| at)
-            .collect()
-    }
-
-    /// Whether nothing is left to happen to any row, or to do about one.
-    pub(super) fn settled(&self) -> bool {
         self.outcomes
             .iter()
             .enumerate()
-            .all(|(at, outcome)| match outcome {
-                Outcome::Sent | Outcome::SentUnfiled(_) | Outcome::Canceled => true,
-                // A failed attempt that disappeared from the outbox is final.
-                // One we could never check may still be reported by the engine.
-                Outcome::Unsure => self.entries.values().any(|entry| *entry == at),
-                Outcome::Pending
-                | Outcome::Queued(_)
-                | Outcome::Sending(_)
-                | Outcome::Failed(..)
-                | Outcome::NotQueued => false,
-            })
+            .filter_map(|(at, outcome)| (*outcome == Outcome::NotQueued).then_some(at))
+            .collect()
     }
 
-    /// No submission means all pending rows can safely be retried. If the
-    /// command did run, trust explicit events, but never infer success or a
-    /// refusal from a failed outbox read. A later event can still resolve it.
-    pub(super) fn finish(
-        &mut self,
-        refused: bool,
-        outbox: Option<Result<&[OutboxItem], &crate::store::Message>>,
-    ) {
-        match outbox {
-            None => self.settle(true),
-            Some(Ok(items)) => {
-                self.fill(items);
-                self.settle(refused);
-            }
-            Some(Err(_)) => {
-                for outcome in &mut self.outcomes {
-                    if *outcome == Outcome::Pending {
-                        *outcome = Outcome::Unsure;
-                    }
-                }
-            }
-        }
+    /// Do not silently start over if a delivery could not be verified.
+    pub(super) fn settled(&self) -> bool {
+        self.outcomes.iter().all(|outcome| {
+            matches!(
+                outcome,
+                Outcome::Sent | Outcome::SentUnfiled(_) | Outcome::Canceled
+            )
+        })
     }
 
     /// The request that hands over `rows` alone, numbered from `first`.
     pub(super) fn hand_over(&mut self, rows: &[usize], first: ComposeId) -> MergeRequest {
-        self.attempt = rows.to_vec();
+        self.attempt = Some(Attempt {
+            first,
+            rows: rows.to_vec(),
+            existing: HashSet::new(),
+            observed: HashMap::new(),
+            terminal: HashMap::new(),
+        });
         for at in rows {
             if let Some(outcome) = self.outcomes.get_mut(*at) {
                 *outcome = Outcome::Pending;
@@ -186,47 +173,126 @@ impl Run {
         }
     }
 
-    /// Follows `rows` from now on, numbered from `first`. What `outbox` holds
-    /// that is not of this merge never is.
-    pub(super) fn follow(&mut self, rows: &[usize], first: ComposeId, outbox: &[OutboxItem]) {
-        self.others.extend(
-            outbox
-                .iter()
-                .filter(|item| !self.composes.contains_key(&item.compose))
-                .map(|item| item.id),
-        );
-        self.composes
-            .extend((first.0..).map(ComposeId).zip(rows.iter().copied()));
-    }
-
-    /// The entries of this merge among `items`, by row.
-    fn take_entries<'a>(&mut self, items: &'a [OutboxItem]) -> HashMap<usize, &'a OutboxItem> {
-        let found: HashMap<usize, &OutboxItem> = items
-            .iter()
-            .filter(|item| !self.others.contains(&item.id))
-            .filter_map(|item| Some((*self.composes.get(&item.compose)?, item)))
-            .collect();
-        self.entries
-            .extend(found.iter().map(|(at, item)| (item.id, *at)));
-        found
-    }
-
-    /// The engine said what became of an entry that left the outbox.
-    fn settle_entry(&mut self, id: OutboxId, outcome: Outcome) {
-        if let Some(at) = self.entries.get(&id)
-            && let Some(known) = self.outcomes.get_mut(*at)
-        {
-            *known = outcome;
+    pub(super) fn follow(&mut self, outbox: &[OutboxItem]) {
+        if let Some(attempt) = &mut self.attempt {
+            attempt.existing.extend(outbox.iter().map(|item| item.id));
         }
     }
 
-    pub(super) fn sent(&mut self, id: OutboxId) {
-        self.settle_entry(id, Outcome::Sent);
+    /// A missing result, unlike an explicit refusal before the first row,
+    /// never makes an unseen message safe to retry. The receipt is ordered
+    /// by this attempt's (possibly sparse) row list, not the original table.
+    pub(super) fn finish(
+        &mut self,
+        first: ComposeId,
+        queued: Option<&[OutboxId]>,
+        outbox: Option<&[OutboxItem]>,
+    ) {
+        if self
+            .attempt
+            .as_ref()
+            .is_none_or(|attempt| attempt.first != first)
+        {
+            return;
+        }
+        let Some(mut attempt) = self.attempt.take() else {
+            return;
+        };
+        let queued = queued.filter(|ids| {
+            let mut seen = HashSet::new();
+            ids.len() <= attempt.rows.len()
+                && ids.iter().all(|id| {
+                    id.get() > 0
+                        && !attempt.existing.contains(id)
+                        && !self.entries.contains_key(id)
+                        && seen.insert(*id)
+                })
+        });
+        for (offset, &at) in attempt.rows.iter().enumerate() {
+            let Some(outcome) = self.outcomes.get_mut(at) else {
+                continue;
+            };
+            let Some(ids) = queued else {
+                *outcome = Outcome::Unsure;
+                continue;
+            };
+            let Some(&id) = ids.get(offset) else {
+                *outcome = Outcome::NotQueued;
+                continue;
+            };
+            let compose = ComposeId(
+                first
+                    .0
+                    .saturating_add(u64::try_from(offset).unwrap_or(u64::MAX)),
+            );
+            self.entries.insert(
+                id,
+                Entry {
+                    account: self.request.account,
+                    compose,
+                    at,
+                },
+            );
+            *outcome = attempt
+                .terminal
+                .remove(&id)
+                .or_else(|| {
+                    attempt
+                        .observed
+                        .remove(&id)
+                        .and_then(|(known, state)| (compose == known).then_some(state))
+                })
+                .unwrap_or(Outcome::Pending);
+        }
+        if let Some(items) = outbox {
+            self.fill(items);
+        }
+        for at in attempt.rows {
+            if let Some(outcome) = self.outcomes.get_mut(at)
+                && *outcome == Outcome::Pending
+            {
+                *outcome = Outcome::Unsure;
+            }
+        }
     }
 
-    /// Nobody was sent the entry, and nobody will be.
-    pub(super) fn canceled(&mut self, id: OutboxId) {
-        self.settle_entry(id, Outcome::Canceled);
+    /// Before a receipt arrives no entry is actionable. In particular another
+    /// sender or another process may have chosen the same compose id.
+    fn take_entries<'a>(&self, items: &'a [OutboxItem]) -> HashMap<usize, &'a OutboxItem> {
+        items
+            .iter()
+            .filter_map(|item| {
+                let entry = self.entries.get(&item.id)?;
+                (item.account == entry.account
+                    && item.compose == entry.compose
+                    && item.kind == OutboxKind::Send)
+                    .then_some((entry.at, item))
+            })
+            .collect()
+    }
+
+    fn settle_entry(&mut self, account: AccountId, id: OutboxId, outcome: Outcome) {
+        if let Some(entry) = self.entries.get(&id) {
+            if entry.account == account
+                && let Some(known) = self.outcomes.get_mut(entry.at)
+            {
+                *known = outcome;
+            }
+        } else if let Some(attempt) = &mut self.attempt
+            && account == self.request.account
+            && !attempt.existing.contains(&id)
+            && attempt.terminal.len() < super::MAX_ROWS
+        {
+            attempt.terminal.insert(id, outcome);
+        }
+    }
+
+    pub(super) fn sent(&mut self, account: AccountId, id: OutboxId) {
+        self.settle_entry(account, id, Outcome::Sent);
+    }
+
+    pub(super) fn canceled(&mut self, account: AccountId, id: OutboxId) {
+        self.settle_entry(account, id, Outcome::Canceled);
     }
 
     /// The entry of a row to take back, while it has not gone out and is not
@@ -248,7 +314,7 @@ impl Run {
     /// it went out first. An entry of a merge before this one is none of its
     /// rows.
     pub(super) fn cancel_refused(&mut self, id: OutboxId) {
-        let Some(at) = self.entries.get(&id).copied() else {
+        let Some(at) = self.entries.get(&id).map(|entry| entry.at) else {
             return;
         };
         self.canceling.remove(&at);
@@ -275,6 +341,28 @@ impl Run {
     /// unless it had failed or is being taken back: then it is unknown
     /// whether an attempt reached anyone until the engine says so.
     pub(super) fn observe(&mut self, items: &[OutboxItem]) {
+        if let Some(attempt) = &mut self.attempt {
+            // Keep only a bounded snapshot of possible candidates. A receipt
+            // must confirm the exact id before a queued item can be canceled.
+            attempt.observed.clear();
+            for item in items {
+                if item.account == self.request.account
+                    && item.kind == OutboxKind::Send
+                    && !attempt.existing.contains(&item.id)
+                    && item
+                        .compose
+                        .0
+                        .checked_sub(attempt.first.0)
+                        .and_then(|offset| usize::try_from(offset).ok())
+                        .is_some_and(|offset| offset < attempt.rows.len())
+                    && attempt.observed.len() < super::MAX_ROWS
+                {
+                    attempt
+                        .observed
+                        .insert(item.id, (item.compose, Outcome::of(item)));
+                }
+            }
+        }
         let mut entries = self.take_entries(items);
         for (at, outcome) in self.outcomes.iter_mut().enumerate() {
             *outcome = match (entries.remove(&at), &*outcome) {
@@ -292,43 +380,13 @@ impl Run {
             };
         }
     }
-
-    /// Settles the rows never seen in the outbox once the engine answered.
-    /// Rows are queued in order: when it `refused` one, those before the last
-    /// one seen went out in between, and those after it were never queued.
-    /// Only observations from rows in this attempt establish this boundary.
-    fn settle(&mut self, refused: bool) {
-        let queued = if refused {
-            self.attempt
-                .iter()
-                .copied()
-                .rev()
-                .find(|at| {
-                    self.outcomes
-                        .get(*at)
-                        .is_some_and(|value| *value != Outcome::Pending)
-                })
-                .map_or(0, |last| last + 1)
-        } else {
-            self.outcomes.len()
-        };
-        for (at, outcome) in self.outcomes.iter_mut().enumerate() {
-            if *outcome == Outcome::Pending {
-                *outcome = if at < queued {
-                    Outcome::Sent
-                } else {
-                    Outcome::NotQueued
-                };
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use fluxmail_proto::{AccountId, Correspondent, FailureKind, MergeRow, OutboxKind, TemplateId};
+    use fluxmail_proto::{Correspondent, FailureKind, MergeRow, TemplateId};
 
     use super::*;
 
@@ -359,29 +417,37 @@ mod tests {
             },
             values: BTreeMap::new(),
         };
-        let mut run = Run::new(MergeRequest {
-            template: TemplateId::new(1),
-            checked_attachments: Vec::new(),
-            account: AccountId::new(1),
-            identity: None,
-            expected_sender: None,
-            compose: ComposeId(0),
-            rows: vec![row; count],
-        });
+        let mut run = Run::new(
+            MergeRequest {
+                template: TemplateId::new(1),
+                checked_attachments: Vec::new(),
+                account: AccountId::new(1),
+                identity: None,
+                expected_sender: None,
+                compose: ComposeId(0),
+                rows: vec![row; count],
+            },
+            0,
+        );
         let rows: Vec<usize> = (0..count).collect();
         run.hand_over(&rows, ComposeId(10));
-        run.follow(&rows, ComposeId(10), &[]);
+        run.follow(&[]);
         run
     }
 
     #[test]
     fn an_entry_from_before_the_merge_is_never_taken_for_one_of_it() {
-        let mut run = run(0);
-        run.outcomes = vec![Outcome::Pending; 2];
+        let mut run = run(2);
         let old = item(11, OutboxState::Queued);
-        run.follow(&[0, 1], ComposeId(10), std::slice::from_ref(&old));
+        run.follow(std::slice::from_ref(&old));
         run.observe(&[old]);
-        run.settle(false);
+        run.sent(AccountId::new(1), OutboxId::new(40));
+        run.sent(AccountId::new(1), OutboxId::new(41));
+        run.finish(
+            ComposeId(10),
+            Some(&[OutboxId::new(40), OutboxId::new(41)]),
+            Some(&[]),
+        );
         assert_eq!(run.outcomes, [Outcome::Sent, Outcome::Sent]);
         assert_eq!(run.cancelable(1), None);
     }
@@ -397,7 +463,7 @@ mod tests {
         };
         run.change_sender(&sender);
         run.observe(&[item(10, OutboxState::Queued)]);
-        run.settle(true);
+        run.finish(ComposeId(10), Some(&[OutboxId::new(10)]), Some(&[]));
         let rows = run.unqueued();
         assert_eq!(rows, [1, 2]);
         sender.address = "work@example.org".into();
@@ -408,12 +474,17 @@ mod tests {
         assert_eq!((again.compose, again.rows.len()), (ComposeId(50), 2));
         assert_eq!(again.expected_sender.as_deref(), Some("work@example.org"));
         // The row queued before is still followed beside them.
-        run.follow(&rows, ComposeId(50), &[item(10, OutboxState::Queued)]);
+        run.follow(&[item(10, OutboxState::Queued)]);
         run.observe(&[
             item(10, OutboxState::Working),
             item(50, OutboxState::Queued),
             item(51, OutboxState::Queued),
         ]);
+        run.finish(
+            ComposeId(50),
+            Some(&[OutboxId::new(50), OutboxId::new(51)]),
+            None,
+        );
         assert_eq!(
             run.outcomes,
             [
@@ -427,14 +498,18 @@ mod tests {
     #[test]
     fn preflight_failure_is_retryable_but_an_unreadable_outbox_is_not() {
         let mut before_command = run(2);
-        before_command.finish(true, None);
+        before_command.finish(ComposeId(10), Some(&[]), None);
         assert_eq!(before_command.unqueued(), [0, 1]);
 
         // An acknowledged command says the rows entered the queue, not
         // whether they were sent. A refused command can also queue a prefix.
-        for refused in [false, true] {
+        for snapshot in [None, Some(&[][..])] {
             let mut submitted = run(2);
-            submitted.finish(refused, Some(Err(&crate::store::Message::NotReady)));
+            submitted.finish(
+                ComposeId(10),
+                Some(&[OutboxId::new(10), OutboxId::new(11)]),
+                snapshot,
+            );
             assert_eq!(submitted.outcomes, [Outcome::Unsure, Outcome::Unsure]);
             assert!(submitted.unqueued().is_empty());
             assert!(!submitted.settled());
@@ -443,12 +518,12 @@ mod tests {
             assert_eq!(submitted.cancelable(1), None);
             submitted.cancel(0);
             submitted.observe(&[]);
-            submitted.canceled(OutboxId::new(10));
+            submitted.canceled(AccountId::new(1), OutboxId::new(10));
             assert_eq!(submitted.outcomes, [Outcome::Canceled, Outcome::Unsure]);
             assert!(submitted.unqueued().is_empty());
             assert!(!submitted.settled());
             submitted.observe(&[item(11, OutboxState::Working)]);
-            submitted.sent(OutboxId::new(11));
+            submitted.sent(AccountId::new(1), OutboxId::new(11));
             assert_eq!(submitted.outcomes, [Outcome::Canceled, Outcome::Sent]);
             assert!(submitted.settled());
         }
@@ -457,15 +532,23 @@ mod tests {
     #[test]
     fn losing_the_outbox_read_preserves_observed_and_intentionally_skipped_rows() {
         let mut run = run(5);
-        run.finish(true, Some(Ok(&[item(10, OutboxState::Queued)])));
+        run.finish(
+            ComposeId(10),
+            Some(&[OutboxId::new(10)]),
+            Some(&[item(10, OutboxState::Queued)]),
+        );
         assert_eq!(run.unqueued(), [1, 2, 3, 4]);
         run.hand_over(&[1, 2, 4], ComposeId(30));
-        run.follow(&[1, 2, 4], ComposeId(30), &[item(10, OutboxState::Queued)]);
+        run.follow(&[item(10, OutboxState::Queued)]);
         run.observe(&[
             item(10, OutboxState::Working),
             item(30, OutboxState::Queued),
         ]);
-        run.finish(true, Some(Err(&crate::store::Message::NotReady)));
+        run.finish(
+            ComposeId(30),
+            Some(&[OutboxId::new(30), OutboxId::new(31), OutboxId::new(32)]),
+            None,
+        );
         assert_eq!(
             run.outcomes,
             [
@@ -482,19 +565,23 @@ mod tests {
     #[test]
     fn skipped_and_previously_queued_rows_cannot_mark_a_refused_retry_as_sent() {
         let mut run = run(5);
-        run.settle(true);
+        run.finish(ComposeId(10), Some(&[]), Some(&[]));
         run.hand_over(&[0, 2, 4], ComposeId(20));
-        run.follow(&[0, 2, 4], ComposeId(20), &[]);
+        run.follow(&[]);
         run.observe(&[item(21, OutboxState::Queued)]);
-        run.settle(true);
+        run.finish(
+            ComposeId(20),
+            Some(&[OutboxId::new(20), OutboxId::new(21)]),
+            Some(&[]),
+        );
         assert_eq!(run.unqueued(), [1, 3, 4]);
 
         // A new refusal before row 1 must not be hidden by the queued row
         // 2 from last time, nor by row 4 held back after the latest review.
         run.hand_over(&[1, 3], ComposeId(30));
-        run.follow(&[1, 3], ComposeId(30), &[item(21, OutboxState::Queued)]);
+        run.follow(&[item(21, OutboxState::Queued)]);
         run.observe(&[item(21, OutboxState::Queued)]);
-        run.settle(true);
+        run.finish(ComposeId(30), Some(&[]), Some(&[]));
         assert_eq!(run.unqueued(), [1, 3, 4]);
         assert_eq!(run.cancelable(2), Some(OutboxId::new(21)));
     }
@@ -504,7 +591,12 @@ mod tests {
         let mut run = run(4);
         // Row 0 was sent before the outbox was read, row 1 still waits.
         run.observe(&[item(11, OutboxState::Queued), item(99, OutboxState::Queued)]);
-        run.settle(true);
+        run.sent(AccountId::new(1), OutboxId::new(10));
+        run.finish(
+            ComposeId(10),
+            Some(&[OutboxId::new(10), OutboxId::new(11)]),
+            Some(&[]),
+        );
         assert_eq!(
             run.outcomes,
             [
@@ -519,6 +611,11 @@ mod tests {
     #[test]
     fn leaving_the_outbox_means_sent_unless_it_failed_or_is_taken_back() {
         let mut run = run(3);
+        run.finish(
+            ComposeId(10),
+            Some(&[OutboxId::new(10), OutboxId::new(11), OutboxId::new(12)]),
+            None,
+        );
         let failed = OutboxState::Failed(Failure {
             kind: FailureKind::Unavailable,
             message: "offline".to_owned(),
@@ -539,20 +636,25 @@ mod tests {
         run.cancel_refused(OutboxId::new(11));
         assert_eq!(run.outcomes[1], Outcome::Sent);
         // The failed one was sent again from the outbox.
-        run.sent(OutboxId::new(12));
+        run.sent(AccountId::new(1), OutboxId::new(12));
         assert_eq!(run.outcomes[2], Outcome::Sent);
     }
 
     #[test]
     fn only_what_the_engine_took_back_reads_as_canceled() {
         let mut run = run(2);
+        run.finish(
+            ComposeId(10),
+            Some(&[OutboxId::new(10), OutboxId::new(11)]),
+            None,
+        );
         run.observe(&[item(10, OutboxState::Queued), item(11, OutboxState::Queued)]);
         run.cancel(0);
         run.cancel(1);
         run.observe(&[]);
-        run.canceled(OutboxId::new(10));
+        run.canceled(AccountId::new(1), OutboxId::new(10));
         // An entry of somebody else's is none of its rows.
-        run.canceled(OutboxId::new(99));
+        run.canceled(AccountId::new(1), OutboxId::new(99));
         assert_eq!(run.outcomes, [Outcome::Canceled, Outcome::Unsure]);
     }
 
@@ -568,6 +670,11 @@ mod tests {
             ..item(compose, state)
         };
         let mut run = run(2);
+        run.finish(
+            ComposeId(10),
+            Some(&[OutboxId::new(10), OutboxId::new(11)]),
+            None,
+        );
         run.observe(&[
             taken(10, OutboxState::Failed(failure.clone())),
             taken(11, OutboxState::Queued),
@@ -582,15 +689,20 @@ mod tests {
     fn an_outbox_read_earlier_does_not_undo_what_events_told_since() {
         let mut run = run(3);
         run.observe(&[item(10, OutboxState::Queued), item(11, OutboxState::Queued)]);
-        run.cancel(0);
+        // No cancellation from this page before its receipt establishes
+        // ownership. Another window already took that message back.
         assert_eq!(run.cancelable(0), None);
         run.observe(&[item(11, OutboxState::Queued)]);
-        run.canceled(OutboxId::new(10));
-        run.fill(&[
-            item(10, OutboxState::Queued),
-            item(11, OutboxState::Working),
-            item(12, OutboxState::Queued),
-        ]);
+        run.canceled(AccountId::new(1), OutboxId::new(10));
+        run.finish(
+            ComposeId(10),
+            Some(&[OutboxId::new(10), OutboxId::new(11), OutboxId::new(12)]),
+            Some(&[
+                item(10, OutboxState::Queued),
+                item(11, OutboxState::Working),
+                item(12, OutboxState::Queued),
+            ]),
+        );
         assert_eq!(
             run.outcomes,
             [
@@ -602,15 +714,113 @@ mod tests {
     }
 
     #[test]
+    fn merge_receipt_alone_releases_a_suffix_after_a_partial_delivery_and_cancellation() {
+        let mut run = run(4);
+        let delivered = OutboxId::new(42);
+        let canceled = OutboxId::new(51);
+        let account = AccountId::new(1);
+        // Both rows already left the outbox. The canceled event is early
+        // and the delivery event comes after even the successful readback.
+        run.canceled(account, canceled);
+        run.finish(ComposeId(10), Some(&[delivered, canceled]), Some(&[]));
+        assert_eq!(run.unqueued(), [2, 3]);
+        run.finish(ComposeId(10), Some(&[]), Some(&[]));
+        assert_eq!(run.unqueued(), [2, 3]);
+        assert_eq!(
+            run.outcomes,
+            [
+                Outcome::Unsure,
+                Outcome::Canceled,
+                Outcome::NotQueued,
+                Outcome::NotQueued
+            ]
+        );
+        let retry = run.hand_over(&[3], ComposeId(20));
+        assert_eq!(retry.rows.len(), 1);
+        run.sent(account, delivered);
+        // A duplicate from the old attempt must not finish this one.
+        run.finish(ComposeId(10), Some(&[]), Some(&[]));
+        run.finish(ComposeId(20), Some(&[OutboxId::new(72)]), None);
+        assert_eq!(
+            run.outcomes,
+            [
+                Outcome::Sent,
+                Outcome::Canceled,
+                Outcome::NotQueued,
+                Outcome::Unsure
+            ]
+        );
+        assert_eq!(run.unqueued(), [2]);
+    }
+
+    #[test]
+    fn missing_or_impossible_merge_receipts_do_not_prove_an_empty_queue() {
+        let old = item(44, OutboxState::Queued);
+        for ids in [None, Some(vec![old.id]), Some(vec![OutboxId::new(8); 2])] {
+            let mut run = run(2);
+            run.follow(std::slice::from_ref(&old));
+            run.finish(ComposeId(10), ids.as_deref(), Some(&[]));
+            assert!(run.unqueued().is_empty());
+            assert_eq!(run.outcomes, [Outcome::Unsure, Outcome::Unsure]);
+            assert!(!run.settled());
+        }
+    }
+
+    #[test]
+    fn same_compose_id_cannot_give_a_merge_control_of_another_message() {
+        let mut run = run(2);
+        let ours = item(10, OutboxState::Queued);
+        let foreign = OutboxItem {
+            account: AccountId::new(2),
+            id: OutboxId::new(77),
+            ..ours.clone()
+        };
+        let draft = OutboxItem {
+            kind: OutboxKind::SaveDraft,
+            ..ours.clone()
+        };
+        run.observe(&[foreign.clone(), draft.clone()]);
+        run.canceled(foreign.account, ours.id);
+        run.finish(
+            ComposeId(10),
+            Some(&[ours.id]),
+            Some(&[foreign.clone(), draft]),
+        );
+        assert_eq!(run.outcomes, [Outcome::Unsure, Outcome::NotQueued]);
+        assert_eq!(run.cancelable(0), None);
+        run.observe(&[ours.clone(), foreign.clone()]);
+        assert_eq!(run.cancelable(0), Some(ours.id));
+        run.canceled(foreign.account, ours.id);
+        run.sent(ours.account, foreign.id);
+        assert_eq!(run.cancelable(0), Some(ours.id));
+    }
+
+    #[test]
+    fn the_same_sending_address_after_a_mailbox_switch_needs_fresh_review() {
+        let mut run = run(1);
+        let mut sender = ComposeSender {
+            account: AccountId::new(1),
+            identity: fluxmail_proto::IdentityId::new(1),
+            address: "ada@example.org".into(),
+            mailbox: 1,
+        };
+        run.change_sender(&sender);
+        assert!(run.uses_sender(&sender));
+        sender.mailbox = 3;
+        assert!(!run.uses_sender(&sender));
+    }
+
+    #[test]
     fn an_event_from_before_a_cancel_never_makes_it_read_as_sent() {
         let mut run = run(1);
+        run.finish(ComposeId(10), Some(&[OutboxId::new(10)]), None);
         run.observe(&[item(10, OutboxState::Queued)]);
         run.cancel(0);
         // Told before the entry was taken back, heard after.
         run.observe(&[item(10, OutboxState::Working)]);
         run.observe(&[]);
         assert_eq!(run.outcomes, [Outcome::Unsure]);
-        run.canceled(OutboxId::new(10));
+        run.canceled(AccountId::new(1), OutboxId::new(10));
         assert_eq!(run.outcomes, [Outcome::Canceled]);
     }
 }
