@@ -455,7 +455,7 @@ mod tests {
                 .execute(batch(other, open(), complete.clone()))
                 .is_err()
         );
-        for label in ["", " Lee", "Kim\nPrivate"] {
+        for label in ["", " Lee", "Kim\nPrivate", "\u{200b}", "\u{200d}\u{fe0f}"] {
             assert!(matches!(
                 engine.execute(batch(account, open(), TaskStepChange::Assign(label.into()))),
                 Err(Error::InvalidRecord(_))

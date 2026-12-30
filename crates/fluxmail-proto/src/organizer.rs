@@ -60,6 +60,28 @@ pub struct TaskStep {
 impl TaskStep {
     pub const MAX_TITLE: usize = 240;
 
+    /// For newly entered text. Invisible formatting, joiners and variation
+    /// selectors may be part of a name, but cannot be its entire content.
+    /// Keep storage validation separate so older checklists can be repaired
+    /// or restored without rewriting unrelated actions.
+    pub fn has_visible_text(text: &str) -> bool {
+        text.chars().any(|ch| {
+            !ch.is_whitespace()
+                && !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{00ad}' | '\u{034f}' | '\u{061c}'
+                        | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+                        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                        | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+                        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}'
+                        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+                        | '\u{e0000}'..='\u{e0fff}'
+                )
+        })
+    }
+
     pub fn is_valid(&self) -> bool {
         !self.title.is_empty()
             && valid_line(&self.title, Self::MAX_TITLE)
@@ -99,7 +121,7 @@ impl TaskStepSelection {
             return None;
         }
         if let TaskStepChange::Assign(name) = change
-            && (name.is_empty() || !MailTask::valid_label(name))
+            && (!MailTask::valid_label(name) || !TaskStep::has_visible_text(name))
         {
             return None;
         }
@@ -673,6 +695,30 @@ pub const RECEIPT_TERMS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_input_requires_content_but_preserves_multilingual_names_and_old_rows() {
+        for text in [
+            "",
+            " ",
+            "\u{200b}",
+            " \u{200d}\u{fe0f}",
+            "\u{2060}\u{feff}",
+            "\u{3164}",
+            "\u{e0061}",
+        ] {
+            assert!(!TaskStep::has_visible_text(text));
+        }
+        for text in ["李", "می\u{200c}نا", "Jo\u{308}", "👩\u{200d}💻"] {
+            assert!(TaskStep::has_visible_text(text));
+        }
+        let old = TaskStep {
+            title: "Review".into(),
+            person: "\u{200b}".into(),
+            done: false,
+        };
+        assert!(old.is_valid());
+    }
 
     #[test]
     fn step_owner_lookups_have_an_explicit_view_and_require_the_owner_on_the_wire() {
