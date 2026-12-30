@@ -293,7 +293,12 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 OrganizerView::Tasks(_)
                 | OrganizerView::TeamTasks { .. }
                 | OrganizerView::SelectedTasks(_) => stored.record.task.as_ref().is_some_and(|t| {
-                    contains(&t.note) || contains(&t.project) || contains(&t.person)
+                    contains(&t.note)
+                        || contains(&t.project)
+                        || contains(&t.person)
+                        || t.steps
+                            .iter()
+                            .any(|step| contains(&step.title) || contains(&step.person))
                 }),
                 OrganizerView::Expenses(_) => stored.record.expense.as_ref().is_some_and(|e| {
                     contains(&e.note) || contains(&e.number) || contains(&e.currency)

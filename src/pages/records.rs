@@ -399,6 +399,11 @@ impl Fields {
                     note,
                     project: team::read(self.project)?,
                     person: team::read(self.person)?,
+                    steps: record
+                        .task
+                        .as_ref()
+                        .map(|task| task.steps.clone())
+                        .unwrap_or_default(),
                 });
             }
             (Kind::Expense, false) => {

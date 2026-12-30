@@ -52,6 +52,9 @@ struct Entry {
     /// predates the labels silently discard them when restoring this task.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_labels: bool,
+    /// Require a reader that preserves action items, including other copies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_steps: bool,
     record: MessageRecord,
     /// Old readers reject unknown entry fields rather than silently
     /// dropping actions. A notes-only archive keeps its original format.
@@ -290,6 +293,12 @@ impl Engine {
                     .iter()
                     .chain(&source.record.other_tasks)
                     .any(|task| !task.project.is_empty() || !task.person.is_empty()),
+                task_steps: source
+                    .record
+                    .task
+                    .iter()
+                    .chain(&source.record.other_tasks)
+                    .any(|task| !task.steps.is_empty()),
                 record: source.record,
                 state: source.state,
             });

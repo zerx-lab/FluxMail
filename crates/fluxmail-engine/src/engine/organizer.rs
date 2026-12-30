@@ -255,6 +255,12 @@ fn validate(record: &MessageRecord) -> Result<(), Error> {
         if !MailTask::valid_label(&task.project) || !MailTask::valid_label(&task.person) {
             return Err(Error::InvalidRecord("invalid task label".to_owned()));
         }
+        if task.steps.len() > MailTask::MAX_STEPS
+            || task.steps.iter().any(|step| !step.is_valid())
+            || (task.status == TaskStatus::Done && task.has_open_steps())
+        {
+            return Err(Error::InvalidRecord("invalid follow-up actions".to_owned()));
+        }
         if !valid_text(&task.note, 2048)
             || task.remind_at.is_some_and(|at| {
                 task.status == TaskStatus::Done
@@ -568,6 +574,92 @@ mod tests {
         assert!(matches!(query(" LEE "), Ok(Response::TaskLabels(labels)) if labels == ["Lee"]));
         assert!(matches!(query("Budget"), Ok(Response::TaskLabels(labels)) if labels.is_empty()));
         assert!(matches!(query("A\nB"), Err(Error::InvalidSearch(_))));
+    }
+
+    #[test]
+    fn action_items_guard_completion_preserve_reminders_and_reject_stale_edits() {
+        use crate::Storage;
+        use fluxmail_proto::TaskStep;
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let account = fx.account("ada@example.org").id;
+        let folder = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(folder, 1, "Minutes", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let step = TaskStep {
+            title: "Send budget".to_owned(),
+            person: "Lee".to_owned(),
+            done: false,
+        };
+        let mut current = MessageRecord {
+            task: Some(MailTask {
+                remind_at: Some(2000),
+                steps: vec![step.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        engine
+            .set_message_record(id, &MessageRecord::default(), &current)
+            .unwrap();
+        for steps in [
+            vec![TaskStep::default()],
+            vec![TaskStep {
+                title: "x".repeat(TaskStep::MAX_TITLE + 1),
+                ..step.clone()
+            }],
+            vec![TaskStep {
+                title: "A\nB".into(),
+                ..step.clone()
+            }],
+            vec![TaskStep {
+                person: "A\u{202e}B".into(),
+                ..step.clone()
+            }],
+            vec![step.clone(); MailTask::MAX_STEPS + 1],
+        ] {
+            let mut edited = current.clone();
+            edited.task.as_mut().unwrap().steps = steps;
+            assert!(matches!(
+                engine.set_message_record(id, &current, &edited),
+                Err(Error::InvalidRecord(_))
+            ));
+        }
+        let mut closed = current.clone();
+        let task = closed.task.as_mut().unwrap();
+        task.status = TaskStatus::Done;
+        task.remind_at = None;
+        assert!(matches!(
+            engine.set_message_record(id, &current, &closed),
+            Err(Error::InvalidRecord(_))
+        ));
+        assert_eq!(engine.message_record(id).unwrap(), current);
+        let before = current.clone();
+        current
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .first_mut()
+            .unwrap()
+            .done = true;
+        engine.set_message_record(id, &before, &current).unwrap();
+        assert_eq!(fx.storage.next_task_reminder().unwrap(), Some((id, 2000)));
+        assert!(matches!(
+            engine.set_message_record(id, &before, &MessageRecord::default()),
+            Err(Error::RecordChanged)
+        ));
+        closed
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .clone_from(&current.task.as_ref().unwrap().steps);
+        engine.set_message_record(id, &current, &closed).unwrap();
+        assert_eq!(fx.storage.next_task_reminder().unwrap(), None);
+        assert_eq!(engine.message_record(id).unwrap(), closed);
     }
 
     #[test]

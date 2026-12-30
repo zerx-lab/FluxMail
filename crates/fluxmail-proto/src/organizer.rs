@@ -44,6 +44,27 @@ pub enum TaskLabelField {
     Person,
 }
 
+/// One action in a local follow-up, sharing its due date and reminder.
+/// The person is a private label, not an address or an assignment.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaskStep {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub person: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+impl TaskStep {
+    pub const MAX_TITLE: usize = 240;
+
+    pub fn is_valid(&self) -> bool {
+        !self.title.is_empty()
+            && valid_line(&self.title, Self::MAX_TITLE)
+            && MailTask::valid_label(&self.person)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailTask {
     pub status: TaskStatus,
@@ -59,18 +80,34 @@ pub struct MailTask {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub person: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<TaskStep>,
 }
 
 impl MailTask {
+    pub const MAX_STEPS: usize = 50;
+
+    pub fn has_open_steps(&self) -> bool {
+        self.steps.iter().any(|step| !step.done)
+    }
+
+    pub fn completed_steps(&self) -> usize {
+        self.steps.iter().filter(|step| step.done).count()
+    }
+
     /// Both labels appear on a single line in a handoff. An empty label
     /// deliberately removes the value.
     pub fn valid_label(text: &str) -> bool {
-        text.len() == text.trim().len()
-            && text.chars().count() <= 120
-            && !text.chars().any(|ch| {
-                ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
+        valid_line(text, 120)
     }
+}
+
+fn valid_line(text: &str, limit: usize) -> bool {
+    text.len() == text.trim().len()
+        && text.chars().count() <= limit
+        && !text.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -581,7 +618,7 @@ mod tests {
     fn task_labels_read_legacy_rows_and_distinguish_versions_without_changing_alarms() {
         let old = r#"{"status":"waiting","due":200,"remind_at":100,"note":"Private"}"#;
         let task: MailTask = serde_json::from_str(old).unwrap();
-        assert!(task.project.is_empty() && task.person.is_empty());
+        assert!(task.project.is_empty() && task.person.is_empty() && task.steps.is_empty());
         assert_eq!(serde_json::to_string(&task).unwrap(), old);
         let mut record = MessageRecord {
             task: Some(task.clone()),
@@ -604,6 +641,43 @@ mod tests {
             assert!(!MailTask::valid_label(invalid));
         }
         assert!(!MailTask::valid_label(&"项".repeat(121)));
+    }
+
+    #[test]
+    fn changing_only_one_action_keeps_both_versions_and_their_order() {
+        let first = TaskStep {
+            title: "定稿".into(),
+            person: "Chen".into(),
+            done: true,
+        };
+        let second = TaskStep {
+            title: "分发".into(),
+            person: "Kai".into(),
+            done: false,
+        };
+        let mut task = MailTask {
+            steps: vec![first, second],
+            ..Default::default()
+        };
+        assert!(task.has_open_steps());
+        assert_eq!(task.completed_steps(), 1);
+        let mut row = MessageRecord {
+            task: Some(task.clone()),
+            ..Default::default()
+        };
+        task.steps.last_mut().unwrap().done = true;
+        assert!(!task.has_open_steps());
+        for _ in 0..2 {
+            row.merge_copies(&MessageRecord {
+                task: Some(task.clone()),
+                ..Default::default()
+            });
+        }
+        assert_eq!(row.other_tasks, vec![task]);
+        assert!(row.task.as_ref().unwrap().has_open_steps());
+        let restored: MessageRecord =
+            serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
+        assert_eq!(restored, row);
     }
 
     #[test]

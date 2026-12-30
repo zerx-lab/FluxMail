@@ -254,6 +254,7 @@ fn record_parts_include_repeated_headers_in_the_combined_transfer_limit() {
             state: template.state,
             require_folder: false,
             task_labels: template.task_labels,
+            task_steps: template.task_steps,
         });
     }
     // The original file fits comfortably even though the sum of the parts
@@ -528,6 +529,16 @@ fn archived_versions_stay_inactive_and_keep_their_own_details() {
     let mut version = record(1100);
     combined.task.as_mut().unwrap().project = "Supply".into();
     version.task.as_mut().unwrap().person = "Taylor".into();
+    version
+        .task
+        .as_mut()
+        .unwrap()
+        .steps
+        .push(fluxmail_proto::TaskStep {
+            title: "Review price".into(),
+            person: "Xu".into(),
+            done: false,
+        });
     version.expense.as_mut().unwrap().number = "Other vendor reference".into();
     combined.merge_copies(&version);
     engine
@@ -535,14 +546,9 @@ fn archived_versions_stay_inactive_and_keep_their_own_details() {
         .unwrap();
     assert_eq!(fx.storage.next_task_reminder().unwrap(), Some((id, 2000)));
     let data = engine.record_archive(who).unwrap().data;
-    assert!(
-        Archive::parse(&data)
-            .unwrap()
-            .entries
-            .first()
-            .unwrap()
-            .task_labels
-    );
+    let archived = Archive::parse(&data).unwrap();
+    let entry = archived.entries.first().unwrap();
+    assert!(entry.task_labels && entry.task_steps);
     fx.storage
         .clone()
         .set_message_record(id, &MessageRecord::default())
@@ -559,6 +565,10 @@ fn archived_versions_stay_inactive_and_keep_their_own_details() {
     assert!(repeat.additions.is_empty());
 
     let mut invalid = combined.clone();
+    invalid.other_tasks.first_mut().unwrap().status = TaskStatus::Done;
+    invalid.other_tasks.first_mut().unwrap().remind_at = None;
+    assert!(matches!(validate(&invalid), Err(Error::InvalidRecord(_))));
+    invalid = combined.clone();
     invalid.other_tasks.first_mut().unwrap().note = "x".repeat(2049);
     assert!(matches!(validate(&invalid), Err(Error::InvalidRecord(_))));
     invalid = combined.clone();

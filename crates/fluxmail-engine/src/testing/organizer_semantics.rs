@@ -472,6 +472,68 @@ fn organizer_team_filters_count_and_page_only_current_tasks_in_the_chosen_accoun
 }
 
 #[test]
+fn organizer_searches_action_items_on_the_current_follow_up_before_paging() {
+    let mut db = empty_storage();
+    let owner = account(&mut db);
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox);
+    let minutes = |title: &str, person: &str| MailTask {
+        project: "Launch".into(),
+        person: "Chair".into(),
+        steps: vec![fluxmail_proto::TaskStep {
+            title: title.into(),
+            person: person.into(),
+            done: true,
+        }],
+        ..task(TaskStatus::Open)
+    };
+    for (uid, title, person) in [
+        (1, "成本核验", "Lucy"),
+        (2, "Publish", "Lucy"),
+        (3, "Audit", "Amy"),
+    ] {
+        let id = insert(&mut db, inbox, mail(uid, "Meeting", &[]));
+        let record = MessageRecord {
+            task: Some(minutes(title, person)),
+            other_tasks: vec![minutes("Cancelled", "Devon")],
+            expense: Some(expense(ExpenseStatus::Pending)),
+            ..Default::default()
+        };
+        db.set_message_record(id, &record).unwrap();
+    }
+    let mut request = query(OrganizerView::Tasks(TaskFilter::Active));
+    request.account = Some(owner);
+    request.limit = 1;
+    for (term, count) in [
+        ("核验", 1),
+        ("lucy", 2),
+        ("PUBLISH", 1),
+        ("Devon", 0),
+        ("Cancelled", 0),
+        ("steps", 0),
+    ] {
+        request.text = term.to_owned();
+        let result = db.organizer(&request).unwrap();
+        assert_eq!(result.rows, count, "{term}");
+        assert_eq!(result.next.is_some(), count > 1);
+    }
+    request.text = "lUcY".to_owned();
+    request.view = OrganizerView::TeamTasks {
+        filter: TaskFilter::Active,
+        project: Some("Launch".into()),
+        person: Some("Chair".into()),
+    };
+    assert_eq!(db.organizer(&request).unwrap().rows, 2);
+    request.view = OrganizerView::TeamTasks {
+        filter: TaskFilter::Active,
+        project: None,
+        person: Some("Lucy".into()),
+    };
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+    request.view = OrganizerView::Expenses(fluxmail_proto::ExpenseFilter::All);
+    assert_eq!(db.organizer(&request).unwrap().rows, 0);
+}
+
+#[test]
 fn project_week_counts_each_message_once_before_paging_and_never_guesses_completion_time() {
     use fluxmail_proto::OrganizerPage;
 

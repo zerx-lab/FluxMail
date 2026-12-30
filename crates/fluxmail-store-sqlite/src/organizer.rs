@@ -771,7 +771,10 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             | OrganizerView::SelectedTasks(_) => {
                 " OR instr(lower(json_extract(r.record, '$.task.note')),needle)
                   OR instr(lower(json_extract(r.record, '$.task.project')),needle)
-                  OR instr(lower(json_extract(r.record, '$.task.person')),needle)"
+                  OR instr(lower(json_extract(r.record, '$.task.person')),needle)
+                  OR EXISTS(SELECT 1 FROM json_each(r.record, '$.task.steps') AS action
+                       WHERE instr(lower(json_extract(action.value,'$.title')),needle)
+                          OR instr(lower(json_extract(action.value,'$.person')),needle))"
             }
             OrganizerView::Expenses(_) => {
                 " OR instr(lower(json_extract(r.record, '$.expense.note')),needle)
