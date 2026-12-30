@@ -50,6 +50,7 @@ fn capture(state: Center) -> Option<Filters> {
         period,
         project: values.project,
         person: values.person,
+        owner: values.owner,
         text: state.term.get(),
     })
 }
@@ -59,6 +60,7 @@ fn describe(filters: &Filters) -> String {
     let labels = team::Values {
         project: filters.project.clone(),
         person: filters.person.clone(),
+        owner: filters.owner.clone(),
     };
     parts.extend(labels.summary());
     if !filters.text.is_empty() {
@@ -132,6 +134,7 @@ impl Editor {
             state.team.set(team::Values {
                 project: preset.filters.project,
                 person: preset.filters.person,
+                owner: preset.filters.owner,
             });
             state.draft.set(preset.filters.text);
             state.search();

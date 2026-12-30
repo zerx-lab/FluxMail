@@ -78,6 +78,15 @@ impl Form {
 
     fn fields(self) -> impl IntoElement {
         let store = self.state.store;
+        let hint = if self
+            .state
+            .team
+            .with_untracked(|values| values.owner.is_some())
+        {
+            "organizer.team.progress_owner_hint"
+        } else {
+            "organizer.team.progress_hint"
+        };
         let id = move || self.account.with(|value| value.as_ref().map(|(id, _)| *id));
         let select = move |account| {
             if id() == Some(account) {
@@ -108,7 +117,7 @@ impl Form {
                     .child(
                         ui::dialog_body()
                             .gap_3()
-                            .child(ui::note(tr("organizer.team.progress_hint")))
+                            .child(ui::note(tr(hint)))
                             .child(
                                 ui::menu(
                                     ui::menu_button(

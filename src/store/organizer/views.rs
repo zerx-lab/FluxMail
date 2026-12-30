@@ -33,6 +33,8 @@ pub(crate) struct Filters {
     pub period: Period,
     pub project: Option<String>,
     pub person: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub text: String,
 }
 
@@ -60,6 +62,11 @@ impl Preset {
                 .person
                 .as_deref()
                 .is_none_or(MailTask::valid_label)
+            && self.filters.owner.as_deref().is_none_or(|owner| {
+                self.filters.period == Period::OpenSteps
+                    && !owner.is_empty()
+                    && MailTask::valid_label(owner)
+            })
     }
 }
 
@@ -131,7 +138,7 @@ impl Store {
         self.task_views.with(|book| {
             book.0
                 .iter()
-                .filter(|(owner, _)| owner == scope)
+                .filter(|(owner, preset)| owner == scope && preset.valid())
                 .map(|(_, preset)| preset.clone())
                 .collect()
         })
@@ -199,6 +206,7 @@ mod tests {
                 period,
                 project: Some("Launch".into()),
                 person: Some(String::new()),
+                owner: None,
                 text: "Budget".into(),
             },
         }
@@ -223,6 +231,53 @@ mod tests {
         let read: Book = serde_json::from_str(&json).unwrap();
         assert!(read == book);
         assert!(!scope.present(&[account("new-private-id")]));
+    }
+
+    #[test]
+    fn task_views_restore_an_exact_action_owner_alongside_older_open_action_filters() {
+        let previous = r#"{"period":"open_steps","project":"Launch","person":"","text":"Budget"}"#;
+        let old: Filters = serde_json::from_str(previous).unwrap();
+        assert!(old == preset("Earlier", Period::OpenSteps).filters);
+        assert_eq!(serde_json::to_string(&old).unwrap(), previous);
+
+        let scope = MailboxKey::of(&account("project"));
+        let mut book = Book::default();
+        let mut owned = preset("Review", Period::OpenSteps);
+        owned.filters.owner = Some("Lee".into());
+        book.change(&scope, None, Some(owned.clone())).unwrap();
+        book.change(&scope, None, Some(preset("Earlier", Period::OpenSteps)))
+            .unwrap();
+        let mut read: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        assert!(read == book);
+        let mut stale = owned.clone();
+        stale.filters.owner = None;
+        assert_eq!(read.change(&scope, Some(&stale), None), Err(CHANGED));
+        assert!(read == book);
+    }
+
+    #[test]
+    fn invalid_action_owner_views_cannot_replace_or_broaden_a_saved_filter() {
+        let scope = MailboxKey::of(&account("project"));
+        let mut book = Book::default();
+        let mut saved = preset("Review", Period::OpenSteps);
+        saved.filters.owner = Some("Lee".into());
+        book.change(&scope, None, Some(saved.clone())).unwrap();
+        for (period, name) in [
+            (Period::Waiting, "Lee"),
+            (Period::UnassignedSteps, "Lee"),
+            (Period::OpenSteps, ""),
+            (Period::OpenSteps, " Lee "),
+            (Period::OpenSteps, "Lee\nKim"),
+        ] {
+            let mut next = preset("Review", period);
+            next.filters.owner = Some(name.into());
+            assert!(!next.valid());
+            assert_eq!(
+                book.change(&scope, Some(&saved), Some(next)),
+                Err("organizer.team.views_invalid")
+            );
+        }
+        assert!(book.0 == vec![(scope, saved)]);
     }
 
     #[test]

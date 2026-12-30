@@ -3,10 +3,10 @@
 
 use std::rc::Rc;
 
-use fluxmail_proto::{AccountId, OrganizerItem, OrganizerView, TaskLabelField};
+use fluxmail_proto::{AccountId, OrganizerItem, OrganizerView, TaskFilter, TaskLabelField};
 use nsh_core::prelude::*;
 
-use super::{Center, schedule};
+use super::{Center, Filter, schedule};
 use crate::{
     i18n::tr,
     pages::records::team,
@@ -20,26 +20,42 @@ pub(super) const CHANGED: Message = Message::Label("organizer.team.scope_changed
 pub(super) struct Values {
     pub(super) project: Option<String>,
     pub(super) person: Option<String>,
+    pub(super) owner: Option<String>,
 }
 
 impl Values {
     fn active(&self) -> bool {
-        self.project.is_some() || self.person.is_some()
+        self.project.is_some() || self.person.is_some() || self.owner.is_some()
     }
 
     pub(super) fn filter(&self, view: OrganizerView) -> OrganizerView {
-        match view {
-            OrganizerView::Tasks(filter) if self.active() => OrganizerView::TeamTasks {
+        match (view, &self.owner) {
+            (OrganizerView::Tasks(TaskFilter::OpenSteps), Some(owner)) => {
+                OrganizerView::StepTasks {
+                    project: self.project.clone(),
+                    person: self.person.clone(),
+                    owner: owner.clone(),
+                }
+            }
+            (OrganizerView::Tasks(filter), _) if self.active() => OrganizerView::TeamTasks {
                 filter,
                 project: self.project.clone(),
                 person: self.person.clone(),
             },
-            other => other,
+            (other, _) => other,
         }
     }
 
     pub(super) fn summary(&self) -> Option<String> {
         let mut lines = Vec::new();
+        // Keep the action owner visible even when the remaining labels
+        // have to truncate on a phone.
+        if let Some(owner) = &self.owner {
+            lines.push(nsh_core::t!(
+                "organizer.team.step_owner_line",
+                owner = owner
+            ));
+        }
         if let Some(project) = &self.project {
             lines.push(if project.is_empty() {
                 nsh_core::t!("organizer.team.no_project")
@@ -90,6 +106,14 @@ pub(super) fn account(rows: &[OrganizerItem]) -> Result<AccountId, Message> {
     Ok(id)
 }
 
+fn filter_title(filter: Filter) -> &'static str {
+    if filter == Filter::OpenSteps {
+        "organizer.team.step_filter"
+    } else {
+        "organizer.team.filter"
+    }
+}
+
 pub(super) fn filter_button(state: Center) -> impl IntoElement {
     let open =
         move || {
@@ -107,7 +131,7 @@ pub(super) fn filter_button(state: Center) -> impl IntoElement {
             });
         };
     dynamic(move || {
-        let label = tr("organizer.team.filter");
+        let label = tr(filter_title(state.filter.get()));
         let button = if !ui::is_cramped() {
             ui::sized_button(Variant::Outline, ButtonSize::Sm, label)
         } else if state.team.with(Values::active) {
@@ -215,6 +239,8 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
     ui::defer_form_sync();
     let store = state.store;
     let editing = matches!(mode, Mode::Batch(_));
+    let filter = state.filter.get_untracked();
+    let with_owner = !editing && filter == Filter::OpenSteps;
     let error = signal(None::<Message>);
     let initial = if editing {
         Values::default()
@@ -224,6 +250,7 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
     let active = initial.active();
     let project = Label::new(initial.project);
     let person = Label::new(initial.person);
+    let owner = Label::new(initial.owner);
     let selected = state.team_target;
     let available = computed(move || {
         selected.with(|target| {
@@ -238,6 +265,7 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
             batch(|| {
                 project.reset();
                 person.reset();
+                owner.reset();
                 error.set(None);
                 selected.set(Target::capture(store, next));
             });
@@ -252,9 +280,10 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
     let title = if editing {
         "organizer.team.batch"
     } else {
-        "organizer.team.filter"
+        filter_title(filter)
     };
     let summary = match &mode {
+        Mode::Filter if with_owner => nsh_core::t!("organizer.team.step_filter_hint"),
         Mode::Filter => nsh_core::t!("organizer.team.filter_hint"),
         Mode::Batch(rows) => nsh_core::t!("organizer.team.batch_hint", count = rows.len()),
     };
@@ -268,10 +297,23 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
         if state.busy.get_untracked() {
             return;
         }
-        let changes = project
-            .value()
-            .and_then(|project| person.value().map(|person| Values { project, person }));
-        let values = match changes {
+        if state.filter.get_untracked() != filter {
+            error.set(Some(CHANGED));
+            return;
+        }
+        let read = || {
+            Ok(Values {
+                project: project.value()?,
+                person: person.value()?,
+                owner: if with_owner {
+                    let name = team::read_owner(owner.name)?;
+                    (!name.is_empty()).then_some(name)
+                } else {
+                    None
+                },
+            })
+        };
+        let values = match read() {
             Err(issue) => {
                 error.set(Some(issue));
                 return;
@@ -282,6 +324,11 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
         match &mode {
             Mode::Filter => batch(|| {
                 state.switch_account(Some(target.id));
+                // A different account clears any previous saved view.
+                // Keep the filter explicitly reviewed in this dialog.
+                if with_owner {
+                    state.filter.set(Filter::OpenSteps);
+                }
                 state.view_source.set(Some(target.key));
                 state.team.set(values);
                 state.search();
@@ -307,6 +354,7 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
         .child(ui::dialog_header(tr(title), close))
         .child(
             scroll()
+                .keyboard_taps(KeyboardTaps::Handled)
                 .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))
                 .style_when(|| !ui::is_compact(), |s| s.max_h(px(460.0)))
                 .child(
@@ -350,6 +398,9 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
                             Some(untracked(|| {
                                 view()
                                     .gap_3()
+                                    .child(with_owner.then(|| {
+                                        owner.input(state, id, TaskLabelField::StepOwner, false)
+                                    }))
                                     .child(project.input(
                                         state,
                                         id,
@@ -401,7 +452,10 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
                         }),
                     )
                     .disabled(move || {
-                        available.get().is_none() || (!project.active() && !person.active())
+                        available.get().is_none()
+                            || !(project.active()
+                                || person.active()
+                                || with_owner && owner.active())
                     })
                     .on_press(apply),
                 ),

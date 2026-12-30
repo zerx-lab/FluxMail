@@ -3,6 +3,9 @@
 use super::*;
 use fluxmail_proto::TaskStep;
 
+#[path = "step_filters/owner.rs"]
+mod owner;
+
 const FILTER: &str = "role:button[Filter messages]";
 const OPEN_ACTIONS: &str = "role:menuitemradio[Open actions]";
 const UNASSIGNED: &str = "role:menuitemradio[Unassigned actions]";

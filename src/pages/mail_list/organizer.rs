@@ -768,6 +768,9 @@ fn controls(state: Center) -> impl IntoElement {
                             return;
                         }
                         batch(|| {
+                            if filter != Filter::OpenSteps {
+                                state.team.update(|values| values.owner = None);
+                            }
                             state.filter.set(filter);
                             state.search();
                         })
