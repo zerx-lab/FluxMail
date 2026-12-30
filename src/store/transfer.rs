@@ -5,6 +5,8 @@
 //! started it: leaving settings neither stops it nor loses its result. Only
 //! an export can be stopped once it runs: it changes no mail.
 
+#[cfg(test)]
+mod export_tests;
 mod files;
 mod pop3;
 mod retry;
@@ -571,14 +573,14 @@ impl Store {
     /// Reads the size of `path`, which the engine calls `name`, until export
     /// `id` ends. A stop pressed before the engine began the export found
     /// nothing to stop, so it is sent again.
-    fn follow_export(self, id: u64, path: PathBuf, name: Option<String>) {
+    fn follow_export(self, id: u64, path: PathBuf, name: String) {
         self.run_operation(async move {
             loop {
                 timer(PROGRESS_INTERVAL).await;
                 let Some(stopping) = self.stopping(id) else {
                     return;
                 };
-                if stopping && let Some(name) = &name {
+                if stopping {
                     self.send_stop(name.clone()).await;
                 }
                 let path = path.clone();
@@ -1027,14 +1029,12 @@ impl Store {
         if self.stopping(id) == Some(true) {
             return Err(Message::Label("data.export.stopped"));
         }
-        let query = query(name.clone());
+        // The engine registers the actual output, never the previous backup
+        // we may replace after successful publication.
+        self.update_transfer(id, |now| now.path = Some(name.clone()));
+        self.follow_export(id, path.to_owned(), name.clone());
+        let query = query(name);
         let archive = matches!(query, Query::ExportArchive { .. });
-        // Only ExportMail registers its path with the engine. An exact
-        // archive can still be cancelled before publication, but sending
-        // its path to StopExport would never stop its writer.
-        let registered = (!archive).then_some(name);
-        self.update_transfer(id, |now| now.path.clone_from(&registered));
-        self.follow_export(id, path.to_owned(), registered);
         match self.request(query).await? {
             Response::ExportMail(report) if !archive => Ok(report),
             Response::ExportArchive(report) if archive => Ok(report),
