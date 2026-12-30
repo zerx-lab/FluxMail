@@ -9,6 +9,8 @@ use fluxmail_proto::{
 use super::identity::{Harness, Server};
 use super::*;
 
+mod calendars;
+
 fn jmap() -> ServerSettings {
     ServerSettings::Jmap(JmapSettings {
         session_url: "https://mail.example.com/jmap".to_owned(),

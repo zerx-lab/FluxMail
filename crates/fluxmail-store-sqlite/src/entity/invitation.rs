@@ -12,6 +12,9 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub account_id: i64,
+    /// A shared and a personal mailbox may receive the very same UID.
+    #[sea_orm(primary_key, auto_increment = false, default_value = 0)]
+    pub parking: i64,
     #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]
     pub uid: String,
     #[sea_orm(primary_key, auto_increment = false, column_type = "Text")]

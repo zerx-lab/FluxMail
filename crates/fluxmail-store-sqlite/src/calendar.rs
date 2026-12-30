@@ -103,7 +103,7 @@ const EVENT_COLUMNS: &str = "id, calendar_id, uid, summary, description, locatio
 pub(crate) fn calendars(db: &impl ConnectionTrait) -> Result<Vec<Calendar>, StorageError> {
     query(
         db,
-        "SELECT id, name, color, kind, account_id, enabled, read_only FROM calendars ORDER BY id",
+        "SELECT id, name, color, kind, account_id, enabled, read_only FROM calendars WHERE parking = 0 ORDER BY id",
         Vec::new(),
     )?
     .iter()
@@ -159,7 +159,7 @@ pub(crate) fn update_calendar(
     write(db, |txn| {
         let changed = exec(
             txn,
-            "UPDATE calendars SET name = ?, color = ?, enabled = ? WHERE id = ?",
+            "UPDATE calendars SET name = ?, color = ?, enabled = ? WHERE id = ? AND parking = 0",
             vec![
                 calendar.name.clone().into(),
                 color.clone().into(),
@@ -178,7 +178,7 @@ pub(crate) fn delete_calendar(
     write(db, |txn| {
         let removed = exec(
             txn,
-            "DELETE FROM calendars WHERE id = ?",
+            "DELETE FROM calendars WHERE id = ? AND parking = 0",
             vec![id.get().into()],
         )?;
         if removed > 0 {
@@ -198,11 +198,18 @@ pub(crate) fn delete_calendar(
     })
 }
 
+// Even an exact id from a still-open tab must not resolve while its
+// delegated mailbox is closed. Keep local and disabled calendars queryable.
+const ACTIVE_EVENT: &str = "calendar_id IN (SELECT id FROM calendars WHERE parking = 0)";
+const ACTIVE_FIRE: &str = "EXISTS (SELECT 1 FROM calendar_events e JOIN calendars c
+    ON e.calendar_id = c.id WHERE e.id = calendar_reminder_fires.event_id AND c.parking = 0)";
+
 pub(crate) fn calendar_event(
     db: &impl ConnectionTrait,
     id: CalendarEventId,
 ) -> Result<Option<CalendarEvent>, StorageError> {
-    let sql = format!("SELECT {EVENT_COLUMNS} FROM calendar_events WHERE id = ?");
+    let sql =
+        format!("SELECT {EVENT_COLUMNS} FROM calendar_events WHERE id = ? AND {ACTIVE_EVENT}");
     query(db, &sql, vec![id.get().into()])?
         .first()
         .map(event_row)
@@ -215,7 +222,7 @@ pub(crate) fn calendar_event_by_uid(
     uid: &str,
 ) -> Result<Option<CalendarEvent>, StorageError> {
     let sql = format!(
-        "SELECT {EVENT_COLUMNS} FROM calendar_events WHERE calendar_id = ? AND uid = ? LIMIT 1"
+        "SELECT {EVENT_COLUMNS} FROM calendar_events WHERE calendar_id = ? AND uid = ? AND {ACTIVE_EVENT} LIMIT 1"
     );
     query(db, &sql, vec![calendar.get().into(), uid.to_owned().into()])?
         .first()
@@ -232,7 +239,7 @@ pub(crate) fn calendar_events(
     // by a day so expansion can compare them in the queried zone.
     let sql = format!(
         "SELECT {EVENT_COLUMNS} FROM calendar_events \
-         WHERE recurrence IS NOT NULL OR (start_seconds < ? AND end_seconds > ?) \
+         WHERE {ACTIVE_EVENT} AND (recurrence IS NOT NULL OR (start_seconds < ? AND end_seconds > ?)) \
          ORDER BY start_seconds, id"
     );
     query(
@@ -277,12 +284,35 @@ const INSERT_EVENT: &str = "INSERT INTO calendar_events (calendar_id, uid, summa
              status, organizer, attendees, reminders, message_id, created, updated) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
+fn active_calendar(db: &impl ConnectionTrait, id: CalendarId) -> Result<bool, StorageError> {
+    Ok(!query(
+        db,
+        "SELECT 1 FROM calendars WHERE id = ? AND parking = 0",
+        vec![id.get().into()],
+    )?
+    .is_empty())
+}
+
+fn require_calendar(db: &impl ConnectionTrait, id: CalendarId) -> Result<(), StorageError> {
+    if active_calendar(db, id)? {
+        Ok(())
+    } else {
+        Err(StorageError::backend(std::io::Error::other(
+            "calendar is no longer available",
+        )))
+    }
+}
+
 pub(crate) fn import_events(
     db: &DatabaseConnection,
     events: &[CalendarEvent],
 ) -> Result<(), StorageError> {
     write(db, |txn| {
+        let mut checked = std::collections::HashSet::new();
         for event in events {
+            if checked.insert(event.calendar) {
+                require_calendar(txn, event.calendar)?;
+            }
             exec(txn, INSERT_EVENT, event_values(event)?)?;
         }
         Ok(())
@@ -296,6 +326,7 @@ pub(crate) fn insert_calendar_event(
 ) -> Result<CalendarEvent, StorageError> {
     let values = event_values(event)?;
     write(db, |txn| {
+        require_calendar(txn, event.calendar)?;
         debug_assert_eq!(INSERT_EVENT.matches('?').count(), values.len());
         exec(txn, INSERT_EVENT, values.clone())?;
         let rows = query(txn, "SELECT last_insert_rowid() AS id", Vec::new())?;
@@ -318,12 +349,17 @@ pub(crate) fn update_calendar_event(
     let mut values = event_values(event)?;
     values.push(event.id.get().into());
     write(db, |txn| {
+        if !active_calendar(txn, event.calendar)? {
+            return Ok(false);
+        }
         let changed = exec(
             txn,
-            "UPDATE calendar_events SET calendar_id = ?, uid = ?, summary = ?, description = ?, \
+            &format!(
+                "UPDATE calendar_events SET calendar_id = ?, uid = ?, summary = ?, description = ?, \
              location = ?, start_json = ?, end_json = ?, start_seconds = ?, end_seconds = ?, \
              recurrence = ?, exdates = ?, overrides = ?, status = ?, organizer = ?, \
-             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ? WHERE id = ?",
+             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ? WHERE id = ? AND {ACTIVE_EVENT}"
+            ),
             values.clone(),
         )?;
         Ok(changed > 0)
@@ -337,7 +373,7 @@ pub(crate) fn delete_calendar_event(
     write(db, |txn| {
         let changed = exec(
             txn,
-            "DELETE FROM calendar_events WHERE id = ?",
+            &format!("DELETE FROM calendar_events WHERE id = ? AND {ACTIVE_EVENT}"),
             vec![id.get().into()],
         )?;
         if changed == 0 {
@@ -388,7 +424,7 @@ pub(crate) fn calendar_reminder_by_token(
     query(
         db,
         &format!(
-            "SELECT event_id, {FIRE_COLUMNS} FROM calendar_reminder_fires WHERE notice_token = ?"
+            "SELECT event_id, {FIRE_COLUMNS} FROM calendar_reminder_fires WHERE notice_token = ? AND {ACTIVE_FIRE}"
         ),
         vec![token.to_owned().into()],
     )?
@@ -402,7 +438,7 @@ pub(crate) fn snoozed_calendar_reminders(
 ) -> Result<Vec<(CalendarEventId, CalendarReminderFire)>, StorageError> {
     query(
         db,
-        &format!("SELECT event_id, {FIRE_COLUMNS} FROM calendar_reminder_fires WHERE snoozed_until IS NOT NULL"),
+        &format!("SELECT event_id, {FIRE_COLUMNS} FROM calendar_reminder_fires WHERE snoozed_until IS NOT NULL AND {ACTIVE_FIRE}"),
         Vec::new(),
     )?.iter().map(fired_event).collect()
 }
@@ -415,8 +451,10 @@ pub(crate) fn calendar_reminder_fired(
 ) -> Result<bool, StorageError> {
     let rows = query(
         db,
-        "SELECT 1 AS held FROM calendar_reminder_fires \
-         WHERE event_id = ? AND occurrence = ? AND minutes_before = ?",
+        &format!(
+            "SELECT 1 AS held FROM calendar_reminder_fires \
+         WHERE event_id = ? AND occurrence = ? AND minutes_before = ? AND {ACTIVE_FIRE}"
+        ),
         vec![event.get().into(), occurrence.into(), minutes_before.into()],
     )?;
     Ok(!rows.is_empty())
@@ -453,6 +491,15 @@ pub(crate) fn save_calendar_reminder(
     previous: Option<&str>,
 ) -> Result<bool, StorageError> {
     write(db, |txn| {
+        if query(
+            txn,
+            &format!("SELECT 1 FROM calendar_events WHERE id = ? AND {ACTIVE_EVENT}"),
+            vec![event.get().into()],
+        )?
+        .is_empty()
+        {
+            return Ok(false);
+        }
         if let Some(token) = previous {
             let changed = exec(
                 txn,
@@ -476,7 +523,9 @@ pub(crate) fn save_calendar_reminder(
         // Keep a season of fires; older events cannot remind again.
         exec(
             txn,
-            "DELETE FROM calendar_reminder_fires WHERE snoozed_until IS NULL AND fired_at < ?",
+            &format!(
+                "DELETE FROM calendar_reminder_fires WHERE snoozed_until IS NULL AND fired_at < ? AND {ACTIVE_FIRE}"
+            ),
             vec![fire.fired_at.saturating_sub(90 * 86_400).into()],
         )?;
         Ok(inserted)

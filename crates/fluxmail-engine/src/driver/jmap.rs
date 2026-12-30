@@ -1,6 +1,6 @@
 //! JMAP accounts, including their account-wide EventSource stream.
 
-use fluxmail_proto::{AccountId, JmapAccount, JmapSettings, ServerSettings};
+use fluxmail_proto::{AccountId, Event, JmapAccount, JmapSettings, ServerSettings};
 
 use super::credentials;
 use super::store::StoreDriver;
@@ -13,8 +13,11 @@ use crate::{AddressBookSession, Error, IdleOutcome, Login, StoreSession};
 pub(super) fn connect(ctx: &Ctx<'_>, settings: &JmapSettings) -> Result<Box<dyn Driver>, Error> {
     let session = open(ctx.shared, ctx.account, settings, None)?;
     if let Some(opened) = session.opened_account() {
-        ctx.lock()?
-            .set_opened_mailbox(ctx.account, &mailbox_name(settings, opened))?;
+        let mut storage = ctx.lock()?;
+        if storage.set_opened_mailbox(ctx.account, &mailbox_name(settings, opened))? {
+            storage.publish(Event::CalendarsChanged);
+            storage.wake_snooze();
+        }
     }
     Ok(Box::new(StoreDriver::new(
         session,

@@ -2,6 +2,8 @@
 //! switched away from. No local alarm should fire while its mailbox is
 //! closed, or be mistaken for mail in a different shared mailbox.
 
+mod calendars;
+
 use std::collections::{BTreeSet, HashMap};
 
 use fluxmail_engine::{ParkedMatches, StorageError};
@@ -17,22 +19,32 @@ use crate::organizer;
 
 /// Notes the mailbox the account has open, by a name no other one has.
 pub(crate) fn set_opened(
-    db: &impl ConnectionTrait,
+    db: &DatabaseConnection,
     account: AccountId,
     opened: &str,
-) -> Result<(), StorageError> {
-    exec(
-        db,
-        "UPDATE accounts SET opened_mailbox = ?1 WHERE id = ?2 AND opened_mailbox IS NOT ?1",
-        vec![opened.into(), account.get().into()],
-    )?;
-    Ok(())
+) -> Result<bool, StorageError> {
+    write(db, |txn| {
+        let previous = calendars::opened(txn, account)?;
+        if previous.as_deref() == Some(opened) {
+            return Ok(false);
+        }
+        // The server can change its preferred mailbox between sessions.
+        let parked = previous.is_some() && calendars::park(txn, account, previous.as_deref())?;
+        exec(
+            txn,
+            "UPDATE accounts SET opened_mailbox = ? WHERE id = ?",
+            vec![opened.into(), account.get().into()],
+        )?;
+        Ok(calendars::restore(txn, account, opened)? || parked)
+    })
 }
 
 /// Parks what the messages in the account's server mailboxes would lose with
 /// their rows, and forgets which mailbox is open: the next one has not been
 /// opened yet.
 pub(crate) fn park(db: &impl ConnectionTrait, account: AccountId) -> Result<(), StorageError> {
+    let previous = calendars::opened(db, account)?;
+    calendars::park(db, account, previous.as_deref())?;
     exec(
         db,
         &format!(

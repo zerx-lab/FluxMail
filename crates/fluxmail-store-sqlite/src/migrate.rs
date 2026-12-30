@@ -720,7 +720,41 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CONTACT_DIRECTORY_STEP,
     // There is no safe way to infer local authorship from existing iTIP mail.
     "ALTER TABLE invitations ADD COLUMN organizer_proof TEXT;",
+    CALENDAR_PARKING_STEP,
 ];
+
+/// Keep calendar/event ids, deferred reminders and organizer evidence intact
+/// across mailbox switches. Existing data belongs to the current scope (0).
+const CALENDAR_PARKING_STEP: &str = "CREATE TABLE calendar_parking (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        opened TEXT,
+        UNIQUE (account_id, opened)
+    ) STRICT;
+    ALTER TABLE calendars ADD COLUMN parking INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE scoped_invitations (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        parking INTEGER NOT NULL DEFAULT 0,
+        uid TEXT NOT NULL,
+        instance TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        cancelled INTEGER NOT NULL,
+        organizer TEXT,
+        response TEXT,
+        attendees TEXT NOT NULL,
+        sent_by TEXT,
+        stamp INTEGER,
+        sender TEXT,
+        organizer_proof TEXT,
+        PRIMARY KEY (account_id, parking, uid, instance)
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO scoped_invitations
+        (account_id, uid, instance, sequence, cancelled, organizer, response,
+         attendees, sent_by, stamp, sender, organizer_proof)
+    SELECT account_id, uid, instance, sequence, cancelled, organizer, response,
+           attendees, sent_by, stamp, sender, organizer_proof FROM invitations;
+    DROP TABLE invitations;
+    ALTER TABLE scoped_invitations RENAME TO invitations;";
 
 /// Make directory queries independent of the size of photos and notes.
 const CONTACT_DIRECTORY_STEP: &str = "ALTER TABLE contacts ADD COLUMN department TEXT;

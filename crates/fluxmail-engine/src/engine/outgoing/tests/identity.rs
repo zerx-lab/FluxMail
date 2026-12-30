@@ -33,10 +33,14 @@ pub(super) struct ServerState {
     /// Refuses every change with this error while set.
     pub(super) refusal: Option<RemoteError>,
     pub(super) gate: Option<GateReceiver<()>>,
+    /// ConfigureAccount checks the credentials before it opens the worker.
+    pub(super) verify_before_gate: bool,
     /// The folders made on the server: parent, name and role asked for.
     pub(super) made: Vec<(Option<String>, String, Option<MailboxRole>)>,
     /// What the session lists as the person's accounts.
     pub(super) accounts: Vec<JmapAccount>,
+    /// The mailbox the server chooses when the person asks for its default.
+    pub(super) preferred: Option<String>,
     /// The mail in the inbox of each of `accounts`, by the account's id.
     pub(super) mail: BTreeMap<String, Vec<RemoteItem>>,
     /// The server shares mailboxes (JMAP principals).
@@ -106,7 +110,14 @@ fn unexpected<T>() -> Result<T, RemoteError> {
 
 impl StoreConnector for Server {
     fn connect(&self, _: &str, _: &Login<'_>) -> Result<Box<dyn StoreSession>, RemoteError> {
-        let gate = self.state().gate.take();
+        let gate = {
+            let mut state = self.state();
+            if std::mem::take(&mut state.verify_before_gate) {
+                None
+            } else {
+                state.gate.take()
+            }
+        };
         if let Some(gate) = gate {
             gate.recv_timeout(Duration::from_secs(5)).unwrap();
         }
@@ -119,10 +130,13 @@ impl StoreConnector for Server {
         login: &Login<'_>,
         account: Option<&str>,
     ) -> Result<Box<dyn StoreSession>, RemoteError> {
-        self.available(account)?;
+        let opened = account
+            .map(str::to_owned)
+            .or_else(|| self.state().preferred.clone());
+        self.available(opened.as_deref())?;
         Self {
             state: Arc::clone(&self.state),
-            opened: account.map(str::to_owned),
+            opened,
         }
         .connect(endpoint, login)
     }

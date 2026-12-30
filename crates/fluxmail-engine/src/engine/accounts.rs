@@ -297,6 +297,18 @@ impl Engine {
         // The worker may be in the middle of a round over the old mailbox:
         // stopped, it stores nothing more of it.
         self.shared.stop_worker(id);
+        // The new calendar can be restored offline for an explicitly
+        // named mailbox. A default mailbox must wait for the server's id.
+        if let ServerSettings::Jmap(next) = settings
+            && let Some(opened) = &next.account_id
+            && storage
+                .set_opened_mailbox(id, &driver::jmap::mailbox_name(next, opened))
+                .is_err()
+        {
+            // The settings and switch have committed. Keep the old calendar
+            // isolated and retry during connection without rolling back auth.
+            log::warn!("cannot restore account {id}'s calendar before connecting");
+        }
         if let Some(identity) = switched.identity {
             storage.publish(Event::IdentitiesChanged {
                 account: id,
@@ -304,6 +316,8 @@ impl Engine {
             });
         }
         storage.publish(Event::AccountUpdated(switched.account));
+        storage.publish(Event::CalendarsChanged);
+        storage.wake_snooze();
         if !switched.removed.is_empty() {
             storage.publish(Event::MessagesRemoved {
                 ids: switched.removed,

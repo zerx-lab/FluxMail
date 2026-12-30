@@ -272,7 +272,7 @@ impl Storage for SqliteStorage {
             .run(move |db| mailboxes::switch(db, id, &settings, &abandoned))
     }
 
-    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError> {
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<bool, StorageError> {
         let opened = opened.to_owned();
         self.worker
             .run(move |db| parked::set_opened(db, id, &opened))

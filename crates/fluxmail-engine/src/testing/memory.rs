@@ -2,6 +2,7 @@
 //! keeps the semantics of the SQLite implementation, by plain scans.
 
 mod attachments;
+mod calendars;
 mod organizer;
 mod removal;
 
@@ -118,6 +119,7 @@ struct StorageData {
     opened: HashMap<AccountId, String>,
     subscription_requests: HashMap<(fluxmail_proto::SubscriptionKey, String), i64>,
     parked: Vec<Parked>,
+    parked_calendars: Vec<calendars::ParkedCalendar>,
     forgotten: std::collections::BTreeSet<String>,
     sender_logos: HashMap<String, SenderLogoRecord>,
     site_icons: HashMap<String, SiteIconRecord>,
@@ -1548,6 +1550,7 @@ impl Storage for MemoryStorage {
         data.subscription_requests
             .retain(|(key, _), _| key.account != id);
         data.parked.retain(|parked| parked.account != id);
+        data.parked_calendars.retain(|held| held.account != id);
         let signing: Vec<IdentityId> = data
             .identities
             .iter()
@@ -5011,7 +5014,9 @@ impl Storage for MemoryStorage {
             data.ops.retain(|op| op.account != id);
             data.outbox
                 .retain(|row| !abandoned.contains(&row.entry.item.id));
-            if let Some(opened) = data.opened.remove(&id) {
+            let opened = data.opened.remove(&id);
+            data.park_calendars(id, opened.as_deref());
+            if let Some(opened) = opened {
                 for mailbox in &data.mailboxes {
                     if mailbox.mailbox.account != id || mailbox.local {
                         continue;
@@ -5062,9 +5067,8 @@ impl Storage for MemoryStorage {
         }))
     }
 
-    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError> {
-        locked(&self.0).opened.insert(id, opened.to_owned());
-        Ok(())
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<bool, StorageError> {
+        Ok(locked(&self.0).opened_calendars(id, opened))
     }
 
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError> {
@@ -6539,6 +6543,9 @@ impl Storage for MemoryStorage {
 
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {
         let mut data = locked(&self.0);
+        for event in events {
+            data.require_active_calendar(event.calendar)?;
+        }
         let mut held: HashSet<_> = data
             .calendar_events
             .iter()
@@ -6566,6 +6573,7 @@ impl Storage for MemoryStorage {
         fires: &[crate::CalendarReminderFire],
     ) -> Result<CalendarEvent, StorageError> {
         let mut data = locked(&self.0);
+        data.require_active_calendar(event.calendar)?;
         data.last_calendar_event += 1;
         let mut stored = event.clone();
         stored.id = CalendarEventId::new(data.last_calendar_event);
@@ -6582,6 +6590,9 @@ impl Storage for MemoryStorage {
 
     fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
+        if !data.calendars.iter().any(|row| row.id == event.calendar) {
+            return Ok(false);
+        }
         let Some(stored) = data
             .calendar_events
             .iter_mut()
@@ -6632,6 +6643,9 @@ impl Storage for MemoryStorage {
         previous: Option<&str>,
     ) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
+        if !data.calendar_events.iter().any(|held| held.id == event) {
+            return Ok(false);
+        }
         let key = (event, fire.occurrence, fire.minutes_before);
         let matches = match (data.calendar_reminder_fires.get(&key), previous) {
             (None, None) => true,

@@ -39,6 +39,9 @@ mod unused;
 #[path = "storage/attachment_usage.rs"]
 mod attachment_usage;
 
+#[path = "storage/calendar_parking.rs"]
+mod calendar_parking;
+
 // What the engine's in-memory storage does with marks, this one does too.
 #[path = "../../fluxmail-engine/src/testing/mark_semantics.rs"]
 mod mark_semantics;

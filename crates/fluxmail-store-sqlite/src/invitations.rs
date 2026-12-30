@@ -37,7 +37,7 @@ pub(crate) fn get(
         db,
         "SELECT sequence, cancelled, organizer, sent_by, sender, stamp, response, attendees
          FROM invitations
-         WHERE account_id = ? AND uid = ? AND instance = ?",
+         WHERE account_id = ? AND parking = 0 AND uid = ? AND instance = ?",
         vec![account.get().into(), uid.into(), instance.into()],
     )?;
     let Some(row) = rows.first() else {
@@ -84,7 +84,7 @@ pub(crate) fn put(
                  (account_id, uid, instance, sequence, cancelled, organizer, sent_by, sender,
                   stamp, response, attendees)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (account_id, uid, instance) DO UPDATE SET
+             ON CONFLICT (account_id, parking, uid, instance) DO UPDATE SET
                  sequence = excluded.sequence, cancelled = excluded.cancelled,
                  organizer = excluded.organizer, sent_by = excluded.sent_by,
                  sender = excluded.sender, stamp = excluded.stamp,
@@ -123,7 +123,7 @@ pub(crate) fn proof(
     let rows = query(
         db,
         "SELECT organizer_proof FROM invitations
-         WHERE account_id = ? AND uid = ? AND instance = ? AND organizer_proof IS NOT NULL",
+         WHERE account_id = ? AND parking = 0 AND uid = ? AND instance = ? AND organizer_proof IS NOT NULL",
         vec![account.get().into(), uid.into(), instance.into()],
     )?;
     rows.first()
@@ -148,7 +148,7 @@ pub(crate) fn confirm(
         Ok(exec(
             txn,
             "UPDATE invitations SET organizer_proof = ?
-             WHERE account_id = ? AND uid = ? AND instance = ?",
+             WHERE account_id = ? AND parking = 0 AND uid = ? AND instance = ?",
             vec![
                 encode(&proof)?.into(),
                 record.account.get().into(),

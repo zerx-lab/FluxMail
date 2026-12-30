@@ -130,7 +130,9 @@ pub trait Storage: Send {
     /// mailboxes stay. Local records, one-click history, snoozes, reply
     /// reminders and tags are parked under the mailbox that
     /// [`set_opened_mailbox`](Self::set_opened_mailbox) named last, for
-    /// [`restore_parked`](Self::restore_parked).
+    /// [`restore_parked`](Self::restore_parked). Invitation calendars,
+    /// answers, organizer proofs and alarms are parked as one unit. Without
+    /// a known mailbox they stay isolated, never assigned to the next one.
     fn switch_mailbox(
         &mut self,
         id: AccountId,
@@ -140,8 +142,10 @@ pub trait Storage: Send {
 
     /// Notes which mailbox the account has open. `opened` names it across
     /// every server and login, also when the settings leave the choice to
-    /// the server.
-    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError>;
+    /// the server. Restores only this exact mailbox's parked invitations
+    /// before reading its mail. Returns whether visible calendars or their
+    /// alarms changed. Never combines an existing collection with a parked one.
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<bool, StorageError>;
 
     /// Gives the account's messages back what
     /// [`switch_mailbox`](Self::switch_mailbox) parked of them: those of the

@@ -121,6 +121,50 @@ fn imap_settings() -> ServerSettings {
 }
 
 #[test]
+fn calendar_parking_upgrade_preserves_the_current_mailbox_and_all_invitation_fields() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|s| *s == CALENDAR_PARKING_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    prepare(&mut db, MIGRATIONS.get(..step).unwrap(), None).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
+              VALUES (1, 'Ada', 'ada@example.org', 'shared');
+           INSERT INTO calendars (id, name, color, kind, account_id, enabled, read_only)
+              VALUES (5, 'Shared', '"blue"', 'invitations', 1, 0, 1);
+           INSERT INTO invitations
+              (account_id, uid, instance, sequence, cancelled, organizer, response, attendees,
+               sent_by, stamp, sender, organizer_proof)
+              VALUES (1, 'recurring', 'second', 6, 0, 'ada@example.org', 'accepted', '[]',
+                      'host@example.org', 100, 'calendar@example.org', '{"evidence":true}'),
+                     (1, 'recurring', '', 5, 1, NULL, NULL, '[]', NULL, NULL, NULL, NULL);"#,
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calendars WHERE id=5 AND parking=0 AND enabled=0 AND read_only=1"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            r#"SELECT count(*) FROM invitations WHERE account_id=1 AND parking=0 AND uid='recurring'
+               AND ((instance='second' AND sequence=6 AND cancelled=0 AND organizer='ada@example.org'
+                       AND response='accepted' AND attendees='[]' AND sent_by='host@example.org'
+                       AND stamp=100 AND sender='calendar@example.org' AND organizer_proof='{"evidence":true}')
+                 OR (instance='' AND sequence=5 AND cancelled=1 AND organizer_proof IS NULL))"#
+        ),
+        2
+    );
+    db.execute_batch("DELETE FROM accounts WHERE id=1").unwrap();
+    assert_eq!(count("SELECT count(*) FROM invitations"), 0);
+}
+
+#[test]
 fn one_click_migration_keeps_latest_success_per_list_until_account_removal() {
     let step = MIGRATIONS
         .iter()

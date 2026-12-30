@@ -25,6 +25,7 @@ pub mod attachment_send;
 pub mod autocrypt_peer;
 pub mod calendar;
 pub mod calendar_event;
+pub mod calendar_parking;
 pub mod calendar_reminder_fire;
 pub mod card_dav_setting;
 pub mod certificate_pin;
