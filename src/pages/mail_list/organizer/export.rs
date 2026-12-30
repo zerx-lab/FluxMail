@@ -185,6 +185,10 @@ pub(super) async fn selected(
     let store = state.store;
     let review = (kind == Kind::Expense).then(|| receipts::Review::of(rows));
     let actions = kind == Kind::Task && steps::present(rows);
+    // A filter for one person's actions narrows the set of messages, not
+    // the fields in the full personal export. Explain the difference
+    // before the clipboard or a save picker can receive these records.
+    let filtered = actions && untracked(|| model::action_owner(&state.query().view).is_some());
     if !is_desktop() {
         let (title, detail, failed) = if let Some(review) = review {
             (
@@ -210,7 +214,9 @@ pub(super) async fn selected(
                 format!(
                     "{} {}",
                     nsh_core::t!("organizer.task.copy_hint"),
-                    nsh_core::t!(if actions {
+                    nsh_core::t!(if filtered {
+                        "office.nudge.export_actions"
+                    } else if actions {
                         "organizer.steps.csv_hint"
                     } else {
                         "organizer.team.csv_hint"
@@ -232,6 +238,16 @@ pub(super) async fn selected(
             return Err(Message::Label(failed));
         }
         return Ok(true);
+    }
+    if filtered
+        && !ui::confirm_text(
+            nsh_core::t!("office.nudge.export_title"),
+            nsh_core::t!("office.nudge.export_scope"),
+            "office.nudge.export_all",
+        )
+        .await?
+    {
+        return Ok(false);
     }
     if let Some(review) = review
         && let Some(title) = review.warning()

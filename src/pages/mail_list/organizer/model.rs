@@ -224,6 +224,20 @@ pub(super) fn title(row: &OrganizerItem, grouped: bool) -> String {
     }
 }
 
+/// A named group or the explicitly unassigned group. Other filters select
+/// whole follow-ups, so they don't narrow what the user expects to share.
+pub(super) fn action_owner(view: &OrganizerView) -> Option<&str> {
+    match view {
+        OrganizerView::StepTasks { owner, .. } => Some(owner.trim()),
+        OrganizerView::Tasks(TaskFilter::UnassignedSteps)
+        | OrganizerView::TeamTasks {
+            filter: TaskFilter::UnassignedSteps,
+            ..
+        } => Some(""),
+        _ => None,
+    }
+}
+
 pub(super) fn task(row: &OrganizerItem) -> (TaskStatus, Option<i64>) {
     records::team::effective(row)
 }

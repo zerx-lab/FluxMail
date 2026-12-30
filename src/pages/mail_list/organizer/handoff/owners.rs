@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use fluxmail_proto::{MailTask, OrganizerItem, OrganizerView, TaskFilter, TaskStatus};
+use fluxmail_proto::{MailTask, OrganizerItem, OrganizerView, TaskStatus};
 use nsh_core::prelude::*;
 
 use super::{ButtonSize, Message, Variant, line, model, records, tr, ui};
@@ -96,15 +96,7 @@ impl Groups {
     /// spellings separate and asks which group to share if more than one
     /// matched. Never fall back to handing off the entire parent task.
     pub(super) fn for_view(view: OrganizerView, rows: &[OrganizerItem]) -> Result<Self, Message> {
-        let limit = match &view {
-            OrganizerView::StepTasks { owner, .. } => Some(owner.trim()),
-            OrganizerView::Tasks(TaskFilter::UnassignedSteps)
-            | OrganizerView::TeamTasks {
-                filter: TaskFilter::UnassignedSteps,
-                ..
-            } => Some(""),
-            _ => None,
-        };
+        let limit = model::action_owner(&view);
         let mut counts = BTreeMap::new();
         for row in rows {
             let mut matched = false;
