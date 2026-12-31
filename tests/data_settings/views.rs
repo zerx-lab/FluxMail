@@ -41,9 +41,20 @@ fn paste(app: &mut Headless, data: &Value) {
     app.press(PASTE).unwrap();
 }
 
-fn choose_export(app: &mut Headless, phone: bool) {
-    app.press(if phone { COPY } else { EXPORT_VIEWS }).unwrap();
+fn pick_account(app: &mut Headless, trigger: &str) {
+    // Both the recovery and export menus contain the same address. Wait
+    // for the old popup to leave before identifying the new menu item.
+    app.wait_for_gone(ACCOUNT, TIMEOUT).unwrap();
+    app.press(trigger).unwrap();
+    app.wait_until("one account menu is active", TIMEOUT, |s| {
+        matches!(s.press_target(ACCOUNT), Ok(Some(_)))
+    })
+    .unwrap();
     app.press(ACCOUNT).unwrap();
+}
+
+fn choose_export(app: &mut Headless, phone: bool) {
+    pick_account(app, if phone { COPY } else { EXPORT_VIEWS });
     app.wait_for(REVIEW).unwrap();
 }
 
@@ -181,8 +192,7 @@ fn view_import_refuses_other_mailboxes_unknown_criteria_and_mixed_global_tasks()
         assert!(!app.screen().matches(REVIEW).unwrap());
     }
     assert!(!app.shows("Confidential"));
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
 }
@@ -221,8 +231,7 @@ fn changing_the_actual_mailbox_during_confirmation_cannot_write_the_reviewed_vie
     db.set_account_settings(id, &before).unwrap();
     app.press("id:views-dialog >> role:button[Cancel]").unwrap();
     app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
 }
@@ -260,8 +269,7 @@ fn all_account_filters_are_a_separate_choice_and_long_lists_keep_their_identity(
     });
     app.press(APPLY).unwrap();
     app.wait_for_gone(REVIEW, TIMEOUT).unwrap();
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
     app.press(EXPORT_VIEWS).unwrap();
@@ -302,8 +310,7 @@ const EARLIER: &str = "role:button[Review earlier views…]";
 fn earlier(app: &mut Headless) {
     app.wait_for(EARLIER).unwrap();
     app.scroll(EARLIER, px(5000.0)).unwrap();
-    app.press(EARLIER).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(app, EARLIER);
     app.wait_for(REVIEW).unwrap();
     app.wait_for("text:/ada@example.org · operations/").unwrap();
 }
@@ -315,8 +322,7 @@ fn views_from_an_unidentified_previous_default_are_recovered_only_by_explicit_se
     let mut app = on_desktop(dir.path());
     app.wait_for(EARLIER).unwrap();
     app.scroll(EARLIER, px(5000.0)).unwrap();
-    app.press(EXPORT_VIEWS).unwrap();
-    app.press(ACCOUNT).unwrap();
+    pick_account(&mut app, EXPORT_VIEWS);
     app.wait_for("text:/No saved views in this mailbox/")
         .unwrap();
     earlier(&mut app);
