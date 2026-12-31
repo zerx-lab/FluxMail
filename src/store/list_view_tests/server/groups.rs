@@ -336,9 +336,25 @@ fn resolving_a_new_server_default_cannot_reuse_group_membership_or_permission() 
     assert!(!app.screen().enabled(RUN).unwrap());
 }
 
+fn wait_for_check(app: &mut Headless) {
+    app.wait_until("checking the authorized mailbox", GONE, |_| {
+        WAITING.load(Ordering::SeqCst)
+    })
+    .unwrap();
+}
+
+fn release_check(app: &mut Headless) {
+    app.send_host_event("group-release-check", json!(null))
+        .unwrap();
+    app.wait_until("mailbox check finished", GONE, |_| {
+        !WAITING.load(Ordering::SeqCst)
+    })
+    .unwrap();
+}
+
 #[test]
 fn a_waiting_default_check_cannot_send_after_its_mailbox_or_permission_is_left() {
-    const TEAM: &str = "label:ada@example.org → support, On this device · 1";
+    const TEAM: &str = "label:ada@example.org → support, On this device · 50+";
     const SECOND: &str = "label:ben@example.org, On this device · 0";
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Exit {
@@ -353,13 +369,14 @@ fn a_waiting_default_check_cannot_send_after_its_mailbox_or_permission_is_left()
     use Exit::*;
     for action in [Device, Other, Again, Close, Changed, Paused, Reapproved] {
         let dir = tempdir().unwrap();
-        let mut app = setup(dir.path());
+        let mut app = three_pages(dir.path());
+        app.send_host_event("search-online", json!(true)).unwrap();
         app.answer_dialogs_myself();
         app.send_host_event("search-provider", json!("jmap"))
             .unwrap();
         app.send_host_event("group-primary", json!("support"))
             .unwrap();
-        choose(&mut app);
+        app.press(OPEN).unwrap();
         let account = "label:Ada, ada@example.org → support";
         app.wait_for(account).unwrap();
         app.press(account).unwrap();
@@ -373,21 +390,18 @@ fn a_waiting_default_check_cannot_send_after_its_mailbox_or_permission_is_left()
         ask(&mut app);
         app.answer_dialog(DialogAnswer::Press(AUTHORIZE.to_owned()))
             .unwrap();
-        app.wait_until("checking the authorized mailbox", GONE, |_| {
-            WAITING.load(Ordering::SeqCst)
-        })
-        .unwrap();
+        wait_for_check(&mut app);
         app.wait_for(DEVICE).unwrap();
         match action {
             Device | Reapproved => {
                 app.press(DEVICE).unwrap();
-                app.wait_for("ada@example.org → support · On this device · 1")
+                app.wait_for("ada@example.org → support · On this device · 50+")
                     .unwrap();
                 if action == Reapproved {
                     ask(&mut app);
                     app.answer_dialog(DialogAnswer::Press(AUTHORIZE.to_owned()))
                         .unwrap();
-                    app.wait_for("ada@example.org → support · Device and server · 1")
+                    app.wait_for("ada@example.org → support · Device and server · 50+")
                         .unwrap();
                 }
             }
@@ -400,7 +414,7 @@ fn a_waiting_default_check_cannot_send_after_its_mailbox_or_permission_is_left()
                 app.press(BACK).unwrap();
                 app.wait_for(TEAM).unwrap();
                 app.press(TEAM).unwrap();
-                app.wait_for("ada@example.org → support · On this device · 1")
+                app.wait_for("ada@example.org → support · On this device · 50+")
                     .unwrap();
             }
             Again => {
@@ -425,19 +439,24 @@ fn a_waiting_default_check_cannot_send_after_its_mailbox_or_permission_is_left()
             }
             Paused => worker(&mut app, ACCOUNT, failed(FailureKind::RateLimited), None),
         }
-        app.send_host_event("group-release-check", json!(null))
-            .unwrap();
-        app.wait_until("mailbox check finished", GONE, |_| {
-            !WAITING.load(Ordering::SeqCst)
-        })
-        .unwrap();
+        release_check(&mut app);
         if action == Paused {
-            app.wait_for("ada@example.org → support · On this device · 1")
+            app.wait_for("ada@example.org → support · On this device · 50+")
                 .unwrap();
         } else if action == Reapproved {
             app.press(BACK).unwrap();
-            app.wait_for("label:ada@example.org → support, Device and server · 1")
+            let first = "label:ada@example.org → support, Device and server · 50+";
+            app.wait_for(first).unwrap();
+            app.press(first).unwrap();
+            // The last confirmed page stays readable while the next page is
+            // checked. Opening a message dismisses the editor without Back.
+            app.send_host_event("group-hold-check", json!(null))
                 .unwrap();
+            app.press("role:button[Next page]").unwrap();
+            wait_for_check(&mut app);
+            app.press("label:/Dome 001,/").unwrap();
+            app.wait_for("role:tab[Dome 001]").unwrap();
+            release_check(&mut app);
         }
         assert_eq!(
             DELAYED_REMOTE.swap(0, Ordering::SeqCst),

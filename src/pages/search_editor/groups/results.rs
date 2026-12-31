@@ -450,6 +450,7 @@ impl Panel {
                             } else {
                                 message.subject
                             };
+                            self.leave_mailbox(id);
                             self.nav.open_reader(message.id, title.into());
                             dismiss();
                         }
