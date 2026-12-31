@@ -184,7 +184,7 @@ impl Report {
     }
 }
 
-pub(super) fn button(state: Center, current: Option<Month>) -> impl IntoElement {
+pub(super) fn button(state: Center) -> impl IntoElement {
     ui::icon_button(ui::Icon::FileText, "finance.month.open")
         .disabled(state.busy)
         .on_press(move || {
@@ -200,7 +200,7 @@ pub(super) fn button(state: Center, current: Option<Month>) -> impl IntoElement 
                     .set(Some(Message::Label("finance.month.account")));
                 return;
             };
-            let Some(month) = state.month.get_untracked().or(current) else {
+            let Some(month) = state.month.get_untracked().or_else(Month::current) else {
                 state
                     .issue
                     .set(Some(Message::Label("finance.month.choose")));

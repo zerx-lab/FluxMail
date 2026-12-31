@@ -481,6 +481,74 @@ fn reviewing_a_month_checks_beyond_the_first_page_and_rejects_changed_receipts()
     assert!(db(dir.path()).outbox(None).unwrap().is_empty());
 }
 
+fn at_month_end(dir: &Path) -> Headless {
+    let mut data = db(dir);
+    let who = account(&mut data, "ada@example.org", true);
+    let inbox = mailbox(&mut data, who, "INBOX", MailboxRole::Inbox);
+    // The fixture dates messages at 1_700_000_000 + uid. The third
+    // arrives exactly at 2023-12-01 00:00 UTC, still November in New York.
+    for (uid, number) in [(1, "N1"), (2, "N2"), (1_388_800, "D1")] {
+        add(&mut data, inbox, uid, number, number, "USD", Some(300));
+    }
+    drop(data);
+    let mut app = desktop_at(dir, 1_701_388_770);
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> label:Select D1")
+        .unwrap();
+    app
+}
+
+#[test]
+fn month_review_tracks_local_midnight_and_travel_but_keeps_an_open_review() {
+    let dir = tempdir().unwrap();
+    let mut app = at_month_end(dir.path());
+    let review = "role:button[Review month]";
+    let month = "label:Filter by message month";
+    let november = "November 2023 · ada@example.org";
+    let december = "December 2023 · ada@example.org";
+    app.press(review).unwrap();
+    app.wait_for(november).unwrap();
+    app.wait_for("All entries · 2").unwrap();
+    app.press("role:button[Select ready]").unwrap();
+    app.fast_forward(Duration::from_secs(60)).unwrap();
+    assert!(app.shows(november));
+    assert!(app.screen().enabled(CLAIM).unwrap());
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(november, GONE).unwrap();
+    app.press(review).unwrap();
+    app.wait_for(december).unwrap();
+    app.wait_for("All entries · 1").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(december, GONE).unwrap();
+    app.press(month).unwrap();
+    app.wait_for("text:December 2023").unwrap();
+    app.press_key("escape").unwrap();
+    app.set_environment("travel back to November", |env| {
+        env.locale_settings.time_zone = TimeZone::parse("America/New_York").unwrap();
+    })
+    .unwrap();
+    app.press(review).unwrap();
+    app.wait_for(november).unwrap();
+    app.wait_for("All entries · 3").unwrap();
+    assert!(db(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn month_review_remembers_the_chosen_receipt_month_at_midnight() {
+    let dir = tempdir().unwrap();
+    let mut app = at_month_end(dir.path());
+    app.press("label:Filter by message month").unwrap();
+    app.press("text:November 2023").unwrap();
+    app.wait_for_gone("id:organizer-rows >> label:Select D1", GONE)
+        .unwrap();
+    app.fast_forward(Duration::from_secs(60)).unwrap();
+    app.press("role:button[Review month]").unwrap();
+    app.wait_for("November 2023 · ada@example.org").unwrap();
+    app.wait_for("All entries · 2").unwrap();
+}
+
 #[test]
 fn reviewing_a_month_on_a_phone_keeps_claims_private_and_leaves_the_list_unchanged() {
     let dir = tempdir().unwrap();

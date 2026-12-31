@@ -202,7 +202,7 @@ pub(crate) use swipe::{SwipeLook, SwipePlace, SwipeState, SwipeTone};
 pub(crate) use switch::{color_switch_row, named_switch_row, switch_row};
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tag_color::{TagChip, hue_color, hue_swatches, swatches, tag_glyph};
-pub(crate) use today::{date_group, list_date, provide_today};
+pub(crate) use today::{date_group, list_date, local_today, provide_today};
 pub(crate) use tokens::{
     DIALOG_WIDTH, FORM_DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, TAB_BLEED,
     TITLE_BAR_HEIGHT,

@@ -21,6 +21,10 @@ pub(super) struct Month {
 }
 
 impl Month {
+    pub(super) fn current() -> Option<Self> {
+        Self::from(ui::local_today()?, &ui::local_zone())
+    }
+
     fn from(date: Date, zone: &TimeZone) -> Option<Self> {
         let first = date.first_of_month();
         let last = first.checked_add(Span::new().months(1)).ok()?;
@@ -49,8 +53,16 @@ impl Month {
 }
 
 pub(super) fn period(state: Center) -> impl IntoElement {
-    let current =
-        ui::now(ui::local_zone()).and_then(|now| Month::from(now.date(), &ui::local_zone()));
+    // Rebuild the rolling menu only when its month or UTC bounds change.
+    // Explicit selections and already open reviews own their date range.
+    let current = computed(Month::current);
+    dynamic(move || {
+        let month = current.get();
+        untracked(|| month_controls(state, month).into_element())
+    })
+}
+
+fn month_controls(state: Center, current: Option<Month>) -> impl IntoElement {
     let choose = move |month| {
         if !state.busy.get_untracked() {
             batch(|| {
@@ -101,7 +113,12 @@ pub(super) fn period(state: Center) -> impl IntoElement {
         Some(
             ui::check_menu_item(
                 move || month.label(),
-                move || state.month.get() == Some(month),
+                move || {
+                    state
+                        .month
+                        .get()
+                        .is_some_and(|chosen| chosen.first == month.first)
+                },
                 move || choose(Some(month)),
             )
             .disabled(state.busy),
@@ -115,7 +132,7 @@ pub(super) fn period(state: Center) -> impl IntoElement {
         // Wide enough for every month, so the chevrons stay put.
         .child(view().min_w(px(128.0)).child(menu))
         .child(step(1, Icon::ChevronRight, "organizer.later_month"))
-        .child(super::monthly::button(state, current))
+        .child(super::monthly::button(state))
         .child(super::history::button(state))
 }
 
