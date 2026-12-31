@@ -1186,6 +1186,8 @@
   "finance.history.save": "保存为本机报销批次",
   "finance.history.hint": "打开草稿时在本机保存票据、原件链接和发件记录，不含备注。原票据状态不变。",
   "finance.history.error": "无法读取或保存本机报销历史。",
+  "finance.history.unsaved": "本机报销历史有更新尚未保存。请在退出前重试保存。",
+  "finance.history.retry": "重试保存历史",
   "finance.history.full": "报销历史空间已满。请删除旧批次或减少所选票据。",
   "finance.history.changed": "批次或邮箱已变化。请重新打开报销历史。",
   "finance.history.invalid": "请输入大于零且不超过剩余金额的数额。每张票最多记录 100 次到账。",

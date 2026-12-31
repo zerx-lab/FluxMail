@@ -185,8 +185,14 @@ pub(super) struct Monitor {
     verified: HashMap<(AccountId, OutboxId), Verified>,
 }
 
-/// Defer decoding until history is opened or an outbox item needs it.
-pub(super) type Register = OnceCell<Option<Book>>;
+/// Keep the committed book as the comparison point for partial writes.
+/// An unsaved delivery update is still needed to match later events. It
+/// shares untouched batches with the committed book.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Register {
+    saved: OnceCell<Option<Book>>,
+    pending: Option<Book>,
+}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Book {
@@ -196,15 +202,39 @@ pub(super) struct Book {
 
 impl Book {
     fn current(register: &Register) -> Option<&Self> {
-        register.get_or_init(Self::load).as_ref()
+        register
+            .pending
+            .as_ref()
+            .or_else(|| register.saved.get_or_init(Self::load).as_ref())
     }
 
-    fn save(mut self, store: Store) -> Result<(), Message> {
-        self.files = store.claims.with_untracked(|register| {
-            let old = Self::current(register).ok_or(FAILURE)?;
-            self.persist(old).map(Rc::new)
-        })?;
-        store.claims.set(OnceCell::from(Some(self)));
+    /// User edits take effect only after the device accepts them.
+    fn save(self, store: Store) -> Result<(), Message> {
+        self.try_save(store).map_err(|(issue, _)| issue)
+    }
+
+    fn try_save(mut self, store: Store) -> Result<(), (Message, Self)> {
+        let result = store.claims.with_untracked(|register| {
+            let old = register
+                .saved
+                .get_or_init(Self::load)
+                .as_ref()
+                .ok_or(FAILURE)?;
+            self.persist(old)
+                .map(|files| (files, register.pending.is_some()))
+        });
+        let (files, recovered) = match result {
+            Ok(saved) => saved,
+            Err(issue) => return Err((issue, self)),
+        };
+        self.files = Rc::new(files);
+        store.claims.set(Register {
+            saved: OnceCell::from(Some(self)),
+            pending: None,
+        });
+        if recovered {
+            store.notifications.clear_claim_history_error();
+        }
         Ok(())
     }
 
@@ -487,8 +517,11 @@ impl Store {
     pub(super) fn observe_claim_queue<'a>(self, items: impl IntoIterator<Item = &'a OutboxItem>) {
         let mut items = items.into_iter().peekable();
         if items.peek().is_none() {
+            // A terminal event can be followed only by an empty queue.
+            drop(self.retry_claim_history());
             return;
         }
+        let mut relevant = false;
         let changed = self.claims.with_untracked(|book| {
             let source = Book::current(book).filter(|b| !b.batches.is_empty())?;
             // A long claim register may contain thousands of invoices.
@@ -511,6 +544,7 @@ impl Store {
                         || watch.attempts.contains_key(&item.compose))
                         && let Some(scope) = self.task_scope(item.account)
                     {
+                        relevant = true;
                         Book::record(
                             &mut next,
                             item,
@@ -528,13 +562,34 @@ impl Store {
         });
         if let Some(book) = changed {
             self.save_observation(book);
+        } else if relevant {
+            // Even an identical snapshot can arrive after space is freed.
+            drop(self.retry_claim_history());
         }
     }
 
+    pub(crate) fn claim_history_unsaved(self) -> bool {
+        self.claims.with(|register| register.pending.is_some())
+    }
+
+    pub(crate) fn retry_claim_history(self) -> Result<(), Message> {
+        if let Some(book) = self.claims.with_untracked(|r| r.pending.clone()) {
+            book.save(self)?;
+        }
+        Ok(())
+    }
+
     fn save_observation(self, book: Book) {
-        if let Err(issue) = book.save(self) {
-            self.notifications
-                .push("finance.history.title", None, issue);
+        if let Err((_, book)) = book.try_save(self) {
+            let first = self.claims.with_untracked(|r| r.pending.is_none());
+            self.claims.update(|register| register.pending = Some(book));
+            if first {
+                self.notifications.push(
+                    "finance.history.title",
+                    None,
+                    Message::Label("finance.history.unsaved"),
+                );
+            }
         }
     }
 }

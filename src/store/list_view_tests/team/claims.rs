@@ -8,6 +8,7 @@ use fluxmail_proto::{
 
 mod capacity;
 mod month;
+mod retry;
 pub(super) use month::before_page;
 
 static CHECKED: AtomicBool = AtomicBool::new(false);
@@ -27,6 +28,7 @@ pub(super) fn fixture(store: Store) {
         });
     });
     capacity::fixture(store);
+    retry::fixture(store);
     month::fixture(store);
     on_host_event("verify-reimbursement-log", move |_| {
         store.run_operation(async move {

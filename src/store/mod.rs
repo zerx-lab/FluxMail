@@ -426,7 +426,7 @@ impl Store {
             search_groups: signal(search_groups::Book::load()),
             task_views: signal(task_views::Book::load()),
             task_templates: signal(task_templates::Book::load()),
-            claims: signal(claims::Register::new()),
+            claims: signal(claims::Register::default()),
             claim_monitor: stored(claims::Monitor::default()),
             organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),

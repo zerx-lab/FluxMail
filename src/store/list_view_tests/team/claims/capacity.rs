@@ -72,9 +72,9 @@ fn full_legacy() -> String {
     data
 }
 
-const PADDING: &str = "test.padding";
+pub(super) const PADDING: &str = "test.padding";
 
-fn leave_free(bytes: usize) {
+pub(super) fn leave_free(bytes: usize) {
     let used: usize = Prefs::get_all_keys()
         .iter()
         .map(|key| key.len() + Prefs::get_item(key).unwrap().len())
