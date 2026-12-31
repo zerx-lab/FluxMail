@@ -6775,6 +6775,63 @@ fn reserve_two_options(dir: &Path) -> CalendarId {
 }
 
 #[test]
+fn review_probe_open_invitation_drops_expired_conflicts() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    let now = NEW_YEAR + 8 * HOUR;
+    {
+        let mut db = database(dir.path());
+        let prior = db.calendar_holds(now).unwrap().pop().unwrap();
+        let mut expiring = prior.clone();
+        expiring.expires = now + 120;
+        assert!(
+            db.change_calendar_hold(now, Some(&prior), Some(&expiring))
+                .unwrap()
+        );
+        db.insert_calendar_event(&CalendarEvent {
+            attendees: vec![person(
+                "guest@example.org",
+                ParticipationStatus::NeedsAction,
+            )],
+            ..hour_long(calendar, "Roadmap", 9)
+        })
+        .unwrap();
+    }
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(now.unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Roadmap, /]";
+    app.wait_for(event).unwrap();
+    app.right_click(event).unwrap();
+    app.press("role:menuitem[New invitation]").unwrap();
+    app.wait_for("role:button[Open draft]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    let edit = "role:button[Edit meeting]";
+    let conflict = "Other events at this time on your visible calendars · 1";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(conflict).unwrap();
+    app.fast_forward(Duration::from_secs(60)).unwrap();
+    assert!(has(&app, conflict));
+    app.fast_forward(Duration::from_secs(180)).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    assert!(
+        database(dir.path())
+            .calendar_holds(now + 240)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !has(&app, conflict),
+        "Meeting editor still shows the expired reservation as a conflict"
+    );
+    app.wait_for("text:/^No other overlaps on your visible calendars/")
+        .unwrap();
+}
+
+#[test]
 fn private_time_holds_reopen_on_phone_and_keep_only_the_reviewed_unsent_meeting() {
     let dir = tempdir().unwrap();
     reserve_two_options(dir.path());
