@@ -353,9 +353,14 @@ fn reservations_keep_gaps_and_recheck_a_distant_series_at_local_midnight() {
             .execute(Command::SaveCalendarEvent { draft })
             .unwrap();
     }
-    for index in [1, 2] {
+    for slot in [later, far] {
         let mut overlap = proposal.clone();
-        overlap.slots.get_mut(index).unwrap().after += 1;
+        overlap
+            .slots
+            .iter_mut()
+            .find(|time| **time == slot)
+            .unwrap()
+            .after += 1;
         assert!(matches!(
             add(&engine, &overlap),
             Err(Error::CalendarChanged)
