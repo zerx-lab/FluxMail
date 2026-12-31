@@ -786,6 +786,45 @@ pub struct OrganizerItem {
     pub file: Option<String>,
 }
 
+impl OrganizerItem {
+    /// A message explicitly opened on its own may have a private task even
+    /// when it is excluded from every organizer list and batch selection.
+    pub fn hidden_task_source(
+        message: MessageSummary,
+        role: crate::MailboxRole,
+        record: MessageRecord,
+        reminder: Option<ReplyReminder>,
+    ) -> Option<Self> {
+        use crate::MailboxRole;
+        if !message.flags.draft
+            && !matches!(
+                role,
+                MailboxRole::Drafts | MailboxRole::Trash | MailboxRole::Junk
+            )
+        {
+            return None;
+        }
+        if record.task.is_some()
+            || reminder.is_some_and(|r| r.message != message.id || r.account != message.account)
+        {
+            return None;
+        }
+        Some(Self {
+            count: 1,
+            unread: u32::from(!message.flags.seen),
+            bytes: u64::from(message.size),
+            unknown_sizes: u32::from(message.size == 0),
+            message,
+            record,
+            reminder,
+            expense_matches: 0,
+            additional_matches: Vec::new(),
+            unsubscribe_requested_at: None,
+            file: None,
+        })
+    }
+}
+
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }

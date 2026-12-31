@@ -889,7 +889,11 @@ impl Engine {
                 record,
                 origins,
             } => self.save_task_versions(message, &expected, &record, &origins),
-            Command::SetSelectedTask { expected, task } => self.set_selected_task(&expected, task),
+            Command::SetSelectedTask {
+                expected,
+                task,
+                hidden_folder,
+            } => self.set_selected_task(&expected, task, hidden_folder),
             Command::ChangeTaskSteps {
                 account,
                 selections,
