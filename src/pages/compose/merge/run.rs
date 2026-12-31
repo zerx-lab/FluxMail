@@ -268,16 +268,18 @@ impl Run {
 
     /// Before a receipt arrives no entry is actionable. In particular another
     /// sender or another process may have chosen the same compose id.
+    fn row(&self, item: &OutboxItem) -> Option<usize> {
+        let entry = self.entries.get(&item.id)?;
+        (item.account == entry.account
+            && item.compose == entry.compose
+            && item.kind == OutboxKind::Send)
+            .then_some(entry.at)
+    }
+
     fn take_entries<'a>(&self, items: &'a [OutboxItem]) -> HashMap<usize, &'a OutboxItem> {
         items
             .iter()
-            .filter_map(|item| {
-                let entry = self.entries.get(&item.id)?;
-                (item.account == entry.account
-                    && item.compose == entry.compose
-                    && item.kind == OutboxKind::Send)
-                    .then_some((entry.at, item))
-            })
+            .filter_map(|item| Some((self.row(item)?, item)))
             .collect()
     }
 
@@ -347,30 +349,61 @@ impl Run {
         }
     }
 
+    /// An entry can be claimed before we get its receipt. Keep only possible
+    /// candidates until the receipt confirms the exact id.
+    fn observe_candidate(&mut self, item: &OutboxItem) {
+        if let Some(attempt) = &mut self.attempt
+            && item.account == self.request.account
+            && item.kind == OutboxKind::Send
+            && !attempt.existing.contains(&item.id)
+            && item
+                .compose
+                .0
+                .checked_sub(attempt.first.0)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .is_some_and(|offset| offset < attempt.rows.len())
+            && (attempt.observed.len() < super::MAX_ROWS || attempt.observed.contains_key(&item.id))
+        {
+            attempt
+                .observed
+                .insert(item.id, (item.compose, Outcome::of(item)));
+        }
+    }
+
+    pub(super) fn upsert(&mut self, item: &OutboxItem) {
+        if let Some(at) = self.row(item)
+            && let Some(outcome) = self.outcomes.get_mut(at)
+        {
+            *outcome = Outcome::of(item);
+        } else {
+            self.observe_candidate(item);
+        }
+    }
+
+    /// A removal alone cannot distinguish a delivery from a cancellation.
+    pub(super) fn removed(&mut self, id: OutboxId) {
+        if let Some(attempt) = &mut self.attempt {
+            attempt.observed.remove(&id);
+        }
+        if let Some(entry) = self.entries.get(&id)
+            && let Some(outcome) = self.outcomes.get_mut(entry.at)
+        {
+            *outcome = match outcome {
+                Outcome::SentUnfiled(_) => Outcome::Sent,
+                Outcome::Sending(_) | Outcome::Queued(_) | Outcome::Failed(..) => Outcome::Unsure,
+                _ => return,
+            };
+        }
+    }
+
     /// Follows the outbox. An entry that was there and is gone was sent,
     /// unless it had failed or is being taken back: then it is unknown
     /// whether an attempt reached anyone until the engine says so.
     pub(super) fn observe(&mut self, items: &[OutboxItem]) {
         if let Some(attempt) = &mut self.attempt {
-            // Keep only a bounded snapshot of possible candidates. A receipt
-            // must confirm the exact id before a queued item can be canceled.
             attempt.observed.clear();
             for item in items {
-                if item.account == self.request.account
-                    && item.kind == OutboxKind::Send
-                    && !attempt.existing.contains(&item.id)
-                    && item
-                        .compose
-                        .0
-                        .checked_sub(attempt.first.0)
-                        .and_then(|offset| usize::try_from(offset).ok())
-                        .is_some_and(|offset| offset < attempt.rows.len())
-                    && attempt.observed.len() < super::MAX_ROWS
-                {
-                    attempt
-                        .observed
-                        .insert(item.id, (item.compose, Outcome::of(item)));
-                }
+                self.observe_candidate(item);
             }
         }
         let mut entries = self.take_entries(items);
@@ -444,6 +477,42 @@ mod tests {
         run.hand_over(&rows, ComposeId(10));
         run.follow(&[]);
         run
+    }
+
+    #[test]
+    fn individual_changes_preserve_other_rows_before_and_after_the_receipt() {
+        let mut run = run(3);
+        let [a, b, c] = [10, 11, 12].map(OutboxId::new);
+        run.observe(&[item(10, OutboxState::Queued), item(11, OutboxState::Queued)]);
+        run.upsert(&item(11, OutboxState::Working));
+        run.upsert(&item(12, OutboxState::Working));
+        run.removed(c);
+        run.sent(AccountId::new(1), c);
+        run.finish(ComposeId(10), Some(&[a, b, c]), None);
+        assert_eq!(
+            run.outcomes,
+            [Outcome::Queued(a), Outcome::Sending(b), Outcome::Sent]
+        );
+
+        let mut other = item(10, OutboxState::Working);
+        other.account = AccountId::new(2);
+        run.upsert(&other);
+        assert_eq!(run.cancelable(0), Some(a));
+        run.upsert(&item(
+            11,
+            OutboxState::Failed(Failure::new(FailureKind::Conflict, "refused")),
+        ));
+        assert_eq!(run.cancelable(1), Some(b));
+        run.removed(b);
+        assert_eq!(
+            run.outcomes,
+            [Outcome::Queued(a), Outcome::Unsure, Outcome::Sent]
+        );
+        run.canceled(AccountId::new(1), b);
+        assert_eq!(
+            run.outcomes,
+            [Outcome::Queued(a), Outcome::Canceled, Outcome::Sent]
+        );
     }
 
     #[test]

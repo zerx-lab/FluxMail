@@ -103,6 +103,8 @@ impl Merge {
         };
         let subscription = store.subscribe_events(move |event| match event {
             Event::OutboxChanged(items) => merge.follow(|run| run.observe(items)),
+            Event::OutboxUpserted(item) => merge.follow(|run| run.upsert(item)),
+            Event::OutboxRemoved { id } => merge.follow(|run| run.removed(*id)),
             Event::MessageSent { account, id } => merge.follow(|run| run.sent(*account, *id)),
             Event::OutgoingCanceled { account, id } => {
                 merge.follow(|run| run.canceled(*account, *id))

@@ -133,7 +133,7 @@ impl Store {
             None => self.send(Command::SendMerge { request, receipt }).await,
         };
         // Even a refusal can have committed a prefix. Wait on the same
-        // ordered stream that applied its OutboxChanged and terminal events.
+        // ordered stream that applied its outbox and terminal events.
         // An older backend may not provide a receipt. Never resend to probe.
         let received = race(answer.recv(), timer(Duration::from_secs(5))).await;
         self.unsubscribe_event(subscription);

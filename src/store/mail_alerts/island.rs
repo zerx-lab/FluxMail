@@ -845,8 +845,9 @@ impl MailAlerts {
 
     /// Follows the quick reply through the outbox.
     pub(super) fn follow_reply(self, event: &Event) {
+        let items = event.outbox_items();
         match event {
-            Event::OutboxChanged(items) => self.island.with(|state| {
+            _ if !items.is_empty() => self.island.with(|state| {
                 // Refused for good: the outbox keeps the reply and its text.
                 // An entry that is gone was sent or given back, which its
                 // own event tells.
@@ -864,7 +865,7 @@ impl MailAlerts {
             _ => {}
         }
         match event {
-            Event::OutboxChanged(items) => match self.phase.get_untracked() {
+            _ if !items.is_empty() => match self.phase.get_untracked() {
                 // Bind OutboxId for an active quick-reply send.
                 IslandPhase::Sending {
                     compose_id: Some(cid),

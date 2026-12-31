@@ -288,7 +288,7 @@ pub(crate) struct Store {
     sync: Signal<Vec<AccountSync>>,
     /// The accounts that completed a sync since the app opened.
     synced: Signal<HashSet<AccountId>>,
-    outbox: Signal<Vec<OutboxItem>>,
+    outbox: Signal<VecDeque<OutboxItem>>,
     invitation_replies: Memo<calendar::ReplyIndex>,
     known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
     session_drafts: Stored<compose::SessionDrafts>,
@@ -364,13 +364,36 @@ pub(crate) fn try_use_store() -> Option<Store> {
     use_context::<Store>().or_else(crate::bridge::active_store)
 }
 
+// Queue order is fixed at insertion. Draining in order normally removes the
+// front, without moving the remaining entries or copying their recipients.
+fn patch_outbox(items: &mut VecDeque<OutboxItem>, event: Event) {
+    match event {
+        Event::OutboxUpserted(item) => {
+            let item = *item;
+            let key = (item.queued_at, item.id);
+            let at = items.partition_point(|row| (row.queued_at, row.id) < key);
+            if let Some(row) = items.get_mut(at).filter(|row| row.id == item.id) {
+                *row = item;
+            } else {
+                items.insert(at, item);
+            }
+        }
+        Event::OutboxRemoved { id } => {
+            if let Some(at) = items.iter().position(|row| row.id == id) {
+                items.remove(at);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Store {
     /// A store that opens its backend with `open` on the engine thread's
     /// executor and keeps following it until the current owner ends.
     pub(crate) fn start(open: Open) -> Self {
         let (requests, retries) = async_channel::bounded(1);
         let (gmail_requests, gmail_jobs) = async_channel::unbounded();
-        let outbox = signal(Vec::<OutboxItem>::new());
+        let outbox = signal(VecDeque::<OutboxItem>::new());
         let store = Self {
             open,
             owner: Owner::current(),
@@ -466,7 +489,7 @@ impl Store {
     /// server keeps refusing (tracked). A change on its way does not count:
     /// every move would flash the badge.
     pub(crate) fn active_task_count(self) -> usize {
-        self.outbox.with(Vec::len) + self.refused_operations()
+        self.outbox.with(VecDeque::len) + self.refused_operations()
     }
 
     /// How many of [`Self::active_task_count`] have failed (tracked).
@@ -951,6 +974,9 @@ impl Store {
                 });
             }),
             Event::OutboxChanged(outbox) => self.update_outbox(outbox),
+            Event::OutboxUpserted(_) | Event::OutboxRemoved { .. } => {
+                self.apply_outbox_change(event);
+            }
             Event::MergeQueued { .. } => {}
             Event::PendingOperationsChanged {
                 account,
@@ -1136,9 +1162,50 @@ impl Store {
     }
 
     fn update_outbox(self, items: Vec<OutboxItem>) {
-        compose::pass_compose_ids(&items);
+        let active: HashSet<_> = items
+            .iter()
+            .filter(|item| item.state != OutboxState::Returned)
+            .map(|item| item.id)
+            .collect();
+        self.outbox_failures
+            .with(|known| known.retain(|id, _| active.contains(id)));
+        self.notifications.clear_outbox(|id| !active.contains(&id));
+        self.observe_outbox(&items);
+        self.outbox.set(items.into());
+    }
+
+    fn apply_outbox_change(self, event: Event) {
+        let cleared = match &event {
+            Event::OutboxRemoved { id } => Some(*id),
+            Event::OutboxUpserted(item) if item.state == OutboxState::Returned => Some(item.id),
+            _ => None,
+        };
+        if let Some(id) = cleared {
+            self.outbox_failures.with(|known| known.remove(&id));
+            self.notifications.clear_outbox(|other| other == id);
+        }
+        self.observe_outbox(event.outbox_items());
+        self.outbox.update(|items| patch_outbox(items, event));
+    }
+
+    /// TSX subscribers still expect whole snapshots. Listeners see the queue
+    /// before the event, so replay the same change on a copy only for them.
+    pub(crate) fn extension_outbox(self, event: &Event) -> Option<Event> {
+        if !matches!(
+            event,
+            Event::OutboxUpserted(_) | Event::OutboxRemoved { .. }
+        ) {
+            return None;
+        }
+        let mut items = self.outbox.get_untracked();
+        patch_outbox(&mut items, event.clone());
+        Some(Event::OutboxChanged(items.into()))
+    }
+
+    fn observe_outbox(self, items: &[OutboxItem]) {
+        compose::pass_compose_ids(items);
         self.known_outbox.with(|known| {
-            for item in &items {
+            for item in items {
                 let recipients: String = item
                     .to
                     .iter()
@@ -1154,15 +1221,7 @@ impl Store {
                 );
             }
         });
-        let active = |id| {
-            items
-                .iter()
-                .any(|item| item.id == id && item.state != OutboxState::Returned)
-        };
-        self.outbox_failures
-            .with(|known| known.retain(|id, _| active(*id)));
-        self.notifications.clear_outbox(|id| !active(id));
-        for item in &items {
+        for item in items {
             if let OutboxState::Failed(failure) = &item.state {
                 let reason = if item.invitation_reply.is_some() && !item.accepted {
                     describe(failure).for_invitation_reply()
@@ -1184,7 +1243,6 @@ impl Store {
                 }
             }
         }
-        self.outbox.set(items);
     }
 
     fn report_pending_failures(self, account: AccountId, operations: &[PendingOperation]) {

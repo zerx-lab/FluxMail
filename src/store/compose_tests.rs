@@ -609,7 +609,9 @@ fn composer(case: Case) -> impl IntoElement {
     // The outbox tells first, and the draft is named only later.
     on_host_event("draft-lands-unnamed", move |_| {
         let saved = engine.land();
-        engine.outbox_changed();
+        engine.emit(Event::OutboxRemoved {
+            id: OutboxId::new(1),
+        });
         let engine = Rc::clone(&engine);
         spawn(async move {
             timer(Duration::from_secs(1)).await;
@@ -785,13 +787,13 @@ fn HeldReturn() -> impl IntoElement {
                 item.undo.as_mut().unwrap().cancellation_requested = false;
                 item.state =
                     OutboxState::Failed(Failure::new(FailureKind::Conflict, "cannot cancel"));
-                engine.emit(Event::OutboxChanged(vec![item]));
+                engine.emit(Event::OutboxUpserted(Box::new(item)));
             }
             "uncertain" => {
                 item.undo = None;
                 item.state =
                     OutboxState::Failed(Failure::new(FailureKind::Unconfirmed, "not confirmed"));
-                engine.emit(Event::OutboxChanged(vec![item]));
+                engine.emit(Event::OutboxUpserted(Box::new(item)));
             }
             status @ ("returned" | "claimed") => {
                 item.state = OutboxState::Returned;
@@ -801,7 +803,7 @@ fn HeldReturn() -> impl IntoElement {
                 } else {
                     engine.outbox.borrow_mut().clear();
                 }
-                engine.emit(Event::OutboxChanged(vec![item]));
+                engine.emit(Event::OutboxUpserted(Box::new(item)));
             }
             _ => panic!("unexpected status"),
         }

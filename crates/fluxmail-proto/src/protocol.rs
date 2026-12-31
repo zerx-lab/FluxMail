@@ -2463,6 +2463,16 @@ pub enum Command {
 }
 
 impl Event {
+    /// Entries in a snapshot or upsert. Only [`Self::OutboxChanged`] replaces
+    /// the whole queue. [`Self::OutboxRemoved`] carries just an id.
+    pub fn outbox_items(&self) -> &[OutboxItem] {
+        match self {
+            Self::OutboxChanged(items) => items,
+            Self::OutboxUpserted(item) => std::slice::from_ref(item.as_ref()),
+            _ => &[],
+        }
+    }
+
     pub fn attachment_change(&self) -> Option<crate::AttachmentChange> {
         match self {
             Self::AttachmentIndexChanged => Some(crate::AttachmentChange::Catalog),
@@ -2550,8 +2560,17 @@ pub enum Event {
         account: AccountId,
         identities: Vec<Identity>,
     },
-    /// The whole outbox, replacing what was known of it.
-    OutboxChanged(Vec<OutboxItem>),
+    /// The whole outbox, replacing what was known of it. Subscribe before
+    /// reading [`Query::Outbox`], then apply this and the per-entry events in order.
+    OutboxChanged(#[debug(skip)] Vec<OutboxItem>),
+    /// Insert or replace only this entry by id. A worker can claim an entry
+    /// before its enqueue announcement. Order by `(queued_at, id)`, oldest first.
+    OutboxUpserted(#[debug(skip)] Box<OutboxItem>),
+    /// Drop just this id, if present. Only the following outcome event, if
+    /// any, says whether it was sent, saved or taken back.
+    OutboxRemoved {
+        id: OutboxId,
+    },
     /// The exact prefix committed for this merge attempt, in request order.
     /// Published once for a valid receipt, including an empty prefix when
     /// preflight fails. Only rows after this prefix are safe to submit again.
@@ -3239,6 +3258,19 @@ mod tests {
                     state: crate::BlindCopyState::Unconfirmed,
                 },
             ],
+        }
+    }
+
+    #[test]
+    fn outbox_events_keep_copy_details_off_debug_logs() {
+        for event in [
+            Event::OutboxChanged(vec![outbox_item()]),
+            Event::OutboxUpserted(Box::new(outbox_item())),
+        ] {
+            assert_eq!(event.outbox_items(), [outbox_item()]);
+            let debug = format!("{event:?}");
+            assert!(!debug.contains("@example.org"));
+            assert!(!debug.contains("Re: Notes"));
         }
     }
 
@@ -4478,6 +4510,10 @@ mod tests {
                 identities: vec![identity()],
             },
             Event::OutboxChanged(vec![outbox_item()]),
+            Event::OutboxUpserted(Box::new(outbox_item())),
+            Event::OutboxRemoved {
+                id: OutboxId::new(5),
+            },
             Event::MessageSent {
                 id: OutboxId::new(5),
                 account,

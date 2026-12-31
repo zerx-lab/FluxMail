@@ -990,9 +990,9 @@ impl Engine {
         }
         *cancel = true;
         *return_to_editor = true;
-        storage.set_outbox_progress(id, None, Some(&entry.phase))?;
+        announce_progress(&mut storage, id, None, Some(&entry.phase))?;
         self.shared.wake_outbox(account);
-        announce_outbox(&storage)
+        Ok(())
     }
 
     fn cancel_entry(&self, storage: &mut Locked<'_>, entry: OutboxEntry) -> Result<(), Error> {
@@ -1033,7 +1033,7 @@ impl Engine {
                 if let OutboxPhase::ServerPending { cancel, .. } = &mut phase {
                     *cancel = true;
                 }
-                storage.set_outbox_progress(id, None, Some(&phase))?;
+                announce_progress(storage, id, None, Some(&phase))?;
                 self.shared.wake_outbox(entry.item.account);
                 Ok(())
             }
@@ -1044,8 +1044,7 @@ impl Engine {
                     }
                 }
                 let phase = partial.then(|| settled(&entry.phase));
-                storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
-                announce_outbox(storage)?;
+                announce_progress(storage, id, Some(&OutboxState::Queued), phase.as_ref())?;
                 self.shared.wake_outbox(entry.item.account);
                 Ok(())
             }
@@ -1058,7 +1057,8 @@ impl Engine {
                 give_up_filing(storage, &entry)?;
                 reopen_receipt(storage, &entry)?;
                 storage.delete_outbox(id)?;
-                announce_outbox(storage)
+                storage.publish(Event::OutboxRemoved { id });
+                Ok(())
             }
         }
     }
@@ -1127,8 +1127,7 @@ impl Engine {
                 storage.set_outbox_copy(id, &copy.recipient, &CopyState::Waiting)?;
             }
         }
-        storage.set_outbox_progress(id, Some(&OutboxState::Queued), phase.as_ref())?;
-        announce_outbox(&storage)?;
+        announce_progress(&mut storage, id, Some(&OutboxState::Queued), phase.as_ref())?;
         self.shared.wake_outbox(entry.item.account);
         Ok(())
     }
@@ -1523,6 +1522,20 @@ pub(super) fn announce_outbox(storage: &Locked<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// The write returns the public item with its current copies and hold. Publish
+/// it under the same lock, without reading other entries or their envelopes.
+fn announce_progress(
+    storage: &mut Locked<'_>,
+    id: OutboxId,
+    state: Option<&OutboxState>,
+    phase: Option<&OutboxPhase>,
+) -> Result<(), Error> {
+    if let Some(entry) = storage.set_outbox_progress(id, state, phase)? {
+        storage.publish(Event::OutboxUpserted(Box::new(entry.item)));
+    }
+    Ok(())
+}
+
 /// Leaves the message that was to be filed once `entry` is sent where it is:
 /// the entry is given up.
 fn give_up_filing(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
@@ -1597,13 +1610,9 @@ fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Er
     let id = entry.item.id;
     give_up_filing(storage, entry)?;
     reopen_receipt(storage, entry)?;
-    // A failed read after deletion would lose the writer's only copy and
-    // leave a caller thinking the cancellation failed. The lock keeps the
-    // rest of the snapshot current through deletion and publication.
-    let mut items = outbox_items(&**storage)?;
-    items.retain(|item| item.id != id);
+    // No fallible read after deleting the writer's only copy.
     if storage.delete_outbox(id)? {
-        storage.publish(Event::OutboxChanged(items));
+        storage.publish(Event::OutboxRemoved { id });
         if !entry.uncertain {
             storage.publish(Event::OutgoingCanceled {
                 id,
