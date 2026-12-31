@@ -11,7 +11,7 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
-use super::{Center, Kind, Section, model, steps, team};
+use super::{Center, Kind, Section, model, monthly::Report, steps, team};
 use crate::{
     i18n::tr,
     mail_security::clean_invisible_text,
@@ -25,6 +25,7 @@ pub(super) struct Selection {
     kind: Kind,
     rows: Rc<Vec<OrganizerItem>>,
     groups: owners::Groups,
+    report: Option<Rc<Report>>,
 }
 
 fn subject(kind: Kind) -> &'static str {
@@ -58,6 +59,7 @@ pub(super) fn button(
                 kind,
                 rows: Rc::new(rows),
                 groups,
+                report: None,
             })),
             Err(issue) => state.issue.set(Some(issue)),
         }
@@ -78,9 +80,47 @@ pub(super) fn button(
     })
 }
 
+pub(super) fn monthly(state: Center, rows: Vec<OrganizerItem>, report: Rc<Report>) {
+    let groups = expense::validate(&rows).and_then(|_| {
+        owners::Groups::for_view(
+            fluxmail_proto::OrganizerView::Expenses(fluxmail_proto::ExpenseFilter::All),
+            &[],
+        )
+    });
+    match groups {
+        Ok(groups) => state.handoff.set(Some(Selection {
+            kind: Kind::Expense,
+            rows: Rc::new(rows),
+            groups,
+            report: Some(report),
+        })),
+        Err(issue) => state.issue.set(Some(issue)),
+    }
+}
+
+fn report(state: Center) -> Option<Rc<Report>> {
+    state
+        .handoff
+        .with_untracked(|value| value.as_ref()?.report.clone())
+}
+
 pub(super) fn dialog(state: Center) -> impl IntoElement {
+    effect(move || {
+        if state.handoff.with(|held| {
+            held.as_ref()
+                .and_then(|s| s.report.as_ref())
+                .is_some_and(|r| !r.available(state.store))
+        }) {
+            state.handoff.set(None);
+            state
+                .issue
+                .set(Some(Message::Label("organizer.scope_changed")));
+        }
+    });
     dynamic(move || {
-        let Selection { kind, rows, groups } = state.handoff.get()?;
+        let Selection {
+            kind, rows, groups, ..
+        } = state.handoff.get()?;
         let id = team::account(&rows).ok()?;
         state.store.notifications().defer_sync();
         let scope = owners::Scope::new(groups);
@@ -341,7 +381,23 @@ async fn prepare(
             }
         }
     }
-    if !state.current(kind, rows).await?
+    if let Some(report) = report(state) {
+        report.check(state.store).await?;
+    } else if !state
+        .current_with(
+            kind,
+            rows,
+            if expense {
+                super::model::same_claim
+            } else {
+                super::model::same_record
+            },
+        )
+        .await?
+    {
+        return Ok(false);
+    }
+    if state.stopped()
         || state.handoff.with_untracked(|held| {
             held.as_ref()
                 .is_none_or(|selected| selected.kind != kind || selected.rows.as_slice() != rows)
@@ -510,7 +566,11 @@ fn form(
             && attach.get_untracked()
             && matches!(action, Action::Draft(_));
         let reviewed = action_list.map(|items| items.get_untracked());
-        state.start();
+        if let Some(report) = report(state) {
+            state.start_for(report.targets());
+        } else {
+            state.start();
+        }
         store.run_operation(async move {
             let result = prepare(state, kind, &rows, &action, review, &text).await;
             if state.stopped() || matches!(result, Ok(false)) {

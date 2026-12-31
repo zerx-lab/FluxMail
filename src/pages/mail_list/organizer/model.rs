@@ -263,6 +263,20 @@ pub(super) fn same_record(reviewed: &OrganizerItem, latest: &OrganizerItem) -> b
     reviewed == &checked
 }
 
+/// A claim contains the selected receipt and its mail date. Background
+/// indexing can also discover the first matching file while the draft
+/// preview is open. The claim does not include that suggested filename
+/// (CSV exports do). The picker separately verifies the original bytes.
+pub(super) fn same_claim(reviewed: &OrganizerItem, latest: &OrganizerItem) -> bool {
+    reviewed.message.id == latest.message.id
+        && reviewed.message.account == latest.message.account
+        && reviewed.message.date == latest.message.date
+        && reviewed.message.subject == latest.message.subject
+        && reviewed.message.from == latest.message.from
+        && reviewed.record == latest.record
+        && reviewed.expense_matches == latest.expense_matches
+}
+
 pub(super) fn overdue(row: &OrganizerItem, now: i64) -> bool {
     let (status, due) = task(row);
     status != TaskStatus::Done && due.is_some_and(|at| at <= now)

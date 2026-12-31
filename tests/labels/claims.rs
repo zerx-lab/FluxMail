@@ -399,3 +399,107 @@ fn a_phone_can_review_and_copy_a_claim_with_private_notes_only_after_confirming(
     }
     assert!(db(dir.path()).outbox(None).unwrap().is_empty());
 }
+
+#[test]
+fn reviewing_a_month_checks_beyond_the_first_page_and_rejects_changed_receipts() {
+    let dir = tempdir().unwrap();
+    let mut data = db(dir.path());
+    let who = account(&mut data, "ada@example.org", true);
+    let inbox = mailbox(&mut data, who, "INBOX", MailboxRole::Inbox);
+    let mut saved = None;
+    for uid in 1..=68 {
+        let number = if uid == 68 {
+            "R1".into()
+        } else {
+            format!("R{uid}")
+        };
+        let currency = if uid == 5 { "EUR" } else { "USD" };
+        let id = add(
+            &mut data,
+            inbox,
+            uid,
+            &format!("Rail ticket {uid}"),
+            &number,
+            currency,
+            (uid != 2).then_some(100),
+        );
+        if matches!(uid, 3 | 4) {
+            let mut record = data.message_record(id).unwrap().unwrap();
+            record.expense.as_mut().unwrap().status = if uid == 3 {
+                ExpenseStatus::Reimbursed
+            } else {
+                ExpenseStatus::Submitted
+            };
+            data.set_message_record(id, &record).unwrap();
+        }
+        if uid == 5 {
+            saved = Some(id);
+        }
+    }
+    drop(data);
+    let mut app = desktop_at(dir.path(), 1_700_000_000);
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> label:Select Rail ticket 68")
+        .unwrap();
+    app.press("role:button[Review month]").unwrap();
+    app.wait_for("All entries · 68").unwrap();
+    app.press("label:Review category").unwrap();
+    for label in [
+        "Repeated receipt numbers · 2",
+        "Missing amount · 1",
+        "Reimbursed · 1",
+        "Submitted · 1",
+    ] {
+        app.wait_for(label).unwrap();
+    }
+    app.press("Repeated receipt numbers · 2").unwrap();
+    app.wait_for("id:finance-month-list >> text:/Rail ticket 1$/")
+        .unwrap();
+    app.wait_for("id:finance-month-list >> text:/Rail ticket 68$/")
+        .unwrap();
+    app.press("role:button[Select ready]").unwrap();
+    app.wait_for("text:/Selected 63 .*EUR 1.00.*USD 62.00/")
+        .unwrap();
+    app.press(CLAIM).unwrap();
+    app.wait_for(FROM).unwrap();
+    app.wait_for("text:/Receipts · 63/").unwrap();
+    let mut data = db(dir.path());
+    let changed = saved.unwrap();
+    let mut old = data.message_record(changed).unwrap().unwrap();
+    old.expense.as_mut().unwrap().hundredths = Some(300);
+    data.set_message_record(changed, &old).unwrap();
+    drop(data);
+    app.press(DRAFT).unwrap();
+    app.wait_for("Receipts or matching numbers changed. Review the refreshed list and try again.")
+        .unwrap();
+    assert!(!app.screen().matches("label:To").unwrap());
+    assert!(db(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn reviewing_a_month_on_a_phone_keeps_claims_private_and_leaves_the_list_unchanged() {
+    let dir = tempdir().unwrap();
+    fixture(dir.path(), false);
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.clock = Clock::manual(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press("role:button[Review month]").unwrap();
+    app.wait_for("All entries · 2").unwrap();
+    app.press("role:button[Select ready]").unwrap();
+    app.press(CLAIM).unwrap();
+    app.wait_for("text:/Receipts · 2/").unwrap();
+    assert!(!app.shows("=Private booking"));
+    app.back().unwrap();
+    app.wait_for(HOTEL).unwrap();
+    assert!(db(dir.path()).outbox(None).unwrap().is_empty());
+}

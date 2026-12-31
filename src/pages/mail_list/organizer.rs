@@ -6,6 +6,7 @@ mod cleanup;
 mod export;
 mod handoff;
 mod model;
+mod monthly;
 mod progress;
 mod receipts;
 mod schedule;
@@ -68,6 +69,7 @@ struct Center {
     draft: Signal<String>,
     term: Signal<String>,
     month: Signal<Option<receipts::Month>>,
+    monthly: Signal<Option<monthly::Request>>,
     cursors: Signal<Vec<OrganizerCursor>>,
     page: Signal<Rc<OrganizerPage>>,
     /// The query and reload count that `page` answers.
@@ -120,6 +122,7 @@ impl Center {
             draft: signal(String::new()),
             term: signal(String::new()),
             month: signal(None),
+            monthly: signal(None),
             cursors: signal(Vec::new()),
             page: signal(Rc::new(OrganizerPage::default())),
             chosen: signal(HashSet::new()),
@@ -734,6 +737,7 @@ fn panel(state: Center) -> impl IntoElement {
         .child(team::dialog(state))
         .child(views::dialog(state))
         .child(progress::dialog(state))
+        .child(monthly::dialog(state))
         .child(handoff::dialog(state))
         .child(triage::dialog(state))
         .child(cleanup::dialog(state))
