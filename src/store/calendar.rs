@@ -351,6 +351,44 @@ impl Store {
         }
     }
 
+    pub(crate) async fn calendar_holds(self) -> Result<Vec<fluxmail_proto::CalendarHold>, Message> {
+        match self.request(Query::CalendarHolds).await? {
+            Response::CalendarHolds(holds) => Ok(holds),
+            _ => Err(Message::Internal(
+                "expected calendar reservations".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn hold_calendar_times(
+        self,
+        hold: fluxmail_proto::CalendarHold,
+        zone: String,
+    ) -> Result<(), Message> {
+        self.send(Command::HoldCalendarTimes {
+            hold: Box::new(hold),
+            zone,
+        })
+        .await
+    }
+
+    pub(crate) async fn decide_calendar_hold(
+        self,
+        expected: fluxmail_proto::CalendarHold,
+        choice: Option<(i64, String)>,
+    ) -> Result<(), Message> {
+        let expected = Box::new(expected);
+        let command = match choice {
+            Some((start, zone)) => Command::ChooseCalendarTime {
+                expected,
+                start,
+                zone,
+            },
+            None => Command::ReleaseCalendarTimes { expected },
+        };
+        self.send(command).await
+    }
+
     pub(crate) async fn calendar_events(
         self,
         from: i64,

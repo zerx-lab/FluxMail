@@ -58,13 +58,19 @@ fn authored_draft(sender: &ComposeSender) -> Draft {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeetingSource {
+    Event(fluxmail_proto::CalendarEventId, i64),
+    Hold(i64),
+}
+
 /// Local provenance never travels in the draft, saved MIME or outbox.
 #[derive(PartialEq, Eq)]
 pub(crate) enum ReviewSource {
     Letter,
     FollowUp(MessageId),
     /// Exclude the original occurrence from conflict warnings.
-    Meeting(fluxmail_proto::CalendarEventId, i64),
+    Meeting(MeetingSource),
     Receipts(Rc<[ReceiptSource]>),
 }
 
@@ -1562,7 +1568,7 @@ impl Nav {
         sender: ComposeSender,
         subject: String,
         mut invitation: fluxmail_proto::NewInvitation,
-        source: (fluxmail_proto::CalendarEventId, i64),
+        source: MeetingSource,
     ) {
         let mut draft = authored_draft(&sender);
         for person in &invitation.attendees {
@@ -1588,7 +1594,7 @@ impl Nav {
             None,
             String::new(),
             sender.mailbox,
-            ReviewSource::Meeting(source.0, source.1),
+            ReviewSource::Meeting(source),
         );
     }
 

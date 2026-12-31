@@ -6243,6 +6243,113 @@ fn save_times(mut app: Headless, dir: &Path, phone: bool, from: &str) -> String 
     message.body_text(0).unwrap().into_owned()
 }
 
+fn reserve_two_options(dir: &Path) -> CalendarId {
+    let calendar = offer_calendar(dir, false);
+    let mut app = offering_times(config(dir, 1200.0, 800.0, "UTC"), true);
+    press_option(
+        &mut app,
+        "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(
+        &mut app,
+        "role:button[Use Wednesday, Jan 2, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    press_option(&mut app, "role:switch[Hold these times on this device]");
+    app.type_text("label:Private label", "Private review ID")
+        .unwrap();
+    press_option(&mut app, "role:button[Hold and draft]");
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Meeting time options")
+    );
+    assert!(!app.screen().texts().join(" ").contains("Private review ID"));
+    drop(app);
+    let db = database(dir);
+    let held = db.calendar_holds(NEW_YEAR).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held.first().unwrap().slots.len(), 2);
+    assert!(db.outbox(None).unwrap().is_empty());
+    assert!(
+        db.calendar_events(NEW_YEAR, NEW_YEAR + 7 * DAY)
+            .unwrap()
+            .is_empty()
+    );
+    calendar
+}
+
+#[test]
+fn private_time_holds_reopen_on_phone_and_keep_only_the_reviewed_unsent_meeting() {
+    let dir = tempdir().unwrap();
+    reserve_two_options(dir.path());
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), true);
+    app.wait_for("role:button[Use Tuesday, Jan 1, 2030, 9:30 AM – 10:00 AM]")
+        .unwrap();
+    press_option(&mut app, "role:button[Reserved times (1)]");
+    app.wait_for("text:/^Private review ID/").unwrap();
+    press_option(&mut app, "role:button[/^Review time Wednesday,/]");
+    press_option(&mut app, "role:button[Choose and draft invitation]");
+    app.wait_for("role:button[Edit meeting]").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Meeting invitation")
+    );
+    app.press("role:button[Edit meeting]").unwrap();
+    app.wait_for("text:/^No other overlaps on your visible calendars/")
+        .unwrap();
+    drop(app);
+    let db = database(dir.path());
+    let kept = db
+        .calendar_holds(NEW_YEAR)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(kept.slots.len(), 1);
+    assert_eq!(kept.slots.first().unwrap().start, NEW_YEAR + DAY + 9 * HOUR);
+    assert!(db.outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_new_overlap_keeps_every_option_until_the_user_releases_them() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), false);
+    press_option(&mut app, "role:button[Reserved times (1)]");
+    press_option(&mut app, "role:button[/^Review time Tuesday,/]");
+    let original = database(dir.path())
+        .insert_calendar_event(&hour_long(calendar, "New booking", 9))
+        .unwrap();
+    press_option(&mut app, "role:button[Choose and draft invitation]");
+    app.wait_for("text:/^Couldn’t reserve this time/").unwrap();
+    assert!(!has(&app, "label:Subject"));
+    assert_eq!(
+        database(dir.path())
+            .calendar_holds(NEW_YEAR)
+            .unwrap()
+            .first()
+            .unwrap()
+            .slots
+            .len(),
+        2
+    );
+    press_option(&mut app, "role:button[Release reservation…]");
+    press_option(&mut app, "role:button[Release times]");
+    app.wait_for_gone("role:button[Reserved times (1)]", TIMEOUT)
+        .unwrap();
+    app.wait_for("role:button[Use Wednesday, Jan 2, 2030, 9:00 AM – 9:30 AM]")
+        .unwrap();
+    drop(app);
+    assert!(
+        database(dir.path())
+            .calendar_holds(NEW_YEAR)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(stored(dir.path()), [original]);
+}
+
 #[test]
 fn two_offices_on_a_phone_share_both_local_times_but_no_calendar_details() {
     let dir = tempdir().unwrap();

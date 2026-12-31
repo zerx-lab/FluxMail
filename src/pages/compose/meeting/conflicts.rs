@@ -1,7 +1,8 @@
 //! Look only at the writer's visible calendars. Do not disclose titles or
 //! notes of an overlapping event in the confirmation or the outgoing message.
 
-use fluxmail_proto::{CalendarEventId, CalendarOccurrence, EventTime};
+use crate::nav::MeetingSource;
+use fluxmail_proto::{CalendarOccurrence, EventTime};
 use jiff::tz::TimeZone;
 use nsh_core::prelude::*;
 
@@ -39,13 +40,13 @@ struct Window {
     interval: Interval,
     zone: TimeZone,
     revision: u64,
-    source: Option<(CalendarEventId, i64)>,
+    source: Option<MeetingSource>,
 }
 
 impl Window {
     fn new(
         store: Store,
-        source: Option<(CalendarEventId, i64)>,
+        source: Option<MeetingSource>,
         start: &EventTime,
         end: &EventTime,
     ) -> Option<Self> {
@@ -61,7 +62,7 @@ impl Window {
     fn overlaps(&self, event: &CalendarOccurrence) -> bool {
         // Only the actual occurrence that opened this composer is the
         // same appointment. Another instance of that series still matters.
-        self.source != Some((event.event, event.instance))
+        self.source != Some(MeetingSource::Event(event.event, event.instance))
             && Interval::new(event.start, event.end, event.all_day, &self.zone)
                 .is_some_and(|other| self.interval.touches(other))
     }
@@ -93,6 +94,19 @@ impl Window {
                     && event.blocks_time(calendar_answer(event, &calendars, &addresses))
             })
             .count();
+        let now = ui::now_seconds().ok_or(Message::Label("office.meeting.unchecked"))?;
+        let reserved = store
+            .calendar_holds()
+            .await?
+            .into_iter()
+            .filter(|hold| hold.expires > now && self.source != Some(MeetingSource::Hold(hold.id)))
+            .filter(|hold| {
+                hold.slots
+                    .iter()
+                    .any(|slot| slot.overlaps(self.interval.start, self.interval.end))
+            })
+            .count();
+        let count = count + reserved;
         Ok(if self.revision != store.calendar_revision() {
             Check::Unknown
         } else if count == 0 {
@@ -124,7 +138,7 @@ impl Check {
 
 pub(super) fn notice(
     store: Store,
-    source: Option<(CalendarEventId, i64)>,
+    source: Option<MeetingSource>,
     start: Signal<Option<i64>>,
     end: Signal<Option<i64>>,
     all_day: Signal<bool>,
@@ -166,7 +180,7 @@ pub(super) fn notice(
 /// review, even if the details panel has never been opened on this device.
 pub(super) async fn warning(
     store: Store,
-    source: Option<(CalendarEventId, i64)>,
+    source: Option<MeetingSource>,
     invitation: &fluxmail_proto::NewInvitation,
 ) -> Option<String> {
     let window = Window::new(store, source, &invitation.start, invitation.end.as_ref()?)?;

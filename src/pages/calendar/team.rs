@@ -786,7 +786,7 @@ fn form(
                             from,
                             subject,
                             invitation,
-                            (event.event, event.instance),
+                            crate::nav::MeetingSource::Event(event.event, event.instance),
                         );
                     } else {
                         let to = snapshot

@@ -166,6 +166,7 @@ pub(in crate::store::list_view_tests) fn response(
             }
             Response::Calendars(calendars())
         }
+        Query::CalendarHolds => Response::CalendarHolds(Vec::new()),
         Query::CalendarEvents { .. } if HELD_RANGE.get() => {
             return Some(Box::pin(std::future::pending()));
         }

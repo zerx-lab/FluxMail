@@ -1,5 +1,7 @@
 //! Offer several openings in an ordinary draft. Only the chosen dates and
-//! times leave this dialog. No recipient, meeting or tentative hold is made.
+//! times leave this dialog. Optional reservations remain private on this device.
+
+mod holds;
 
 use super::*;
 use crate::pages::calendar::editor::free::{self, Slot};
@@ -83,6 +85,7 @@ impl Selection {
         });
         ui::dialog_body()
             .gap_2()
+            .child(holds::current(planner, self))
             .child(ui::note(tr("calendar.team.options.pick")))
             .child(free::options(
                 planner,
@@ -227,6 +230,7 @@ fn form(planner: Planner, snapshot: Rc<Sources>) -> impl IntoElement {
     };
     let reviewing = move || state.review.get();
     let busy = move || state.busy.get();
+    let reservation = holds::Reservation::new();
     let pick = state.picker(planner);
     let check = ui::dialog_body()
         .gap_3()
@@ -244,7 +248,8 @@ fn form(planner: Planner, snapshot: Rc<Sources>) -> impl IntoElement {
                 nsh_core::t!("calendar.team.options.scope")
             }
         }))
-        .child(state.rows());
+        .child(state.rows())
+        .child(reservation.controls(state));
     let disabled = move || {
         busy()
             || !(MIN..=MAX).contains(&state.count())
@@ -276,6 +281,22 @@ fn form(planner: Planner, snapshot: Rc<Sources>) -> impl IntoElement {
                 Err(issue) => return state.error.set(Some(issue)),
                 Ok(times) if !times.is_empty() => return state.conflicts.set(times),
                 Ok(_) => {}
+            }
+            if reservation.enabled.get_untracked() {
+                state.busy.set(true);
+                let saved = reservation.create(planner, &from, &choices).await;
+                if !owner.is_live() {
+                    return;
+                }
+                state.busy.set(false);
+                if let Err(issue) = saved {
+                    state.error.set(Some(issue));
+                    return;
+                }
+                if !planner.store.sender_current(&from) {
+                    state.error.set(Some(STALE));
+                    return;
+                }
             }
             let times = choices
                 .iter()
@@ -345,11 +366,17 @@ fn form(planner: Planner, snapshot: Rc<Sources>) -> impl IntoElement {
                 )
                 .child(dynamic(move || {
                     if reviewing() {
-                        ui::button(Variant::Primary, tr("calendar.team.options.write"))
-                            .disabled(disabled)
-                            .busy(busy)
-                            .on_press(write.clone())
-                            .into_element()
+                        ui::button(Variant::Primary, move || {
+                            if reservation.enabled.get() {
+                                nsh_core::t!("calendar.hold.write")
+                            } else {
+                                nsh_core::t!("calendar.team.options.write")
+                            }
+                        })
+                        .disabled(disabled)
+                        .busy(busy)
+                        .on_press(write.clone())
+                        .into_element()
                     } else {
                         ui::button(Variant::Primary, move || {
                             nsh_core::t!("calendar.team.options.review", count = state.count())

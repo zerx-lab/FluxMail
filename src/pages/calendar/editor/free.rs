@@ -3,7 +3,7 @@
 mod zones;
 
 use super::{
-    CalendarOccurrence, Editing, Planner, When, Window, blocks, choice_field, local_date, model,
+    Availability, Editing, Planner, When, Window, blocks, choice_field, local_date, model,
 };
 use crate::{
     i18n::tr,
@@ -29,7 +29,7 @@ enum Search {
 }
 
 impl Search {
-    fn busy(self, planner: Planner, events: &[CalendarOccurrence]) -> Option<Vec<(i64, i64)>> {
+    fn busy(self, planner: Planner, availability: &Availability) -> Option<Vec<(i64, i64)>> {
         let (own, keep) = match self {
             Self::Edit(own) => (own, None),
             // The original meeting still stands. An alias that declined
@@ -37,13 +37,15 @@ impl Search {
             Self::Suggest(original) => (None, Some(original)),
             Self::Options { .. } => (None, None),
         };
-        let mut busy = events
+        let mut busy = availability
+            .events
             .iter()
             .filter(|event| blocks(planner, own, event))
             .map(When::of)
             .chain(keep)
             .map(When::instants)
             .collect::<Option<Vec<_>>>()?;
+        busy.extend(availability.reserved(planner.now()));
         busy.sort_unstable();
         Some(busy)
     }
@@ -57,6 +59,15 @@ pub(in super::super) struct Slot {
 }
 
 impl Slot {
+    pub(in super::super) fn reservation(&self) -> Option<fluxmail_proto::CalendarSlot> {
+        Some(fluxmail_proto::CalendarSlot {
+            start: self.when.start,
+            end: self.when.end,
+            before: u16::try_from(self.gaps.0).ok()?,
+            after: u16::try_from(self.gaps.1).ok()?,
+        })
+    }
+
     pub(in super::super) fn other_time(&self) -> Option<String> {
         zones::time(self.other.as_ref()?, self.when)
     }

@@ -1112,6 +1112,21 @@ fn blocks(planner: Planner, own: Option<Editing>, event: &CalendarOccurrence) ->
     !same && event.blocks_time(planner.answer(event))
 }
 
+#[derive(PartialEq)]
+struct Availability {
+    events: Vec<CalendarOccurrence>,
+    holds: Vec<fluxmail_proto::CalendarHold>,
+}
+
+impl Availability {
+    fn reserved(&self, now: i64) -> impl Iterator<Item = (i64, i64)> + '_ {
+        self.holds
+            .iter()
+            .filter(move |hold| hold.expires > now)
+            .flat_map(|hold| hold.slots.iter().map(|slot| slot.span()))
+    }
+}
+
 /// The clock, visible calendars and events can all change while the form
 /// is open. Only display the answer for the current range and revision.
 #[derive(Clone, PartialEq)]
@@ -1132,17 +1147,18 @@ impl Window {
         }
     }
 
-    async fn events(&self, store: Store) -> Result<Rc<Vec<CalendarOccurrence>>, Message> {
+    async fn events(&self, store: Store) -> Result<Rc<Availability>, Message> {
         // All-day dates use UTC midnight, so fetch a day beyond either edge
         // and compare their actual local midnights when checking overlap.
-        store
+        let events = store
             .calendar_events(
                 self.from.saturating_sub(DAY),
                 self.to.saturating_add(DAY),
                 self.zone.clone(),
             )
-            .await
-            .map(Rc::new)
+            .await?;
+        let holds = store.calendar_holds().await?;
+        Ok(Rc::new(Availability { events, holds }))
     }
 }
 
@@ -1168,7 +1184,13 @@ pub(super) fn conflicts(
         if found.loading() || found.error().is_some() || range != window.get()? {
             return None;
         }
-        let mut over = events.iter().filter(|event| {
+        if events
+            .reserved(planner.now())
+            .any(|(from, to)| from < range.to && to > range.from)
+        {
+            return Some(nsh_core::t!("calendar.hold.overlap"));
+        }
+        let mut over = events.events.iter().filter(|event| {
             blocks(planner, own, event)
                 && When::of(event)
                     .instants()
