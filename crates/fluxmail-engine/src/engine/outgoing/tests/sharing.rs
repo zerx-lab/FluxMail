@@ -252,6 +252,41 @@ fn a_jmap_account_whose_mailbox_is_gone_lists_the_others_and_switches_back() {
 }
 
 #[test]
+fn a_jmap_account_moved_to_imap_connects_to_another_jmap_mailbox() {
+    let (_server, harness) = two_mailboxes("A1");
+    harness
+        .fixture
+        .server
+        .add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    harness
+        .engine
+        .execute(Command::ConfigureAccount {
+            id: harness.account,
+            settings: crate::testing::settings(),
+            secret: Some(crate::testing::PASSWORD.to_owned()),
+        })
+        .unwrap();
+    synced(&harness, |state| *state == SyncState::Idle);
+
+    open(&harness, "A2").unwrap();
+
+    let opened = || {
+        harness
+            .fixture
+            .storage
+            .opened_mailbox(harness.account)
+            .unwrap()
+    };
+    synced(&harness, |state| match state {
+        SyncState::Failed(_) => true,
+        SyncState::Idle => opened().is_some(),
+        _ => false,
+    });
+    assert!(opened().is_some_and(|name| name.ends_with("A2")));
+    assert_eq!(subjects(&harness, inbox(&harness)), ["theirs"]);
+}
+
+#[test]
 fn another_mailbox_replaces_the_copy_of_one_with_the_same_ids() {
     let (_server, harness) = two_mailboxes("A1");
     let before = inbox(&harness);

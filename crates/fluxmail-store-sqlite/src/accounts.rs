@@ -12,6 +12,7 @@ use sea_orm::{
 use crate::convert::{self, Refused};
 use crate::db::{backend, column, duplicate_or_backend, exec, query, write};
 use crate::entity::{account, kept_mark};
+use crate::parked;
 
 pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<Account>, StorageError> {
     account::Entity::find()
@@ -79,6 +80,17 @@ pub(crate) fn set_settings_in(
     id: AccountId,
     settings: &ServerSettings,
 ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
+    // Another protocol does not open the JMAP mailbox. Its name, left behind,
+    // would keep any other JMAP login from ever connecting.
+    if !matches!(settings, ServerSettings::Jmap(_))
+        && matches!(
+            get(txn, id)?.and_then(|account| account.settings),
+            Some(ServerSettings::Jmap(_))
+        )
+        && parked::opened(txn, id)?.is_some()
+    {
+        parked::park(txn, id)?;
+    }
     let updated = account::Entity::update_many()
         .set(account::ActiveModel {
             settings: Set(Some(convert::encode(settings)?)),

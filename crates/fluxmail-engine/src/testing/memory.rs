@@ -264,6 +264,61 @@ impl StorageData {
             message.summary.date,
         ))
     }
+
+    /// Parks what only this device knows of the messages in the account's
+    /// server mailboxes and forgets which mailbox is open.
+    fn park_mailbox(&mut self, id: AccountId) {
+        let opened = self.opened.remove(&id);
+        self.park_calendars(id, opened.as_deref());
+        let Some(opened) = opened else {
+            return;
+        };
+        for mailbox in &self.mailboxes {
+            if mailbox.mailbox.account != id || mailbox.local {
+                continue;
+            }
+            for message in &mut self.messages {
+                let summary = &message.summary;
+                if summary.mailbox != mailbox.mailbox.id {
+                    continue;
+                }
+                let marks = message.marks();
+                let reminder = self
+                    .reminders
+                    .iter()
+                    .find(|reminder| reminder.message == summary.id)
+                    .copied();
+                if summary.snoozed_until.is_none()
+                    && summary.returned_at.is_none()
+                    && summary.tags.is_empty()
+                    && marks == Marks::default()
+                    && reminder.is_none()
+                    && message.record == fluxmail_proto::MessageRecord::default()
+                    && message.unsubscribe_requested_at.is_none()
+                {
+                    continue;
+                }
+                self.parked.push(Parked {
+                    account: id,
+                    opened: opened.clone(),
+                    folder: mailbox.remote.clone(),
+                    remote_id: message.remote_id.clone(),
+                    message_id: message.links.message_id.clone(),
+                    sender: sender_of(summary),
+                    date: summary.date,
+                    snoozed_until: summary.snoozed_until,
+                    returned_at: summary.returned_at,
+                    tags: summary.tags.clone(),
+                    reminder,
+                    marks,
+                    record: message.record.clone(),
+                    unsubscribe_requested_at: message.unsubscribe_requested_at,
+                });
+                // The folder drop must not also produce unscoped marks.
+                message.set_marks(Marks::default());
+            }
+        }
+    }
 }
 
 struct StoredMessage {
@@ -1618,9 +1673,15 @@ impl Storage for MemoryStorage {
         let Some(account) = data.accounts.iter_mut().find(|account| account.id == id) else {
             return Ok(None);
         };
-        account.settings = Some(settings.clone());
+        let previous = account.settings.replace(settings.clone());
         let account = account.clone();
         data.last_sync.remove(&id);
+        if matches!(previous, Some(ServerSettings::Jmap(_)))
+            && !matches!(settings, ServerSettings::Jmap(_))
+            && data.opened.contains_key(&id)
+        {
+            data.park_mailbox(id);
+        }
         let identity = (!data
             .identities
             .iter()
@@ -5287,59 +5348,10 @@ impl Storage for MemoryStorage {
         };
         {
             let mut data = locked(&self.0);
-            let data = &mut *data;
             data.ops.retain(|op| op.account != id);
             data.outbox
                 .retain(|row| !abandoned.contains(&row.entry.item.id));
-            let opened = data.opened.remove(&id);
-            data.park_calendars(id, opened.as_deref());
-            if let Some(opened) = opened {
-                for mailbox in &data.mailboxes {
-                    if mailbox.mailbox.account != id || mailbox.local {
-                        continue;
-                    }
-                    for message in &mut data.messages {
-                        let summary = &message.summary;
-                        if summary.mailbox != mailbox.mailbox.id {
-                            continue;
-                        }
-                        let marks = message.marks();
-                        let reminder = data
-                            .reminders
-                            .iter()
-                            .find(|reminder| reminder.message == summary.id)
-                            .copied();
-                        if summary.snoozed_until.is_none()
-                            && summary.returned_at.is_none()
-                            && summary.tags.is_empty()
-                            && marks == Marks::default()
-                            && reminder.is_none()
-                            && message.record == fluxmail_proto::MessageRecord::default()
-                            && message.unsubscribe_requested_at.is_none()
-                        {
-                            continue;
-                        }
-                        data.parked.push(Parked {
-                            account: id,
-                            opened: opened.clone(),
-                            folder: mailbox.remote.clone(),
-                            remote_id: message.remote_id.clone(),
-                            message_id: message.links.message_id.clone(),
-                            sender: sender_of(summary),
-                            date: summary.date,
-                            snoozed_until: summary.snoozed_until,
-                            returned_at: summary.returned_at,
-                            tags: summary.tags.clone(),
-                            reminder,
-                            marks,
-                            record: message.record.clone(),
-                            unsubscribe_requested_at: message.unsubscribe_requested_at,
-                        });
-                        // The folder drop must not also produce unscoped marks.
-                        message.set_marks(Marks::default());
-                    }
-                }
-            }
+            data.park_mailbox(id);
         }
         let removed = self.replace_mailboxes(id, &[])?.removed;
         Ok(Some(crate::MailboxSwitched {

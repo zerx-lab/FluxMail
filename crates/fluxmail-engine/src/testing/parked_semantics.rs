@@ -2,8 +2,8 @@
 
 use super::*;
 use fluxmail_proto::{
-    Auth, Expense, ExpenseStatus, JmapSettings, MailTask, MessageRecord, ServerSettings,
-    TaskStatus, TaskStep,
+    Auth, Expense, ExpenseStatus, GmailSettings, JmapSettings, MailTask, MessageRecord,
+    ServerSettings, TaskStatus, TaskStep,
 };
 
 fn item(uid: Uid, remote: &str) -> NewMessage {
@@ -27,15 +27,44 @@ fn follow(note: &str, at: i64) -> MessageRecord {
     }
 }
 
-fn reopen(db: &mut impl Storage, who: AccountId) {
-    let settings = ServerSettings::Jmap(JmapSettings {
+fn jmap() -> ServerSettings {
+    ServerSettings::Jmap(JmapSettings {
         session_url: "https://mail.example.org/.well-known/jmap".to_owned(),
         username: "ada".to_owned(),
         auth: Auth::Password,
         account_id: Some("other".to_owned()),
-    });
-    db.switch_mailbox(who, &settings, &[]).unwrap().unwrap();
+    })
+}
+
+fn reopen(db: &mut impl Storage, who: AccountId) {
+    db.switch_mailbox(who, &jmap(), &[]).unwrap().unwrap();
     db.set_opened_mailbox(who, "own").unwrap();
+}
+
+#[test]
+fn another_protocol_parks_what_the_jmap_mailbox_held_and_forgets_its_name() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    db.set_account_settings(who, &jmap()).unwrap();
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let old = insert(&mut db, inbox, item(1, "first"));
+    let saved = follow("Check original", 5000);
+    db.set_message_record(old, &saved).unwrap();
+
+    let gmail = ServerSettings::Gmail(GmailSettings::default());
+    db.set_account_settings(who, &gmail).unwrap();
+    assert_eq!(db.opened_mailbox(who).unwrap(), None);
+    // The next protocol lists none of the JMAP folders.
+    db.replace_mailboxes(who, &[]).unwrap();
+    assert_eq!(db.next_task_reminder().unwrap(), None);
+
+    db.set_account_settings(who, &jmap()).unwrap();
+    db.set_opened_mailbox(who, "own").unwrap();
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let back = insert(&mut db, inbox, item(2, "first"));
+    assert_eq!(ids(&db.restore_parked(who).unwrap()), [back]);
+    assert_eq!(db.message_record(back).unwrap(), Some(saved));
 }
 
 #[test]

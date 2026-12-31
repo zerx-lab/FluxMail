@@ -242,6 +242,13 @@ impl Engine {
             });
         }
         storage.publish(Event::AccountUpdated(account));
+        if matches!(previous, Some(ServerSettings::Jmap(_)))
+            && !matches!(settings, ServerSettings::Jmap(_))
+        {
+            // Storage parked the JMAP mailbox's calendars with their alarms.
+            storage.publish(Event::CalendarsChanged);
+            storage.wake_snooze();
+        }
         outgoing::resume_accepted(&mut storage, id)?;
         self.shared.submissions.forget(id);
         self.shared.sieve_sessions.forget(id);
