@@ -615,6 +615,15 @@ pub enum Query {
     Calendars,
     /// Current local options for the active mailbox of each account.
     CalendarHolds,
+    /// Review a reusable schedule without changing its local copy.
+    CalendarSchedule {
+        calendar: CalendarId,
+        source: crate::ScheduleSource,
+        data: Bytes,
+    },
+    CalendarScheduleNames {
+        calendar: CalendarId,
+    },
     /// Read an iCalendar file without changing a calendar or sending invitations.
     CalendarImportPreview {
         calendar: CalendarId,
@@ -994,6 +1003,8 @@ pub enum Response {
     Calendars(Vec<Calendar>),
     CalendarHolds(Vec<crate::CalendarHold>),
     CalendarImportPreview(crate::CalendarImport),
+    CalendarSchedule(crate::CalendarSchedule),
+    CalendarScheduleNames(Vec<String>),
     CalendarExport(Bytes),
     CalendarShare(Bytes),
     CalendarOrganizer(Option<IdentityId>),
@@ -1964,6 +1975,15 @@ pub enum Command {
     },
     ReleaseCalendarTimes {
         expected: Box<crate::CalendarHold>,
+    },
+    /// Commit only reviewed UIDs from this file. Missing events stay put.
+    ApplyCalendarSchedule {
+        calendar: CalendarId,
+        source: crate::ScheduleSource,
+        data: Bytes,
+        revision: String,
+        #[debug(skip)]
+        selected: Vec<String>,
     },
     /// Adds new UIDs to a writable local calendar in one transaction.
     /// A changed preview refuses the write. Existing events are never replaced.
@@ -5725,6 +5745,7 @@ mod tests {
             read_only: false,
         };
         let event = CalendarEvent {
+            schedule: None,
             transparent: false,
             id: CalendarEventId::new(9),
             calendar: calendar.id,
@@ -5837,6 +5858,27 @@ mod tests {
                 response: InvitationResponse::Tentative,
             });
         }
+        let source = crate::ScheduleSource::Named("Team rota".to_owned());
+        let data = Bytes(b"BEGIN:VCALENDAR".to_vec());
+        round_trip(&Query::CalendarSchedule {
+            calendar: calendar.id,
+            source: source.clone(),
+            data: data.clone(),
+        });
+        round_trip(&Response::CalendarSchedule(crate::CalendarSchedule {
+            entries: vec![crate::ScheduleChange {
+                previous: None,
+                incoming: Box::new(event.clone()),
+            }],
+            ..Default::default()
+        }));
+        round_trip(&Command::ApplyCalendarSchedule {
+            calendar: calendar.id,
+            source,
+            data,
+            revision: "revision".into(),
+            selected: vec![event.uid.clone()],
+        });
         round_trip(&Response::CalendarEvent(Some(Box::new(event.clone()))));
         let draft = CalendarEventDraft {
             transparent: None,

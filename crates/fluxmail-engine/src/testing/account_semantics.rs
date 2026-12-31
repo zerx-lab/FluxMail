@@ -69,6 +69,7 @@ fn invited(storage: &mut impl Storage, account: AccountId) -> CalendarEventId {
     };
     storage
         .insert_calendar_event(&CalendarEvent {
+            schedule: None,
             transparent: false,
             id: CalendarEventId::new(0),
             calendar: calendar.id,

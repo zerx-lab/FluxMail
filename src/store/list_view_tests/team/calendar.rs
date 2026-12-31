@@ -107,6 +107,7 @@ fn series() -> fluxmail_proto::CalendarEvent {
     let first = if RESTORED.get() { REFRESHED } else { ALPHA };
     let row = meeting(1, first, START.get());
     CalendarEvent {
+        schedule: None,
         transparent: false,
         id: row.event,
         calendar: row.calendar,

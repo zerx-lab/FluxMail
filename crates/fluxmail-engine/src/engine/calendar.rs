@@ -354,6 +354,10 @@ impl Engine {
         {
             crate::ops::ensure_durable(&*storage, &[message])?;
         }
+        let schedule = existing
+            .as_ref()
+            .filter(|event| event.calendar == draft.calendar)
+            .and_then(|event| event.schedule.clone());
         let transparent = draft
             .transparent
             .unwrap_or_else(|| existing.as_ref().is_some_and(|saved| saved.transparent));
@@ -375,6 +379,7 @@ impl Engine {
         };
         let event = CalendarEvent {
             transparent,
+            schedule,
             id: id.unwrap_or(CalendarEventId::new(0)),
             calendar: draft.calendar,
             uid,
@@ -768,6 +773,7 @@ pub(in crate::engine) fn mirror_invitation(
             None => {
                 let start = invitation.start.clone().unwrap_or_else(|| instance.clone());
                 let event = CalendarEvent {
+                    schedule: None,
                     transparent: false,
                     id: CalendarEventId::new(0),
                     calendar: calendar.id,
@@ -849,6 +855,7 @@ pub(in crate::engine) fn mirror_invitation(
         .or_else(|| held.as_ref().map(|event| event.summary.clone()))
         .unwrap_or_else(|| "(no title)".to_owned());
     let mut event = held.unwrap_or_else(|| CalendarEvent {
+        schedule: None,
         transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,

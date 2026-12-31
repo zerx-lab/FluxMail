@@ -367,6 +367,16 @@ impl Engine {
                 .map(Response::ContactGroupReview),
             Query::Calendars => self.calendars().map(Response::Calendars),
             Query::CalendarHolds => self.calendar_holds().map(Response::CalendarHolds),
+            Query::CalendarScheduleNames { calendar } => self
+                .calendar_schedule_names(calendar)
+                .map(Response::CalendarScheduleNames),
+            Query::CalendarSchedule {
+                calendar,
+                source,
+                data,
+            } => self
+                .calendar_schedule(calendar, source, &data.0, None)
+                .map(Response::CalendarSchedule),
             Query::CalendarImportPreview { calendar, data } => self
                 .calendar_import(calendar, &data.0, None)
                 .map(Response::CalendarImportPreview),
@@ -754,6 +764,15 @@ impl Engine {
                 enabled,
             } => self.save_calendar(id, name, color, enabled),
             Command::DeleteCalendar { id } => self.delete_calendar(id),
+            Command::ApplyCalendarSchedule {
+                calendar,
+                source,
+                data,
+                revision,
+                selected,
+            } => self
+                .calendar_schedule(calendar, source, &data.0, Some((revision, selected)))
+                .map(|_| ()),
             Command::ImportCalendar {
                 calendar,
                 data,

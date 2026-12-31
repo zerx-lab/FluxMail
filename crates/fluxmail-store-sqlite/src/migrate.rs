@@ -736,6 +736,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         expires INTEGER NOT NULL,
         data TEXT NOT NULL
     ) STRICT;",
+    "ALTER TABLE calendar_events ADD COLUMN schedule TEXT;",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

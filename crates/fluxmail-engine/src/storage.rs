@@ -1985,6 +1985,13 @@ pub trait Storage: Send {
     /// within its calendar. No invitations are sent.
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError>;
 
+    /// Compare all reviewed originals and insert or update every selected
+    /// schedule item atomically, retaining existing event ids and alarm history.
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError>;
+
     /// Adds an event and returns it with its new id.
     fn insert_calendar_event(
         &mut self,

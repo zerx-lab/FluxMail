@@ -7008,6 +7008,54 @@ impl Storage for MemoryStorage {
         Ok(events)
     }
 
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let mut seen = HashSet::new();
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let current: std::collections::HashMap<_, _> = data
+            .calendar_events
+            .iter()
+            .map(|event| ((event.calendar, event.uid.as_str()), event))
+            .collect();
+        for change in changes {
+            let next = &change.incoming;
+            data.require_active_calendar(next.calendar)?;
+            let key = (next.calendar, next.uid.as_str());
+            if !seen.insert(key)
+                || current.get(&key).copied() != change.previous.as_deref()
+                || change
+                    .previous
+                    .as_ref()
+                    .is_some_and(|old| old.id != next.id)
+            {
+                return Ok(false);
+            }
+        }
+        let mut fresh = data.highest_calendar_event();
+        let replacements: HashMap<_, _> = changes
+            .iter()
+            .filter_map(|change| Some((change.previous.as_ref()?.id, &*change.incoming)))
+            .collect();
+        for old in &mut data.calendar_events {
+            if let Some(next) = replacements.get(&old.id) {
+                old.clone_from(next);
+            }
+        }
+        for change in changes.iter().filter(|change| change.previous.is_none()) {
+            let mut next = (*change.incoming).clone();
+            fresh += 1;
+            next.id = CalendarEventId::new(fresh);
+            data.calendar_events.push(next);
+        }
+        data.writes += 1;
+        Ok(true)
+    }
+
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {
         let mut data = locked(&self.0);
         for event in events {

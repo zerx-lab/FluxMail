@@ -2226,6 +2226,15 @@ impl Storage for SqliteStorage {
             .run(move |db| calendar::calendar_events(db, from, to))
     }
 
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError> {
+        let changes = changes.to_vec();
+        self.worker
+            .run(move |db| calendar::apply_schedule(db, &changes))
+    }
+
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {
         let events = events.to_vec();
         self.worker

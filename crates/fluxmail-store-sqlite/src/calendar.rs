@@ -154,6 +154,10 @@ fn event_row(row: &sea_orm::QueryResult) -> Result<CalendarEvent, StorageError> 
     let reminders: String = column(row, "reminders")?;
     let message: Option<i64> = column(row, "message_id")?;
     Ok(CalendarEvent {
+        schedule: column::<Option<String>>(row, "schedule")?
+            .as_deref()
+            .map(decode)
+            .transpose()?,
         transparent: column::<i64>(row, "transparent")? != 0,
         id: CalendarEventId::new(column(row, "id")?),
         calendar: CalendarId::new(column(row, "calendar_id")?),
@@ -178,7 +182,7 @@ fn event_row(row: &sea_orm::QueryResult) -> Result<CalendarEvent, StorageError> 
 
 const EVENT_COLUMNS: &str = "id, calendar_id, uid, summary, description, location, start_json, \
      end_json, recurrence, exdates, overrides, status, organizer, attendees, reminders, \
-     message_id, created, updated, transparent";
+     message_id, created, updated, transparent, schedule";
 
 pub(crate) fn calendars(db: &impl ConnectionTrait) -> Result<Vec<Calendar>, StorageError> {
     query(
@@ -357,13 +361,14 @@ fn event_values(event: &CalendarEvent) -> Result<Vec<Value>, StorageError> {
         event.created.into(),
         event.updated.into(),
         i64::from(event.transparent).into(),
+        event.schedule.as_ref().map(encode).transpose()?.into(),
     ])
 }
 
 const INSERT_EVENT: &str = "INSERT INTO calendar_events (calendar_id, uid, summary, description, location, \
              start_json, end_json, start_seconds, end_seconds, recurrence, exdates, overrides, \
-             status, organizer, attendees, reminders, message_id, created, updated, transparent) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+             status, organizer, attendees, reminders, message_id, created, updated, transparent, schedule) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 fn active_calendar(db: &impl ConnectionTrait, id: CalendarId) -> Result<bool, StorageError> {
     Ok(!query(
@@ -427,23 +432,64 @@ pub(crate) fn update_calendar_event(
     db: &DatabaseConnection,
     event: &CalendarEvent,
 ) -> Result<bool, StorageError> {
+    write(db, |txn| update_event(txn, event))
+}
+
+fn update_event(txn: &impl ConnectionTrait, event: &CalendarEvent) -> Result<bool, StorageError> {
     let mut values = event_values(event)?;
     values.push(event.id.get().into());
-    write(db, |txn| {
-        if !active_calendar(txn, event.calendar)? {
-            return Ok(false);
-        }
-        let changed = exec(
-            txn,
-            &format!(
-                "UPDATE calendar_events SET calendar_id = ?, uid = ?, summary = ?, description = ?, \
+    if !active_calendar(txn, event.calendar)? {
+        return Ok(false);
+    }
+    let changed = exec(
+        txn,
+        &format!(
+            "UPDATE calendar_events SET calendar_id = ?, uid = ?, summary = ?, description = ?, \
              location = ?, start_json = ?, end_json = ?, start_seconds = ?, end_seconds = ?, \
              recurrence = ?, exdates = ?, overrides = ?, status = ?, organizer = ?, \
-             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ?, transparent = ? WHERE id = ? AND {ACTIVE_EVENT}"
-            ),
-            values.clone(),
-        )?;
-        Ok(changed > 0)
+             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ?, transparent = ?, schedule = ? WHERE id = ? AND {ACTIVE_EVENT}"
+        ),
+        values,
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn apply_schedule(
+    db: &DatabaseConnection,
+    changes: &[fluxmail_proto::ScheduleChange],
+) -> Result<bool, StorageError> {
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    write(db, |tx| {
+        let mut seen = std::collections::HashSet::new();
+        for change in changes {
+            let next = &change.incoming;
+            require_calendar(tx, next.calendar)?;
+            if !seen.insert((next.calendar, next.uid.as_str()))
+                || calendar_event_by_uid(tx, next.calendar, &next.uid)?.as_ref()
+                    != change.previous.as_deref()
+                || change
+                    .previous
+                    .as_ref()
+                    .is_some_and(|old| old.id != next.id)
+            {
+                return Ok(false);
+            }
+        }
+        for change in changes {
+            let next = &change.incoming;
+            if change.previous.is_some() {
+                if !update_event(tx, next)? {
+                    return Err(StorageError::backend(std::io::Error::other(
+                        "calendar event disappeared",
+                    )));
+                }
+            } else {
+                exec(tx, INSERT_EVENT, event_values(next)?)?;
+            }
+        }
+        Ok(true)
     })
 }
 

@@ -1154,6 +1154,7 @@ mod tests {
 
     fn event(start: EventTime, end: EventTime, rule: Option<&str>) -> CalendarEvent {
         CalendarEvent {
+            schedule: None,
             transparent: false,
             id: CalendarEventId::new(1),
             calendar: CalendarId::new(1),

@@ -12820,6 +12820,7 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         all_day: false,
     };
     let event = CalendarEvent {
+        schedule: None,
         transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,
@@ -12894,6 +12895,40 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         ..event.clone()
     };
     let far = storage.insert_calendar_event(&far).unwrap();
+    // Comparing a whole schedule precedes either an insert or update. The
+    // last row has changed since review and none of the three may be applied.
+    let mut changed = inserted.clone();
+    changed.summary = "Reissued".to_owned();
+    let mut stale = far.clone();
+    stale.updated += 1;
+    let changes = [
+        fluxmail_proto::ScheduleChange {
+            previous: None,
+            incoming: Box::new(CalendarEvent {
+                uid: "extra".into(),
+                ..event.clone()
+            }),
+        },
+        fluxmail_proto::ScheduleChange {
+            previous: Some(Box::new(inserted.clone())),
+            incoming: Box::new(changed),
+        },
+        fluxmail_proto::ScheduleChange {
+            previous: Some(Box::new(stale)),
+            incoming: Box::new(far.clone()),
+        },
+    ];
+    assert!(!storage.apply_calendar_schedule(&changes).unwrap());
+    assert!(
+        storage
+            .calendar_event_by_uid(calendar.id, "extra")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage.calendar_event(inserted.id).unwrap().as_ref(),
+        Some(&inserted)
+    );
     let near: Vec<CalendarEventId> = storage
         .calendar_events(0, 10_000)
         .unwrap()
@@ -13207,6 +13242,7 @@ fn an_account_deletion_takes_its_calendars_along_or_not_at_all() {
             .unwrap();
         storage
             .insert_calendar_event(&CalendarEvent {
+                schedule: None,
                 transparent: false,
                 id: CalendarEventId::new(0),
                 calendar: calendar.id,

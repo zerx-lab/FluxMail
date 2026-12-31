@@ -359,6 +359,10 @@ pub struct EventOverride {
 /// An event as a calendar holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
+    /// Local provenance for explicitly reviewed schedule updates. Never
+    /// serialized into iCalendar files or copied to an invitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleOrigin>,
     /// Show the event and deliver its reminders without reserving the time.
     #[serde(default)]
     pub transparent: bool,
@@ -529,6 +533,56 @@ pub struct CalendarImport {
     /// The alarms of the added series that FluxMail cannot keep as reminders.
     #[serde(default)]
     pub alarms_skipped: u32,
+}
+
+/// A named rota can arrive as a newly named download each week. A desktop
+/// picker also permits an exact path match without retaining the plain path.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScheduleSource {
+    Named(String),
+    FileDigest(String),
+}
+
+impl core::fmt::Debug for ScheduleSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Named(_) => "Named",
+            Self::FileDigest(_) => "FileDigest",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleOrigin {
+    pub source: ScheduleSource,
+    /// Fingerprint of the last imported contents, excluding local alarms.
+    pub signature: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleChange {
+    pub previous: Option<Box<CalendarEvent>>,
+    pub incoming: Box<CalendarEvent>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSchedule {
+    pub report: CalendarImport,
+    /// Locally edited events and incompatible personal exceptions.
+    pub protected: u32,
+    pub entries: Vec<ScheduleChange>,
+    /// Covers the exact input and the versions reviewed in the destination.
+    pub revision: String,
+}
+
+impl core::fmt::Debug for CalendarSchedule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CalendarSchedule")
+            .field("report", &self.report)
+            .field("protected", &self.protected)
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Keep the in-process iCalendar preview and transfer bounded.

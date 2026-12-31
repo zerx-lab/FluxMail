@@ -396,6 +396,7 @@ fn overlap_counts_only_visible_non_declined_events_and_never_quotes_them_in_the_
             all_day: false,
         };
         let mut event = CalendarEvent {
+            schedule: None,
             transparent: false,
             id: CalendarEventId::new(0),
             calendar,

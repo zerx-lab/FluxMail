@@ -102,6 +102,7 @@ fn at(hour: i64) -> EventTime {
 /// An event of `calendar` that takes an hour, `hour` hours after New Year.
 fn hour_long(calendar: CalendarId, summary: &str, hour: i64) -> CalendarEvent {
     CalendarEvent {
+        schedule: None,
         transparent: false,
         id: CalendarEventId::new(0),
         calendar,

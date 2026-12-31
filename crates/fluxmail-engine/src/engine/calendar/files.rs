@@ -3,6 +3,7 @@
 //! section as the single insert transaction.
 
 use super::*;
+mod schedule;
 use crate::parse::ical::{FileSeries, read_file};
 use fluxmail_proto::{Bytes, CalendarImport, MAX_CALENDAR_BYTES};
 
@@ -102,6 +103,7 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
         });
     }
     Some(CalendarEvent {
+        schedule: None,
         transparent: base.transparent.unwrap_or_default(),
         id: CalendarEventId::new(0),
         calendar,
@@ -123,6 +125,8 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
         updated: now,
     })
 }
+
+type ImportFile = (CalendarImport, Vec<(CalendarEvent, u32)>);
 
 impl Engine {
     /// Share only the reviewed meeting. A fresh UID prevents an import
@@ -148,6 +152,7 @@ impl Engine {
             all_day: current.all_day,
         };
         let event = CalendarEvent {
+            schedule: None,
             transparent: current.transparent,
             id: current.event,
             calendar: current.calendar,
@@ -183,12 +188,7 @@ impl Engine {
             .ok_or_else(|| invalid("cannot share this event within the file size limit"))
     }
 
-    pub(in crate::engine) fn calendar_import(
-        &self,
-        calendar: CalendarId,
-        raw: &[u8],
-        expected: Option<CalendarImport>,
-    ) -> Result<CalendarImport, Error> {
+    fn import_file(&self, calendar: CalendarId, raw: &[u8]) -> Result<ImportFile, Error> {
         let (series, skipped) =
             read_file(raw).ok_or_else(|| invalid("cannot read this iCalendar file"))?;
         let now = self.shared.clock.now();
@@ -217,6 +217,16 @@ impl Engine {
                 report.skipped += 1;
             }
         }
+        Ok((report, events))
+    }
+
+    pub(in crate::engine) fn calendar_import(
+        &self,
+        calendar: CalendarId,
+        raw: &[u8],
+        expected: Option<CalendarImport>,
+    ) -> Result<CalendarImport, Error> {
+        let (mut report, mut events) = self.import_file(calendar, raw)?;
         let mut storage = self.shared.lock()?;
         let destination = storage
             .calendars()?

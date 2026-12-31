@@ -63,6 +63,7 @@ fn series(
         message,
     };
     db.insert_calendar_event(&CalendarEvent {
+        schedule: None,
         transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,

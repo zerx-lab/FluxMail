@@ -210,6 +210,7 @@ fn meeting(db: &mut impl Storage, kind: CalendarKind, owner: Option<AccountId>) 
         .insert_calendar("Meetings", KeywordHue::Blue, kind, owner, false)
         .unwrap();
     db.insert_calendar_event(&CalendarEvent {
+        schedule: None,
         transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,

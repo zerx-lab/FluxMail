@@ -1,4 +1,5 @@
 use super::*;
+mod schedule;
 use fluxmail_proto::{Bytes, CalendarImport, MAX_CALENDAR_BYTES};
 
 fn file(content: &str) -> Bytes {
