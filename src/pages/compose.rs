@@ -1118,6 +1118,8 @@ enum Wait {
     Files,
     /// The keys of the recipients are being looked at.
     Keys,
+    /// Compare the replies on this device with the opening snapshot.
+    Replies,
     /// The draft saved before is on its way to the server.
     Draft,
 }
@@ -1989,8 +1991,17 @@ fn compose_editor_body(
             }
             // Leave even a queued draft save untouched when the writer
             // decides to consult the other answer or keep working.
-            let activity = if action.sends() {
-                match replies.review(store, &draft).await {
+            let activity = if action.sends()
+                && let Some(source) = store.reply_source(compose, draft.reply_of)
+            {
+                wait_for(Wait::Replies);
+                let reviewed = replies
+                    .review(store, source, draft.account, waiting, &called_off)
+                    .await;
+                if called_off.get() {
+                    return;
+                }
+                match reviewed {
                     Ok(replies::Review::Send(activity)) => activity,
                     Ok(replies::Review::Keep) => {
                         end_submission();
@@ -3094,6 +3105,7 @@ fn compose_editor_body(
                     text(move || {
                         match waiting.with(|waiting| waiting.as_ref().map(|waiting| waiting.wait)) {
                             Some(Wait::Files) => nsh_core::t!("compose.waiting.files"),
+                            Some(Wait::Replies) => nsh_core::t!("compose.waiting.replies"),
                             Some(Wait::Draft) => nsh_core::t!("compose.waiting.draft"),
                             _ => nsh_core::t!("compose.security.checking"),
                         }

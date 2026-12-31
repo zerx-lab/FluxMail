@@ -5204,6 +5204,7 @@
   "compose.security.send_plain": "不加密发送",
   "compose.security.save_plain": "不加密保存",
   "compose.waiting.files": "正在检查附件…",
+  "compose.waiting.replies": "正在核对已有回复…",
   "compose.waiting.draft": "正在等待草稿保存完成…",
   "compose.waiting.stop": "停止发送",
   "compose.waiting.stop_saving": "停止保存",

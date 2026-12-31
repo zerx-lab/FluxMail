@@ -8,10 +8,19 @@ use fluxmail_proto::{
 use nsh_testing::DialogAnswer::Press;
 
 #[derive(Default)]
+enum Check {
+    #[default]
+    Ready,
+    Slow,
+    Fails,
+    Stuck,
+}
+
+#[derive(Default)]
 pub(super) struct History {
     gap: Cell<Option<ReplyHistoryGap>>,
     arrival: Cell<bool>,
-    slow: Cell<bool>,
+    next: Cell<Check>,
     checks: Cell<Option<u32>>,
 }
 
@@ -44,10 +53,13 @@ impl Scripted {
             comparable: history_gap.is_none(),
             history_gap,
         });
-        let slow = script.slow.take();
+        let check = script.next.take();
         Box::pin(async move {
-            if slow {
-                timer(SLOW).await;
+            match check {
+                Check::Ready => {}
+                Check::Slow => timer(SLOW).await,
+                Check::Fails => return unavailable(),
+                Check::Stuck => return std::future::pending().await,
             }
             Ok(answer)
         })
@@ -79,22 +91,32 @@ impl Scripted {
 
 #[component]
 fn LiveReply() -> impl IntoElement {
-    history_composer(false)
+    history_composer(Check::Ready)
 }
 
 #[component]
 fn SlowOpening() -> impl IntoElement {
-    history_composer(true)
+    history_composer(Check::Slow)
 }
 
-fn history_composer(slow: bool) -> impl IntoElement {
+#[component]
+fn FailedOpening() -> impl IntoElement {
+    history_composer(Check::Fails)
+}
+
+#[component]
+fn StuckOpening() -> impl IntoElement {
+    history_composer(Check::Stuck)
+}
+
+fn history_composer(opening: Check) -> impl IntoElement {
     let content = composer(Case {
         encrypted: false,
         ..NO_KEY
     });
     let engine = ENGINE.with_borrow(Clone::clone).unwrap();
     engine.replies.checks.set(Some(0));
-    engine.replies.slow.set(slow);
+    engine.replies.next.set(opening);
     engine.replies.gap.set(Some(ReplyHistoryGap::NotSynced));
     on_host_event("reply-history", move |value| {
         let idle = |account| {
@@ -119,11 +141,14 @@ fn history_composer(slow: bool) -> impl IntoElement {
             "ready" => script.gap.set(None),
             "older" => script.gap.set(Some(ReplyHistoryGap::OlderMessages)),
             "late" => {
-                script.slow.set(true);
+                script.next.set(Check::Slow);
                 script.gap.set(Some(ReplyHistoryGap::OlderMessages));
             }
             "lost" => script.gap.set(Some(ReplyHistoryGap::Unreadable)),
-            "just-before-send" => {
+            "just-before-send" | "slow-on-send" => {
+                if value.as_str() == Some("slow-on-send") {
+                    script.next.set(Check::Slow);
+                }
                 script.gap.set(Some(ReplyHistoryGap::Unreadable));
                 return;
             }
@@ -258,6 +283,83 @@ fn a_late_history_read_cannot_restore_a_superseded_gap() {
     app.press(SEND).unwrap();
     app.wait_for("text:/send plain/").unwrap();
     assert!(app.screen().dialogs().is_empty());
+}
+
+#[test]
+fn losing_access_before_the_opening_check_returns_is_reviewed_even_on_immediate_send() {
+    let mut app = start(Root::of::<SlowOpening>());
+    app.wait_for("Told: check 1").unwrap();
+    // The first check has captured NotSynced but has not returned yet.
+    change(&mut app, "just-before-send");
+    app.answer_dialogs_myself();
+    app.press(SEND).unwrap();
+    app.run_for(SLOW).unwrap();
+    assert!(!app.screen().matches("text:/send plain/").unwrap());
+    app.wait_until("lost access", LONG, |s| !s.dialogs().is_empty())
+        .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("The available reply history changed")
+    );
+    app.answer_dialog(Press("Keep draft".into())).unwrap();
+    app.wait_for(LOST).unwrap();
+    app.wait_until("back to draft", LONG, |s| s.enabled(SEND) == Ok(true))
+        .unwrap();
+}
+
+#[test]
+fn stopping_a_pending_first_check_does_not_cancel_or_bypass_the_next_send() {
+    let mut app = start_phone(Root::of::<SlowOpening>());
+    app.wait_for("Told: check 1").unwrap();
+    change(&mut app, "just-before-send");
+    app.answer_dialogs_myself();
+    app.press(SEND).unwrap();
+    app.wait_for(STOP).unwrap();
+    app.wait_for("Checking for replies…").unwrap();
+    app.press(STOP).unwrap();
+    app.wait_for_gone(STOP, LONG).unwrap();
+    app.press(SEND).unwrap();
+    app.run_for(SLOW).unwrap();
+    assert!(!app.screen().matches("text:/send plain/").unwrap());
+    app.wait_until("only the new attempt", LONG, |s| s.dialogs().len() == 1)
+        .unwrap();
+    assert!(app.shows("Told: check 1, check 2"));
+    app.answer_dialog(Press("Keep draft".into())).unwrap();
+    app.wait_until("back to draft", LONG, |s| s.enabled(SEND) == Ok(true))
+        .unwrap();
+    app.wait_for(LOST).unwrap();
+}
+
+#[test]
+fn stopping_a_slow_final_review_does_not_open_its_dialog_afterwards() {
+    let mut app = start(Root::of::<LiveReply>());
+    app.wait_for(FIRST).unwrap();
+    app.answer_dialogs_myself();
+    change(&mut app, "slow-on-send");
+    app.press(SEND).unwrap();
+    app.wait_for(STOP).unwrap();
+    app.press(STOP).unwrap();
+    app.wait_for_gone(STOP, LONG).unwrap();
+    app.run_for(SLOW).unwrap();
+    assert!(app.screen().dialogs().is_empty());
+    assert!(app.shows("Told: check 1, check 2"));
+    assert!(app.screen().enabled(SEND).unwrap());
+    change(&mut app, "idle");
+    app.wait_for_gone(UNKNOWN, LONG).unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/send plain/").unwrap();
+}
+
+#[test]
+fn failed_or_stalled_initial_checks_still_allow_a_fresh_manual_reply_review() {
+    for root in [Root::of::<FailedOpening>(), Root::of::<StuckOpening>()] {
+        let mut app = start(root);
+        app.wait_for("Told: check 1").unwrap();
+        app.answer_dialogs_myself();
+        app.press(SEND).unwrap();
+        app.wait_for("text:/check 1, check 2, send plain/").unwrap();
+        assert!(app.screen().dialogs().is_empty());
+    }
 }
 
 #[test]
