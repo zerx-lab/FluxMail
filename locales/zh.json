@@ -1688,6 +1688,7 @@
   "attachment_preset.replace": "替换",
   "attachment_preset.replace_title": "替换“%{name}”？",
   "attachment_preset.replace_body": "保存后，原来的筛选条件将被当前条件替换。",
+  "attachment_preset.search_change": "原搜索词 · %{before}\n新搜索词 · %{after}",
   "attachment_preset.remove": "移除",
   "attachment_preset.remove_name": "移除常用筛选“%{name}”",
   "attachment_preset.remove_title": "移除“%{name}”？",

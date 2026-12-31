@@ -962,6 +962,53 @@ fn save_daily_view(app: &mut Headless) {
 }
 
 #[test]
+fn saved_follow_up_views_distinguish_the_exact_name_and_restore_unescaped_search_terms() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    let name = "Da\u{200B}ily";
+    let term = "rece\u{200B}ipt";
+    let open = "label:Open view Da[U+200B]ily";
+    let save = |app: &mut Headless| {
+        app.press(VIEWS).unwrap();
+        app.wait_for(VIEW_SAVE_CURRENT).unwrap();
+        app.press(VIEW_SAVE_CURRENT).unwrap();
+        app.wait_for(VIEW_NAME).unwrap();
+        app.type_text(VIEW_NAME, name).unwrap();
+        app.submit(VIEW_NAME).unwrap();
+    };
+    app.type_text(ORGANIZER_TERM, term).unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for_gone(HOTEL, GONE).unwrap();
+    save(&mut app);
+    app.wait_for(open).unwrap();
+    app.wait_for(r"id:task-views >> text:/Search · rece\[U\+200B\]ipt/")
+        .unwrap();
+    app.press(open).unwrap();
+    app.wait_for_gone(open, GONE).unwrap();
+    assert_eq!(app.screen().input_text(ORGANIZER_TERM).unwrap(), Some(term));
+    app.clear(ORGANIZER_TERM).unwrap();
+    app.type_text(ORGANIZER_TERM, "receipt").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.on_dialog(|prompt| {
+        assert!(prompt.title.as_deref().unwrap().contains("Da[U+200B]ily"));
+        let message = prompt.message.as_deref().unwrap();
+        assert!(message.contains("rece[U+200B]ipt") && message.contains("Search · receipt"));
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    save(&mut app);
+    app.wait_until("leave comparison", GONE, |s| {
+        s.enabled(VIEW_NAME) == Ok(true)
+    })
+    .unwrap();
+    assert_eq!(app.screen().input_text(VIEW_NAME).unwrap(), Some(name));
+}
+
+#[test]
 fn desktop_follow_up_views_keep_sync_notices_until_the_organizer_closes() {
     let dir = tempdir().unwrap();
     seed_configured(dir.path());

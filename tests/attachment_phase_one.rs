@@ -1045,6 +1045,66 @@ fn save_reports(app: &mut Headless) {
 }
 
 #[test]
+fn saved_attachment_filters_distinguish_hidden_name_changes_when_applying_and_removing() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("notes.txt").unwrap();
+    app.type_text(SEARCH, "chart").unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    save_reports(&mut app);
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "notes").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    app.type_text(PRESET_NAME, "Rep\u{200B}orts").unwrap();
+    click(&mut app, PRESET_SAVE);
+    app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+    app.clear(SEARCH).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, PRESETS);
+    app.wait_for(APPLY_REPORTS).unwrap();
+    let marked = "label:Apply “Rep[U+200B]orts”";
+    click(&mut app, marked);
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "no\u{200B}tes").unwrap();
+    app.wait_for("No matching attachments").unwrap();
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    app.type_text(PRESET_NAME, "Rep\u{200B}orts").unwrap();
+    app.on_dialog(|prompt| {
+        assert!(prompt.title.as_deref().unwrap().contains("Rep[U+200B]orts"));
+        let message = prompt.message.as_deref().unwrap();
+        assert!(
+            message.contains("Saved search · notes")
+                && message.contains("New search · no[U+200B]tes")
+        );
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    click(&mut app, PRESET_SAVE);
+    app.wait_until("replacement canceled", GONE, |s| {
+        s.enabled(marked) == Ok(true)
+    })
+    .unwrap();
+    app.on_dialog(|prompt| {
+        assert!(prompt.title.as_deref().unwrap().contains("Rep[U+200B]orts"));
+        DialogAnswer::Press("Remove".to_owned())
+    });
+    click(&mut app, "label:Remove saved filter “Rep[U+200B]orts”");
+    app.wait_for_gone(marked, GONE).unwrap();
+    app.wait_for(APPLY_REPORTS).unwrap();
+}
+
+#[test]
 fn applying_the_same_attachment_filter_after_midnight_moves_its_calendar_window() {
     let dir = tempdir().unwrap();
     seed(

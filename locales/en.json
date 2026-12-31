@@ -1688,6 +1688,7 @@
   "attachment_preset.replace": "Replace",
   "attachment_preset.replace_title": "Replace “%{name}”?",
   "attachment_preset.replace_body": "Saving replaces the previous filter with your current settings.",
+  "attachment_preset.search_change": "Saved search · %{before}\nNew search · %{after}",
   "attachment_preset.remove": "Remove",
   "attachment_preset.remove_name": "Remove saved filter “%{name}”",
   "attachment_preset.remove_title": "Remove “%{name}”?",
