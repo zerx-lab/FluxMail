@@ -3862,6 +3862,9 @@ impl Storage for MemoryStorage {
             }
         }
         data.show_screening();
+        for id in &moved {
+            marked.remove(id);
+        }
         done.moved = data.stored_summaries(moved);
         done.marked = data.stored_summaries(marked);
         if !done.moved.is_empty() || !done.dropped.is_empty() {
@@ -4037,6 +4040,9 @@ impl Storage for MemoryStorage {
             moved.push(id);
         }
         data.show_screening();
+        for id in &moved {
+            marked.remove(id);
+        }
         done.moved = data.stored_summaries(moved);
         done.marked = data.stored_summaries(marked);
         if written {

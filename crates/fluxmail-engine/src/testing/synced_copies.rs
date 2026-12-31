@@ -473,7 +473,8 @@ fn a_record_returns_when_its_trashed_copy_is_moved_back() {
         assert!(put(&mut db, copy, junk, settled).marked.is_empty());
         let changed = put(&mut db, copy, inbox, settled);
 
-        assert_eq!(ids(&changed.marked), [copy]);
+        // The moved row carries the record: it is not also announced as marked.
+        assert_eq!((ids(&changed.moved), changed.marked.len()), (vec![copy], 0));
         assert_eq!(held_record(&db, copy), saved);
         assert!(db.take_restored_alarm());
     }

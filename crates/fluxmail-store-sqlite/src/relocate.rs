@@ -356,6 +356,10 @@ pub(crate) fn move_messages(
             alarm |= kept_records::claim_restored(txn, from.mailbox, id.get(), &mut marked)?;
             moved.push(id.get());
         }
+        // Those in `moved` are read as they are now already.
+        for id in &moved {
+            marked.remove(id);
+        }
         let done = Relocated {
             moved: summaries_in_order(txn, &moved)?,
             dropped,
@@ -545,6 +549,10 @@ pub(crate) fn relocate(
             }
             alarm |= kept_records::claim_restored(txn, from.mailbox, id.get(), &mut marked)?;
             moved.push(id.get());
+        }
+        // Those in `moved` are read as they are now already.
+        for id in &moved {
+            marked.remove(id);
         }
         let done = Relocated {
             moved: summaries_in_order(txn, &moved)?,
