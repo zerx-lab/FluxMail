@@ -220,6 +220,88 @@ pub(in crate::engine::outgoing) fn verify_submission(
     Ok(())
 }
 
+pub(in crate::engine::outgoing::invitation) enum Recovery {
+    Record,
+    Repair,
+    Skip,
+}
+
+/// The durable outbox acceptance, invitation record and local calendar are
+/// three separate writes. Recover only the precise predecessor. A local
+/// deletion, another mailbox or a later invitation must never be undone.
+pub(in crate::engine::outgoing::invitation) fn recovery(
+    storage: &Locked<'_>,
+    account: AccountId,
+    sent: &fluxmail_proto::Invitation,
+    submitted: &InvitationProof,
+) -> Result<Recovery, Error> {
+    let Some(change) = submitted.revision else {
+        return Ok(Recovery::Record);
+    };
+    let Some(event) = super::super::invitation_event(storage, account, &sent.uid)? else {
+        return Ok(Recovery::Skip);
+    };
+    if event.id != change.event || event.status != fluxmail_proto::EventStatus::Confirmed {
+        return Ok(Recovery::Skip);
+    }
+    let Some(mut record) = storage.invitation(account, &sent.uid, "")? else {
+        return Ok(Recovery::Skip);
+    };
+    if record.sequence.checked_add(1) == Some(sent.sequence) && !record.cancelled {
+        // Neither write happened. A newer stamp or a replaced mailbox
+        // must not be overwritten by an older outbox checkpoint.
+        let valid = storage
+            .invitation_proof(account, &sent.uid, "")?
+            .is_some_and(|proof| {
+                proof.identity == submitted.identity
+                    && proof
+                        .origin
+                        .is_some_and(|bound| version(bound, &proof) == change.version)
+                    && super::Meeting::held(&record, &event)
+                        .and_then(|meeting| meeting.fingerprint(proof.identity, Some(change.event)))
+                        .is_some_and(|before| before.digest == proof.digest)
+            });
+        return Ok(if valid {
+            Recovery::Record
+        } else {
+            Recovery::Skip
+        });
+    }
+    if record.sequence != sent.sequence
+        || record.stamp != sent.stamp
+        || record.cancelled != change.cancel
+    {
+        return Ok(Recovery::Skip);
+    }
+    if super::Meeting::held(&record, &event)
+        .and_then(|meeting| meeting.fingerprint(submitted.identity, None))
+        .is_some_and(|held| held.digest == submitted.digest)
+    {
+        // The mirror is current. Only its proof may still be missing.
+        return Ok(Recovery::Record);
+    }
+    if event.start.seconds != change.instance || sent.sequence == 0 || change.prior_stamp.is_none()
+    {
+        return Ok(Recovery::Skip);
+    }
+    record.cancelled = false;
+    record.sequence -= 1;
+    record.stamp = change.prior_stamp;
+    let Some(prior) = super::Meeting::held(&record, &event)
+        .and_then(|meeting| meeting.fingerprint(submitted.identity, Some(change.event)))
+    else {
+        return Ok(Recovery::Skip);
+    };
+    let Some(bound) = accepted_origin(storage, account, submitted)? else {
+        return Ok(Recovery::Skip);
+    };
+    Ok(if version(bound, &prior) == change.version {
+        Recovery::Repair
+    } else {
+        Recovery::Skip
+    })
+}
+
 /// Clearing an unresolved outbox entry must not enable a fresh submission
 /// of the same sequence. Invalidate only its own version, never a newer one.
 pub(in crate::engine::outgoing) fn abandon(
@@ -268,7 +350,7 @@ impl Engine {
         expected: &Review,
         change: Change,
     ) -> Result<(), Error> {
-        let draft = {
+        let (draft, stamp) = {
             let storage = self.shared.lock()?;
             let now = self.shared.clock.now();
             let event = check_queue(&storage, expected, now)?;
@@ -276,7 +358,14 @@ impl Engine {
             let sender = storage
                 .identity(expected.identity)?
                 .ok_or(Error::CalendarChanged)?;
-            replacement(expected, event, change, &account, &sender, now)?
+            let stamp = storage
+                .invitation(expected.account, &event.uid, "")?
+                .and_then(|record| record.stamp)
+                .ok_or(Error::CalendarChanged)?;
+            (
+                replacement(expected, event, change, &account, &sender, now)?,
+                stamp,
+            )
         };
         self.store_draft(
             draft,
@@ -284,7 +373,7 @@ impl Engine {
             OutboxKind::Send,
             None,
             None,
-            Some(DraftCheck::Revision(expected)),
+            Some(DraftCheck::Revision(expected, stamp)),
         )?;
         outgoing::announce_queued(&self.shared, expected.account)
     }

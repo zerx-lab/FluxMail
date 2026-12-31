@@ -8103,6 +8103,7 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
             event: fluxmail_proto::CalendarEventId::new(4),
             instance: 90,
             version: [2; 32],
+            prior_stamp: Some(80),
             start: 100,
             cancel: true,
         }),
