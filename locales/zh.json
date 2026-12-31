@@ -387,6 +387,7 @@
   "calendar.free.scope": "按已显示的日历列出每天最早的空档，使用本机时区 %{zone}。",
   "calendar.free.option": "%{date} %{weekday} · %{hours}",
   "calendar.free.use": "选择 %{day} %{hours}",
+  "calendar.free.use_range": "选择 %{hours}",
   "calendar.reuse.action": "以此新建",
   "calendar.team.action": "给与会者写信",
   "calendar.team.share.action": "分享时间",

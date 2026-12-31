@@ -258,7 +258,36 @@ impl Pair {
         self.remote.zone.clone()
     }
 
-    pub(super) fn overlaps(&self, date: Date) -> Vec<(i64, i64)> {
+    /// A search result belongs to the day it starts. A busy interval,
+    /// prep time or a previous choice may move a start past midnight.
+    pub(super) fn first_on(
+        &self,
+        date: Date,
+        find: impl FnMut((i64, i64)) -> Option<When>,
+    ) -> Option<When> {
+        self.overlaps(date)
+            .into_iter()
+            .find_map(find)
+            .filter(|when| model::date_in(when.start, self.local.zone.clone()) == Some(date))
+    }
+
+    fn overlaps(&self, date: Date) -> Vec<(i64, i64)> {
+        let mut periods = self.within(date);
+        // Continue only the final shift across local midnight. Resolve the
+        // next day independently for both offices, including days off and
+        // clock changes. A gap of even one minute ends the shift.
+        if let Some((_, end)) = periods.last_mut()
+            && self.local.at(date, 1440) == Some(*end)
+            && let Ok(next) = date.tomorrow()
+            && let Some((start, until)) = self.within(next).first()
+            && *start == *end
+        {
+            *end = *until;
+        }
+        periods
+    }
+
+    fn within(&self, date: Date) -> Vec<(i64, i64)> {
         let mut result = Vec::new();
         for (start, end) in self.local.spans(date) {
             let Some(mut day) = model::date_in(start, self.zone()) else {
@@ -365,6 +394,41 @@ mod tests {
                 (stamp("2030-01-08T00:01Z"), stamp("2030-01-08T00:30Z")),
             ]
         );
+    }
+
+    #[test]
+    fn a_night_shift_can_start_today_and_finish_tomorrow_only_if_both_offices_stay_open() {
+        let monday = "2030-01-07".parse().unwrap();
+        let mut pair = Pair {
+            local: office("Europe/London", "00:00-02:00,22:00-24:00"),
+            remote: office("Asia/Shanghai", "07:30-08:30"),
+        };
+        let start = stamp("2030-01-07T23:30Z");
+        assert_eq!(
+            pair.overlaps(monday),
+            vec![
+                (stamp("2030-01-07T00:00Z"), stamp("2030-01-07T00:30Z")),
+                (start, start + 3600)
+            ]
+        );
+        let find = |span| super::super::first_free(span, 1800, start + 1800, &[], (0, 0));
+        assert_eq!(pair.first_on(monday, find), None);
+        assert_eq!(
+            pair.first_on(monday.tomorrow().unwrap(), find)
+                .map(|slot| slot.start),
+            Some(start + 1800)
+        );
+        let friday = "2030-01-11".parse().unwrap();
+        pair.remote.days = Days::All;
+        assert_eq!(
+            pair.overlaps(friday).last(),
+            Some(&(stamp("2030-01-11T23:30Z"), stamp("2030-01-12T00:00Z")))
+        );
+        pair.local.periods = periods("00:01-02:00,22:00-24:00").unwrap();
+        assert_eq!(pair.overlaps(monday).last(), Some(&(start, start + 1800)));
+        pair.local.periods = periods("00:00-02:00,22:00-24:00").unwrap();
+        pair.remote.periods = periods("07:30-08:00,08:01-08:30").unwrap();
+        assert_eq!(pair.overlaps(monday).last(), Some(&(start, start + 1800)));
     }
 
     #[test]

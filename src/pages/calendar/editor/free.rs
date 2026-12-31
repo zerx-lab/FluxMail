@@ -441,7 +441,9 @@ fn panel(
     durations.sort_unstable();
     durations.dedup();
     let query = computed(move || {
-        model::Range::from(day(), WEEK)
+        // A slot starting on the last day may run into the following
+        // workday. Window::events still pads both edges for all-day rows.
+        model::Range::from(day(), WEEK + i64::from(offices.enabled.get()))
             .instants()
             .map(|span| Window::new(store, span))
     });
@@ -505,10 +507,9 @@ fn panel(
             .filter(|date| pair.is_some() || weekends.get() || !model::is_weekend(*date))
             .filter_map(|date| {
                 if let Some(pair) = &pair {
-                    return pair
-                        .overlaps(date)
-                        .into_iter()
-                        .find_map(|span| first_other(span, length, now, &busy, gaps, &picked));
+                    return pair.first_on(date, |span| {
+                        first_other(span, length, now, &busy, gaps, &picked)
+                    });
                 }
                 // Resolve each boundary on its own date. A day can have 23
                 // or 25 hours, and a multi-day block may span either change.
@@ -666,7 +667,12 @@ fn panel(
                 // At most seven buttons, one for each day in this week.
                 .children(times.into_iter().filter_map(move |when| {
                     let date = local_date(when.start)?;
-                    let local = clock_change(when);
+                    let overnight = date != local_date(when.end)?;
+                    let local = if overnight {
+                        zones::time(&ui::local_zone(), when)
+                    } else {
+                        clock_change(when)
+                    };
                     let other = offices
                         .read()
                         .ok()
@@ -690,11 +696,15 @@ fn panel(
                         )
                     })
                     .accessibility_label(move || {
-                        Some(SharedString::from(nsh_core::t!(
-                            "calendar.free.use",
-                            day = model::day_title(date),
-                            hours = announced.clone()
-                        )))
+                        Some(SharedString::from(if overnight {
+                            nsh_core::t!("calendar.free.use_range", hours = announced.clone())
+                        } else {
+                            nsh_core::t!(
+                                "calendar.free.use",
+                                day = model::day_title(date),
+                                hours = announced.clone()
+                            )
+                        }))
                     })
                     .disabled(locked)
                     .on_press(move || apply(when));

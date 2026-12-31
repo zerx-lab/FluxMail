@@ -387,6 +387,7 @@
   "calendar.free.scope": "First opening each day in your visible calendars. Times are in %{zone}.",
   "calendar.free.option": "%{weekday}, %{date} · %{hours}",
   "calendar.free.use": "Use %{day}, %{hours}",
+  "calendar.free.use_range": "Use %{hours}",
   "calendar.reuse.action": "Use as template",
   "calendar.team.action": "Email participants",
   "calendar.team.share.action": "Share time",
