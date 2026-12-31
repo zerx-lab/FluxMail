@@ -1624,6 +1624,7 @@
   "compose.replies.not_synced": "已发送文件夹尚未完成首次同步，其他回复情况未知。",
   "compose.replies.older": "已发送文件夹中还有更早的邮件未下载，其他回复情况未知。",
   "compose.replies.unknown": "原信或已发送文件夹尚未同步完整，其他回复情况未知。",
+  "compose.replies.history_changed": "可核对的回复范围已变化",
   "compose.replies.found": "本机已关联回复 · 已发送 %{sent} · 发件箱 %{queued}",
   "compose.replies.across_accounts": "本机已关联回复 · 本邮箱已发送 %{sent} · 其他账户已发送 %{other} · 发件箱 %{queued}",
   "compose.replies.title": "这封邮件已有回复",

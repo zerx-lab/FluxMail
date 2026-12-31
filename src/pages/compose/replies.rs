@@ -13,7 +13,16 @@ use std::rc::Rc;
 pub(super) struct Replies {
     nav: Nav,
     compose: ComposeId,
+    history: Stored<History>,
     seen: Signal<Option<Rc<ReplyActivity>>>,
+}
+
+#[derive(Default)]
+struct History {
+    /// The comparison for “while you were writing” survives banner refreshes.
+    first: Option<Rc<ReplyActivity>>,
+    was_complete: bool,
+    request: u64,
 }
 
 pub(super) enum Review {
@@ -68,34 +77,86 @@ impl Replies {
         compose: ComposeId,
         quote: Signal<Option<Rc<Draft>>>,
     ) -> Self {
-        let seen = signal(None);
+        let replies = Self {
+            nav: ensure_nav(),
+            compose,
+            history: stored(History::default()),
+            seen: signal(None),
+        };
         let source = computed(move || {
             store.reply_source(compose, quote.with(|draft| draft.as_ref()?.reply_of))
         });
         effect(move || {
-            seen.set(None);
-            if let Some(id) = source.get() {
-                spawn(async move {
-                    if let Ok(found) = store.reply_activity(id).await
-                        && source.try_get() == Some(Some(id))
-                    {
-                        seen.try_set(Some(Rc::new(found)));
-                    }
-                });
-            }
+            replies.history.with(|history| {
+                history.request = history.request.wrapping_add(1);
+                history.first = None;
+                history.was_complete = false;
+            });
+            replies.seen.set(None);
+            let Some(id) = source.get() else { return };
+            let revision = signal(0_u64);
+            let watch = store.subscribe_events(move |event| {
+                let first = replies.history.with(|history| history.first.clone());
+                if first.as_ref().is_some_and(|item| !item.is_reply()) {
+                    return;
+                }
+                // The original can belong to a different account than the
+                // chosen sender. The first read establishes whose Sent to watch.
+                if store.reply_history_changed(event, first.map(|item| item.account)) {
+                    revision.update(|n| *n = n.wrapping_add(1));
+                }
+            });
+            cleanup(move || store.unsubscribe_event(watch));
+
+            // A sync can finish while the opening snapshot is in flight.
+            // Keep that baseline and coalesce those changes into one refresh.
+            let opened = signal(false);
+            let opening = replies.read(store, id);
+            spawn(async move {
+                drop(opening.await);
+                opened.try_set(true);
+            });
+            effect(move || {
+                if opened.get() && revision.get() != 0 {
+                    let read = replies.read(store, id);
+                    spawn(async move {
+                        drop(read.await);
+                    });
+                }
+            });
         });
-        Self {
-            nav: ensure_nav(),
-            compose,
-            seen,
-        }
+        replies
     }
 
-    fn snapshot(self, source: ReplySource) -> Option<Rc<ReplyActivity>> {
-        self.seen
-            .try_get()
-            .flatten()
-            .filter(|previous| previous.source == source)
+    /// Take a ticket before spawning. A late background read must never
+    /// replace a newer check, including the one made just before submission.
+    fn read(
+        self,
+        store: Store,
+        source: ReplySource,
+    ) -> impl Future<Output = Result<ReplyActivity, Message>> {
+        let ticket = self.history.try_with(|history| {
+            history.request = history.request.wrapping_add(1);
+            history.request
+        });
+        async move {
+            let result = store.reply_activity(source).await;
+            let latest = result.as_ref().ok().cloned().map(Rc::new);
+            let current = self.history.try_with(|history| {
+                if Some(history.request) != ticket {
+                    return false;
+                }
+                if let Some(found) = &latest {
+                    history.first.get_or_insert_with(|| Rc::clone(found));
+                    history.was_complete |= found.comparable;
+                }
+                true
+            });
+            if current == Some(true) {
+                self.seen.try_set(latest);
+            }
+            result
+        }
     }
 
     pub(super) fn banner(self, store: Store, quote: Signal<Option<Rc<Draft>>>) -> impl IntoElement {
@@ -104,7 +165,13 @@ impl Replies {
                 store.reply_source(self.compose, quote.with(|draft| draft.as_ref()?.reply_of))?;
             let found = self.seen.get().filter(|activity| activity.source == source);
             if matches!(source, ReplySource::SavedDraft(_))
-                && found.as_deref().is_none_or(|review| !review.is_reply())
+                && !found.as_deref().map_or_else(
+                    || {
+                        self.history
+                            .with(|history| history.first.as_ref().is_some_and(|r| r.is_reply()))
+                    },
+                    ReplyActivity::is_reply,
+                )
             {
                 return None;
             }
@@ -128,9 +195,11 @@ impl Replies {
         let Some(source) = store.reply_source(self.compose, draft.reply_of) else {
             return Ok(Review::Send(None));
         };
-        let prior = self.snapshot(source);
-        let current = store.reply_activity(source).await?;
-        self.seen.try_set(Some(Rc::new(current.clone())));
+        let (prior, was_complete) = self
+            .history
+            .try_with(|history| (history.first.clone(), history.was_complete))
+            .unwrap_or_default();
+        let current = self.read(store, source).await?;
         // The engine only carries over In-Reply-To for a replaced draft
         // in the same account. Plain messages need no reply review.
         if !current.is_reply()
@@ -139,6 +208,28 @@ impl Replies {
             return Ok(Review::Send(None));
         }
         if !current.has_replies() {
+            // A new gap may first be discovered by this very read, before
+            // the writer has had a chance to see the banner. Don't interrupt
+            // routine manual replies for a gap present from the beginning.
+            if !current.comparable
+                && prior.as_ref().is_some_and(|first| {
+                    first.source == source
+                        && (was_complete || first.history_gap != current.history_gap)
+                })
+            {
+                let answer = ui::choose_text(
+                    nsh_core::t!("compose.replies.history_changed"),
+                    unknown(Some(&current)),
+                    [
+                        ("keep", "compose.replies.keep"),
+                        ("send", "compose.replies.send"),
+                    ],
+                )
+                .await?;
+                if answer.as_deref() != Some("send") {
+                    return Ok(Review::Keep);
+                }
+            }
             return Ok(Review::Send(Some(current)));
         }
         let title = if newly_arrived(&current, prior.as_deref()) {

@@ -1,0 +1,272 @@
+//! A shared inbox can finish syncing, gain an answer or lose read access
+//! while its user is writing. Drive those changes through the actual store.
+use super::*;
+use fluxmail_proto::{
+    AccountSync, Mailbox, MailboxId, MailboxRights, MailboxRole, ReplyActivity, ReplyHistoryGap,
+    ReplySource, SentReply, SyncState,
+};
+use nsh_testing::DialogAnswer::Press;
+
+#[derive(Default)]
+pub(super) struct History {
+    gap: Cell<Option<ReplyHistoryGap>>,
+    arrival: Cell<bool>,
+    slow: Cell<bool>,
+    checks: Cell<Option<u32>>,
+}
+
+impl Scripted {
+    pub(super) fn reply_history(
+        &self,
+        source: ReplySource,
+    ) -> BoxFuture<Result<Response, Failure>> {
+        let script = &self.replies;
+        if let Some(count) = script.checks.get() {
+            script.checks.set(Some(count + 1));
+            self.tell(format!("check {}", count + 1));
+        }
+        let history_gap = script.gap.get();
+        let answer = Response::ReplyActivity(ReplyActivity {
+            sent_elsewhere: Vec::new(),
+            source,
+            parent: script.checks.get().map(|_| "ticket@example.org".into()),
+            account: ACCOUNT,
+            sent: script
+                .arrival
+                .get()
+                .then_some(SentReply {
+                    id: MessageId::new(99),
+                    mailbox: MailboxId::new(8),
+                    date: 1_890_000_000,
+                })
+                .into_iter()
+                .collect(),
+            queued: Vec::new(),
+            comparable: history_gap.is_none(),
+            history_gap,
+        });
+        let slow = script.slow.take();
+        Box::pin(async move {
+            if slow {
+                timer(SLOW).await;
+            }
+            Ok(answer)
+        })
+    }
+
+    fn folders(&self, account: AccountId) {
+        let gap = self.replies.gap.get();
+        self.emit(Event::MailboxesChanged {
+            account,
+            mailboxes: vec![Mailbox {
+                account,
+                id: MailboxId::new(8),
+                role: MailboxRole::Sent,
+                path: vec!["Sent".into()],
+                total: u32::from(self.replies.arrival.get()),
+                unread: 0,
+                has_older: gap == Some(ReplyHistoryGap::OlderMessages),
+                selectable: true,
+                subscribed: true,
+                shared: true,
+                size: None,
+                color: None,
+                rights: (gap == Some(ReplyHistoryGap::Unreadable))
+                    .then(|| MailboxRights::from_letters("l")),
+            }],
+        });
+    }
+}
+
+#[component]
+fn LiveReply() -> impl IntoElement {
+    history_composer(false)
+}
+
+#[component]
+fn SlowOpening() -> impl IntoElement {
+    history_composer(true)
+}
+
+fn history_composer(slow: bool) -> impl IntoElement {
+    let content = composer(Case {
+        encrypted: false,
+        ..NO_KEY
+    });
+    let engine = ENGINE.with_borrow(Clone::clone).unwrap();
+    engine.replies.checks.set(Some(0));
+    engine.replies.slow.set(slow);
+    engine.replies.gap.set(Some(ReplyHistoryGap::NotSynced));
+    on_host_event("reply-history", move |value| {
+        let idle = |account| {
+            Event::SyncStateChanged(AccountSync {
+                account,
+                state: SyncState::Idle,
+                retry_at: None,
+            })
+        };
+        let script = &engine.replies;
+        match value.as_str().unwrap() {
+            "idle" => {
+                script.gap.set(None);
+                engine.emit(idle(ACCOUNT));
+                return;
+            }
+            "other" => {
+                engine.folders(AccountId::new(2));
+                engine.emit(idle(AccountId::new(2)));
+                return;
+            }
+            "ready" => script.gap.set(None),
+            "older" => script.gap.set(Some(ReplyHistoryGap::OlderMessages)),
+            "late" => {
+                script.slow.set(true);
+                script.gap.set(Some(ReplyHistoryGap::OlderMessages));
+            }
+            "lost" => script.gap.set(Some(ReplyHistoryGap::Unreadable)),
+            "just-before-send" => {
+                script.gap.set(Some(ReplyHistoryGap::Unreadable));
+                return;
+            }
+            "arrived" => script.arrival.set(true),
+            _ => panic!("unexpected change"),
+        }
+        engine.folders(ACCOUNT);
+    });
+    content
+}
+
+fn change(app: &mut Headless, event: &str) {
+    app.send_host_event("reply-history", event.into()).unwrap();
+}
+
+const FIRST: &str = "text:/hasn’t finished its first sync/";
+const UNKNOWN: &str = "text:/Other replies are unknown/";
+const LOST: &str = "text:/can’t be opened or read/";
+
+fn keep_new_answer(app: &mut Headless) {
+    app.answer_dialogs_myself();
+    app.press(SEND).unwrap();
+    app.wait_until("new answer", LONG, |s| !s.dialogs().is_empty())
+        .unwrap();
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("Another reply appeared while you were writing")
+    );
+    app.answer_dialog(Press("Keep draft".into())).unwrap();
+}
+
+#[test]
+fn arrivals_during_the_opening_check_are_compared_with_its_original_snapshot() {
+    let mut app = start(Root::of::<SlowOpening>());
+    app.wait_for("Told: check 1").unwrap();
+    change(&mut app, "idle");
+    change(&mut app, "arrived");
+    app.run_for(SLOW).unwrap();
+    app.wait_for("text:/Sent 1 · Outbox 0/").unwrap();
+    assert!(app.shows("Told: check 1, check 2"));
+    keep_new_answer(&mut app);
+}
+
+#[test]
+fn a_live_reply_tracks_only_its_sent_folder_and_keeps_the_opening_comparison() {
+    let mut app = start(Root::of::<LiveReply>());
+    app.wait_for(FIRST).unwrap();
+    change(&mut app, "idle");
+    app.wait_for_gone(UNKNOWN, LONG).unwrap();
+    change(&mut app, "older");
+    app.wait_for("text:/Older messages in Sent/").unwrap();
+    change(&mut app, "ready");
+    app.wait_for_gone(UNKNOWN, LONG).unwrap();
+    change(&mut app, "lost");
+    app.wait_for(LOST).unwrap();
+    change(&mut app, "ready");
+    app.wait_for_gone(UNKNOWN, LONG).unwrap();
+    change(&mut app, "other");
+    change(&mut app, "ready");
+    app.type_text("label:Subject", " office").unwrap();
+    let edited = app
+        .screen()
+        .input_text("label:Subject")
+        .unwrap()
+        .unwrap()
+        .to_owned();
+    assert!(edited.contains("office"));
+    change(&mut app, "arrived");
+    app.wait_for("text:/Sent 1 · Outbox 0/").unwrap();
+    assert!(app.shows("Told: check 1, check 2, check 3, check 4, check 5, check 6, check 7"));
+    keep_new_answer(&mut app);
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some(edited.as_str())
+    );
+}
+
+#[test]
+fn a_phone_reply_preserves_the_draft_when_sent_access_changes_just_before_send() {
+    let mut app = start_phone(Root::of::<LiveReply>());
+    app.wait_for(FIRST).unwrap();
+    change(&mut app, "idle");
+    app.wait_for_gone(UNKNOWN, LONG).unwrap();
+    // The final check also overtakes a slower background check.
+    change(&mut app, "late");
+    app.wait_for("text:/check 3/").unwrap();
+    app.answer_dialogs_myself();
+    change(&mut app, "just-before-send");
+    for action in ["Keep draft", "Reply anyway"] {
+        let before = app.screen().dialogs().len();
+        app.press(SEND).unwrap();
+        app.wait_until("changed coverage", LONG, |s| s.dialogs().len() > before)
+            .unwrap();
+        let question = app.pending_dialog().unwrap();
+        assert_eq!(
+            question.title.as_deref(),
+            Some("The available reply history changed")
+        );
+        assert!(
+            question
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("can’t be opened or read")
+        );
+        app.answer_dialog(Press(action.into())).unwrap();
+        if action == "Keep draft" {
+            app.wait_until("back to draft", LONG, |s| s.enabled(SEND) == Ok(true))
+                .unwrap();
+            app.wait_for(LOST).unwrap();
+            app.run_for(SLOW).unwrap();
+            assert!(app.screen().matches(LOST).unwrap());
+            assert!(!app.screen().matches("text:/send plain/").unwrap());
+        }
+    }
+    app.wait_for("text:/send plain/").unwrap();
+}
+
+#[test]
+fn a_late_history_read_cannot_restore_a_superseded_gap() {
+    let mut app = start(Root::of::<LiveReply>());
+    app.wait_for(FIRST).unwrap();
+    change(&mut app, "idle");
+    app.wait_for_gone(UNKNOWN, LONG).unwrap();
+    change(&mut app, "late");
+    app.wait_for("text:/check 3/").unwrap();
+    change(&mut app, "ready");
+    app.wait_for("text:/check 4/").unwrap();
+    app.run_for(SLOW + Duration::from_millis(1)).unwrap();
+    assert!(!app.screen().matches(UNKNOWN).unwrap());
+    app.answer_dialogs_myself();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/send plain/").unwrap();
+    assert!(app.screen().dialogs().is_empty());
+}
+
+#[test]
+fn a_gap_present_since_opening_does_not_interrupt_a_manual_reply() {
+    let mut app = start(Root::of::<LiveReply>());
+    app.wait_for(FIRST).unwrap();
+    app.answer_dialogs_myself();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/send plain/").unwrap();
+    assert!(app.screen().dialogs().is_empty());
+}

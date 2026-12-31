@@ -3,6 +3,8 @@
 //! that each of them can take its time or fail; what it was told stands on the
 //! screen, in order.
 
+mod replies;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
@@ -129,6 +131,7 @@ const CASE: Case = Case {
 
 struct Scripted {
     case: Case,
+    replies: replies::History,
     told: Signal<Vec<String>>,
     outbox: RefCell<Vec<OutboxItem>>,
     /// The drafts in the mailbox.
@@ -150,6 +153,7 @@ impl Scripted {
         let (sender, events) = async_channel::unbounded();
         Rc::new(Self {
             case,
+            replies: replies::History::default(),
             told,
             outbox: RefCell::default(),
             drafts: RefCell::default(),
@@ -408,18 +412,7 @@ impl Backend for Scripted {
                 }]))
                 .unwrap(),
             ),
-            Query::ReplyActivity { source } => {
-                Response::ReplyActivity(fluxmail_proto::ReplyActivity {
-                    source,
-                    parent: None,
-                    account: ACCOUNT,
-                    sent: Vec::new(),
-                    queued: Vec::new(),
-                    comparable: true,
-                    history_gap: None,
-                    sent_elsewhere: Vec::new(),
-                })
-            }
+            Query::ReplyActivity { source } => return self.reply_history(source),
             Query::Outbox if self.returning.get() => return Box::pin(ready(unavailable())),
             Query::Outbox => Response::Outbox(self.outbox.borrow().clone()),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
