@@ -33,6 +33,9 @@ thread_local! {
     static LEASE_STATUS: std::cell::Cell<Option<Signal<&'static str>>> = const { std::cell::Cell::new(None) };
     static REFUSE_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ENCRYPTED_MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Identities sign, and a switch can take the answered message away.
+    static SIGNED_MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ORIGINAL_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn delivery(id: i64) -> MessageSummary {
@@ -239,6 +242,19 @@ impl Backend for ScriptedBackend {
             Query::SenderPolicies => Response::SenderPolicies(Default::default()),
             Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
             Query::PendingOperations => Response::PendingOperations(Vec::new()),
+            Query::Identities if SIGNED_MAIL.get() => Response::Identities(
+                serde_json::from_value(serde_json::json!([
+                    {
+                        "id": 1, "account": ACCOUNT, "name": "", "address": "reader@example.org",
+                        "reply_to": null, "signature": "Ada Lovelace", "is_default": true
+                    },
+                    {
+                        "id": 2, "account": ACCOUNT, "name": "", "address": "alias@example.org",
+                        "reply_to": null, "signature": "Alias desk", "is_default": false
+                    }
+                ]))
+                .unwrap(),
+            ),
             Query::Identities => Response::Identities(
                 serde_json::from_value(serde_json::json!([{
                     "id": 1, "account": ACCOUNT, "name": "", "address": "reader@example.org",
@@ -246,8 +262,8 @@ impl Backend for ScriptedBackend {
                 }]))
                 .unwrap(),
             ),
-            Query::QuotedDraft { request } => Response::QuotedDraft {
-                draft: serde_json::from_value(serde_json::json!({
+            Query::QuotedDraft { request } => {
+                let mut draft: fluxmail_proto::Draft = serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
                     "to": [{"name": "Partner", "address": "reply@outside.example"}],
                     "cc": [], "bcc": [],
@@ -255,9 +271,26 @@ impl Backend for ScriptedBackend {
                     "text": null, "html": null, "attachments": [], "reply_of": request.message,
                     "forward_of": null, "request_receipt": false, "protection": null
                 }))
-                .unwrap(),
-                unsigned: None,
-            },
+                .unwrap();
+                // A signature above the quote.
+                let unsigned = SIGNED_MAIL.get().then(|| {
+                    draft.text = Some("\n\n-- \nAda Lovelace\n\n> The roof is open.".to_owned());
+                    draft.html = Some(
+                        "<p><br></p><div>-- <br>Ada Lovelace</div>\
+                         <blockquote type=\"cite\">The roof is open.</blockquote>"
+                            .to_owned(),
+                    );
+                    fluxmail_proto::QuotedBody {
+                        text: "\n\n> The roof is open.".to_owned(),
+                        html: "<p><br></p><blockquote type=\"cite\">The roof is open.</blockquote>"
+                            .to_owned(),
+                    }
+                });
+                Response::QuotedDraft { draft, unsigned }
+            }
+            Query::MessageSummary { .. } if ORIGINAL_GONE.get() => {
+                return Box::pin(ready(Err(Failure::new(FailureKind::NotFound, "gone"))));
+            }
             // What the composer asks before it quotes.
             Query::MessageSummary { id } if ENCRYPTED_MAIL.get() => {
                 Response::MessageSummary(delivery(id.get()))
@@ -621,6 +654,17 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     });
     on_host_event("refuse-cancel", move |_| REFUSE_CANCEL.set(true));
     on_host_event("encrypted-mail", move |_| ENCRYPTED_MAIL.set(true));
+    on_host_event("signed-replies", move |_| SIGNED_MAIL.set(true));
+    on_host_event("switch-mailbox", move |_| {
+        ORIGINAL_GONE.set(true);
+        store.apply(Event::AccountUpdated(Account {
+            id: ACCOUNT,
+            display_name: "Example".to_owned(),
+            address: EmailAddress::parse("moved@example.org").unwrap(),
+            settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+            sync_interval_secs: None,
+        }));
+    });
     on_host_event("reply-canceled", move |_| {
         store.apply(Event::OutboxChanged(Vec::new()));
         store.apply(Event::OutgoingCanceled {
@@ -990,6 +1034,43 @@ fn an_external_quick_reply_moves_the_actual_recipient_and_unsent_text_to_the_com
     }
     if app.screen().matches("id:dynamic-island-undo")? || app.screen().matches("Sent!")? {
         return Err("the external reply should still be unsent".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_quick_reply_moved_to_the_composer_loses_its_signature_with_its_sender() -> Result<(), String> {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = fixture_config(Root::of::<Fixture>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    config.data_dir = Some(directory.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Checking the mail server…")?;
+    app.send_host_event("review-external-replies", nsh_core::JsonValue::Null)?;
+    app.send_host_event("signed-replies", nsh_core::JsonValue::Null)?;
+    app.press("Incoming mail")?;
+    app.wait_for(REPLY)?;
+    app.press_window_close("main")?;
+    app.send_host_event("submit-island-reply", nsh_core::JsonValue::Null)?;
+    app.wait_for("label:Subject")?;
+    app.send_host_event("switch-mailbox", nsh_core::JsonValue::Null)?;
+    app.wait_for("text:/The sending mailbox changed/")?;
+    app.answer_dialogs_myself();
+    app.press("label:Choose sending account")?;
+    app.wait_for("role:menuitemradio[alias@example.org]")?;
+    app.press("role:menuitemradio[alias@example.org]")?;
+    app.wait_until("review the mailbox", Duration::from_secs(5), |screen| {
+        !screen.dialogs().is_empty()
+    })?;
+    app.answer_dialog(nsh_testing::DialogAnswer::Press(
+        "Use this mailbox".to_owned(),
+    ))?;
+    app.wait_for_gone("text:/The sending mailbox changed/", Duration::from_secs(5))?;
+    app.press("role:button[Show quoted message]")?;
+    app.wait_for("text:/The roof is open/")?;
+    if app.screen().matches("text:/Ada Lovelace/")? {
+        return Err("the last sender's signature is still in the quote".into());
     }
     Ok(())
 }

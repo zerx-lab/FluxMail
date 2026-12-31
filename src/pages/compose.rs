@@ -2549,6 +2549,7 @@ fn compose_editor_body(
     let choosing_sender = computed(move || {
         retired.get() || quote.with(|draft| draft.as_deref().is_some_and(Store::quote_needs_sender))
     });
+    let unsigned_quote = fields.unsigned;
     let change_sender = move |next: ComposeSender| {
         let mut refreshed = resigned.with(|quotes| {
             quotes.as_ref().map(|(written, unsigned)| {
@@ -2564,13 +2565,30 @@ fn compose_editor_body(
                 }
             })
         });
-        // An answer that let go of its original stays let go.
-        if let Some(draft) = &mut refreshed
-            && quote.with_untracked(|current| {
-                current
-                    .as_ref()
-                    .is_some_and(|current| current.reply_of.or(current.forward_of).is_none())
+        let let_go = quote.with_untracked(|current| {
+            current
+                .as_ref()
+                .is_some_and(|current| current.reply_of.or(current.forward_of).is_none())
+        });
+        // An answer that let go of its original is not quoted again: for
+        // another sender it only loses the last one's signature here.
+        if refreshed.is_none()
+            && let_go
+            && sender.with_untracked(|from| {
+                from.identity != next.identity || from.address != next.address
             })
+            && let Some(body) = unsigned_quote.get_untracked()
+        {
+            refreshed = quote.get_untracked().map(|mut draft| {
+                let bare = Rc::make_mut(&mut draft);
+                bare.text = Some(body.text.clone());
+                bare.html = Some(body.html.clone());
+                draft
+            });
+        }
+        // Nor does another stored quote bring the links back.
+        if let Some(draft) = &mut refreshed
+            && let_go
             && draft.reply_of.or(draft.forward_of).is_some()
         {
             let draft = Rc::make_mut(draft);
@@ -2590,7 +2608,6 @@ fn compose_editor_body(
     let editor = Owner::current();
     let links = sender::Links {
         quote,
-        unsigned: fields.unsigned,
         sealed: fields.sealed,
         files: attachments_sig,
         // Once the original is gone, a new answer counts as one to encrypted mail.
@@ -2672,7 +2689,7 @@ fn compose_editor_body(
                         store.adopt_draft(compose, None);
                         sender::let_go(links, &next, &gone);
                     }
-                    links.unsigned.set(unsigned.map(Rc::new));
+                    unsigned_quote.set(unsigned.map(Rc::new));
                     // Only the signature was requested above. The choice is
                     // explicit even when it happens to be the sole default.
                     if Store::quote_needs_sender(&refreshed) {
@@ -3930,6 +3947,7 @@ mod tests {
     #[test]
     fn a_reply_whose_original_left_with_its_mailbox_can_still_be_moved_and_saved() {
         const ALIAS: &str = "role:menuitemradio[alias@example.org]";
+        const PLAIN: &str = "role:button[Save without encryption]";
         let dir = tempfile::tempdir().unwrap();
         let mut config =
             nsh_engine::EngineConfig::new(crate::configure_root(Root::of::<MovedReplyProbe>()));
@@ -3943,8 +3961,8 @@ mod tests {
         app.wait_for(MOVED).unwrap();
         app.answer_dialogs_myself();
         app.press(CHOOSE).unwrap();
-        app.wait_for(ALIAS).unwrap();
-        app.press(ALIAS).unwrap();
+        app.wait_for(ADA).unwrap();
+        app.press(ADA).unwrap();
         app.wait_until("review the mailbox", Duration::from_secs(5), |screen| {
             !screen.dialogs().is_empty()
         })
@@ -3963,22 +3981,39 @@ mod tests {
         app.press("role:button[Switch tab]").unwrap();
         app.press("role:button[Back]").unwrap();
         app.wait_for("role:button[More message actions]").unwrap();
-        app.press("role:button[More message actions]").unwrap();
-        app.press("role:menuitem[Save draft]").unwrap();
-        app.wait_for("text:/would be stored unencrypted/").unwrap();
-        assert!(MOVED_REPLY.saved.lock().unwrap().is_none());
+        let save = |app: &mut nsh_testing::Headless| {
+            app.press("role:button[More message actions]").unwrap();
+            app.press("role:menuitem[Save draft]").unwrap();
+            app.wait_for("text:/would be stored unencrypted/").unwrap();
+            assert!(MOVED_REPLY.saved.lock().unwrap().is_none());
+            app.press(PLAIN).unwrap();
+            app.wait_until("save the draft", Duration::from_secs(5), |_| {
+                MOVED_REPLY.saved.lock().unwrap().is_some()
+            })
+            .unwrap();
+            MOVED_REPLY.saved.lock().unwrap().take().unwrap()
+        };
 
-        app.press("role:button[Save without encryption]").unwrap();
-        app.wait_until("save the draft", Duration::from_secs(5), |_| {
-            MOVED_REPLY.saved.lock().unwrap().is_some()
-        })
-        .unwrap();
-        let saved = MOVED_REPLY.saved.lock().unwrap().take().unwrap();
+        // The same identity keeps its signature where it was put.
+        let saved = save(&mut app);
+        assert_eq!((saved.reply_of, saved.forward_of), (None, None));
+        assert_eq!(saved.identity, Some(IdentityId::new(1)));
+        let names: Vec<_> = saved.attachments.iter().map(|file| &file.name).collect();
+        assert_eq!(names, ["own.txt"]);
+        let text = saved.text.unwrap();
+        let signature = text.find("Ada Lovelace").unwrap();
+        assert!(
+            signature < text.find("The roof is open.").unwrap(),
+            "{text}"
+        );
+
+        app.press(CHOOSE).unwrap();
+        app.wait_for(ALIAS).unwrap();
+        app.press(ALIAS).unwrap();
+        let saved = save(&mut app);
         assert_eq!((saved.reply_of, saved.forward_of), (None, None));
         assert_eq!(saved.identity, Some(IdentityId::new(2)));
         assert_eq!(saved.expected_sender.as_deref(), Some("alias@example.org"));
-        let names: Vec<_> = saved.attachments.iter().map(|file| &file.name).collect();
-        assert_eq!(names, ["own.txt"]);
         // The engine signs for the new identity; the old signature is gone.
         for body in [saved.text.unwrap(), saved.html.unwrap()] {
             assert!(body.contains("The roof is open."), "{body}");

@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use fluxmail_proto::{AttachmentContent, Draft, MessageId, QuotedBody, ServerSettings};
+use fluxmail_proto::{AttachmentContent, Draft, MessageId, ServerSettings};
 use nsh_core::prelude::*;
 
 use super::AttachedFile;
@@ -38,7 +38,6 @@ fn mailbox(settings: &ServerSettings) -> Option<String> {
 #[derive(Clone, Copy)]
 pub(super) struct Links {
     pub(super) quote: Signal<Option<Rc<Draft>>>,
-    pub(super) unsigned: Signal<Option<Rc<QuotedBody>>>,
     pub(super) sealed: Signal<bool>,
     pub(super) files: Signal<Vec<AttachedFile>>,
     /// Whether a quote whose original cannot be read counts as encrypted.
@@ -80,9 +79,8 @@ async fn missing(store: Store, links: Links) -> Result<BTreeSet<MessageId>, Mess
     Ok(gone)
 }
 
-/// Lets go of the messages `gone`: the quoted text stays, without the last
-/// sender's signature, but it answers nothing any more, and the files read
-/// from them leave the draft.
+/// Lets go of the messages `gone`: the quoted text stays, but it answers
+/// nothing any more, and the files read from them leave the draft.
 pub(super) fn let_go(links: Links, next: &ComposeSender, gone: &BTreeSet<MessageId>) {
     let lost = |message: Option<MessageId>| message.is_some_and(|id| gone.contains(&id));
     let Links { quote, files, .. } = links;
@@ -91,7 +89,6 @@ pub(super) fn let_go(links: Links, next: &ComposeSender, gone: &BTreeSet<Message
             .as_ref()
             .is_some_and(|draft| lost(draft.reply_of) || lost(draft.forward_of))
     }) {
-        let unsigned = links.unsigned.get_untracked();
         quote.update(|quote| {
             if let Some(draft) = quote {
                 let draft = Rc::make_mut(draft);
@@ -100,10 +97,6 @@ pub(super) fn let_go(links: Links, next: &ComposeSender, gone: &BTreeSet<Message
                 draft.account = next.account;
                 draft.identity = Some(next.identity);
                 draft.expected_sender = Some(next.address.to_string());
-                if let Some(body) = unsigned {
-                    draft.text = Some(body.text.clone());
-                    draft.html = Some(body.html.clone());
-                }
                 // Nothing can be asked about the original from here on.
                 if links.doubts && (draft.text.is_some() || draft.html.is_some()) {
                     links.sealed.set(true);

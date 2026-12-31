@@ -443,7 +443,7 @@ impl MailAlerts {
                     })
                     .await;
 
-                let (mut draft, sender) = match prepared {
+                let (mut draft, sender, unsigned) = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         self.restore_unsent(send_token, &reply_shared, error);
@@ -474,7 +474,8 @@ impl MailAlerts {
                 };
                 if policy.review_draft(&draft).is_some() {
                     self.focus_main_window();
-                    self.nav.review_draft(draft, reply_text, sender.mailbox);
+                    self.nav
+                        .review_draft(draft, unsigned, reply_text, sender.mailbox);
                     self.store
                         .notifications()
                         .done(nsh_core::t!("office.review.quick"));

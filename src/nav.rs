@@ -8,7 +8,8 @@ use std::rc::Rc;
 
 use fluxmail_proto::{
     Account, AccountId, ComposeId, Correspondent, Draft, GmailView, MailCategory, MailView,
-    MailboxId, MailboxRole, MessageId, MessageScope, NewAttachment, SavedSearchId, TagId,
+    MailboxId, MailboxRole, MessageId, MessageScope, NewAttachment, QuotedBody, SavedSearchId,
+    TagId,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
@@ -1460,7 +1461,7 @@ impl Nav {
             ..authored_draft(&sender)
         };
         let compose = draft.compose;
-        self.review_draft(draft, text, sender.mailbox);
+        self.review_draft(draft, None, text, sender.mailbox);
         compose
     }
 
@@ -1505,7 +1506,13 @@ impl Nav {
             }],
             ..authored_draft(&sender)
         };
-        self.open_review(draft, text, sender.mailbox, ReviewSource::FollowUp(message));
+        self.open_review(
+            draft,
+            None,
+            text,
+            sender.mailbox,
+            ReviewSource::FollowUp(message),
+        );
     }
 
     /// No addresses or original files are inferred from a claim.
@@ -1522,7 +1529,13 @@ impl Nav {
             attachments: files,
             ..authored_draft(&sender)
         };
-        self.open_review(draft, text, sender.mailbox, ReviewSource::Receipts(sources));
+        self.open_review(
+            draft,
+            None,
+            text,
+            sender.mailbox,
+            ReviewSource::Receipts(sources),
+        );
     }
 
     /// A reviewed directory selection goes to exactly one address field.
@@ -1539,7 +1552,7 @@ impl Nav {
         } else {
             draft.to = recipients;
         }
-        self.review_draft(draft, String::new(), sender.mailbox);
+        self.review_draft(draft, None, String::new(), sender.mailbox);
     }
 
     /// Invite people to an independent meeting, never update or cancel a
@@ -1572,6 +1585,7 @@ impl Nav {
         draft.invitation = Some(invitation);
         self.open_review(
             draft,
+            None,
             String::new(),
             sender.mailbox,
             ReviewSource::Meeting(source.0, source.1),
@@ -1579,19 +1593,40 @@ impl Nav {
     }
 
     /// Preserve the reviewed recipients, selected identity, quote and the
-    /// writer's unsaved text when moving into the full editor.
-    pub(crate) fn review_draft(self, draft: Draft, text: String, mailbox: u64) {
-        self.open_review(draft, text, mailbox, ReviewSource::Letter);
+    /// writer's unsaved text when moving into the full editor. `unsigned` is
+    /// the quote without its signature, for another sender.
+    pub(crate) fn review_draft(
+        self,
+        draft: Draft,
+        unsigned: Option<QuotedBody>,
+        text: String,
+        mailbox: u64,
+    ) {
+        self.open_review(draft, unsigned, text, mailbox, ReviewSource::Letter);
     }
 
-    fn open_review(self, mut draft: Draft, text: String, mailbox: u64, source: ReviewSource) {
+    fn open_review(
+        self,
+        mut draft: Draft,
+        unsigned: Option<QuotedBody>,
+        text: String,
+        mailbox: u64,
+        source: ReviewSource,
+    ) {
         let files = std::mem::take(&mut draft.attachments);
+        let unsigned = unsigned.map(|quote| {
+            Rc::new(Draft {
+                text: Some(quote.text),
+                html: Some(quote.html),
+                ..draft.clone()
+            })
+        });
         self.open_compose_as(
             draft.compose,
             ComposeRequest::Edit(Rc::new(EditedDraft {
                 mailbox,
                 draft: Rc::new(draft),
-                unsigned: None,
+                unsigned,
                 files,
                 text,
                 html: None,

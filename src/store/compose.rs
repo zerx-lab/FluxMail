@@ -212,13 +212,14 @@ impl Store {
         }
     }
 
-    /// Quick replies have no sender or recipient picker.
+    /// Quick replies have no sender or recipient picker. The last value is
+    /// the quote without its signature, for a reply moved into the composer.
     pub(crate) async fn prepare_quote(
         self,
         request: QuoteRequest,
-    ) -> Result<(Draft, ComposeSender), Message> {
+    ) -> Result<(Draft, ComposeSender, Option<QuotedBody>), Message> {
         let current = self.draft_read();
-        let (draft, _) = self.quoted_draft(request).await?;
+        let (draft, unsigned) = self.quoted_draft(request).await?;
         current(&draft)?;
         if Self::quote_needs_sender(&draft) {
             return Err(Message::Label("compose.quote.open_editor"));
@@ -227,7 +228,7 @@ impl Store {
         current(&draft)?;
         // A quick reply can go directly to SendWithUndo.
         draft.expected_mailbox = Some(self.sender_fingerprint(&sender)?);
-        Ok((draft, sender))
+        Ok((draft, sender, unsigned))
     }
 
     /// Resolves the exact sender, which may be an alias.
