@@ -117,7 +117,11 @@ fn finished_actions_allow_completion_and_undo_despite_an_open_action_in_a_previo
     assert!(db.next_task_reminder().unwrap().is_none());
     app.press(UNDO_TWO).unwrap();
     app.wait_for("Follow-ups restored · 2.").unwrap();
-    assert_eq!(saved(&db), before);
+    let mut restored = saved(&db);
+    for (_, record, _) in &mut restored {
+        verify_undo_history(record);
+    }
+    assert_eq!(restored, before);
 }
 
 fn phone(data: &Path) -> Headless {

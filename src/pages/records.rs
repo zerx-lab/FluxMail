@@ -705,6 +705,23 @@ fn form(
             let options = view()
                 .gap_3()
                 .child(labels)
+                .child(dynamic(move || {
+                    let task = draft.with(|record| record.task.clone())?;
+                    let label = if let Some(event) = task.activity.last() {
+                        let times = ui::message_date(event.at)?;
+                        let key = if event.done {
+                            "office.week.completed"
+                        } else {
+                            "office.week.reopened"
+                        };
+                        nsh_core::t!(key, times = times)
+                    } else if task.status == TaskStatus::Done {
+                        nsh_core::t!("office.week.unknown_day")
+                    } else {
+                        return None;
+                    };
+                    Some(ui::note(label).into_element())
+                }))
                 .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
                 .child(work);
             (options, Some(related_dialog), Some(steps_dialog))

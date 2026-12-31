@@ -1619,6 +1619,45 @@ fn choose_week(app: &mut Headless) {
 }
 
 #[test]
+fn project_week_counts_local_status_changes_even_when_mail_and_due_dates_are_outside_the_week() {
+    let dir = tempdir().unwrap();
+    let id = seed_busy_week(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let mut record = db.message_record(id).unwrap().unwrap();
+        let task = record.task.as_mut().unwrap();
+        task.due = Some(1_900_000_000);
+        task.status = fluxmail_proto::TaskStatus::Open;
+        task.activity = vec![
+            fluxmail_proto::TaskActivity {
+                at: 1_800_000_000,
+                done: true,
+            },
+            fluxmail_proto::TaskActivity {
+                at: 1_800_003_600,
+                done: false,
+            },
+        ];
+        db.set_message_record(id, &record).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    choose_week(&mut app);
+    app.wait_for("id:weekly-review >> text:/Completed in range · 1.*Reopened in range · 1/")
+        .unwrap();
+    let file = dir.path().join("changes.csv");
+    app.on_save_dialog(Some(file.clone())).unwrap();
+    app.press(REVIEW_CSV).unwrap();
+    app.wait_for("Project follow-ups exported · 52").unwrap();
+    let mut csv = csv::Reader::from_path(file).unwrap();
+    let row = csv.records().last().unwrap().unwrap();
+    assert_eq!(row.get(6), Some("Recorded status change"));
+    assert_eq!(row.get(8), Some("2027-01-15 08:00 +00:00"));
+    assert_eq!(row.get(9), Some("2027-01-15 09:00 +00:00"));
+}
+
+#[test]
 fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status() {
     let dir = tempdir().unwrap();
     seed_busy_week(dir.path());
@@ -1633,7 +1672,7 @@ fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status
     app.wait_for_gone(ROWS, GONE).unwrap();
     choose_week(&mut app);
     app.wait_for("id:weekly-review >> text:/Local follow-ups · 52.*Mail dated in range · 51.*Due in range · 1/").unwrap();
-    app.wait_for("id:weekly-review >> text:/Actual completion dates are not recorded/")
+    app.wait_for("id:weekly-review >> text:/Missing completion dates are unknown/")
         .unwrap();
     let path = dir.path().join("weekly.csv");
     app.on_save_dialog(Some(path.clone())).unwrap();
@@ -1659,7 +1698,9 @@ fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status
     let mut csv = csv::Reader::from_reader(text.as_bytes());
     let headers = csv.headers().unwrap();
     assert_eq!(headers.get(7), Some("Current status"));
-    assert_eq!(headers.len(), 8);
+    assert_eq!(headers.len(), 10);
+    assert_eq!(headers.get(8), Some("Completed in range"));
+    assert_eq!(headers.get(9), Some("Reopened in range"));
     let rows = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(rows.len(), 52);
     let last = rows.last().unwrap();
@@ -1670,6 +1711,8 @@ fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status
     assert_eq!(last.get(5), Some("2027-01-15"));
     assert_eq!(last.get(6), Some("Due date"));
     assert_eq!(last.get(7), Some("Completed"));
+    assert_eq!(last.get(8), Some("Unknown"));
+    assert_eq!(last.get(9), Some(""));
 }
 
 #[test]
@@ -1756,7 +1799,7 @@ fn weekly_project_drafts_use_the_reviewed_alias_and_leave_to_cc_and_bcc_empty() 
         "Review on Friday.",
         "Waiting on sam@example.org",
         "Hotel receipt",
-        "Actual completion dates are not recorded.",
+        "Missing completion dates are unknown.",
     ] {
         assert!(text.contains(expected), "missing {expected} in {text}");
     }
@@ -3045,6 +3088,15 @@ fn clearing_local_dates_skips_server_flags_without_a_local_task() {
     );
 }
 
+fn verify_undo_history(record: &mut fluxmail_proto::MessageRecord) {
+    let events = std::mem::take(&mut record.task.as_mut().unwrap().activity);
+    let [completed, reopened] = events.as_slice() else {
+        panic!("expected a completion and reopening");
+    };
+    assert!(completed.done && !reopened.done);
+    assert!(completed.at > 0 && completed.at <= reopened.at);
+}
+
 #[test]
 fn undo_completion_from_an_empty_page_preserves_reminders() {
     let dir = tempdir().unwrap();
@@ -3063,7 +3115,11 @@ fn undo_completion_from_an_empty_page_preserves_reminders() {
     app.wait_for("Follow-ups restored · 2.").unwrap();
     app.wait_for("id:organizer-rows >> text:Train receipt")
         .unwrap();
-    assert_eq!(waiting_tasks(&db), before);
+    let mut restored = waiting_tasks(&db);
+    for row in &mut restored {
+        verify_undo_history(&mut row.record);
+    }
+    assert_eq!(restored, before);
 }
 
 #[test]
