@@ -16,6 +16,12 @@ fn training(
     to: &str,
     status: MergeStatus,
 ) -> OutboxId {
+    let id = queued_training(path, account, first, to);
+    assert!(storage(path).finish_outbox(id, status).unwrap());
+    id
+}
+
+fn queued_training(path: &Path, account: AccountId, first: Option<OutboxId>, to: &str) -> OutboxId {
     let mut db = storage(path);
     let identity = db.identities(Some(account)).unwrap().first().unwrap().id;
     let mailbox = db.account(account).unwrap().unwrap().mailbox_fingerprint();
@@ -45,19 +51,51 @@ fn training(
         sender: ADA.into(),
         message_id: format!("training-{to}"),
     };
-    let id = db
-        .enqueue_recorded(mail, Vec::new(), None, None, None, Some(entry))
+    db.enqueue_recorded(mail, Vec::new(), None, None, None, Some(entry))
         .unwrap()
         .item
-        .id;
-    assert!(db.finish_outbox(id, status).unwrap());
-    id
+        .id
 }
 
 fn open(app: &mut Headless) {
     app.press(MERGE).unwrap();
     app.wait_for(BATCHES).unwrap();
     app.press(BATCHES).unwrap();
+}
+
+#[test]
+fn a_merge_still_offers_follow_up_after_discarding_only_the_failed_sent_copy() {
+    let (dir, account) = seeded();
+    let id = queued_training(dir.path(), account, None, GRACE);
+    storage(dir.path())
+        .set_outbox_progress(
+            id,
+            Some(&OutboxState::Failed(Failure::new(
+                FailureKind::Conflict,
+                "Sent folder full",
+            ))),
+            Some(&OutboxPhase::Appending(None)),
+        )
+        .unwrap();
+    let mut app = Headless::start(config(dir.path())).unwrap();
+    app.wait_for("role:tab[Inbox]").unwrap();
+    app.press("role:button[Outbox]").unwrap();
+    app.wait_for("Sent, but the sent copy could not be saved")
+        .unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Remove from outbox".to_owned()));
+    app.press("role:button[Cancel…]").unwrap();
+    app.wait_for_gone("role:button[Cancel…]", GONE).unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    drop(app);
+
+    let mut app = start(dir.path());
+    open(&mut app);
+    app.wait_for(SENT).unwrap();
+    app.press(SENT).unwrap();
+    app.wait_for(FOLLOW).unwrap();
+    app.press(FOLLOW).unwrap();
+    app.wait_for("label:Remove grace@example.org").unwrap();
+    assert_eq!(queued(dir.path()), 0);
 }
 
 #[test]

@@ -1136,7 +1136,14 @@ impl Engine {
                 give_up_filing(storage, &entry)?;
                 reopen_receipt(storage, &entry)?;
                 invitation::organizer::revision::abandon(storage, &entry)?;
-                storage.delete_outbox(id)?;
+                // Giving up the Sent copy cannot undo server acceptance.
+                // A lost submission answer alone remains inconclusive.
+                let status = if entry.delivered || entry.item.accepted {
+                    fluxmail_proto::MergeStatus::Sent
+                } else {
+                    fluxmail_proto::MergeStatus::Unknown
+                };
+                storage.finish_outbox(id, status)?;
                 announce_outbox(storage)
             }
         }
