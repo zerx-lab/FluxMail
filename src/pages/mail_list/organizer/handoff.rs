@@ -186,7 +186,7 @@ pub(super) fn action_switch(
 ) -> impl IntoElement {
     ui::switch_row(
         "organizer.steps.include",
-        None,
+        Some("office.step_time.share_hint"),
         move || include.get().actions,
         move |value| include.update(|options| options.actions = value),
     )

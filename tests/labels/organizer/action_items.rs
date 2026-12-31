@@ -48,6 +48,24 @@ fn with_actions(data: &Path, done: bool) -> SqliteStorage {
     db
 }
 
+fn with_action_deadline(data: &Path) {
+    let mut db = with_actions(data, false);
+    let mut row = waiting_tasks(&db)
+        .into_iter()
+        .find(|row| row.message.subject == "Hotel receipt")
+        .unwrap();
+    let action = row.record.task.as_mut().unwrap().steps.first_mut().unwrap();
+    let at = |time: &str| Some(time.parse::<jiff::Timestamp>().unwrap().as_second());
+    action.due = at("2030-01-07T08:45:00Z");
+    action.remind_at = at("2030-01-07T07:35:00Z");
+    db.set_message_record(row.message.id, &row.record).unwrap();
+}
+
+fn check_deadline(text: &str, included: bool) {
+    assert_eq!(text.contains("2030-01-07T08:45:00+00:00"), included);
+    assert!(!text.contains("2030-01-07T07:35"));
+}
+
 // Opening the inbox may asynchronously generate a preview and attachment
 // flags. Compare every local record and reminder independently of indexing.
 fn saved(db: &SqliteStorage) -> Vec<(MessageId, MessageRecord, Option<ReplyReminder>)> {
@@ -249,7 +267,7 @@ fn check_shared(text: &str, actions: bool, notes: bool) {
 #[test]
 fn phone_handoff_reviews_actions_independently_of_notes_and_resets_after_each_copy() {
     let dir = tempdir().unwrap();
-    with_actions(dir.path(), false);
+    with_action_deadline(dir.path());
     let mut app = phone(dir.path());
     app.wait_for(OPEN).unwrap();
     app.press(OPEN).unwrap();
@@ -277,6 +295,7 @@ fn phone_handoff_reviews_actions_independently_of_notes_and_resets_after_each_co
         .unwrap();
         let prompt = app.pending_dialog().unwrap().message.as_deref().unwrap();
         assert_eq!(prompt.contains("open and completed action items"), actions);
+        assert_eq!(prompt.contains("deadlines"), actions);
         assert_eq!(prompt.contains("includes private notes"), notes);
         app.answer_dialog(DialogAnswer::Press("Copy checklist".into()))
             .unwrap();
@@ -285,6 +304,7 @@ fn phone_handoff_reviews_actions_independently_of_notes_and_resets_after_each_co
         let text = app.screen().clipboard().unwrap();
         assert!(text.contains("Actions done · 1/2"));
         check_shared(text, actions, notes);
+        check_deadline(text, actions);
     }
 }
 
@@ -300,7 +320,7 @@ fn week_for_only_account(app: &mut Headless) {
 #[test]
 fn weekly_csv_includes_action_columns_only_on_request_and_keeps_note_consent_separate() {
     let dir = tempdir().unwrap();
-    with_actions(dir.path(), false);
+    with_action_deadline(dir.path());
     let mut app = desktop(dir.path());
     app.wait_for(OPEN).unwrap();
     app.press(OPEN).unwrap();
@@ -321,6 +341,7 @@ fn weekly_csv_includes_action_columns_only_on_request_and_keeps_note_consent_sep
         app.wait_for("Project follow-ups exported · 1").unwrap();
         let content = std::fs::read_to_string(file).unwrap();
         check_shared(&content, actions, notes);
+        check_deadline(&content, actions);
         let mut csv = csv::Reader::from_reader(content.as_bytes());
         let columns = csv.headers().unwrap();
         assert_eq!(
