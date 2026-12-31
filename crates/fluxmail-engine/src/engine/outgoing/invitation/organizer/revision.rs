@@ -375,7 +375,8 @@ impl Engine {
             None,
             Some(DraftCheck::Revision(expected, stamp)),
         )?;
-        outgoing::announce_queued(&self.shared, expected.account)
+        self.shared.wake_outbox(expected.account);
+        Ok(())
     }
 }
 

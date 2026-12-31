@@ -912,6 +912,7 @@ impl Engine {
         } else {
             None
         };
+        let mut reviewed_outbox = None;
         let (item, storage) = store_copies(
             &self.shared,
             NewOutbox {
@@ -997,9 +998,20 @@ impl Engine {
                     }
                     Some(DraftCheck::Merge { contacts: None, .. }) | None => {}
                 }
+                // A reviewed send announces a full queue. Do its fallible
+                // read before inserting, under the same lock as the checks.
+                if matches!(check, Some(DraftCheck::Reply(_) | DraftCheck::Revision(..))) {
+                    reviewed_outbox = Some(outbox_items(&**storage)?);
+                }
                 Ok(None)
             },
         )?;
+        if let Some(mut items) = reviewed_outbox {
+            let key = (item.queued_at, item.id);
+            let at = items.partition_point(|prior| (prior.queued_at, prior.id) < key);
+            items.insert(at, item.clone());
+            storage.publish(Event::OutboxChanged(items));
+        }
         if let Some(DraftCheck::Merge {
             contacts: Some(check),
             ..

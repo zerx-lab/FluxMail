@@ -340,6 +340,82 @@ In-Reply-To: <original@example.org>\r\nReferences: <older@example.org> <original
 }
 
 #[test]
+fn reviewed_saved_reply_retries_once_after_a_refused_outbox_snapshot() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw(
+        "Drafts",
+        b"From: ada@example.com\r\nTo: bob@example.org\r\nSubject: Re: Plans\r\n\
+In-Reply-To: <original@example.org>\r\n\r\nMy answer\r\n",
+        seen(),
+    );
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let saved = latest(&engine, MailboxRole::Drafts);
+    let edited = edit(&engine, DraftSource::Message(saved)).unwrap();
+    let now = fixture.clock.now();
+    let at = now + 3600;
+    // A clock change can put a new entry between two older entries.
+    for (compose, time) in [(41, now), (42, now + 1)] {
+        fixture.clock.set(time);
+        engine
+            .execute(Command::SendLater {
+                draft: Draft {
+                    compose: ComposeId(compose),
+                    ..draft(account)
+                },
+                replaces: None,
+                at,
+                server_hold: false,
+            })
+            .unwrap();
+        settled(&engine, account);
+    }
+    fixture.clock.set(now);
+    let before = outbox(&engine);
+    let review = reviewed(&engine, ReplySource::SavedDraft(saved));
+    let submit = || {
+        engine.execute(Command::SendReviewedReply {
+            draft: unchanged(&edited),
+            replaces: edited.replaces,
+            reviewed: Box::new(review.clone()),
+            timing: ReplyTiming::Later {
+                at,
+                server_hold: false,
+            },
+        })
+    };
+    let events = engine.subscribe();
+    fixture.storage.fail_next_outbox_read();
+    let result = submit();
+    assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
+    assert_eq!(outbox(&engine), before);
+    assert!(fixture.storage.message_location(saved).unwrap().is_some());
+    let notice = || {
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            Event::OutboxChanged(items) => Some(items),
+            _ => None,
+        })
+    };
+    assert!(notice().is_none());
+    submit().unwrap();
+    // The worker may immediately announce its own progress. The first
+    // notification must already contain the complete, ordered queue.
+    let queued = notice().unwrap();
+    let [earlier, reply, later] = queued.as_slice() else {
+        panic!("expected both previous entries and one reviewed reply");
+    };
+    assert_eq!(
+        [earlier, later],
+        [before.first().unwrap(), before.last().unwrap()]
+    );
+    assert_eq!(reply.compose, edited.draft.compose);
+    assert_eq!(reply.queued_at, earlier.queued_at);
+    assert!(reply.id > earlier.id);
+    assert_eq!(reply.state, OutboxState::Queued);
+    assert_eq!(outbox(&engine).len(), 3);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn restored_reply_catches_new_sent_copies_and_saved_answers_even_before_the_parent_syncs() {
     let (fixture, account, smtp) = setup();
     let deliver = |key: &str, parent: &str| {

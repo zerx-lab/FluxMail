@@ -69,6 +69,43 @@ fn rejected(inbox: &Inbox, expected: &Review, kind: RemoteErrorKind) -> OutboxId
 }
 
 #[test]
+fn meeting_revision_retries_once_after_a_refused_outbox_snapshot() {
+    let inbox = Inbox::open();
+    let original = meeting(&inbox);
+    settled(&inbox.engine, inbox.account);
+    let first = review(&inbox.engine, inbox.account, &original).unwrap();
+    let revise = || change(&inbox.engine, &first, move_to(FIRST + HOUR));
+    let events = inbox.engine.subscribe();
+    inbox.fixture.storage.fail_next_outbox_read();
+    assert!(matches!(revise(), Err(Error::Storage(_))));
+    assert!(outbox(&inbox.engine).is_empty());
+    assert_eq!(
+        review(&inbox.engine, inbox.account, &original).as_ref(),
+        Some(&first)
+    );
+    assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 1);
+    revise().unwrap();
+    settled(&inbox.engine, inbox.account);
+    let first_notice = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::OutboxChanged(items) => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    let [item] = first_notice.as_slice() else {
+        panic!("expected one pending meeting update")
+    };
+    assert_eq!(
+        item.meeting_notice,
+        Some(fluxmail_proto::MeetingNotice::Update)
+    );
+    assert_eq!(item.state, OutboxState::Queued);
+    assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 2);
+    assert!(outbox(&inbox.engine).is_empty());
+    assert!(matches!(revise(), Err(Error::CalendarChanged)));
+}
+
+#[test]
 fn changes_reuse_the_uid_and_all_roles_and_cancellation_retires_the_proof() {
     let inbox = Inbox::open();
     let original = meeting(&inbox);

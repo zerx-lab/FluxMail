@@ -7,7 +7,7 @@ use fluxmail_proto::{
     ReplyTiming, SentReply,
 };
 
-use super::{DraftCheck, Engine, Hold, Schedule, announce_queued, invalid};
+use super::{DraftCheck, Engine, Hold, Schedule, invalid};
 use crate::{Error, Storage};
 
 fn message(source: ReplySource) -> MessageId {
@@ -173,6 +173,7 @@ impl Engine {
             None,
             Some(DraftCheck::Reply(reviewed)),
         )?;
-        announce_queued(&self.shared, account)
+        self.shared.wake_outbox(account);
+        Ok(())
     }
 }
