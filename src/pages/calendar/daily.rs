@@ -78,7 +78,9 @@ pub(super) fn toggle(planner: Planner) {
 }
 
 pub(super) fn button(planner: Planner) -> impl IntoElement {
-    ui::keyed_button(OPEN, "p").on_press(move || toggle(planner))
+    let open = move || planner.daily.open.get();
+    ui::with_keys(ui::sidebar_row(Icon::ListChecks, tr(OPEN), open), OPEN, "p")
+        .on_press(move || toggle(planner))
 }
 
 fn mailbox(account: &Account, epoch: u64) -> Rc<Mailbox> {

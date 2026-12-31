@@ -58,13 +58,7 @@ fn open(planner: Planner, event: &Rc<CalendarOccurrence>, purpose: Purpose) {
 }
 
 pub(super) fn offer_button(planner: Planner) -> impl IntoElement {
-    ui::sized_icon_label_button(
-        Variant::Outline,
-        ButtonSize::Sm,
-        Icon::Clock,
-        tr("calendar.team.options.open"),
-    )
-    .on_press(move || {
+    ui::sidebar_row(Icon::Clock, tr("calendar.team.options.open"), || false).on_press(move || {
         batch(|| {
             planner.put_away();
             planner.browsing.set(false);

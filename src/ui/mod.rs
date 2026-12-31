@@ -125,7 +125,8 @@ pub(crate) use calendar::{
     minute_offset, minute_share, month_cell, month_grid, month_week, more_events, navigator,
     now_line, offset_around, offset_before, offset_share, part_at, period_switcher, quick_actions,
     quick_form, quick_row, quick_save, step_at, step_near, time_input, title_input, turnable,
-    week_badge, week_mark, weekday, weekday_band, whole_day_band, whole_day_column, year_grid,
+    week_badge, week_mark, weekday, weekday_band, whole_day_band, whole_day_column, with_keys,
+    year_grid,
 };
 pub(crate) use certificate::{
     caution, certificate_button, certificate_facts, common_name, discovered_certificate,
