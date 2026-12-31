@@ -454,6 +454,7 @@ fn scheduled_delivery_obeys_outgoing_attachment_policy() {
     app.press_key("Meta+n").unwrap();
     app.wait_for(SEND_LATER).unwrap();
     app.press(TEMPLATES).unwrap();
+    app.wait_for("text:Private report").unwrap();
     app.press("text:Private report").unwrap();
     app.press("role:button[Use template…]").unwrap();
     app.wait_for_gone("Message templates", GONE).unwrap();
@@ -789,6 +790,8 @@ fn gated_send(path: &Path) -> (Headless, async_channel::Sender<()>) {
     app.press_key("Meta+n").unwrap();
     app.wait_for(SEND_LATER).unwrap();
     app.press(TEMPLATES).unwrap();
+    // The dialog lists the templates once they are read.
+    app.wait_for("text:Gated template").unwrap();
     app.press("text:Gated template").unwrap();
     app.press("role:button[Use template…]").unwrap();
     app.wait_for_gone("Message templates", GONE).unwrap();
