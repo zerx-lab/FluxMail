@@ -293,6 +293,15 @@ fn removal_consequence(losses: &fluxmail_proto::AccountRemovalImpact) -> String 
 }
 
 async fn ask_and_remove(store: Store, account: &Account) -> Result<(), Message> {
+    // A download would change what the question counts, and the removal would
+    // be refused: none is stored until it is answered.
+    store.hold_downloads(account.id, true).await?;
+    let removed = review_and_remove(store, account).await;
+    let released = store.hold_downloads(account.id, false).await;
+    removed.and(released)
+}
+
+async fn review_and_remove(store: Store, account: &Account) -> Result<(), Message> {
     let losses = store.removal_losses(account).await?;
     let confirmed = ui::confirm_destructive_text(
         nsh_core::t!(

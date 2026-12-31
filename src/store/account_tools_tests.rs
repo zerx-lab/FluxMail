@@ -747,6 +747,7 @@ impl Server {
                 log("remove key".to_owned());
                 self.key.take();
             }
+            Command::HoldDownloads { hold, .. } => log(format!("hold downloads {hold}")),
             _ => {}
         }
         Ok(())
@@ -2264,6 +2265,30 @@ fn pressing_remove_again_before_the_question_shows_asks_once() -> Outcome {
 }
 
 #[test]
+fn downloads_wait_only_while_removal_is_being_asked_about() -> Outcome {
+    const REMOVE: &str = "role:button[/^Remove /]";
+    for (desktop, leave) in [(true, "Cancel"), (false, "Cancel"), (true, "close")] {
+        let mut app = start(Root::of::<FullServer>(), desktop);
+        app.wait_for(REMOVE)?;
+        app.answer_dialogs_myself();
+        app.press(REMOVE)?;
+        app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())?;
+        logged(&mut app, "hold downloads true")?;
+        absent(&mut app, "hold downloads false")?;
+        if leave == "close" {
+            // Hidden to the menu bar with the question still open, then
+            // shown again to read the log.
+            app.press_window_close("main")?;
+            send(&mut app, "show")?;
+        } else {
+            app.answer_dialog(DialogAnswer::Press(leave.to_owned()))?;
+        }
+        logged(&mut app, "hold downloads false")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn removal_stops_if_the_queue_changes_while_the_question_is_open() -> Outcome {
     const REMOVE: &str = "role:button[/^Remove /]";
     for desktop in [true, false] {
@@ -2277,7 +2302,7 @@ fn removal_stops_if_the_queue_changes_while_the_question_is_open() -> Outcome {
         app.send_host_event("queue", JsonValue::from(3))?;
         app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
         app.wait_for("The account’s data changed. Nothing was removed. Review it again before removing the account.")?;
-        send(&mut app, "log")?;
+        logged(&mut app, "hold downloads false")?;
         absent(&mut app, "remove account")?;
         app.press("role:button[Dismiss notification]")?;
         app.press(REMOVE)?;

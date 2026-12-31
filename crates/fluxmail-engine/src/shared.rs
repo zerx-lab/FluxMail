@@ -41,6 +41,9 @@ struct StorageState {
     calendar_undo: Option<Box<CalendarDeletion>>,
     /// Last observed source revision, initialized on first mutable access.
     attachment_revision: Option<u64>,
+    /// The accounts whose removal is being confirmed: nothing more is
+    /// downloaded into them. Not stored, so a restart holds none.
+    held_downloads: HashSet<AccountId>,
 }
 
 impl StorageState {
@@ -431,6 +434,7 @@ impl Shared {
                 write_revision: 0,
                 calendar_undo: None,
                 attachment_revision: None,
+                held_downloads: HashSet::new(),
             }),
             subscribers: Mutex::new(Vec::new()),
             list_scope: Mutex::new(None),
@@ -988,6 +992,21 @@ impl Locked<'_> {
 
     pub(crate) fn calendar_undo(&mut self) -> &mut Option<Box<CalendarDeletion>> {
         &mut self.storage.calendar_undo
+    }
+
+    /// Holds or releases the account's downloads; `false` when they were so
+    /// already.
+    pub(crate) fn hold_downloads(&mut self, account: AccountId, hold: bool) -> bool {
+        if hold {
+            self.storage.held_downloads.insert(account)
+        } else {
+            self.storage.held_downloads.remove(&account)
+        }
+    }
+
+    /// Read it under the lock that stores a download.
+    pub(crate) fn downloads_held(&self, account: AccountId) -> bool {
+        self.storage.held_downloads.contains(&account)
     }
 
     /// Announce the committed write even if pruning fails or the caller

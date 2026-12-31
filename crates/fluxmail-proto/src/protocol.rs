@@ -1107,6 +1107,14 @@ pub enum Command {
         id: AccountId,
         expected: crate::AccountRemovalImpact,
     },
+    /// Keeps what a POP3 account would download out of it while its removal
+    /// is being confirmed, so that what [`Query::AccountRemovalImpact`]
+    /// counted stays true; `hold: false` lets it go on. The engine does not
+    /// store the hold: a restart releases it.
+    HoldDownloads {
+        id: AccountId,
+        hold: bool,
+    },
     /// Changes the account's display name, validated like the one of
     /// [`Command::AddAccount`]; the address stays. Answered with
     /// [`Event::AccountUpdated`].

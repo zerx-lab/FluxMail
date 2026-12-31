@@ -652,6 +652,7 @@ impl Engine {
             Command::RemoveAccountChecked { id, expected } => {
                 self.remove_account(id, Some(&expected))
             }
+            Command::HoldDownloads { id, hold } => self.hold_downloads(id, hold),
             Command::UpdateAccount { id, display_name } => self.update_account(id, &display_name),
             Command::SetAccountSyncInterval { id, interval_secs } => {
                 self.set_account_sync_interval(id, interval_secs)

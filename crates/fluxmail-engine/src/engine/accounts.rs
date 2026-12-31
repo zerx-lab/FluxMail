@@ -358,6 +358,16 @@ impl Engine {
         removal::Assets::read(&*storage, id)?.impact(&*storage)
     }
 
+    pub(super) fn hold_downloads(&self, id: AccountId, hold: bool) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        if storage.hold_downloads(id, hold) && !hold {
+            drop(storage);
+            // Takes up what a round left when it met the hold.
+            self.shared.request_sync(id);
+        }
+        Ok(())
+    }
+
     pub(super) fn remove_account(
         &self,
         id: AccountId,

@@ -47,6 +47,25 @@ impl Store {
             .with(|removals| removals.retain(|known| *known != id));
     }
 
+    /// Holds what the account would download while its removal is asked
+    /// about; `false` lets it go on.
+    pub(crate) async fn hold_downloads(self, id: AccountId, hold: bool) -> Result<(), Message> {
+        self.send(Command::HoldDownloads { id, hold }).await
+    }
+
+    /// Lets every account asked about download again: the question of a
+    /// hidden window may wait for days. An answer given after new mail came
+    /// is refused, and can be asked again.
+    pub(crate) fn release_held_downloads(self) {
+        for id in self.removals.with(|removals| removals.clone()) {
+            self.run_operation(async move {
+                if let Err(message) = self.hold_downloads(id, false).await {
+                    self.report("notifications.remove_account", message);
+                }
+            });
+        }
+    }
+
     /// Get one fresh inventory, including changes not yet applied to UI caches.
     pub(crate) async fn removal_losses(
         self,

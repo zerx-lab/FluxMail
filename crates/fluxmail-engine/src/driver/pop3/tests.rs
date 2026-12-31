@@ -387,6 +387,21 @@ impl Rig {
             .id
     }
 
+    /// How many messages the inbox holds.
+    fn count(&self) -> u32 {
+        let inbox = self.inbox();
+        self.shared
+            .lock()
+            .unwrap()
+            .mailboxes(Some(self.account))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.mailbox.id == inbox)
+            .unwrap()
+            .mailbox
+            .total
+    }
+
     fn sync(&mut self) -> Result<(), Error> {
         self.driver.sync(
             &Ctx {
@@ -494,6 +509,30 @@ fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
     let row = storage.mailbox(inbox).unwrap().unwrap();
     assert_eq!((row.mailbox.total, row.mailbox.unread), (5, 5));
     assert!(!row.mailbox.has_older);
+}
+
+#[test]
+fn held_downloads_keep_new_originals_on_the_server_until_released() {
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 5);
+    rig.fake.deliver("a", "before the question");
+    rig.sync().unwrap();
+    assert!(rig.shared.lock().unwrap().hold_downloads(rig.account, true));
+
+    rig.fake.deliver("b", "while asked");
+    rig.sync().unwrap();
+    // Neither stored here nor deleted there.
+    assert_eq!(rig.count(), 1);
+    assert_eq!(rig.fake.remaining(), ["b"]);
+
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .hold_downloads(rig.account, false)
+    );
+    rig.sync().unwrap();
+    assert_eq!(rig.count(), 2);
+    assert!(rig.fake.remaining().is_empty());
 }
 
 #[test]

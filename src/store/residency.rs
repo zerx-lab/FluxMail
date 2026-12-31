@@ -221,6 +221,7 @@ impl Residency {
             return;
         }
         self.store.cancel_sign_ins();
+        self.store.release_held_downloads();
         if let Some(window) = self.window.with(|window| window.clone()) {
             window.hide();
             #[cfg(target_os = "macos")]
