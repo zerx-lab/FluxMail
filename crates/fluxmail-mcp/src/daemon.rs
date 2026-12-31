@@ -15,7 +15,7 @@ use std::{
 
 use fluxmail_engine::Engine;
 use fluxmail_host::{CloudMailboxes, Keychain};
-use fluxmail_proto::{Failure, FailureKind, OutboxState, Query, Response};
+use fluxmail_proto::{Event, Failure, FailureKind, OutboxState, Query, Response};
 
 use crate::ipc::{
     self, Call, Endpoint, GREETING_TIMEOUT, Greeting, Reply, VERSION, unavailable, write_line,
@@ -227,15 +227,23 @@ impl Service {
                 Ok(()) => Reply::Done,
                 Err(error) => Reply::Failed(error.into()),
             },
-            Call::Events => return self.send_events(reader),
+            Call::Events => return self.send_events(reader, hello.outbox_deltas),
         };
         write_line(reader.get_mut(), &reply)
     }
 
     /// Passes the events on until the caller hangs up.
-    fn send_events(&self, mut reader: BufReader<TcpStream>) -> io::Result<()> {
-        let events = self.engine.subscribe();
+    fn send_events(&self, mut reader: BufReader<TcpStream>, outbox_deltas: bool) -> io::Result<()> {
         let mut stream = reader.get_ref().try_clone()?;
+        // Only readers that need snapshots pay for the read and the copies.
+        let (events, mut legacy) = if outbox_deltas {
+            (self.engine.subscribe(), None)
+        } else {
+            match self.engine.subscribe_with_outbox() {
+                Ok((events, items)) => (events, Some(items.into())),
+                Err(error) => return write_line(&mut stream, &Reply::Failed(error.into())),
+            }
+        };
         write_line(&mut stream, &Reply::Done)?;
         let subscription = events.clone();
         thread::scope(|scope| {
@@ -246,9 +254,20 @@ impl Service {
                 subscription.close();
             });
             let sent = loop {
-                let Ok(event) = events.recv_blocking() else {
+                let Ok(mut event) = events.recv_blocking() else {
                     break Ok(());
                 };
+                if let Some(items) = &mut legacy
+                    && matches!(
+                        event,
+                        Event::OutboxChanged(_)
+                            | Event::OutboxUpserted(_)
+                            | Event::OutboxRemoved { .. }
+                    )
+                {
+                    event.apply_outbox(items);
+                    event = Event::OutboxChanged(items.iter().cloned().collect());
+                }
                 if let Err(error) = write_line(&mut stream, &event) {
                     break Err(error);
                 }

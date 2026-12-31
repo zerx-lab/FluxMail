@@ -277,6 +277,18 @@ impl Engine {
         outbox_items(&*self.shared.lock()?)
     }
 
+    /// Subscribe to all events and take the outbox at the same point. Readers
+    /// that reconstruct snapshots can then apply each change exactly once.
+    pub fn subscribe_with_outbox(
+        &self,
+    ) -> Result<(async_channel::Receiver<Event>, Vec<OutboxItem>), Error> {
+        let storage = self.shared.lock()?;
+        let items = outbox_items(&*storage)?;
+        let events = self.subscribe();
+        drop(storage);
+        Ok((events, items))
+    }
+
     /// Adds an identity. A server that keeps its identities (JMAP) is asked
     /// to make it first, so that an address the person may not send as is
     /// refused here rather than at the first send; the identity is then
