@@ -2403,25 +2403,48 @@ fn stale_follow_up_export_preserves_the_existing_file_until_reviewed_again() {
     })
     .unwrap();
     let path = dir.path().join("tasks.csv");
-    std::fs::write(&path, "Earlier export").unwrap();
     app.on_save_dialog(Some(path.clone())).unwrap();
     let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
     let mut row = waiting_tasks(&db)
         .into_iter()
         .find(|row| row.message.subject == "Hotel receipt")
         .unwrap();
-    row.record.task.as_mut().unwrap().note = "Confirm rates".to_owned();
-    db.set_message_record(row.message.id, &row.record).unwrap();
-    app.press(export).unwrap();
-    app.wait_for("text:/The selected mail changed/").unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Earlier export");
-    app.wait_for("id:organizer-rows >> text:/Confirm rates/")
+    let changed = "The selected mail changed. Review the refreshed list and try again.";
+    let exported = "Follow-ups exported: 1.";
+    // The changes of the start are read once more a moment later. When that
+    // falls between the write and the press, the list is not stale: the
+    // export then holds what it shows, and another note makes it stale.
+    let note = (1..=5)
+        .map(|attempt| format!("Confirm rates {attempt}"))
+        .find(|note| {
+            std::fs::write(&path, "Earlier export").unwrap();
+            row.record.task.as_mut().unwrap().note.clone_from(note);
+            db.set_message_record(row.message.id, &row.record).unwrap();
+            app.press(export).unwrap();
+            app.wait_until("an answer to the export", GONE, |screen| {
+                screen.shows(changed) || screen.shows(exported)
+            })
+            .unwrap();
+            let file = std::fs::read_to_string(&path).unwrap();
+            if app.screen().shows(changed) {
+                assert_eq!(file, "Earlier export");
+                return true;
+            }
+            assert!(file.contains(note.as_str()), "wrote a stale note");
+            app.press(select).unwrap();
+            app.wait_until("follow-up page ready", GONE, |screen| {
+                screen.enabled(export) == Ok(true)
+            })
+            .unwrap();
+            false
+        })
+        .expect("a stale list is never exported");
+    app.wait_for(&format!("id:organizer-rows >> text:/{note}/"))
         .unwrap();
-    app.on_save_dialog(Some(path.clone())).unwrap();
     app.press(export).unwrap();
-    app.wait_for("Follow-ups exported: 1.").unwrap();
+    app.wait_for(exported).unwrap();
     let csv = std::fs::read_to_string(path).unwrap();
-    assert!(csv.contains("Confirm rates") && csv.contains("Hotel receipt"));
+    assert!(csv.contains(&note) && csv.contains("Hotel receipt"));
     assert!(!csv.contains("Check the booking") && !csv.contains("Train receipt"));
 }
 
