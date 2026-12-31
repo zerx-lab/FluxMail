@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Auth, Command, Endpoint, Event, FailureKind, FlagChange, MailboxId, MailboxRole, MessageId,
-    MessageScope, OAuthProvider, PartId, Query, Response, SearchCriteria, Security, ServerSettings,
-    SyncState,
+    Auth, Command, Endpoint, Event, Failure, FailureKind, FlagChange, MailboxId, MailboxRole,
+    MessageId, MessageScope, OAuthProvider, PartId, Query, RemoteSearch, Response, Search,
+    SearchCriteria, SearchScope, Security, ServerSettings, SyncState,
 };
 
 use super::*;
@@ -533,6 +533,70 @@ fn held_downloads_keep_new_originals_on_the_server_until_released() {
     rig.sync().unwrap();
     assert_eq!(rig.count(), 2);
     assert!(rig.fake.remaining().is_empty());
+}
+
+#[test]
+fn a_hold_fails_server_fetches_with_its_own_reason_and_keeps_local_hits() {
+    let fixture = Fixture::new();
+    let account = fixture.account("ada@example.com").id;
+    let fake = Fake::default();
+    fake.deliver("a", "older");
+    fake.deliver("b", "newer");
+    let mut services = fixture.services();
+    services.pop3 = Box::new(fake.clone());
+    let engine = Engine::new(services, manual_sync(1));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::ConfigureAccount {
+            id: account,
+            settings: ServerSettings::Pop3(settings(Pop3Retention::Keep)),
+            secret: Some(PASSWORD.to_owned()),
+        })
+        .unwrap();
+    wait_idle(&events);
+    engine
+        .execute(Command::HoldDownloads {
+            id: account,
+            hold: true,
+        })
+        .unwrap();
+
+    let Response::Mailboxes(boxes) = engine.query(Query::Mailboxes).unwrap() else {
+        panic!("not mailboxes");
+    };
+    let inbox = boxes
+        .iter()
+        .find(|mailbox| mailbox.role == MailboxRole::Inbox)
+        .unwrap()
+        .id;
+    let older = engine
+        .execute(Command::FetchOlder {
+            mailbox: inbox,
+            count: 1,
+        })
+        .unwrap_err();
+    assert_eq!(Failure::from(older).kind, FailureKind::DownloadsHeld);
+
+    // A server search keeps what is here and says why it got no further.
+    let search = Query::Search(Search {
+        scope: SearchScope::Account(account),
+        criteria: SearchCriteria {
+            from: Some("sender@example.test".to_owned()),
+            ..SearchCriteria::default()
+        },
+        remote: true,
+        limit: 10,
+        cursor: None,
+    });
+    let Response::Search(found) = engine.query(search).unwrap() else {
+        panic!("not a search");
+    };
+    assert_eq!(found.messages.len(), 1);
+    assert!(
+        matches!(&found.remote, RemoteSearch::Failed(failure) if failure.kind == FailureKind::DownloadsHeld),
+        "{:?}",
+        found.remote
+    );
 }
 
 #[test]

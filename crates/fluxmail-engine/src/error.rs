@@ -184,6 +184,8 @@ pub enum Error {
     Discovery(#[from] DiscoveryError),
     #[error("account {0} is not syncing, so its messages cannot be fetched now")]
     SyncUnavailable(AccountId),
+    #[error("downloads are paused while the removal of the account is confirmed")]
+    DownloadsHeld,
     #[error("the account's sync worker did not answer in time")]
     FetchTimedOut,
     #[error("the account stopped syncing")]
@@ -478,6 +480,7 @@ impl From<Error> for Failure {
                 FailureKind::Unsupported
             }
             Error::BackupPassphrase => FailureKind::WrongPassphrase,
+            Error::DownloadsHeld => FailureKind::DownloadsHeld,
         };
         let failure = Failure::new(kind, error.to_string());
         match &error {

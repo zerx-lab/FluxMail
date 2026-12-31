@@ -590,7 +590,7 @@ impl Transaction<'_> {
         // A removal being confirmed has counted the originals kept here: one
         // more would have it refused. The round ends as new settings end it.
         if storage.downloads_held(ctx.account) {
-            return Err(Error::SyncStopped);
+            return Err(Error::DownloadsHeld);
         }
         check_maildrop(&storage, ctx.account, &self.prefix)?;
         let mut inserted = storage.insert_messages(

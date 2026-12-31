@@ -358,9 +358,12 @@ impl Engine {
     }
 
     pub(super) fn hold_downloads(&self, id: AccountId, hold: bool) -> Result<(), Error> {
-        let mut storage = self.shared.lock()?;
-        if storage.hold_downloads(id, hold) && !hold {
-            drop(storage);
+        let changed = self.shared.lock()?.hold_downloads(id, hold);
+        if hold {
+            // What the rules are changing on one message is part of what
+            // gets counted next.
+            drop(self.shared.rules_pass());
+        } else if changed {
             // Takes up what a round left when it met the hold.
             self.shared.request_sync(id);
         }

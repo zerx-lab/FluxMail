@@ -3442,6 +3442,7 @@
   "errors.address.empty_local_part": "请填写 @ 之前的部分。",
   "errors.address.invalid_domain": "@ 之后的部分不是有效的域名。",
   "errors.failure.conflict": "该地址已添加。",
+  "errors.failure.downloads_held": "正在确认是否删除该账户，下载已暂停。关闭确认框后请重试。",
   "errors.failure.not_found": "该账户已不存在。",
   "errors.failure.unauthenticated": "需要重新输入该账户的密码。",
   "errors.failure.wrong_passphrase": "备份口令不正确，尚未还原任何内容。请重新输入。",

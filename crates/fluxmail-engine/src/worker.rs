@@ -489,8 +489,8 @@ impl Worker<'_> {
         if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
         }
-        let arrivals = self.signals.take_arrivals();
-        let unruled = self.run_local_rules(arrivals.clone());
+        let mut arrivals = self.signals.take_arrivals();
+        let unruled = self.run_local_rules(&mut arrivals);
         self.collect_contacts(&arrivals);
         if outcome.is_ok() {
             self.restore_parked();
@@ -640,8 +640,9 @@ impl Worker<'_> {
     /// Applies the account's own rules and automatic reply (see
     /// [`rules::local`]) to the mail the round found, over the round's
     /// connection when a message has to be read from the server. Returns
-    /// what kept the rules from doing all they ask.
-    fn run_local_rules(&mut self, arrivals: Vec<MessageId>) -> Option<Error> {
+    /// what kept the rules from doing all they ask. Mail a held account
+    /// keeps for later leaves `arrivals` and stays queued.
+    fn run_local_rules(&mut self, arrivals: &mut Vec<MessageId>) -> Option<Error> {
         if arrivals.is_empty() {
             return None;
         }

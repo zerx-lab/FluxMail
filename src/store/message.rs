@@ -209,6 +209,7 @@ pub(crate) fn failure(failure: &Failure) -> Message {
         FailureKind::CodeExpired => Message::Label("accounts.device.expired"),
         FailureKind::WrongAddress => Message::Label("accounts.auth.wrong_address"),
         FailureKind::MailboxUnavailable => Message::Label("accounts.mailboxes.unavailable"),
+        FailureKind::DownloadsHeld => Message::Label("errors.failure.downloads_held"),
         FailureKind::MailboxInUse { waiting } => Message::MailboxInUse(waiting),
     }
 }
@@ -336,6 +337,7 @@ mod tests {
             Message::Label("accounts.device.expired"),
             Message::Label("accounts.auth.wrong_address"),
             Message::Label("accounts.mailboxes.unavailable"),
+            Message::Label("errors.failure.downloads_held"),
             Message::Certificate(Box::default()),
             Message::Server("text from the server".into()),
             Message::Label("accounts.server.changed"),

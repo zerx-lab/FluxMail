@@ -1,7 +1,7 @@
 use fluxmail_proto::{
-    Command, EmailAddress, Endpoint, IdentityFields, IdentityId, MailboxId, MailboxRole, MatchKind,
-    MessageFlags, MessageSummary, OutboxItem, OutboxState, Query, Response, Rule, RuleAction,
-    RuleCondition, Security, ServerSettings, TextMatch, Vacation,
+    Command, EmailAddress, Endpoint, Event, IdentityFields, IdentityId, MailboxId, MailboxRole,
+    MatchKind, MessageFlags, MessageSummary, OutboxItem, OutboxState, Query, Response, Rule,
+    RuleAction, RuleCondition, Security, ServerSettings, SyncState, TextMatch, Vacation,
 };
 
 use crate::engine::rig::{self, Rig, Sent};
@@ -92,7 +92,7 @@ impl Mail {
             &self.rig.engine.shared,
             &Signals::default(),
             self.rig.account,
-            vec![id],
+            &mut vec![id],
             &mut |_, _| {
                 Err(RemoteError::new(RemoteErrorKind::Unreachable, "the line is down").into())
             },
@@ -221,6 +221,87 @@ fn away() -> Vacation {
 
 const NOW: i64 = 1_764_547_200;
 const DAY: i64 = 86_400;
+
+#[test]
+fn a_hold_keeps_the_rules_off_what_arrives_until_released() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    mail.set_rules(vec![when("invoice", vec![RuleAction::MoveTo(archive)])]);
+    let hold = |hold| {
+        mail.rig
+            .engine
+            .execute(Command::HoldDownloads {
+                id: mail.rig.account,
+                hold,
+            })
+            .unwrap();
+    };
+    hold(true);
+    mail.deliver(&message("invoice", "bill@example.org", ""));
+    mail.sync();
+    assert_eq!(mail.subjects("INBOX"), ["invoice"]);
+
+    // The release asks for the round that takes the mail up again.
+    mail.rig.drain();
+    hold(false);
+    let state = |wanted: SyncState| {
+        mail.rig
+            .until(|event| matches!(event, Event::SyncStateChanged(sync) if sync.state == wanted));
+    };
+    state(SyncState::Syncing);
+    state(SyncState::Idle);
+    assert_eq!(mail.subjects("Archive"), ["invoice"]);
+}
+
+#[test]
+fn a_hold_set_during_a_pass_leaves_the_rest_of_it_queued() {
+    let mail = Mail::start();
+    let archive = mail.mailbox("Archive");
+    let raws = ["first", "second"].map(|subject| message(subject, "bill@example.org", ""));
+    for raw in &raws {
+        mail.deliver_without_text(raw);
+    }
+    mail.sync();
+    let mut every = when("", Vec::new());
+    // A body condition has the pass ask for each message's text.
+    every.conditions = vec![RuleCondition::Body(TextMatch {
+        how: MatchKind::Contains,
+        value: "Body".to_owned(),
+        negated: false,
+    })];
+    every.actions = vec![RuleAction::MoveTo(archive)];
+    mail.set_rules(vec![every]);
+    let [first, second] = ["first", "second"].map(|subject| mail.message("INBOX", subject).id);
+    let mut arrivals = vec![first, second];
+    let signals = Signals::default();
+    let mut read = raws.iter();
+    let shared = &mail.rig.engine.shared;
+    super::run(
+        shared,
+        &signals,
+        mail.rig.account,
+        &mut arrivals,
+        &mut |id, _| {
+            // The question is asked while the second message is read.
+            if id == second {
+                mail.rig
+                    .engine
+                    .execute(Command::HoldDownloads {
+                        id: mail.rig.account,
+                        hold: true,
+                    })
+                    .unwrap();
+            }
+            Ok(read.next().unwrap().clone().into_bytes())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(mail.subjects("Archive"), ["first"]);
+    assert_eq!(mail.subjects("INBOX"), ["second"]);
+    assert_eq!(arrivals, [first]);
+    assert_eq!(signals.take_arrivals(), [second]);
+}
 
 #[test]
 fn rules_flag_file_and_stop_what_arrives() {

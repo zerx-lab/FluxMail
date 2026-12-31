@@ -667,6 +667,7 @@ impl Engine {
                 Err(
                     error @ (Error::Remote(_)
                     | Error::SyncUnavailable(_)
+                    | Error::DownloadsHeld
                     | Error::FetchTimedOut
                     | Error::Auth(_)
                     | Error::PasswordMissing(_)

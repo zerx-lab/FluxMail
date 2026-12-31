@@ -1,9 +1,9 @@
 //! The state the engine's callers and its sync workers share: storage,
 //! subscribers, the host's services and the worker registry.
 //!
-//! Locks are taken in one order: the configuration lock, then storage, then
-//! workers, then states, then subscribers. Storage is never held across a
-//! network, secret-store or discovery call.
+//! Locks are taken in one order: the configuration lock, then the rule pass,
+//! then storage, then workers, then states, then subscribers. Storage is never
+//! held across a network, secret-store or discovery call.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -42,7 +42,8 @@ struct StorageState {
     /// Last observed source revision, initialized on first mutable access.
     attachment_revision: Option<u64>,
     /// The accounts whose removal is being confirmed: nothing more is
-    /// downloaded into them. Not stored, so a restart holds none.
+    /// downloaded into them and the local rules leave their mail alone. Not
+    /// stored, so a restart holds none.
     held_downloads: HashSet<AccountId>,
 }
 
@@ -114,6 +115,8 @@ pub(crate) struct Shared {
     /// settings), which spans network and secret-store calls the storage
     /// lock must not.
     configure: Mutex<()>,
+    /// See [`Shared::rules_pass`].
+    rules_pass: Mutex<()>,
     /// The channel to the thread that ends snoozes when they come due; a
     /// leaf lock, held only to send.
     snooze_timer: Mutex<Option<mpsc::Sender<Tick>>>,
@@ -473,6 +476,7 @@ impl Shared {
             closed: AtomicBool::new(false),
             submissions: Default::default(),
             configure: Mutex::new(()),
+            rules_pass: Mutex::new(()),
             snooze_timer: Mutex::new(None),
             retention_ran: AtomicI64::new(i64::MIN),
             calendar_reminders: Mutex::new(HashSet::new()),
@@ -681,6 +685,15 @@ impl Shared {
 
     /// Serializes account configurations: hold the guard for the whole
     /// configuration, before taking the storage.
+    /// Held while the local rules deal with one message, so that whoever
+    /// holds an account's mail still can wait for what that message changes.
+    /// Take it before the storage.
+    pub(crate) fn rules_pass(&self) -> MutexGuard<'_, ()> {
+        self.rules_pass
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn serialize_configure(&self) -> MutexGuard<'_, ()> {
         self.configure
             .lock()

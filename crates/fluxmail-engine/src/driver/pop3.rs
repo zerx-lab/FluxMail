@@ -116,8 +116,9 @@ impl Driver for PopDriver {
                 self.refusal = refusal;
                 Ok(())
             }
-            // New settings end the round just as `between` does.
-            Err(Error::SyncStopped) => Ok(()),
+            // New settings end the round just as `between` does, and so does
+            // a hold on the account's downloads.
+            Err(Error::SyncStopped | Error::DownloadsHeld) => Ok(()),
             Err(error) => Err(error),
         }
     }

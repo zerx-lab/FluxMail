@@ -116,6 +116,9 @@ pub enum FailureKind {
     MailboxInUse {
         waiting: u32,
     },
+    /// Nothing is downloaded into the account while its removal is being
+    /// confirmed (`Command::HoldDownloads`); try again afterwards.
+    DownloadsHeld,
 }
 
 impl fmt::Display for FailureKind {
@@ -141,6 +144,7 @@ impl fmt::Display for FailureKind {
             Self::WrongAddress => "wrong address",
             Self::MailboxUnavailable => "mailbox unavailable",
             Self::MailboxInUse { .. } => "mailbox in use",
+            Self::DownloadsHeld => "downloads are paused",
         })
     }
 }

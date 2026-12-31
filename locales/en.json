@@ -3297,6 +3297,7 @@
   "errors.address.empty_local_part": "Add the part before the @.",
   "errors.address.invalid_domain": "The part after the @ is not a valid domain.",
   "errors.failure.conflict": "That address is already added.",
+  "errors.failure.downloads_held": "Downloads are paused while you decide about removing this account. Try again afterwards.",
   "errors.failure.not_found": "That account no longer exists.",
   "errors.failure.unauthenticated": "The account needs its password again.",
   "errors.failure.wrong_passphrase": "The backup passphrase is wrong. Nothing was restored. Enter it again.",
