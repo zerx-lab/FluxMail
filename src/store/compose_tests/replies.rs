@@ -25,6 +25,7 @@ pub(super) struct History {
     arrival: Cell<bool>,
     next: Cell<Check>,
     checks: Cell<Option<u32>>,
+    replacement_parent: Cell<Option<&'static str>>,
 }
 
 impl Scripted {
@@ -46,7 +47,13 @@ impl Scripted {
         let answer = Response::ReplyActivity(ReplyActivity {
             sent_elsewhere: script.delivered.get().into_iter().collect(),
             source,
-            parent: script.checks.get().map(|_| "ticket@example.org".into()),
+            parent: script.checks.get().map(|_| {
+                script
+                    .replacement_parent
+                    .get()
+                    .unwrap_or("ticket@example.org")
+                    .to_owned()
+            }),
             account: ACCOUNT,
             sent: script
                 .arrival
