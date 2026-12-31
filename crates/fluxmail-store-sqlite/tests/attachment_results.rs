@@ -105,7 +105,7 @@ fn ids(page: &AttachmentResults) -> Vec<MessageId> {
 fn message_files_select_the_exact_source_even_with_same_named_newer_files() {
     let mut db = SqliteStorage::open_in_memory().unwrap();
     let (account, inbox, _) = folders(&mut db, "one@example.com");
-    let (_, other, _) = folders(&mut db, "two@example.com");
+    let (other_account, other, _) = folders(&mut db, "two@example.com");
     let files = [file("1", "bill.pdf", 5), file("2", "bill.pdf", 42)];
     let wanted = index(&mut db, inbox, 1, 10, &files, false);
     index(&mut db, inbox, 2, 11, &files, false);
@@ -132,6 +132,69 @@ fn message_files_select_the_exact_source_even_with_same_named_newer_files() {
         db.attachment_generation(wanted).unwrap()
     );
     assert!(db.message_files(empty).unwrap().is_none());
+
+    let item = source(&db, wanted, "1");
+    assert!(db.retain_attachment(&item, Some(b"data")).unwrap());
+    db.record_attachment_use(wanted, &item.part, item.generation)
+        .unwrap();
+    for filter in [
+        AttachmentFilter::default(),
+        AttachmentFilter {
+            account: Some(account),
+            sort: AttachmentOrder::Oldest,
+            ..Default::default()
+        },
+        AttachmentFilter {
+            query: "bill".into(),
+            min_size: Some(10),
+            sort: AttachmentOrder::Largest,
+            ..Default::default()
+        },
+        AttachmentFilter {
+            local_only: true,
+            sort: AttachmentOrder::Smallest,
+            ..Default::default()
+        },
+        AttachmentFilter {
+            recent: true,
+            ..Default::default()
+        },
+        AttachmentFilter {
+            account: Some(other_account),
+            ..Default::default()
+        },
+        AttachmentFilter {
+            sent: Some(true),
+            ..Default::default()
+        },
+        AttachmentFilter {
+            dates: Some((11, 12)),
+            ..Default::default()
+        },
+    ] {
+        let listed = db.attachment_results(&filter, 0, 10).unwrap();
+        let direct = db
+            .attachment_results(
+                &AttachmentFilter {
+                    message: Some(wanted),
+                    ..filter
+                },
+                0,
+                10,
+            )
+            .unwrap();
+        let expected = listed
+            .groups
+            .into_iter()
+            .find(|hit| hit.group.message.id == wanted);
+        assert_eq!(direct.revision, listed.revision);
+        assert_eq!(direct.next, None);
+        assert_eq!(
+            usize::try_from(direct.total).unwrap(),
+            expected.as_ref().map_or(0, |hit| hit.matched.len())
+        );
+        assert_eq!(direct.groups, expected.into_iter().collect::<Vec<_>>());
+    }
 }
 
 #[test]

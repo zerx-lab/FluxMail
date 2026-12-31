@@ -86,42 +86,58 @@ impl Search {
         }
         let mut remaining = LocalAttachmentPreview::BATCH_BYTES;
         let mut rows = Vec::with_capacity(files.len());
-        for (id, generation, file) in files {
+        for siblings in files.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
             if !self.owner.is_live() || untracked(|| self.changed()) {
                 return Err(Message::Label(CHANGED));
             }
-            let source = AttachmentRef {
-                message: id,
-                generation,
-                part: file.part.clone(),
-            };
-            let name = sanitize_filename(
-                file.name.as_deref(),
-                &nsh_core::t!("mail.reader.attachment_unnamed"),
-            )
-            .name;
-            let message = messages.get(&id).ok_or(Message::Label(CHANGED))?;
+            let (id, generation, _) = siblings.first().ok_or(Message::Label(CHANGED))?;
+            let message = messages.get(id).ok_or(Message::Label(CHANGED))?;
             let address = center.store.folder_account_address(message.account);
             let date = crate::pages::records::date_text(message.date);
             let context = format!(
                 "{date} · {address} · {}",
                 clean_invisible_text(&message.subject)
             );
-            let result = if ArchivedId::of(id).is_some() {
-                TextMatch::NotLocal
-            } else {
-                center
-                    .actions
-                    .find_local_text(source.clone(), file, &term, &mut remaining)
-                    .await?
-            };
-            rows.push(Row {
-                source,
-                name,
-                context,
-                result,
-            });
-            self.done.try_set(rows.len());
+            let inputs = center
+                .actions
+                .local_text_sources(
+                    *id,
+                    *generation,
+                    siblings.iter().map(|(_, _, file)| file),
+                    &mut remaining,
+                )
+                .await?;
+            for ((_, _, file), input) in siblings.iter().zip(inputs) {
+                if !self.owner.is_live() || untracked(|| self.changed()) {
+                    return Err(Message::Label(CHANGED));
+                }
+                let source = AttachmentRef {
+                    message: *id,
+                    generation: *generation,
+                    part: file.part.clone(),
+                };
+                let name = sanitize_filename(
+                    file.name.as_deref(),
+                    &nsh_core::t!("mail.reader.attachment_unnamed"),
+                )
+                .name;
+                let result = match input {
+                    Err(skipped) => skipped,
+                    Ok(bytes) => {
+                        center
+                            .actions
+                            .find_local_text(source.clone(), file.clone(), &term, bytes)
+                            .await?
+                    }
+                };
+                rows.push(Row {
+                    source,
+                    name,
+                    context: context.clone(),
+                    result,
+                });
+                self.done.try_set(rows.len());
+            }
         }
         let files = rows
             .iter()

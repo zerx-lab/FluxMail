@@ -889,7 +889,15 @@ fn calendar_in(part: &MessagePart<'_>, declared: Declared<'_>) -> Option<Invitat
 /// raw body. `None` when the message has no such section, or `part` is no
 /// section number (`HEADER`, `TEXT` and `MIME` are not served).
 pub fn part(raw: &[u8], part: &PartId) -> Option<Vec<u8>> {
-    let message = PARSER.parse(raw)?;
+    part_reader(raw)(part)
+}
+
+pub(crate) fn part_reader(raw: &[u8]) -> impl Fn(&PartId) -> Option<Vec<u8>> + '_ {
+    let message = PARSER.parse(raw);
+    move |part| decoded_part(message.as_ref()?, part)
+}
+
+fn decoded_part(message: &Message<'_>, part: &PartId) -> Option<Vec<u8>> {
     let mut level = entities(message.root());
     let mut found: Option<MessagePart<'_>> = None;
     let mut steps = part.0.split('.');
@@ -913,7 +921,7 @@ pub fn part(raw: &[u8], part: &PartId) -> Option<Vec<u8>> {
             // Below a text part: the files pasted into it as encoded
             // blocks, numbered from 1.
             if matches!(container.kind(), PartKind::Text) {
-                return pasted_file(&message, &container, index);
+                return pasted_file(message, &container, index);
             }
             return None;
         };

@@ -362,7 +362,6 @@ impl StorageData {
         filter: &AttachmentFilter,
         offset: u32,
         limit: u32,
-        only: Option<fluxmail_proto::MessageId>,
     ) -> AttachmentResults {
         let mut results = AttachmentResults {
             revision: self.catalog.revision
@@ -391,7 +390,7 @@ impl StorageData {
             let Some(index) = &message.indexed else {
                 continue;
             };
-            if only.is_some_and(|id| id != message.summary.id)
+            if filter.message.is_some_and(|id| id != message.summary.id)
                 || message.waiting
                 || !self.candidate(message, filter.account)
             {
@@ -517,7 +516,11 @@ impl StorageData {
         }
         // Archived files follow whatever the filter and the order: those are
         // the database's to tell.
-        if only.is_none() && !filter.local_only && !filter.recent && results.next.is_none() {
+        if filter.message.is_none()
+            && !filter.local_only
+            && !filter.recent
+            && results.next.is_none()
+        {
             for stored in &self.mailboxes {
                 let mailbox = &stored.mailbox;
                 let held = self.archive.get(&mailbox.id).map(|(_, held)| held);

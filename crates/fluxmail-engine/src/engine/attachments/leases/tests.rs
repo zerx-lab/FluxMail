@@ -446,6 +446,180 @@ fn local_attachment_preview_uses_only_this_generation_and_charges_the_actual_sou
 }
 
 #[test]
+fn local_search_and_comparison_share_the_mime_source_across_siblings() {
+    use fluxmail_proto::LocalAttachmentPreview;
+    let (rig, old) = reader(0);
+    let message = old.message;
+    let mut raw = String::from(
+        "Subject: Quarterly\r\nContent-Type: multipart/mixed; boundary=p\r\n\r\n\
+         --p\r\nContent-Type: text/plain\r\n\r\nFiles\r\n",
+    );
+    let content = ("a".repeat(510) + "\r\n").repeat(2048);
+    for i in 1..=12 {
+        raw.push_str(&format!(
+            "--p\r\nContent-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=f{i}.txt\r\n\r\n"
+        ));
+        raw.push_str(&content);
+        raw.push_str("\r\n");
+    }
+    raw.push_str("--p--\r\n");
+    let length = u64::try_from(raw.len()).unwrap();
+    rig.engine
+        .shared
+        .lock()
+        .unwrap()
+        .set_message_body(message, raw.into_bytes(), String::new())
+        .unwrap();
+    rig.engine
+        .query(Query::RefreshAttachmentIndex {
+            account: Some(rig.account),
+            before: None,
+            limit: 5,
+            cached_only: vec![rig.account],
+            download: false,
+        })
+        .unwrap();
+    let group = rig.fx.storage.message_files(message).unwrap().unwrap();
+    let files: Vec<_> = group
+        .group
+        .attachments
+        .into_iter()
+        .map(|file| AttachmentRef {
+            message,
+            generation: group.generation,
+            part: file.part,
+        })
+        .collect();
+    assert_eq!(files.len(), 12);
+    let preview = |remaining| {
+        let Response::LocalAttachmentPreviews(reads) = rig
+            .engine
+            .query(Query::LocalAttachmentPreviews {
+                message,
+                generation: group.generation,
+                parts: files.iter().map(|file| file.part.clone()).collect(),
+                remaining,
+            })
+            .unwrap()
+        else {
+            panic!("local previews expected")
+        };
+        reads
+    };
+    assert_eq!(
+        preview(length - 1),
+        vec![LocalAttachmentPreview::default(); files.len()]
+    );
+    let reads = preview(length);
+    assert_eq!(reads.len(), files.len());
+    assert_eq!(reads.iter().map(|read| read.inspected).sum::<u64>(), length);
+    for (file, read) in files.iter().zip(&reads) {
+        assert!(
+            read.data
+                .as_deref()
+                .is_some_and(|bytes| bytes == content.as_bytes())
+        );
+        assert!(!rig.fx.storage.part_cached(message, &file.part).unwrap());
+    }
+    let Response::CompareAttachments(report) = rig
+        .engine
+        .query(Query::CompareAttachments {
+            files: files.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("comparison expected")
+    };
+    assert_eq!(report.identical, vec![files]);
+    assert!(report.unverified.is_empty());
+    assert!(recent(&rig).groups.is_empty());
+}
+
+#[test]
+fn local_previews_keep_requested_order_and_skip_over_budget_cached_parts() {
+    use fluxmail_proto::LocalAttachmentPreview;
+    let (rig, old) = reader(1024);
+    let message = old.message;
+    let raw = b"Subject: Files\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
+        --x\r\nContent-Type: text/plain\r\n\r\nPrivate text\r\n\
+        --x\r\nContent-Disposition: attachment; filename=one.txt\r\n\r\none\r\n\
+        --x\r\nContent-Disposition: attachment; filename=two.txt\r\n\r\ntwo\r\n\
+        --x\r\nContent-Disposition: attachment; filename=three.txt\r\n\r\nthree\r\n--x--\r\n";
+    rig.engine
+        .shared
+        .lock()
+        .unwrap()
+        .set_message_body(message, raw.to_vec(), String::new())
+        .unwrap();
+    let Response::LocalMessageFiles(Some(group)) = rig
+        .engine
+        .query(Query::LocalMessageFiles {
+            account: rig.account,
+            message,
+        })
+        .unwrap()
+    else {
+        panic!("missing files")
+    };
+    let cached = PartId("3".into());
+    rig.engine
+        .shared
+        .lock()
+        .unwrap()
+        .set_message_part(message, &cached, b"two".to_vec())
+        .unwrap();
+    let parts = vec![
+        PartId("1".into()),
+        PartId("4".into()),
+        cached.clone(),
+        PartId("secure:2".into()),
+        PartId("2".into()),
+    ];
+    let query = |generation, parts, remaining| {
+        rig.engine.query(Query::LocalAttachmentPreviews {
+            message,
+            generation,
+            parts,
+            remaining,
+        })
+    };
+    let length = u64::try_from(raw.len()).unwrap();
+    let empty = LocalAttachmentPreview::default();
+    let data = |text: &str, inspected| LocalAttachmentPreview {
+        data: Some(Bytes(text.as_bytes().to_vec())),
+        inspected,
+    };
+    for (extra, cached_read) in [(0, empty.clone()), (3, data("two", 3))] {
+        assert_eq!(
+            query(group.generation, parts.clone(), length + extra).unwrap(),
+            Response::LocalAttachmentPreviews(vec![
+                empty.clone(),
+                data("three", length),
+                cached_read,
+                empty.clone(),
+                data("one", 0),
+            ])
+        );
+    }
+    assert_eq!(
+        query(old.generation, parts.clone(), u64::MAX).unwrap(),
+        Response::LocalAttachmentPreviews(vec![empty; parts.len()])
+    );
+    assert!(matches!(
+        query(group.generation, vec![cached.clone(), cached], u64::MAX),
+        Err(Error::InvalidSearch(_))
+    ));
+    let too_many = (0..=LocalAttachmentPreview::MAX_FILES)
+        .map(|n| PartId(n.to_string()))
+        .collect();
+    assert!(matches!(
+        query(group.generation, too_many, u64::MAX),
+        Err(Error::InvalidSearch(_))
+    ));
+}
+
+#[test]
 fn comparing_files_skips_unknown_sources_and_does_not_record_use() {
     let (rig, source) = reader(1024);
     let mut wrong = source.clone();
