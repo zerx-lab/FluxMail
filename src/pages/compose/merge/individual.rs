@@ -40,7 +40,15 @@ pub(super) struct PrivateCopies {
     by_size: HashMap<usize, HashMap<[u8; 32], usize>>,
     // The picker must explicitly return an unreadable selection again.
     // Never reopen a remembered path, including after switching templates.
-    unchecked: HashMap<PathBuf, usize>,
+    unchecked: HashMap<PathBuf, Unchecked>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unchecked {
+    line: usize,
+    // On a phone we only know the name of each temporary copy. One
+    // successful retry cannot account for a group of same-named files.
+    copies: usize,
 }
 
 impl PrivateCopies {
@@ -67,7 +75,7 @@ impl PrivateCopies {
         if shared.is_empty() {
             return None;
         }
-        self.unchecked.values().copied().min()
+        self.unchecked.values().map(|pending| pending.line).min()
     }
 }
 
@@ -154,18 +162,27 @@ fn attach<'a>(
     // partial retries, even for a held row or a template with no shared files.
     // On mobile a new selection has a new temporary parent directory.
     let mut failed = HashMap::new();
-    let mut inspect = |line: usize, path: &Path| {
+    let mut inspect = |line: usize, path: &Path, copies: usize| {
         let key = if mobile {
             path.file_name().map(Path::new).unwrap_or(path)
         } else {
             path
         };
+        let required = private.unchecked.get(key).map_or(1, |old| old.copies);
         let Some(data) = snapshot(path, remaining) else {
-            failed.insert(key.to_path_buf(), line);
+            failed.insert(
+                key.to_path_buf(),
+                Unchecked {
+                    line,
+                    copies: copies.max(required),
+                },
+            );
             return None;
         };
         remaining -= data.len();
-        private.unchecked.remove(key);
+        if copies >= required {
+            private.unchecked.remove(key);
+        }
         private.remember(line, &data);
         Some(data)
     };
@@ -198,7 +215,7 @@ fn attach<'a>(
             continue;
         };
         choices.remove(&key);
-        let Some(data) = inspect(line, file) else {
+        let Some(data) = inspect(line, file, 1) else {
             review.unreadable.push(line);
             continue;
         };
@@ -219,8 +236,9 @@ fn attach<'a>(
         let Some(claim) = review.claims.get(&name) else {
             continue;
         };
+        let copies = if mobile { paths.len() } else { 1 };
         for path in paths {
-            drop(inspect(claim.first, path));
+            drop(inspect(claim.first, path, copies));
         }
     }
     private.unchecked.extend(failed);
@@ -479,6 +497,57 @@ mod tests {
         assert_eq!(
             private.shared_conflict(&[common("copy.pdf", "Carol")]),
             Some(4)
+        );
+    }
+
+    #[test]
+    fn mobile_retry_cannot_clear_an_unreadable_twin_with_one_copy() {
+        let table =
+            csv::parse("Email,Attachment filename\na@example.org,a.pdf\nb@example.org,b.pdf")
+                .unwrap();
+        let plan = Plan::new(&table, &Mapping::guess(&table, BTreeSet::new()));
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let retry = tempfile::tempdir().unwrap();
+        let a = first.path().join("a.pdf");
+        let b = first.path().join("b.pdf");
+        let hidden = second.path().join("b.pdf");
+        let again = retry.path().join("b.pdf");
+        std::fs::write(&a, "Alice").unwrap();
+        std::fs::write(&b, "Ben").unwrap();
+        std::fs::write(&hidden, b"").unwrap();
+        std::fs::write(&again, "Ben").unwrap();
+        let public = [common("policy.pdf", "Private")];
+        let mut private = PrivateCopies::default();
+        let mut verify =
+            |paths: Vec<&Path>| attach(plan.clone(), paths, &public, true, &mut private);
+        assert_eq!(
+            verify(vec![&a, &b, &hidden]),
+            Err(PairingError::Unchecked(3))
+        );
+        // A second picker can hand us another copy of the *readable*
+        // twin. That says nothing about the remaining file.
+        assert_eq!(verify(vec![&a, &again]), Err(PairingError::Unchecked(3)));
+        std::fs::write(&again, b"").unwrap();
+        assert_eq!(verify(vec![&a, &again]), Err(PairingError::Unchecked(3)));
+        std::fs::write(&again, "Ben").unwrap();
+        assert_eq!(verify(vec![&a, &again]), Err(PairingError::Unchecked(3)));
+        std::fs::write(&hidden, "Private").unwrap();
+        assert_eq!(
+            verify(vec![&a, &again, &hidden]),
+            Err(PairingError::Shared(3))
+        );
+        let safe = [common("policy.pdf", "Public")];
+        assert_eq!(private.unchecked(&safe), None);
+        assert!(
+            attach(
+                plan,
+                [a.as_path(), again.as_path()],
+                &safe,
+                true,
+                &mut private
+            )
+            .is_ok()
         );
     }
 
