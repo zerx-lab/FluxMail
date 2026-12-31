@@ -1145,15 +1145,7 @@ impl Engine {
                 give_up_filing(storage, &entry)?;
                 reopen_receipt(storage, &entry)?;
                 invitation::organizer::revision::abandon(storage, &entry)?;
-                // Giving up the Sent copy cannot undo server acceptance.
-                // A lost submission answer alone remains inconclusive.
-                let status = if entry.delivered || entry.item.accepted {
-                    fluxmail_proto::MergeStatus::Sent
-                } else {
-                    fluxmail_proto::MergeStatus::Unknown
-                };
-                storage.finish_outbox(id, status)?;
-                announce_outbox(storage)
+                remove_entry(storage, &entry, Removal::Discard)
             }
         }
     }
@@ -1695,28 +1687,58 @@ fn reopen_receipt(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), E
 /// Removes an entry whose last attempt reached nobody. It is announced as
 /// taken back unless an earlier one may have reached someone.
 fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
-    let id = entry.item.id;
     give_up_filing(storage, entry)?;
     reopen_receipt(storage, entry)?;
     invitation::organizer::revision::abandon(storage, entry)?;
-    // A failed read after deletion would lose the writer's only copy and
-    // leave a caller thinking the cancellation failed. The lock keeps the
-    // rest of the snapshot current through deletion and publication.
-    let mut items = outbox_items(&**storage)?;
-    items.retain(|item| item.id != id);
-    let status = if entry.uncertain {
-        fluxmail_proto::MergeStatus::Unknown
+    remove_entry(storage, entry, Removal::Cancel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Sent,
+    Discard,
+    Cancel,
+}
+
+fn remove_entry(
+    storage: &mut Locked<'_>,
+    entry: &OutboxEntry,
+    reason: Removal,
+) -> Result<(), Error> {
+    let id = entry.item.id;
+    // While a draft can still be taken back, do the fallible read before
+    // deleting the writer's only copy.
+    let snapshot = if reason == Removal::Cancel {
+        let mut items = outbox_items(&**storage)?;
+        items.retain(|item| item.id != id);
+        Some(items)
     } else {
-        fluxmail_proto::MergeStatus::Canceled
+        None
     };
-    if storage.finish_outbox(id, status)? {
-        storage.publish(Event::OutboxChanged(items));
-        if !entry.uncertain {
-            storage.publish(Event::OutgoingCanceled {
-                id,
-                account: entry.item.account,
-            });
+    let undone = reason == Removal::Cancel && !entry.uncertain;
+    let status = match reason {
+        Removal::Sent => fluxmail_proto::MergeStatus::Sent,
+        Removal::Cancel if !entry.uncertain => fluxmail_proto::MergeStatus::Canceled,
+        // Giving up the Sent copy cannot undo server acceptance. A lost
+        // submission answer alone remains inconclusive.
+        Removal::Discard if entry.delivered || entry.item.accepted => {
+            fluxmail_proto::MergeStatus::Sent
         }
+        Removal::Cancel | Removal::Discard => fluxmail_proto::MergeStatus::Unknown,
+    };
+    if !storage.finish_outbox(id, status)? {
+        return Ok(());
+    }
+    if let Some(items) = snapshot {
+        storage.publish(Event::OutboxChanged(items));
+    } else {
+        announce_outbox(storage)?;
+    }
+    if undone {
+        storage.publish(Event::OutgoingCanceled {
+            id,
+            account: entry.item.account,
+        });
     }
     Ok(())
 }

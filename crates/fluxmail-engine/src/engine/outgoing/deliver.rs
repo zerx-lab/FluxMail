@@ -2863,8 +2863,7 @@ fn finish(
             message: saved.ok_or_else(|| protocol("the draft was not cached"))?,
         },
     };
-    storage.finish_outbox(id, fluxmail_proto::MergeStatus::Sent)?;
-    announce_outbox(storage)?;
+    super::remove_entry(storage, entry, super::Removal::Sent)?;
     storage.publish(event);
     Ok(())
 }
