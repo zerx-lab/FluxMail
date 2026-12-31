@@ -217,3 +217,87 @@ fn expired_or_reassigned_time_options_never_authorize_a_draft() {
         Err(Error::CalendarChanged)
     ));
 }
+
+#[test]
+fn review_probe_keep_reserved_padding_after_decision() {
+    let (fx, app) = engine();
+    let now = fx.clock.now();
+    let mut slots = offer(&fx);
+    slots.slots = vec![
+        CalendarSlot {
+            start: now + 3600,
+            end: now + 7200,
+            before: 0,
+            after: 1800,
+        },
+        CalendarSlot {
+            start: now + 36 * 3600,
+            end: now + 37 * 3600,
+            before: 0,
+            after: 1800,
+        },
+    ];
+    add(&app, &slots).unwrap();
+    let expected = held(&app).into_iter().next().unwrap();
+    app.execute(Command::ChooseCalendarTime {
+        expected: Box::new(expected),
+        start: now + 3600,
+        zone: "UTC".into(),
+    })
+    .unwrap();
+    let selected = held(&app).into_iter().next().unwrap();
+    fx.clock.set(now + 7200 + 300);
+    assert!(
+        selected
+            .slots
+            .first()
+            .unwrap()
+            .overlaps(now + 7500, now + 7800)
+    );
+    assert_eq!(
+        held(&app).len(),
+        1,
+        "hold absent at +5 min though +30 min buffer was requested, deadline={}",
+        selected.expires - now
+    );
+    assert_eq!(selected.expires, now + 9000);
+    fx.clock.set(now + 8999);
+    assert_eq!(held(&app), vec![selected]);
+    fx.clock.set(now + 9000);
+    assert!(held(&app).is_empty());
+}
+
+#[test]
+fn expiry_covers_the_longest_gap_but_never_extends_the_chosen_deadline() {
+    let (fx, app) = engine();
+    let now = fx.clock.now();
+    let mut offer = offer(&fx);
+    offer.slots = vec![
+        CalendarSlot {
+            start: now + 900,
+            end: now + 1800,
+            before: 0,
+            after: 1800,
+        },
+        CalendarSlot {
+            start: now + 1800,
+            end: now + 2700,
+            before: 0,
+            after: 0,
+        },
+    ];
+    offer.expires = now + 3601;
+    assert!(matches!(add(&app, &offer), Err(Error::CalendarChanged)));
+    offer.expires = now + 3300;
+    add(&app, &offer).unwrap();
+    let expected = held(&app).pop().unwrap();
+    app.execute(Command::ChooseCalendarTime {
+        expected: Box::new(expected),
+        start: now + 900,
+        zone: "UTC".into(),
+    })
+    .unwrap();
+    assert_eq!(held(&app).pop().unwrap().expires, offer.expires);
+    fx.clock.set(offer.expires);
+    assert!(held(&app).is_empty());
+}

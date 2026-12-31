@@ -64,10 +64,8 @@ fn valid(hold: &CalendarHold, now: i64) -> bool {
         && hold.label.chars().count() <= 100
         && !hold.label.chars().any(char::is_control)
         && hold.expires > now
-        && hold
-            .slots
-            .last()
-            .is_some_and(|last| last.end >= hold.expires)
+        // An earlier option can have a longer travel buffer than the last.
+        && hold.slots.iter().any(|slot| slot.span().1 >= hold.expires)
         && hold.slots.iter().all(|slot| {
             slot.before <= 1800
                 && slot.after <= 1800
@@ -195,7 +193,7 @@ impl Engine {
                 return Err(Error::CalendarChanged);
             }
             Some(CalendarHold {
-                expires: expected.expires.min(slot.end),
+                expires: expected.expires.min(slot.span().1),
                 slots: vec![slot],
                 ..expected.clone()
             })

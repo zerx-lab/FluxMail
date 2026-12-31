@@ -93,7 +93,13 @@ impl Reservation {
             .ok_or(STALE)?;
         let days = if self.longer.get_untracked() { 3 } else { 1 };
         let deadline = now.saturating_add(days * 86_400);
-        let expires = slots.last().ok_or(STALE)?.end.min(deadline);
+        // Meetings are ordered by start, but their private gaps can overlap.
+        let expires = slots
+            .iter()
+            .map(|slot| slot.span().1)
+            .max()
+            .ok_or(STALE)?
+            .min(deadline);
         let hold = CalendarHold {
             id: 0,
             account: sender.account,
