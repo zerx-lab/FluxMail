@@ -46,7 +46,7 @@ pub enum TaskLabelField {
     StepOwner,
 }
 
-/// One action in a local follow-up, sharing its due date and reminder.
+/// One action in a local follow-up. Its deadline and alarm are independent.
 /// The person is a private label, not an address or an assignment.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskStep {
@@ -55,6 +55,10 @@ pub struct TaskStep {
     pub person: String,
     #[serde(default)]
     pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
 }
 
 impl TaskStep {
@@ -86,6 +90,14 @@ impl TaskStep {
         !self.title.is_empty()
             && valid_line(&self.title, Self::MAX_TITLE)
             && MailTask::valid_label(&self.person)
+            && self
+                .due
+                .is_none_or(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
+            && self.remind_at.is_none_or(|at| {
+                !self.done
+                    && (-62_135_596_800..=253_402_300_799).contains(&at)
+                    && self.due.is_none_or(|end| at <= end)
+            })
     }
 }
 
@@ -134,7 +146,10 @@ impl TaskStepSelection {
             previous = Some(index);
             match change {
                 TaskStepChange::Assign(name) => action.person.clone_from(name),
-                TaskStepChange::Complete => action.done = true,
+                TaskStepChange::Complete => {
+                    action.done = true;
+                    action.remind_at = None;
+                }
             }
         }
         Some(task)
@@ -162,6 +177,28 @@ pub struct MailTask {
 
 impl MailTask {
     pub const MAX_STEPS: usize = 50;
+
+    /// The storage index tracks a single next wake-up per message. Removing
+    /// the first alarm must leave later ones available for the next pass.
+    pub fn next_alarm(&self) -> Option<i64> {
+        self.remind_at
+            .into_iter()
+            .chain(self.steps.iter().filter_map(|step| step.remind_at))
+            .min()
+    }
+
+    pub fn clear_alarms_through(&mut self, until: i64) -> u32 {
+        let mut removed = 0;
+        for alarm in std::iter::once(&mut self.remind_at)
+            .chain(self.steps.iter_mut().map(|step| &mut step.remind_at))
+        {
+            if alarm.is_some_and(|at| at <= until) {
+                *alarm = None;
+                removed += 1;
+            }
+        }
+        removed
+    }
 
     pub fn has_open_steps(&self) -> bool {
         self.steps.iter().any(|step| !step.done)
@@ -716,6 +753,7 @@ mod tests {
             title: "Review".into(),
             person: "\u{200b}".into(),
             done: false,
+            ..Default::default()
         };
         assert!(old.is_valid());
     }
@@ -838,11 +876,13 @@ mod tests {
             title: "定稿".into(),
             person: "Chen".into(),
             done: true,
+            ..Default::default()
         };
         let second = TaskStep {
             title: "分发".into(),
             person: "Kai".into(),
             done: false,
+            ..Default::default()
         };
         let mut task = MailTask {
             steps: vec![first, second],

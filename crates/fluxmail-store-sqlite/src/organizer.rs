@@ -103,7 +103,7 @@ fn put(
     id: MessageId,
     record: &MessageRecord,
 ) -> Result<bool, StorageError> {
-    let alarm = record.task.as_ref().and_then(|task| task.remind_at);
+    let alarm = record.task.as_ref().and_then(|task| task.next_alarm());
     Ok(exec(
         db,
         "INSERT INTO message_records(message_id, record, remind_at)
@@ -1229,6 +1229,20 @@ mod tests {
             }),
             ..MessageRecord::default()
         };
+        db.set_message_record(second.id, &alarm).unwrap();
+        let mut with_step = alarm.clone();
+        with_step
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .push(fluxmail_proto::TaskStep {
+                title: "Early action".into(),
+                remind_at: Some(1100),
+                ..Default::default()
+            });
+        db.set_message_record(second.id, &with_step).unwrap();
+        assert_eq!(db.next_task_reminder().unwrap(), Some((second.id, 1100)));
         db.set_message_record(second.id, &alarm).unwrap();
         // Fail after the first INSERT, where returning Ok(false) instead
         // of rolling back would leave two copies of the alarm.

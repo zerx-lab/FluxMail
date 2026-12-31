@@ -63,6 +63,7 @@ fn parse(input: &str, existing: &[TaskStep]) -> Result<Vec<TaskStep>, Issue> {
             title: title.to_owned(),
             person: owner.trim().to_owned(),
             done,
+            ..Default::default()
         };
         if owner.contains('\t')
             || !step.is_valid()

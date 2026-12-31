@@ -4774,7 +4774,7 @@ impl Storage for MemoryStorage {
         Ok(locked(&self.0)
             .messages
             .iter()
-            .filter_map(|row| Some((row.summary.id, row.record.task.as_ref()?.remind_at?)))
+            .filter_map(|row| Some((row.summary.id, row.record.task.as_ref()?.next_alarm()?)))
             .min_by_key(|(id, at)| (*at, *id)))
     }
 

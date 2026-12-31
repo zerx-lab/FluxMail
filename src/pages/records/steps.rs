@@ -387,6 +387,7 @@ impl Editor {
                 title: title.get_untracked().trim().to_owned(),
                 person,
                 done: done.get_untracked(),
+                ..Default::default()
             };
             if !item.is_valid()
                 || (item.title != old.title && !TaskStep::has_visible_text(&item.title))

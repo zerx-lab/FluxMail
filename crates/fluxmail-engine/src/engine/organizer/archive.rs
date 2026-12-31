@@ -583,11 +583,8 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             extra.other_expenses.clear();
             preview.kept += 1;
         }
-        if let Some(task) = &mut extra.task
-            && task.remind_at.is_some_and(|at| at <= now)
-        {
-            task.remind_at = None;
-            preview.expired_reminders += 1;
+        if let Some(task) = &mut extra.task {
+            preview.expired_reminders += task.clear_alarms_through(now);
         }
         let mut state = entry.state;
         if occupied.set_aside && state.set_aside {
@@ -639,7 +636,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             reminder: extra
                 .task
                 .as_ref()
-                .is_some_and(|task| task.remind_at.is_some()),
+                .is_some_and(|task| task.next_alarm().is_some()),
         });
         changes.push(RecordChange {
             message: found.message,

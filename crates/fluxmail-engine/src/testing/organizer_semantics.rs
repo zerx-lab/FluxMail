@@ -483,6 +483,7 @@ fn organizer_searches_action_items_on_the_current_follow_up_before_paging() {
             title: title.into(),
             person: person.into(),
             done: true,
+            ..Default::default()
         }],
         ..task(TaskStatus::Open)
     };
@@ -557,6 +558,7 @@ fn organizer_step_filters_use_only_unfinished_items_on_active_primary_tasks() {
         title: "Prepare figures".into(),
         person: person.into(),
         done,
+        ..Default::default()
     };
     let mut save = |uid, status, due, person: &str, steps| {
         let id = insert(&mut db, inbox, mail(uid, "Review", &[]));
@@ -639,6 +641,7 @@ fn organizer_step_filters_apply_team_labels_and_search_before_counting_and_pagin
                         title: title.into(),
                         person: owner.into(),
                         done: false,
+                        ..Default::default()
                     })
                     .into(),
                 ..task(TaskStatus::Open)
@@ -690,6 +693,7 @@ fn organizer_step_owner_matches_the_same_unfinished_action_before_counting_and_p
         title: title.into(),
         person: person.into(),
         done,
+        ..Default::default()
     };
     let work = |steps| MailTask {
         project: "Launch".into(),
@@ -842,6 +846,7 @@ fn organizer_step_owner_suggestions_keep_current_labels_in_mail_and_action_order
         title: "Minutes".into(),
         person: person.into(),
         done: true,
+        ..Default::default()
     };
     let mut save = |folder, uid, date, owners: &[&str]| {
         let mut letter = mail(uid, "Review", &[]);

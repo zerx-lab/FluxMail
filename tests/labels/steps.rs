@@ -30,6 +30,7 @@ fn action(title: &str, done: bool) -> TaskStep {
         title: title.to_owned(),
         person: String::new(),
         done,
+        ..Default::default()
     }
 }
 

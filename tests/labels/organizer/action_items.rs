@@ -28,6 +28,7 @@ fn set_actions(db: &mut SqliteStorage, subject: &str, all_done: bool) -> Message
             title: "Confirm rates".to_owned(),
             person: "Lee".to_owned(),
             done: all_done,
+            ..Default::default()
         },
         TaskStep {
             title: "Book room".to_owned(),
@@ -460,6 +461,7 @@ fn handoff_rejects_an_extra_action_added_after_the_review_without_touching_the_c
         title: "Internal discussion".into(),
         person: "Payroll".into(),
         done: false,
+        ..Default::default()
     });
     db.set_message_record(row.message.id, &row.record).unwrap();
     app.answer_dialog(DialogAnswer::Press("Copy checklist".into()))

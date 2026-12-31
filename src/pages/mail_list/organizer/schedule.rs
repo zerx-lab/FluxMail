@@ -537,6 +537,7 @@ mod tests {
             title: "Check quote".into(),
             person: "Lea".into(),
             done: false,
+            ..Default::default()
         };
         let record = |step| MessageRecord {
             task: Some(MailTask {

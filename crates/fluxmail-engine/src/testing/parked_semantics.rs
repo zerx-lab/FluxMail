@@ -253,6 +253,7 @@ fn parked_reviews_keep_new_edits_active_and_previous_checklists_and_receipts_onc
             title: "Confirm the review".to_owned(),
             person: format!("reviewer-{i}@example.org"),
             done: false,
+            ..Default::default()
         })
         .collect();
     let prior = follow("A different draft", 4000).task.unwrap();

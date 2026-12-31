@@ -119,6 +119,7 @@ fn actions(
             title: title.to_owned(),
             person: person.address.clone(),
             done: false,
+            ..Default::default()
         };
         if !step.is_valid() {
             return Err(nsh_core::t!(

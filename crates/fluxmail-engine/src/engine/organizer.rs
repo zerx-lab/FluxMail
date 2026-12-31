@@ -201,9 +201,18 @@ impl Engine {
         if record != &MessageRecord::default() {
             crate::ops::ensure_durable(&*storage, &[id])?;
         }
-        let alarm = record.task.as_ref().and_then(|task| task.remind_at);
-        let changed = current.task.as_ref().and_then(|task| task.remind_at) != alarm;
-        if changed && alarm.is_some_and(|at| at <= self.shared.clock.now()) {
+        let previous = current.task.as_ref();
+        let changed = previous.and_then(MailTask::next_alarm)
+            != record.task.as_ref().and_then(MailTask::next_alarm);
+        let now = self.shared.clock.now();
+        if record.task.as_ref().is_some_and(|task| {
+            (task.remind_at.is_some_and(|at| at <= now)
+                && task.remind_at != previous.and_then(|task| task.remind_at))
+                || task.steps.iter().enumerate().any(|(index, step)| {
+                    step.remind_at.is_some_and(|at| at <= now)
+                        && previous.and_then(|old| old.steps.get(index)) != Some(step)
+                })
+        }) {
             return Err(Error::InvalidRecord(
                 "choose a future reminder time".to_owned(),
             ));
@@ -274,7 +283,9 @@ pub(super) fn reminders(
             .message_record(id)?
             .ok_or(Error::MessageNotFound(id))?;
         let task = record.task.as_mut().ok_or(Error::RecordChanged)?;
-        task.remind_at = None;
+        // One notice for simultaneous alarms on this message. Other
+        // actions (and the parent) retain their own scheduled times.
+        task.clear_alarms_through(at);
         let active = task.status != TaskStatus::Done;
         let message = storage
             .summaries(&[id])?
@@ -372,6 +383,71 @@ mod tests {
     use fluxmail_proto::{Command, Expense, ExpenseStatus, MailboxRole, TaskStatus};
 
     #[test]
+    fn step_alarms_group_equal_times_and_keep_later_actions_after_downtime() {
+        use fluxmail_proto::TaskStep;
+
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let who = fx.account("ada@example.org").id;
+        let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Minutes", 1).id;
+        let step = |title: &str, at| TaskStep {
+            title: title.to_owned(),
+            due: Some(at + 10),
+            remind_at: Some(at),
+            ..Default::default()
+        };
+        let record = MessageRecord {
+            task: Some(MailTask {
+                remind_at: Some(1200),
+                steps: vec![step("Budget", 1200), step("Contract", 1500)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let empty = MessageRecord::default();
+        for invalid in [
+            step("Expired", 1000),
+            TaskStep {
+                done: true,
+                ..step("Done", 1100)
+            },
+            TaskStep {
+                due: Some(1100),
+                ..step("Late", 1150)
+            },
+        ] {
+            let mut bad = record.clone();
+            bad.task.as_mut().unwrap().steps.push(invalid);
+            assert!(engine.set_message_record(id, &empty, &bad).is_err());
+        }
+        engine.set_message_record(id, &empty, &record).unwrap();
+        let mut storage = engine.shared.lock().unwrap();
+        fx.clock.set(1300);
+        assert_eq!(reminders(&engine.shared, &mut storage).unwrap(), None);
+        let events = engine.subscribe();
+        assert_eq!(reminders(&engine.shared, &mut storage).unwrap(), Some(1500));
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::TaskReminder { at: 1200, .. }
+        ));
+        assert!(events.try_recv().is_err());
+        let task = storage.message_record(id).unwrap().unwrap().task.unwrap();
+        assert_eq!(task.remind_at, None);
+        assert_eq!(task.steps[0].remind_at, None);
+        assert_eq!(task.steps[0].due, Some(1210));
+        assert_eq!(task.steps[1].remind_at, Some(1500));
+        fx.clock.set(1600);
+        assert_eq!(reminders(&engine.shared, &mut storage).unwrap(), None);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            Event::TaskReminder { at: 1500, .. }
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
     fn action_batch_checks_all_sources_before_changing_any_record_and_preserves_the_parent() {
         use crate::Storage;
         use fluxmail_proto::{ReplyReminder, TaskStep};
@@ -397,11 +473,13 @@ mod tests {
                     title: "Review".into(),
                     person: "Lee".into(),
                     done: false,
+                    ..Default::default()
                 },
                 TaskStep {
                     title: "Review".into(),
                     person: "Kim".into(),
                     done: true,
+                    ..Default::default()
                 },
             ],
         };
@@ -852,6 +930,7 @@ mod tests {
                     title: "Book room".into(),
                     person: "Lea".into(),
                     done: false,
+                    ..Default::default()
                 }],
                 ..MailTask::default()
             }),
@@ -913,6 +992,7 @@ mod tests {
             title: "Send budget".to_owned(),
             person: "Lee".to_owned(),
             done: false,
+            ..Default::default()
         };
         let mut current = MessageRecord {
             task: Some(MailTask {

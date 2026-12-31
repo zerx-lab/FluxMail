@@ -153,7 +153,7 @@ fn claim(
             alarm |= record
                 .task
                 .as_ref()
-                .is_some_and(|task| task.remind_at.is_some());
+                .is_some_and(|task| task.next_alarm().is_some());
             organizer::merge_record(db, id, record)?;
         }
         if let Some(at) = requested_at {

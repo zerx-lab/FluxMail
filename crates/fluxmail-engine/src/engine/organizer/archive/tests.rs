@@ -564,6 +564,7 @@ fn archived_versions_stay_inactive_and_keep_their_own_details() {
             title: "Review price".into(),
             person: "Xu".into(),
             done: false,
+            ..Default::default()
         });
     version.expense.as_mut().unwrap().number = "Other vendor reference".into();
     combined.merge_copies(&version);
