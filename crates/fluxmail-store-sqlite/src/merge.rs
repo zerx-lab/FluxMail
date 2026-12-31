@@ -141,7 +141,11 @@ pub(crate) fn notice(
     let Some(owner) = crate::accounts::get(db, account)? else {
         return Ok(());
     };
-    let records = scoped(account, &owner.mailbox_fingerprint())
+    let opened = crate::parked::opened(db, account)?;
+    let Some(mailbox) = fluxmail_engine::mailbox_evidence_key(&owner, opened.as_deref()) else {
+        return Ok(());
+    };
+    let records = scoped(account, &mailbox)
         .filter(Column::MessageId.eq(id))
         .all(db)
         .map_err(backend)?;

@@ -677,7 +677,11 @@ impl StorageData {
         let Some(owner) = self.accounts.iter().find(|owner| owner.id == account) else {
             return;
         };
-        let mailbox = owner.mailbox_fingerprint();
+        let Some(mailbox) =
+            crate::mailbox_evidence_key(owner, self.opened.get(&account).map(String::as_str))
+        else {
+            return;
+        };
         for row in &mut self.merges {
             if row.account == account && row.mailbox == mailbox {
                 crate::NewMerge::apply_report(&mut row.delivery, &row.message_id, report);
