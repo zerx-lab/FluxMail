@@ -240,7 +240,7 @@ pub(super) fn dialog(center: Center, open: Signal<bool>) -> impl IntoElement {
             || !ui::is_compact(),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 520.0))),
         )
-        .child(ui::dialog_header(title, close))
+        .child(ui::dialog_title(title, close))
         .child(
             scroll()
                 .max_h(percentage(55.0))

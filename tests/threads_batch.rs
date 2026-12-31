@@ -1330,7 +1330,9 @@ fn offline_reading_checks_the_exact_selection_and_never_downloads_local_copies()
             .matches("role:button[/Download originals/]")
             .unwrap()
     );
-    app.press("role:button[Close]").unwrap();
+    // The footer is the one way out on a desktop.
+    assert!(!app.screen().matches("role:button[Close]").unwrap());
+    app.press("role:button[Finish]").unwrap();
     app.wait_for("text:2 selected").unwrap();
 }
 
@@ -1372,7 +1374,7 @@ fn offline_reading_previews_unknown_sizes_and_keeps_unavailable_copies_for_retry
         .unwrap();
     app.press("role:button[Check again]").unwrap();
     app.wait_for("role:button[Download originals (1)]").unwrap();
-    app.press("role:button[Close]").unwrap();
+    app.press("role:button[Finish]").unwrap();
     app.wait_for("text:2 selected").unwrap();
 }
 

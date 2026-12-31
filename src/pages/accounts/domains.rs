@@ -164,7 +164,7 @@ fn dialog(
                 .flex_row()
                 .justify_end()
                 .gap_2()
-                .child(ui::button(Variant::Ghost, tr("common.cancel")).on_press(dismiss))
+                .child(ui::button(Variant::Outline, tr("common.cancel")).on_press(dismiss))
                 .child(
                     ui::button(Variant::Primary, tr("office.domains.save"))
                         .disabled(move || !dirty.get())

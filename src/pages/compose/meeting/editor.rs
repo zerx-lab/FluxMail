@@ -275,7 +275,7 @@ pub(super) fn dialog(
                     .items_center()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .disabled(locked)
                             .on_press(dismiss),
                     )
@@ -305,7 +305,7 @@ pub(super) fn dialog(
                 || !ui::is_compact(),
                 |s| s.max_h(move || px((window().height.0 - 48.0).clamp(0.0, 700.0))),
             )
-            .child(ui::dialog_header(title, dismiss))
+            .child(ui::dialog_title(title, dismiss))
             .child(
                 scroll()
                     .flex_shrink(1.0)

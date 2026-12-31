@@ -193,7 +193,19 @@ pub(super) fn dialog(center: Center, picker: bool) -> impl IntoElement {
             || !ui::is_compact(),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 610.0))),
         )
-        .child(ui::dialog_header(tr("attachments.find.title"), close))
+        .child(ui::dialog_title_when(
+            tr("attachments.find.title"),
+            // The footer comes with the results.
+            move || {
+                !search.changed()
+                    && search.issue.get().is_none()
+                    && reader.error().is_none()
+                    && search.request.with(Option::is_some)
+                    && !reader.loading()
+                    && reader.get().is_some()
+            },
+            close,
+        ))
         .child(
             view()
                 .px_4()
@@ -364,7 +376,7 @@ fn results(search: Search, rows: Rc<Vec<Row>>, picker: bool) -> impl IntoElement
                 .flex_wrap()
                 .justify_end()
                 .gap_2()
-                .child(ui::button(Variant::Ghost, tr("common.close")).on_press(close))
+                .child(ui::button(Variant::Outline, tr("common.close")).on_press(close))
                 .child((hits > 0 && hits < count).then(|| {
                     ui::button(Variant::Primary, tr("attachments.find.only"))
                         .on_press(move || rows.with(|rows| search.apply(rows)))

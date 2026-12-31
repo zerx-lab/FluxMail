@@ -212,14 +212,20 @@ pub(crate) fn record_dialog() -> impl IntoElement {
                 }
             };
             let title = request.kind.title();
+            let checklist = request.checklist.clone();
+            // The form's footer has Cancel; the states before it do not.
+            let shows_form = move || {
+                busy.get()
+                    || loaded.with(|loaded| {
+                        matches!(loaded, Some(Ok(record)) if !checklist
+                            .as_ref()
+                            .is_some_and(|checklist| checklist.before != *record))
+                    })
+            };
             let content = view()
                 .style_when(ui::is_compact, |s| s.flex_1())
                 .min_h(px(0.0))
-                .child(ui::dialog_header_with_disabled_close(
-                    tr(title),
-                    move || busy.get(),
-                    close,
-                ))
+                .child(ui::dialog_title_when(tr(title), shows_form, close))
                 .child(dynamic(move || {
                     Some(match loaded.get() {
                         None => ui::loading_state("mail.loading").into_element(),

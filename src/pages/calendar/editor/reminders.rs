@@ -287,10 +287,7 @@ impl Panel {
         view()
             .flex_1()
             .min_h(px(0.0))
-            .child(ui::dialog_header(
-                tr("calendar.team.reminders.title"),
-                close,
-            ))
+            .child(ui::dialog_title(tr("calendar.team.reminders.title"), close))
             .child(list)
             .child(ui::dialog_footer(
                 view()
@@ -312,7 +309,9 @@ impl Panel {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(ui::button(Variant::Ghost, tr("common.cancel")).on_press(close))
+                            .child(
+                                ui::button(Variant::Outline, tr("common.cancel")).on_press(close),
+                            )
                             .child(
                                 ui::button(Variant::Primary, move || {
                                     rows.with(|rows| {

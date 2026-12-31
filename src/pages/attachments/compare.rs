@@ -98,6 +98,11 @@ pub(super) fn dialog(center: Center) -> impl IntoElement {
     );
     let over = snapshot.with(|selection| selection.count > MAX_COMPARE_FILES);
     let reader = resource(move || (!over).then_some(()), move |_, _| compare(center));
+    let changed = move || {
+        center
+            .display
+            .with(|d| snapshot.with(|selection| selection != &d.choices.selection))
+    };
     let content = view()
         .min_h(px(0.0))
         .style_when(ui::is_compact, |s| s.flex_1())
@@ -105,11 +110,14 @@ pub(super) fn dialog(center: Center) -> impl IntoElement {
             || !ui::is_compact(),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 610.0))),
         )
-        .child(ui::dialog_header(tr("attachments.compare"), close))
+        .child(ui::dialog_title_when(
+            tr("attachments.compare"),
+            // The footer comes with the results.
+            move || !over && !changed() && reader.error().is_none() && reader.get().is_some(),
+            close,
+        ))
         .child(dynamic(move || {
-            let changed = center
-                .display
-                .with(|d| snapshot.with(|selection| selection != &d.choices.selection));
+            let changed = changed();
             if over {
                 return view()
                     .px_4()
@@ -294,7 +302,7 @@ fn results(center: Center, report: Rc<Review>) -> impl IntoElement {
                 .gap_2()
                 .child(
                     ui::button(
-                        Variant::Ghost,
+                        Variant::Outline,
                         tr(if copies > 0 {
                             "common.cancel"
                         } else {

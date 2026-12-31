@@ -217,7 +217,7 @@ fn form(state: Center, rows: Rc<Vec<OrganizerItem>>) -> impl IntoElement {
     let content = view()
         .min_h(px(0.0))
         .style_when(ui::is_compact, |s| s.flex_1())
-        .child(ui::dialog_header(tr("organizer.schedule.title"), close))
+        .child(ui::dialog_title(tr("organizer.schedule.title"), close))
         .child(
             scroll()
                 .style_when(ui::is_compact, |s| s.flex_1().min_h(px(0.0)))

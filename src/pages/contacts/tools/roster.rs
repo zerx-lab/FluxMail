@@ -89,9 +89,10 @@ pub(super) fn dialog(store: Store, close: impl Fn() + Copy + 'static) -> impl In
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 564.0))),
             )
-            .child(ui::dialog_header_with_disabled_close(
+            .child(ui::dialog_title_when(
                 title,
-                move || busy.get(),
+                // Later steps have Back in the footer, not a way out.
+                move || busy.get() || form.step.get() == Step::Start,
                 cancel,
             ))
             .child(dynamic(move || {
@@ -120,7 +121,7 @@ pub(super) fn dialog(store: Store, close: impl Fn() + Copy + 'static) -> impl In
                     .justify_between()
                     .gap_2()
                     .child(
-                        ui::sized_button(Variant::Ghost, ButtonSize::Sm, move || {
+                        ui::sized_button(Variant::Outline, ButtonSize::Sm, move || {
                             if form.step.get() == Step::Start {
                                 tr("common.cancel")()
                             } else {

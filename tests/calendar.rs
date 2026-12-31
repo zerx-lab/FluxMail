@@ -5713,7 +5713,8 @@ fn meetings_with_the_same_mail_share_one_follow_up_and_keep_the_saved_project() 
     ] {
         assert_eq!(app.screen().input_text(field).unwrap(), Some(expected));
     }
-    app.press("role:button[Close]").unwrap();
+    assert!(!app.screen().matches("role:button[Close]").unwrap());
+    app.press("role:button[Cancel]").unwrap();
     drop(app);
     assert_eq!(stored(dir.path()), original);
     let db = database(dir.path());
@@ -5854,7 +5855,7 @@ fn the_calendar_keys_rest_while_a_dialog_covers_it() {
     app.press_key("Meta+f").unwrap();
     app.run_for(Duration::from_millis(300)).unwrap();
     assert!(!has(&app, search));
-    app.press("role:button[Close]").unwrap();
+    app.press("role:button[Cancel]").unwrap();
     app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
     // The page is in front again, and so are its keys.
     app.press_key("Meta+f").unwrap();

@@ -285,7 +285,7 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
     let content = view()
         .min_h(px(0.0))
         .style_when(ui::is_compact, |s| s.flex_1())
-        .child(ui::dialog_header_with_disabled_close(
+        .child(ui::dialog_title_with_disabled_close(
             tr(title),
             move || busy.get(),
             close,

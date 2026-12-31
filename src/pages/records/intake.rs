@@ -369,6 +369,7 @@ pub(super) fn dialog(
     let ready = resource(|| Some(()), move |(), _| load(store, Rc::clone(&messages)));
     let busy = signal(false);
     let reviewing = signal(false);
+    let outcome = signal(None);
     let close = move || {
         if !busy.get_untracked() {
             if reviewing.get_untracked() {
@@ -385,9 +386,11 @@ pub(super) fn dialog(
             || !ui::is_compact(),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 604.0))),
         )
-        .child(ui::dialog_header_with_disabled_close(
+        .child(ui::dialog_title_when(
             tr("organizer.team.intake"),
-            move || busy.get(),
+            // The failure and the result have their own Close. While the
+            // change runs there is no way out to show.
+            move || busy.get() || ready.error().is_some() || outcome.with(Option::is_some),
             close,
         ))
         .child(dynamic(move || {
@@ -419,7 +422,7 @@ pub(super) fn dialog(
                     busy,
                     progress: signal((0, 0)),
                     stop: signal(false),
-                    outcome: signal(None),
+                    outcome,
                     error: signal(None),
                 }
                 .content(store, total, close)

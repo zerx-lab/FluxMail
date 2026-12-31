@@ -351,7 +351,7 @@ fn form(state: Center, mode: Mode) -> impl IntoElement {
     let content = view()
         .min_h(px(0.0))
         .style_when(ui::is_compact, |s| s.flex_1())
-        .child(ui::dialog_header(tr(title), close))
+        .child(ui::dialog_title(tr(title), close))
         .child(
             scroll()
                 .keyboard_taps(KeyboardTaps::Handled)

@@ -121,14 +121,24 @@ fn preview(dialog: Offline, store: Store, scope: OriginalScope) -> impl IntoElem
     let content = view()
         .style_when(ui::is_compact, |s| s.flex_1())
         .min_h(px(0.0))
-        .child(ui::dialog_header(tr("mail.offline.title"), close))
         .child(dynamic(move || {
+            // Only a checked batch has Done in its footer.
+            let header = || ui::dialog_header(tr("mail.offline.title"), close);
             Some(match loaded.get() {
-                None => ui::loading_state("mail.loading").into_element(),
-                Some(Err(error)) => ui::dialog_body()
-                    .gap_2()
-                    .child(ui::inline_error(move || error.text()))
-                    .child(ui::button(Variant::Outline, tr("common.retry")).on_press(reload))
+                None => view()
+                    .child(header())
+                    .child(ui::loading_state("mail.loading"))
+                    .into_element(),
+                Some(Err(error)) => view()
+                    .child(header())
+                    .child(
+                        ui::dialog_body()
+                            .gap_2()
+                            .child(ui::inline_error(move || error.text()))
+                            .child(
+                                ui::button(Variant::Outline, tr("common.retry")).on_press(reload),
+                            ),
+                    )
                     .into_element(),
                 Some(Ok(rows)) => untracked(|| {
                     let batch = Batch {
@@ -526,6 +536,12 @@ impl Batch {
         view()
             .min_h(px(0.0))
             .style_when(ui::is_compact, |s| s.flex_1())
+            .child(ui::dialog_title_when(
+                tr("mail.offline.title"),
+                // While it downloads, the footer only stops it.
+                move || !busy.get(),
+                close,
+            ))
             .child(
                 scroll()
                     .flex_shrink(1.0)

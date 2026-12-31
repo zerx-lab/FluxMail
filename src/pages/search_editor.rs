@@ -372,7 +372,7 @@ pub(super) fn dialog(
     let content = view()
         .style_when(ui::is_compact, |s| s.flex_1())
         .min_h(px(0.0))
-        .child(ui::dialog_header_with_disabled_close(
+        .child(ui::dialog_title_with_disabled_close(
             tr(title),
             move || busy.get(),
             close,

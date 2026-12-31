@@ -337,7 +337,7 @@ impl Draft {
                     .justify_between()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .on_press(move || self.manager.close()),
                     )
                     .child(
@@ -407,7 +407,7 @@ impl Draft {
                     .justify_between()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .on_press(move || self.manager.close()),
                     )
                     .child(
@@ -622,7 +622,7 @@ impl Draft {
                     .justify_between()
                     .gap_2()
                     .child(
-                        ui::button(Variant::Ghost, tr("common.cancel"))
+                        ui::button(Variant::Outline, tr("common.cancel"))
                             .on_press(move || self.manager.close()),
                     )
                     .child(

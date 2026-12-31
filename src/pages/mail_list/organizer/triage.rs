@@ -157,7 +157,11 @@ impl Form {
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 620.0))),
             )
-            .child(ui::dialog_header(title, close))
+            .child(ui::dialog_title_when(
+                title,
+                move || !self.confirming.get(),
+                close,
+            ))
             .child(dynamic(move || {
                 if self.confirming.get() {
                     untracked(|| self.confirm().into_element())
