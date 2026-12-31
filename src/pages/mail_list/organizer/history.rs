@@ -386,6 +386,7 @@ impl Panel {
                 Stage::Queued => "finance.history.queued",
                 Stage::Accepted => "finance.history.accepted",
                 Stage::Partial => "finance.history.partial",
+                Stage::Unconfirmed => "finance.history.unconfirmed",
                 Stage::Failed => "finance.history.failed",
                 Stage::Returned => "finance.history.taken",
                 Stage::Sent => "finance.history.sent",

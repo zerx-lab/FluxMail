@@ -97,6 +97,73 @@ fn a_changed_selected_archive_never_falls_back_to_the_entire_file() {
 }
 
 #[test]
+fn an_append_after_preview_cannot_import_a_partial_message_or_the_earlier_selection() {
+    use std::io::Write as _;
+
+    for (name, original) in [
+        (
+            "last.eml",
+            "From: sender@example.org\r\nSubject: Last\r\n\r\nSome body.",
+        ),
+        ("last.mbox", MESSAGES),
+    ] {
+        let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+        let folders = seed(dir.path());
+        let prior = write(
+            files.path(),
+            "other.eml",
+            "From: vendor@example.org\nSubject: Earlier\n\nFirst body.\n",
+        );
+        let growing = write(files.path(), name, original);
+        let mut app = open(dir.path());
+        choose_folder(&mut app, "Trash");
+        app.on_open_dialog(vec![prior, growing.clone()]).unwrap();
+        app.press(REVIEW).unwrap();
+        app.wait_for("label:Select mail 1, Earlier").unwrap();
+        app.press(CHECK).unwrap();
+        // The previously reviewed prefix, including every header, is
+        // unchanged. Only the rest of the last message has arrived.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&growing)
+            .unwrap()
+            .write_all(b"\nThe rest of the attachment.\n")
+            .unwrap();
+        app.on_dialog(|_| DialogAnswer::Press("Import selected".to_owned()));
+        app.press(SUBMIT).unwrap();
+        wait_for(
+            &mut app,
+            "The chosen file changed or is unavailable. No mail was imported. Review the file again.",
+        );
+        assert!(subjects(dir.path(), folders.trash).is_empty(), "{name}");
+        assert!(!app.screen().matches(RETRY_FILES).unwrap());
+    }
+}
+
+#[test]
+fn an_unselected_file_can_change_without_blocking_the_reviewed_archive() {
+    let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
+    let folders = seed(dir.path());
+    let archive = write(files.path(), "old.mbox", MESSAGES);
+    let unused = write(
+        files.path(),
+        "other.eml",
+        "From: other@example.org\nSubject: Unselected\n\nAn unrelated note.\n",
+    );
+    let mut app = open(dir.path());
+    choose_folder(&mut app, "Trash");
+    app.on_open_dialog(vec![archive, unused.clone()]).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for(FIRST).unwrap();
+    app.press(FIRST).unwrap();
+    fs::write(unused, "This unrelated file has changed.").unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Import selected".to_owned()));
+    app.press(SUBMIT).unwrap();
+    wait_for(&mut app, "Import finished. Messages: 1");
+    assert_eq!(subjects(dir.path(), folders.trash), ["First"]);
+}
+
+#[test]
 fn a_phone_cancels_a_local_archive_review_and_releases_the_picker_copy() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     let folders = seed(dir.path());

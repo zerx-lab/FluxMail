@@ -59,6 +59,14 @@ fn track() {
     }
 }
 
+/// The present system date. A time zone change can cross midnight
+/// before the app's shared day signal has updated, so read the clock
+/// in the current zone each time the tracked calculation runs.
+pub(crate) fn local_today() -> Option<Date> {
+    track();
+    now(local_zone()).map(|at| at.date())
+}
+
 /// [`date::list_date`], tracked: it turns to "Yesterday" at midnight.
 pub(crate) fn list_date(seconds: i64) -> SharedString {
     track();

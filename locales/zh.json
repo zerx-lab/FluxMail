@@ -1185,6 +1185,7 @@
   "finance.history.queued": "上次状态为待发送",
   "finance.history.accepted": "服务器已接受",
   "finance.history.partial": "服务器已部分接受",
+  "finance.history.unconfirmed": "投递未确认，再次发送前请先向收件人核实。",
   "finance.history.failed": "发送失败",
   "finance.history.taken": "已退回编辑",
   "finance.history.sent": "已发送",
