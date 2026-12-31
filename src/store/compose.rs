@@ -87,6 +87,10 @@ pub(super) fn offset_minutes_in(zone: &TimeZone, date: i64) -> i32 {
 #[derive(Debug, Default)]
 pub(super) struct SessionDraft {
     saved: Option<MessageId>,
+    /// An explicit adoption (including detaching from a mailbox) starts
+    /// a different chain. Removing the old message during a save does not.
+    adoption: u64,
+    confirmed: bool,
     /// The message itself was queued: no draft of it is to stay.
     sent: bool,
     /// The time the message being edited was scheduled for.
@@ -94,6 +98,24 @@ pub(super) struct SessionDraft {
 }
 
 pub(super) type SessionDrafts = HashMap<ComposeId, SessionDraft>;
+
+/// Identifies a saved draft in this window without retaining mail headers.
+#[derive(Clone, Copy)]
+pub(crate) struct DraftStamp {
+    compose: ComposeId,
+    adoption: u64,
+    message: MessageId,
+    confirmed: bool,
+}
+
+impl DraftStamp {
+    /// Only the worker's DraftSaved can vouch for a replacement message.
+    pub(crate) fn follows(self, first: Self) -> bool {
+        self.compose == first.compose
+            && self.adoption == first.adoption
+            && (self.message == first.message || self.confirmed)
+    }
+}
 
 /// What to do with a finished composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,10 +311,30 @@ impl Store {
         original
             .map(fluxmail_proto::ReplySource::Original)
             .or_else(|| {
+                let _ = self.draft_revision.get();
                 self.session_drafts
                     .with(|drafts| drafts.get(&compose).and_then(|draft| draft.saved))
                     .map(fluxmail_proto::ReplySource::SavedDraft)
             })
+    }
+
+    pub(crate) fn draft_stamp(
+        self,
+        compose: ComposeId,
+        source: fluxmail_proto::ReplySource,
+    ) -> Option<DraftStamp> {
+        let fluxmail_proto::ReplySource::SavedDraft(message) = source else {
+            return None;
+        };
+        self.session_drafts.with(|drafts| {
+            let draft = drafts.get(&compose)?;
+            (!draft.sent && draft.saved == Some(message)).then_some(DraftStamp {
+                compose,
+                adoption: draft.adoption,
+                message,
+                confirmed: draft.confirmed,
+            })
+        })
     }
 
     /// Only headers on this device, including direct replies in Sent.
@@ -502,8 +544,13 @@ impl Store {
 
     /// Makes `draft` the one that `compose` replaces when it saves or sends.
     pub(crate) fn adopt_draft(self, compose: ComposeId, draft: Option<MessageId>) {
-        self.session_drafts
-            .with(|drafts| drafts.entry(compose).or_default().saved = draft);
+        self.session_drafts.with(|drafts| {
+            let entry = drafts.entry(compose).or_default();
+            entry.saved = draft;
+            entry.adoption = entry.adoption.wrapping_add(1);
+            entry.confirmed = false;
+        });
+        self.draft_revision.update(|n| *n = n.wrapping_add(1));
     }
 
     pub(crate) fn edits_draft(self, compose: ComposeId, id: MessageId) -> bool {
@@ -699,21 +746,30 @@ impl Store {
             if draft.sent {
                 return Some(message);
             }
+            draft.confirmed = true;
             draft.saved.replace(message).filter(|last| *last != message)
         });
+        self.draft_revision.update(|n| *n = n.wrapping_add(1));
         if let Some(id) = left {
             self.discard_draft(id);
         }
     }
 
     pub(super) fn drafts_removed(self, ids: &[MessageId]) {
-        self.session_drafts.with(|drafts| {
+        let changed = self.session_drafts.with(|drafts| {
+            let mut changed = false;
             for draft in drafts.values_mut() {
                 if draft.saved.is_some_and(|saved| ids.contains(&saved)) {
                     draft.saved = None;
+                    draft.confirmed = false;
+                    changed = true;
                 }
             }
+            changed
         });
+        if changed {
+            self.draft_revision.update(|n| *n = n.wrapping_add(1));
+        }
     }
 
     /// The account that holds `id`, while it is still a draft: one moved
