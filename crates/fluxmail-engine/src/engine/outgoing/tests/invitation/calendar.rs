@@ -601,8 +601,13 @@ fn a_calendar_reply_after_daylight_saving_uses_the_actual_occurrence_instant() {
 
 #[test]
 fn answering_floating_and_all_day_meetings_keeps_their_calendar_dates() {
-    const ZONE: &str = "Asia/Tokyo";
-    for all_day in [false, true] {
+    for (zone, all_day, shift) in [
+        ("Asia/Tokyo", true, 9 * HOUR),
+        ("Asia/Tokyo", false, 9 * HOUR),
+        ("+05:30", false, 19_800),
+        ("-03:30", false, -12_600),
+        ("-03:30", true, 9 * HOUR),
+    ] {
         let inbox = Inbox::open();
         let times = if all_day {
             "DTSTART;VALUE=DATE:20261216\r\nDTEND;VALUE=DATE:20261217"
@@ -617,21 +622,21 @@ fn answering_floating_and_all_day_meetings_keeps_their_calendar_dates() {
             .query(Query::CalendarEvents {
                 from: FIRST - WEEK,
                 to: FIRST + 3 * WEEK,
-                zone: Some(ZONE.to_owned()),
+                zone: Some(zone.to_owned()),
             })
             .unwrap()
         else {
             panic!("not calendar events");
         };
         let meeting = second_week(&shown);
-        assert_eq!(meeting.start, FIRST + WEEK - 9 * HOUR);
+        assert_eq!(meeting.start, FIRST + WEEK - shift);
         inbox
             .engine
             .execute(answer_at(
                 meeting,
                 Occurrence,
                 InvitationResponse::Accepted,
-                Some(ZONE),
+                Some(zone),
             ))
             .unwrap();
         let reply = next_reply(&inbox);

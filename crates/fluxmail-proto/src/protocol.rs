@@ -625,6 +625,7 @@ pub enum Query {
     CalendarHolds,
     /// Up to five upcoming occurrences with the same rules and exceptions
     /// as the saved calendar. Does not create an event or arm reminders.
+    /// The viewer's zone is an IANA name or a fixed ±HH:MM offset.
     CalendarRepeatPreview {
         pattern: Box<crate::CalendarPattern>,
         from: i64,
@@ -674,8 +675,8 @@ pub enum Query {
     },
     /// Instances of the events of enabled calendars between `from` and `to`
     /// (seconds since the Unix epoch), with recurring events expanded.
-    /// `zone` is the IANA zone floating times are read in; `None` reads them
-    /// as UTC.
+    /// `zone` is the IANA name or fixed ±HH:MM offset for floating times.
+    /// With `None` they are read as UTC.
     CalendarEvents {
         from: i64,
         to: i64,
@@ -2037,11 +2038,13 @@ pub enum Command {
         change: crate::CalendarMeetingChange,
     },
     /// Reserve alternatives locally, without sending or adding calendar events.
+    /// Recheck in the same viewer zone as CalendarEvents.
     HoldCalendarTimes {
         hold: Box<crate::CalendarHold>,
         zone: String,
     },
     /// Retain just the selected opening after a fresh availability check.
+    /// Use the same viewer zone as CalendarEvents.
     ChooseCalendarTime {
         expected: Box<crate::CalendarHold>,
         start: i64,

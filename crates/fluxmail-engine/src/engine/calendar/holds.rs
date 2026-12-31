@@ -4,7 +4,7 @@
 use super::{Engine, declined, ensure_defaults, local_day_start};
 use crate::{error::Error, recurrence, shared::Locked};
 use fluxmail_proto::{CalendarHold, CalendarSlot, Event, EventStatus};
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::Timestamp;
 
 const DAY: i64 = 86_400;
 
@@ -91,7 +91,7 @@ fn available(
     slots: &[CalendarSlot],
     zone: &str,
 ) -> Result<bool, Error> {
-    let zone = TimeZone::get(zone).map_err(|_| Error::CalendarChanged)?;
+    let zone = super::viewer_zone(zone).map_err(|_| Error::CalendarChanged)?;
     let calendars = storage.calendars()?;
     if !calendars.iter().any(|c| c.enabled) {
         return Ok(false);
