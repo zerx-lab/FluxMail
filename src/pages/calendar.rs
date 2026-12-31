@@ -102,8 +102,8 @@ pub(crate) struct Planner {
     today: Signal<Date>,
     /// The present minute of the day.
     minute: Signal<u16>,
-    /// The present, to the minute.
-    now: Memo<i64>,
+    /// Actual time sampled each minute, shared by previews, holds and mail tasks.
+    now: Signal<Option<i64>>,
     calendars: Signal<Rc<Vec<Calendar>>>,
     mailboxes: Memo<CalendarScope>,
     /// The addresses each account is invited by, in the order the engine
@@ -171,7 +171,7 @@ pub(crate) fn provide_planner() -> Planner {
             anchor: signal(today.get_untracked()),
             today,
             minute,
-            now: computed(move || model::at_minute(today.get(), minute.get()).unwrap_or_default()),
+            now: signal(ui::now_seconds()),
             calendars: signal(Rc::new(Vec::new())),
             mailboxes: computed(move || store.calendar_scope()),
             addresses: signal(Rc::new(Vec::new())),
@@ -369,14 +369,18 @@ impl Planner {
         if self.minute.get_untracked() != minute {
             self.minute.set(minute);
         }
-        if self.daily.open.get_untracked() {
-            self.daily.tick();
+        // The same date and wall minute can occur twice when clocks go
+        // back. A timer or wake at the second one must advance deadlines.
+        let next = ui::now_seconds();
+        let absolute_minute = |instant: i64| instant.div_euclid(60);
+        if next.map(absolute_minute) != self.now.get_untracked().map(absolute_minute) {
+            self.now.set(next);
         }
     }
 
     /// The present, to the minute (tracked).
     fn now(self) -> i64 {
-        self.now.get()
+        self.now.get().unwrap_or_default()
     }
 
     /// Whether an event at `when` is over (tracked).
@@ -747,10 +751,8 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     planner.tick();
     set_interval(Duration::from_secs(30), move || planner.tick());
     effect(move || {
-        if planner.daily.open.get() {
-            let _awake = (lifecycle(), wake_count(), ui::local_zone());
-            untracked(|| planner.tick());
-        }
+        let _awake = (lifecycle(), wake_count(), ui::local_zone());
+        untracked(|| planner.tick());
     });
     // A card and a drag belong to what is on screen, which goes with the
     // tab, be it closed or behind another.
