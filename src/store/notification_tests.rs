@@ -1027,6 +1027,7 @@ fn expect_no_input(app: &Headless) -> Result<(), String> {
 /// A quick reply whose Undo was just pressed.
 fn undone_reply(refused: bool) -> Result<Headless, String> {
     let mut app = typed_reply()?;
+    app.press("Finish sync")?;
     if refused {
         app.send_host_event("refuse-cancel", nsh_core::JsonValue::Null)?;
     }
@@ -1046,6 +1047,7 @@ fn an_external_quick_reply_moves_the_actual_recipient_and_unsent_text_to_the_com
     config.data_dir = Some(directory.path().to_owned());
     let mut app = Headless::start(config).unwrap();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.send_host_event("review-external-replies", nsh_core::JsonValue::Null)?;
     app.press("Incoming mail")?;
     app.wait_for(REPLY)?;
@@ -1076,6 +1078,7 @@ fn a_quick_reply_moved_to_the_composer_loses_its_signature_with_its_sender() -> 
     config.data_dir = Some(directory.path().to_owned());
     let mut app = Headless::start(config).unwrap();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.send_host_event("review-external-replies", nsh_core::JsonValue::Null)?;
     app.send_host_event("signed-replies", nsh_core::JsonValue::Null)?;
     app.press("Incoming mail")?;
@@ -1270,9 +1273,26 @@ fn an_alert_without_a_sender_says_so() -> Result<(), String> {
 }
 
 #[test]
+fn a_quick_reply_during_sync_keeps_the_text_and_marks_other_replies_unknown() -> Result<(), String>
+{
+    let mut app = typed_reply()?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("role:button[Save draft]")?;
+    app.wait_for("text:/Other replies are unknown/")?;
+    if app.screen().matches("id:dynamic-island-undo")? {
+        return Err("A reply was queued before the Sent folder finished syncing".into());
+    }
+    match app.screen().input_text("label:Message")?.map(str::trim_end) {
+        Some("Unsent reply") => Ok(()),
+        text => Err(format!("unexpected reply draft {text:?}")),
+    }
+}
+
+#[test]
 fn a_quick_reply_with_another_outgoing_answer_stays_in_the_composer() -> Result<(), String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.send_host_event("already-replied", nsh_core::JsonValue::Null)?;
     app.press("Incoming mail")?;
     app.press("id:dynamic-island-send")?;
@@ -1291,6 +1311,7 @@ fn a_quick_reply_with_another_outgoing_answer_stays_in_the_composer() -> Result<
 fn a_quick_reply_quotes_the_date_in_local_time() -> Result<(), String> {
     let mut app = start_in("Asia/Shanghai");
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.press("Incoming mail")?;
     app.press("id:dynamic-island-send")?;
     app.wait_for("id:dynamic-island-undo")?;
@@ -1303,6 +1324,7 @@ fn a_quick_reply_quotes_the_date_in_local_time() -> Result<(), String> {
 fn a_quick_reply_to_encrypted_mail_goes_on_in_the_composer() -> Result<(), String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.send_host_event("encrypted-mail", nsh_core::JsonValue::Null)?;
     // Its alert comes with the reply typed.
     app.press("Incoming mail")?;
@@ -1320,6 +1342,7 @@ fn a_quick_reply_to_encrypted_mail_goes_on_in_the_composer() -> Result<(), Strin
 fn released_reply() -> Result<Headless, String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.press("Incoming mail")?;
     app.wait_for("First message")?;
     app.press("id:dynamic-island-send")?;

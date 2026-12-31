@@ -306,6 +306,15 @@ impl Store {
         }
     }
 
+    /// A local Sent folder can exist before its headers finish syncing.
+    /// Both the composer and a notification must treat that gap as unknown.
+    pub(crate) fn can_compare_replies(self, activity: &fluxmail_proto::ReplyActivity) -> bool {
+        activity.comparable
+            && self
+                .account_sync(activity.account)
+                .is_some_and(|sync| sync.state == fluxmail_proto::SyncState::Idle)
+    }
+
     /// Queues a composition in place of the draft its session saved before.
     /// Acceptance means the work is in the outbox.
     pub(crate) async fn queue_composition(
