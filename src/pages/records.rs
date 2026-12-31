@@ -676,7 +676,7 @@ fn form(
                 related::review(store, request.account, id, fields, busy, labels);
             let labels = labels.footer(tr("organizer.team.local"));
             let (steps_row, steps_dialog) =
-                steps::review(store, request.account, fields.steps, busy, error);
+                steps::review(store, request.account, id, fields.steps, busy, error);
             let work = ui::form()
                 .row(steps_row)
                 .row(

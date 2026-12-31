@@ -8,6 +8,7 @@ const MAX_BYTES: usize = MailTask::MAX_STEPS * 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Issue {
+    Sheet,
     Size,
     Capacity(usize),
     Invalid(usize),
@@ -17,6 +18,7 @@ enum Issue {
 impl Issue {
     fn message(self) -> String {
         match self {
+            Self::Sheet => tr("office.sheet.redirect")(),
             Self::Size => tr("office.paste.large")(),
             Self::Capacity(1) => tr("office.paste.limit_one")(),
             Self::Capacity(count) => nsh_core::t!("office.paste.limit", count = count),
@@ -47,6 +49,9 @@ fn parse(input: &str, existing: &[TaskStep]) -> Result<Vec<TaskStep>, Issue> {
     if input.len() > MAX_BYTES {
         return Err(Issue::Size);
     }
+    if super::sheet::has_headings(input) {
+        return Err(Issue::Sheet);
+    }
     let left = MailTask::MAX_STEPS.saturating_sub(existing.len());
     let mut batch = Vec::new();
     for (index, row) in input.lines().enumerate() {
@@ -58,6 +63,9 @@ fn parse(input: &str, existing: &[TaskStep]) -> Result<Vec<TaskStep>, Issue> {
         }
         let line = index + 1;
         let (title, owner) = row.split_once('\t').unwrap_or((row, ""));
+        if super::sheet::resembles_date(owner) {
+            return Err(Issue::Sheet);
+        }
         let (title, done) = action(title);
         let step = TaskStep {
             title: title.to_owned(),
@@ -88,7 +96,7 @@ fn parse(input: &str, existing: &[TaskStep]) -> Result<Vec<TaskStep>, Issue> {
 
 impl Editor {
     pub(super) fn paste(self, back: impl Fn() + Copy + 'static) -> impl IntoElement {
-        let text = signal(String::new());
+        let text = self.text;
         let reading = signal(false);
         let empty = signal(false);
         let plan = computed(move || text.with(|raw| self.rows.with(|rows| parse(raw, rows))));
@@ -138,7 +146,8 @@ impl Editor {
                     .multiline()
                     .disabled(move || reading.get())
                     .on_edit(move || empty.set(false)),
-            );
+            )
+            .child(self.sources(reading));
         let result = dynamic(move || {
             if empty.get() {
                 return Some(ui::inline_error(tr("office.paste.empty")).into_element());
@@ -165,7 +174,13 @@ impl Editor {
         view()
             .flex_1()
             .min_h(px(0.0))
-            .child(scroll().flex_1().min_h(px(0.0)).child(input))
+            .child(
+                scroll()
+                    .test_id("handoff-input")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(input),
+            )
             .child(view().px_5().py_2().child(result))
             .child(ui::dialog_footer(
                 view()

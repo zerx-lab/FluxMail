@@ -73,7 +73,7 @@ impl Filters {
         self.status.get() != Status::All || self.term.with(|s| !s.trim().is_empty())
     }
 
-    fn clear(self) {
+    pub(super) fn clear(self) {
         batch(|| {
             self.term.set(String::new());
             self.status.set(Status::All);
