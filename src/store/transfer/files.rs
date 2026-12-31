@@ -322,6 +322,14 @@ fn read(path: &Path, limit: u64, too_large: &'static str) -> Result<Vec<u8>, Mes
     }
 }
 
+pub(super) fn read_views(path: &Path) -> Result<Vec<u8>, Message> {
+    if !fs::symlink_metadata(path).map_err(failed)?.is_file() {
+        return Err(Message::Label("data.not_a_file"));
+    }
+    let limit = u64::try_from(crate::store::view_transfer::MAX_BYTES).unwrap_or(u64::MAX);
+    read(path, limit, "data.views.invalid")
+}
+
 pub(super) fn read_records(path: &Path) -> Result<Bytes, Message> {
     read(
         path,

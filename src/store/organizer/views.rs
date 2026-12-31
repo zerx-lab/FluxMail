@@ -9,7 +9,7 @@ pub(crate) use crate::store::mailbox_scope::MailboxKey;
 use crate::store::{Message, Store};
 
 const KEY: &str = "fluxmail.task_views";
-const LIMIT: usize = 20;
+pub(in crate::store) const LIMIT: usize = 20;
 pub(crate) const CHANGED: &str = "organizer.team.views_changed";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ impl Preset {
         self.name.to_lowercase() == name.trim().to_lowercase()
     }
 
-    fn valid(&self) -> bool {
+    pub(in crate::store) fn valid(&self) -> bool {
         !self.name.is_empty()
             && MailTask::valid_label(&self.name)
             && self
@@ -80,14 +80,14 @@ impl Book {
             .unwrap_or_default()
     }
 
-    fn save(&self) -> Result<(), &'static str> {
+    pub(in crate::store) fn save(&self) -> Result<(), &'static str> {
         let json = serde_json::to_string(self).map_err(|_| "organizer.team.views_failed")?;
         Storage::set_item(KEY, json).map_err(|_| "organizer.team.views_failed")
     }
 
     /// Check the complete prior version, including the criteria the person
     /// reviewed. Renaming onto another view must never evict that view.
-    fn change(
+    pub(in crate::store) fn change(
         &mut self,
         scope: &MailboxKey,
         old: Option<&Preset>,

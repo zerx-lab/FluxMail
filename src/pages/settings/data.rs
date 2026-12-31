@@ -9,6 +9,7 @@ mod records;
 mod restore;
 mod retention;
 mod status;
+mod views;
 
 use fluxmail_proto::{Mailbox, MailboxId};
 use nsh_core::prelude::*;
@@ -38,6 +39,7 @@ fn data_settings_view() -> impl IntoElement {
         .child(mail::section(store))
         .child(retention::section(store))
         .child(records::section(store))
+        .child(views::section(store))
 }
 
 /// The system's file dialogs for one group of controls: one at a time, none

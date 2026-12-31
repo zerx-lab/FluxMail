@@ -439,8 +439,9 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                             .unwrap_or_default()
                             .saturating_sub(u32::from(active))
                     };
-                    row.expense_matches = duplicates(bundle);
-                    row.additional_matches = bundle.additional.iter().map(duplicates).collect();
+                    let mut counts = bundle.lines().map(duplicates);
+                    row.expense_matches = counts.next().unwrap_or_default();
+                    row.additional_matches = counts.collect();
                 }
                 let candidate = candidate(stored)
                     && data
