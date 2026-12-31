@@ -53,7 +53,7 @@ fn presets() -> [Workflow; 3] {
 pub(super) fn menu(store: Store, targets: Targets) -> impl IntoElement {
     let editor = Editor::ensure();
     let prefs = use_preferences();
-    ui::submenu(Some(Icon::Layers), tr("workflow.title"), move || {
+    ui::submenu(Some(Icon::Zap), tr("workflow.title"), move || {
         let run = |flow: Workflow| {
             let name = flow.name.clone();
             let targets = Rc::clone(&targets);

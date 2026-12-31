@@ -192,7 +192,7 @@ fn selection_bar(
                 .child(when(
                     move || selected.get() > 1,
                     move || {
-                        menu_item(Some(Icon::Layers), tr("attachments.compare"), move || {
+                        menu_item(Some(Icon::Columns), tr("attachments.compare"), move || {
                             act(Action::CompareSelected)
                         })
                         .disabled(busy)

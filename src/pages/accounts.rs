@@ -389,7 +389,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                                 ui::sized_icon_label_button(
                                     Variant::Ghost,
                                     ui::ButtonSize::Sm,
-                                    Icon::Layers,
+                                    Icon::Database,
                                     tr("accounts.history.title"),
                                 )
                                 .on_press(move || history.set(true)),
@@ -622,7 +622,7 @@ fn account_card(
             .child(sync_interval_menu(store, account, interval))
             .child(ui::row_divider())
             .child(
-                ui::nav_row(Icon::Layers, tr("accounts.history.title"))
+                ui::nav_row(Icon::Database, tr("accounts.history.title"))
                     .accessibility_label(move || {
                         Some(SharedString::from(nsh_core::t!(
                             "accounts.history.open",

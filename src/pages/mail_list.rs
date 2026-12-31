@@ -2144,7 +2144,7 @@ pub(super) fn mailbox(store: Store, nav: Nav, list: MailList, outbox: Signal<boo
                                 .on_press(move || editing_search.set(true)),
                         )
                         .child(
-                            ui::icon_button(Icon::Layers, "organizer.title")
+                            ui::icon_button(Icon::ListChecks, "organizer.title")
                                 .on_press(move || organizing.set(Some(OrganizerSection::Tasks))),
                         ),
                 )
