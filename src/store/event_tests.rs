@@ -159,6 +159,14 @@ impl Backend for Scripted {
                 reminder(MessageId::new(50), OTHER),
             ]),
             Query::Accounts => Response::Accounts(Vec::new()),
+            Query::MessageSummary { id: MESSAGE } => Response::MessageSummary(
+                serde_json::from_value(serde_json::json!({
+                    "id": MESSAGE, "account": ACCOUNT, "mailbox": INBOX, "thread": 1,
+                    "subject": "invoice", "to": [], "cc": [], "date": 1, "size": 512,
+                    "keywords": [], "flags": fluxmail_proto::MessageFlags::default()
+                }))
+                .unwrap(),
+            ),
             Query::Outbox => Response::Outbox(Vec::new()),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
@@ -301,6 +309,13 @@ fn Probe() -> impl IntoElement {
             body.set(if read.is_ok() { "loaded" } else { "failed" });
         });
     });
+    on_host_event("check body cache", move |_| {
+        body.set(if store.cached_body(MESSAGE).is_some() {
+            "cached"
+        } else {
+            "absent"
+        });
+    });
     let undo = move |messages: &[MessageId]| {
         store.undo_move(&MoveReceipt {
             moves: messages
@@ -326,6 +341,7 @@ fn Probe() -> impl IntoElement {
             logo: None,
         }),
         "removes the other account" => engine.emit(Event::AccountRemoved { id: OTHER }),
+        "removes the owner" => engine.emit(Event::AccountRemoved { id: ACCOUNT }),
         "removes the message" => engine.emit(Event::MessagesRemoved { ids: vec![MESSAGE] }),
         "changes the contacts" => {
             engine.changed.set(true);
@@ -472,6 +488,21 @@ fn a_body_still_loads_when_another_account_is_removed() {
     assert!(app.shows("Body: loading"));
     engine(&mut app, "answers");
     app.wait_for("Body: loaded").unwrap();
+    tell(&mut app, "check body cache");
+    app.wait_for("Body: cached").unwrap();
+}
+
+#[test]
+fn a_late_body_from_a_removed_account_never_reaches_the_reader_or_cache() {
+    let mut app = start(None);
+    tell(&mut app, "read");
+    app.wait_for("Reads: [(42, false)]").unwrap();
+    engine(&mut app, "removes the owner");
+    app.wait_for("Reminders: 1").unwrap();
+    engine(&mut app, "answers");
+    app.wait_for("Body: failed").unwrap();
+    tell(&mut app, "check body cache");
+    app.wait_for("Body: absent").unwrap();
 }
 
 #[test]

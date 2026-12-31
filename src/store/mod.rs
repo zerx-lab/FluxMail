@@ -181,6 +181,7 @@ type BodyResult = Result<Option<Rc<MessageBody>>, Message>;
 struct PendingBody {
     token: Rc<()>,
     readers: Vec<Sender<BodyResult>>,
+    removed_accounts: Vec<AccountId>,
 }
 
 #[derive(Default)]
@@ -865,9 +866,14 @@ impl Store {
             }),
             Event::AccountRemoved { id } => batch(|| {
                 self.retire_senders(id);
-                // A message of another account can be loading: the engine
-                // answers for those that went with this one.
-                self.body_cache.with(BodyCache::forget_read);
+                // Removing an account has no per-message removal events.
+                // Leave unrelated reads alive, but check any late answers.
+                self.body_cache.with(|cache| {
+                    cache.forget_read();
+                    for pending in cache.pending.values_mut() {
+                        pending.removed_accounts.push(id);
+                    }
+                });
                 self.drop_reminders(|reminder| reminder.account == id);
                 if self.first_setup.with(|pending| {
                     self.accounts.with(|accounts| {

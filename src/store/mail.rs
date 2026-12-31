@@ -231,19 +231,37 @@ impl Store {
                 PendingBody {
                     token: Rc::clone(&token),
                     readers: vec![tx],
+                    removed_accounts: Vec::new(),
                 },
             );
             Some(token)
         });
         if let Some(token) = start {
             self.run_operation(async move {
-                let result = match self.request(Query::ReaderBody { id, local_only }).await {
+                let mut result = match self.request(Query::ReaderBody { id, local_only }).await {
                     Ok(Response::ReaderBody(Some(body))) if body.id == id => {
                         Ok(Some(Rc::new(body)))
                     }
                     Ok(Response::ReaderBody(None)) if local_only => Ok(None),
                     Ok(_) => Err(Message::MailOperation),
                     Err(error) => Err(mail_failure(error)),
+                };
+                // A body has no account ID. Only reads that crossed an account
+                // removal need a local summary lookup to verify ownership.
+                let verify_owner = matches!(result, Ok(Some(_)))
+                    && self.body_cache.with(|cache| {
+                        cache.pending.get(&id).is_some_and(|p| {
+                            Rc::ptr_eq(&p.token, &token) && !p.removed_accounts.is_empty()
+                        })
+                    });
+                let owner = if verify_owner {
+                    self.message_summary(id)
+                        .await
+                        .ok()
+                        .filter(|m| m.id == id)
+                        .map(|m| m.account)
+                } else {
+                    None
                 };
                 self.body_cache.with(|cache| {
                     // Removal, a new invitation response or a privacy change
@@ -256,6 +274,11 @@ impl Store {
                         return;
                     }
                     if let Some(pending) = cache.pending.remove(&id) {
+                        if verify_owner
+                            && owner.is_none_or(|id| pending.removed_accounts.contains(&id))
+                        {
+                            result = Err(Message::NotFound);
+                        }
                         if let Ok(Some(body)) = &result
                             && body.invitation.is_none()
                             && body.security.is_none()
