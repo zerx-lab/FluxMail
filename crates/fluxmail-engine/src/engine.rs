@@ -827,6 +827,12 @@ impl Engine {
                 expected,
                 record,
             } => self.set_message_record(message, &expected, &record),
+            Command::SaveTaskVersions {
+                message,
+                expected,
+                record,
+                origins,
+            } => self.save_task_versions(message, &expected, &record, &origins),
             Command::SetSelectedTask { expected, task } => self.set_selected_task(&expected, task),
             Command::ChangeTaskSteps {
                 account,

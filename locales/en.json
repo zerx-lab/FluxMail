@@ -1021,6 +1021,7 @@
   "office.pattern.limit": "This mailbox already has 20 templates. Delete one before adding another.",
   "office.pattern.changed": "The message or template changed. Reopen the follow-up and check again.",
   "office.pattern.failed": "Couldn’t save the template on this device. Existing templates were left alone.",
+  "office.decision.copy_count": "Local review versions · %{count} · Latest · %{name}",
   "office.decision.open": "Versions…",
   "office.decision.title": "Review decisions by version",
   "office.decision.version": "Version",
