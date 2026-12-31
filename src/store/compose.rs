@@ -802,6 +802,42 @@ impl Store {
         }
     }
 
+    pub(crate) async fn merge_history(
+        self,
+        sender: &ComposeSender,
+        before: Option<OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, Message> {
+        let mailbox = self.sender_fingerprint(sender)?;
+        let result = self
+            .request(Query::MergeHistory {
+                account: sender.account,
+                before,
+            })
+            .await?;
+        if self.sender_fingerprint(sender)? != mailbox {
+            return Err(Message::Label("compose.mailbox.changed"));
+        }
+        match result {
+            Response::MergeHistory(history) => Ok(history),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn confirm_merge(
+        self,
+        sender: &ComposeSender,
+        row: &fluxmail_proto::MergeDelivery,
+    ) -> Result<(), Message> {
+        self.sender_fingerprint(sender)?;
+        self.send(Command::ConfirmMergeDelivery {
+            account: sender.account,
+            id: row.id,
+            previous: row.confirmed_at,
+            confirmed: row.confirmed_at.is_none(),
+        })
+        .await
+    }
+
     pub(crate) async fn templates(self) -> Result<Vec<Template>, Message> {
         match self.request(Query::Templates).await? {
             Response::Templates(templates) => Ok(templates),

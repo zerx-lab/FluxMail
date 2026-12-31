@@ -63,6 +63,14 @@ impl MemoryStorage {
     }
 }
 
+struct MergeRecord {
+    account: AccountId,
+    mailbox: String,
+    batch: OutboxId,
+    message_id: String,
+    delivery: fluxmail_proto::MergeDelivery,
+}
+
 #[derive(Default)]
 struct StorageData {
     accounts: Vec<Account>,
@@ -75,6 +83,7 @@ struct StorageData {
     identities: Vec<Identity>,
     dkim_setups: Vec<DkimSetup>,
     outbox: Vec<OutboxRow>,
+    merges: Vec<MergeRecord>,
     keys: Vec<HeldKey>,
     peers: Vec<AutocryptPeer>,
     /// The accounts whose `Autocrypt` header says `prefer-encrypt=mutual`.
@@ -657,6 +666,18 @@ impl StorageData {
         self.mailboxes
             .iter_mut()
             .find(|mailbox| mailbox.mailbox.id == id)
+    }
+
+    fn merge_notice(&mut self, account: AccountId, report: &fluxmail_proto::Report) {
+        let Some(owner) = self.accounts.iter().find(|owner| owner.id == account) else {
+            return;
+        };
+        let mailbox = owner.mailbox_fingerprint();
+        for row in &mut self.merges {
+            if row.account == account && row.mailbox == mailbox {
+                crate::NewMerge::apply_report(&mut row.delivery, &row.message_id, report);
+            }
+        }
     }
 
     fn account_exists(&self, id: AccountId) -> bool {
@@ -1778,6 +1799,7 @@ impl Storage for MemoryStorage {
         data.last_sync.remove(&id);
         let before = data.accounts.len();
         data.accounts.retain(|account| account.id != id);
+        data.merges.retain(|row| row.account != id);
         data.prefer_encrypt.remove(&id);
         data.contact_scans.remove(&id);
         data.answered_receipts.retain(|(owner, ..)| *owner != id);
@@ -2721,6 +2743,9 @@ impl Storage for MemoryStorage {
                 };
             if held {
                 continue;
+            }
+            if let Some(report) = new.raw.as_deref().and_then(crate::NewMerge::report) {
+                data.merge_notice(account, &report);
             }
             let uid = if new.pending {
                 data.placeholder_uid(mailbox)?
@@ -4063,6 +4088,7 @@ impl Storage for MemoryStorage {
         raw: Vec<u8>,
         preview: String,
     ) -> Result<Option<MessageSummary>, StorageError> {
+        let notice = crate::NewMerge::report(&raw);
         let mut data = locked(&self.0);
         let Some((message, clock)) = data.message_and_clock(id) else {
             return Ok(None);
@@ -4079,6 +4105,9 @@ impl Storage for MemoryStorage {
         }
         message.summary.preview = Some(preview);
         let summary = message.summary.clone();
+        if let Some(report) = notice {
+            data.merge_notice(summary.account, &report);
+        }
         if replacing {
             data.forget_usage(id);
         }
@@ -5922,13 +5951,14 @@ impl Storage for MemoryStorage {
         Ok(deleted)
     }
 
-    fn enqueue_outbox_work(
+    fn enqueue_recorded(
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
         dispatch: Option<crate::InvitationDispatch>,
         supersedes: Option<OutboxId>,
         meeting: Option<crate::InvitationProof>,
+        merge: Option<crate::NewMerge>,
     ) -> Result<OutboxEntry, StorageError> {
         let mut data = locked(&self.0);
         #[cfg(test)]
@@ -5995,6 +6025,18 @@ impl Storage for MemoryStorage {
             uncertain: false,
             reached: false,
         };
+        if let Some(merge) = merge {
+            let delivery = merge
+                .delivery(&entry.item)
+                .ok_or_else(|| failure("invalid merge recipient"))?;
+            data.merges.push(MergeRecord {
+                account: entry.item.account,
+                batch: merge.first.unwrap_or(entry.item.id),
+                mailbox: merge.mailbox,
+                message_id: merge.message_id,
+                delivery,
+            });
+        }
         data.outbox.push(OutboxRow {
             entry: entry.clone(),
             raw: new.raw,
@@ -6173,12 +6215,68 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
-    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+    fn merge_history(
+        &self,
+        account: AccountId,
+        mailbox: &str,
+        before: Option<OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, StorageError> {
+        let data = locked(&self.0);
+        let rows = data.merges.iter().filter(|row| {
+            row.account == account
+                && row.mailbox == mailbox
+                && before.is_none_or(|id| row.batch < id)
+        });
+        let Some(batch) = rows.clone().map(|row| row.batch).max() else {
+            return Ok(None);
+        };
+        let has_older = rows.clone().any(|row| row.batch < batch);
+        let rows = rows
+            .filter(|row| row.batch == batch)
+            .map(|row| row.delivery.clone())
+            .collect();
+        Ok(Some(fluxmail_proto::MergeHistory {
+            batch,
+            rows,
+            has_older,
+        }))
+    }
+
+    fn confirm_merge(
+        &mut self,
+        account: AccountId,
+        mailbox: &str,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed_at: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let Some(row) = data.merges.iter_mut().find(|row| {
+            row.account == account
+                && row.mailbox == mailbox
+                && row.delivery.id == id
+                && row.delivery.confirmed_at == previous
+        }) else {
+            return Ok(false);
+        };
+        row.delivery.confirmed_at = confirmed_at;
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn finish_outbox(
+        &mut self,
+        id: OutboxId,
+        status: fluxmail_proto::MergeStatus,
+    ) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
         let before = data.outbox.len();
         data.outbox.retain(|row| row.entry.item.id != id);
         let deleted = data.outbox.len() != before;
         if deleted {
+            if let Some(row) = data.merges.iter_mut().find(|row| row.delivery.id == id) {
+                row.delivery.status = status;
+            }
             data.writes += 1;
         }
         Ok(deleted)

@@ -6,6 +6,8 @@
 
 #[path = "compose_security/directory.rs"]
 mod directory;
+#[path = "compose_security/history.rs"]
+mod history;
 #[path = "compose_security/meeting.rs"]
 mod meeting;
 
@@ -610,6 +612,64 @@ fn open_merge_table(app: &mut Headless) {
     app.press(TEMPLATE).unwrap();
     app.press(NEXT).unwrap();
     app.wait_for(PASTE).unwrap();
+}
+
+#[test]
+fn a_merge_rechecks_the_contents_of_each_individual_file_before_queuing() {
+    let (dir, _) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "Email,Name,Shift,Attachment filename\njoe@client.org,Joe,day,joe.txt\nme@example.org,Me,night,me.txt",
+    ).unwrap();
+    app.press(NEXT).unwrap();
+    let joe = dir.path().join("joe.txt");
+    let me = dir.path().join("me.txt");
+    std::fs::write(&joe, "pay 123").unwrap();
+    std::fs::write(&me, "leave").unwrap();
+    app.on_open_dialog(vec![me.clone(), joe]).unwrap();
+    app.press("role:button[Choose files and preview…]").unwrap();
+    app.wait_for("Individual file · joe.txt · 7 bytes").unwrap();
+    app.wait_for("Shift for Joe").unwrap();
+    app.press("label:Next message").unwrap();
+    app.wait_for("Individual file · me.txt · 5 bytes").unwrap();
+    app.wait_for("Shift for Me").unwrap();
+    app.press(NEXT).unwrap();
+    std::fs::write(&me, "other").unwrap();
+    app.press("role:button[Send 2]").unwrap();
+    app.wait_for("text:/changed or became unavailable/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn a_merge_requires_consent_to_skip_a_missing_statement() {
+    let (dir, _) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "Email,Name,Shift,附件文件名\njoe@client.org,Joe,day,joe.txt\ngrace@example.org,Grace,night,grace.txt",
+    ).unwrap();
+    app.press(NEXT).unwrap();
+    let joe = dir.path().join("joe.txt");
+    std::fs::write(&joe, "123").unwrap();
+    app.on_open_dialog(vec![joe]).unwrap();
+    app.press("role:button[Choose files and preview…]").unwrap();
+    app.wait_for("Individual file · joe.txt · 3 bytes").unwrap();
+    app.wait_for("text:/held for missing files or invalid filenames · 1. Lines 3/")
+        .unwrap();
+    assert!(!app.screen().enabled(NEXT).unwrap());
+    app.press("role:switch[Skip the rows on hold and send only matched rows]")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Send 1]").unwrap();
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 1. Canceled: 0.")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 1);
 }
 
 #[test]

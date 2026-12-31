@@ -115,6 +115,10 @@ impl Run {
         Some(&self.request.rows.get(at)?.to.address)
     }
 
+    pub(super) fn file(&self, at: usize) -> Option<&fluxmail_proto::MergeFile> {
+        self.request.rows.get(at)?.personal_file.as_ref()
+    }
+
     pub(super) fn uses_sender(&self, sender: &ComposeSender) -> bool {
         self.mailbox == sender.mailbox
             && self.request.account == sender.account
@@ -175,11 +179,16 @@ impl Run {
         }
         MergeRequest {
             compose: first,
+            template: self.request.template,
+            checked_attachments: Vec::new(),
+            account: self.request.account,
+            identity: self.request.identity,
+            expected_sender: self.request.expected_sender.clone(),
+            expected_mailbox: self.request.expected_mailbox.clone(),
             rows: rows
                 .iter()
                 .filter_map(|at| self.request.rows.get(*at).cloned())
                 .collect(),
-            ..MergeRequest::clone(&self.request)
         }
     }
 
@@ -421,6 +430,7 @@ mod tests {
 
     fn run(count: usize) -> Run {
         let row = MergeRow {
+            personal_file: None,
             to: Correspondent {
                 name: None,
                 address: "ada@example.org".to_owned(),

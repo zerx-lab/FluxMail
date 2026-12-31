@@ -30,6 +30,7 @@ mod merge;
 mod queries;
 mod review;
 mod roster;
+pub(super) use roster::key as roster_address;
 mod sync;
 
 pub(super) use merge::MergeCheck;

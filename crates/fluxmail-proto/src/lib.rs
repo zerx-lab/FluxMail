@@ -113,7 +113,7 @@ pub use contacts::{
     ContactMergeField, ContactMergeReview, ContactMergeSelection, ContactMergeSource, ContactPage,
     ContactPageRequest, ContactPhone, ContactPhoto, ContactRosterAction, ContactRosterReview,
     ContactRosterRow, ContactScope, ContactSort, ContactSource, ContactSummary, ContactTeam,
-    ContactUrl,
+    ContactUrl, ContactWorkChange,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, DiscoveredCertificate,
@@ -177,7 +177,10 @@ pub use settings::{
 };
 pub use submission::{HoldLimit, SubmissionCapabilities};
 pub use tag::{Tag, TagId, is_keyword_atom};
-pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
+pub use template::{
+    MergeDelivery, MergeFile, MergeHistory, MergeRequest, MergeRow, MergeStatus, Template,
+    TemplateDraft, TemplateId, TemplateRequest,
+};
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
     BackupItem, BackupReason, ExportFilter, ExportProgress, ExportReport, ExportRequest,

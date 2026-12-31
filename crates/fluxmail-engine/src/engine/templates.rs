@@ -2,11 +2,11 @@
 //! request fills in, and the mail merge that sends one template to many
 //! people through the outbox.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use fluxmail_proto::{
-    Account, AttachmentContent, ComposeId, Correspondent, Draft, Event, IdentityId, MergeRequest,
-    Template, TemplateDraft, TemplateId, TemplateRequest,
+    Account, AttachmentContent, ComposeId, Correspondent, Draft, Event, IdentityId, MergeFile,
+    MergeRequest, Template, TemplateDraft, TemplateId, TemplateRequest,
 };
 
 use super::Engine;
@@ -22,6 +22,56 @@ const MAX_NAME_CHARS: usize = 256;
 const MAX_MERGE_ROWS: usize = fluxmail_proto::ContactMergeReview::MAX_ROWS;
 
 impl Engine {
+    pub(super) fn merge_history(
+        &self,
+        account: fluxmail_proto::AccountId,
+        before: Option<fluxmail_proto::OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, Error> {
+        use fluxmail_proto::{FailureKind, MergeStatus, OutboxState};
+        let storage = self.shared.lock()?;
+        let mailbox = configured(&*storage, account)?.mailbox_fingerprint();
+        let Some(mut history) = storage.merge_history(account, &mailbox, before)? else {
+            return Ok(None);
+        };
+        let live: BTreeMap<_, _> = storage
+            .outbox(Some(account))?
+            .into_iter()
+            .map(|entry| (entry.item.id, entry))
+            .collect();
+        for row in &mut history.rows {
+            if let Some(entry) = live.get(&row.id) {
+                row.status = match &entry.item.state {
+                    _ if entry.delivered || entry.item.accepted => MergeStatus::Sent,
+                    _ if entry.uncertain => MergeStatus::Unknown,
+                    OutboxState::Failed(error) if error.kind == FailureKind::Unconfirmed => {
+                        MergeStatus::Unknown
+                    }
+                    OutboxState::Failed(_) => MergeStatus::Failed,
+                    OutboxState::Queued | OutboxState::Working => MergeStatus::Waiting,
+                    OutboxState::Returned => MergeStatus::Canceled,
+                };
+            }
+        }
+        Ok(Some(history))
+    }
+
+    pub(super) fn confirm_merge(
+        &self,
+        account: fluxmail_proto::AccountId,
+        id: fluxmail_proto::OutboxId,
+        previous: Option<i64>,
+        confirmed: bool,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        let mailbox = configured(&*storage, account)?.mailbox_fingerprint();
+        let now = confirmed.then(|| self.shared.clock.now());
+        if !storage.confirm_merge(account, &mailbox, id, previous, now)? {
+            return Err(invalid("this batch or its confirmation has changed"));
+        }
+        storage.publish(Event::MergeHistoryChanged { account });
+        Ok(())
+    }
+
     pub(super) fn templates(&self) -> Result<Vec<Template>, Error> {
         Ok(self.shared.lock()?.templates()?)
     }
@@ -137,6 +187,7 @@ impl Engine {
                 "the template attachments changed; check them again",
             ));
         }
+        verify_row_files(&request, selection.is_some())?;
         let check = match selection {
             Some(selection) => Some(super::contacts::MergeCheck::new(
                 &self.shared.lock()?,
@@ -175,6 +226,9 @@ impl Engine {
             );
             draft.expected_sender.clone_from(&expected_sender);
             draft.expected_mailbox.clone_from(&expected_mailbox);
+            if let Some(file) = row.personal_file {
+                draft.attachments.push(file.into_attachment());
+            }
             draft
         });
         self.send_all(account, drafts, check, queued)
@@ -213,6 +267,43 @@ fn identity_for(
             .map(|identity| identity.id),
         None => None,
     })
+}
+
+// Validate the complete batch before sending even the first message. An
+// interrupted run retries a subset with the same address/file bindings.
+fn verify_row_files(request: &MergeRequest, directory: bool) -> Result<(), Error> {
+    if !request.rows.iter().any(|row| row.personal_file.is_some()) {
+        return Ok(());
+    }
+    if directory {
+        return Err(invalid("individual files require a reviewed spreadsheet"));
+    }
+    let mut names: HashSet<_> = request
+        .checked_attachments
+        .iter()
+        .map(|f| f.name.to_lowercase())
+        .collect();
+    let mut addresses = HashSet::new();
+    let mut total = 0_usize;
+    for row in &request.rows {
+        let Some(file) = &row.personal_file else {
+            return Err(invalid("missing individual attachment"));
+        };
+        let address = super::contacts::roster_address(&row.to.address)
+            .ok_or_else(|| invalid("invalid individual attachment recipient"))?;
+        total = total.saturating_add(file.data.0.len());
+        if file.address != row.to.address
+            || !MergeFile::valid_name(&file.name)
+            || file.data.0.is_empty()
+            || file.data.0.len() > MergeFile::MAX_BYTES
+            || total > MergeFile::MAX_BATCH_BYTES
+            || !names.insert(file.name.to_lowercase())
+            || !addresses.insert(address)
+        {
+            return Err(invalid("invalid or ambiguous individual attachment"));
+        }
+    }
+    Ok(())
 }
 
 /// Who a draft made of a template goes to.

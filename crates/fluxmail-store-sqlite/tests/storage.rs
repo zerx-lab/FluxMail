@@ -5603,6 +5603,154 @@ fn queued(account: AccountId, compose: u64, subject: &str, queued_at: i64) -> Ne
 }
 
 #[test]
+fn merge_history_is_atomic_scoped_and_keeps_reports_separate_from_manual_confirmation() {
+    use fluxmail_proto::MergeStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("merge.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let (account, ids) = account_with_inbox(&mut storage, "ada@example.com", 2);
+    let mailbox = storage
+        .account(account)
+        .unwrap()
+        .unwrap()
+        .mailbox_fingerprint();
+    let entry = |first, message_id: &str| {
+        Some(engine::NewMerge {
+            first,
+            mailbox: mailbox.clone(),
+            sender: "ada@example.com".into(),
+            identity: IdentityId::new(1),
+            message_id: message_id.into(),
+        })
+    };
+    let mut invalid = queued(account, 1, "Bad", 100);
+    invalid.to.clear();
+    assert!(
+        storage
+            .enqueue_recorded(
+                invalid,
+                vec![],
+                None,
+                None,
+                None,
+                entry(None, "invalid@local")
+            )
+            .is_err()
+    );
+    assert!(storage.outbox(None).unwrap().is_empty());
+    let enqueue = |storage: &mut SqliteStorage, first, message_id| {
+        storage
+            .enqueue_recorded(
+                queued(account, 1, "Training", 100),
+                vec![],
+                None,
+                None,
+                None,
+                entry(first, message_id),
+            )
+            .unwrap()
+            .item
+            .id
+    };
+    let first = enqueue(&mut storage, None, "one@example.com");
+    let second = enqueue(&mut storage, Some(first), "two@example.com");
+    let last = enqueue(&mut storage, None, "three@example.com");
+    storage.finish_outbox(first, MergeStatus::Sent).unwrap();
+    storage.delete_outbox(second).unwrap();
+    storage.finish_outbox(last, MergeStatus::Canceled).unwrap();
+    assert!(
+        !storage
+            .confirm_merge(account, "another mailbox", first, None, Some(123))
+            .unwrap()
+    );
+    assert!(
+        storage
+            .confirm_merge(account, &mailbox, first, None, Some(123))
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .confirm_merge(account, &mailbox, first, None, Some(124))
+            .unwrap()
+    );
+    let mdn = |recipient: &str| {
+        format!(
+            concat!(
+                "Content-Type: multipart/report; boundary=x\r\n\r\n--x\r\n",
+                "Content-Type: message/disposition-notification\r\n\r\n",
+                "Original-Message-ID: <two@example.com>\r\nFinal-Recipient: rfc822; {}\r\n",
+                "Disposition: manual-action/MDN-sent-manually; displayed\r\n\r\n--x--\r\n",
+            ),
+            recipient
+        )
+        .into_bytes()
+    };
+    storage
+        .set_message_body(ids[0], mdn("elsewhere@example.org"), String::new())
+        .unwrap();
+    assert!(
+        !storage
+            .merge_history(account, &mailbox, Some(last))
+            .unwrap()
+            .unwrap()
+            .rows[1]
+            .receipt
+    );
+    storage
+        .set_message_body(ids[1], mdn("bob@example.org"), String::new())
+        .unwrap();
+    let mut bounce = message(3, 145);
+    bounce.raw=Some(concat!(
+        "Content-Type: multipart/report; boundary=x\r\n\r\n--x\r\n",
+        "Content-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example\r\n\r\n",
+        "Final-Recipient: rfc822; bob@example.org\r\nAction: failed\r\nStatus: 5.1.1\r\n\r\n",
+        "--x\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID: <one@example.com>\r\n\r\n--x--\r\n"
+    ).as_bytes().to_vec());
+    let inbox = storage
+        .mailboxes(Some(account))
+        .unwrap()
+        .first()
+        .unwrap()
+        .mailbox
+        .id;
+    storage.insert_messages(inbox, vec![bounce]).unwrap();
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert!(
+        storage
+            .merge_history(account, "other", None)
+            .unwrap()
+            .is_none()
+    );
+    let newest = storage
+        .merge_history(account, &mailbox, None)
+        .unwrap()
+        .unwrap();
+    assert!(newest.has_older);
+    assert_eq!(newest.rows[0].status, MergeStatus::Canceled);
+    let prior = storage
+        .merge_history(account, &mailbox, Some(newest.batch))
+        .unwrap()
+        .unwrap();
+    assert!(!prior.has_older);
+    assert_eq!(prior.batch, first);
+    assert_eq!(prior.rows.len(), 2);
+    assert_eq!(prior.rows[0].status, MergeStatus::Sent);
+    assert_eq!(prior.rows[0].confirmed_at, Some(123));
+    assert!(prior.rows[0].bounced && !prior.rows[0].receipt);
+    assert_eq!(prior.rows[1].status, MergeStatus::Unknown);
+    assert_eq!(prior.rows[1].confirmed_at, None);
+    assert!(prior.rows[1].receipt && !prior.rows[1].bounced);
+    storage.delete_account(account).unwrap();
+    assert!(
+        storage
+            .merge_history(account, &mailbox, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let ada = storage
@@ -8707,6 +8855,7 @@ fn contact_roster_rolls_back_an_insert_on_late_failure_then_retries_without_losi
             rows: rows.to_vec(),
             expected: first.version.clone(),
             fill_empty: true,
+            replace_rows: Vec::new(),
         })
     };
     let failure = Connection::open(&path).unwrap();

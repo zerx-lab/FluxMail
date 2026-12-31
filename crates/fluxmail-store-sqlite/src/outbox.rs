@@ -302,6 +302,7 @@ pub(crate) fn enqueue(
     dispatch: Option<InvitationDispatch>,
     supersedes: Option<OutboxId>,
     meeting: Option<fluxmail_engine::InvitationProof>,
+    merge: Option<fluxmail_engine::NewMerge>,
 ) -> Result<OutboxEntry, StorageError> {
     write(db, |txn| {
         let known = account::Entity::find_by_id(new.account.get())
@@ -370,7 +371,7 @@ pub(crate) fn enqueue(
                 state: CopyState::Waiting,
             });
         }
-        Row {
+        let entry = Row {
             id: row.id,
             compose: row.compose,
             account_id: row.account_id,
@@ -385,7 +386,11 @@ pub(crate) fn enqueue(
             state: row.state,
             attempts: row.attempts,
         }
-        .into_entry(hidden)
+        .into_entry(hidden)?;
+        if let Some(merge) = merge {
+            crate::merge::insert(txn, merge, &entry.item)?;
+        }
+        Ok(entry)
     })
 }
 

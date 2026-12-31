@@ -29,6 +29,7 @@ const NAME_HEADERS: [&str; 5] = ["name", "full name", "姓名", "名字", "称�
 pub(super) struct Mapping {
     pub(super) address: Option<usize>,
     pub(super) name: Option<usize>,
+    pub(super) attachment: Option<usize>,
     /// Every placeholder of the template, `None` until it has a column.
     pub(super) values: BTreeMap<String, Option<usize>>,
 }
@@ -63,6 +64,13 @@ impl Mapping {
                     (0..headers.len()).find(|at| holds_address(row, *at))
                 }),
             name: named(&NAME_HEADERS).next(),
+            attachment: named(&[
+                "attachment filename",
+                "personal attachment",
+                "附件文件名",
+                "逐人附件",
+            ])
+            .next(),
             values: BTreeMap::new(),
         };
         mapping.fit(table, placeholders);
@@ -96,6 +104,7 @@ impl Mapping {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Plan {
     pub(super) rows: Vec<MergeRow>,
+    pub(super) files: super::individual::Review,
     /// The lines left out because their address is none.
     pub(super) unusable: Vec<usize>,
     /// The lines whose address an earlier line has already.
@@ -132,7 +141,13 @@ impl Plan {
                 plan.blank.push(record.line);
             }
             let name = cell(mapping.name);
+            if mapping.attachment.is_some() {
+                plan.files
+                    .targets
+                    .push((record.line, cell(mapping.attachment).to_owned()));
+            }
             plan.rows.push(MergeRow {
+                personal_file: None,
                 to: Correspondent {
                     name: (!name.is_empty()).then(|| name.to_owned()),
                     address,

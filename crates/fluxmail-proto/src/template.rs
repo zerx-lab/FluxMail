@@ -63,11 +63,49 @@ pub struct TemplateRequest {
     pub values: BTreeMap<String, String>,
 }
 
+/// An inspected file for exactly one spreadsheet recipient. Only the display
+/// name and snapshot travel to the engine. A cell can never name a local path.
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeFile {
+    #[debug(skip)]
+    pub address: String,
+    #[debug(skip)]
+    pub name: String,
+    pub data: crate::Bytes,
+}
+
+impl MergeFile {
+    pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+    pub fn valid_name(name: &str) -> bool {
+        !matches!(name, "" | "." | "..")
+            && name.trim() == name
+            && name.len() <= 255
+            && !name.contains(['/', '\\', ':'])
+            && !name.chars().any(|ch| {
+                ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    }
+
+    pub fn into_attachment(self) -> NewAttachment {
+        NewAttachment {
+            name: self.name,
+            content: crate::AttachmentContent::Bytes(self.data),
+            content_id: None,
+            mime_type: String::new(),
+        }
+    }
+}
+
 /// One message of a mail merge: who gets it and what fills its placeholders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRow {
     /// The only recipient of the message.
     pub to: Correspondent,
+    /// Either all rows bind a separate file or none do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_file: Option<MergeFile>,
     /// What each placeholder is replaced with, by name.
     #[serde(default)]
     pub values: BTreeMap<String, String>,
@@ -104,4 +142,41 @@ pub struct MergeRequest {
 impl MergeRequest {
     /// Length of the client's random identifier for a single queue attempt.
     pub const RECEIPT_BYTES: usize = 16;
+}
+
+/// One local merge submission. Its first outbox id identifies the batch even
+/// after the entries leave the queue. Never contains files, bodies or paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeHistory {
+    pub batch: crate::OutboxId,
+    pub rows: Vec<MergeDelivery>,
+    pub has_older: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeDelivery {
+    pub id: crate::OutboxId,
+    pub identity: IdentityId,
+    pub sender: String,
+    pub recipient: Correspondent,
+    pub subject: String,
+    pub queued_at: i64,
+    pub status: MergeStatus,
+    /// A DSN naming this message and recipient reported permanent failure.
+    pub bounced: bool,
+    /// An MDN was received. This does not imply that a person read the mail.
+    pub receipt: bool,
+    /// Set explicitly by the sender, never inferred from a receipt.
+    pub confirmed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeStatus {
+    Waiting,
+    Failed,
+    /// The sending service accepted the submission, not proof of reading.
+    Sent,
+    Canceled,
+    Unknown,
 }

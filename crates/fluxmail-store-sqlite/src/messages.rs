@@ -870,6 +870,15 @@ pub(crate) fn insert(
         }
 
         index_text(txn, &stored)?;
+        for (_, new) in &stored {
+            if let Some(report) = new
+                .raw
+                .as_deref()
+                .and_then(fluxmail_engine::NewMerge::report)
+            {
+                crate::merge::notice(txn, fluxmail_proto::AccountId::new(account), &report)?;
+            }
+        }
         store_bodies(txn, &mut stored)?;
         store_links(txn, account, &stored)?;
         let back = crate::marks::inherit(txn, account, &stored, copied)?;

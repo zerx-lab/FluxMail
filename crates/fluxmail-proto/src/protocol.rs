@@ -754,6 +754,11 @@ pub enum Query {
     KeyPublications,
     /// The message templates, by name regardless of case.
     Templates,
+    /// Latest local batch for this mailbox, strictly before the cursor if set.
+    MergeHistory {
+        account: AccountId,
+        before: Option<OutboxId>,
+    },
     /// A local group or a team viewed from one sending identity. No
     /// message is created, and no remote directory lookup is performed.
     ContactMergeReview {
@@ -1019,6 +1024,7 @@ pub enum Response {
     Keyservers(Vec<Keyserver>),
     KeyPublications(Vec<KeyPublication>),
     Templates(Vec<Template>),
+    MergeHistory(Option<crate::MergeHistory>),
     ContactMergeReview(#[debug(skip)] crate::ContactMergeReview),
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
@@ -1902,13 +1908,15 @@ pub enum Command {
         expected: Bytes,
         replace_existing: bool,
     },
-    /// Commit the exact preview in one local transaction. Existing cards and
-    /// mail history stay untouched unless the person opted into filling gaps.
+    /// Commit the exact preview in one local transaction. Replacing work
+    /// details requires per-row approval independent of filling empty fields.
     ImportContactRoster {
         #[debug(skip)]
         rows: Vec<crate::ContactRosterRow>,
         expected: Bytes,
         fill_empty: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replace_rows: Vec<usize>,
     },
     /// Keeps the account's CardDAV server, or forgets it with `None` (the
     /// contacts synced from it go too). `password` is kept in the secret
@@ -2258,6 +2266,13 @@ pub enum Command {
     /// Forgets a template. Answered with [`Event::TemplatesChanged`].
     RemoveTemplate {
         id: TemplateId,
+    },
+    /// Record or undo a manual confirmation using the value last reviewed.
+    ConfirmMergeDelivery {
+        account: AccountId,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed: bool,
     },
     /// Sends a template to many people, one message each: for every row the
     /// template's subject and bodies are filled with the row's values, and
@@ -2735,6 +2750,9 @@ pub enum Event {
     /// The message templates after a change made here, by name, replacing
     /// what was known.
     TemplatesChanged(Vec<Template>),
+    MergeHistoryChanged {
+        account: AccountId,
+    },
     /// The reply reminders after a change made here, replacing what was
     /// known.
     ReplyRemindersChanged(Vec<ReplyReminder>),
@@ -5434,12 +5452,14 @@ mod tests {
         assert!(!format!("{review:?}").contains("private@example.org"));
         round_trip(&Response::ContactRosterReview(crate::ContactRosterReview {
             outcomes: vec![crate::ContactRosterAction::Add],
+            work_changes: Default::default(),
             version: Bytes(vec![1]),
         }));
         let commit = Command::ImportContactRoster {
             rows,
             expected: Bytes(vec![1]),
             fill_empty: false,
+            replace_rows: vec![],
         };
         round_trip(&commit);
         assert!(!format!("{commit:?}").contains("private@example.org"));
@@ -6170,7 +6190,11 @@ mod tests {
             expected_sender: Some("ada@example.org".into()),
             expected_mailbox: None,
             compose: ComposeId(100),
-            rows: vec![MergeRow { to: ada, values }],
+            rows: vec![MergeRow {
+                to: ada,
+                values,
+                personal_file: None,
+            }],
         };
         let legacy = Command::SendMerge {
             request: merge.clone(),
