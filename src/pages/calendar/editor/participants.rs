@@ -11,6 +11,7 @@ use fluxmail_proto::{
 };
 use nsh_core::prelude::*;
 
+use super::super::moves::role_key;
 use crate::{
     i18n::tr,
     recipient::{mailbox_key, recipient_address, split_display_address, tokens},
@@ -137,15 +138,6 @@ fn additions(rows: &[Participant], input: &str) -> Result<(Vec<Participant>, usi
         return Err(1);
     }
     Ok((additions, skipped))
-}
-
-fn role_key(role: ParticipantRole) -> &'static str {
-    match role {
-        ParticipantRole::Required => "calendar.team.roster.required",
-        ParticipantRole::Optional => "calendar.team.roster.optional",
-        ParticipantRole::Chair => "calendar.team.roster.chair",
-        ParticipantRole::NonParticipant => "calendar.team.observer",
-    }
 }
 
 #[derive(Clone, Copy)]

@@ -1,6 +1,6 @@
 //! Match by the original occurrence, including moved shifts. Keep only
 //! indexes in the pager so even a large file formats one page at a time.
-use super::{Icon, Review, range, stamp, ui};
+use super::{Icon, Review, range, roster, stamp, ui};
 use fluxmail_proto::{EventOverride, EventTime, EventZone, ScheduleChange};
 use nsh_core::prelude::*;
 use std::{collections::BTreeMap, rc::Rc};
@@ -62,7 +62,11 @@ fn changes(row: &ScheduleChange) -> Vec<Change> {
         .collect()
 }
 
-fn exception(change: Option<&EventOverride>) -> String {
+fn has_roster(change: &EventOverride) -> bool {
+    change.replace_attendees || !change.attendees.is_empty()
+}
+
+fn exception(change: Option<&EventOverride>, compare_people: bool) -> String {
     let Some(item) = change else {
         return nsh_core::t!("calendar.schedule.regular");
     };
@@ -99,20 +103,19 @@ fn exception(change: Option<&EventOverride>) -> String {
             "calendar.schedule.busy"
         }));
     }
-    if item.replace_attendees || !item.attendees.is_empty() {
-        let addresses = if item.attendees.is_empty() {
-            nsh_core::t!("calendar.schedule.cleared")
+    if compare_people {
+        lines.push(nsh_core::t!(if item.replace_attendees {
+            "calendar.schedule.full_list"
+        } else if item.attendees.is_empty() {
+            "calendar.schedule.same_list"
         } else {
-            item.attendees
-                .iter()
-                .map(|person| person.address.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        lines.push(nsh_core::t!(
-            "calendar.schedule.people",
-            addresses = addresses
-        ));
+            "calendar.schedule.list_changes"
+        }));
+        if !item.attendees.is_empty() {
+            lines.push(roster(&item.attendees));
+        } else if item.replace_attendees {
+            lines.push(nsh_core::t!("calendar.schedule.cleared"));
+        }
     }
     lines.join("\n").replace(['\u{202e}', '\u{202d}'], "")
 }
@@ -131,17 +134,18 @@ fn detail(row: &ScheduleChange, change: Change) -> Option<String> {
         Change::Exception(before, after) => {
             let old = before.and_then(|i| previous?.overrides.get(i));
             let new = after.and_then(|i| row.incoming.overrides.get(i));
+            let compare_people = old.is_some_and(has_roster) || new.is_some_and(has_roster);
             let date = stamp(&new.or(old)?.recurrence_id)?;
             let mut lines = vec![nsh_core::t!("calendar.schedule.instance", date = date)];
             if previous.is_some() {
                 lines.push(nsh_core::t!(
                     "calendar.schedule.old_shift",
-                    details = exception(old)
+                    details = exception(old, compare_people)
                 ));
             }
             lines.push(nsh_core::t!(
                 "calendar.schedule.new_shift",
-                details = exception(new)
+                details = exception(new, compare_people)
             ));
             lines.join("\n")
         }

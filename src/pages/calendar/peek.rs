@@ -926,7 +926,7 @@ fn named(participant: &Participant) -> String {
         .map_or_else(|| participant.address.clone(), str::to_owned)
 }
 
-fn person(participant: &Participant) -> String {
+pub(super) fn person(participant: &Participant) -> String {
     let name = named(participant);
     if name == participant.address {
         name

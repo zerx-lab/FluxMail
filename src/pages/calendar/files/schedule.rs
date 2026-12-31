@@ -3,14 +3,15 @@
 //! individually and never treat missing events as deletions.
 mod instances;
 
-use super::super::{Planner, model};
+use super::super::{Planner, model, moves, peek};
 use crate::{
     i18n::tr,
     store::Message,
     ui::{self, ButtonSize, Icon, Variant},
 };
 use fluxmail_proto::{
-    Bytes, Calendar, CalendarEvent, CalendarSchedule, EventTime, EventZone, ScheduleSource,
+    Bytes, Calendar, CalendarEvent, CalendarSchedule, EventTime, EventZone, Participant,
+    ScheduleSource,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -292,6 +293,34 @@ fn range(start: &EventTime, end: &EventTime) -> String {
     }
 }
 
+fn person(who: &Participant) -> String {
+    // A name in a file cannot introduce a new line of confirmation text.
+    peek::person(who)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn roster(people: &[Participant]) -> String {
+    people
+        .iter()
+        .map(|who| {
+            let detail = nsh_core::t!(
+                "calendar.schedule.guest",
+                person = person(who),
+                role = nsh_core::t!(moves::role_key(who.role)),
+                status = nsh_core::t!(moves::status_key(who.status))
+            );
+            if who.rsvp {
+                nsh_core::t!("calendar.schedule.rsvp", detail = detail)
+            } else {
+                detail
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn describe(event: &CalendarEvent) -> String {
     let mut lines = vec![event.summary.clone(), range(&event.start, &event.end)];
     if let Some(location) = &event.location {
@@ -306,17 +335,17 @@ fn describe(event: &CalendarEvent) -> String {
     if event.transparent {
         lines.push(nsh_core::t!("calendar.available.badge"));
     }
-    if !event.attendees.is_empty() || event.organizer.is_some() {
-        let addresses = event
-            .organizer
-            .iter()
-            .chain(&event.attendees)
-            .map(|p| p.address.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+    if let Some(organizer) = &event.organizer {
+        lines.push(nsh_core::t!(
+            "calendar.field_value",
+            field = nsh_core::t!("mail.reader.invitation.organizer"),
+            value = person(organizer)
+        ));
+    }
+    if !event.attendees.is_empty() {
         lines.push(nsh_core::t!(
             "calendar.schedule.people",
-            addresses = addresses
+            addresses = roster(&event.attendees)
         ));
     }
     if !event.exdates.is_empty() || !event.overrides.is_empty() {
