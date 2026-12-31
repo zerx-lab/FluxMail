@@ -341,7 +341,7 @@ pub(crate) struct Store {
     /// The addresses of cancelled setups whose account may still be listed.
     cancelled_setups: Stored<Vec<EmailAddress>>,
     /// The accounts whose removal is being asked about or carried out.
-    removals: Stored<Vec<AccountId>>,
+    removals: Signal<Vec<AccountId>>,
     /// The first account while it is still signing in: the welcome keeps
     /// its form until the account has servers.
     first_setup: Signal<Option<EmailAddress>>,
@@ -434,7 +434,7 @@ impl Store {
             requests: stored(requests),
             gmail_requests: stored(gmail_requests),
             cancelled_setups: stored(Vec::new()),
-            removals: stored(Vec::new()),
+            removals: signal(Vec::new()),
             first_setup: signal(None),
             next_listener_id: stored(1),
             event_listeners: stored(Vec::new()),
