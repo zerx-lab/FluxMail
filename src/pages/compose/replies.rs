@@ -36,6 +36,10 @@ pub(super) struct History {
 }
 
 impl History {
+    fn pending(&self) -> Option<&async_channel::Sender<()>> {
+        self.opening.as_ref().filter(|job| !job.is_closed())
+    }
+
     /// A pending opening check belongs to the composition and original,
     /// not to the tab body that happened to start it.
     fn resume(&mut self, source: Option<ReplySource>) -> Option<async_channel::Sender<()>> {
@@ -46,10 +50,7 @@ impl History {
             self.first = None;
             self.was_complete = false;
         }
-        self.opening
-            .as_ref()
-            .filter(|job| !job.is_closed())
-            .cloned()
+        self.pending().cloned()
     }
 }
 
@@ -113,10 +114,17 @@ impl Replies {
         // Saving can finish before the first read. Let that read establish
         // its baseline before observing the server's replacement ID. Neither
         // saving nor a switch to an explicit original has to wait.
-        let initial =
-            untracked(|| store.reply_source(compose, quote.with(|draft| draft.as_ref()?.reply_of)))
-                .filter(|id| matches!(id, ReplySource::SavedDraft(_)))
-                .map(|id| signal(Some(id)));
+        // A remount may already see the new ID. Join the in-flight read
+        // before following the replacement, even across a tab switch.
+        let initial = history
+            .with(|history| history.pending().and(history.source))
+            .or_else(|| {
+                untracked(|| {
+                    store.reply_source(compose, quote.with(|draft| draft.as_ref()?.reply_of))
+                })
+            })
+            .filter(|id| matches!(id, ReplySource::SavedDraft(_)))
+            .map(|id| signal(Some(id)));
         let source = computed(move || {
             let original = quote.with(|draft| draft.as_ref()?.reply_of);
             initial

@@ -81,6 +81,7 @@ fn identical_parent_headers_are_scoped_to_one_account_and_must_be_present() {
         parent: parent.map(str::to_owned),
         sent: Vec::new(),
         queued: Vec::new(),
+        sent_elsewhere: Vec::new(),
         comparable: false,
         history_gap: None,
     };

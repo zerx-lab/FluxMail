@@ -3,20 +3,25 @@ use super::*;
 
 #[component]
 fn SavedReply() -> impl IntoElement {
-    server_draft(Check::Ready)
+    server_draft(Check::Ready, false)
 }
 
 #[component]
 fn SlowSavedReply() -> impl IntoElement {
-    server_draft(Check::Slow)
+    server_draft(Check::Slow, false)
 }
 
 #[component]
 fn StuckSavedReply() -> impl IntoElement {
-    server_draft(Check::Stuck)
+    server_draft(Check::Stuck, false)
 }
 
-fn server_draft(opening: Check) -> impl IntoElement {
+#[component]
+fn SavedTab() -> impl IntoElement {
+    server_draft(Check::Slow, true)
+}
+
+fn server_draft(opening: Check, workbench: bool) -> impl IntoElement {
     let told = signal(Vec::new());
     let engine = Scripted::new(
         Case {
@@ -44,6 +49,13 @@ fn server_draft(opening: Check) -> impl IntoElement {
     let nav = Nav::new();
     provide_context(nav);
     provide_context(crate::extensions::Extensions::new());
+    if workbench {
+        ui::provide_today();
+        pages::ensure_compose_cache(nav);
+        pages::provide_book();
+        pages::provide_label_dialogs();
+        pages::provide_export_dialog();
+    }
     track_history(opening);
     on_host_event("replace-header", move |value| match value.as_str() {
         Some("other") => engine
@@ -66,13 +78,28 @@ fn server_draft(opening: Check) -> impl IntoElement {
             pages::edit_draft(store, nav, id);
         }
     });
-    view()
-        .flex_1()
-        .child(text(move || {
-            told.with(|log| format!("Told: {}", log.join(", ")))
-        }))
-        .child(pages::mobile_compose_dialog())
-        .child(ui::notification_layer(store.notifications(), None))
+    let content = move || {
+        view()
+            .flex_1()
+            .child(text(move || {
+                told.with(|log| format!("Told: {}", log.join(", ")))
+            }))
+            .child(if workbench {
+                when(
+                    move || store.load() == Load::Ready,
+                    pages::workbench_surface,
+                )
+                .into_element()
+            } else {
+                pages::mobile_compose_dialog().into_element()
+            })
+            .child(ui::notification_layer(store.notifications(), None))
+    };
+    if workbench {
+        app_window().id("main").content(content).into_element()
+    } else {
+        content().into_element()
+    }
 }
 
 fn save(app: &mut Headless) {
@@ -163,6 +190,37 @@ fn another_parent_an_adopted_message_and_a_plain_draft_do_not_inherit_the_warnin
             change_to != "plain"
         );
     }
+}
+
+#[test]
+fn saving_then_remounting_a_tab_waits_for_the_original_server_draft_check() {
+    let mut app = start(Root::of::<SavedTab>());
+    app.wait_for("Told: check 1").unwrap();
+    change(&mut app, "just-before-send");
+    app.type_text("label:Subject", " edited").unwrap();
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("text:/save plain replacing 6/").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for_gone(SEND, LONG).unwrap();
+    app.press("role:tab[/Orbit/]").unwrap();
+    app.wait_for(SEND).unwrap();
+    app.answer_dialogs_myself();
+    app.press(SEND).unwrap();
+    app.run_for(SLOW).unwrap();
+    app.wait_until("replacement checked", LONG, |screen| {
+        !screen.dialogs().is_empty() || screen.matches("text:/reviewed 7/").unwrap()
+    })
+    .unwrap();
+    assert!(
+        !app.screen().matches("text:/reviewed 7/").unwrap(),
+        "The replacement was submitted before the history change could be reviewed"
+    );
+    assert_eq!(
+        app.pending_dialog().unwrap().title.as_deref(),
+        Some("The available reply history changed")
+    );
+    app.answer_dialog(Press("Keep draft".into())).unwrap();
+    app.wait_for(LOST).unwrap();
 }
 
 #[test]
