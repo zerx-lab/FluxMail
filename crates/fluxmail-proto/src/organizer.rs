@@ -683,6 +683,10 @@ pub struct OrganizerItem {
     /// in this account, including other months, statuses and pages.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub expense_matches: u32,
+    /// Same count as above for each independent additional invoice,
+    /// in its original order, including zeros for unnumbered invoices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_matches: Vec<u32>,
     pub reminder: Option<ReplyReminder>,
     /// Last successful one-click POST for this list (or this individual
     /// message in the detail view). The list may still send more mail.

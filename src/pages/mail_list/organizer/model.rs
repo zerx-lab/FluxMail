@@ -275,6 +275,7 @@ pub(super) fn same_claim(reviewed: &OrganizerItem, latest: &OrganizerItem) -> bo
         && reviewed.message.from == latest.message.from
         && reviewed.record == latest.record
         && reviewed.expense_matches == latest.expense_matches
+        && reviewed.additional_matches == latest.additional_matches
 }
 
 pub(super) fn overdue(row: &OrganizerItem, now: i64) -> bool {

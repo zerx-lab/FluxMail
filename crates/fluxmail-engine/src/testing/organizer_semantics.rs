@@ -2163,3 +2163,81 @@ fn per_account_attachment_cache_counts_and_evicts_only_its_own_unpinned_parts() 
     assert_eq!(db.prune_parts_for(Some(owner), 0).unwrap(), 4);
     assert_eq!(amounts(&db, None), (13, 0));
 }
+
+#[test]
+fn organizer_counts_each_invoice_but_pages_and_filters_each_mail_once() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let trip = insert(&mut db, inbox, mail(1, "Trip", &[]));
+    let old = insert(&mut db, inbox, mail(2, "Old", &[]));
+    let ticket = |n: &str, status| Expense {
+        number: n.to_owned(),
+        ..expense(status)
+    };
+    db.set_message_record(
+        trip,
+        &MessageRecord {
+            expense: Some(Expense {
+                additional: vec![
+                    ticket(" HOTEL-123 ", ExpenseStatus::Submitted),
+                    ticket(" ", ExpenseStatus::Pending),
+                    ticket("hotel-123", ExpenseStatus::Pending),
+                ],
+                ..ticket("hotel-123", ExpenseStatus::Ignored)
+            }),
+            other_expenses: vec![ticket("HOTEL-123", ExpenseStatus::Submitted)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.set_message_record(
+        old,
+        &MessageRecord {
+            expense: Some(ticket("hotel-123", ExpenseStatus::Reimbursed)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut request = query(OrganizerView::Expenses(ExpenseFilter::All));
+    request.account = Some(who);
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 2);
+    let trip_row = page
+        .items
+        .iter()
+        .find(|row| row.message.id == trip)
+        .unwrap();
+    assert_eq!(trip_row.expense_matches, 0);
+    assert_eq!(trip_row.additional_matches, [2, 0, 2]);
+    assert_eq!(
+        page.items
+            .iter()
+            .find(|row| row.message.id == old)
+            .unwrap()
+            .expense_matches,
+        2
+    );
+    request.text = "hotel-123".to_owned();
+    for filter in [
+        ExpenseFilter::Status(ExpenseStatus::Submitted),
+        ExpenseFilter::SameNumber { except: old },
+    ] {
+        request.view = OrganizerView::Expenses(filter);
+        let page = db.organizer(&request).unwrap();
+        assert_eq!(page.rows, 1);
+        assert_eq!(page.items.first().unwrap().message.id, trip);
+    }
+    request.text.clear();
+    request.view = OrganizerView::Expenses(ExpenseFilter::Duplicates);
+    request.limit = 1;
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 2);
+    request.after = page.next;
+    let next = db.organizer(&request).unwrap();
+    assert!(next.next.is_none());
+    assert_ne!(
+        page.items.first().unwrap().message.id,
+        next.items.first().unwrap().message.id
+    );
+}
