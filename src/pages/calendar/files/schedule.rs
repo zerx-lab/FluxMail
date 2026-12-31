@@ -6,6 +6,7 @@ mod instances;
 use super::super::{Planner, model, moves, peek};
 use crate::{
     i18n::tr,
+    mail_security::review_text,
     store::Message,
     ui::{self, ButtonSize, Icon, Variant},
 };
@@ -294,11 +295,7 @@ fn range(start: &EventTime, end: &EventTime) -> String {
 }
 
 fn person(who: &Participant) -> String {
-    // A name in a file cannot introduce a new line of confirmation text.
-    peek::person(who)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    review_text(&peek::person(who))
 }
 
 fn roster(people: &[Participant]) -> String {
@@ -325,7 +322,9 @@ fn field_value(field: &'static str, value: &str) -> String {
     let value = if value.is_empty() {
         nsh_core::t!("calendar.schedule.cleared")
     } else {
-        value.to_owned()
+        // Only the preview supplies line breaks between fields. Show any
+        // in the file as codes and distinguish those from literal markers.
+        review_text(value)
     };
     nsh_core::t!(
         "calendar.field_value",
@@ -335,7 +334,7 @@ fn field_value(field: &'static str, value: &str) -> String {
 }
 
 fn describe(event: &CalendarEvent, show_status: bool) -> String {
-    let mut lines = vec![event.summary.clone(), range(&event.start, &event.end)];
+    let mut lines = vec![review_text(&event.summary), range(&event.start, &event.end)];
     if show_status {
         let status = match event.status {
             EventStatus::Tentative => "mail.reader.invitation.tentative",
