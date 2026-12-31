@@ -204,6 +204,41 @@ fn roster_rechecks_the_exact_input_and_local_association_before_any_write() {
 }
 
 #[test]
+fn roster_filling_keeps_what_the_address_book_does_not_show_on_a_card() {
+    let rig = rig();
+    // Over the size limit, so the contact has no picture while its card does.
+    let photo = "A".repeat(7_000_000);
+    let kept = [
+        "EMAIL;TYPE=X400:c=gb ada".to_owned(),
+        "TEL;TYPE=CELL:555".to_owned(),
+        "TEL;TYPE=MAIN:555".to_owned(),
+        format!("PHOTO:data:image/png;base64,{photo}"),
+    ];
+    import(
+        &rig,
+        &format!(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:ada\r\nFN:Ada\r\n\
+             EMAIL:ada@example.org\r\n{}\r\nEND:VCARD\r\n",
+            kept.join("\r\n")
+        ),
+    )
+    .unwrap();
+    let rows = [Row {
+        organization: "Acme".into(),
+        ..row("Ada", "ada@example.org")
+    }];
+    commit(&rig, &rows, review(&rig, &rows), true).unwrap();
+
+    let id = contacts(&rig)[0].id;
+    let card = state_of(&rig, id).unwrap().vcard.unwrap();
+    let card = card.replace("\r\n ", "");
+    assert!(card.contains("ORG:Acme"));
+    for line in kept {
+        assert!(card.contains(&line), "lost {:.40}", line);
+    }
+}
+
+#[test]
 fn roster_aborts_insertions_if_a_later_saved_card_cannot_be_updated_safely() {
     let rig = rig();
     let mut storage = rig.fx.storage.clone();

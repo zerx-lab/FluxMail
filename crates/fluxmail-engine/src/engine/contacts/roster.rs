@@ -356,7 +356,10 @@ impl ContactRosterWrite {
                 return Err(StorageError::Duplicate);
             };
             card.ensure_uid(&uid);
-            card.apply(fields, at);
+            // What the card holds and the address book does not show stays.
+            let kept =
+                super::keeping(card.fields(), fields).map_err(|_| StorageError::Duplicate)?;
+            card.apply(&kept, at);
             *text = card.serialize();
         }
         Ok(held)
