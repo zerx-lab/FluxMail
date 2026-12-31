@@ -92,6 +92,9 @@ pub(crate) fn finish(
     status: MergeStatus,
 ) -> Result<bool, StorageError> {
     write(db, |txn| {
+        if status == MergeStatus::Sent {
+            crate::outbox::remember_direct_reply(txn, id)?;
+        }
         if !crate::outbox::delete(txn, id)? {
             return Ok(false);
         }

@@ -38,6 +38,7 @@ thread_local! {
     static ORIGINAL_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ALREADY_REPLIED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
     static OLDER_SENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SENT_ELSEWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn delivery(id: i64) -> MessageSummary {
@@ -273,6 +274,11 @@ impl Backend for ScriptedBackend {
                     history_gap: OLDER_SENT
                         .get()
                         .then_some(fluxmail_proto::ReplyHistoryGap::OlderMessages),
+                    sent_elsewhere: SENT_ELSEWHERE
+                        .get()
+                        .then(|| OutboxId::new(9))
+                        .into_iter()
+                        .collect(),
                     sent: Vec::new(),
                     queued: ALREADY_REPLIED
                         .get()
@@ -689,6 +695,7 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     on_host_event("signed-replies", move |_| SIGNED_MAIL.set(true));
     on_host_event("already-replied", move |_| ALREADY_REPLIED.set(true));
     on_host_event("older-sent", move |_| OLDER_SENT.set(true));
+    on_host_event("sent-elsewhere", move |_| SENT_ELSEWHERE.set(true));
     on_host_event("switch-mailbox", move |_| {
         ORIGINAL_GONE.set(true);
         store.apply(Event::AccountUpdated(Account {
@@ -1295,14 +1302,26 @@ fn a_quick_reply_during_sync_keeps_the_text_and_marks_other_replies_unknown() ->
 
 #[test]
 fn a_quick_reply_with_another_outgoing_answer_stays_in_the_composer() -> Result<(), String> {
+    quick_reply_held("already-replied", "text:/Sent 0 · Outbox 1/")
+}
+
+#[test]
+fn a_quick_reply_after_a_cross_account_delivery_stays_in_the_composer() -> Result<(), String> {
+    quick_reply_held(
+        "sent-elsewhere",
+        "text:/Sent via other accounts 1 · Outbox 0/",
+    )
+}
+
+fn quick_reply_held(event: &'static str, summary: &str) -> Result<(), String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
     app.press("Finish sync")?;
-    app.send_host_event("already-replied", nsh_core::JsonValue::Null)?;
+    app.send_host_event(event, nsh_core::JsonValue::Null)?;
     app.press("Incoming mail")?;
     app.press("id:dynamic-island-send")?;
     app.wait_for("role:button[Save draft]")?;
-    app.wait_for("text:/Sent 0 · Outbox 1/")?;
+    app.wait_for(summary)?;
     if app.screen().matches("id:dynamic-island-undo")? {
         return Err("A second reply was queued from the notification".into());
     }

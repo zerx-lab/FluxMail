@@ -648,6 +648,55 @@ pub(crate) fn set_uncertain(db: &DatabaseConnection, id: OutboxId) -> Result<(),
     })
 }
 
+/// Only the real local original and the submitting account can establish
+/// this link. Run in the transaction that removes the accepted queue row.
+pub(crate) fn remember_direct_reply(
+    db: &impl ConnectionTrait,
+    id: OutboxId,
+) -> Result<(), StorageError> {
+    use crate::entity::reply_delivery::{ActiveModel, Entity};
+    // Most outgoing entries are not replies. Do not load their envelopes,
+    // hidden copies or raw MIME as part of bookkeeping.
+    let Some(row) = select()
+        .filter(outbox::Column::Id.eq(id.get()))
+        .filter(outbox::Column::ReplyOf.is_not_null())
+        .into_model::<Row>()
+        .one(db)
+        .map_err(backend)?
+    else {
+        return Ok(());
+    };
+    let entry = row.into_entry(Vec::new())?;
+    if let Some(fluxmail_proto::ReplySource::Original(original)) = entry.reply_source()
+        && let Some(owner) = crate::messages::location(db, original)?
+        && owner.account != entry.item.account
+    {
+        Entity::insert(ActiveModel {
+            id: Set(id.get()),
+            message_id: Set(original.get()),
+            account_id: Set(entry.item.account.get()),
+        })
+        .exec(db)
+        .map_err(backend)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sent_elsewhere(
+    db: &DatabaseConnection,
+    original: MessageId,
+) -> Result<Vec<OutboxId>, StorageError> {
+    use crate::entity::reply_delivery::{Column, Entity};
+    Ok(Entity::find()
+        .filter(Column::MessageId.eq(original.get()))
+        .order_by_asc(Column::Id)
+        .all(db)
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| OutboxId::new(row.id))
+        .collect())
+}
+
 pub(crate) fn delete(db: &impl ConnectionTrait, id: OutboxId) -> Result<bool, StorageError> {
     let deleted = outbox::Entity::delete_by_id(id.get())
         .exec(db)

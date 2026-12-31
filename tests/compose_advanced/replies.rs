@@ -92,10 +92,10 @@ fn a_different_sender_still_prompts_without_showing_their_outbox_details() {
     check_queued(true);
 }
 
-fn check_queued(other_account: bool) {
-    let dir = tempdir().unwrap();
-    let mut app = begin(dir.path());
-    let mut db = storage(dir.path());
+fn queue_reply(
+    db: &mut impl Storage,
+    other_account: bool,
+) -> (fluxmail_proto::MessageId, fluxmail_proto::OutboxId) {
     let original = db
         .messages(MessageScope::Role(MailboxRole::Inbox), None, 1)
         .unwrap()
@@ -112,25 +112,62 @@ fn check_queued(other_account: bool) {
     } else {
         (original.account, "ada@example.org")
     };
-    db.enqueue_outbox(NewOutbox {
-        compose: ComposeId(300),
-        account,
-        kind: OutboxKind::Send,
-        subject: "Pending reply".into(),
-        raw: b"Subject: Pending reply\r\n\r\nOK".to_vec(),
-        envelope: Envelope::new(sender, vec!["grace@example.org".into()]),
-        to: vec![],
-        replaces: None,
-        reply_of: Some(original.id),
-        forward_of: None,
-        receipt_for: None,
-        queued_at: 1_800_000_002,
-        phase: OutboxPhase::UndoWindow {
-            until: 1_900_000_000,
-        },
-        schedule: None,
-    })
-    .unwrap();
+    let entry = db
+        .enqueue_outbox(NewOutbox {
+            compose: ComposeId(300),
+            account,
+            kind: OutboxKind::Send,
+            subject: "Pending reply".into(),
+            raw: b"Subject: Pending reply\r\n\r\nOK".to_vec(),
+            envelope: Envelope::new(sender, vec!["grace@example.org".into()]),
+            to: vec![],
+            replaces: None,
+            reply_of: Some(original.id),
+            forward_of: None,
+            receipt_for: None,
+            queued_at: 1_800_000_002,
+            phase: OutboxPhase::UndoWindow {
+                until: 1_900_000_000,
+            },
+            schedule: None,
+        })
+        .unwrap();
+    (original.id, entry.item.id)
+}
+
+#[test]
+fn another_accounts_accepted_reply_still_prompts_after_the_queue_row_is_gone() {
+    let dir = tempdir().unwrap();
+    let mut app = begin(dir.path());
+    let mut db = storage(dir.path());
+    let (original, id) = queue_reply(&mut db, true);
+    db.finish_outbox(id, fluxmail_proto::MergeStatus::Sent)
+        .unwrap();
+    drop(db);
+    let db = storage(dir.path());
+    assert_eq!(db.sent_elsewhere(original).unwrap(), [id]);
+    assert!(db.outbox(None).unwrap().is_empty());
+    let summary = "Sent via other accounts 1 · Outbox 0";
+    check(&mut app, summary);
+    let detail = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    assert!(!detail.contains("partner@example.org"));
+    assert!(!detail.contains("Pending reply"));
+    choose(&mut app, "Keep draft");
+    app.wait_until("still editable", GONE, |s| s.enabled(SEND) == Ok(true))
+        .unwrap();
+    app.wait_for("text:/I can help/").unwrap();
+    assert!(db.outbox(None).unwrap().is_empty());
+    check(&mut app, summary);
+    choose(&mut app, "Reply anyway");
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    assert_eq!(db.outbox(None).unwrap().len(), 1);
+}
+
+fn check_queued(other_account: bool) {
+    let dir = tempdir().unwrap();
+    let mut app = begin(dir.path());
+    let mut db = storage(dir.path());
+    queue_reply(&mut db, other_account);
     check(&mut app, "Sent 0 · Outbox 1");
     let previous = app.screen().dialogs().len();
     choose(&mut app, "View queued replies");

@@ -1876,6 +1876,11 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| outbox::set_uncertain(db, id))
     }
 
+    fn sent_elsewhere(&self, original: MessageId) -> Result<Vec<OutboxId>, StorageError> {
+        self.worker
+            .run(move |db| outbox::sent_elsewhere(db, original))
+    }
+
     fn finish_outbox(
         &mut self,
         id: OutboxId,

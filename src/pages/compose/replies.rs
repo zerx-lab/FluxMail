@@ -22,6 +22,14 @@ pub(super) enum Review {
 }
 
 fn counts(current: &ReplyActivity) -> String {
+    if !current.sent_elsewhere.is_empty() {
+        return nsh_core::t!(
+            "compose.replies.across_accounts",
+            sent = current.sent.len(),
+            other = current.sent_elsewhere.len(),
+            queued = current.queued.len()
+        );
+    }
     nsh_core::t!(
         "compose.replies.found",
         sent = current.sent.len(),
@@ -46,6 +54,10 @@ fn newly_arrived(current: &ReplyActivity, prior: Option<&ReplyActivity>) -> bool
             && current.parent == prior.parent
             && current.account == prior.account
             && (current.sent.iter().any(|sent| !prior.sent.contains(sent))
+                || current
+                    .sent_elsewhere
+                    .iter()
+                    .any(|id| !prior.sent_elsewhere.contains(id))
                 || current.queued.iter().any(|id| !prior.queued.contains(id)))
     })
 }
@@ -98,7 +110,7 @@ impl Replies {
             }
             let mut parts = Vec::new();
             if let Some(activity) = found.as_deref()
-                && (!activity.sent.is_empty() || !activity.queued.is_empty())
+                && activity.has_replies()
             {
                 parts.push(counts(activity));
             }
@@ -126,7 +138,7 @@ impl Replies {
         {
             return Ok(Review::Send(None));
         }
-        if current.sent.is_empty() && current.queued.is_empty() {
+        if !current.has_replies() {
             return Ok(Review::Send(Some(current)));
         }
         let title = if newly_arrived(&current, prior.as_deref()) {
@@ -147,6 +159,24 @@ impl Replies {
             lines.push(unknown(Some(&current)));
         }
         lines.push(nsh_core::t!("compose.replies.keep_hint"));
+        // A delivery receipt for a different account is evidence, not
+        // permission to expose that account's private copy here.
+        if latest.is_none() && current.queued.is_empty() {
+            let answer = ui::choose_text(
+                title,
+                lines.join("\n"),
+                [
+                    ("keep", "compose.replies.keep"),
+                    ("send", "compose.replies.send"),
+                ],
+            )
+            .await?;
+            return Ok(if answer.as_deref() == Some("send") {
+                Review::Send(Some(current))
+            } else {
+                Review::Keep
+            });
+        }
         let inspect = if latest.is_some() {
             "compose.replies.view"
         } else {

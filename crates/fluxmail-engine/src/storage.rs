@@ -1696,8 +1696,14 @@ pub trait Storage: Send {
         self.finish_outbox(id, fluxmail_proto::MergeStatus::Unknown)
     }
 
+    /// Accepted direct replies sent via another account on this device.
+    /// Use the original local message id only. Oldest outbox id first.
+    fn sent_elsewhere(&self, original: MessageId) -> Result<Vec<OutboxId>, StorageError>;
+
     /// Only the caller with evidence of acceptance or cancellation supplies
     /// a final status. A disappearing entry is never proof of delivery.
+    /// Keep the original id of a cross-account reply atomically with
+    /// removing the queue row, only on confirmed acceptance.
     fn finish_outbox(
         &mut self,
         id: OutboxId,
@@ -3287,6 +3293,25 @@ pub struct OutboxEntry {
     /// envelope names only the others
     /// ([`set_outbox_recipients`](Storage::set_outbox_recipients)).
     pub reached: bool,
+}
+
+impl OutboxEntry {
+    /// A restored answer may have only a saved draft's In-Reply-To.
+    /// Only an explicit original can be matched across accounts.
+    pub fn reply_source(&self) -> Option<fluxmail_proto::ReplySource> {
+        use fluxmail_proto::ReplySource;
+        if self.item.kind == OutboxKind::Send
+            && self.item.state != OutboxState::Returned
+            && self.receipt_for.is_none()
+            && self.dispatch.is_none()
+        {
+            self.reply_of
+                .map(ReplySource::Original)
+                .or_else(|| self.replaces.map(ReplySource::SavedDraft))
+        } else {
+            None
+        }
+    }
 }
 
 /// The text one recipient gets instead of the entry's message, to queue with

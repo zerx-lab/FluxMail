@@ -43,6 +43,10 @@ pub struct ReplyActivity {
     pub account: AccountId,
     pub sent: Vec<SentReply>,
     pub queued: Vec<OutboxId>,
+    /// Locally confirmed submissions via another account, tied to this
+    /// exact original. Never expose that account's recipients or messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_elsewhere: Vec<OutboxId>,
     /// The original and its Message-ID are held here, and all Sent folders
     /// are readable with no known gaps in their synchronized headers.
     /// Callers still check the account's current sync state separately.
@@ -53,6 +57,10 @@ pub struct ReplyActivity {
 }
 
 impl ReplyActivity {
+    pub fn has_replies(&self) -> bool {
+        !self.sent.is_empty() || !self.queued.is_empty() || !self.sent_elsewhere.is_empty()
+    }
+
     /// A plain saved draft has no parent. A new reply may have been
     /// composed directly from an original with no usable Message-ID.
     pub fn is_reply(&self) -> bool {
