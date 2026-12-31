@@ -293,6 +293,7 @@
   "attachments.versions.large": "无法完整比较。请使用每份不超过 2,048 段、正文不超过 512 KiB 的较小文件。",
   "attachments.versions.local": "请先将两份文件保存到本机。此次操作没有下载文件。",
   "attachments.versions.incomplete": "无法完整比较文字。请使用纯文本或不含扫描件、图形、待处理修订、动态域、特殊符号及脚注尾注的 DOCX。",
+  "attachments.versions.direction": "正文含文字方向控制符，可能改变文字和数字的显示顺序。已停止对照，请核对原件。",
   "attachments.versions.before": "原版 · %{name}",
   "attachments.versions.after": "新版 · %{name}",
   "attachments.versions.original": "打开原信",

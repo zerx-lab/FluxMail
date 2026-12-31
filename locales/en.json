@@ -293,6 +293,7 @@
   "attachments.versions.large": "Cannot compare the full texts. Use smaller files with up to 2,048 paragraphs and 512 KiB of text each.",
   "attachments.versions.local": "Both files must be available on this device. No files were downloaded.",
   "attachments.versions.incomplete": "Cannot compare the full texts. Use plain text or DOCX without scans, drawings, pending revisions, fields, symbols or notes.",
+  "attachments.versions.direction": "Comparison stopped. Text direction controls can change the order of letters and digits. Check the original documents.",
   "attachments.versions.before": "Earlier · %{name}",
   "attachments.versions.after": "Later · %{name}",
   "attachments.versions.original": "Open source message",
