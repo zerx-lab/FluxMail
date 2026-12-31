@@ -162,7 +162,10 @@ impl Panel {
                 self.results.set(Vec::new());
                 Page::Choose
             }
-            Page::Mailbox(_) => Page::Summary,
+            Page::Mailbox(id) => {
+                self.leave_mailbox(id);
+                Page::Summary
+            }
         };
         self.page.set(next);
     }
