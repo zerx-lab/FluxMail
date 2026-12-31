@@ -17,6 +17,8 @@ use super::{BodyResult, Message, MoveReceipt, PendingBody, Store, describe, tran
 /// The most messages one undo command names, as the moves do.
 const UNDO_BATCH: usize = 500;
 
+const PREFETCH_MAX_BYTES: u32 = 4 * 1024 * 1024;
+
 /// How long an undo waits before it asks again about a message that no
 /// listed change names any more.
 const UNDO_RETRY: Duration = Duration::from_millis(500);
@@ -271,14 +273,16 @@ impl Store {
         rx.recv().await.map_err(|_| Message::NotFound)?
     }
 
-    /// Queues message IDs to warm in the in-memory body cache using a single
-    /// background worker so prefetching never contends with interactive loads.
-    pub(crate) fn prefetch_bodies(self, ids: Vec<MessageId>) {
+    /// Warm small local messages one at a time. Large originals wait for a click.
+    pub(crate) fn prefetch_bodies(self, targets: Vec<(MessageId, u32)>) {
         let revision = self.remote_rules_revision.get_untracked();
         let start_worker = self.body_cache.with(|cache| {
             cache.prefetch_queue.clear();
-            for id in ids {
-                if cache.get(id, revision).is_none() && !cache.prefetch_queue.contains(&id) {
+            for (id, size) in targets {
+                if size <= PREFETCH_MAX_BYTES
+                    && cache.get(id, revision).is_none()
+                    && !cache.prefetch_queue.contains(&id)
+                {
                     cache.prefetch_queue.push_back(id);
                 }
             }

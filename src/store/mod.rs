@@ -21,6 +21,7 @@ mod attachments;
 #[cfg(test)]
 mod attachments_tests;
 mod avatars;
+mod body_cache;
 mod calendar;
 mod card_dav;
 mod cloud;
@@ -168,6 +169,7 @@ type Open = fn() -> BoxFuture<Result<SharedBackend, Failure>>;
 type EventListener = Rc<dyn Fn(&Event)>;
 
 const BODY_CACHE_CAPACITY: usize = 64;
+const BODY_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long the mail must stay as it is before views read a burst of
 /// changes, and how many such pauses they wait for at most.
@@ -183,7 +185,8 @@ struct PendingBody {
 
 #[derive(Default)]
 struct BodyCache {
-    entries: HashMap<MessageId, (u64, Rc<MessageBody>)>,
+    entries: HashMap<MessageId, (u64, Rc<MessageBody>, usize)>,
+    bytes: usize,
     pending: HashMap<MessageId, PendingBody>,
     /// The laid-out height of each cached body's HTML view, so a message
     /// opened again reserves its final size before its web view is ready.
@@ -198,8 +201,8 @@ impl BodyCache {
         let body = self
             .entries
             .get(&id)
-            .filter(|(rev, _)| *rev == revision)
-            .map(|(_, body)| Rc::clone(body))?;
+            .filter(|(rev, ..)| *rev == revision)
+            .map(|(_, body, _)| Rc::clone(body))?;
         if let Some(pos) = self.order.iter().position(|known| *known == id) {
             self.order.remove(pos);
         }
@@ -208,24 +211,33 @@ impl BodyCache {
     }
 
     fn insert(&mut self, id: MessageId, revision: u64, body: Rc<MessageBody>) {
-        if let Some(pos) = self.order.iter().position(|known| *known == id) {
-            self.order.remove(pos);
+        self.remove(id);
+        let bytes = body_cache::retained_bytes(&body);
+        if bytes > BODY_CACHE_BYTES {
+            return;
+        }
+        while self.order.len() >= BODY_CACHE_CAPACITY || self.bytes > BODY_CACHE_BYTES - bytes {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            self.evict(evicted);
         }
         self.order.push_back(id);
-        self.entries.insert(id, (revision, body));
-        while self.order.len() > BODY_CACHE_CAPACITY {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
-                self.heights.remove(&evicted);
-            }
+        self.entries.insert(id, (revision, body, bytes));
+        self.bytes += bytes;
+    }
+
+    fn evict(&mut self, id: MessageId) {
+        if let Some((_, _, bytes)) = self.entries.remove(&id) {
+            self.bytes -= bytes;
         }
+        self.heights.remove(&id);
     }
 
     fn remove(&mut self, id: MessageId) {
         self.pending.remove(&id);
         self.prefetch_queue.retain(|queued| *queued != id);
-        self.entries.remove(&id);
-        self.heights.remove(&id);
+        self.evict(id);
         if let Some(pos) = self.order.iter().position(|known| *known == id) {
             self.order.remove(pos);
         }
@@ -240,6 +252,7 @@ impl BodyCache {
     fn forget_read(&mut self) {
         self.prefetch_queue.clear();
         self.entries.clear();
+        self.bytes = 0;
         self.heights.clear();
         self.order.clear();
     }

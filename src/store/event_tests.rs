@@ -28,6 +28,7 @@ const ACCOUNT: AccountId = AccountId::new(1);
 const OTHER: AccountId = AccountId::new(2);
 const MESSAGE: MessageId = MessageId::new(42);
 const SECOND: MessageId = MessageId::new(43);
+const LARGE: MessageId = MessageId::new(44);
 const INBOX: MailboxId = MailboxId::new(1);
 const ARCHIVE: MailboxId = MailboxId::new(2);
 const GRACE: &str = "grace@example.org";
@@ -54,6 +55,7 @@ struct Scripted {
     returned: Signal<Vec<i64>>,
     /// The site icons asked for.
     icons: Signal<u32>,
+    reads: Signal<Vec<(i64, bool)>>,
 }
 
 impl Scripted {
@@ -103,13 +105,20 @@ impl Backend for Scripted {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let held = self.held.1.clone();
         let answer = match query {
-            Query::ReaderBody { id, .. } => {
+            Query::ReaderBody { id, local_only } => {
+                self.reads
+                    .update(|reads| reads.push((id.get(), local_only)));
                 return Box::pin(async move {
                     held.recv().await.ok();
-                    let body = serde_json::from_value(serde_json::json!({
+                    let mut body: MessageBody = serde_json::from_value(serde_json::json!({
                         "id": id, "cc": [], "bcc": [], "reply_to": [], "attachments": []
                     }))
                     .unwrap();
+                    if id == LARGE {
+                        let mut text = String::with_capacity(BODY_CACHE_BYTES);
+                        text.push_str("invoice");
+                        body.text = Some(text);
+                    }
                     Ok(Response::ReaderBody(Some(body)))
                 });
             }
@@ -205,6 +214,7 @@ fn Probe() -> impl IntoElement {
     let undos = signal(0);
     let returned = signal(Vec::new());
     let icons = signal(0);
+    let reads = signal(Vec::new());
     let engine = Rc::new(Scripted {
         sender,
         events,
@@ -215,6 +225,7 @@ fn Probe() -> impl IntoElement {
         undos,
         returned,
         icons,
+        reads,
     });
     ENGINE.set(Some(Rc::clone(&engine)));
     let store = Store::start(|| {
@@ -229,6 +240,20 @@ fn Probe() -> impl IntoElement {
     ui::appearance::apply(prefs);
 
     let body = signal("unread");
+    on_host_event("prefetch", move |_| {
+        store.prefetch_bodies(vec![(LARGE, 9 * 1024 * 1024), (SECOND, 1024)]);
+    });
+    on_host_event("open large", move |_| {
+        spawn(async move {
+            if let Ok(mail) = store.body(LARGE).await
+                && mail.text.as_deref() == Some("invoice")
+                && store.cached_body(LARGE).is_none()
+                && store.cached_body(SECOND).is_some()
+            {
+                body.set("read without evicting the small neighbor");
+            }
+        });
+    });
     on_host_event("read", move |_| {
         body.set("loading");
         spawn(async move {
@@ -281,6 +306,7 @@ fn Probe() -> impl IntoElement {
             format!("Reminders: {}", store.fired_reminders())
         }))
         .child(text(move || format!("Body: {}", body.get())))
+        .child(text(move || format!("Reads: {:?}", reads.get())))
         .child(text(move || {
             let shown = store.avatar(GRACE, true, true).is_some();
             format!("Photo: {}", if shown { "shown" } else { "none" })
@@ -321,6 +347,18 @@ fn tell(app: &mut Headless, name: &str) {
 fn engine(app: &mut Headless, what: &str) {
     app.send_host_event("engine", serde_json::json!(what))
         .unwrap();
+}
+
+#[test]
+fn only_small_neighbors_are_prefetched_but_a_large_message_can_still_be_read() {
+    let mut app = start(None);
+    engine(&mut app, "answers");
+    tell(&mut app, "prefetch");
+    app.wait_for("Reads: [(43, true)]").unwrap();
+    tell(&mut app, "open large");
+    app.wait_for("Body: read without evicting the small neighbor")
+        .unwrap();
+    assert!(app.shows("Reads: [(43, true), (44, false)]"));
 }
 
 #[test]
