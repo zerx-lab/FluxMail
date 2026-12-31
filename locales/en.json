@@ -1005,7 +1005,7 @@
   "organizer.team.views_search": "Search · %{text}",
   "organizer.team.views_unapplied": "The text you’re still typing won’t be saved.",
   "organizer.team.views_replace_title": "Replace “%{name}”?",
-  "organizer.team.views_replace_detail": "Saved · %{old}\nNew · %{new}",
+  "organizer.team.views_replace_detail": "Saved · %{old}\n\nNew · %{new}",
   "organizer.team.views_replace": "Replace view",
   "organizer.team.views_delete_title": "Delete “%{name}”?",
   "organizer.team.views_delete_detail": "Only this saved view will be removed. Your emails and follow-ups will stay.",

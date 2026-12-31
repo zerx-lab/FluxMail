@@ -57,20 +57,26 @@ fn capture(state: Center) -> Option<Filters> {
 }
 
 fn describe(filters: &Filters) -> String {
+    criteria(filters).join(" · ")
+}
+
+/// Keep fields separate for review. A project may itself contain the
+/// separator and contact label used in the compact list.
+fn criteria(filters: &Filters) -> Vec<String> {
     let mut parts = vec![nsh_core::t!(filter(filters.period).label())];
     let labels = team::Values {
         project: filters.project.as_deref().map(review_text),
         person: filters.person.as_deref().map(review_text),
         owner: filters.owner.as_deref().map(review_text),
     };
-    parts.extend(labels.summary());
+    parts.extend(labels.lines());
     if !filters.text.is_empty() {
         parts.push(nsh_core::t!(
             "organizer.team.views_search",
             text = review_text(&filters.text)
         ));
     }
-    parts.join(" · ")
+    parts
 }
 
 fn current(state: Center) -> Option<AccountId> {
@@ -195,8 +201,8 @@ impl Editor {
                         ),
                         nsh_core::t!(
                             "organizer.team.views_replace_detail",
-                            old = describe(&old.filters),
-                            new = describe(&new.filters)
+                            old = criteria(&old.filters).join("\n"),
+                            new = criteria(&new.filters).join("\n")
                         ),
                         "organizer.team.views_replace",
                     )

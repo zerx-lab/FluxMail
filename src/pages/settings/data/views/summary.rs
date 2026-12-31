@@ -66,7 +66,7 @@ pub(super) fn describe(view: &View) -> String {
 
 pub(super) fn detail(view: &View) -> String {
     match view {
-        View::Task(_) => describe(view),
+        View::Task(p) => task(&p.filters).join("\n"),
         View::Attachment(p) => attachment(&p.filters, true),
     }
 }

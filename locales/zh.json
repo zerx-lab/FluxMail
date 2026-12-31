@@ -1005,7 +1005,7 @@
   "organizer.team.views_search": "搜索 · %{text}",
   "organizer.team.views_unapplied": "尚未应用的输入不会保存。",
   "organizer.team.views_replace_title": "替换「%{name}」吗？",
-  "organizer.team.views_replace_detail": "已保存 · %{old}\n新筛选 · %{new}",
+  "organizer.team.views_replace_detail": "已保存 · %{old}\n\n新筛选 · %{new}",
   "organizer.team.views_replace": "替换视图",
   "organizer.team.views_delete_title": "删除「%{name}」吗？",
   "organizer.team.views_delete_detail": "只删除常用视图，保留邮件和待办。",

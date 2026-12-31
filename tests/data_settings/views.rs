@@ -166,6 +166,68 @@ fn attachment_replacement_distinguishes_the_recent_switch_from_literal_search_wo
 }
 
 #[test]
+fn task_transfer_separates_a_literal_project_from_a_contact_and_escapes_old_line_breaks() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    // An older local view can contain line breaks in a search. The
+    // transfer format rejects them, but it must still show the old value.
+    let owner = storage(dir.path()).accounts().unwrap().remove(0);
+    let key = json!([owner.id, owner.mailbox_fingerprint()]);
+    let mut previous = archive("Orbit · Owner or contact · Robin")["tasks"][0].clone();
+    previous["filters"]["person"] = Value::Null;
+    let mut pasted = previous.clone();
+    pasted["name"] = json!("Pasted");
+    pasted["filters"]["text"] =
+        json!("Contract\r\nOwner or contact · Eve\u{2028}From the transfer");
+    let saved = json!({"fluxmail.task_views": json!([[key, previous], [key, pasted]]).to_string()});
+    fs::write(dir.path().join("storage.json"), saved.to_string()).unwrap();
+
+    let mut incoming = archive("Orbit");
+    incoming["attachments"] = json!([]);
+    let mut second = incoming["tasks"][0].clone();
+    second["name"] = json!("Pasted");
+    incoming["tasks"].as_array_mut().unwrap().push(second);
+    let mut app = on_desktop(dir.path());
+    app.wait_for(PASTE).unwrap();
+    app.scroll(PASTE, px(5000.0)).unwrap();
+    paste(&mut app, &incoming);
+    app.wait_for("Selected 0 of 2").unwrap();
+    app.on_dialog(|prompt| {
+        let (before, after) = prompt
+            .message
+            .as_deref()
+            .unwrap()
+            .strip_prefix("On this device\n")
+            .unwrap()
+            .split_once("\n\nFrom the transfer\n")
+            .unwrap();
+        assert_ne!(before, after);
+        assert!(before.contains("\nProject · Orbit · Owner or contact · Robin\n"));
+        assert!(after.contains("\nProject · Orbit\nOwner or contact · Robin\n"));
+        DialogAnswer::Press("Select replacement".into())
+    });
+    app.press(VIEW).unwrap();
+    app.wait_for("Selected 1 of 2").unwrap();
+    app.on_dialog(|prompt| {
+        let detail = prompt.message.as_deref().unwrap();
+        assert!(detail.contains(
+            "\nSearch · Contract[U+000D][U+000A]Owner or contact · Eve[U+2028]From the transfer\n"
+        ));
+        assert_eq!(
+            detail
+                .lines()
+                .filter(|line| *line == "From the transfer")
+                .count(),
+            1
+        );
+        DialogAnswer::Press("Select replacement".into())
+    });
+    app.press("label:Select Task view · Pasted").unwrap();
+    app.wait_for("Selected 2 of 2").unwrap();
+    apply(&mut app);
+}
+
+#[test]
 fn view_replacement_shows_invisible_characters_on_both_sides_and_keeps_the_raw_filters() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     seed(dir.path());
