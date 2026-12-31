@@ -129,7 +129,7 @@ fn form(editor: Editor, store: Store, prefs: Preferences, original: Workflow) ->
     let title = if editing {
         "workflow.edit"
     } else {
-        "workflow.new"
+        "workflow.new_title"
     };
     let name = signal(original.name.clone());
     let read = signal(original.read);

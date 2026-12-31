@@ -387,7 +387,7 @@ pub(super) fn dialog(
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 604.0))),
         )
         .child(ui::dialog_title_when_with_disabled_close(
-            tr("organizer.team.intake"),
+            tr("organizer.team.intake_title"),
             // The failure and the result have their own Close. While the
             // change runs there is no way out to show.
             move || busy.get() || ready.error().is_some() || outcome.with(Option::is_some),
@@ -431,7 +431,7 @@ pub(super) fn dialog(
             }))
         }));
     ui::modal(
-        tr("organizer.team.intake"),
+        tr("organizer.team.intake_title"),
         px(520.0),
         ui::ModalPlacement::Adaptive,
         close,

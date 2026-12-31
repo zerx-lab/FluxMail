@@ -19,7 +19,7 @@ pub(super) fn count(kind: Kind, record: &MessageRecord) -> usize {
 }
 
 pub(super) fn notice(kind: Kind) -> impl IntoElement {
-    ui::caption(tr(match kind {
+    ui::note(tr(match kind {
         Kind::Task => "organizer.copies.task",
         Kind::Expense => "organizer.copies.expense",
     }))
@@ -213,7 +213,7 @@ pub(super) fn review(
                     .child(ui::note(move || {
                         draft.with(|record| details(kind, record, index.get()).unwrap_or_default())
                     }))
-                    .child(ui::caption(tr("organizer.copies.hint")))
+                    .child(ui::note(tr("organizer.copies.hint")))
                     .child(
                         view()
                             .flex_row()
@@ -240,6 +240,6 @@ pub(super) fn review(
                     )
             },
         )
-        .otherwise(|| ui::caption(tr("organizer.copies.removed"))),
+        .otherwise(|| ui::note(tr("organizer.copies.removed"))),
     )
 }

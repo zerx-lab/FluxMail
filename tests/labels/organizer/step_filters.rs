@@ -62,7 +62,7 @@ fn completing_the_last_open_action_removes_the_row_without_closing_the_follow_up
     press(&mut app, "id:record-actions");
     press(&mut app, "label:Complete action 1, Confirm rates");
     press(&mut app, "role:button[Apply actions]");
-    app.wait_for("Action items · 2/2 done…").unwrap();
+    app.wait_for("2/2 done").unwrap();
     save(&mut app).unwrap();
     app.wait_for(EMPTY).unwrap();
     press(&mut app, FILTER);

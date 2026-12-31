@@ -83,7 +83,7 @@ fn filtered_edits_undo_and_paste_preserve_hidden_actions_and_original_order() {
     app.wait_for("label:Complete action 10, Publish rates")
         .unwrap();
     press(&mut app, APPLY);
-    app.wait_for("Action items · 4/11 done…").unwrap();
+    app.wait_for("4/11 done").unwrap();
     press(&mut app, SAVE);
     app.wait_for_gone(SAVE, GONE).unwrap();
     drop(app);
@@ -148,7 +148,7 @@ fn phone_filters_a_scrolled_full_list_and_toggles_only_the_matching_source_rows(
     app.wait_for("Showing 1").unwrap();
     app.wait_for("label:Complete action 50, Action 50").unwrap();
     press(&mut app, APPLY);
-    app.wait_for("Action items · 1/50 done…").unwrap();
+    app.wait_for("1/50 done").unwrap();
     press(&mut app, SAVE);
     app.wait_for_gone(SAVE, GONE).unwrap();
     drop(app);

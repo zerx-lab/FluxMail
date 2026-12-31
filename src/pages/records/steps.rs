@@ -5,6 +5,7 @@ mod filter;
 mod paste;
 
 use super::{AccountId, MailTask, Message, Store, TaskLabelField, TaskStep, Variant, team, tr, ui};
+use crate::ui::ButtonSize;
 use nsh_core::{geometry::percentage, prelude::*};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,24 +40,28 @@ pub(super) fn review(
     steps: Signal<Vec<TaskStep>>,
     busy: Signal<bool>,
     problem: Signal<Option<Message>>,
-) -> (impl IntoElement, impl IntoElement) {
+) -> (ui::Setting, impl IntoElement) {
     let open = signal(false);
-    let button = ui::button(Variant::Outline, move || {
+    let progress = move || {
         steps.with(|items| {
             if items.is_empty() {
-                nsh_core::t!("office.action.open")
-            } else {
-                nsh_core::t!(
-                    "office.action.count",
-                    done = items.iter().filter(|item| item.done).count(),
-                    total = items.len()
-                )
+                return String::new();
             }
+            nsh_core::t!(
+                "office.action.done_count",
+                done = items.iter().filter(|item| item.done).count(),
+                total = items.len()
+            )
         })
-    })
-    .test_id("record-actions")
-    .disabled(busy)
-    .on_press(move || open.set(true));
+    };
+    let row = ui::setting(tr("office.action.title"))
+        .hint(progress)
+        .control(
+            ui::sized_button(Variant::Outline, ButtonSize::Sm, tr("office.action.open"))
+                .test_id("record-actions")
+                .disabled(busy)
+                .on_press(move || open.set(true)),
+        );
     let dialog = when(
         move || open.get(),
         move || {
@@ -109,7 +114,7 @@ pub(super) fn review(
             )
         },
     );
-    (button, dialog)
+    (row, dialog)
 }
 
 impl Page {
@@ -164,7 +169,7 @@ impl Editor {
             .child(when(
                 move || self.full(),
                 || {
-                    ui::caption(move || {
+                    ui::note(move || {
                         nsh_core::t!("office.action.limit", count = MailTask::MAX_STEPS)
                     })
                 },
@@ -204,7 +209,7 @@ impl Editor {
                             }))
                             .child(self.filters.results(visible)),
                     )
-                    .child(ui::caption(move || {
+                    .child(ui::note(move || {
                         if self.filters.active() {
                             nsh_core::t!("office.action_filter.local")
                         } else {

@@ -250,7 +250,7 @@ fn form(state: Center, rows: Rc<Vec<OrganizerItem>>) -> impl IntoElement {
                             move || fields.mode.get() != Mode::Set,
                             move || ui::note(tr("organizer.schedule.delay")),
                         ))
-                        .child(inherited.then(|| ui::caption(tr("organizer.schedule.local")))),
+                        .child(inherited.then(|| ui::note(tr("organizer.schedule.local")))),
                 ),
         )
         .child(dynamic(move || {

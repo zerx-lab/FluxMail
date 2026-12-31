@@ -385,7 +385,7 @@ pub(super) fn dialog(
                     ui::dialog_body()
                         .gap_3()
                         .child(finding.then(|| {
-                            ui::caption(move || {
+                            ui::note(move || {
                                 if server.checked() {
                                     nsh_core::t!("search.server.once")
                                 } else {

@@ -168,7 +168,7 @@ impl Copies {
                                 .unwrap_or_default()
                         })
                     }))
-                    .child(ui::caption(move || {
+                    .child(ui::note(move || {
                         self.active.with(|v| {
                             let key = v
                                 .as_ref()

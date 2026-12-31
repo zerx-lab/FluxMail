@@ -207,7 +207,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
                 .gap_3()
                 .child(ui::group_heading(letter.subject))
                 .child(ui::note(letter.body))
-                .child(ui::caption(tr("office.forms.preview_hint"))),
+                .child(ui::note(tr("office.forms.preview_hint"))),
             Err(key) => ui::dialog_body().child(ui::inline_error(tr(key))),
         };
         view()

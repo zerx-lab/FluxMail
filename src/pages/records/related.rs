@@ -95,7 +95,8 @@ pub(super) fn review(
     message: MessageId,
     fields: Fields,
     busy: Signal<bool>,
-) -> (impl IntoElement, impl IntoElement) {
+    card: ui::Form,
+) -> (ui::Form, impl IntoElement) {
     let key = stored(untracked(|| store.task_scope(account)));
     let available = computed(move || {
         key.with(|original| original.is_some() && *original == store.task_scope(account))
@@ -109,10 +110,10 @@ pub(super) fn review(
     });
     // Mount the dialog as a sibling of the form's scroll view. Its footer
     // must remain reachable independently of the form's scroll position.
-    (
-        when(
-            move || available.get() && Labels::read(fields).is_some(),
-            move || {
+    let card = card.row_when(
+        move || available.get() && Labels::read(fields).is_some(),
+        move || {
+            ui::setting(tr("organizer.team.related_label")).control(
                 ui::sized_button(
                     Variant::Outline,
                     ButtonSize::Sm,
@@ -123,9 +124,12 @@ pub(super) fn review(
                     if available.get_untracked() {
                         open.set(Labels::read(fields));
                     }
-                })
-            },
-        ),
+                }),
+            )
+        },
+    );
+    (
+        card,
         dynamic(move || {
             let labels = open.get()?;
             Some(untracked(|| {

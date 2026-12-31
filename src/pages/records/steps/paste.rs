@@ -148,7 +148,7 @@ impl Editor {
                     let count = items.len();
                     let done = items.iter().filter(|step| step.done).count();
                     Some(
-                        ui::caption(move || {
+                        ui::note(move || {
                             if count == 1 {
                                 nsh_core::t!("office.paste.count_one", done = done)
                             } else {

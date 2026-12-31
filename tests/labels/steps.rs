@@ -104,7 +104,7 @@ fn actions_only_persist_with_the_parent_and_all_must_finish_before_closing() {
     add(&mut app, "Reserve room");
     press(&mut app, "label:Complete action 2, Reserve room");
     press(&mut app, APPLY);
-    app.wait_for("Action items · 1/2 done…").unwrap();
+    app.wait_for("1/2 done").unwrap();
     press(&mut app, "role:button[Status]");
     press(&mut app, "role:menuitemradio[Completed]");
     press(&mut app, SAVE);
@@ -113,7 +113,7 @@ fn actions_only_persist_with_the_parent_and_all_must_finish_before_closing() {
     press(&mut app, MANAGE);
     press(&mut app, CHECK);
     press(&mut app, APPLY);
-    app.wait_for("Action items · 2/2 done…").unwrap();
+    app.wait_for("2/2 done").unwrap();
     press(&mut app, SAVE);
     app.wait_for_gone(SAVE, GONE).unwrap();
     drop(app);
@@ -122,7 +122,7 @@ fn actions_only_persist_with_the_parent_and_all_must_finish_before_closing() {
     app.wait_for(INBOX).unwrap();
     open_reader(&mut app, "Alpha report").unwrap();
     press(&mut app, EDIT);
-    app.wait_for("Action items · 2/2 done…").unwrap();
+    app.wait_for("2/2 done").unwrap();
     press(&mut app, MANAGE);
     app.wait_for("Owner · Lee").unwrap();
     app.wait_for("Reserve room").unwrap();
@@ -159,7 +159,7 @@ fn a_cancelled_follow_up_drops_staged_actions_and_removal_can_be_undone() {
     press(&mut app, CHECK);
     add(&mut app, "Archive bills");
     press(&mut app, APPLY);
-    app.wait_for("Action items · 2/3 done…").unwrap();
+    app.wait_for("2/3 done").unwrap();
     press(&mut app, "role:button[Cancel]");
     app.wait_for_gone(SAVE, GONE).unwrap();
     drop(app);
@@ -279,7 +279,7 @@ fn phone_action_editor_reuses_rows_without_toggling_a_neighbor_or_losing_the_ala
     press(&mut app, KEEP);
     app.wait_for("Budget check").unwrap();
     press(&mut app, APPLY);
-    app.wait_for("Action items · 1/50 done…").unwrap();
+    app.wait_for("1/50 done").unwrap();
     press(&mut app, SAVE);
     app.wait_for_gone(SAVE, GONE).unwrap();
     drop(app);

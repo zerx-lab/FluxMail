@@ -32,10 +32,18 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    fn title(self) -> &'static str {
+    /// The menu entry that opens the editor.
+    fn action(self) -> &'static str {
         match self {
             Self::Task => "organizer.task.edit",
             Self::Expense => "organizer.expense.edit",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Task => "organizer.task.title",
+            Self::Expense => "organizer.expense.title",
         }
     }
 }
@@ -151,7 +159,7 @@ pub(super) fn actions(targets: Targets) -> impl IntoElement {
                     ]
                     .map(|(kind, icon)| {
                         let targets = Rc::clone(&targets);
-                        ui::menu_item(Some(icon), tr(kind.title()), move || {
+                        ui::menu_item(Some(icon), tr(kind.action()), move || {
                             if let [message] = targets().as_slice() {
                                 state.open(kind, message);
                             }
@@ -311,33 +319,29 @@ pub(super) fn expense_label(status: ExpenseStatus) -> &'static str {
     }
 }
 
+/// The select of a status row.
 fn status<T: Copy + Eq + 'static, const N: usize>(
     value: Signal<T>,
     choices: [T; N],
     label: fn(T) -> &'static str,
     busy: Signal<bool>,
 ) -> impl IntoElement {
-    view()
-        .gap_1()
-        .child(ui::caption(tr("organizer.status")))
-        .child(
-            ui::menu(
-                ui::dropdown_field_trigger(
-                    move || SharedString::from(nsh_core::t!(label(value.get()))),
-                    tr("organizer.status"),
-                    move || !busy.get(),
-                ),
-                false,
-            )
-            .children(choices.map(|option| {
-                ui::check_menu_item(
-                    tr(label(option)),
-                    move || value.get() == option,
-                    move || value.set(option),
-                )
-                .disabled(busy)
-            })),
+    ui::menu(
+        ui::dropdown_field_trigger(
+            move || SharedString::from(nsh_core::t!(label(value.get()))),
+            tr("organizer.status"),
+            move || !busy.get(),
+        ),
+        false,
+    )
+    .children(choices.map(|option| {
+        ui::check_menu_item(
+            tr(label(option)),
+            move || value.get() == option,
+            move || value.set(option),
         )
+        .disabled(busy)
+    }))
 }
 
 pub(super) fn amount_text(hundredths: u64) -> String {
@@ -642,100 +646,110 @@ fn form(
     });
     let remove = Rc::clone(&submit);
     let locked = move || busy.get();
-    let (related_button, related_dialog) = (kind == Kind::Task)
-        .then(|| related::review(store, request.account, id, fields, busy))
-        .unzip();
-    let (steps_button, steps_dialog) = (kind == Kind::Task)
-        .then(|| steps::review(store, request.account, fields.steps, busy, error))
-        .unzip();
-    let options = match kind {
-        Kind::Task => view()
-            .gap_3()
-            .child(status(
-                fields.task,
-                [TaskStatus::Open, TaskStatus::Waiting, TaskStatus::Done],
-                task_label,
-                busy,
-            ))
-            .child(team::field(
-                store,
-                request.account,
-                TaskLabelField::Project,
-                fields.project,
-                locked,
-            ))
-            .child(team::field(
-                store,
-                request.account,
-                TaskLabelField::Person,
-                fields.person,
-                locked,
-            ))
-            .child(related_button)
-            .child(ui::caption(tr("organizer.team.local")))
-            .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
-            .child(steps_button)
-            .child(
-                ui::date_time_field("organizer.task.due", fields.due, "calendar.pick_time")
-                    .date_only(|| true)
-                    .past()
-                    .clearable()
-                    .disabled(locked),
-            )
-            .child(when(
-                move || fields.task.get() != TaskStatus::Done,
-                move || {
-                    ui::date_time_field(
-                        "organizer.task.alarm",
-                        fields.alarm,
-                        "organizer.task.no_alarm",
-                    )
-                    .clearable()
-                    .disabled(locked)
-                },
-            ))
-            .child(ui::caption(tr("organizer.task.hint"))),
-        Kind::Expense => view()
-            .gap_3()
-            .child(status(
-                fields.expense,
-                [
-                    ExpenseStatus::Pending,
-                    ExpenseStatus::Submitted,
-                    ExpenseStatus::Reimbursed,
-                    ExpenseStatus::Ignored,
-                ],
-                expense_label,
-                busy,
-            ))
-            .child(
-                ui::text_field("organizer.expense.number", fields.number)
-                    .code()
-                    .optional()
-                    .disabled(locked),
-            )
-            .child(matches::review(store, request.account, id, fields, busy))
-            .child(
-                view()
-                    .flex_row()
-                    .gap_2()
-                    .child(
-                        view().flex_1().min_w(px(0.0)).child(
-                            ui::text_field("organizer.expense.amount", fields.amount)
-                                .optional()
-                                .code()
-                                .disabled(locked),
-                        ),
-                    )
-                    .child(
-                        view().flex_1().min_w(px(0.0)).child(
-                            ui::text_field("organizer.expense.currency", fields.currency)
-                                .optional()
-                                .code()
-                                .disabled(locked),
-                        ),
-                    ),
-            ),
+    fn status_row(control: impl IntoElement) -> ui::Setting {
+        ui::setting(tr("organizer.status")).field(control)
+    }
+    let (options, related_dialog, steps_dialog) = match kind {
+        Kind::Task => {
+            let labels = ui::form()
+                .row(status_row(status(
+                    fields.task,
+                    [TaskStatus::Open, TaskStatus::Waiting, TaskStatus::Done],
+                    task_label,
+                    busy,
+                )))
+                .row(team::field_row(
+                    store,
+                    request.account,
+                    TaskLabelField::Project,
+                    fields.project,
+                    locked,
+                ))
+                .row(team::field_row(
+                    store,
+                    request.account,
+                    TaskLabelField::Person,
+                    fields.person,
+                    locked,
+                ))
+                .footer(tr("organizer.team.local"));
+            let (work, related_dialog) =
+                related::review(store, request.account, id, fields, busy, ui::form());
+            let (steps_row, steps_dialog) =
+                steps::review(store, request.account, fields.steps, busy, error);
+            let work = work
+                .row(steps_row)
+                .row(
+                    ui::date_time_field("organizer.task.due", fields.due, "calendar.pick_time")
+                        .date_only(|| true)
+                        .past()
+                        .clearable()
+                        .inline()
+                        .disabled(locked),
+                )
+                .row_when(
+                    move || fields.task.get() != TaskStatus::Done,
+                    move || {
+                        ui::date_time_field(
+                            "organizer.task.alarm",
+                            fields.alarm,
+                            "organizer.task.no_alarm",
+                        )
+                        .clearable()
+                        .inline()
+                        .disabled(locked)
+                    },
+                )
+                .footer(tr("organizer.task.hint"));
+            let options = view()
+                .gap_3()
+                .child(labels)
+                .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
+                .child(work);
+            (options, Some(related_dialog), Some(steps_dialog))
+        }
+        Kind::Expense => {
+            let receipt = ui::form()
+                .row(status_row(status(
+                    fields.expense,
+                    [
+                        ExpenseStatus::Pending,
+                        ExpenseStatus::Submitted,
+                        ExpenseStatus::Reimbursed,
+                        ExpenseStatus::Ignored,
+                    ],
+                    expense_label,
+                    busy,
+                )))
+                .row(
+                    ui::text_field("organizer.expense.number", fields.number)
+                        .code()
+                        .optional()
+                        .inline()
+                        .disabled(locked),
+                );
+            let money = ui::form()
+                .row(
+                    ui::text_field("organizer.expense.amount", fields.amount)
+                        .optional()
+                        .code()
+                        .inline()
+                        .disabled(locked),
+                )
+                .row(
+                    ui::text_field("organizer.expense.currency", fields.currency)
+                        .optional()
+                        .code()
+                        .inline()
+                        .disabled(locked),
+                );
+            let options = view()
+                .gap_3()
+                .child(receipt)
+                .child(matches::review(store, request.account, id, fields, busy))
+                .child(money);
+            (options, None, None)
+        }
     };
     view()
         .style_when(ui::is_compact, |s| s.flex_1())
@@ -761,15 +775,18 @@ fn form(
                         .child((others > 0).then(|| copies::notice(kind)))
                         .child(options)
                         .child(
-                            ui::text_field("organizer.note", fields.note)
-                                .optional()
-                                .multiline()
-                                .disabled(locked),
+                            ui::form()
+                                .row(
+                                    ui::text_field("organizer.note", fields.note)
+                                        .optional()
+                                        .multiline()
+                                        .disabled(locked),
+                                )
+                                .footer(tr("organizer.private")),
                         )
                         .child(
                             (others > 0).then(|| copies::review(kind, draft, fields, busy, error)),
-                        )
-                        .child(ui::caption(tr("organizer.private"))),
+                        ),
                 ),
         )
         .child(dynamic(move || {

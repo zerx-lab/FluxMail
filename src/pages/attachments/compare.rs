@@ -284,13 +284,13 @@ fn results(center: Center, report: Rc<Review>) -> impl IntoElement {
                     )
                 }))
                 .child((checked >= 2).then(|| {
-                    ui::caption(tr(if copies > 0 {
+                    ui::note(tr(if copies > 0 {
                         "attachments.compare.hint"
                     } else {
                         "attachments.compare.none"
                     }))
                 }))
-                .child((unchecked > 0).then(|| ui::caption(tr("attachments.compare.offline")))),
+                .child((unchecked > 0).then(|| ui::note(tr("attachments.compare.offline")))),
         )
         .child(list)
         .child(ui::dialog_footer(

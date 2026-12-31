@@ -403,10 +403,8 @@ fn sender_choices(
             from.get()
                 .map_or_else(String::new, |sender| sender.address.to_string())
         };
-        view()
-            .gap_1()
-            .child(ui::caption(tr("compose.from")))
-            .child(
+        ui::setting(tr("compose.from"))
+            .control(
                 ui::menu(
                     ui::menu_button(ButtonSize::Md, value, move || {
                         nsh_core::t!("organizer.team.handoff_sender", address = value())
@@ -589,39 +587,51 @@ fn form(
                         "organizer.team.handoff_hint"
                     })))
                     .child(warning.map(ui::caution))
-                    .child(choices)
-                    .child((scope.available() && owner.is_none()).then(|| scope.button(disabled)))
-                    .child(owner.map(|owner| scope.controls(owner, subjects, disabled)))
-                    .child((has_notes && owner.is_none()).then(|| {
-                        ui::switch_row(
-                            if expense {
-                                "office.claim.notes"
+                    .child({
+                        let mut card = ui::form().row(choices);
+                        if scope.available() && owner.is_none() {
+                            card = card.row(
+                                ui::setting(tr("office.nudge.owner_label"))
+                                    .control(scope.button(disabled)),
+                            );
+                        }
+                        if has_notes && owner.is_none() {
+                            card = card.row(
+                                ui::switch_row(
+                                    if expense {
+                                        "office.claim.notes"
+                                    } else {
+                                        "organizer.team.handoff_notes"
+                                    },
+                                    None,
+                                    move || options.get().notes,
+                                    move |value| options.update(|p| p.notes = value),
+                                )
+                                .disabled(disabled),
+                            );
+                        }
+                        if has_actions && owner.is_none() {
+                            card = card.row(action_switch(options, disabled));
+                        }
+                        if expense || owner.is_some() {
+                            let (label, hint) = if expense {
+                                ("office.claim.attach", "office.claim.attach_hint")
                             } else {
-                                "organizer.team.handoff_notes"
-                            },
-                            None,
-                            move || options.get().notes,
-                            move |value| options.update(|p| p.notes = value),
-                        )
-                        .disabled(disabled)
-                    }))
-                    .child(
-                        (has_actions && owner.is_none()).then(|| action_switch(options, disabled)),
-                    )
-                    .child((expense || owner.is_some()).then(|| {
-                        let (label, hint) = if expense {
-                            ("office.claim.attach", "office.claim.attach_hint")
-                        } else {
-                            ("office.nudge.attach", "office.nudge.attach_hint")
-                        };
-                        ui::switch_row(
-                            label,
-                            Some(hint),
-                            move || attach.get(),
-                            move |value| attach.set(value),
-                        )
-                        .disabled(move || disabled() || from.get().is_none())
-                    }))
+                                ("office.nudge.attach", "office.nudge.attach_hint")
+                            };
+                            card = card.row(
+                                ui::switch_row(
+                                    label,
+                                    Some(hint),
+                                    move || attach.get(),
+                                    move |value| attach.set(value),
+                                )
+                                .disabled(move || disabled() || from.get().is_none()),
+                            );
+                        }
+                        card
+                    })
+                    .child(owner.map(|owner| scope.controls(owner, subjects, disabled)))
                     .child(ui::caption(move || body.get())),
             ),
         )
