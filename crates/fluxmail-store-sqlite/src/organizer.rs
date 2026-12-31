@@ -11,10 +11,11 @@ use fluxmail_proto::{
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, QueryResult, TransactionTrait, sea_query::Value,
 };
+use sha2::{Digest, Sha256};
 
 use crate::{
-    convert::{decode, encode, role_text},
-    db::{backend, column, exec, placeholders, query, write},
+    convert::{Refused, decode, encode, role_text},
+    db::{CHUNK, backend, column, exec, placeholders, query, write},
     entity::message_link,
     marks::key_sql,
     messages::{same_server_message_sql, summaries_in_order},
@@ -1103,26 +1104,28 @@ fn expense_month(
 ) -> Result<Option<String>, StorageError> {
     exec(
         db,
-        "CREATE TEMP TABLE IF NOT EXISTS expense_snapshot (
-             account, since, until, writes, version, token
-         )",
+        "CREATE TEMP TABLE IF NOT EXISTS expense_snapshot AS
+         SELECT randomblob(16) AS salt, NULL AS account, NULL AS since, NULL AS until,
+                NULL AS writes, NULL AS version, NULL AS token",
         vec![],
     )?;
-    let scope = vec![account.get().into(), from.into(), to.into()];
+    let mut scope = vec![account.get().into(), from.into(), to.into()];
     // Reading the main schema pins the main database before checking
     // data_version. total_changes() also covers this connection's writes.
     let cached = query(
         db,
-        "SELECT token FROM temp.expense_snapshot s
-         WHERE s.account = ? AND s.since = ? AND s.until = ?
-           AND s.writes = total_changes() AND EXISTS (SELECT 1 FROM main.sqlite_schema)
-           AND s.version = (SELECT data_version FROM pragma_data_version)",
+        "SELECT salt, CASE WHEN account = ? AND since = ? AND until = ?
+           AND writes = total_changes() AND EXISTS (SELECT 1 FROM main.sqlite_schema)
+           AND version = (SELECT data_version FROM pragma_data_version)
+           THEN token END AS token FROM temp.expense_snapshot",
         scope.clone(),
     )?;
-    if let Some(row) = cached.first() {
-        return column(row, "token").map(Some);
+    let prior = cached
+        .first()
+        .ok_or_else(|| StorageError::backend(Refused("missing expense snapshot")))?;
+    if let Some(token) = column(prior, "token")? {
+        return Ok(Some(token));
     }
-    exec(db, "DELETE FROM temp.expense_snapshot", vec![])?;
     exec(db, "DROP TABLE IF EXISTS temp.expense_month", vec![])?;
     let (ranked, values) = ranked(request);
     let limit = OrganizerQuery::MAX_MONTH_ITEMS;
@@ -1130,7 +1133,8 @@ fn expense_month(
         db,
         &format!(
             "CREATE TEMP TABLE expense_month AS
-             SELECT ranked.*, {TOTALS} FROM ({ranked}) ranked LIMIT {limit}"
+             SELECT ranked.*, {TOTALS} FROM ({ranked}) ranked
+             ORDER BY ranking DESC, id DESC LIMIT {limit}"
         ),
         values,
     )?;
@@ -1139,12 +1143,14 @@ fn expense_month(
         "SELECT row_count FROM temp.expense_month LIMIT 1",
         vec![],
     )?;
-    if let Some(row) = totals.first()
-        && size(row, "row_count")? > u64::try_from(limit).map_err(StorageError::backend)?
-    {
+    let count = totals
+        .first()
+        .map_or(Ok(0), |row| column::<i64>(row, "row_count"))?;
+    if count > i64::try_from(limit).map_err(StorageError::backend)? {
         // The review dialog rejects oversized reports. Ordinary callers
         // can still page beyond that bound without caching the whole set.
         exec(db, "DROP TABLE temp.expense_month", vec![])?;
+        exec(db, "DROP TABLE temp.expense_snapshot", vec![])?;
         return Ok(None);
     }
     exec(
@@ -1152,16 +1158,47 @@ fn expense_month(
         "CREATE UNIQUE INDEX temp.expense_order ON expense_month(ranking, id)",
         vec![],
     )?;
-    // Count this one metadata insert too. A fresh token distinguishes
-    // reopened databases even if both change counters happen to match.
-    let rows = query(
+    // A busy mailbox can invalidate the cache between every two pages.
+    // Only changes to the claim itself should interrupt the user.
+    let token = claim_token(db, column(prior, "salt")?, count, account, from, to)?;
+    scope.push(token.clone().into());
+    exec(
         db,
-        "INSERT INTO temp.expense_snapshot
-         SELECT ?, ?, ?, total_changes() + 1, data_version, hex(randomblob(16))
-         FROM pragma_data_version RETURNING token",
+        "UPDATE temp.expense_snapshot SET account = ?, since = ?, until = ?,
+            writes = total_changes() + 1, version = (SELECT data_version FROM pragma_data_version),
+            token = ?",
         scope,
     )?;
-    rows.first().map(|row| column(row, "token")).transpose()
+    Ok(Some(token))
+}
+
+/// The fields checked by same_claim, in deterministic month order.
+/// Read bounded chunks and retain only the digest, salted per connection.
+fn claim_token(
+    db: &impl ConnectionTrait,
+    salt: Vec<u8>,
+    count: i64,
+    account: AccountId,
+    from: i64,
+    to: i64,
+) -> Result<String, StorageError> {
+    let mut digest = Sha256::new().chain_update(salt);
+    for value in [account.get(), from, to] {
+        digest.update(value.to_be_bytes());
+    }
+    let sql = format!(
+        "SELECT json_array(e.id, e.ranking, m.subject, m.sender, r.record,
+                           e.expense_matches, e.additional_matches) AS claim
+         FROM temp.expense_month e JOIN messages m ON m.id = e.id
+         LEFT JOIN message_records r ON r.message_id = e.id
+         WHERE e.rowid > ? ORDER BY e.rowid LIMIT {CHUNK}"
+    );
+    for offset in (0..count).step_by(CHUNK) {
+        for row in query(db, &sql, vec![offset.into()])? {
+            digest.update(column::<String>(&row, "claim")?);
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn read_page(
@@ -1533,10 +1570,29 @@ mod tests {
             updated.items.first().unwrap().additional_matches,
             vec![1, 0]
         );
+        let mut unrelated = writer.message_record(previous.id).unwrap().unwrap();
+        unrelated.task = Some(MailTask {
+            project: "Other".into(),
+            ..Default::default()
+        });
+        writer.set_message_record(previous.id, &unrelated).unwrap();
+        assert_eq!(db.organizer(&query).unwrap(), updated);
+        writer
+            .set_message_record(
+                late.id,
+                &record(Expense {
+                    hundredths: Some(201),
+                    ..invoice("A")
+                }),
+            )
+            .unwrap();
+        let changed = db.organizer(&query).unwrap();
+        assert_eq!(changed.items, updated.items);
+        assert_ne!(changed.expense_snapshot, updated.expense_snapshot);
         drop(db);
         let reopened = SqliteStorage::open(&path).unwrap();
         let fresh = reopened.organizer(&query).unwrap();
-        assert_ne!(fresh.expense_snapshot, updated.expense_snapshot);
+        assert_ne!(fresh.expense_snapshot, changed.expense_snapshot);
         assert_eq!(fresh.items, updated.items);
         query.after = None;
         query.dated = Some((200, 300));

@@ -39,8 +39,9 @@ pub(super) struct Request {
     epoch: u64,
 }
 
+#[derive(PartialEq)]
 enum Snapshot {
-    Stable,
+    Stable(String),
     Unknown,
     Changed,
 }
@@ -53,6 +54,17 @@ struct Read {
 impl Request {
     fn available(&self, store: Store) -> bool {
         self.targets.current(store) && self.epoch == store.sender_epoch(self.account)
+    }
+
+    fn month_query(&self, month: &Month, limit: u32) -> OrganizerQuery {
+        OrganizerQuery {
+            account: Some(self.account),
+            view: OrganizerView::Expenses(ExpenseFilter::All),
+            text: String::new(),
+            dated: Some(month.range),
+            limit,
+            after: None,
+        }
     }
 
     async fn read(&self, store: Store) -> Result<Read, Message> {
@@ -73,22 +85,14 @@ impl Request {
                 }
                 return Ok(Read {
                     rows: expected.as_ref().clone(),
-                    snapshot: Snapshot::Stable,
+                    snapshot: Snapshot::Unknown,
                 });
             }
         };
-        let mut query = OrganizerQuery {
-            account: Some(self.account),
-            view: OrganizerView::Expenses(ExpenseFilter::All),
-            text: String::new(),
-            dated: Some(month.range),
-            limit: u32::from(PAGE),
-            after: None,
-        };
+        let mut query = self.month_query(month, u32::from(PAGE));
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
         let mut total = None;
-        let mut first_token = None;
         let mut snapshot = Snapshot::Unknown;
         loop {
             if !self.available(store) {
@@ -105,13 +109,13 @@ impl Request {
             if total.replace(count).is_some_and(|prior| prior != count) {
                 return Err(CHANGED);
             }
-            let token = page.expense_snapshot.filter(|s| !s.is_empty());
+            let current = page
+                .expense_snapshot
+                .filter(|s| !s.is_empty())
+                .map_or(Snapshot::Unknown, Snapshot::Stable);
             if query.after.is_none() {
-                first_token = token;
-                if first_token.is_some() {
-                    snapshot = Snapshot::Stable;
-                }
-            } else if first_token != token {
+                snapshot = current;
+            } else if snapshot != current {
                 snapshot = Snapshot::Changed;
             }
             for row in page.items {
@@ -165,7 +169,7 @@ impl Request {
         });
         // Only the initial review can skip its second pass. Preparing
         // a draft or exporting a reviewed report still calls check().
-        if report.paged() && !matches!(snapshot, Snapshot::Stable) {
+        if report.paged() && !matches!(snapshot, Snapshot::Stable(_)) {
             report.check(store).await?;
         }
         Ok(report)
@@ -260,8 +264,27 @@ impl Report {
             // Page one can change while we await page two. Do one more
             // comparison, without letting unrelated mail restart it again.
             let snapshot = self.compare(store).await?;
-            if watch.edited.get() || matches!(snapshot, Snapshot::Changed) {
+            if matches!(snapshot, Snapshot::Changed) {
                 return Err(CHANGED);
+            }
+            if watch.edited.replace(false) {
+                // An edit event does not identify an invoice number. A
+                // final token check distinguishes unrelated records from
+                // a late change to the reviewed set or a cross-month match.
+                let (Source::Month(month), Snapshot::Stable(token)) =
+                    (&self.request.source, snapshot)
+                else {
+                    return Err(CHANGED);
+                };
+                let last = store
+                    .organizer_page(self.request.month_query(month, 1))
+                    .await?;
+                if !self.available(store)
+                    || watch.edited.get()
+                    || last.expense_snapshot != Some(token)
+                {
+                    return Err(CHANGED);
+                }
             }
         }
         Ok(())

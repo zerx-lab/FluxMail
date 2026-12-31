@@ -843,8 +843,9 @@ fn is_zero(value: &u32) -> bool {
 pub struct OrganizerPage {
     pub items: Vec<OrganizerItem>,
     pub next: Option<OrganizerCursor>,
-    /// Equal, nonempty tokens on pages of one dated expense report mean
-    /// the message summaries, records and cross-month counts share a snapshot.
+    /// Equal, nonempty tokens across pages of a dated expense report
+    /// identify the same claim inputs (mail ID, date, subject, sender,
+    /// local record and duplicate counts). Other mail can still change.
     /// Absent on backends that cannot prove this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expense_snapshot: Option<String>,

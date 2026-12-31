@@ -42,7 +42,26 @@ pub(in super::super) fn before_page(query: &OrganizerQuery) {
                     .apply(Event::MessageRecordChanged { message: id });
             }
         } else {
-            // Normal deliveries can refresh the mail list continuously.
+            // A write unrelated to receipts can happen on both passes.
+            if change.edit_on == 0 {
+                let mut db = SqliteStorage::open(&change.path).unwrap();
+                assert!(
+                    db.set_message_record(
+                        MESSAGE,
+                        &MessageRecord {
+                            task: Some(MailTask {
+                                project: format!("Other {}", change.reads),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }
+                    )
+                    .unwrap()
+                );
+                change
+                    .store
+                    .apply(Event::MessageRecordChanged { message: MESSAGE });
+            }
             change.store.renew_mail();
         }
     });
