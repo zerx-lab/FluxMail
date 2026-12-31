@@ -91,6 +91,12 @@ impl Backend for HoldingBackend {
         if matches!(&query, Query::ValidateAttachments { files } if files.len() == 2) {
             team::attachments::before_commit();
         }
+        if let Query::Search(search) = &query
+            && !search.remote
+            && server::groups::probe(search)
+        {
+            return Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "offline")) });
+        }
         let remote = match &query {
             Query::SearchChecked {
                 search,
@@ -403,6 +409,10 @@ fn start_messages(data: &Path, messages: Vec<NewMessage>, idiom: Idiom) -> Headl
     }
     drop(storage);
 
+    reopen_list(data, idiom)
+}
+
+fn reopen_list(data: &Path, idiom: Idiom) -> Headless {
     let mut config = EngineConfig::new(crate::configure_root(Root::of::<ListApp>()));
     config.data_dir = Some(data.to_owned());
     config.environment.idiom = idiom;
