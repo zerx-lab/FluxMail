@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, rc::Rc};
 use fluxmail_proto::{MailTask, NewAttachment, OrganizerItem, OrganizerView, TaskStatus};
 use nsh_core::prelude::*;
 
+use super::super::export;
 use super::{ButtonSize, Message, Variant, line, model, records, tr, ui};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -47,16 +48,11 @@ impl Owner {
             {
                 items.push(Item {
                     title: super::action_label(&step.title),
-                    due: step
-                        .due
-                        .and_then(|at| jiff::Timestamp::from_second(at).ok())
-                        .map(|stamp| {
-                            stamp
-                                .to_zoned_datetime(ui::local_zone())
-                                .strftime("%Y-%m-%dT%H:%M:%S%:z")
-                                .to_string()
-                        })
-                        .unwrap_or_else(|| due.clone()),
+                    due: if step.due.is_some() {
+                        export::date_time(step.due)
+                    } else {
+                        due.clone()
+                    },
                     subject: subject.clone(),
                 });
             }

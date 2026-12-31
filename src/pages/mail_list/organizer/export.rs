@@ -31,7 +31,7 @@ pub(super) fn cell(value: String) -> String {
 
 // Keep the offset for reminders crossing a time-zone or daylight-saving
 // boundary when the spreadsheet is opened on a different device.
-fn date_time(at: Option<i64>) -> String {
+pub(super) fn date_time(at: Option<i64>) -> String {
     at.and_then(|v| jiff::Timestamp::from_second(v).ok())
         .map(|stamp| {
             stamp
