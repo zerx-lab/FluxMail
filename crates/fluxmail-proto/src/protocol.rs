@@ -162,6 +162,8 @@ pub enum Query {
         text: String,
     },
     MessageRecord(MessageId),
+    /// The selected mailbox from local state, without connecting to a server.
+    TransferMailbox(AccountId),
     RecordArchive(AccountId),
     /// Independently importable JSON documents of at most 240 KiB each.
     /// Keeps all folders of a message together under the usual account limit.
@@ -1040,6 +1042,7 @@ pub enum Response {
     Organizer(crate::OrganizerPage),
     TaskLabels(Vec<String>),
     MessageRecord(crate::MessageRecord),
+    TransferMailbox(crate::TransferMailbox),
     RecordArchive(crate::RecordArchive),
     RecordArchiveParts(Vec<crate::RecordArchive>),
     RecordImportPreview(crate::RecordImport),

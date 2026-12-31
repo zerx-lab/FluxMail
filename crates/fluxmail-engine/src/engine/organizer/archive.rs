@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fluxmail_proto::{
     AccountId, Bytes, EmailAddress, Event, MailboxId, MailboxRole, MessageRecord,
     RECORD_ARCHIVE_LIMIT, RecordAddition, RecordArchive, RecordImport, RecordState,
-    RecordStateCounts, ReplyReminder, ServerSettings,
+    RecordStateCounts, ReplyReminder, ServerSettings, TransferDelegate, TransferMailbox,
 };
 use serde::{Deserialize, Serialize};
 
@@ -255,6 +255,26 @@ impl Archive {
 }
 
 impl Engine {
+    pub(in crate::engine) fn transfer_mailbox(
+        &self,
+        account: AccountId,
+    ) -> Result<TransferMailbox, Error> {
+        let storage = self.shared.lock()?;
+        let who = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?;
+        let delegate = match who.settings.as_ref() {
+            Some(ServerSettings::Graph(settings)) => {
+                settings.mailbox.clone().map(TransferDelegate::Graph)
+            }
+            _ => mailbox(&*storage, &who)?.map(TransferDelegate::Jmap),
+        };
+        Ok(TransferMailbox {
+            address: who.address,
+            delegate,
+        })
+    }
+
     pub(in crate::engine) fn record_archive(
         &self,
         account: AccountId,

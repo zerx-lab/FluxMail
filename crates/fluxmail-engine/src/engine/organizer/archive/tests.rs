@@ -1182,3 +1182,65 @@ fn independent_invoices_survive_transfer_without_local_original_ids() {
     row.expense.as_mut().unwrap().additional = vec![Expense::default(); Expense::MAX_LINES];
     assert!(validate(&row).is_err());
 }
+
+#[test]
+fn transfer_mailbox_uses_only_local_resolved_targets_and_never_exports_login_settings() {
+    let fx = Fixture::new();
+    let who = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let target = || {
+        let Response::TransferMailbox(actual) = engine.query(Query::TransferMailbox(who)).unwrap()
+        else {
+            panic!("expected a transfer identity")
+        };
+        actual
+    };
+    let ordinary = target();
+    assert_eq!(ordinary.address.as_str(), ADDRESS);
+    assert!(ordinary.delegate.is_none());
+    let settings = fluxmail_proto::JmapSettings {
+        session_url: "https://private-host.example.org/jmap".to_owned(),
+        username: "private-login".to_owned(),
+        auth: fluxmail_proto::Auth::Password,
+        account_id: None,
+    };
+    db.set_account_settings(who, &ServerSettings::Jmap(settings.clone()))
+        .unwrap();
+    assert!(matches!(
+        engine.query(Query::TransferMailbox(who)),
+        Err(Error::RecordMailboxUnknown)
+    ));
+    let name = |id| crate::driver::jmap::mailbox_name(&settings, id);
+    db.set_opened_mailbox(who, &name("TEAM")).unwrap();
+    let team = target();
+    let json = serde_json::to_string(&team).unwrap();
+    assert!(json.contains("TEAM") && !json.contains("private-"));
+    db.set_opened_mailbox(who, &name("team")).unwrap();
+    assert!(!team.same_as(&target()));
+    assert!(!target().same_as(&ordinary));
+    db.set_account_settings(
+        who,
+        &ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+            account_id: Some("TEAM".to_owned()),
+            ..settings
+        }),
+    )
+    .unwrap();
+    assert!(target().same_as(&team));
+    let graph = |address| {
+        ServerSettings::Graph(fluxmail_proto::GraphSettings {
+            mailbox: Some(EmailAddress::parse(address).unwrap()),
+        })
+    };
+    db.set_account_settings(who, &graph("team@example.org"))
+        .unwrap();
+    let team = target();
+    assert!(!ordinary.same_as(&team));
+    db.set_account_settings(who, &graph("Team@example.org"))
+        .unwrap();
+    assert!(team.same_as(&target()));
+    db.set_account_settings(who, &graph("finance@example.org"))
+        .unwrap();
+    assert!(!team.same_as(&target()));
+}

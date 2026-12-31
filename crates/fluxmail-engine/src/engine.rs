@@ -575,6 +575,9 @@ impl Engine {
                 .task_labels(account, field, &text)
                 .map(Response::TaskLabels),
             Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
+            Query::TransferMailbox(account) => self
+                .transfer_mailbox(account)
+                .map(Response::TransferMailbox),
             Query::RecordArchive(account) => {
                 self.record_archive(account).map(Response::RecordArchive)
             }

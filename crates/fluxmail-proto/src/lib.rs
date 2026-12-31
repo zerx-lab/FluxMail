@@ -184,7 +184,7 @@ pub use transfer::{
     ExportSource, ImportCheck, ImportDestination, ImportReport, MAX_ARCHIVE_SELECTION,
     MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox,
     RestoreReport, RestoredAccount, RestoredAccountOutcome, ReviewedMail, SettingsApplied,
-    SettingsMerge,
+    SettingsMerge, TransferDelegate, TransferMailbox,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};
