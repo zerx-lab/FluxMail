@@ -19,6 +19,7 @@ enum Check {
 #[derive(Default)]
 pub(super) struct History {
     gap: Cell<Option<ReplyHistoryGap>>,
+    delivered: Cell<Option<OutboxId>>,
     arrival: Cell<bool>,
     next: Cell<Check>,
     checks: Cell<Option<u32>>,
@@ -36,7 +37,7 @@ impl Scripted {
         }
         let history_gap = script.gap.get();
         let answer = Response::ReplyActivity(ReplyActivity {
-            sent_elsewhere: Vec::new(),
+            sent_elsewhere: script.delivered.get().into_iter().collect(),
             source,
             parent: script.checks.get().map(|_| "ticket@example.org".into()),
             account: ACCOUNT,
@@ -50,7 +51,13 @@ impl Scripted {
                 })
                 .into_iter()
                 .collect(),
-            queued: Vec::new(),
+            queued: self
+                .outbox
+                .borrow()
+                .iter()
+                .filter(|item| item.id == OTHER_REPLY && item.state != OutboxState::Returned)
+                .map(|item| item.id)
+                .collect(),
             comparable: history_gap.is_none(),
             history_gap,
         });
@@ -119,6 +126,7 @@ fn history_composer(opening: Check) -> impl IntoElement {
     engine.replies.checks.set(Some(0));
     engine.replies.next.set(opening);
     engine.replies.gap.set(Some(ReplyHistoryGap::NotSynced));
+    watch_other_reply(Rc::clone(&engine));
     on_host_event("reply-history", move |value| {
         let idle = |account| {
             Event::SyncStateChanged(AccountSync {
@@ -168,6 +176,72 @@ fn change(app: &mut Headless, event: &str) {
 const FIRST: &str = "text:/hasn’t finished its first sync/";
 const UNKNOWN: &str = "text:/Other replies are unknown/";
 const LOST: &str = "text:/can’t be opened or read/";
+
+const OTHER_REPLY: OutboxId = OutboxId::new(51);
+
+fn watch_other_reply(engine: Rc<Scripted>) {
+    on_host_event("other-reply", move |value| {
+        let state = match value.as_str().unwrap() {
+            "queue" => Some(OutboxState::Queued),
+            "work" => Some(OutboxState::Working),
+            "return" => Some(OutboxState::Returned),
+            "remove" => None,
+            "deliver" => {
+                engine.replies.delivered.set(Some(OTHER_REPLY));
+                None
+            }
+            _ => panic!("unexpected outbox change"),
+        };
+        *engine.outbox.borrow_mut() = state
+            .map(|state| OutboxItem {
+                id: OTHER_REPLY,
+                compose: ComposeId(700),
+                account: AccountId::new(2),
+                kind: OutboxKind::Send,
+                subject: "Private subject".into(),
+                to: Vec::new(),
+                queued_at: 0,
+                state,
+                undo: None,
+                scheduled: None,
+                accepted: false,
+                partial: false,
+                meeting_notice: None,
+                invitation_reply: None,
+                undelivered: Vec::new(),
+            })
+            .into_iter()
+            .collect();
+        engine.outbox_changed();
+    });
+}
+
+#[test]
+fn an_open_reply_follows_another_senders_queue_return_and_delivery() {
+    let mut app = start(Root::of::<LiveReply>());
+    app.wait_for(FIRST).unwrap();
+    let change_queue = |app: &mut Headless, action: &str| {
+        app.send_host_event("other-reply", action.into()).unwrap();
+    };
+    let queued = "text:/Sent 0 · Outbox 1/";
+    change_queue(&mut app, "queue");
+    app.wait_for(queued).unwrap();
+    change_queue(&mut app, "work");
+    change_queue(&mut app, "return");
+    app.wait_for_gone(queued, LONG).unwrap();
+    assert!(app.shows("Told: check 1, check 2, check 3"));
+    change_queue(&mut app, "queue");
+    app.wait_for(queued).unwrap();
+    change_queue(&mut app, "remove");
+    app.wait_for_gone(queued, LONG).unwrap();
+    change_queue(&mut app, "queue");
+    app.wait_for(queued).unwrap();
+    change_queue(&mut app, "deliver");
+    app.wait_for("text:/Sent via other accounts 1 · Outbox 0/")
+        .unwrap();
+    assert!(!app.shows("text:/Private subject/"));
+    keep_new_answer(&mut app);
+}
 
 fn keep_new_answer(app: &mut Headless) {
     app.answer_dialogs_myself();
