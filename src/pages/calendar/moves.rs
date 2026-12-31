@@ -6,7 +6,7 @@ use std::{rc::Rc, time::Duration};
 
 use fluxmail_proto::{
     CALENDAR_UNDO_SECONDS, CalendarEvent, CalendarOccurrence, CalendarReplyScope,
-    InvitationResponse, MessageId, ParticipationStatus,
+    InvitationResponse, MessageId, ParticipantRole, ParticipationStatus,
 };
 use nsh_core::prelude::timer;
 
@@ -36,6 +36,15 @@ pub(super) const ANSWERS: [(InvitationResponse, &str); 3] = [
         "mail.reader.invitation.decline",
     ),
 ];
+
+pub(super) fn role_key(role: ParticipantRole) -> &'static str {
+    match role {
+        ParticipantRole::Required => "calendar.team.roster.required",
+        ParticipantRole::Optional => "calendar.team.roster.optional",
+        ParticipantRole::Chair => "calendar.team.roster.chair",
+        ParticipantRole::NonParticipant => "calendar.team.observer",
+    }
+}
 
 /// What an attendee's answer is called.
 pub(super) fn status_key(status: ParticipationStatus) -> &'static str {

@@ -7543,6 +7543,66 @@ fn reissued_weekly_shifts_distinguish_the_time_zone_even_when_the_first_offsets_
 }
 
 #[test]
+fn reissued_shift_lists_show_changed_roles_answers_and_the_scope_of_replacements() {
+    let dir = tempdir().unwrap();
+    let file = |revised: bool| {
+        let (source, guest, clear) = if revised {
+            // An external calendar lists all participants on this occurrence.
+            (
+                "Other calendar",
+                "ROLE=OPT-PARTICIPANT;PARTSTAT=DECLINED",
+                "X-FLUXMAIL-REPLACE-ATTENDEES:TRUE\r\n",
+            )
+        } else {
+            // An exported status-only update keeps unlisted participants.
+            (
+                "-//FluxMail//Calendar//EN",
+                "ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE",
+                "",
+            )
+        };
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:{source}\r\nBEGIN:VEVENT\r\nUID:staff@office\r\n\
+             SUMMARY:Reception\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             RRULE:FREQ=WEEKLY;COUNT=4\r\nORGANIZER:mailto:lead@example.org\r\n\
+             ATTENDEE:mailto:lee@example.org\r\nATTENDEE:mailto:kai@example.org\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:staff@office\r\nRECURRENCE-ID:20300109T090000Z\r\n\
+             ATTENDEE;{guest}:mailto:lee@example.org\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:staff@office\r\nRECURRENCE-ID:20300116T090000Z\r\n\
+             LOCATION:Hall\r\n{clear}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file(false), &file(true));
+    let shown = app.screen().texts().join(" ");
+    for detail in [
+        "Organizer: lead@example.org",
+        "Changes only · other series participants stay",
+        "lee@example.org · Required · Accepted · Reply requested",
+        "lee@example.org · Optional · Declined",
+        "Same participants as the series",
+        "Full participant list for this occurrence\nCleared",
+    ] {
+        assert!(shown.contains(detail), "{detail} missing in {shown}");
+    }
+    let before = stored(dir.path()).pop().unwrap();
+    assert!(before.overrides.iter().all(|item| !item.replace_attendees));
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.attendees, before.attendees);
+    assert_eq!(after.overrides.len(), 2);
+    assert!(after.overrides.iter().all(|item| item.replace_attendees));
+    let guest = after.overrides.first().unwrap().attendees.first().unwrap();
+    assert_eq!(guest.address, "lee@example.org");
+    assert_eq!(guest.role, ParticipantRole::Optional);
+    assert_eq!(guest.status, ParticipationStatus::Declined);
+    assert!(!guest.rsvp);
+    assert!(after.overrides.last().unwrap().attendees.is_empty());
+}
+
+#[test]
 fn review_probe_schedule_change_identifies_the_excluded_shift() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("roster.ics");
