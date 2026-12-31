@@ -24,6 +24,10 @@ pub enum Error {
         "Switching to or from the Gmail API requires a new account. Remove this account before adding it again with the same address."
     )]
     GmailProtocolChange,
+    #[error(
+        "this account still holds mail or changes for another mailbox, so its Microsoft delegate cannot be changed in place"
+    )]
+    GraphMailboxInUse,
     #[error("the JMAP account has a submission awaiting a server outcome")]
     PendingSubmission,
     #[error("{waiting} unsent messages or changes still wait for the mailbox the account opens")]
@@ -322,6 +326,7 @@ impl From<Error> for Failure {
             | Error::AccountRemovalChanged
             | Error::OutgoingServerChanged
             | Error::GmailProtocolChange
+            | Error::GraphMailboxInUse
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)
             | Error::SavedSearchExists(_)

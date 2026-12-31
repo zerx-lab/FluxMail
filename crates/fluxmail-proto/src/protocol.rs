@@ -1128,7 +1128,9 @@ pub enum Command {
     /// account then syncs. `secret` is the password or token the settings'
     /// [`Auth`](crate::Auth) takes, and must be `None` for OAuth 2.0, whose
     /// grant [`Command::Authorize`] obtained first. Also how a changed
-    /// password is given.
+    /// password is given. Switching a Microsoft delegate returns
+    /// [`FailureKind::Conflict`](crate::FailureKind) when the account still
+    /// holds folders or pending changes belonging to the previous mailbox.
     ConfigureAccount {
         id: AccountId,
         settings: ServerSettings,
