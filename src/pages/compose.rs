@@ -1662,7 +1662,7 @@ fn compose_editor_body(
     let tab_title = session.title;
     let compose = session.compose;
     let quote = fields.quote;
-    let replies = replies::Replies::watch(store, quote);
+    let replies = replies::Replies::watch(store, compose, quote);
     let cache = session.cache;
     let senders = sender_choices(store, prepared.senders);
     let sender = fields.sender;
@@ -1984,13 +1984,10 @@ fn compose_editor_body(
             }
             // Leave even a queued draft save untouched when the writer
             // decides to consult the other answer or keep working.
-            let activity = if action.sends()
-                && let Some(original) = draft.reply_of
-            {
-                let prior = replies.snapshot(original);
-                match replies.review(store, original, prior).await {
-                    Ok(Some(activity)) => Some(activity),
-                    Ok(None) => {
+            let activity = if action.sends() {
+                match replies.review(store, &draft).await {
+                    Ok(replies::Review::Send(activity)) => activity,
+                    Ok(replies::Review::Keep) => {
                         end_submission();
                         return;
                     }

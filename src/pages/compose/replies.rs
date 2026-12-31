@@ -5,14 +5,20 @@ use crate::{
     store::{Message, Store},
     ui,
 };
-use fluxmail_proto::{Draft, MessageId, ReplyActivity, SyncState};
+use fluxmail_proto::{ComposeId, Draft, OutboxState, ReplyActivity, ReplySource, SyncState};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub(super) struct Replies {
     nav: Nav,
+    compose: ComposeId,
     seen: Signal<Option<Rc<ReplyActivity>>>,
+}
+
+pub(super) enum Review {
+    Keep,
+    Send(Option<ReplyActivity>),
 }
 
 fn counts(current: &ReplyActivity) -> String {
@@ -32,7 +38,8 @@ fn incomplete(store: Store, current: &ReplyActivity) -> bool {
 
 fn newly_arrived(current: &ReplyActivity, prior: Option<&ReplyActivity>) -> bool {
     prior.is_some_and(|prior| {
-        current.original == prior.original
+        current.source == prior.source
+            && current.parent == prior.parent
             && current.account == prior.account
             && (current.sent.iter().any(|sent| !prior.sent.contains(sent))
                 || current.queued.iter().any(|id| !prior.queued.contains(id)))
@@ -40,9 +47,15 @@ fn newly_arrived(current: &ReplyActivity, prior: Option<&ReplyActivity>) -> bool
 }
 
 impl Replies {
-    pub(super) fn watch(store: Store, quote: Signal<Option<Rc<Draft>>>) -> Self {
+    pub(super) fn watch(
+        store: Store,
+        compose: ComposeId,
+        quote: Signal<Option<Rc<Draft>>>,
+    ) -> Self {
         let seen = signal(None);
-        let source = computed(move || quote.with(|draft| draft.as_ref()?.reply_of));
+        let source = computed(move || {
+            store.reply_source(compose, quote.with(|draft| draft.as_ref()?.reply_of))
+        });
         effect(move || {
             seen.set(None);
             if let Some(id) = source.get() {
@@ -57,24 +70,28 @@ impl Replies {
         });
         Self {
             nav: ensure_nav(),
+            compose,
             seen,
         }
     }
 
-    pub(super) fn snapshot(self, source: MessageId) -> Option<Rc<ReplyActivity>> {
+    fn snapshot(self, source: ReplySource) -> Option<Rc<ReplyActivity>> {
         self.seen
             .try_get()
             .flatten()
-            .filter(|previous| previous.original == source)
+            .filter(|previous| previous.source == source)
     }
 
     pub(super) fn banner(self, store: Store, quote: Signal<Option<Rc<Draft>>>) -> impl IntoElement {
         dynamic(move || {
-            let original = quote.with(|draft| draft.as_ref()?.reply_of)?;
-            let found = self
-                .seen
-                .get()
-                .filter(|activity| activity.original == original);
+            let source =
+                store.reply_source(self.compose, quote.with(|draft| draft.as_ref()?.reply_of))?;
+            let found = self.seen.get().filter(|activity| activity.source == source);
+            if matches!(source, ReplySource::SavedDraft(_))
+                && found.as_deref().is_none_or(|review| !review.is_reply())
+            {
+                return None;
+            }
             let mut parts = Vec::new();
             if let Some(activity) = found.as_deref()
                 && (!activity.sent.is_empty() || !activity.queued.is_empty())
@@ -91,16 +108,22 @@ impl Replies {
         })
     }
 
-    pub(super) async fn review(
-        self,
-        store: Store,
-        original: MessageId,
-        prior: Option<Rc<ReplyActivity>>,
-    ) -> Result<Option<ReplyActivity>, Message> {
-        let current = store.reply_activity(original).await?;
+    pub(super) async fn review(self, store: Store, draft: &Draft) -> Result<Review, Message> {
+        let Some(source) = store.reply_source(self.compose, draft.reply_of) else {
+            return Ok(Review::Send(None));
+        };
+        let prior = self.snapshot(source);
+        let current = store.reply_activity(source).await?;
         self.seen.try_set(Some(Rc::new(current.clone())));
+        // The engine only carries over In-Reply-To for a replaced draft
+        // in the same account. Plain messages need no reply review.
+        if !current.is_reply()
+            || (matches!(source, ReplySource::SavedDraft(_)) && current.account != draft.account)
+        {
+            return Ok(Review::Send(None));
+        }
         if current.sent.is_empty() && current.queued.is_empty() {
-            return Ok(Some(current));
+            return Ok(Review::Send(Some(current)));
         }
         let title = if newly_arrived(&current, prior.as_deref()) {
             nsh_core::t!("compose.replies.new")
@@ -136,7 +159,7 @@ impl Replies {
         )
         .await?;
         match answer.as_deref() {
-            Some("send") => Ok(Some(current)),
+            Some("send") => Ok(Review::Send(Some(current))),
             Some("inspect") => {
                 if let Some(reply) = latest {
                     self.nav
@@ -148,7 +171,9 @@ impl Replies {
                         .await?
                         .into_iter()
                         .filter(|item| {
-                            item.account == current.account && current.queued.contains(&item.id)
+                            item.account == current.account
+                                && item.state != OutboxState::Returned
+                                && current.queued.contains(&item.id)
                         })
                         .take(5)
                     {
@@ -177,9 +202,9 @@ impl Replies {
                     )
                     .await?;
                 }
-                Ok(None)
+                Ok(Review::Keep)
             }
-            _ => Ok(None),
+            _ => Ok(Review::Keep),
         }
     }
 }

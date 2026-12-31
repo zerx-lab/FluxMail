@@ -464,7 +464,10 @@ impl MailAlerts {
                 if !self.is_active_send(send_token) {
                     return;
                 }
-                let review = self.store.reply_activity(message_id).await;
+                let review = self
+                    .store
+                    .reply_activity(fluxmail_proto::ReplySource::Original(message_id))
+                    .await;
                 if self.is_undoing(send_token) {
                     self.restore_reply(&reply_shared);
                     return;
