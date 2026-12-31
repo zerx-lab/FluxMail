@@ -452,7 +452,9 @@ fn search(
         if let Some(approval) = approval {
             approval.check(ctx)?;
         }
-        let hits = match session.search_hits(Some(&stored.remote), criteria, limit) {
+        let waiting = || approval.is_none_or(|approval| approval.check_waiting().is_ok());
+        let hits = match session.search_hits_while(Some(&stored.remote), criteria, limit, &waiting)
+        {
             Ok(hits) => hits,
             Err(error) if error.is_refusal() => {
                 refusal.get_or_insert(error);

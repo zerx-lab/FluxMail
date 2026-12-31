@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use fluxmail_engine::{
     BackfillPage, Delta, Envelope, IdleOutcome, Interrupt, Lookup, RemoteEdit, RemoteError,
-    RemoteFolder, RemoteItem, ServerIdentity, ServerRule, StoreFeatures, StoreSession,
+    RemoteFolder, RemoteItem, SearchHits, ServerIdentity, ServerRule, StoreFeatures, StoreSession,
     SubmissionStatus,
 };
 use fluxmail_proto::{
@@ -326,6 +326,19 @@ impl StoreSession for GraphSession {
         limit: u32,
     ) -> Result<Vec<RemoteItem>, RemoteError> {
         GraphSession::search(self, folder, criteria, limit)
+    }
+
+    fn search_hits_while(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<SearchHits, RemoteError> {
+        Ok(SearchHits {
+            items: self.search_while(folder, criteria, limit, waiting)?,
+            snippets: Vec::new(),
+        })
     }
 
     fn rules(&mut self) -> Result<Vec<ServerRule>, RemoteError> {

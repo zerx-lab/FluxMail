@@ -899,6 +899,22 @@ pub trait StoreSession: Send {
             })
     }
 
+    /// Like [Self::search_hits]. Check before following another page or
+    /// asking for excerpts. Once the caller stops waiting the engine
+    /// discards the answer, including any items from earlier pages.
+    fn search_hits_while(
+        &mut self,
+        folder: Option<&str>,
+        criteria: &SearchCriteria,
+        limit: u32,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<SearchHits, RemoteError> {
+        if !waiting() {
+            return Ok(SearchHits::default());
+        }
+        self.search_hits(folder, criteria, limit)
+    }
+
     /// The account's quotas; refused unless [`StoreFeatures::quota`].
     fn quota(&mut self) -> Result<Vec<Quota>, RemoteError>;
 

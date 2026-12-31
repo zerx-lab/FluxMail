@@ -575,11 +575,13 @@ pub(crate) fn search(
     folder: Option<&str>,
     criteria: &SearchCriteria,
     limit: u32,
+    waiting: &dyn Fn() -> bool,
 ) -> Result<Vec<RemoteItem>, RemoteError> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     let mut listing = Listing::new(folder);
+    listing.waiting = waiting;
     let keyword = match &criteria.keyword {
         Some(wanted) => {
             let Some(label) = KEYWORD_LABELS
@@ -620,6 +622,9 @@ pub(crate) fn search(
             criteria.has_attachments.is_some() && item.has_attachments.is_none();
         if body.is_none() && !needs_attachments {
             return Ok(true);
+        }
+        if !waiting() {
+            return Ok(false);
         }
         // Gmail's unqualified terms also search headers and attachments. Use
         // the source for body-only queries and to classify actual MIME files.
@@ -950,6 +955,7 @@ impl ListCursor {
 struct Listing<'a> {
     folder: Option<&'a str>,
     path: String,
+    waiting: &'a dyn Fn() -> bool,
 }
 
 impl<'a> Listing<'a> {
@@ -957,6 +963,7 @@ impl<'a> Listing<'a> {
         let mut listing = Self {
             folder,
             path: String::from("/messages?includeSpamTrash="),
+            waiting: &|| true,
         };
         // All Mail has no label ID. Spam and Trash hide messages from the
         // normal label views, even when Gmail retains their original labels.
@@ -1043,7 +1050,7 @@ impl<'a> Listing<'a> {
         keep: impl Fn(&mut RemoteItem) -> Result<bool, RemoteError>,
     ) -> Result<Listed, RemoteError> {
         let mut items = Vec::new();
-        if limit == 0 {
+        if limit == 0 || !(self.waiting)() {
             return Ok(Listed {
                 items,
                 cursor,
@@ -1064,7 +1071,7 @@ impl<'a> Listing<'a> {
         let mut seen = HashSet::new();
         let mut visited = HashSet::new();
         let mut error = None;
-        while items.len() < wanted {
+        while items.len() < wanted && (listing.waiting)() {
             if cursor.pending.is_empty() {
                 let Some(token) = cursor.next_page_token.as_deref() else {
                     break;
@@ -1532,7 +1539,7 @@ mod tests {
             text: Some("x".to_owned()),
             ..SearchCriteria::default()
         };
-        let found = search(&http, &mut cache, Some("INBOX"), &criteria, 5).unwrap();
+        let found = search(&http, &mut cache, Some("INBOX"), &criteria, 5, &|| true).unwrap();
         server.join().unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found.first().unwrap().id, "good");
@@ -2217,6 +2224,35 @@ mod tests {
     }
 
     #[test]
+    fn abandoning_a_gmail_search_skips_the_next_page_token() {
+        use std::sync::atomic::AtomicBool;
+
+        use fluxmail_engine::StoreSession;
+
+        let waiting = Arc::new(AtomicBool::new(true));
+        let stop = Arc::clone(&waiting);
+        let (http, server) = serve_wire(vec![crate::tests::wire(
+            "GET",
+            "/messages?includeSpamTrash=false&labelIds=INBOX&q=%22x%22&maxResults=5",
+            200,
+            "Content-Type: application/json\r\n",
+            json!({"messages":[],"nextPageToken":"2"}).to_string(),
+            move |_, _| stop.store(false, Ordering::Release),
+        )]);
+        let mut session = crate::Session::new(http);
+        let criteria = SearchCriteria {
+            text: Some("x".to_owned()),
+            ..SearchCriteria::default()
+        };
+        session
+            .search_hits_while(Some("INBOX"), &criteria, 5, &|| {
+                waiting.load(Ordering::Acquire)
+            })
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn search_paginates_after_a_result_stops_matching_the_filters() {
         let path = "/messages?includeSpamTrash=false&labelIds=Label_42&labelIds=IMPORTANT&q=subject%3A%22quarterly%22%20is%3Aunread&maxResults=1";
         let next = format!("{path}&pageToken=2");
@@ -2257,6 +2293,7 @@ mod tests {
                 ..SearchCriteria::default()
             },
             1,
+            &|| true,
         )
         .unwrap();
         assert_eq!(items.first().unwrap().id, "unread");
@@ -2324,6 +2361,7 @@ mod tests {
                 ..SearchCriteria::default()
             },
             1,
+            &|| true,
         )
         .unwrap();
         let found = items.first().unwrap();
@@ -2447,6 +2485,7 @@ mod tests {
                     ..SearchCriteria::default()
                 },
                 2,
+                &|| true,
             );
             server.join().unwrap();
             assert_eq!(found.is_ok_and(|items| items.len() == 1), kept);

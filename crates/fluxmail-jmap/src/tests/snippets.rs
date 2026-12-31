@@ -23,6 +23,39 @@ fn snippet_requests(fake: &Fake) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn abandoning_a_jmap_search_skips_later_queries_and_snippets() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.config.max_query_limit = Some(1);
+        model.config.max_get = 1;
+        for subject in ["Invoice A", "Invoice B"] {
+            model.add_email(&["Inbox"], Mail::new(subject));
+        }
+    });
+    let mut session = connect(&fake);
+    fake.clear_log();
+    let queries = || {
+        fake.api_requests()
+            .iter()
+            .flat_map(|request| request.calls())
+            .filter(|(name, _)| name == "Email/query")
+            .count()
+    };
+    session
+        .search_hits_while(None, &text("invoice"), 10, &|| queries() == 0)
+        .unwrap();
+    assert_eq!(queries(), 1);
+    assert!(snippet_requests(&fake).is_empty());
+    session
+        .search_hits_while(None, &text("invoice"), 10, &|| {
+            snippet_requests(&fake).is_empty()
+        })
+        .unwrap();
+    assert_eq!(snippet_requests(&fake).len(), 1);
+    assert_eq!(session.search(None, &text("invoice"), 10).unwrap().len(), 2);
+}
+
+#[test]
 fn the_servers_marks_come_with_the_hits_escaped_and_ready() {
     let fake = Fake::start();
     let (body_hit, subject_hit, sender_hit) = fake.with(|model| {
