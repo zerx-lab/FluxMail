@@ -243,10 +243,14 @@ impl Planner {
 
     /// A dialog of the calendar is open (tracked).
     fn editing(self) -> bool {
+        self.reminder.with(Option::is_some) || self.working()
+    }
+
+    /// A dialog of the calendar other than a reminder's is open (tracked).
+    fn working(self) -> bool {
         self.browsing.get()
             || self.searching.get()
             || self.editor.with(Option::is_some)
-            || self.reminder.with(Option::is_some)
             || self.meeting_mail.with(Option::is_some)
             || self.calendar_editor.with(Option::is_some)
     }
@@ -606,12 +610,21 @@ impl Planner {
 
     /// The calendar is in front with nothing over it (tracked).
     fn in_front(self, nav: Nav) -> bool {
+        self.reminder.with(Option::is_none)
+            && self.store.notifications().open_dialogs() == 0
+            && self.uncovered(nav)
+    }
+
+    /// The calendar is in front, with none of its own work over it. The
+    /// window's dialogs, a reminder's among them, are the caller's to count
+    /// (tracked).
+    fn uncovered(self, nav: Nav) -> bool {
         (nav.active() == Tab::Calendar
             || (nav.calendar_page_open()
                 && !nav.settings_page_open()
                 && nav.extension_page().is_none()
                 && nav.standalone_page().is_none()))
-            && !self.editing()
+            && !self.working()
             && self.menus.get() == 0
             && !nav.palette_open()
             && !nav.modal_owns_keyboard()

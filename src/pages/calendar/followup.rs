@@ -45,13 +45,29 @@ fn action(
     let same_calendar = planner.calendar_guard(event.calendar);
     Some(move || {
         let event = Rc::clone(&event);
+        // A reminder's dialog shows the card's facts too. It covers the
+        // calendar, so it is what must stay instead of an open card.
+        let reminder = planner
+            .reminder
+            .get_untracked()
+            .filter(|reminder| Rc::ptr_eq(&reminder.item, &event));
         let read = planner.mailboxes.get_untracked();
         let request = planner.opening.get_untracked().wrapping_add(1);
         planner.opening.set(request);
         let current = move || {
             planner.opening.try_get() == Some(request)
                 && same_calendar()
-                && untracked(|| planner.in_front(nav) && (!card || planner.peeks.shows(key)))
+                && untracked(|| match &reminder {
+                    Some(held) => {
+                        // Its own dialog is the only one.
+                        planner.uncovered(nav)
+                            && planner.store.notifications().open_dialogs() == 1
+                            && planner.reminder.with(|open| {
+                                open.as_ref().is_some_and(|open| Rc::ptr_eq(open, held))
+                            })
+                    }
+                    None => planner.in_front(nav) && (!card || planner.peeks.shows(key)),
+                })
         };
         store.run_operation(async move {
             let checked = async {
@@ -85,6 +101,7 @@ fn action(
             match checked {
                 Ok(Some(message)) => batch(|| {
                     planner.put_away();
+                    planner.reminder.set(None);
                     // Records reads the original snapshot, including any
                     // other notes, and checks it again when the user saves.
                     records.open(Kind::Task, &message);

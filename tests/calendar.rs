@@ -5682,6 +5682,82 @@ fn meeting_follow_up_on_a_phone_can_be_cancelled_and_rechecks_a_detached_invitat
 }
 
 #[test]
+fn a_reminders_dialog_opens_the_follow_up_of_the_linked_message() {
+    use fluxmail_proto::TaskStatus::Open;
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let calendar = personal(&mut db);
+    let ids = daily_mail(
+        &mut db,
+        "ada@example.org",
+        &[("Project invitation", NEW_YEAR + DAY, Open)],
+    );
+    let now = SystemClock.now();
+    let meeting = active_meeting(&mut db, calendar, now);
+    assert!(
+        db.update_calendar_event(&CalendarEvent {
+            recurrence: Some("FREQ=WEEKLY;COUNT=3".to_owned()),
+            message: ids.first().copied(),
+            ..meeting
+        })
+        .unwrap()
+    );
+    drop(db);
+    let mut app = alarm_window(dir.path(), now, false);
+    app.wait_for("role:button[Open event]").unwrap();
+    app.press("role:button[Open event]").unwrap();
+    app.wait_for(FOLLOW_UP).unwrap();
+    app.answer_dialogs_myself();
+    for choice in ["Cancel", "Open follow-up"] {
+        app.wait_for("role:button[Remind later]").unwrap();
+        choose_reply(
+            &mut app,
+            FOLLOW_UP,
+            FOLLOW_UP_SCOPE,
+            "Project invitation",
+            choice,
+        );
+    }
+    app.wait_for(SAVE_FOLLOW_UP).unwrap();
+    assert!(!has(&app, "role:button[Remind later]"));
+    assert_eq!(
+        app.screen().input_text("label:Project").unwrap(),
+        Some("Privately held")
+    );
+}
+
+#[test]
+fn the_calendar_keys_rest_while_a_dialog_covers_it() {
+    use fluxmail_proto::TaskStatus::Open;
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    personal(&mut db);
+    daily_mail(
+        &mut db,
+        "ada@example.org",
+        &[("Review quote", NEW_YEAR + 12 * HOUR, Open)],
+    );
+    drop(db);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Day plan]");
+    let edit = "role:button[/^Edit follow-up for Review quote /]";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(SAVE_FOLLOW_UP).unwrap();
+    let search = "label:Search visible calendars";
+    app.press_key("Meta+f").unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert!(!has(&app, search));
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
+    // The page is in front again, and so are its keys.
+    app.press_key("Meta+f").unwrap();
+    app.wait_for(search).unwrap();
+}
+
+#[test]
 fn follow_up_never_invents_mail_for_an_unlinked_local_meeting() {
     let dir = tempdir().unwrap();
     let mut db = database(dir.path());
