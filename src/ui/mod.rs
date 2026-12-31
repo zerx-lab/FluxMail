@@ -151,7 +151,7 @@ pub(crate) use dialog::{
     ModalPlacement, choose_text, choose_version, confirm_destructive, confirm_destructive_text,
     confirm_text, defer_form_sync, dialog_body, dialog_footer, dialog_header,
     dialog_header_with_disabled_close, dialog_notice, dialog_title, dialog_title_when,
-    dialog_title_with_disabled_close, modal,
+    dialog_title_when_with_disabled_close, dialog_title_with_disabled_close, modal,
 };
 pub(crate) use dynamic_island::macos_dynamic_island_window;
 pub(crate) use field::{

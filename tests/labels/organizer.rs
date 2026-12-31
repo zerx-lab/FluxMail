@@ -2289,6 +2289,31 @@ fn phone_follow_up_editor_preserves_the_project_and_contact_after_reopening() {
 }
 
 #[test]
+fn a_phone_follow_up_editor_disables_close_while_it_waits_for_an_answer() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press(OPEN).unwrap();
+    app.press("id:organizer-rows >> text:Hotel receipt")
+        .unwrap();
+    app.wait_for(SAVE).unwrap();
+    // The editor's button; the second is that of the organizer behind it.
+    let close = "role:button[Close] >> nth=0";
+    assert!(app.screen().enabled(close).unwrap());
+    app.answer_dialogs_myself();
+    app.press("role:button[Remove record]").unwrap();
+    app.wait_until("removal warning", GONE, |s| s.dialogs().len() == 1)
+        .unwrap();
+    assert!(!app.screen().enabled(close).unwrap());
+}
+
+#[test]
 fn export_selected_follow_ups_with_times_without_expenses_or_status_changes() {
     let dir = tempdir().unwrap();
     seed_project(dir.path());

@@ -262,10 +262,11 @@ fn form(state: Center) -> impl IntoElement {
             || !ui::is_compact(),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 684.0))),
         )
-        .child(ui::dialog_title_when(
+        .child(ui::dialog_title_when_with_disabled_close(
             title,
             // The report's footer goes back to the form; it has no way out.
             move || form.busy.get() || form.request.with(Option::is_none),
+            move || form.busy.get(),
             close,
         ))
         .child(dynamic(move || match form.request.get() {

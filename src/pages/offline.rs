@@ -123,14 +123,19 @@ fn preview(dialog: Offline, store: Store, scope: OriginalScope) -> impl IntoElem
         .min_h(px(0.0))
         .child(dynamic(move || {
             // Only a checked batch has Done in its footer.
-            let header = || ui::dialog_header(tr("mail.offline.title"), close);
+            // These states fill the panel as a checked batch does, which
+            // keeps the spinner in the middle of a phone's screen.
+            let state = || {
+                view()
+                    .min_h(px(0.0))
+                    .style_when(ui::is_compact, |s| s.flex_1())
+                    .child(ui::dialog_header(tr("mail.offline.title"), close))
+            };
             Some(match loaded.get() {
-                None => view()
-                    .child(header())
+                None => state()
                     .child(ui::loading_state("mail.loading"))
                     .into_element(),
-                Some(Err(error)) => view()
-                    .child(header())
+                Some(Err(error)) => state()
                     .child(
                         ui::dialog_body()
                             .gap_2()
@@ -275,6 +280,8 @@ impl Progress {
         } else {
             let key = if self.stop && self.checked < self.goal {
                 "mail.offline.stopped"
+            } else if self.saved == 1 {
+                "mail.offline.finished_one"
             } else {
                 "mail.offline.finished"
             };

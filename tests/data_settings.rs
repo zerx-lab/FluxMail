@@ -2150,7 +2150,10 @@ fn state_only_transfer_reviews_actions_and_explains_which_reply_reminders_were_s
     let preview = app.pending_dialog().unwrap().message.as_deref().unwrap();
     let counts = "Set aside 1 · Snoozed 1 · Reply reminders 1";
     assert!(preview.contains(counts));
-    assert!(preview.contains("Replies received · 1") && preview.contains("Outside Sent · 1"));
+    assert!(
+        preview.contains("Replies received · 1 reply reminder skipped.")
+            && preview.contains("Outside Sent · 1 reply reminder skipped.")
+    );
     assert!(storage(target.path()).reply_reminders().unwrap().is_empty());
     app.answer_dialog(DialogAnswer::Press("Add records".to_owned()))
         .unwrap();

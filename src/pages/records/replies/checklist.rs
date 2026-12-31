@@ -456,13 +456,14 @@ pub(super) fn dialog(
             || !ui::is_compact(),
             |v| v.h(move || px((window().height.0 - 48.0).clamp(0.0, 660.0))),
         )
-        .child(ui::dialog_title_when(
+        .child(ui::dialog_title_when_with_disabled_close(
             title,
             // Cancel comes with the record.
             move || {
                 checking.get()
                     || (!loaded.loading() && loaded.error().is_none() && loaded.get().is_some())
             },
+            move || checking.get(),
             close,
         ))
         .child(dynamic(move || {

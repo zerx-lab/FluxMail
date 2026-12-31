@@ -932,14 +932,13 @@ fn review_list(
             move || omit.get() != 0,
             move || {
                 ui::note(move || {
-                    nsh_core::t!(
-                        if team {
-                            "contacts.team.picker_omitted"
-                        } else {
-                            "compose.picker_omitted"
-                        },
-                        count = omit.get()
-                    )
+                    let count = omit.get();
+                    let key = match (team, count) {
+                        (true, 1) => "contacts.team.picker_omitted_one",
+                        (true, _) => "contacts.team.picker_omitted",
+                        (false, _) => "compose.picker_omitted",
+                    };
+                    nsh_core::t!(key, count = count)
                 })
             },
         ))

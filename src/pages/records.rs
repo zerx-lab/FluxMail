@@ -225,7 +225,12 @@ pub(crate) fn record_dialog() -> impl IntoElement {
             let content = view()
                 .style_when(ui::is_compact, |s| s.flex_1())
                 .min_h(px(0.0))
-                .child(ui::dialog_title_when(tr(title), shows_form, close))
+                .child(ui::dialog_title_when_with_disabled_close(
+                    tr(title),
+                    shows_form,
+                    move || busy.get(),
+                    close,
+                ))
                 .child(dynamic(move || {
                     Some(match loaded.get() {
                         None => ui::loading_state("mail.loading").into_element(),

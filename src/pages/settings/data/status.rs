@@ -299,13 +299,23 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             if *answered > 0 {
                 let count = *answered;
                 lines.push(Rc::new(move || {
-                    nsh_core::t!("data.records.state.answered", count = count)
+                    let key = if count == 1 {
+                        "data.records.state.answered_one"
+                    } else {
+                        "data.records.state.answered"
+                    };
+                    nsh_core::t!(key, count = count)
                 }));
             }
             if *outside_sent > 0 {
                 let count = *outside_sent;
                 lines.push(Rc::new(move || {
-                    nsh_core::t!("data.records.state.outside_sent", count = count)
+                    let key = if count == 1 {
+                        "data.records.state.outside_sent_one"
+                    } else {
+                        "data.records.state.outside_sent"
+                    };
+                    nsh_core::t!(key, count = count)
                 }));
             }
             if unmatched > 0 {

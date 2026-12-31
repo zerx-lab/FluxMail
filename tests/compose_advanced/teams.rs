@@ -132,6 +132,32 @@ fn team_picker_rechecks_the_chosen_coworker_at_the_end_of_review() {
 }
 
 #[test]
+fn team_picker_counts_one_colleague_and_one_skipped_entry_in_the_singular() {
+    let dir = tempdir().unwrap();
+    let mut db = storage(dir.path());
+    for card in [
+        colleague("Lin", "Research", "Lead", &["lin@example.org"]),
+        colleague("Shared", "Research", "Lead", &["LIN@example.org"]),
+    ] {
+        db.insert_contact(&card).unwrap();
+    }
+    drop(db);
+    let mut app = prepared(dir.path(), false);
+    select_department(&mut app, "To", "");
+    app.wait_for(LIN).unwrap();
+    app.press(LIN).unwrap();
+    app.wait_for("role:button[Clear 1 colleague and change filters…]")
+        .unwrap();
+    app.press("role:button[Clear colleagues (1)]").unwrap();
+    // Both cards have one address, so one of them is skipped.
+    app.press("role:button[Select all matches (2)]").unwrap();
+    app.wait_for("role:button[Clear colleagues (2)]").unwrap();
+    app.press("role:button[Review recipients]").unwrap();
+    app.wait_for("Skipping 1 entry with a duplicate, missing or unselected address.")
+        .unwrap();
+}
+
+#[test]
 fn team_picker_selects_all_pages_and_skips_duplicates_missing_ambiguous_and_blind_contacts() {
     let dir = tempdir().unwrap();
     let mut db = storage(dir.path());

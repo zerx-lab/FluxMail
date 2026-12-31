@@ -170,6 +170,8 @@ impl Directory {
                             let count = state.selected.with(|selection| selection.colleagues.len());
                             if count == 0 {
                                 tr("contacts.team.change")()
+                            } else if count == 1 {
+                                nsh_core::t!("contacts.team.picker_change_one")
                             } else {
                                 nsh_core::t!("contacts.team.picker_change", count = count)
                             }

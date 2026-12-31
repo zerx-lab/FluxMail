@@ -89,10 +89,11 @@ pub(super) fn dialog(store: Store, close: impl Fn() + Copy + 'static) -> impl In
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 564.0))),
             )
-            .child(ui::dialog_title_when(
+            .child(ui::dialog_title_when_with_disabled_close(
                 title,
                 // Later steps have Back in the footer, not a way out.
                 move || busy.get() || form.step.get() == Step::Start,
+                move || busy.get(),
                 cancel,
             ))
             .child(dynamic(move || {

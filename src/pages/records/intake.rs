@@ -386,11 +386,12 @@ pub(super) fn dialog(
             || !ui::is_compact(),
             |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 604.0))),
         )
-        .child(ui::dialog_title_when(
+        .child(ui::dialog_title_when_with_disabled_close(
             tr("organizer.team.intake"),
             // The failure and the result have their own Close. While the
             // change runs there is no way out to show.
             move || busy.get() || ready.error().is_some() || outcome.with(Option::is_some),
+            move || busy.get(),
             close,
         ))
         .child(dynamic(move || {

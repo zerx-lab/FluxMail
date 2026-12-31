@@ -176,16 +176,20 @@ fn preview_text(plan: &RecordImport) -> String {
     }
     lines.push(skipped);
     if plan.answered > 0 {
-        lines.push(nsh_core::t!(
-            "data.records.state.answered",
-            count = plan.answered
-        ));
+        let key = if plan.answered == 1 {
+            "data.records.state.answered_one"
+        } else {
+            "data.records.state.answered"
+        };
+        lines.push(nsh_core::t!(key, count = plan.answered));
     }
     if plan.outside_sent > 0 {
-        lines.push(nsh_core::t!(
-            "data.records.state.outside_sent",
-            count = plan.outside_sent
-        ));
+        let key = if plan.outside_sent == 1 {
+            "data.records.state.outside_sent_one"
+        } else {
+            "data.records.state.outside_sent"
+        };
+        lines.push(nsh_core::t!(key, count = plan.outside_sent));
     }
     lines.join("\n")
 }
