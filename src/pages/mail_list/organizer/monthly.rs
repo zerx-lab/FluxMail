@@ -391,7 +391,7 @@ enum Filter {
 fn eligible(row: &OrganizerItem) -> bool {
     row.record.expense.as_ref().is_some_and(|receipt| {
         receipt.status == ExpenseStatus::Pending
-            && receipt.hundredths.is_some()
+            && receipt.hundredths.is_some_and(|amount| amount > 0)
             && !receipt.currency.is_empty()
     })
 }

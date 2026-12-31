@@ -251,6 +251,44 @@ fn phone_claim_originals_are_opt_in_and_cancel_leaves_the_draft_intact() {
 }
 
 #[test]
+fn zero_amount_receipts_remain_visible_but_cannot_enter_a_claim() {
+    let dir = tempdir().unwrap();
+    let (hotel, _) = fixture(dir.path(), false);
+    let mut data = db(dir.path());
+    let mut record = data.message_record(hotel).unwrap().unwrap();
+    record.expense.as_mut().unwrap().hundredths = Some(0);
+    data.set_message_record(hotel, &record).unwrap();
+    drop(data);
+    let mut app = desktop_at(dir.path(), 1_700_000_000);
+    open(&mut app);
+    app.press(TAXI).unwrap();
+    app.press(CLAIM).unwrap();
+    app.wait_for("text:/Deselect receipts with a zero amount/")
+        .unwrap();
+    assert!(!app.screen().matches(DRAFT).unwrap());
+    app.press("role:button[Review month]").unwrap();
+    app.wait_for("All entries · 2").unwrap();
+    let zero = "id:finance-month-list >> label:Select =TX-12";
+    app.wait_for(zero).unwrap();
+    assert!(!app.screen().enabled(zero).unwrap());
+    app.press("role:button[Select ready]").unwrap();
+    app.wait_for("text:/Selected 1 .*CNY 2.19/").unwrap();
+    app.press("id:finance-invoice-continue").unwrap();
+    app.wait_for(FROM).unwrap();
+    app.wait_for("text:/Receipts · 1/").unwrap();
+    app.press(DRAFT).unwrap();
+    save(&mut app);
+    let data = db(dir.path());
+    assert_eq!(data.message_record(hotel).unwrap().as_ref(), Some(&record));
+    let id = data.outbox(None).unwrap().first().unwrap().item.id;
+    let raw = data.outbox_raw(id).unwrap().unwrap();
+    let mail = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    let body = mail.body_text(0).unwrap();
+    assert!(body.contains("T-42") && body.contains("CNY 2.19"));
+    assert!(!body.contains("TX-12") && !body.contains("USD"));
+}
+
+#[test]
 fn claim_review_keeps_the_statement_and_its_spreadsheet_separate_from_the_private_export() {
     let dir = tempdir().unwrap();
     let (hotel, taxi) = fixture(dir.path(), false);

@@ -49,7 +49,12 @@ impl Line {
             .saturating_sub(self.paid())
     }
     pub fn completed(&self) -> bool {
-        !self.payments.is_empty() && self.outstanding() == 0
+        // Earlier versions accepted zero-value receipts. A cleared
+        // balance on those needs no invented payment or supplement.
+        self.receipt.hundredths == Some(0) || !self.payments.is_empty() && self.outstanding() == 0
+    }
+    pub fn needs_supplement(&self) -> bool {
+        self.returned && !self.completed()
     }
     pub fn pay(&mut self, amount: u64, date: i64) -> Result<(), Message> {
         if amount == 0 || amount > self.outstanding() || self.payments.len() >= 100 {
@@ -145,7 +150,7 @@ impl Batch {
                 .lines
                 .iter()
                 .enumerate()
-                .filter_map(|(i, line)| (!supplement || line.returned).then_some(i))
+                .filter_map(|(i, line)| (!supplement || line.needs_supplement()).then_some(i))
                 .collect(),
         }
     }
@@ -319,7 +324,7 @@ impl Store {
                 !line.receipt.note.is_empty()
                     || !line.receipt.additional.is_empty()
                     || line.receipt.status != ExpenseStatus::Pending
-                    || line.receipt.hundredths.is_none()
+                    || line.receipt.hundredths.is_none_or(|amount| amount == 0)
             })
         {
             return Err(CHANGED);

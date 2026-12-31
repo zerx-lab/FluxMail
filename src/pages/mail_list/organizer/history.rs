@@ -88,6 +88,9 @@ fn number(line: &Line) -> String {
     }
 }
 fn label(line: &Line) -> String {
+    if line.receipt.hundredths == Some(0) {
+        return nsh_core::t!("finance.history.zero");
+    }
     let status = if line.completed() {
         "finance.history.paid"
     } else if line.returned {
@@ -223,7 +226,7 @@ impl Panel {
         let data = held.get();
         let date = records::date_text(data.created);
         let stats = totals(&data.lines);
-        let returned = data.lines.iter().filter(|r| r.returned).count();
+        let returned = data.lines.iter().filter(|r| r.needs_supplement()).count();
         let count = data.lines.len();
         let log_count = data.deliveries.len();
         let go = move |next| {
@@ -318,7 +321,7 @@ impl Panel {
                     amount,
                     state,
                     || false,
-                    move || row().is_some_and(|r| r.returned),
+                    move || row().is_some_and(|r| r.needs_supplement()),
                 )
                 .disabled(self.busy)
                 .on_press(move || {

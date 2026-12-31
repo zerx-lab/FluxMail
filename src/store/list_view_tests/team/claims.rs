@@ -106,6 +106,15 @@ async fn verify(store: Store) {
             .clone()
     };
     let stage = || latest().deliveries.last().unwrap().stage;
+    let positive = latest().lines.first().unwrap().clone();
+    let mut zero = positive.clone();
+    zero.receipt.hundredths = Some(0);
+    assert!(
+        store
+            .create_claim(ACCOUNT, 101, vec![positive, zero])
+            .is_err()
+    );
+    assert_eq!(store.claim_batches(ACCOUNT).unwrap().len(), 1);
     let item = send(91);
     assert!(stage() == Stage::Queued);
     assert_eq!(
@@ -319,4 +328,31 @@ fn review_probe_default_mailbox_claim_when_canceled_after_binding() {
         1,
         "Expected Canceled (1), got Queued (2) or other (3)"
     );
+}
+
+#[test]
+fn review_probe_zero_invoice() {
+    let mut line = Line {
+        message: MESSAGE,
+        date: 1,
+        invoice_count: 1,
+        receipt: Expense {
+            hundredths: Some(0),
+            currency: "USD".into(),
+            ..Default::default()
+        },
+        returned: false,
+        payments: vec![],
+    };
+    assert_eq!(line.outstanding(), 0);
+    assert!(line.pay(1, 2).is_err());
+    assert!(line.pay(0, 2).is_err());
+    assert!(
+        line.completed(),
+        "An accepted claim with nothing due stays unpaid forever"
+    );
+    line.returned = true;
+    assert!(!line.needs_supplement());
+    line.receipt.hundredths = None;
+    assert!(!line.completed());
 }
