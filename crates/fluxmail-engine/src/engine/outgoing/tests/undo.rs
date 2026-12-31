@@ -456,14 +456,6 @@ fn idle(events: &Receiver<Event>) {
     });
 }
 
-/// Waits until the worker has seen to what was asked of the outbox before:
-/// it answers a request only after that. A pass over the outbox announces no
-/// `Idle` of its own.
-fn settled(engine: &Engine, account: AccountId) {
-    let nothing = crate::driver::Request::Thread { links: Vec::new() };
-    engine.shared.ask(account, nothing).unwrap();
-}
-
 /// Queues a message whose hold ends at [`UNTIL`], [`WINDOW`] whole seconds
 /// away: one more than was asked for, as the current one may be nearly over.
 fn queue_undo(engine: &Engine, account: AccountId) -> OutboxId {

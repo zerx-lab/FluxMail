@@ -1,5 +1,5 @@
 use super::super::editing::{edit, file, save, unchanged};
-use super::super::latest;
+use super::super::{latest, settled};
 use super::*;
 use crate::{Error, OutboxPhase, testing::person};
 use fluxmail_proto::{DraftSource, EmailAddress, IdentityFields, OutboxState};
@@ -232,6 +232,9 @@ fn a_returned_cc_only_all_day_meeting_keeps_its_written_text_and_files() {
         })
         .unwrap();
     let id = outbox(&inbox.engine).first().unwrap().id;
+    // The storage is written past the engine's lock: the worker must be done
+    // with the hold it has just claimed.
+    settled(&inbox.engine, inbox.account);
     inbox
         .fixture
         .storage

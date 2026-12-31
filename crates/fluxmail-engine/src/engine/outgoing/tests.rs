@@ -231,6 +231,14 @@ fn open(fixture: &Fixture, services: Services) -> (Engine, Receiver<Event>) {
     (engine, events)
 }
 
+/// Waits until the worker has seen to what was asked of the outbox before:
+/// it answers a request only after that. A pass over the outbox announces no
+/// `Idle` of its own.
+fn settled(engine: &Engine, account: AccountId) {
+    let nothing = crate::driver::Request::Thread { links: Vec::new() };
+    engine.shared.ask(account, nothing).unwrap();
+}
+
 fn setup() -> (Fixture, AccountId, Smtp) {
     let fixture = Fixture::new();
     fixture
