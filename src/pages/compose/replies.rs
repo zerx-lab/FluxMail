@@ -5,7 +5,7 @@ use crate::{
     store::{Message, Store},
     ui,
 };
-use fluxmail_proto::{ComposeId, Draft, OutboxState, ReplyActivity, ReplySource};
+use fluxmail_proto::{ComposeId, Draft, OutboxState, ReplyActivity, ReplyHistoryGap, ReplySource};
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
@@ -27,6 +27,17 @@ fn counts(current: &ReplyActivity) -> String {
         sent = current.sent.len(),
         queued = current.queued.len()
     )
+}
+
+fn unknown(activity: Option<&ReplyActivity>) -> String {
+    let key = match activity.and_then(|review| review.history_gap) {
+        Some(ReplyHistoryGap::NoSent) => "compose.replies.no_sent",
+        Some(ReplyHistoryGap::Unreadable) => "compose.replies.unreadable",
+        Some(ReplyHistoryGap::NotSynced) => "compose.replies.not_synced",
+        Some(ReplyHistoryGap::OlderMessages) => "compose.replies.older",
+        None => "compose.replies.unknown",
+    };
+    nsh_core::t!(key)
 }
 
 fn newly_arrived(current: &ReplyActivity, prior: Option<&ReplyActivity>) -> bool {
@@ -95,7 +106,7 @@ impl Replies {
                 .as_deref()
                 .is_none_or(|activity| !store.can_compare_replies(activity))
             {
-                parts.push(nsh_core::t!("compose.replies.unknown"));
+                parts.push(unknown(found.as_deref()));
             }
             (!parts.is_empty()).then(|| view().px_5().py_1().child(ui::note(parts.join(" "))))
         })
@@ -133,7 +144,7 @@ impl Replies {
             ));
         }
         if !store.can_compare_replies(&current) {
-            lines.push(nsh_core::t!("compose.replies.unknown"));
+            lines.push(unknown(Some(&current)));
         }
         lines.push(nsh_core::t!("compose.replies.keep_hint"));
         let inspect = if latest.is_some() {

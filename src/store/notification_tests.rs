@@ -37,6 +37,7 @@ thread_local! {
     static SIGNED_MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ORIGINAL_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ALREADY_REPLIED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+    static OLDER_SENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn delivery(id: i64) -> MessageSummary {
@@ -268,7 +269,10 @@ impl Backend for ScriptedBackend {
                     source,
                     parent: None,
                     account: ACCOUNT,
-                    comparable: true,
+                    comparable: !OLDER_SENT.get(),
+                    history_gap: OLDER_SENT
+                        .get()
+                        .then_some(fluxmail_proto::ReplyHistoryGap::OlderMessages),
                     sent: Vec::new(),
                     queued: ALREADY_REPLIED
                         .get()
@@ -684,6 +688,7 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     on_host_event("encrypted-mail", move |_| ENCRYPTED_MAIL.set(true));
     on_host_event("signed-replies", move |_| SIGNED_MAIL.set(true));
     on_host_event("already-replied", move |_| ALREADY_REPLIED.set(true));
+    on_host_event("older-sent", move |_| OLDER_SENT.set(true));
     on_host_event("switch-mailbox", move |_| {
         ORIGINAL_GONE.set(true);
         store.apply(Event::AccountUpdated(Account {
@@ -1300,6 +1305,25 @@ fn a_quick_reply_with_another_outgoing_answer_stays_in_the_composer() -> Result<
     app.wait_for("text:/Sent 0 · Outbox 1/")?;
     if app.screen().matches("id:dynamic-island-undo")? {
         return Err("A second reply was queued from the notification".into());
+    }
+    match app.screen().input_text("label:Message")?.map(str::trim_end) {
+        Some("Unsent reply") => Ok(()),
+        text => Err(format!("unexpected reply draft {text:?}")),
+    }
+}
+
+#[test]
+fn a_quick_reply_preserves_the_text_when_idle_but_sent_history_is_partial() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
+    app.send_host_event("older-sent", nsh_core::JsonValue::Null)?;
+    app.press("Incoming mail")?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("role:button[Save draft]")?;
+    app.wait_for("text:/Older messages in Sent/")?;
+    if app.screen().matches("id:dynamic-island-undo")? {
+        return Err("A reply was queued despite missing Sent history".into());
     }
     match app.screen().input_text("label:Message")?.map(str::trim_end) {
         Some("Unsent reply") => Ok(()),

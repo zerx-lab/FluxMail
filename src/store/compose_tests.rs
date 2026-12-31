@@ -416,6 +416,7 @@ impl Backend for Scripted {
                     sent: Vec::new(),
                     queued: Vec::new(),
                     comparable: true,
+                    history_gap: None,
                 })
             }
             Query::Outbox if self.returning.get() => return Box::pin(ready(unavailable())),

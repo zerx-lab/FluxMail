@@ -3897,3 +3897,124 @@ fn review_probe_outbox_cross_account_reply() {
     assert_eq!(outbox(&engine).len(), 2);
     assert!(smtp.0.lock().unwrap().sends.is_empty());
 }
+
+#[test]
+fn review_probe_unloaded_sent_mail_evidence_is_incomplete() {
+    use fluxmail_proto::ReplyHistoryGap;
+
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw("INBOX", b"From: Bob <bob@example.org>\r\nMessage-ID: <old-ticket@example.org>\r\nDate: Sat, 7 Oct 2023 00:00:00 +0000\r\nSubject: Help\r\n\r\nquestion", unseen());
+    fixture.server.deliver_raw("Sent", b"Message-ID: <later@example.org>\r\nDate: Tue, 7 Oct 2025 00:00:00 +0000\r\nSubject: different\r\n\r\nyes", seen());
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    let original = latest(&engine, MailboxRole::Inbox);
+    let read = || {
+        engine
+            .reply_activity(fluxmail_proto::ReplySource::Original(original))
+            .unwrap()
+    };
+    let sent = fixture
+        .storage
+        .mailboxes(Some(account))
+        .unwrap()
+        .into_iter()
+        .find(|f| f.mailbox.role == MailboxRole::Sent)
+        .unwrap()
+        .mailbox
+        .id;
+    assert!(read().comparable);
+    let mut db = fixture.storage.clone();
+    let inbox = db.message_location(original).unwrap().unwrap().mailbox;
+    db.set_mailbox_has_older(inbox, true).unwrap();
+    let reviewed = read();
+    assert!(reviewed.comparable);
+    assert_eq!(reviewed.history_gap, None);
+    db.set_mailbox_has_older(sent, true).unwrap();
+    assert!(
+        fixture
+            .storage
+            .mailbox(sent)
+            .unwrap()
+            .unwrap()
+            .mailbox
+            .has_older
+    );
+    assert!(
+        !read().comparable,
+        "Sent is incomplete but treated as conclusive: {:?}",
+        read()
+    );
+    assert_eq!(read().history_gap, Some(ReplyHistoryGap::OlderMessages));
+    let submit = |activity| {
+        engine.execute(Command::SendReviewedReply {
+            draft: Draft {
+                reply_of: Some(original),
+                ..draft(account)
+            },
+            replaces: None,
+            timing: fluxmail_proto::ReplyTiming::Later {
+                at: 1_900_000_000,
+                server_hold: false,
+            },
+            reviewed: Box::new(activity),
+        })
+    };
+    assert!(matches!(submit(reviewed), Err(Error::ReplyActivityChanged)));
+    assert!(outbox(&engine).is_empty());
+    // An informed user may still continue from the full composer.
+    submit(read()).unwrap();
+    assert_eq!(outbox(&engine).len(), 1);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
+fn sent_evidence_distinguishes_empty_local_and_synced_folders_from_unknown_history() {
+    use fluxmail_proto::ReplyHistoryGap;
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw("INBOX", b"From: Bob <bob@example.org>\r\nMessage-ID: <ticket@example.org>\r\nSubject: Help\r\n\r\nquestion", unseen());
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    let source = fluxmail_proto::ReplySource::Original(latest(&engine, MailboxRole::Inbox));
+    let read = || engine.reply_activity(source).unwrap();
+    let mut db = fixture.storage.clone();
+    assert!(read().comparable);
+    db.create_local_mailbox(account, vec!["Local".into()], MailboxRole::Sent)
+        .unwrap();
+    assert!(read().comparable);
+
+    let additional = |remote: &str, selectable| MailboxRecord {
+        remote: remote.into(),
+        path: vec![remote.into()],
+        role: MailboxRole::Sent,
+        subscribed: true,
+        selectable,
+        parent_remote: None,
+    };
+    let second = db
+        .insert_mailbox(account, &additional("Second", true))
+        .unwrap()
+        .mailbox
+        .id;
+    assert!(!read().comparable);
+    assert_eq!(read().history_gap, Some(ReplyHistoryGap::NotSynced));
+    db.set_mailbox_sync_state(second, Some("empty-listing"))
+        .unwrap();
+    assert!(read().comparable);
+
+    db.set_mailbox_access(
+        account,
+        &[crate::MailboxAccess {
+            remote: "Sent".into(),
+            shared: true,
+            rights: Some(fluxmail_proto::MailboxRights::from_letters("l")),
+        }],
+    )
+    .unwrap();
+    assert!(!read().comparable);
+    assert_eq!(read().history_gap, Some(ReplyHistoryGap::Unreadable));
+    db.set_mailbox_access(account, &[]).unwrap();
+    assert!(read().comparable);
+
+    db.insert_mailbox(account, &additional("Container", false))
+        .unwrap();
+    assert!(!read().comparable);
+    assert_eq!(read().history_gap, Some(ReplyHistoryGap::Unreadable));
+}
