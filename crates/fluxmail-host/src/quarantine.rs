@@ -45,6 +45,7 @@ fn write_mark(_: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "macos", windows))]
     use super::*;
 
     #[cfg(target_os = "macos")]
