@@ -1794,6 +1794,37 @@ fn deleting_messages_ignores_unknown_ids_and_deletes_their_bodies() {
 }
 
 #[test]
+fn opening_a_database_while_its_last_storage_closes_does_not_deadlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    drop(SqliteStorage::open(&path).unwrap());
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // SQLite up to 3.51.1 takes its two file-lock mutexes in opposite orders
+    // here and in the close below, hanging both threads for good.
+    let opener = std::thread::spawn({
+        let (path, closed) = (path.clone(), closed.clone());
+        move || {
+            while !closed.load(std::sync::atomic::Ordering::Relaxed) {
+                drop(Connection::open(&path).unwrap());
+            }
+        }
+    });
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..500 {
+            drop(SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap());
+        }
+        done.send(()).unwrap();
+    });
+
+    finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("opening and closing the database deadlocked");
+    closed.store(true, std::sync::atomic::Ordering::Relaxed);
+    opener.join().unwrap();
+}
+
+#[test]
 fn a_storage_works_from_any_thread_and_releases_its_file_when_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
