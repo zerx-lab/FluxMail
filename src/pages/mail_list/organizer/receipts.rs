@@ -112,7 +112,8 @@ pub(super) fn period(state: Center) -> impl IntoElement {
         .items_center()
         .gap_1()
         .child(step(-1, Icon::ChevronLeft, "organizer.earlier_month"))
-        .child(view().flex_1().min_w(px(0.0)).child(menu))
+        // Wide enough for every month, so the chevrons stay put.
+        .child(view().min_w(px(128.0)).child(menu))
         .child(step(1, Icon::ChevronRight, "organizer.later_month"))
 }
 

@@ -551,10 +551,6 @@ fn panel(state: Center) -> impl IntoElement {
                 ))
                 .child(controls(state))
                 .child(when(
-                    move || state.section.get() == Section::Expenses,
-                    move || receipts::period(state),
-                ))
-                .child(when(
                     move || state.section.get() == Section::Storage,
                     move || cache_bar(state),
                 ))
@@ -567,11 +563,11 @@ fn panel(state: Center) -> impl IntoElement {
                     move || {
                         dynamic(move || {
                             if let Some(summary) = state.team.with(team::Values::summary) {
-                                return ui::caption(summary).truncate().into_element();
+                                return ui::note(summary).truncate().into_element();
                             }
-                            ui::caption(move || {
+                            let text = move || {
                                 if let Filter::Custom(limits) = state.filter.get() {
-                                    return limits.summary();
+                                    return Some(limits.summary());
                                 }
                                 let key = match state.filter.get() {
                                     Filter::OpenSteps => "office.step_filter.open_hint",
@@ -585,10 +581,17 @@ fn panel(state: Center) -> impl IntoElement {
                                     Filter::Subscriptions(Some(
                                         fluxmail_proto::SubscriptionFilter::Manual,
                                     )) => "organizer.lists.manual_hint",
+                                    // The empty list says how to fill it; a
+                                    // full one explains itself.
+                                    _ if state.section.get() == Section::Tasks => return None,
                                     _ => state.section.get().hint(),
                                 };
-                                nsh_core::t!(key)
-                            })
+                                Some(nsh_core::t!(key))
+                            };
+                            when(
+                                move || text().is_some(),
+                                move || ui::note(move || text().unwrap_or_default()),
+                            )
                             .into_element()
                         })
                     },
@@ -603,10 +606,15 @@ fn panel(state: Center) -> impl IntoElement {
                 .child(
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap_1()
+                        .gap_2()
+                        .child(when(
+                            move || state.section.get() == Section::Expenses,
+                            move || receipts::period(state),
+                        ))
                         .child(
-                            view().flex_1().min_w(px(0.0)).child(
+                            view().flex_1().min_w(px(120.0)).child(
                                 ui::caption(move || {
                                     if waiting.get() {
                                         return nsh_core::t!("mail.loading");
@@ -629,21 +637,30 @@ fn panel(state: Center) -> impl IntoElement {
                             ),
                         )
                         .child(
-                            ui::icon_button(Icon::ChevronLeft, "organizer.previous")
-                                .disabled(move || disabled() || state.cursors.with(Vec::is_empty))
-                                .on_press(previous),
-                        )
-                        .child(
-                            ui::icon_button(Icon::ChevronRight, "organizer.next")
-                                .disabled(move || {
-                                    disabled() || state.page.with(|page| page.next.is_none())
-                                })
-                                .on_press(next),
-                        )
-                        .child(
-                            ui::icon_button(Icon::Refresh, "organizer.refresh")
-                                .disabled(move || busy.get() || waiting.get())
-                                .on_press(move || state.refresh()),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    ui::icon_button(Icon::ChevronLeft, "organizer.previous")
+                                        .disabled(move || {
+                                            disabled() || state.cursors.with(Vec::is_empty)
+                                        })
+                                        .on_press(previous),
+                                )
+                                .child(
+                                    ui::icon_button(Icon::ChevronRight, "organizer.next")
+                                        .disabled(move || {
+                                            disabled()
+                                                || state.page.with(|page| page.next.is_none())
+                                        })
+                                        .on_press(next),
+                                )
+                                .child(
+                                    ui::icon_button(Icon::Refresh, "organizer.refresh")
+                                        .disabled(move || busy.get() || waiting.get())
+                                        .on_press(move || state.refresh()),
+                                ),
                         ),
                 ),
         )
@@ -674,7 +691,12 @@ fn panel(state: Center) -> impl IntoElement {
                     .min_h(px(0.0))
                     .justify_center()
                     .px_5()
+                    .gap_1()
                     .child(ui::note(tr("organizer.empty")))
+                    .child(when(
+                        move || state.section.get() == Section::Tasks,
+                        || ui::note(tr("organizer.tasks.hint")),
+                    ))
                     .into_element()
             })
         }))
@@ -826,13 +848,20 @@ fn controls(state: Center) -> impl IntoElement {
             state.search();
         },
     );
+    // Account and status filter, then the search with the tab's own buttons:
+    // one line where they fit, two where they do not.
     view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
         .gap_2()
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
                 .child(when(
                     move || state.group.with(Option::is_some),
                     move || {
@@ -848,7 +877,7 @@ fn controls(state: Center) -> impl IntoElement {
                 ))
                 .child(
                     view()
-                        .flex_1()
+                        .max_w(px(220.0))
                         .min_w(px(0.0))
                         .style_when(move || state.group.with(Option::is_some), |s| s.hidden())
                         .child(account),
@@ -860,7 +889,19 @@ fn controls(state: Center) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(view().flex_1().min_w(px(0.0)).child(search))
+                .flex_grow(1.0)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .flex_grow(1.0)
+                        .flex_shrink(1.0)
+                        .basis(px(140.0))
+                        .min_w(px(0.0))
+                        // A phone keeps the buttons beside it.
+                        .style_when(ui::is_compact, |s| s.basis(px(0.0)))
+                        .child(search),
+                )
                 .child(when(
                     move || state.section.get() == Section::Tasks,
                     move || team::filter_button(state),
@@ -1056,6 +1097,7 @@ fn rows(state: Center) -> impl IntoElement {
             );
             view()
                 .px_3()
+                .py_0p5()
                 .flex_row()
                 .gap_1()
                 .items_center()
@@ -1072,7 +1114,7 @@ fn rows(state: Center) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     })
-    .estimated_item_size(px(76.0))
+    .estimated_item_size(px(80.0))
     .test_id("organizer-rows")
     .flex_1()
     .min_h(px(0.0))

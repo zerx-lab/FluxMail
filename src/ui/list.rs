@@ -183,7 +183,7 @@ pub(crate) fn organizer_row(
                     if problem() {
                         theme().destructive
                     } else {
-                        theme().primary
+                        theme().muted_foreground
                     }
                 })),
         )
