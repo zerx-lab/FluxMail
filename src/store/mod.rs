@@ -310,7 +310,7 @@ pub(crate) struct Store {
     search_groups: Signal<search_groups::Book>,
     task_views: Signal<task_views::Book>,
     task_templates: Signal<task_templates::Book>,
-    claims: Signal<Option<claims::Book>>,
+    claims: Signal<claims::Register>,
     claim_monitor: Stored<claims::Monitor>,
     organization_domains: Signal<organization::Book>,
     /// Whether the last save of `contact_prefs` failed.
@@ -426,7 +426,7 @@ impl Store {
             search_groups: signal(search_groups::Book::load()),
             task_views: signal(task_views::Book::load()),
             task_templates: signal(task_templates::Book::load()),
-            claims: signal(claims::Book::load()),
+            claims: signal(claims::Register::new()),
             claim_monitor: stored(claims::Monitor::default()),
             organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),
