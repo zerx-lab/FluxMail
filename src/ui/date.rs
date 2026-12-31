@@ -79,6 +79,21 @@ pub(crate) fn wall_time(time: Time) -> String {
     written(time, false)
 }
 
+/// Include nonzero seconds when reviewing a value that is matched exactly.
+pub(crate) fn precise_wall_time(time: Time) -> String {
+    if time.second() == 0 {
+        return wall_time(time);
+    }
+    if !locale_settings().hour_cycle.twelve_hour() {
+        return time.strftime("%H:%M:%S").to_string();
+    }
+    nsh_core::t!(
+        "time.with_half",
+        time = format!("{}:{:02}", without_half(time, false), time.second()),
+        half = half(time)
+    )
+}
+
 /// The time of day in the system's hour cycle.
 fn time_of_day(at: &ZonedDateTime) -> String {
     wall_time(at.time())

@@ -260,7 +260,7 @@ fn stamp(time: &EventTime) -> Option<String> {
     let at = Timestamp::from_second(time.seconds)
         .ok()?
         .to_zoned_datetime(zone);
-    let mut clock = ui::wall_time(at.time());
+    let mut clock = ui::precise_wall_time(at.time());
     if time.zone != EventZone::Floating {
         clock = nsh_core::t!(
             "calendar.zone.offset",
