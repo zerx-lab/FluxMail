@@ -214,6 +214,8 @@
   "search.group.open": "搜索邮箱组合…",
   "search.group.title": "邮箱组合",
   "search.group.hint": "勾选本次检索的邮箱。保存组合时只在本机记录组合名和邮箱选择。",
+  "search.group.no_default": "%{address} · 请先同步以确认实际邮箱，再重新打开此列表。",
+  "search.group.resolving": "正在核对本机的默认邮箱…",
   "search.group.saved": "已存组合",
   "search.group.name": "组合名称",
   "search.group.new": "新组合",

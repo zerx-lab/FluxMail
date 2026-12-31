@@ -1,7 +1,7 @@
 //! Saved local search scopes. Keep membership, not a search term, login,
 //! selected result or permission to ask a server. A delegated mailbox switch
 //! makes a member unavailable until explicitly replaced in the editor.
-use fluxmail_proto::Account;
+use fluxmail_proto::{Account, ServerSettings, TransferDelegate};
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,49 @@ pub(crate) use super::mailbox_scope::MailboxKey;
 
 const KEY: &str = "fluxmail.search_groups";
 const LIMIT: usize = 30;
+
+/// Server defaults are local to a device. Keep the resolved names in the
+/// open editor only. A saved member contains the same digest as if the
+/// person had selected that exact JMAP mailbox by name.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Defaults(Vec<(MailboxKey, u64, String)>);
+
+pub(crate) fn needs_default(account: &Account) -> bool {
+    matches!(&account.settings, Some(ServerSettings::Jmap(s)) if s.account_id.is_none())
+}
+
+impl Defaults {
+    pub(crate) async fn read(store: Store) -> Self {
+        let mut defaults = Self::default();
+        for account in store.accounts().into_iter().filter(needs_default) {
+            let epoch = store.sender_epoch(account.id);
+            if let Ok(target) = store.transfer_mailbox(account.id).await
+                && let Some(TransferDelegate::Jmap(id)) = target.delegate
+            {
+                defaults.0.push((MailboxKey::of(&account), epoch, id));
+            }
+        }
+        defaults
+    }
+
+    pub(crate) fn forget(&mut self, key: &MailboxKey) {
+        self.0.retain(|(original, _, _)| original != key);
+    }
+
+    pub(crate) fn accounts(&self, store: Store) -> Vec<Account> {
+        let mut accounts = store.accounts();
+        for account in accounts.iter_mut().filter(|account| needs_default(account)) {
+            let original = MailboxKey::of(account);
+            if let Some((_, _, id)) = self.0.iter().find(|(key, epoch, _)| {
+                *key == original && *epoch == store.sender_epoch(account.id)
+            }) && let Some(ServerSettings::Jmap(settings)) = &mut account.settings
+            {
+                settings.account_id = Some(id.clone());
+            }
+        }
+        accounts
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Group {
@@ -98,12 +141,14 @@ impl Store {
 
     pub(crate) fn change_search_group(
         self,
+        defaults: &Defaults,
         previous: Option<&Group>,
         next: Option<Group>,
     ) -> Result<(), &'static str> {
         let mut book = self.search_groups.get_untracked();
-        self.accounts
-            .with_untracked(|accounts| book.change(accounts, previous, next))?;
+        let mut accounts = defaults.accounts(self);
+        accounts.retain(|a| !needs_default(a));
+        book.change(&accounts, previous, next)?;
         let json = serde_json::to_string(&book).map_err(|_| "search.group.save_failed")?;
         Storage::set_item(KEY, json).map_err(|_| "search.group.save_failed")?;
         self.search_groups.set(book);

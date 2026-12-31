@@ -7,7 +7,7 @@ use crate::{
     nav::{Nav, ensure_nav},
     store::{
         Store,
-        search_groups::{Group, MailboxKey},
+        search_groups::{Defaults, Group, MailboxKey, needs_default},
     },
     ui::{self, ButtonSize, Variant},
 };
@@ -32,6 +32,8 @@ pub(super) struct Panel {
     owner: Owner,
     page: Signal<Page>,
     query: Signal<Option<Rc<Search>>>,
+    defaults: Signal<Defaults>,
+    resolving: Signal<bool>,
     editing: Signal<Option<Group>>,
     name: Signal<String>,
     selected: Signal<Vec<MailboxKey>>,
@@ -42,9 +44,17 @@ pub(super) struct Panel {
 }
 
 fn target(account: &Account) -> String {
+    if needs_default(account) {
+        return nsh_core::t!(
+            "search.group.no_default",
+            address = account.address.as_str()
+        );
+    }
     let delegated = match &account.settings {
         Some(ServerSettings::Graph(value)) => value.mailbox.as_ref().map(ToString::to_string),
-        Some(ServerSettings::Jmap(value)) => value.account_id.clone(),
+        Some(ServerSettings::Jmap(value)) => value.account_id.as_ref().map(|id| {
+            crate::mail_security::clean_invisible_text(id).replace(char::is_control, " ")
+        }),
         _ => None,
     };
     match delegated {
@@ -65,6 +75,8 @@ impl Panel {
             owner: Owner::current(),
             page: signal(Page::Closed),
             query: signal(None),
+            defaults: signal(Defaults::default()),
+            resolving: signal(false),
             editing: signal(None),
             name: signal(String::new()),
             selected: signal(Vec::new()),
@@ -83,9 +95,31 @@ impl Panel {
         query.remote = false;
         query.cursor = None;
         query.limit = 50;
-        self.query.set(Some(Rc::new(query)));
+        let query = Rc::new(query);
+        self.query.set(Some(Rc::clone(&query)));
+        self.defaults.set(Defaults::default());
+        let resolving = self.store.accounts().iter().any(needs_default);
+        self.resolving.set(resolving);
+        if resolving {
+            self.owner.run(|| {
+                spawn(async move {
+                    let defaults = Defaults::read(self.store).await;
+                    if self.query.with_untracked(|open| {
+                        open.as_ref()
+                            .is_some_and(|current| Rc::ptr_eq(current, &query))
+                    }) {
+                        self.defaults.set(defaults);
+                        self.resolving.set(false);
+                    }
+                })
+            });
+        }
         self.choose(None);
         self.page.set(Page::Choose);
+    }
+
+    fn accounts(self) -> Vec<Account> {
+        self.defaults.with(|defaults| defaults.accounts(self.store))
     }
 
     fn choose(self, group: Option<Group>) {
@@ -98,12 +132,16 @@ impl Panel {
                     .map(|group| group.name.clone())
                     .unwrap_or_default(),
             );
-            let accounts = self.store.accounts();
+            let accounts = self.accounts();
             let mut members = group
                 .as_ref()
                 .map(|group| group.members.clone())
                 .unwrap_or_default();
-            members.retain(|key| accounts.iter().any(|a| MailboxKey::of(a) == *key));
+            members.retain(|key| {
+                accounts
+                    .iter()
+                    .any(|a| !needs_default(a) && MailboxKey::of(a) == *key)
+            });
             self.selected.set(members);
             self.editing.set(group);
         });
@@ -134,8 +172,12 @@ impl Panel {
     fn reviewed_selection(self) -> Option<Vec<MailboxKey>> {
         let mut members = self.selected.get_untracked();
         let previous = members.len();
-        let accounts = self.store.accounts();
-        members.retain(|key| accounts.iter().any(|a| MailboxKey::of(a) == *key));
+        let accounts = self.accounts();
+        members.retain(|key| {
+            accounts
+                .iter()
+                .any(|a| !needs_default(a) && MailboxKey::of(a) == *key)
+        });
         if members.len() != previous {
             if self.page.get_untracked() == Page::Summary {
                 self.back();
@@ -158,10 +200,11 @@ impl Panel {
             members,
         };
         let previous = self.editing.get_untracked();
-        match self
-            .store
-            .change_search_group(previous.as_ref(), Some(next.clone()))
-        {
+        match self.store.change_search_group(
+            &self.defaults.get_untracked(),
+            previous.as_ref(),
+            Some(next.clone()),
+        ) {
             Ok(()) => {
                 self.choose(Some(next));
                 self.saved.set(true);
@@ -185,7 +228,11 @@ impl Panel {
                 .await;
                 self.confirming.set(false);
                 match answer {
-                    Ok(true) => match self.store.change_search_group(Some(&previous), None) {
+                    Ok(true) => match self.store.change_search_group(
+                        &self.defaults.get_untracked(),
+                        Some(&previous),
+                        None,
+                    ) {
                         Ok(()) => self.choose(None),
                         Err(reason) => self.issue.set(Some(reason)),
                     },
@@ -199,7 +246,7 @@ impl Panel {
     fn group_menu(self) -> impl IntoElement {
         dynamic(move || {
             let groups = self.store.search_groups();
-            if groups.is_empty() {
+            if groups.is_empty() || self.resolving.get() {
                 return None;
             }
             let options = std::iter::once(ui::option(None, "search.group.new"))
@@ -231,7 +278,7 @@ impl Panel {
     }
 
     fn member_list(self) -> impl IntoElement {
-        let accounts = computed(move || self.store.accounts());
+        let accounts = computed(move || self.accounts());
         list(
             move || accounts.with(Vec::len),
             move |at| {
@@ -245,7 +292,7 @@ impl Panel {
                                 .with(|keys| keys.contains(&MailboxKey::of(&a)))
                         })
                     },
-                    move || self.confirming.get(),
+                    move || self.confirming.get() || row().as_ref().is_none_or(needs_default),
                     move || {
                         if let Some(account) = row() {
                             let key = MailboxKey::of(&account);
@@ -276,7 +323,7 @@ impl Panel {
             self.editing.with(|group| {
                 group
                     .as_ref()
-                    .map_or(0, |group| group.missing(&self.store.accounts()))
+                    .map_or(0, |group| group.missing(&self.accounts()))
             })
         });
         view()
@@ -288,6 +335,9 @@ impl Panel {
                     .pt_3()
                     .gap_2()
                     .child(ui::note(tr("search.group.hint")))
+                    .child(when(self.resolving, || {
+                        ui::note(tr("search.group.resolving"))
+                    }))
                     .child(self.group_menu())
                     .child(
                         ui::text_field("search.group.name", self.name).on_edit(move || {

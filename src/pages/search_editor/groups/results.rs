@@ -1,7 +1,7 @@
 //! Each account owns a local page and, optionally, a separately reviewed
 //! server search. Returning to the device view discards server permission.
 use super::super::Run;
-use super::{Page, Panel, target};
+use super::{Page, Panel, needs_default, target};
 use crate::{
     i18n::tr,
     store::{Message, Store, search_groups::MailboxKey},
@@ -9,6 +9,7 @@ use crate::{
 };
 use fluxmail_proto::{
     Account, AccountId, LocalMailCoverage, RemoteSearch, SearchCursor, SearchResult, SearchScope,
+    ServerSettings, TransferDelegate,
 };
 use nsh_core::prelude::*;
 use std::rc::Rc;
@@ -73,6 +74,8 @@ pub(super) struct Bucket {
     key: MailboxKey,
     epoch: u64,
     address: String,
+    primary: Option<String>,
+    expired: bool,
     local: Pass,
     remote: Option<Pass>,
     coverage: Option<LocalMailCoverage>,
@@ -80,11 +83,21 @@ pub(super) struct Bucket {
 
 impl Bucket {
     fn current(&self, store: Store) -> bool {
-        store.sender_epoch(self.id) == self.epoch
+        !self.expired
+            && store.sender_epoch(self.id) == self.epoch
             && store
                 .accounts()
                 .iter()
                 .any(|a| a.id == self.id && MailboxKey::of(a) == self.key)
+    }
+
+    async fn same_primary(&self, store: Store) -> bool {
+        let Some(expected) = &self.primary else {
+            return true;
+        };
+        store.transfer_mailbox(self.id).await.is_ok_and(
+            |target| matches!(target.delegate, Some(TransferDelegate::Jmap(id)) if id == *expected),
+        )
     }
 
     fn pass(&self) -> &Pass {
@@ -132,10 +145,23 @@ impl Panel {
     fn prepare(self, source: &Account) -> Option<Bucket> {
         let mut query = self.query.get_untracked()?.as_ref().clone();
         query.scope = SearchScope::Account(source.id);
+        let configured = self
+            .store
+            .accounts()
+            .into_iter()
+            .find(|a| a.id == source.id)?;
+        let primary = match &source.settings {
+            Some(ServerSettings::Jmap(settings)) if needs_default(&configured) => {
+                Some(settings.account_id.clone()?)
+            }
+            _ => None,
+        };
         Some(Bucket {
             id: source.id,
-            key: MailboxKey::of(source),
+            key: MailboxKey::of(&configured),
             address: target(source),
+            primary,
+            expired: false,
             epoch: self.store.sender_epoch(source.id),
             local: Pass::new(Run::local(query)),
             remote: None,
@@ -148,7 +174,6 @@ impl Panel {
             return;
         };
         let rows = self
-            .store
             .accounts()
             .iter()
             .filter(|account| selected.contains(&MailboxKey::of(account)))
@@ -191,6 +216,10 @@ impl Panel {
         });
         self.owner.run(|| {
             spawn(async move {
+                if !owner.same_primary(self.store).await || !owner.current(self.store) {
+                    self.expire_primary(&owner, &run);
+                    return;
+                }
                 let response = run.page(self.store, query).await.and_then(|result| {
                     if result.messages.iter().any(|mail| mail.account != id)
                         || result
@@ -204,7 +233,8 @@ impl Panel {
                     }
                 });
                 // A slow provider must not replace another selection or permission.
-                if !owner.current(self.store) {
+                if !owner.same_primary(self.store).await || !owner.current(self.store) {
+                    self.expire_primary(&owner, &run);
                     return;
                 }
                 self.update(id, |row| {
@@ -235,6 +265,17 @@ impl Panel {
                 }
             })
         });
+    }
+
+    fn expire_primary(self, owner: &Bucket, run: &Rc<Run>) {
+        if owner.primary.is_some()
+            && self
+                .result(owner.id)
+                .is_some_and(|row| Rc::ptr_eq(&row.pass().run, run))
+        {
+            self.update(owner.id, |row| row.expired = true);
+            self.defaults.update(|defaults| defaults.forget(&owner.key));
+        }
     }
 
     fn server(self, id: AccountId) {

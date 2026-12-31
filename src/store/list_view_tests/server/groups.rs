@@ -19,10 +19,15 @@ const SAVED: &str = "Group saved on this device.";
 thread_local! {
     static RECORD: Cell<bool> = const { Cell::new(false) };
     static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+    static DEFAULT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 static LOG: Mutex<Vec<Search>> = Mutex::new(Vec::new());
+static PRIMARY_REMOTE: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn fixture(store: Store) {
+    on_host_event("group-primary", |target| {
+        DEFAULT.replace(target.as_str().map(str::to_owned));
+    });
     on_host_event("group-probe", move |_| {
         let mut private = store.accounts().into_iter().next().unwrap();
         private.id = AccountId::new(3);
@@ -34,7 +39,21 @@ pub(super) fn fixture(store: Store) {
     });
 }
 
+pub(in crate::store::list_view_tests) fn default_target(query: &Query) -> Option<Response> {
+    if !matches!(query, Query::TransferMailbox(ACCOUNT)) {
+        return None;
+    }
+    let id = DEFAULT.with_borrow(Clone::clone)?;
+    Some(Response::TransferMailbox(fluxmail_proto::TransferMailbox {
+        address: EmailAddress::parse("ada@example.org").unwrap(),
+        delegate: Some(fluxmail_proto::TransferDelegate::Jmap(id)),
+    }))
+}
+
 pub(in crate::store::list_view_tests) fn probe(search: &Search) -> bool {
+    if search.remote && DEFAULT.with_borrow(Option::is_some) {
+        PRIMARY_REMOTE.fetch_add(1, Ordering::SeqCst);
+    }
     if !RECORD.get() {
         return false;
     }
@@ -224,4 +243,59 @@ fn removing_an_account_requires_review_and_a_remaining_result_opens_the_original
     app.press("label:/Dome schedule,/").unwrap();
     app.wait_for("role:tab[Dome schedule]").unwrap();
     app.wait_for_gone(REMOTE, GONE).unwrap();
+}
+
+#[test]
+fn resolving_a_new_server_default_cannot_reuse_group_membership_or_permission() {
+    let dir = tempdir().unwrap();
+    let mut app = setup(dir.path());
+    app.answer_dialogs_myself();
+    app.send_host_event("search-provider", json!("jmap"))
+        .unwrap();
+    choose(&mut app);
+    let waiting = "label:/Ada, ada@example.org · Sync to identify/";
+    app.wait_for_gone("text:/Checking default mailboxes/", GONE)
+        .unwrap();
+    app.wait_for(waiting).unwrap();
+    assert!(!app.screen().enabled(waiting).unwrap());
+    app.press(BACK).unwrap();
+    app.send_host_event("group-primary", json!("primary-team"))
+        .unwrap();
+    app.press(OPEN).unwrap();
+    let work = "label:Ada, ada@example.org → primary-team";
+    app.wait_for(work).unwrap();
+    app.press(work).unwrap();
+    app.type_text(NEW_GROUP, "Office").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for(SAVED).unwrap();
+    app.press(RUN).unwrap();
+    let result = "label:ada@example.org → primary-team, On this device · 1";
+    app.wait_for(result).unwrap();
+    app.press(result).unwrap();
+    ask(&mut app);
+    assert!(
+        app.pending_dialog()
+            .unwrap()
+            .title
+            .as_deref()
+            .unwrap()
+            .contains("primary-team")
+    );
+    // The account id, login, settings and UI epoch all stay the same.
+    app.send_host_event("group-primary", json!("private"))
+        .unwrap();
+    answer(&mut app, AUTHORIZE);
+    app.wait_for("text:/This mailbox or group changed/")
+        .unwrap();
+    assert_eq!(PRIMARY_REMOTE.load(Ordering::SeqCst), 0);
+    for _ in 0..3 {
+        app.press(BACK).unwrap();
+    }
+    app.press(OPEN).unwrap();
+    app.wait_for("label:Ada, ada@example.org → private")
+        .unwrap();
+    app.press("label:Saved groups, New group").unwrap();
+    app.press("role:menuitemradio[Office]").unwrap();
+    app.wait_for("text:/Unavailable mailboxes · 1/").unwrap();
+    assert!(!app.screen().enabled(RUN).unwrap());
 }

@@ -69,6 +69,9 @@ struct HoldingBackend(SharedBackend);
 
 impl Backend for HoldingBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if let Some(answer) = server::groups::default_target(&query) {
+            return Box::pin(async move { Ok(answer) });
+        }
         if let Some(answer) = team::reading::response(&query) {
             return Box::pin(async move { Ok(answer) });
         }

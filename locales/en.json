@@ -214,6 +214,8 @@
   "search.group.open": "Search a group of mailboxes…",
   "search.group.title": "Mailbox groups",
   "search.group.hint": "Select the mailboxes for these search terms. Saving a group keeps only its name and mailbox choices on this device.",
+  "search.group.no_default": "%{address} · Sync to identify the mailbox, then reopen this list.",
+  "search.group.resolving": "Checking default mailboxes on this device…",
   "search.group.saved": "Saved groups",
   "search.group.name": "Group name",
   "search.group.new": "New group",
