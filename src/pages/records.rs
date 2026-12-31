@@ -671,13 +671,13 @@ fn form(
                     TaskLabelField::Person,
                     fields.person,
                     locked,
-                ))
-                .footer(tr("organizer.team.local"));
-            let (work, related_dialog) =
-                related::review(store, request.account, id, fields, busy, ui::form());
+                ));
+            let (labels, related_dialog) =
+                related::review(store, request.account, id, fields, busy, labels);
+            let labels = labels.footer(tr("organizer.team.local"));
             let (steps_row, steps_dialog) =
                 steps::review(store, request.account, fields.steps, busy, error);
-            let work = work
+            let work = ui::form()
                 .row(steps_row)
                 .row(
                     ui::date_time_field("organizer.task.due", fields.due, "calendar.pick_time")

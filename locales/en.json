@@ -732,7 +732,7 @@
   "organizer.team.progress_csv_confirm": "Copy this project report as CSV?",
   "organizer.team.progress_team": "Include a whole project by leaving the person blank. Only exact names match.",
   "organizer.team.progress": "Project week in review",
-  "organizer.team.progress_owner_hint": "Counts the week, Monday to Sunday. Action owner, search and status filters don’t apply.",
+  "organizer.team.progress_owner_hint": "Counts follow-ups dated or due that week, Monday to Sunday. Action owner, search and status filters don’t apply.",
   "organizer.team.progress_dates": "Counts follow-ups dated or due that week, Monday to Sunday. List filters don’t apply.",
   "organizer.team.progress_week": "Review week",
   "organizer.team.progress_review": "Review progress",

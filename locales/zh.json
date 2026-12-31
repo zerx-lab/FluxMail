@@ -732,7 +732,7 @@
   "organizer.team.progress_csv_confirm": "以 CSV 复制这份项目周报吗？",
   "organizer.team.progress_team": "人员留空时包含整个项目。请使用完整名称，按全名精确匹配。",
   "organizer.team.progress": "项目周报",
-  "organizer.team.progress_owner_hint": "统计该周（周一至周日）的待办，不沿用行动项负责人、搜索词和状态筛选。",
+  "organizer.team.progress_owner_hint": "统计邮件日期或截止日期落在该周（周一至周日）的待办，不沿用行动项负责人、搜索词和状态筛选。",
   "organizer.team.progress_dates": "统计邮件日期或截止日期落在该周（周一至周日）的待办，不受列表筛选影响。",
   "organizer.team.progress_week": "周报范围",
   "organizer.team.progress_review": "预览周报",
