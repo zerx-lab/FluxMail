@@ -1487,3 +1487,111 @@ fn a_phone_shows_the_status_and_runs_a_merge_within_its_width() {
         .unwrap();
     assert_eq!(queued(dir.path()), 1);
 }
+
+#[test]
+fn review_probe_skipped_personal_copy_after_an_earlier_file_failed() {
+    let (dir, _) = seeded();
+    add_template(
+        dir.path(),
+        vec![NewAttachment {
+            name: "policy.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: None,
+            content: AttachmentContent::Bytes(Bytes(b"Grace only".to_vec())),
+        }],
+    );
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        concat!(
+            "Email,Name,Shift,Attachment filename\n",
+            "joe@example.org,Joe,day,joe.txt\n",
+            "grace@example.org,Grace,night,grace.txt",
+        ),
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    let choose = "role:button[Choose files and preview…]";
+    let skip = "role:switch[Skip the rows on hold and send only matched rows]";
+    let blocked = "text:/The individual file on line 3 is also in the template/";
+    let joe = dir.path().join("joe.txt");
+    let grace = dir.path().join("grace.txt");
+    std::fs::write(&joe, b"").unwrap();
+    std::fs::write(&grace, b"Grace only").unwrap();
+    app.on_open_dialog(vec![joe.clone(), grace]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(blocked).unwrap();
+    assert_eq!(queued(dir.path()), 0);
+
+    // Repair only the earlier row. The later file was already checked
+    // and the conflict still prevents the skip-and-send action.
+    std::fs::write(&joe, b"Joe only").unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for_gone(blocked, GONE).unwrap();
+    app.press(NEXT).unwrap();
+    app.on_open_dialog(vec![joe]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(blocked).unwrap();
+    assert!(!app.screen().matches(skip).unwrap());
+    assert!(!app.screen().matches("role:button[Send 1]").unwrap());
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn a_merge_requires_a_recheck_of_unreadable_files_even_when_the_column_is_disabled() {
+    let (dir, _) = seeded();
+    add_template(
+        dir.path(),
+        vec![NewAttachment {
+            name: "policy.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: None,
+            content: AttachmentContent::Bytes(Bytes(b"Safe shared policy".to_vec())),
+        }],
+    );
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        concat!(
+            "Email,Name,Shift,Attachment filename\n",
+            "joe@example.org,Joe,day,joe.txt\n",
+            "grace@example.org,Grace,night,grace.txt",
+        ),
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    let choose = "role:button[Choose files and preview…]";
+    let warning = "text:/Couldn’t compare the file on line 2/";
+    let joe = dir.path().join("joe.txt");
+    let grace = dir.path().join("grace.txt");
+    std::fs::write(&joe, b"").unwrap();
+    std::fs::write(&grace, b"Grace only").unwrap();
+    app.on_open_dialog(vec![joe.clone(), grace.clone()])
+        .unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(warning).unwrap();
+    app.press("label:Individual attachment").unwrap();
+    app.press("role:menuitemradio[Don’t use]").unwrap();
+    app.wait_for_gone(warning, GONE).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for(warning).unwrap();
+    assert_eq!(queued(dir.path()), 0);
+
+    // Selecting just Grace does not clear Joe's failure. Selecting both
+    // repaired files does, without having to start the merge over.
+    app.press("label:Individual attachment").unwrap();
+    app.press("role:menuitemradio[Attachment filename (joe.txt)]")
+        .unwrap();
+    app.wait_for_gone(warning, GONE).unwrap();
+    app.on_open_dialog(vec![grace.clone()]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for(warning).unwrap();
+    std::fs::write(&joe, "Joe only").unwrap();
+    app.on_open_dialog(vec![joe, grace]).unwrap();
+    app.press(choose).unwrap();
+    app.wait_for("Message 1 of 2").unwrap();
+    app.wait_for("Shift for Joe").unwrap();
+    assert_eq!(queued(dir.path()), 0);
+}
