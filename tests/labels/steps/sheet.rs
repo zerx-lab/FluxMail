@@ -28,7 +28,7 @@ fn importing_a_pasted_handoff_keeps_dates_out_of_owner_labels_and_skips_existing
     press(&mut app, "label:Row 3 · Contract");
     press(&mut app, ADD_ROWS);
     press(&mut app, APPLY);
-    assert_eq!(stored(dir.path(), id).steps, [first.clone()]);
+    assert_eq!(stored(dir.path(), id).steps, std::slice::from_ref(&first));
     press(&mut app, SAVE);
     app.wait_for_gone(SAVE, GONE).unwrap();
     drop(app);

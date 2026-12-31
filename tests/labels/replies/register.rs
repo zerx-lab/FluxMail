@@ -77,3 +77,35 @@ fn a_new_revision_requires_a_new_decision_and_keeps_the_old_mail_as_evidence() {
     assert!(v3.people.first().unwrap().evidence.is_none());
     assert!(storage.outbox(None).unwrap().is_empty());
 }
+
+#[test]
+fn phone_distinguishes_replies_from_approvals_and_keeps_both_actions_reachable() {
+    let dir = tempdir().unwrap();
+    let (_, id) = fixture_with(dir.path(), true, |_| {});
+    let mut cfg = EngineConfig::new(nsh_app_fluxmail::test_root());
+    cfg.viewport = Size::new(px(360.0), px(640.0));
+    cfg.data_dir = Some(dir.path().to_owned());
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    review(&mut app, true);
+    press(&mut app, "role:button[Wait for…]");
+    press(
+        &mut app,
+        "id:reply-audience >> label:Wait for kim@example.org",
+    );
+    press(&mut app, "role:button[Save reminder]");
+    app.wait_for_gone("id:reply-audience", GONE).unwrap();
+    press(&mut app, "role:button[Versions…]");
+    start(&mut app, "Proposal 1");
+    press(&mut app, "role:button[Record decision for lin@example.org]");
+    app.wait_for("text:/No eligible reply yet/").unwrap();
+    assert!(!app.screen().enabled("role:button[Save decision]").unwrap());
+    let storage = db(dir.path());
+    assert_eq!(storage.required_replies(id).unwrap(), ["kim@example.org"]);
+    let task = storage.message_record(id).unwrap().unwrap().task.unwrap();
+    let person = task.reviews.first().unwrap().people.first().unwrap();
+    assert_eq!(person.address, "lin@example.org");
+    assert_eq!(person.decision, ReviewDecision::Pending);
+    assert!(storage.outbox(None).unwrap().is_empty());
+}

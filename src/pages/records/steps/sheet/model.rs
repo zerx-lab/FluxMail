@@ -276,7 +276,7 @@ mod tests {
         assert!(chosen(&items, &[1].into(), std::slice::from_ref(valid)).is_none());
         assert_eq!(
             chosen(&items, &[1].into(), &[old]).unwrap(),
-            [valid.clone()]
+            std::slice::from_ref(valid)
         );
     }
 
