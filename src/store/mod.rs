@@ -106,7 +106,8 @@ pub(crate) use cloud::{
 };
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{
-    ComposeSender, Submission, UndoSend, next_compose_id, quote_offset_minutes, reserve_compose_ids,
+    ComposeSender, DraftStamp, Submission, UndoSend, next_compose_id, quote_offset_minutes,
+    reserve_compose_ids,
 };
 pub(crate) use contact_tools::{can_join_group, fits_group};
 pub(crate) use contacts::ContactSuggestion;
@@ -287,6 +288,7 @@ pub(crate) struct Store {
     invitation_replies: Memo<calendar::ReplyIndex>,
     known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
     session_drafts: Stored<compose::SessionDrafts>,
+    draft_revision: Signal<u64>,
     /// Unsent quick-reply text by message. Every reader of a message edits
     /// the same text, which outlives the pane or tab it was typed in.
     quick_replies: Signal<HashMap<MessageId, String>>,
@@ -405,6 +407,7 @@ impl Store {
             }),
             known_outbox: stored(HashMap::new()),
             session_drafts: stored(HashMap::new()),
+            draft_revision: signal(0),
             quick_replies: signal(HashMap::new()),
             recent_tasks: signal(Vec::new()),
             next_task_id: stored(1),

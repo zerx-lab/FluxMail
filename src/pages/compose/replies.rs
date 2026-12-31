@@ -11,6 +11,8 @@ use fluxmail_proto::{
 use nsh_core::prelude::*;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+mod saved;
+
 #[derive(Clone, Copy)]
 pub(super) struct Replies {
     nav: Nav,
@@ -27,6 +29,9 @@ pub(super) struct History {
     was_complete: bool,
     request: u64,
     opening: Option<async_channel::Sender<()>>,
+    // Survives the gap between MessagesRemoved and DraftSaved. A new
+    // message must prove it is still a reply to the same parent.
+    saved: Option<saved::Opening>,
 }
 
 pub(super) enum Review {
@@ -53,14 +58,11 @@ fn unknown(activity: Option<&ReplyActivity>) -> String {
     nsh_core::t!(key)
 }
 
-fn newly_arrived(current: &ReplyActivity, prior: Option<&ReplyActivity>) -> bool {
-    prior.is_some_and(|prior| {
-        current.source == prior.source
-            && current.parent == prior.parent
-            && current.account == prior.account
-            && (current.sent.iter().any(|sent| !prior.sent.contains(sent))
-                || current.queued.iter().any(|id| !prior.queued.contains(id)))
-    })
+fn newly_arrived(current: &ReplyActivity, prior: &ReplyActivity) -> bool {
+    current.parent == prior.parent
+        && current.account == prior.account
+        && (current.sent.iter().any(|sent| !prior.sent.contains(sent))
+            || current.queued.iter().any(|id| !prior.queued.contains(id)))
 }
 
 impl Replies {
@@ -153,6 +155,11 @@ impl Replies {
                 if let Some(found) = &latest {
                     history.first.get_or_insert_with(|| Rc::clone(found));
                     history.was_complete |= found.comparable;
+                    saved::Opening::observe(
+                        &mut history.saved,
+                        store.draft_stamp(self.compose, source),
+                        found,
+                    );
                 }
                 true
             });
@@ -215,9 +222,15 @@ impl Replies {
                 return Ok(Review::Keep);
             }
         }
-        let (prior, was_complete) = self
+        let (prior, was_complete, saved) = self
             .history
-            .try_with(|history| (history.first.clone(), history.was_complete))
+            .try_with(|history| {
+                (
+                    history.first.clone(),
+                    history.was_complete,
+                    history.saved.clone(),
+                )
+            })
             .unwrap_or_default();
         let current = self.read(store, source).await?;
         if called_off.get() {
@@ -231,14 +244,23 @@ impl Replies {
         {
             return Ok(Review::Send(None));
         }
+        // Only the comparison follows a replacement. Enqueue the fresh
+        // snapshot below, including the actual message ID checked by the engine.
+        let prior = match source {
+            ReplySource::Original(_) => prior
+                .filter(|first| first.source == source)
+                .map(|first| (first, was_complete)),
+            ReplySource::SavedDraft(_) => saved.and_then(|opening| {
+                opening.compare(store.draft_stamp(self.compose, source), &current)
+            }),
+        };
         if current.sent.is_empty() && current.queued.is_empty() {
             // A new gap may first be discovered by this very read, before
             // the writer has had a chance to see the banner. Don't interrupt
             // routine manual replies for a gap present from the beginning.
             if !current.comparable
-                && prior.as_ref().is_some_and(|first| {
-                    first.source == source
-                        && (was_complete || first.history_gap != current.history_gap)
+                && prior.as_ref().is_some_and(|(first, complete)| {
+                    *complete || first.history_gap != current.history_gap
                 })
             {
                 let answer = ui::choose_text(
@@ -256,7 +278,10 @@ impl Replies {
             }
             return Ok(Review::Send(Some(current)));
         }
-        let title = if newly_arrived(&current, prior.as_deref()) {
+        let title = if prior
+            .as_ref()
+            .is_some_and(|(first, _)| newly_arrived(&current, first))
+        {
             nsh_core::t!("compose.replies.new")
         } else {
             nsh_core::t!("compose.replies.title")

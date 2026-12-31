@@ -186,6 +186,8 @@ impl Scripted {
         let mut drafts = self.drafts.borrow_mut();
         if let Some(old) = self.replaces.take() {
             drafts.remove(&old.get());
+            // The worker publishes the removal before it names the replacement.
+            self.emit(Event::MessagesRemoved { ids: vec![old] });
         }
         drafts.insert(id);
         Event::DraftSaved {
@@ -322,7 +324,7 @@ impl Backend for Scripted {
                 summary.flags.draft = id != ORIGINAL;
                 Response::MessageSummary(summary)
             }
-            Query::EditableDraft { compose, .. } => {
+            Query::EditableDraft { compose, source } => {
                 let Some(waiting) = self.case.edits else {
                     return Box::pin(ready(unavailable()));
                 };
@@ -346,7 +348,10 @@ impl Backend for Scripted {
                     draft,
                     text: "Hello".to_owned(),
                     html: None,
-                    replaces: None,
+                    replaces: match source {
+                        fluxmail_proto::DraftSource::Message(id) => Some(id),
+                        fluxmail_proto::DraftSource::Outbox(_) => None,
+                    },
                     unsigned: None,
                     schedule: waiting.at.map(|at| ScheduledSend {
                         at,
@@ -439,9 +444,16 @@ impl Backend for Scripted {
         } = command
         {
             assert_eq!(
-                draft.reply_of.map(fluxmail_proto::ReplySource::Original),
+                draft
+                    .reply_of
+                    .map(fluxmail_proto::ReplySource::Original)
+                    .or_else(|| replaces.map(fluxmail_proto::ReplySource::SavedDraft)),
                 Some(reviewed.source)
             );
+            if let fluxmail_proto::ReplySource::SavedDraft(id) = reviewed.source {
+                assert!(self.drafts.borrow().contains(&id.get()));
+                self.tell(format!("reviewed {id}"));
+            }
             assert_eq!(reviewed.account, ACCOUNT);
             assert!(reviewed.queued.is_empty() && reviewed.sent.is_empty());
             return self.send(match timing {
@@ -474,6 +486,12 @@ impl Backend for Scripted {
             Command::SendMessage { .. } if self.refuses.take() => unavailable(),
             Command::SendMessage { draft, replaces } => {
                 self.tell(draft_told("send", &draft, replaces));
+                Ok(())
+            }
+            Command::SendWithUndo {
+                draft, replaces, ..
+            } => {
+                self.tell(draft_told("hold", &draft, replaces));
                 Ok(())
             }
             Command::SendLater {

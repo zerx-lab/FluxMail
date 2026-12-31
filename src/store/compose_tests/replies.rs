@@ -1,5 +1,7 @@
 //! A shared inbox can finish syncing, gain an answer or lose read access
 //! while its user is writing. Drive those changes through the actual store.
+mod saved;
+
 use super::*;
 use fluxmail_proto::{
     AccountSync, Mailbox, MailboxId, MailboxRights, MailboxRole, ReplyActivity, ReplyHistoryGap,
@@ -30,6 +32,11 @@ impl Scripted {
         source: ReplySource,
     ) -> BoxFuture<Result<Response, Failure>> {
         let script = &self.replies;
+        if let ReplySource::SavedDraft(id) = source
+            && !self.drafts.borrow().contains(&id.get())
+        {
+            return Box::pin(ready(unavailable()));
+        }
         if let Some(count) = script.checks.get() {
             script.checks.set(Some(count + 1));
             self.tell(format!("check {}", count + 1));
@@ -114,6 +121,11 @@ fn history_composer(opening: Check) -> impl IntoElement {
         encrypted: false,
         ..NO_KEY
     });
+    track_history(opening);
+    content
+}
+
+fn track_history(opening: Check) {
     let engine = ENGINE.with_borrow(Clone::clone).unwrap();
     engine.replies.checks.set(Some(0));
     engine.replies.next.set(opening);
@@ -157,7 +169,6 @@ fn history_composer(opening: Check) -> impl IntoElement {
         }
         engine.folders(ACCOUNT);
     });
-    content
 }
 
 fn change(app: &mut Headless, event: &str) {
