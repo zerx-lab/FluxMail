@@ -248,6 +248,7 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
             TriageAction::Mute,
         ))
         .child(focused_item(store, &targets))
+        .child(ui::menu_separator())
         .child(super::workflows::menu(store, Rc::clone(&targets)))
         .child(super::offline::selection_item(Rc::clone(&targets)))
         .child(super::calendar::from_mail().map(|create| {
