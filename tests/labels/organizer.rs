@@ -988,6 +988,40 @@ fn desktop_follow_up_views_keep_sync_notices_until_the_organizer_closes() {
 }
 
 #[test]
+fn many_saved_follow_up_views_scroll_and_leave_saving_in_reach() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(VIEWS).unwrap();
+    app.press(VIEWS).unwrap();
+    // `clipped` also counts the mail list behind the dialog. The dialog is
+    // centered in the 800 pt window and at most 520 pt tall.
+    let bottom = |app: &Headless, control: &str| {
+        let layout = app.screen().layout(control).unwrap().unwrap();
+        layout.bounds.bottom()
+    };
+    for number in 1..=12 {
+        app.wait_for(VIEW_SAVE_CURRENT).unwrap();
+        assert!(
+            bottom(&app, VIEW_SAVE_CURRENT) <= px(660.0),
+            "{number} rows push the footer out of the dialog"
+        );
+        app.press(VIEW_SAVE_CURRENT).unwrap();
+        app.wait_for(VIEW_NAME).unwrap();
+        app.type_text(VIEW_NAME, &format!("View {number}")).unwrap();
+        app.submit(VIEW_NAME).unwrap();
+        app.wait_for_gone(VIEW_NAME, GONE).unwrap();
+    }
+    app.wait_for("id:task-views").unwrap();
+    app.scroll("id:task-views", px(5000.0)).unwrap();
+    let last = "label:Open view View 12";
+    app.wait_for(last).unwrap();
+    assert!(bottom(&app, last) <= bottom(&app, "id:task-views"));
+}
+
+#[test]
 fn saved_follow_up_views_recompute_relative_dates_and_use_only_applied_text_after_restart() {
     let dir = tempdir().unwrap();
     seed_project(dir.path());

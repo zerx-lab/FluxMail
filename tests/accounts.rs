@@ -20,7 +20,10 @@ use fluxmail_proto::{
     OpenPgpVersion, OutboxKind,
 };
 use fluxmail_store_sqlite::SqliteStorage;
-use nsh_core::platform::{Languages, Locale, Os};
+use nsh_core::{
+    geometry::{Size, px},
+    platform::{Languages, Locale, Os},
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
@@ -1016,4 +1019,53 @@ fn folders_with_older_mail_go_by_the_names_the_sidebar_gives_them() {
     app.wait_for("id:account-older-folders >> text:Inbox")
         .unwrap();
     assert!(!app.screen().shows("INBOX"));
+}
+
+#[test]
+fn many_folders_with_older_mail_scroll_to_the_last_one() {
+    let dir = tempdir().unwrap();
+    {
+        let mut storage = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let account = storage
+            .insert_account_with_identity(&NewAccount {
+                display_name: "Ada".to_owned(),
+                address: EmailAddress::parse("ada@example.org").unwrap(),
+            })
+            .unwrap()
+            .0
+            .id;
+        for number in 1..=20 {
+            let name = format!("Project {number:02}");
+            let folder = storage
+                .insert_mailbox(
+                    account,
+                    &MailboxRecord {
+                        remote: name.clone(),
+                        path: vec![name],
+                        role: MailboxRole::Other,
+                        subscribed: true,
+                        selectable: true,
+                        parent_remote: None,
+                    },
+                )
+                .unwrap()
+                .mailbox
+                .id;
+            storage.set_mailbox_has_older(folder, true).unwrap();
+        }
+    }
+    let mut app = settings_with(dir.path(), &[]);
+    // Beside a phone's sheet, only the window's dialog is as tall as its rows.
+    app.set_viewport(Size::new(px(1200.0), px(800.0))).unwrap();
+    app.press("role:button[Local mail and sync history for ada@example.org]")
+        .unwrap();
+    app.wait_for("id:account-older-folders >> text:Project 01")
+        .unwrap();
+    app.scroll("id:account-older-folders", px(5000.0)).unwrap();
+    app.wait_until("the last folder in full", GONE, |screen| {
+        screen
+            .layout("id:account-older-folders >> text:Project 20")
+            .is_ok_and(|layout| layout.is_some_and(|at| !at.hidden && !at.clipped))
+    })
+    .unwrap();
 }

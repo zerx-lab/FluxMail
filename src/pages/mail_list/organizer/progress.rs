@@ -108,10 +108,12 @@ impl Form {
             self.week()
         });
         view()
+            .flex_shrink(1.0)
             .min_h(px(0.0))
             .style_when(ui::is_compact, |s| s.flex_1())
             .child(
                 scroll()
+                    .flex_shrink(1.0)
                     .min_h(px(0.0))
                     .style_when(ui::is_compact, |s| s.flex_1())
                     .keyboard_taps(KeyboardTaps::Handled)

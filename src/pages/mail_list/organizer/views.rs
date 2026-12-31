@@ -322,6 +322,7 @@ impl Editor {
         .estimated_item_size(px(ROW_HEIGHT))
         .test_id("task-views")
         .h(move || ui::rows_height(presets.with(Vec::len), ROW_HEIGHT))
+        .flex_shrink(1.0)
         .min_h(px(0.0))
         .style_when(ui::is_compact, |s| s.flex_1())
     }
@@ -330,11 +331,13 @@ impl Editor {
         let state = self.state;
         let editing = move || self.mode.with(|mode| *mode != Mode::Browse);
         view()
+            .flex_shrink(1.0)
             .min_h(px(0.0))
             .style_when(ui::is_compact, |s| s.flex_1())
             .child(
                 when(editing, move || {
                     scroll()
+                        .flex_shrink(1.0)
                         .style_when(ui::is_compact, |s| s.flex_1())
                         .min_h(px(0.0))
                         .keyboard_taps(KeyboardTaps::Handled)
@@ -376,6 +379,7 @@ impl Editor {
                 })
                 .otherwise(move || {
                     view()
+                        .flex_shrink(1.0)
                         .min_h(px(0.0))
                         .style_when(ui::is_compact, |s| s.flex_1())
                         .child(when(

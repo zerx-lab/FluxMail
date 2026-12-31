@@ -68,10 +68,9 @@ pub(super) fn dialog(
             view()
                 .flex_row()
                 .items_center()
-                .min_h(px(ROW_HEIGHT))
+                .h(px(ROW_HEIGHT))
                 .gap_3()
                 .px_5()
-                .py_2()
                 .child(
                     view()
                         .flex_1()
@@ -114,6 +113,7 @@ pub(super) fn dialog(
     .estimated_item_size(px(ROW_HEIGHT))
     .test_id("account-older-folders")
     .h(move || ui::rows_height(folders.with(Vec::len), ROW_HEIGHT))
+    .flex_shrink(1.0)
     .min_h(px(0.0))
     .style_when(ui::is_compact, |s| s.flex_1());
     let details = dynamic(move || {
