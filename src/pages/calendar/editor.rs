@@ -978,7 +978,7 @@ pub(super) async fn instance_now(
         .map_or(named, |start| start.seconds);
     // Floating times and whole days are written as if UTC: two days around
     // cover every zone.
-    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let zone = ui::calendar_zone(&ui::local_zone());
     let found = store
         .calendar_events(at.saturating_sub(2 * DAY), at.saturating_add(2 * DAY), zone)
         .await?
@@ -1206,7 +1206,7 @@ impl Window {
         Self {
             from,
             to,
-            zone: ui::local_zone().iana_name().map(str::to_owned),
+            zone: ui::calendar_zone(&ui::local_zone()),
             revision: store.calendar_revision(),
         }
     }

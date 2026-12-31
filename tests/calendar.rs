@@ -7003,6 +7003,83 @@ fn london_can_offer_an_overnight_hour_to_shanghai_with_both_dates_in_the_draft()
 }
 
 #[test]
+fn fixed_viewer_invitation_checks_a_floating_shift_at_its_local_time() {
+    let dir = tempdir().unwrap();
+    let calendar = offer_calendar(dir.path(), false);
+    {
+        let mut db = database(dir.path());
+        let mut shift = hour_long(calendar, "Local support shift", 9);
+        shift.start.zone = EventZone::Floating;
+        shift.end.zone = EventZone::Floating;
+        db.insert_calendar_event(&shift).unwrap();
+        // A separate UTC appointment at 03:30 occupies 09:00 on this device.
+        let mut event = hour_long(calendar, "Roadmap", 3);
+        event.start.seconds += 1_800;
+        event.end.seconds += 1_800;
+        event.attendees.push(person(
+            "guest@example.org",
+            ParticipationStatus::NeedsAction,
+        ));
+        db.insert_calendar_event(&event).unwrap();
+    }
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "GMT+05:30");
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Roadmap, /]";
+    app.wait_for(event).unwrap();
+    app.right_click(event).unwrap();
+    app.press("role:menuitem[New invitation]").unwrap();
+    app.wait_for("role:button[Open draft]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    let edit = "role:button[Edit meeting]";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for("Other events at this time on your visible calendars · 1")
+        .unwrap();
+    assert!(has(&app, "text:/Times are in UTC\\+05:30/"));
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn fixed_viewer_offsets_keep_floating_shifts_out_of_android_time_offers() {
+    for (zone, offset) in [("GMT+05:30", 19_800), ("GMT-03:30", -12_600)] {
+        let dir = tempdir().unwrap();
+        let calendar = offer_calendar(dir.path(), false);
+        let mut shift = hour_long(calendar, "Local shift", 9);
+        shift.start.zone = EventZone::Floating;
+        shift.end.zone = EventZone::Floating;
+        shift.recurrence = Some("FREQ=DAILY;COUNT=2".into());
+        database(dir.path()).insert_calendar_event(&shift).unwrap();
+        let mut cfg = config(dir.path(), 360.0, 640.0, zone);
+        let midnight = NEW_YEAR - offset;
+        cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(midnight.unsigned_abs()));
+        let mut app = offering_times(cfg, true);
+        let free = "role:button[Use Tuesday, Jan 1, 2030, 10:00 AM – 10:30 AM]";
+        app.wait_for(free).unwrap();
+        assert!(!has(
+            &app,
+            "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM]"
+        ));
+        press_option(&mut app, free);
+        press_option(
+            &mut app,
+            "role:button[Use Wednesday, Jan 2, 2030, 10:00 AM – 10:30 AM]",
+        );
+        press_option(&mut app, "role:button[Review (2/5)]");
+        press_option(&mut app, "role:switch[Hold these times on this device]");
+        press_option(&mut app, "role:button[Hold and draft]");
+        app.wait_for("label:Subject").unwrap();
+        drop(app);
+        let db = database(dir.path());
+        let holds = db.calendar_holds(midnight).unwrap();
+        let slots = &holds.first().unwrap().slots;
+        assert_eq!(slots.first().unwrap().start, midnight + 10 * HOUR);
+        assert_eq!(slots.last().unwrap().start, midnight + DAY + 10 * HOUR);
+        assert!(db.outbox(None).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn an_android_offset_zone_labels_both_overnight_dates_without_claiming_the_local_clock_is_utc() {
     for (offset, hours, london) in [
         ("+05:30", "18:15-18:45", "Tuesday, Jan 1, 2030, 6:15 PM"),

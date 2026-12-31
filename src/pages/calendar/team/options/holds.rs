@@ -6,7 +6,7 @@ use fluxmail_proto::{CalendarHold, CalendarSlot, EmailAddress};
 const CHANGED: Message = Message::Label("calendar.hold.changed");
 
 fn zone() -> String {
-    ui::local_zone().iana_name().unwrap_or("UTC").to_owned()
+    ui::calendar_zone(&ui::local_zone()).unwrap_or_else(|| "UTC".to_owned())
 }
 
 fn stamp(second: i64) -> Option<String> {

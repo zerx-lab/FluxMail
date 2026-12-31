@@ -814,7 +814,7 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     let events = resource(
         move || {
             ready().then(|| {
-                let zone = ui::local_zone().iana_name().map(str::to_owned);
+                let zone = ui::calendar_zone(&ui::local_zone());
                 (range.get(), zone, store.calendar_revision())
             })
         },

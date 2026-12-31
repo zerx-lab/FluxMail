@@ -456,7 +456,7 @@ pub(super) fn preview(
         } else {
             planner.now()
         };
-        let zone = ui::local_zone().iana_name().unwrap_or("UTC").to_owned();
+        let zone = ui::calendar_zone(&ui::local_zone()).unwrap_or_else(|| "UTC".to_owned());
         Some((pattern, from, zone))
     });
     let times = resource(

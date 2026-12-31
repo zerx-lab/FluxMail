@@ -143,7 +143,7 @@ async fn source(store: Store, event: &CalendarOccurrence) -> Result<MessageSumma
     {
         return Err(CHANGED);
     }
-    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let zone = ui::calendar_zone(&ui::local_zone());
     let current = store
         .calendar_events(event.start, event.start.saturating_add(1), zone)
         .await?;
