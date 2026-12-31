@@ -1064,7 +1064,13 @@ impl Extensions {
     }
 
     fn bump(self) {
-        self.revision.update(|rev| *rev = rev.wrapping_add(1));
+        // The registration is already visible to direct lookups. TSX hosts
+        // can register several contributions from effects in one render.
+        // Notify observers on the same queue as removal, outside that
+        // render, so replacements don't re-enter the reactive graph.
+        self.with_table(|table| {
+            table.notify_tx.try_send(()).ok();
+        });
     }
 
     fn with_table_mut<R>(self, f: impl FnOnce(&mut RegistryTable) -> R) -> Option<R> {

@@ -55,6 +55,42 @@ fn synced(
 }
 
 #[test]
+fn account_coverage_remembers_the_last_success_across_disconnect_and_recovery() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let (engine, events, account) = synced(&fx, manual_sync(50));
+    let last_sync = || {
+        let response = engine
+            .query(Query::LocalMailCoverage(SearchScope::Account(account)))
+            .unwrap();
+        let Response::LocalMailCoverage(held) = response else {
+            panic!("{response:?}")
+        };
+        held.last_sync
+    };
+    assert_eq!(last_sync(), Some(1000));
+    fx.clock.set(2000);
+    fx.server.set_unreachable(true);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    wait_for(&events, is_failure(FailureKind::Unavailable));
+    assert_eq!(last_sync(), Some(1000));
+    fx.clock.set(3000);
+    fx.server.set_unreachable(false);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    wait_for(&events, is_idle);
+    assert_eq!(last_sync(), Some(3000));
+}
+
+#[test]
 fn a_remote_search_keeps_the_stored_hits_of_an_account_that_cannot_sign_in() {
     let certificate = Auth::ClientCertificate(KeyId::new(7));
     for (auth, secret, kind) in [
@@ -843,6 +879,69 @@ fn remote_search_fetches_only_missing_hits_and_threads_older_headers() {
             ]
         })
     );
+}
+
+#[test]
+fn a_slow_history_page_waits_for_the_worker_and_a_failed_page_can_retry() {
+    use std::time::Duration;
+
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    for n in 1..=6 {
+        fx.server
+            .deliver("INBOX", &format!("Message {n}"), unseen());
+    }
+    let limit = Duration::from_millis(50);
+    let (engine, events, account) = synced(
+        &fx,
+        EngineOptions {
+            fetch_timeout: limit,
+            ..manual_sync(2)
+        },
+    );
+    let inbox = mailbox(&engine, &["INBOX"]).id;
+    let older = || {
+        engine.execute(Command::FetchOlder {
+            mailbox: inbox,
+            count: 2,
+        })
+    };
+    assert_eq!(messages(&engine, inbox).len(), 2);
+    fx.server.clear_calls();
+    let release = fx.server.hold_next_list();
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    fx.server
+        .wait_for_calls("busy listing", |calls| calls.contains(&Call::List));
+    let (finished, answer) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| finished.send(older()).unwrap());
+        let early = answer.recv_timeout(limit * 6);
+        // Never hold the listing through an assertion or thread join.
+        release.send(()).unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        answer
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+    });
+    wait_for(&events, is_idle);
+    assert_eq!(messages(&engine, inbox).len(), 4);
+    assert!(mailbox(&engine, &["INBOX"]).has_older);
+
+    fx.server.set_unreachable(true);
+    assert!(matches!(older(), Err(Error::Remote(_))));
+    assert_eq!(messages(&engine, inbox).len(), 4);
+    fx.server.set_unreachable(false);
+    older().unwrap();
+    assert_eq!(messages(&engine, inbox).len(), 6);
+    assert!(!mailbox(&engine, &["INBOX"]).has_older);
 }
 
 #[test]
@@ -7562,5 +7661,111 @@ fn a_heavy_message_with_a_tnef_container_shows_the_files_in_it() {
             })
             .unwrap(),
         Response::Attachment(fluxmail_proto::Bytes(b"%PDF-1.7".to_vec()))
+    );
+}
+
+#[test]
+fn offline_originals_preview_never_fetches_and_download_once_keeps_unread_and_indexes_body() {
+    use fluxmail_proto::OriginalScope;
+    let fx = Fixture::new();
+    fx.server.add_mailbox("INBOX", Some(MailboxRole::Inbox));
+    let raw = b"Subject: Trip\r\n\r\nItinerary for overnight train";
+    fx.server.deliver_raw("INBOX", raw, unseen());
+    let (engine, _, _) = synced(&fx, manual_sync(50));
+    let row = inbox_messages(&engine, 1).pop().unwrap();
+    fx.server.clear_calls();
+    let selected = OriginalScope::Selection(vec![row.id, row.id, MessageId::new(-1)]);
+    let plan = engine.mail_originals(selected.clone()).unwrap();
+    let folder = OriginalScope::Folder(row.mailbox);
+    assert_eq!(engine.mail_originals(folder.clone()).unwrap(), plan);
+    assert_eq!(plan.len(), 1);
+    let original = plan.first().unwrap();
+    assert!(!original.local);
+    assert_eq!(original.account, row.account);
+    assert!(
+        engine
+            .mail_originals(OriginalScope::Selection(vec![
+                row.id;
+                fluxmail_proto::MAX_ORIGINALS
+                    + 1
+            ]))
+            .is_err()
+    );
+    assert!(matches!(
+        engine.download_original(row.id, row.mailbox, original.generation + 1),
+        Err(Error::MessageGone(_))
+    ));
+    assert!(matches!(
+        engine.download_original(row.id, MailboxId::new(-1), original.generation),
+        Err(Error::MessageGone(_))
+    ));
+    assert_eq!(fx.server.raw_fetches(), 0);
+    for _ in 0..2 {
+        assert_eq!(
+            engine
+                .query(Query::DownloadOriginal {
+                    message: row.id,
+                    mailbox: row.mailbox,
+                    generation: original.generation,
+                })
+                .unwrap(),
+            Response::DownloadOriginal(u64::try_from(raw.len()).unwrap())
+        );
+    }
+    assert_eq!(fx.server.raw_fetches(), 1);
+    assert!(engine.mail_originals(folder).unwrap().is_empty());
+    assert!(
+        engine
+            .mail_originals(selected)
+            .unwrap()
+            .first()
+            .unwrap()
+            .local
+    );
+    assert!(!engine.message_summary(row.id).unwrap().flags.seen);
+    assert_eq!(
+        engine.shared.lock().unwrap().body_state(row.id).unwrap(),
+        Some(BodyState::Complete)
+    );
+    let coverage = engine
+        .shared
+        .lock()
+        .unwrap()
+        .local_mail_coverage(SearchScope::Account(row.account))
+        .unwrap();
+    assert_eq!((coverage.indexed, coverage.originals), (1, 1));
+}
+
+#[test]
+fn offline_originals_do_not_report_a_replaced_download_as_stored() {
+    use fluxmail_proto::OriginalScope;
+    let (fx, engine, _, id, _) = synced_with_a_listed_pdf(manual_sync(50));
+    let source = engine
+        .mail_originals(OriginalScope::Selection(vec![id]))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let (release, reached) = fx.server.hold_next_fetch();
+    let answer = std::thread::scope(|scope| {
+        let download =
+            scope.spawn(|| engine.download_original(id, source.mailbox, source.generation));
+        let arrived = reached.recv_timeout(std::time::Duration::from_secs(5));
+        if arrived.is_ok() {
+            replace_source(&engine, id);
+        }
+        release.send(()).unwrap();
+        arrived.unwrap();
+        download.join().unwrap()
+    });
+    assert!(matches!(answer, Err(Error::MessageGone(gone)) if gone == id));
+    assert_eq!(
+        engine
+            .shared
+            .lock()
+            .unwrap()
+            .message_body(id)
+            .unwrap()
+            .unwrap(),
+        b"Subject: File\r\n\r\ntwo\r\n"
     );
 }

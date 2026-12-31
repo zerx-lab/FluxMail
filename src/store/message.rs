@@ -26,6 +26,7 @@ pub(crate) enum Message {
     Unsubscribe(UnsubscribeError),
     /// The passphrase does not open the backup's secret keys.
     WrongPassphrase,
+    InvalidMaildirFolder(String),
     Label(&'static str),
     Server(SharedString),
     RateLimited,
@@ -74,6 +75,7 @@ impl Message {
                 UnsubscribeError::Changed => "mail.reader.unsubscribe.changed",
             },
             Self::WrongPassphrase => "errors.failure.wrong_passphrase",
+            Self::InvalidMaildirFolder(_) => "data.import.check.folder_name",
             Self::Label(key) => key,
             Self::Server(_) => "errors.failure.invalid",
             Self::RateLimited => "errors.failure.rate_limited",
@@ -95,7 +97,8 @@ impl Message {
     fn detail(&self) -> Option<&str> {
         match self {
             Self::Server(detail) => Some(detail.as_ref()),
-            Self::Invalid(detail)
+            Self::InvalidMaildirFolder(detail)
+            | Self::Invalid(detail)
             | Self::Unavailable(detail)
             | Self::Internal(detail)
             | Self::Denied(detail)
@@ -135,6 +138,21 @@ impl Message {
 pub(crate) fn outbox_failure(item: &OutboxItem) -> &'static str {
     if item.kind == OutboxKind::SaveDraft {
         "compose.outbox.save_failed"
+    } else if !item.accepted
+        && (item.undo.is_some_and(|undo| undo.on_server)
+            || item
+                .scheduled
+                .is_some_and(|scheduled| scheduled.on_server && scheduled.cancelable))
+    {
+        if item.undo.is_some_and(|undo| undo.cancellation_requested)
+            || item
+                .scheduled
+                .is_some_and(|scheduled| scheduled.cancellation_requested)
+        {
+            "compose.undo.pending"
+        } else {
+            "compose.undo.held"
+        }
     } else if !item.accepted {
         match &item.state {
             OutboxState::Failed(failure) if failure.kind == FailureKind::Unconfirmed => {
@@ -170,6 +188,8 @@ pub(crate) fn outbox_reason(entry: &Failure) -> Message {
 pub(crate) fn failure(failure: &Failure) -> Message {
     match failure.kind {
         FailureKind::Conflict => Message::Conflict,
+        FailureKind::TransferProtected => Message::Label("mail.move.protection.copy"),
+        FailureKind::CopyPending => Message::Label("mail.move.protection.pending"),
         FailureKind::Unconfirmed => Message::Label("compose.outbox.may_have_sent"),
         FailureKind::NotFound => Message::NotFound,
         FailureKind::Unauthenticated => Message::Unauthenticated,
@@ -189,6 +209,7 @@ pub(crate) fn failure(failure: &Failure) -> Message {
         FailureKind::CodeExpired => Message::Label("accounts.device.expired"),
         FailureKind::WrongAddress => Message::Label("accounts.auth.wrong_address"),
         FailureKind::MailboxUnavailable => Message::Label("accounts.mailboxes.unavailable"),
+        FailureKind::DownloadsHeld => Message::Label("errors.failure.downloads_held"),
         FailureKind::MailboxInUse { waiting } => Message::MailboxInUse(waiting),
     }
 }
@@ -221,6 +242,20 @@ mod tests {
         );
         assert_eq!(sentence("Already a sentence."), "Already a sentence.");
         assert_eq!(sentence(""), "");
+    }
+
+    #[test]
+    fn a_protected_transfer_suggests_a_copy_instead_of_retrying() {
+        let problem = Failure::new(FailureKind::TransferProtected, "private note");
+        assert_eq!(
+            failure(&problem),
+            Message::Label("mail.move.protection.copy")
+        );
+        let problem = Failure::new(FailureKind::CopyPending, "provisional copy");
+        assert_eq!(
+            failure(&problem),
+            Message::Label("mail.move.protection.pending")
+        );
     }
 
     #[test]
@@ -302,6 +337,7 @@ mod tests {
             Message::Label("accounts.device.expired"),
             Message::Label("accounts.auth.wrong_address"),
             Message::Label("accounts.mailboxes.unavailable"),
+            Message::Label("errors.failure.downloads_held"),
             Message::Certificate(Box::default()),
             Message::Server("text from the server".into()),
             Message::Label("accounts.server.changed"),

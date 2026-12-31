@@ -19,7 +19,7 @@ use crate::{Error, StorageError};
 const MAX_NAME_CHARS: usize = 256;
 
 /// How many messages one mail merge may queue.
-const MAX_MERGE_ROWS: usize = 1000;
+const MAX_MERGE_ROWS: usize = fluxmail_proto::ContactMergeReview::MAX_ROWS;
 
 impl Engine {
     pub(super) fn templates(&self) -> Result<Vec<Template>, Error> {
@@ -75,34 +75,86 @@ impl Engine {
     }
 
     /// Queues one message per row, as [`Engine::send_message`] queues one.
-    pub(super) fn send_merge(&self, request: MergeRequest) -> Result<(), Error> {
-        let MergeRequest {
-            template,
-            checked_attachments,
-            account,
-            identity,
-            compose,
-            rows,
-        } = request;
-        if rows.is_empty() {
+    pub(super) fn send_merge(
+        &self,
+        request: MergeRequest,
+        selection: Option<fluxmail_proto::ContactMergeSelection>,
+        receipt: Option<fluxmail_proto::Bytes>,
+    ) -> Result<(), Error> {
+        if receipt
+            .as_ref()
+            .is_some_and(|token| token.0.len() != MergeRequest::RECEIPT_BYTES)
+        {
+            return Err(invalid("invalid mail merge receipt identifier"));
+        }
+        let account = request.account;
+        let identity = request.identity;
+        let first = request.compose;
+        let rows = u32::try_from(request.rows.len()).unwrap_or(u32::MAX);
+        let mut queued = Vec::new();
+        let result = self.queue_merge(request, selection, &mut queued);
+        if let Some(receipt) = receipt {
+            // A failed command may have committed any prefix, including all
+            // the rows. Report it independently of the final outbox read.
+            let announced = self.shared.lock().map(|storage| {
+                storage.publish(Event::MergeQueued {
+                    receipt,
+                    account,
+                    identity,
+                    first,
+                    rows,
+                    queued,
+                });
+            });
+            return result.and(announced);
+        }
+        result
+    }
+
+    fn queue_merge(
+        &self,
+        request: MergeRequest,
+        selection: Option<fluxmail_proto::ContactMergeSelection>,
+        queued: &mut Vec<fluxmail_proto::OutboxId>,
+    ) -> Result<(), Error> {
+        if request.rows.is_empty() {
             return Err(invalid("a mail merge needs at least one row"));
         }
-        if rows.len() > MAX_MERGE_ROWS {
+        if request.rows.len() > MAX_MERGE_ROWS {
             return Err(invalid(&format!(
                 "a mail merge may have {MAX_MERGE_ROWS} rows at most"
             )));
         }
-        for row in &rows {
+        for row in &request.rows {
             validate_address(&row.to.address)?;
         }
-        let (template, identity) = self.load(template, account, identity)?;
+        let (template, identity) =
+            self.load(request.template, request.account, request.identity)?;
         // The template can change between approval and dispatch. Compare
         // against the same owned draft used for every row, before queuing any.
-        if template.attachments != checked_attachments {
+        if template.attachments != request.checked_attachments {
             return Err(invalid(
                 "the template attachments changed; check them again",
             ));
         }
+        let check = match selection {
+            Some(selection) => Some(super::contacts::MergeCheck::new(
+                &self.shared.lock()?,
+                &request,
+                selection,
+                &template,
+            )?),
+            None => None,
+        };
+        let MergeRequest {
+            account,
+            expected_sender,
+            expected_mailbox,
+            compose,
+            rows,
+            checked_attachments,
+            ..
+        } = request;
         drop(checked_attachments);
         // Every row's compose id is known before the first is queued.
         let overflow = u64::try_from(rows.len())
@@ -113,16 +165,19 @@ impl Engine {
             return Err(invalid("the compose ids of the rows overflow"));
         }
         let drafts = (0u64..).zip(rows).map(|(offset, row)| {
-            fill_draft(
+            let mut draft = fill_draft(
                 &template,
                 account,
                 ComposeId(compose.0.saturating_add(offset)),
                 identity,
                 Recipients::Only(row.to),
                 &row.values,
-            )
+            );
+            draft.expected_sender.clone_from(&expected_sender);
+            draft.expected_mailbox.clone_from(&expected_mailbox);
+            draft
         });
-        self.send_all(account, drafts)
+        self.send_all(account, drafts, check, queued)
     }
 
     /// The template, and the identity a draft of it for `account` is sent
@@ -188,6 +243,8 @@ fn fill_draft(
         compose,
         account,
         identity,
+        expected_sender: None,
+        expected_mailbox: None,
         to,
         cc,
         bcc,

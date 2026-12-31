@@ -50,6 +50,8 @@ struct Server {
     refuses_to: Cell<Option<&'static str>>,
     /// Has not told its folders yet.
     folderless: Cell<bool>,
+    /// Only Team still has server history.
+    more_history: Cell<bool>,
     /// Fails to list whom to share with.
     nameless: Cell<bool>,
     /// Fails to list the sending identities once.
@@ -69,10 +71,13 @@ struct Server {
     queued: Cell<u32>,
     /// The server holds a message of the mailbox that is gone.
     strands: Cell<bool>,
+    /// The actual mailbox behind this login's server-default mode.
+    opened: Cell<Option<&'static str>>,
+    fail_opened: Cell<bool>,
     /// How often DNS was asked for the DKIM record.
     lookups: Cell<u32>,
-    /// While set, sign-in servers and removals of someone's access answer
-    /// only once the sender is dropped.
+    /// While set, sign-in servers, history reads and removals of someone's
+    /// access answer only once the sender is dropped.
     holding: Cell<bool>,
     held: RefCell<Vec<Sender<()>>>,
     log: RefCell<Vec<String>>,
@@ -226,7 +231,7 @@ impl Server {
             subscribed: true,
             selectable: true,
             color: None,
-            has_older: false,
+            has_older: self.more_history.get() && id == 2,
             shared: false,
             rights: None,
         })
@@ -304,6 +309,29 @@ impl Server {
         }
     }
 
+    fn removal_impact(&self, account: AccountId) -> fluxmail_proto::AccountRemovalImpact {
+        fluxmail_proto::AccountRemovalImpact {
+            account,
+            local: Default::default(),
+            unsent: 0,
+            server_held: u64::from(self.strands.get()),
+            returned: 0,
+            unconfirmed: 0,
+            unfinished: 0,
+            operations: u64::from(self.queued.get()),
+            private_keys: 0,
+            signing_keys: u64::from(self.key.borrow().is_some()),
+            local_rules: false,
+            version: fluxmail_proto::Bytes(vec![1, 2, 3]),
+        }
+    }
+
+    fn queued_ids(&self) -> Vec<OutboxId> {
+        (1..=self.queued.get())
+            .map(|id| OutboxId::new(i64::from(id)))
+            .collect()
+    }
+
     fn query(&self, query: Query) -> Result<Response, Failure> {
         let lacks = || Err(Failure::new(FailureKind::Unsupported, "not offered"));
         let is_jmap = matches!(
@@ -316,6 +344,12 @@ impl Server {
         );
         Ok(match query {
             Query::Accounts => Response::Accounts(self.accounts.borrow().clone()),
+            Query::AccountRemovalImpact(id) => {
+                Response::AccountRemovalImpact(self.removal_impact(id))
+            }
+            Query::OutgoingServerChange {
+                account: ACCOUNT, ..
+            } => Response::OutgoingServerChange(self.queued_ids()),
             Query::Mailboxes => Response::Mailboxes(self.mailboxes()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
             Query::Outbox => Response::Outbox(Vec::new()),
@@ -328,6 +362,17 @@ impl Server {
             Query::SenderPolicies => Response::SenderPolicies(Default::default()),
             Query::ScreenedSenders => Response::ScreenedSenders(Vec::new()),
             Query::Keys => Response::Keys(Vec::new()),
+            Query::LocalMailCoverage(fluxmail_proto::SearchScope::Account(ACCOUNT)) => {
+                Response::LocalMailCoverage(fluxmail_proto::LocalMailCoverage {
+                    last_sync: Some(1_800_000_000),
+                    messages: if self.more_history.get() { 7 } else { 57 },
+                    originals: 2,
+                    indexed: 4,
+                    incomplete_folders: u64::from(self.more_history.get()),
+                    ..Default::default()
+                })
+            }
+            Query::LocalMailCoverage(_) => Response::LocalMailCoverage(Default::default()),
             Query::ServerSettings { .. } => Response::ServerSettings(vec![imap(Auth::Password)]),
             Query::Identities if self.unidentified.replace(false) => {
                 return Err(Failure::new(FailureKind::Internal, "cannot list"));
@@ -405,10 +450,20 @@ impl Server {
                     scheduled: None,
                     accepted: false,
                     partial: false,
+                    invitation_reply: None,
                     undelivered: Vec::new(),
                 }])
             }
             Query::StrandedOutgoing { .. } => Response::Outbox(Vec::new()),
+            Query::JmapOpenedAccount { account: ACCOUNT } if is_jmap => {
+                if self.fail_opened.take() {
+                    return Err(Failure::new(
+                        FailureKind::Internal,
+                        "failed to read https://jmap.example.net/session",
+                    ));
+                }
+                Response::JmapOpenedAccount(self.opened.get().map(str::to_owned))
+            }
             Query::JmapAccounts { .. } if is_jmap => Response::JmapAccounts(vec![
                 JmapAccount {
                     id: "own".to_owned(),
@@ -469,6 +524,26 @@ impl Server {
                     secret,
                 });
             }
+            Command::ConfigureAccountChecked {
+                id: ACCOUNT,
+                previous,
+                settings,
+                expected,
+                ..
+            } => {
+                if expected != self.queued_ids()
+                    || self
+                        .accounts
+                        .borrow()
+                        .first()
+                        .and_then(|a| a.settings.as_ref())
+                        != Some(previous.as_ref())
+                {
+                    return Err(Failure::new(FailureKind::Conflict, "different queue"));
+                }
+                log(format!("reviewed {} items", expected.len()));
+                self.update(|account| account.settings = Some(settings));
+            }
             Command::ConfigureAccount {
                 settings, secret, ..
             } => {
@@ -495,7 +570,20 @@ impl Server {
                 });
                 self.update(|account| account.settings = Some(settings));
             }
-            Command::RemoveAccount { id } => {
+            Command::FetchOlder { mailbox, count } => {
+                log(format!("history {} {count}", mailbox.get()));
+                self.more_history.set(false);
+                self.publish(&Event::MailboxesChanged {
+                    account: ACCOUNT,
+                    mailboxes: self.mailboxes(),
+                });
+            }
+            Command::RemoveAccountChecked { id, expected }
+                if self.removal_impact(id) != expected =>
+            {
+                return Err(Failure::new(FailureKind::Conflict, "new local work"));
+            }
+            Command::RemoveAccount { id } | Command::RemoveAccountChecked { id, .. } => {
                 log("remove account".to_owned());
                 self.accounts.borrow_mut().clear();
                 self.provider.take();
@@ -659,6 +747,7 @@ impl Server {
                 log("remove key".to_owned());
                 self.key.take();
             }
+            Command::HoldDownloads { hold, .. } => log(format!("hold downloads {hold}")),
             _ => {}
         }
         Ok(())
@@ -669,8 +758,11 @@ struct Connection(Rc<Server>);
 
 impl Backend for Connection {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
-        let held =
-            self.0.holding.get() && matches!(query, Query::DiscoverOAuth { .. } | Query::Keys);
+        let held = self.0.holding.get()
+            && matches!(
+                query,
+                Query::DiscoverOAuth { .. } | Query::AccountRemovalImpact(_)
+            );
         let answer = self.0.query(query);
         if !held {
             return Box::pin(ready(answer));
@@ -684,6 +776,20 @@ impl Backend for Connection {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if self.0.holding.get()
+            && let Command::FetchOlder { mailbox, count } = &command
+        {
+            self.0
+                .log
+                .borrow_mut()
+                .push(format!("waiting for history {} {count}", mailbox.get()));
+            let (sender, released) = async_channel::bounded::<()>(1);
+            self.0.held.borrow_mut().push(sender);
+            return Box::pin(async move {
+                released.recv().await.ok();
+                Err(Failure::new(FailureKind::Unavailable, "history timed out"))
+            });
+        }
         let held = self.0.holding.get() && matches!(command, Command::DeleteMailboxAcl { .. });
         let answer = self.0.execute(command);
         if !held {
@@ -722,11 +828,37 @@ fn app() -> impl IntoElement {
     on_host_event("approve", |_| server().answer_sign_in(true));
     on_host_event("decline", |_| server().answer_sign_in(false));
     on_host_event("refuse", |_| server().refuses.set(true));
+    on_host_event("opened-team", |_| server().opened.set(Some("team")));
+    on_host_event("opened-gone", |_| {
+        server().opened.set(Some("private-delegate-id"))
+    });
+    on_host_event("opened-failed", |_| server().fail_opened.set(true));
+    on_host_event("other-mailbox", |_| {
+        server().update(|account| account.settings = Some(jmap(Some("team"))));
+    });
     on_host_event("queue", |count| {
         let count = count.as_u64().and_then(|count| count.try_into().ok());
         server().queued.set(count.unwrap());
     });
     on_host_event("hold", |_| server().holding.set(true));
+    // The mailbox list asks for the same folder again and then for that
+    // of a second account while the first request is still on the wire.
+    on_host_event("other-history", move |_| {
+        let mut account = store.accounts().into_iter().next().unwrap();
+        account.id = AccountId::new(2);
+        account.address = EmailAddress::parse("ben@example.net").unwrap();
+        let mut folder = store.managed_folder(MailboxId::new(2)).unwrap();
+        folder.id = MailboxId::new(3);
+        folder.account = account.id;
+        store.apply(Event::AccountAdded(account));
+        store.apply(Event::MailboxesChanged {
+            account: folder.account,
+            mailboxes: vec![folder],
+        });
+        for id in [2, 3] {
+            store.fetch_older(MailboxId::new(id), 50, |_| {});
+        }
+    });
     on_host_event("release", |_| {
         server().holding.set(false);
         server().held.take();
@@ -855,6 +987,12 @@ fn JmapServer() -> impl IntoElement {
 }
 
 #[component]
+fn JmapServerOnTeam() -> impl IntoElement {
+    server().add(Some(jmap(Some("team"))));
+    app()
+}
+
+#[component]
 fn JmapServerWithoutTheMailbox() -> impl IntoElement {
     server().add(Some(jmap(Some("gone"))));
     app()
@@ -878,6 +1016,13 @@ fn UnidentifiedServer() -> impl IntoElement {
 fn NamelessServer() -> impl IntoElement {
     server().nameless.set(true);
     server().add(Some(jmap(None)));
+    app()
+}
+
+#[component]
+fn HistoryServer() -> impl IntoElement {
+    server().more_history.set(true);
+    server().add(Some(imap(Auth::Password)));
     app()
 }
 
@@ -957,6 +1102,89 @@ fn absent(app: &mut Headless, selector: &str) -> Outcome {
 fn retype(app: &mut Headless, field: &str, text: &str) -> Outcome {
     app.clear(field)?;
     app.type_text(field, text)
+}
+
+#[test]
+fn local_counts_and_older_mail_follow_the_chosen_folder() -> Outcome {
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<HistoryServer>(), desktop);
+        let open = if desktop {
+            "role:button[Local mail and sync history]"
+        } else {
+            "role:button[Local mail and sync history for ann@example.net]"
+        };
+        app.wait_for(open)?;
+        app.press(open)?;
+        app.wait_for("text:/Last successful sync/")?;
+        app.wait_for("text:/Local copies in this scope: 7/")?;
+        let fetch = "role:button[Load up to 50 older messages from Team]";
+        app.wait_for(fetch)?;
+        absent(
+            &mut app,
+            "role:button[Load up to 50 older messages from Inbox]",
+        )?;
+        app.press(fetch)?;
+        app.wait_for("text:/Local copies in this scope: 57/")?;
+        app.wait_for_gone(fetch, GONE)?;
+        app.wait_for("text:/No folders reported older mail/")?;
+        app.press_key("escape")?;
+        app.wait_for_gone("text:/Last successful sync/", GONE)?;
+        logged(&mut app, "history 2 50")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_history_read_survives_reopening_and_can_be_retried_after_timeout() -> Outcome {
+    const OPEN: &str = "role:button[Local mail and sync history]";
+    const FETCH: &str = "role:button[Load up to 50 older messages from Team]";
+    let mut app = start(Root::of::<HistoryServer>(), true);
+    app.wait_for(OPEN)?;
+    send(&mut app, "hold")?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    app.press(FETCH)?;
+    app.wait_until("waiting for the server", GONE, |s| {
+        s.enabled(FETCH) == Ok(false)
+    })?;
+    app.press_key("escape")?;
+    app.wait_for_gone(FETCH, GONE)?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    same(app.screen().enabled(FETCH)?, false)?;
+    app.press_key("escape")?;
+    app.wait_for_gone(FETCH, GONE)?;
+    send(&mut app, "release")?;
+    app.wait_for("Couldn’t download older messages")?;
+    app.wait_for("ann@example.net · Team")?;
+    app.press("role:button[Dismiss notification]")?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    same(app.screen().enabled(FETCH)?, true)?;
+    app.press(FETCH)?;
+    app.wait_for("text:/Local copies in this scope: 57/")?;
+    app.wait_for_gone(FETCH, GONE)
+}
+
+#[test]
+fn a_pending_history_read_blocks_duplicates_but_not_another_account() -> Outcome {
+    const OPEN: &str = "role:button[Local mail and sync history for ann@example.net]";
+    const FETCH: &str = "role:button[Load up to 50 older messages from Team]";
+    let mut app = start(Root::of::<HistoryServer>(), false);
+    app.wait_for(OPEN)?;
+    send(&mut app, "hold")?;
+    app.press(OPEN)?;
+    app.wait_for(FETCH)?;
+    app.press(FETCH)?;
+    app.press_key("escape")?;
+    app.wait_for_gone(FETCH, GONE)?;
+    logged(&mut app, "waiting for history 2 50")?;
+    send(&mut app, "other-history")?;
+    app.wait_for("role:button[Local mail and sync history for ben@example.net]")?;
+    logged(&mut app, "waiting for history 3 50")?;
+    same(times(&mut app, "waiting for history 2 50")?, 1)?;
+    send(&mut app, "release")?;
+    app.wait_for("ann@example.net · Team")
 }
 
 #[test]
@@ -1570,6 +1798,117 @@ fn a_signing_key_is_set_up_copied_replaced_and_deleted() -> Outcome {
 }
 
 #[test]
+fn a_bound_jmap_default_shows_the_verified_name_on_both_layouts_and_retries_a_lookup() -> Outcome {
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<JmapServer>(), desktop);
+        app.wait_for(TOOLS)?;
+        send(&mut app, "opened-team")?;
+        if desktop {
+            send(&mut app, "opened-failed")?;
+            open_tool(&mut app, "Mailbox to open")?;
+        } else {
+            tap_tool(&mut app, "Mailbox to open")?;
+        }
+        if desktop {
+            app.wait_for("Couldn’t check which mailbox this sign-in opened.")?;
+            absent(&mut app, "text:/jmap.example.net/")?;
+            absent(&mut app, "role:radio[Ann]")?;
+            app.press("role:button[Try again]")?;
+        }
+        app.wait_for("text:/^Current mailbox · Support/")?;
+        app.wait_for("text:/keeps this mailbox even if the server changes/")?;
+        app.wait_for("role:radio[The server’s default]")?;
+        same(
+            app.screen().enabled("role:button[Open this mailbox]")?,
+            false,
+        )?;
+        absent(&mut app, "label:API token")?;
+        absent(&mut app, "text:/jmap.example.net/")?;
+        send(&mut app, "log")?;
+        absent(&mut app, "text:/^configure mailbox/")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unavailable_bound_jmap_default_names_no_private_id_and_requires_an_explicit_choice() -> Outcome
+{
+    const SAVE: &str = "role:button[Open this mailbox]";
+    let mut app = start(Root::of::<JmapServer>(), true);
+    app.wait_for(TOOLS)?;
+    send(&mut app, "opened-gone")?;
+    open_tool(&mut app, "Mailbox to open")?;
+    app.wait_for("text:/^The original default mailbox is unavailable/")?;
+    absent(&mut app, "text:/private-delegate-id|jmap.example.net/")?;
+    same(app.screen().enabled(SAVE)?, false)?;
+    app.press("role:radio[Ann]")?;
+    app.type_text("label:API token", "token")?;
+    app.answer_dialogs_myself();
+    app.press(SAVE)?;
+    let question = asked(&mut app)?;
+    if !question.contains("Mailbox to open · Ann") || question.contains("private-delegate-id") {
+        return Err(format!("unexpected mailbox confirmation {question:?}"));
+    }
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
+    app.wait_for(SAVE)?;
+    send(&mut app, "log")?;
+    absent(&mut app, "text:/^configure mailbox/")?;
+    app.press(SAVE)?;
+    asked(&mut app)?;
+    app.answer_dialog(DialogAnswer::Press("Switch mailbox".to_owned()))?;
+    app.wait_for_gone(SAVE, GONE)?;
+    logged(
+        &mut app,
+        "configure mailbox Some(\"own\") secret Some(\"token\")",
+    )
+}
+
+#[test]
+fn switching_an_explicit_jmap_mailbox_back_to_the_default_requires_confirmation() -> Outcome {
+    const SAVE: &str = "role:button[Open this mailbox]";
+    let mut app = start(Root::of::<JmapServerOnTeam>(), true);
+    app.wait_for(TOOLS)?;
+    // Explicit settings already name a destination and need no binding lookup.
+    send(&mut app, "opened-failed")?;
+    open_tool(&mut app, "Mailbox to open")?;
+    app.wait_for("role:radio[The server’s default]")?;
+    same(app.screen().enabled(SAVE)?, false)?;
+    app.press("role:radio[The server’s default]")?;
+    app.wait_for("text:/^FluxMail keeps the first default mailbox/")?;
+    app.type_text("label:API token", "token")?;
+    app.answer_dialogs_myself();
+    app.press(SAVE)?;
+    let question = asked(&mut app)?;
+    if !question.contains("Mailbox to open · The server’s default") {
+        return Err(format!("unexpected mailbox confirmation {question:?}"));
+    }
+    app.answer_dialog(DialogAnswer::Press("Switch mailbox".to_owned()))?;
+    app.wait_for_gone(SAVE, GONE)?;
+    logged(&mut app, "configure mailbox None secret Some(\"token\")")
+}
+
+#[test]
+fn a_new_jmap_binding_or_different_sign_in_invalidates_a_pending_mailbox_confirmation() -> Outcome {
+    const SAVE: &str = "role:button[Open this mailbox]";
+    for event in ["opened-team", "other-mailbox"] {
+        let mut app = start(Root::of::<JmapServer>(), true);
+        open_tool(&mut app, "Mailbox to open")?;
+        app.wait_for("text:/^FluxMail keeps the first default mailbox/")?;
+        app.press("role:radio[Ann]")?;
+        app.type_text("label:API token", "token")?;
+        app.answer_dialogs_myself();
+        app.press(SAVE)?;
+        asked(&mut app)?;
+        send(&mut app, event)?;
+        app.answer_dialog(DialogAnswer::Press("Switch mailbox".to_owned()))?;
+        app.wait_for("text:/^The mailbox or sign-in settings changed/")?;
+        send(&mut app, "log")?;
+        absent(&mut app, "text:/^configure mailbox/")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_shared_jmap_mailbox_is_opened_with_the_token_again() -> Outcome {
     const SAVE: &str = "role:button[Open this mailbox]";
     let mut app = start(Root::of::<JmapServer>(), true);
@@ -1603,8 +1942,19 @@ fn another_mailbox_is_only_opened_once_agreed_and_with_nothing_waiting() -> Outc
     app.answer_dialogs_myself();
     app.press(SAVE)?;
     let asked = asked(&mut app)?;
-    if !asked.contains("with the chosen mailbox") {
-        return Err(format!("does not say what happens: {asked}"));
+    for told in [
+        "Mailbox to open · Support · Shared with you, read only",
+        "removes its copy of this account’s mail from this device and downloads the mailbox you chose",
+        "Mail on the server and folders kept only on this device stay",
+        "Snoozes, reply reminders, tags, follow-ups, receipts and one-click request history return",
+        "once you reopen the current mailbox and download the matching mail",
+        "Its reminders stay silent until then",
+        "Automatic cleanup and alert settings of its folders are reset",
+        "If the current mailbox is no longer available, changes that haven’t synced are lost",
+    ] {
+        if !asked.contains(told) {
+            return Err(format!("does not say {told:?}: {asked}"));
+        }
     }
     if asked.contains("may send them") {
         return Err(format!("warns of mail nobody holds: {asked}"));
@@ -1669,6 +2019,55 @@ fn asked(app: &mut Headless) -> Result<String, String> {
         waited += TICK;
     }
     Err("nothing was asked".to_owned())
+}
+
+#[test]
+fn changing_the_sending_server_checks_the_queue_again_after_confirmation() -> Outcome {
+    const OPEN: &str = "role:button[Server settings]";
+    const SAVE: &str = "role:button[Save settings]";
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<FullServer>(), desktop);
+        app.wait_for(OPEN)?;
+        app.press(OPEN)?;
+        app.wait_for("label:Outgoing host")?;
+        retype(&mut app, "label:Outgoing host", "new.example.net")?;
+        retype(&mut app, "label:Username", "private-login")?;
+        app.type_text("label:Password", "private-password")?;
+        app.send_host_event("queue", JsonValue::from(2))?;
+        app.answer_dialogs_myself();
+        app.press(SAVE)?;
+        let prompt = asked(&mut app)?;
+        if !prompt.contains("new.example.net") || !prompt.contains("(2)") {
+            return Err("the review must name the new host and both affected items".into());
+        }
+        for private in ["private-login", "private-password", "ann@example.net"] {
+            if prompt.contains(private) {
+                return Err("the review exposed a private account detail".into());
+            }
+        }
+        app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))?;
+        app.wait_for(SAVE)?;
+        send(&mut app, "log")?;
+        absent(&mut app, "text:/^reviewed /")?;
+        same(
+            app.screen().input_text("label:Outgoing host")?,
+            Some("new.example.net"),
+        )?;
+
+        app.press(SAVE)?;
+        asked(&mut app)?;
+        app.send_host_event("queue", JsonValue::from(3))?;
+        app.answer_dialog(DialogAnswer::Press("Use new settings".to_owned()))?;
+        let prompt = asked(&mut app)?;
+        if !prompt.contains("Outbox changed") || !prompt.contains("(3)") {
+            return Err("the updated review must cover all three items".into());
+        }
+        app.answer_dialog(DialogAnswer::Press("Use new settings".to_owned()))?;
+        app.wait_for_gone(SAVE, GONE)?;
+        logged(&mut app, "reviewed 3 items")?;
+        absent(&mut app, "reviewed 2 items")?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -1859,6 +2258,64 @@ fn pressing_remove_again_before_the_question_shows_asks_once() -> Outcome {
         // Once answered, it can be asked again.
         app.press(REMOVE)?;
         app.wait_until("the question", GONE, |screen| screen.dialogs().len() == 2)?;
+        app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
+        app.wait_for_gone(REMOVE, GONE)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn downloads_wait_only_while_removal_is_being_asked_about() -> Outcome {
+    const REMOVE: &str = "role:button[/^Remove /]";
+    for (desktop, leave) in [(true, "Cancel"), (false, "Cancel"), (true, "close")] {
+        let mut app = start(Root::of::<FullServer>(), desktop);
+        app.wait_for(REMOVE)?;
+        app.answer_dialogs_myself();
+        app.press(REMOVE)?;
+        app.wait_until("the question", GONE, |screen| !screen.dialogs().is_empty())?;
+        logged(&mut app, "hold downloads true")?;
+        absent(&mut app, "hold downloads false")?;
+        if leave == "close" {
+            // Hidden to the menu bar with the question still open, then
+            // shown again to read the log.
+            app.press_window_close("main")?;
+            send(&mut app, "show")?;
+        } else {
+            app.answer_dialog(DialogAnswer::Press(leave.to_owned()))?;
+        }
+        logged(&mut app, "hold downloads false")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn removal_stops_if_the_queue_changes_while_the_question_is_open() -> Outcome {
+    const REMOVE: &str = "role:button[/^Remove /]";
+    for desktop in [true, false] {
+        let mut app = start(Root::of::<FullServer>(), desktop);
+        app.wait_for(REMOVE)?;
+        app.answer_dialogs_myself();
+        app.press(REMOVE)?;
+        app.wait_until("the first review", GONE, |screen| {
+            !screen.dialogs().is_empty()
+        })?;
+        app.send_host_event("queue", JsonValue::from(3))?;
+        app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
+        app.wait_for("The account’s data changed. Nothing was removed. Review it again before removing the account.")?;
+        logged(&mut app, "hold downloads false")?;
+        absent(&mut app, "remove account")?;
+        app.press("role:button[Dismiss notification]")?;
+        app.press(REMOVE)?;
+        app.wait_until("the updated review", GONE, |screen| {
+            screen.dialogs().len() == 2
+        })?;
+        let text = app
+            .pending_dialog()
+            .and_then(|dialog| dialog.message.as_deref())
+            .ok_or("missing updated account removal review")?;
+        if !text.contains("Pending operations (3)") {
+            return Err(format!("missing pending operations in the review: {text}"));
+        }
         app.answer_dialog(DialogAnswer::Press("Remove".to_owned()))?;
         app.wait_for_gone(REMOVE, GONE)?;
     }

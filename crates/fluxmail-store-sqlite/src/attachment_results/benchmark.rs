@@ -114,7 +114,7 @@ fn check(page: &AttachmentResults, rows: u32, filter: &AttachmentFilter, offset:
 fn plan(store: &SqliteStorage, filter: &AttachmentFilter, offset: u32) -> String {
     let Statements {
         page: sql, values, ..
-    } = page_statement(filter, offset, PAGE).unwrap();
+    } = page_statement(filter, offset, PAGE, None).unwrap();
     store
         .worker
         .run(move |db| {
@@ -148,6 +148,7 @@ fn catalog_pages() {
         migrate::prepare(&mut db, migrate::MIGRATIONS, None).unwrap();
         seed(&db, rows);
         let store = SqliteStorage {
+            restored_alarm: false,
             worker: Worker::start(db, SchemaMode::Migrate).unwrap(),
         };
         let filtered = AttachmentFilter {

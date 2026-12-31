@@ -2,8 +2,11 @@
 //! cannot be split at a page boundary, even when a search matches one file.
 mod band;
 mod catalog;
+mod compare;
+mod find;
 mod model;
 mod older;
+mod presets;
 mod retention;
 
 use std::rc::Rc;
@@ -26,7 +29,8 @@ use crate::{
     extensions::{self, SurfaceId, ensure_extensions},
     i18n::tr,
     nav::{AddStep, Nav, Tab, ensure_nav},
-    store::{Store, use_store},
+    pages::records::{Kind as RecordKind, Records},
+    store::{Store, attachment_filters::Scope as FilterScope, use_store},
     ui::{
         self,
         attachments::{
@@ -151,6 +155,8 @@ struct Center {
     nav: Nav,
     display: Signal<Display>,
     filters: Signal<Filters>,
+    preset_scope: Memo<Option<FilterScope>>,
+    preset_source: Signal<Option<FilterScope>>,
     /// Messages the last whole scan could not tell the files of.
     unresolved: Signal<u32>,
     /// How many messages a download has yet to deal with, while one runs.
@@ -166,6 +172,9 @@ struct Center {
     request: Signal<(u64, bool)>,
     pending: Signal<Option<Pending>>,
     select_failed: Signal<bool>,
+    comparing: Signal<bool>,
+    finding: Signal<bool>,
+    records: Records,
     /// Selected files a save did not find any more, as of a revision.
     gone: Signal<Option<(u64, Selection)>>,
     actions: AttachmentActions,
@@ -187,6 +196,45 @@ struct Center {
 }
 
 impl Center {
+    fn retry_bar(self, status: Status) -> impl IntoElement {
+        let actions = self.actions;
+        when(
+            move || {
+                is_desktop()
+                    && !status.controls.picker
+                    && !actions.saving_batch()
+                    && actions.unsaved_count() > 0
+            },
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .px_4()
+                    .py_1()
+                    .gap_2()
+                    .child(ui::caption(move || {
+                        nsh_core::t!("attachments.retry.count", count = actions.unsaved_count())
+                    }))
+                    .child(
+                        ui::sized_button(
+                            ui::Variant::Outline,
+                            ui::ButtonSize::Sm,
+                            tr("attachments.retry.save"),
+                        )
+                        .test_id("attachment-retry-save")
+                        .disabled(status.busy)
+                        .on_press(move || self.retry_save()),
+                    )
+                    .child(
+                        ui::icon_button(ui::Icon::Close, "attachments.retry.dismiss")
+                            .test_id("attachment-dismiss-retry")
+                            .on_press(move || actions.dismiss_unsaved()),
+                    )
+            },
+        )
+    }
+
     fn load_results(self, more: bool) {
         batch(|| {
             self.dirty.set(false);
@@ -291,8 +339,13 @@ impl Center {
             self.opening.release(holder);
             self.dirty.set(true);
             // Nothing opens over a search the person has since changed.
-            if matches!(wanted, Action::Original(_) | Action::Preview(..))
-                && self.display.with_untracked(|d| d.question != question)
+            if matches!(
+                wanted,
+                Action::Original(_)
+                    | Action::Preview(..)
+                    | Action::TrackTask
+                    | Action::TrackExpense
+            ) && self.display.with_untracked(|d| d.question != question)
             {
                 return;
             }
@@ -303,6 +356,11 @@ impl Center {
             let actions = self.actions.indexed(generation);
             match wanted {
                 Action::Original(_) => self.nav.open_attachment_message(new),
+                Action::TrackTask | Action::TrackExpense => {
+                    if self.display.with_untracked(Display::letter) == Some(new) {
+                        self.handle(wanted);
+                    }
+                }
                 Action::Preview(_, part) => match find(&part) {
                     Some(index) => {
                         let place = stored
@@ -374,6 +432,40 @@ impl Center {
                 }
             }
             Action::Original(id) => self.nav.open_attachment_message(id),
+            Action::CompareSelected => self.comparing.set(true),
+            Action::FindInSelected => self.finding.set(true),
+            Action::TrackExpense | Action::TrackTask => {
+                let kind = if matches!(action, Action::TrackExpense) {
+                    RecordKind::Expense
+                } else {
+                    RecordKind::Task
+                };
+                if let Some(id) = self
+                    .display
+                    .with_untracked(|d| d.choices.selection.one_message())
+                {
+                    if let Some(old) = ArchivedId::of(id) {
+                        self.fetch(old, action);
+                        return;
+                    }
+                    let owner = self.owner;
+                    self.store.run_operation(async move {
+                        let result = self.store.message_summary(id).await;
+                        if !owner.is_live()
+                            || self
+                                .display
+                                .with_untracked(|d| d.choices.selection.one_message())
+                                != Some(id)
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(message) => self.records.open(kind, &message),
+                            Err(error) => self.store.report("notifications.attachment", error),
+                        }
+                    });
+                }
+            }
             Action::Preview(id, part) => self.preview(id, part),
             Action::Select(id, part) => {
                 self.pending.set(None);
@@ -528,7 +620,15 @@ fn center(
     target: Option<ImportTarget>,
 ) -> impl IntoElement {
     let picker = target.is_some();
-    let filters = signal(Filters::default());
+    // Choosing the same saved period after midnight must resolve it again.
+    let filters = signal_with(Filters::default(), SignalEquals::Never);
+    let advanced_open = signal(false);
+    let presets_open = signal(false);
+    let preset_scope = computed(move || store.attachment_filter_scope(account.get()));
+    let preset_source = signal(None::<FilterScope>);
+    let wrong_scope = computed(move || {
+        preset_source.with(|origin| origin.is_some() && preset_scope.with(|now| now != origin))
+    });
     let display = signal_with(Display::default(), SignalEquals::Never);
     let actions = AttachmentActions::new();
     let refresh = signal((0_u64, Ask::Retry));
@@ -540,6 +640,8 @@ fn center(
         nav,
         display,
         filters,
+        preset_scope,
+        preset_source,
         actions,
         transfer: Transfer::new(target),
         retention: retention::Retention::new(store, display),
@@ -555,6 +657,9 @@ fn center(
         request: signal((0, false)),
         pending: signal(None),
         select_failed: signal(false),
+        comparing: signal(false),
+        finding: signal(false),
+        records: Records::ensure(),
         gone: signal_with(None, SignalEquals::Never),
         opened: stored(None),
         older,
@@ -565,10 +670,36 @@ fn center(
     // cancel both requests and clear all displayed names immediately.
     let scope = computed(move || {
         let selected = account.get();
-        let members = selected.map_or_else(|| store.account_ids(), |id| vec![id]);
+        let members = selected
+            .map_or_else(|| store.account_ids(), |id| vec![id])
+            .into_iter()
+            .map(|id| (id, store.sender_epoch(id)))
+            .collect::<model::Mailboxes>();
         (selected, members)
     });
+    // Manual searches can be compared across accounts. A saved set of
+    // terms (also while editing it) belongs to just the chosen scope.
+    effect(move || {
+        if wrong_scope.get() {
+            batch(|| {
+                advanced_open.set(false);
+                presets_open.set(false);
+                filters.set(Filters::default());
+                preset_source.set(None);
+                display.set(Display::default());
+                center.pending.set(None);
+                center.transfer.cancel();
+                center.retention.dismiss();
+            });
+        } else if preset_source.with(Option::is_some) && filters.with(|f| *f == Filters::default())
+        {
+            preset_source.set(None);
+        }
+    });
     let question = computed(move || {
+        if wrong_scope.get() {
+            return Err("attachment_preset.changed");
+        }
         // A manual refresh can cross a local calendar boundary.
         refresh.with(|_| ());
         scope.with(|(account, accounts)| {
@@ -578,12 +709,21 @@ fn center(
         })
     });
     let visible = move || picker || !nav.has_account_rail() || nav.active() == Tab::Attachments;
-    let advanced_open = signal(false);
     // A source or period menu of the toolbar, while it shows.
     let choosing = signal(false);
+    effect(move || {
+        if !visible() {
+            presets_open.set(false);
+            center.finding.set(false);
+            center.comparing.set(false);
+        }
+    });
     let active = computed(move || {
         visible()
             && !advanced_open.get()
+            && !presets_open.get()
+            && !center.comparing.get()
+            && !center.finding.get()
             && !choosing.get()
             && !actions.previewing()
             // A row's menu has the keys while it shows.
@@ -594,7 +734,7 @@ fn center(
                 // The picker belongs to the composer, itself a modal on phones.
                 !nav.palette_open()
             } else {
-                !nav.modal_owns_keyboard()
+                !nav.modal_owns_keyboard() && store.notifications().open_dialogs() == 0
             }
     });
     if is_desktop() {
@@ -621,14 +761,20 @@ fn center(
             if previous.with(|old| old.as_ref() != Some(&scope)) {
                 // Adding an account can expand the list without invalidating
                 // an ongoing transfer. Switching or losing its scope cannot.
-                if previous.with(|old| {
-                    old.as_ref().is_some_and(|(selected, members)| {
-                        *selected != account || members.iter().any(|id| !scope.1.contains(id))
-                    })
-                }) {
-                    center.retention.dismiss();
-                    center.transfer.cancel();
-                }
+                previous.with(|old| {
+                    if let Some((selected, members)) = old {
+                        if *selected != account || model::replaced(members, &scope.1) {
+                            center.retention.dismiss();
+                        }
+                        // An existing transfer checks mailbox epochs per file,
+                        // so a change in one mailbox can spare unrelated files.
+                        if *selected != account
+                            || members.keys().any(|id| !scope.1.contains_key(id))
+                        {
+                            center.transfer.cancel();
+                        }
+                    }
+                });
                 previous.replace(Some(scope));
                 center.unresolved.set(0);
                 center.missed.set(false);
@@ -666,9 +812,9 @@ fn center(
         move |(question, (account, ids), (_, more)), _| {
             // Another account's mail must not linger, even dimmed.
             let foreign = display.with_untracked(|d| {
-                d.question
-                    .as_ref()
-                    .is_some_and(|(accounts, filter)| *accounts != ids || filter.account != account)
+                d.question.as_ref().is_some_and(|(accounts, filter)| {
+                    model::replaced(accounts, &ids) || filter.account != account
+                })
             });
             let changed = foreign || prior.with(|old| *old != question);
             // The text as written, terms like `from:` included. Everything
@@ -678,12 +824,15 @@ fn center(
             typed.replace(text);
             if changed {
                 prior.replace(question.clone());
+                center.comparing.set(false);
+                center.finding.set(false);
                 center.pending.set(None);
                 center.select_failed.set(false);
                 center.depth.replace(PAGE);
                 center.opened.replace(None);
                 cursor.release(|_| false);
                 actions.close();
+                actions.dismiss_unsaved();
                 // A search still being typed leaves the rows alone; filters
                 // that contradict each other have none.
                 if foreign || question.is_none() && !typing {
@@ -755,7 +904,16 @@ fn center(
                         // Unlike saving, never send or retain a partial selection
                         // without letting the user confirm the surviving files.
                         match center.gather(holder).await {
-                            Some((files, 0)) if !files.is_empty() => {
+                            Some((files, 0))
+                                if !files.is_empty()
+                                    && display.with_untracked(|d| {
+                                        d.question.as_ref() == Some(&question)
+                                    })
+                                    && question
+                                        .0
+                                        .iter()
+                                        .all(|(&id, &epoch)| store.sender_epoch(id) == epoch) =>
+                            {
                                 if let Pending::Retain(keep) = operation {
                                     center.retention.start(files, keep);
                                 } else {
@@ -782,7 +940,8 @@ fn center(
     });
     let subscription = store.subscribe_events(move |event| {
         if let Event::MessagesRemoved { ids } = event {
-            let previewed = center.opened.get().map(|place| place.message());
+            // The row that will get focus may already be a neighbour.
+            let previewed = actions.preview_message();
             center.change_rows(|d| d.remove(ids));
             if previewed.is_some_and(|id| ids.contains(&id)) {
                 actions.close();
@@ -865,6 +1024,9 @@ fn center(
     let status = Status {
         controls,
         selected: computed(move || display.with(|d| d.choices.selection.count)),
+        single_message: computed(move || {
+            display.with(|d| d.choices.selection.one_message().is_some())
+        }),
         all: computed(move || display.with(Display::all)),
         letter: computed(move || display.with(Display::letter)),
         unready,
@@ -880,6 +1042,11 @@ fn center(
     effect(move || {
         if !active.get() {
             cursor.release(|_| false);
+            // A touch can leave the search focused. Its Escape binding
+            // would clear the query behind the dialog instead of closing it.
+            if !is_desktop() {
+                search.blur();
+            }
         }
     });
     let chosen = computed(move || status.selected.get() > 0);
@@ -986,11 +1153,15 @@ fn center(
             search,
             cursor,
             controls,
-            (advanced_open, choosing),
+            (advanced_open, choosing, presets_open),
         ))
-        .child(styled::advanced(filters, act, advanced_open, move || {
-            question.with(|q| q.as_ref().err().copied())
-        }))
+        .child(styled::advanced(
+            filters,
+            act,
+            advanced_open,
+            presets_open,
+            move || question.with(|q| q.as_ref().err().copied()),
+        ))
         .child(if picker {
             extensions::picker_toolbar()
         } else {
@@ -1039,6 +1210,7 @@ fn center(
             }),
         )
         .child(center.retention.line(cursor, display))
+        .child(center.retry_bar(status))
         .child(
             styled::footer(
                 note,
@@ -1051,6 +1223,18 @@ fn center(
             )
             .when(picker && is_desktop(), |v| v.px_5()),
         )
+        .child(when(
+            move || presets_open.get(),
+            move || presets::dialog(center, presets_open),
+        ))
+        .child(when(
+            move || center.comparing.get(),
+            move || compare::dialog(center),
+        ))
+        .child(when(
+            move || center.finding.get(),
+            move || find::dialog(center, picker),
+        ))
         .child(center.transfer.modal())
         .child(center.retention.modal())
         // Preview always offers the original siblings, but never offer a

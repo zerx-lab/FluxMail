@@ -23,6 +23,7 @@ mod cross;
 mod export;
 mod maildir;
 mod mbox;
+mod retry;
 #[cfg(test)]
 mod tests;
 
@@ -43,7 +44,7 @@ use crate::{Error, MessageText, NewMessage, QueueImport, Storage, ThreadLinks, p
 
 /// The largest message an import accepts. A server's own limit is checked
 /// when the message is sent to it.
-const MAX_IMPORT_MESSAGE: u64 = 64 * 1024 * 1024;
+const MAX_IMPORT_MESSAGE: u64 = MessageFormat::MAX_IMPORT_BYTES;
 
 /// How many messages one queued operation carries at most.
 const CHUNK_MESSAGES: usize = 20;
@@ -61,6 +62,8 @@ const MAX_UNANSWERED: u32 = 2;
 /// moved from another account names that original.
 struct Prepared {
     message: NewMessage,
+    /// Only for no-ID originals read from a file, never cross-account moves.
+    position: Option<u32>,
     /// Whether the mailbox has a message with its Message-ID whose content
     /// could not be fetched to compare.
     unconfirmed: bool,
@@ -71,8 +74,12 @@ struct Prepared {
 /// What an import did so far.
 #[derive(Default)]
 struct Tally {
+    request: Option<Bytes>,
+    local_inbox: Option<MailboxId>,
+    resume: retry::Resume,
     stored: u32,
     skipped: u32,
+    left_out: u32,
     unconfirmed: u32,
     /// Requests for a message to compare with that got no answer, since the
     /// last one that got one.
@@ -122,6 +129,16 @@ impl Engine {
         format: MessageFormat,
         data: &[u8],
     ) -> Result<(), Error> {
+        self.import_file_with(mailbox, format, data, Tally::default())
+    }
+
+    fn import_file_with(
+        &self,
+        mailbox: MailboxId,
+        format: MessageFormat,
+        data: &[u8],
+        mut tally: Tally,
+    ) -> Result<(), Error> {
         let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
         let files = match format {
             MessageFormat::Mbox => mbox::read(data)?,
@@ -142,26 +159,30 @@ impl Engine {
                 });
             }
         }
-        let mut tally = Tally::default();
         let done = self.import_stream(
             account,
             mailbox,
             placement,
-            files.into_iter().map(Ok),
+            files.into_iter().map(|file| Ok(Some(file))),
             &mut tally,
         );
         self.conclude_import(account, Some(mailbox), tally, done)
     }
 
     /// Answers an import as [`Event::MailImported`] says: a failure is the
-    /// answer only when no message was stored or skipped before it.
+    /// answer only when no message was stored or skipped before it, and so
+    /// is finding no message among what was read.
     fn conclude_import(
         &self,
         account: AccountId,
         mailbox: Option<MailboxId>,
         Tally {
+            request,
+            local_inbox,
+            resume,
             stored,
             skipped,
+            left_out,
             unconfirmed,
             ..
         }: Tally,
@@ -169,16 +190,25 @@ impl Engine {
     ) -> Result<(), Error> {
         let failure = match done {
             Err(error) if stored == 0 && skipped == 0 => return Err(error),
+            Ok(()) if stored == 0 && skipped == 0 && left_out > 0 => {
+                return Err(Error::InvalidTransfer(
+                    "no recognizable mail headers".to_owned(),
+                ));
+            }
             done => done.err().map(Failure::from),
         };
         self.shared
             .lock()?
             .publish(Event::MailImported(ImportReport {
+                request,
+                local_inbox,
                 account,
                 mailbox,
                 stored,
                 skipped,
+                left_out,
                 unconfirmed,
+                checks: resume.for_report(failure.is_some()),
                 failure,
             }));
         Ok(())
@@ -191,7 +221,7 @@ impl Engine {
         account: AccountId,
         mailbox: MailboxId,
         placement: Placement,
-        files: impl Iterator<Item = Result<mbox::Imported, Error>>,
+        files: impl Iterator<Item = Result<Option<mbox::Imported>, Error>>,
         tally: &mut Tally,
     ) -> Result<(), Error> {
         let pending = placement != Placement::Local;
@@ -213,7 +243,7 @@ impl Engine {
         account: AccountId,
         mailbox: MailboxId,
         pending: bool,
-        files: impl Iterator<Item = Result<mbox::Imported, Error>>,
+        files: impl Iterator<Item = Result<Option<mbox::Imported>, Error>>,
         tally: &mut Tally,
     ) -> Result<(), Error> {
         let now = self.shared.clock.now();
@@ -225,9 +255,14 @@ impl Engine {
                 let Some(file) = rest.next() else {
                     break;
                 };
-                let file = file?;
+                let Some(file) = file? else {
+                    add(&mut tally.left_out, 1);
+                    continue;
+                };
                 bytes = bytes.saturating_add(file.raw.len());
-                chunk.push(prepare(file.raw, file.flags, now, pending));
+                let mut prepared = prepare(file.raw, file.flags, now, pending);
+                tally.resume.number(&mut prepared);
+                chunk.push(prepared);
             }
             if chunk.is_empty() {
                 return Ok(());
@@ -238,8 +273,16 @@ impl Engine {
             // looked at again until nothing is left to fetch.
             let mut storage = loop {
                 let storage = self.shared.lock()?;
+                if tally.local_inbox.is_some()
+                    && import_target(&*storage, mailbox)? != (account, Placement::Local)
+                {
+                    return Err(Error::CrossAccount);
+                }
                 let remote = drop_held(&*storage, mailbox, &mut chunk, &asked)?;
                 if remote.is_empty() {
+                    tally
+                        .resume
+                        .drop_confirmed(&*storage, account, mailbox, &mut chunk)?;
                     break storage;
                 }
                 drop(storage);
@@ -249,14 +292,8 @@ impl Engine {
             if !chunk.is_empty() {
                 let unconfirmed = chunk.iter().filter(|prepared| prepared.unconfirmed).count();
                 let before = tally.stored;
-                let stored = self.store_chunk(
-                    &mut storage,
-                    account,
-                    mailbox,
-                    pending,
-                    chunk,
-                    &mut tally.stored,
-                );
+                let stored =
+                    self.store_chunk(&mut storage, account, mailbox, pending, chunk, tally);
                 if tally.stored > before {
                     add(&mut tally.unconfirmed, unconfirmed);
                 }
@@ -343,15 +380,17 @@ impl Engine {
         mailbox: MailboxId,
         pending: bool,
         chunk: Vec<Prepared>,
-        stored: &mut u32,
+        tally: &mut Tally,
     ) -> Result<Vec<MessageId>, Error> {
         let mut messages = Vec::with_capacity(chunk.len());
         let mut texts = Vec::with_capacity(chunk.len());
         let mut originals = Vec::with_capacity(chunk.len());
+        let mut positions = Vec::with_capacity(chunk.len());
         for prepared in chunk {
             messages.push(prepared.message);
             texts.push(prepared.text);
             originals.push(prepared.source);
+            positions.push(prepared.position);
         }
         let mut settled = Vec::new();
         let queue: Option<QueueImport> = if pending {
@@ -378,7 +417,12 @@ impl Engine {
         if pending {
             ops::announce(storage, account);
         }
-        add(stored, inserted.added.len());
+        add(&mut tally.stored, inserted.added.len());
+        for (position, summary) in positions.into_iter().zip(&inserted.added) {
+            if let Some(position) = position {
+                tally.resume.remember(position, mailbox, summary.id);
+            }
+        }
         let unread = inserted
             .added
             .iter()
@@ -437,7 +481,7 @@ impl Engine {
         removing: bool,
     ) -> Result<(), Error> {
         let mut rest = messages.into_iter();
-        let mut stored = 0;
+        let mut tally = Tally::default();
         loop {
             let mut chunk = Vec::new();
             let mut bytes = 0_usize;
@@ -455,7 +499,7 @@ impl Engine {
             }
             let mut storage = self.shared.lock()?;
             let settled =
-                self.store_chunk(&mut storage, account, to, pending, chunk, &mut stored)?;
+                self.store_chunk(&mut storage, account, to, pending, chunk, &mut tally)?;
             if !settled.is_empty() {
                 for source in delete_sources(&self.shared, &mut storage, &settled)? {
                     self.shared.push_flags(source);
@@ -566,6 +610,7 @@ fn prepare(raw: Vec<u8>, flags: MessageFlags, now: i64, pending: bool) -> Prepar
     let body = parse::body(MessageId::new(0), &raw);
     let text = driver::text_of(&body);
     Prepared {
+        position: None,
         unconfirmed: false,
         message: NewMessage {
             subject: listing.subject,

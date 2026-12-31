@@ -2,8 +2,8 @@
 //! what goes with a removed account.
 
 use fluxmail_proto::{
-    Account, AccountId, Command, EmailAddress, Endpoint, MailboxRole, OutboxItem, OutboxKind,
-    Query, Response, ServerSettings,
+    Account, AccountId, AccountRemovalImpact, Command, EmailAddress, Endpoint, OutboxId, Query,
+    Response, ServerSettings,
 };
 
 use std::time::Duration;
@@ -19,18 +19,6 @@ use super::{
 /// lookup asks many places in turn, and the form cannot be left meanwhile.
 const FILTER_LOOKUP: Duration = Duration::from_secs(5);
 
-/// What only this device has of an account, lost when it is removed.
-pub(crate) struct RemovalLosses {
-    /// Messages and drafts that have not reached a server.
-    pub(crate) unsent: usize,
-    /// Whether it has folders no server knows.
-    pub(crate) local_folders: bool,
-    /// Whether it has OpenPGP or S/MIME keys of the person's own.
-    pub(crate) private_keys: bool,
-    /// Whether one of its identities signs with a DKIM key kept here.
-    pub(crate) signing_keys: bool,
-}
-
 /// The incoming server of `settings` and the ManageSieve server beside it, for
 /// protocols that may have one.
 fn filter_server(settings: &mut ServerSettings) -> Option<(&Endpoint, &mut Option<Endpoint>)> {
@@ -39,15 +27,6 @@ fn filter_server(settings: &mut ServerSettings) -> Option<(&Endpoint, &mut Optio
         ServerSettings::Pop3(pop3) => Some((&pop3.incoming, &mut pop3.sieve)),
         ServerSettings::Jmap(_) | ServerSettings::Graph(_) | ServerSettings::Gmail(_) => None,
     }
-}
-
-/// Whether `item` is lost with its account: neither taken by a server for
-/// everyone nor held by one until its time.
-fn is_unsent(item: &OutboxItem) -> bool {
-    let on_server = item.scheduled.is_some_and(|scheduled| scheduled.on_server)
-        || item.undo.is_some_and(|undo| undo.on_server);
-    let sent = item.accepted && !item.partial && item.undelivered.is_empty();
-    item.kind == OutboxKind::SaveDraft || !(sent || on_server)
 }
 
 impl Store {
@@ -68,47 +47,49 @@ impl Store {
             .with(|removals| removals.retain(|known| *known != id));
     }
 
-    pub(crate) async fn removal_losses(self, account: &Account) -> Result<RemovalLosses, Message> {
-        let id = account.id;
-        let private_keys = match self.request(Query::Keys).await? {
-            Response::Keys(keys) => keys.iter().any(|key| key.secret && key.account == Some(id)),
-            _ => return Err(Message::Internal("unexpected keys response".into())),
-        };
-        let mut signing_keys = false;
-        let identities = self.identities().await?;
-        for identity in identities.iter().filter(|known| known.account == id) {
-            match self
-                .request(Query::DkimKey {
-                    identity: identity.id,
-                })
-                .await?
-            {
-                Response::DkimKey(key) => signing_keys = key.is_some(),
-                _ => return Err(Message::Internal("unexpected DKIM key response".into())),
-            }
-            if signing_keys {
-                break;
-            }
-        }
-        let unsent = self.outbox.with_untracked(|items| {
-            items
-                .iter()
-                .filter(|item| item.account == id && is_unsent(item))
-                .count()
-        });
-        // Only a POP3 account keeps folders here; its inbox is the server's.
-        let local_folders = matches!(account.settings, Some(ServerSettings::Pop3(_)))
-            && self.mailboxes.with_untracked(|mailboxes| {
-                mailboxes
-                    .iter()
-                    .any(|folder| folder.account == id && folder.role != MailboxRole::Inbox)
+    /// Holds what the account would download while its removal is asked
+    /// about; `false` lets it go on.
+    pub(crate) async fn hold_downloads(self, id: AccountId, hold: bool) -> Result<(), Message> {
+        self.send(Command::HoldDownloads { id, hold }).await
+    }
+
+    /// Lets every account asked about download again: the question of a
+    /// hidden window may wait for days. An answer given after new mail came
+    /// is refused, and can be asked again.
+    pub(crate) fn release_held_downloads(self) {
+        for id in self.removals.with(|removals| removals.clone()) {
+            self.run_operation(async move {
+                if let Err(message) = self.hold_downloads(id, false).await {
+                    self.report("notifications.remove_account", message);
+                }
             });
-        Ok(RemovalLosses {
-            unsent,
-            local_folders,
-            private_keys,
-            signing_keys,
-        })
+        }
+    }
+
+    /// Get one fresh inventory, including changes not yet applied to UI caches.
+    pub(crate) async fn removal_losses(
+        self,
+        account: &Account,
+    ) -> Result<AccountRemovalImpact, Message> {
+        match self
+            .request(Query::AccountRemovalImpact(account.id))
+            .await?
+        {
+            Response::AccountRemovalImpact(review)
+                if review.account == account.id
+                    && self.accounts.with_untracked(|accounts| {
+                        accounts
+                            .iter()
+                            .any(|known| known.id == account.id && known.address == account.address)
+                    }) =>
+            {
+                Ok(review)
+            }
+            Response::AccountRemovalImpact(_) => Err(Message::NotFound),
+            _ => Err(Message::Internal(
+                "unexpected removal review response".into(),
+            )),
+        }
     }
 
     pub(crate) fn server_settings_account(self, id: AccountId) -> Option<Account> {
@@ -138,6 +119,25 @@ impl Store {
                 .iter()
                 .any(|account| same(&account.address) && !(ending && account.settings.is_none()))
         })
+    }
+
+    pub(crate) async fn outgoing_server_change(
+        self,
+        account: AccountId,
+        settings: &ServerSettings,
+    ) -> Result<Vec<OutboxId>, Message> {
+        match self
+            .request(Query::OutgoingServerChange {
+                account,
+                settings: Box::new(settings.clone()),
+            })
+            .await?
+        {
+            Response::OutgoingServerChange(ids) => Ok(ids),
+            _ => Err(Message::Internal(
+                "unexpected outgoing server change response".into(),
+            )),
+        }
     }
 
     /// Gives `settings` the ManageSieve server that goes with their incoming
@@ -186,17 +186,27 @@ impl Store {
         id: AccountId,
         mut settings: ServerSettings,
         password: String,
+        review: Option<(&ServerSettings, &[OutboxId])>,
     ) -> Result<(), Message> {
         self.find_filter_server(id, &mut settings).await;
         let password = super::gmail::entered_secret(&settings, password);
         let servers = settings.clone();
-        self.send(Command::ConfigureAccount {
-            id,
-            settings,
-            secret: Some(password),
-        })
-        .await
-        .map_err(|message| match message {
+        let command = match review {
+            Some((previous, expected)) => Command::ConfigureAccountChecked {
+                id,
+                previous: Box::new(previous.clone()),
+                settings,
+                secret: Some(password),
+                expected: expected.to_vec(),
+            },
+            None => Command::ConfigureAccount {
+                id,
+                settings,
+                secret: Some(password),
+            },
+        };
+        self.send(command).await.map_err(|message| match message {
+            Message::Conflict if review.is_some() => Message::Conflict,
             // The account is known already: what conflicts is a message its
             // outgoing server has not answered for yet.
             Message::Conflict => Message::Label("accounts.server.submission_pending"),

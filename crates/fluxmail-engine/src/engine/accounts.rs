@@ -1,6 +1,10 @@
 //! Commands on accounts: add, configure, remove and sync.
 
+mod outgoing_change;
+mod removal;
+
 use std::borrow::Cow;
+use std::sync::PoisonError;
 
 use fluxmail_proto::{
     AccountId, Auth, EmailAddress, Event, NewAccount, OAuthProvider, OutboxId, SearchScope,
@@ -8,11 +12,13 @@ use fluxmail_proto::{
 };
 
 use super::{Engine, authorize, keys, outgoing, reminders};
+use crate::parked::LeftMailbox;
 use crate::pop::maildrop_rename;
 use crate::shared::{Ctx, Locked};
 use crate::{
     AuthError, AuthErrorKind, DiscoveryError, Error, SecretSlot, StorageError, driver, ops,
 };
+pub(super) use outgoing_change::destination_changed;
 
 impl Engine {
     pub(super) fn add_account(&self, account: NewAccount) -> Result<(), Error> {
@@ -112,6 +118,7 @@ impl Engine {
         settings: &ServerSettings,
         secret: Option<&str>,
         abandon: &[OutboxId],
+        review: outgoing_change::Review<'_>,
     ) -> Result<(), Error> {
         if settings.auth() == Auth::Token && !matches!(settings, ServerSettings::Jmap(_)) {
             return Err(AuthError::new(
@@ -124,32 +131,29 @@ impl Engine {
         // One configuration at a time: the password and the settings of
         // concurrent calls must not interleave.
         let _serial = self.shared.serialize_configure();
-        let account = self
-            .shared
-            .lock()?
-            .account(id)?
-            .ok_or(Error::AccountNotFound(id))?;
-        // Operations and the cache still address mail on the old server.
-        if account.settings.is_some_and(|previous| {
-            matches!(previous, ServerSettings::Gmail(_))
-                != matches!(settings, ServerSettings::Gmail(_))
-        }) {
-            return Err(Error::GmailProtocolChange);
+        {
+            let storage = self.shared.lock()?;
+            let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+            outgoing_change::check(&*storage, &account, settings, review)?;
         }
         // Prove the settings work before keeping anything: a refused login
         // leaves the account and its password as they were. The storage is
         // free while the server answers.
         driver::verify(&self.shared, id, settings, secret)?;
         let Some(password) = kept else {
-            return self.keep_settings(id, settings, abandon);
+            return self.keep_settings(id, settings, abandon, review);
         };
-        if self.shared.lock()?.account(id)?.is_none() {
-            return Err(Error::AccountNotFound(id));
+        {
+            // Verification may take long enough for more mail to arrive.
+            // Do not replace the password on an already stale review.
+            let storage = self.shared.lock()?;
+            let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
+            outgoing_change::check(&*storage, &account, settings, review)?;
         }
         let slot = SecretSlot::Password(id);
         let previous = self.shared.secrets.get(slot)?;
         self.shared.secrets.set(slot, password)?;
-        match self.store_settings(id, settings, abandon) {
+        match self.store_reviewed_settings(id, settings, abandon, review) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 // The account was removed while the server was answering.
@@ -179,8 +183,9 @@ impl Engine {
         id: AccountId,
         settings: &ServerSettings,
         abandon: &[OutboxId],
+        review: outgoing_change::Review<'_>,
     ) -> Result<(), Error> {
-        if self.store_settings(id, settings, abandon)? {
+        if self.store_reviewed_settings(id, settings, abandon, review)? {
             Ok(())
         } else {
             Err(Error::AccountNotFound(id))
@@ -195,30 +200,31 @@ impl Engine {
         settings: &ServerSettings,
         abandon: &[OutboxId],
     ) -> Result<bool, Error> {
+        self.store_reviewed_settings(id, settings, abandon, None)
+    }
+
+    fn store_reviewed_settings(
+        &self,
+        id: AccountId,
+        settings: &ServerSettings,
+        abandon: &[OutboxId],
+        review: outgoing_change::Review<'_>,
+    ) -> Result<bool, Error> {
         // A custom OAuth client's secret belongs to its grant in the secret
         // store, never to the settings the app and the database hold.
         let settings = without_oauth_secret(settings);
         let settings = settings.as_ref();
         let mut storage = self.shared.lock()?;
-        let previous = storage.account(id)?.and_then(|account| account.settings);
+        let Some(account) = storage.account(id)? else {
+            return Ok(false);
+        };
+        // One lock covers this final check and publishing the new settings.
+        outgoing_change::check(&*storage, &account, settings, review)?;
+        let previous = account.settings;
         if let Some(previous) = &previous
-            && opens_other_mailbox(previous, settings)
+            && opens_other_mailbox(&*storage, id, previous, settings)?
         {
             return self.switch_mailbox(storage, id, previous, settings, abandon);
-        }
-        // Submission ids belong to the server and account that accepted the message.
-        if let Some(previous) = &previous
-            && !same_submission_server(previous, settings)
-            && storage.outbox(Some(id))?.iter().any(|entry| {
-                matches!(
-                    entry.phase,
-                    crate::OutboxPhase::Submitting
-                        | crate::OutboxPhase::HoldSubmitting { .. }
-                        | crate::OutboxPhase::ServerPending { .. }
-                )
-            })
-        {
-            return Err(Error::PendingSubmission);
         }
         let rename = match &previous {
             Some(previous) => maildrop_rename(&*storage, id, previous, settings)?,
@@ -238,6 +244,11 @@ impl Engine {
             });
         }
         storage.publish(Event::AccountUpdated(account));
+        if LeftMailbox::of(previous.as_ref(), settings) == Some(LeftMailbox::Chosen) {
+            // Storage parked that mailbox's calendars with their alarms.
+            storage.publish(Event::CalendarsChanged);
+            storage.wake_snooze();
+        }
         outgoing::resume_accepted(&mut storage, id)?;
         self.shared.submissions.forget(id);
         self.shared.sieve_sessions.forget(id);
@@ -284,6 +295,7 @@ impl Engine {
         // have done with one that is gone.
         if let ServerSettings::Jmap(previous) = previous
             && let Some(opened) = &previous.account_id
+            && storage.opened_mailbox(id)?.is_none()
         {
             let name = driver::jmap::mailbox_name(previous, opened);
             storage.set_opened_mailbox(id, &name)?;
@@ -294,6 +306,18 @@ impl Engine {
         // The worker may be in the middle of a round over the old mailbox:
         // stopped, it stores nothing more of it.
         self.shared.stop_worker(id);
+        // The new calendar can be restored offline for an explicitly
+        // named mailbox. A default mailbox must wait for the server's id.
+        if let ServerSettings::Jmap(next) = settings
+            && let Some(opened) = &next.account_id
+            && storage
+                .set_opened_mailbox(id, &driver::jmap::mailbox_name(next, opened))
+                .is_err()
+        {
+            // The settings and switch have committed. Keep the old calendar
+            // isolated and retry during connection without rolling back auth.
+            log::warn!("cannot restore account {id}'s calendar before connecting");
+        }
         if let Some(identity) = switched.identity {
             storage.publish(Event::IdentitiesChanged {
                 account: id,
@@ -301,6 +325,8 @@ impl Engine {
             });
         }
         storage.publish(Event::AccountUpdated(switched.account));
+        storage.publish(Event::CalendarsChanged);
+        storage.wake_snooze();
         if !switched.removed.is_empty() {
             storage.publish(Event::MessagesRemoved {
                 ids: switched.removed,
@@ -324,24 +350,66 @@ impl Engine {
         Ok(true)
     }
 
-    pub(super) fn remove_account(&self, id: AccountId) -> Result<(), Error> {
+    pub(super) fn account_removal_impact(
+        &self,
+        id: AccountId,
+    ) -> Result<fluxmail_proto::AccountRemovalImpact, Error> {
+        let storage = self.shared.lock()?;
+        removal::Assets::read(&*storage, id)?.impact(&*storage)
+    }
+
+    /// Only a POP3 account is held: its downloads are the only copies a
+    /// removal would count, and they keep coming while it is asked about.
+    /// Quitting before the answer leaves the arrivals its rules were waiting
+    /// with unfiltered, which is not worth that risk for any other account.
+    pub(super) fn hold_downloads(&self, id: AccountId, hold: bool) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        if hold
+            && !matches!(
+                storage.account(id)?.and_then(|row| row.settings),
+                Some(ServerSettings::Pop3(_))
+            )
+        {
+            return Ok(());
+        }
+        let changed = storage.hold_downloads(id, hold);
+        drop(storage);
+        if hold {
+            // What the rules are changing on one message is part of what
+            // gets counted next.
+            let pass = self.shared.rules_pass(id);
+            drop(pass.lock().unwrap_or_else(PoisonError::into_inner));
+        } else if changed {
+            // Takes up what a round left when it met the hold.
+            self.shared.request_sync(id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_account(
+        &self,
+        id: AccountId,
+        expected: Option<&fluxmail_proto::AccountRemovalImpact>,
+    ) -> Result<(), Error> {
         let shared = &self.shared;
         let key_changes = shared.key_changes.lock().map_err(|_| Error::Poisoned)?;
         authorize::remove_with_grant(shared, id, move |unsaved| {
             let mut storage = shared.lock()?;
-            let account = storage.account(id)?.ok_or(Error::AccountNotFound(id))?;
-            let private: Vec<_> = storage
-                .keys()?
-                .into_iter()
-                .filter(|key| key.account == Some(id) && key.secret)
-                .map(|key| key.id)
-                .collect();
-            let signing: Vec<_> = storage
-                .dkim_setups(id)?
-                .into_iter()
-                .map(|setup| SecretSlot::DkimKey(setup.identity))
-                .collect();
-            let had_outbox = !storage.outbox(Some(id))?.is_empty();
+            let assets = removal::Assets::read(&*storage, id)?;
+            // No worker can write between this check and delete_account.
+            // On a conflict no events, revocations or key changes have run.
+            if let Some(expected) = expected
+                && assets.impact(&*storage)? != *expected
+            {
+                return Err(Error::AccountRemovalChanged);
+            }
+            let had_outbox = !assets.outbox.is_empty();
+            let removal::Assets {
+                account,
+                private,
+                signing,
+                ..
+            } = assets;
             let had_proxy = storage
                 .network()?
                 .account_proxies
@@ -369,6 +437,8 @@ impl Engine {
             if !storage.delete_account(id)? {
                 return Err(Error::AccountNotFound(id));
             }
+            self.subscriptions.forget_account(id);
+            self.clear_calendar_reminder_cache();
             self.shared.stop_worker(id);
             storage.publish(Event::AccountRemoved { id });
             let events = (|| {
@@ -393,13 +463,13 @@ impl Engine {
             shared
                 .unlocked
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .retain(|key, _| !private.contains(key));
-            for slot in private
-                .into_iter()
-                .map(SecretSlot::PrivateKey)
-                .chain(signing)
-            {
+            for slot in private.into_iter().map(SecretSlot::PrivateKey).chain(
+                signing
+                    .into_iter()
+                    .map(|setup| SecretSlot::DkimKey(setup.identity)),
+            ) {
                 keys::forget_secret(shared, slot);
             }
             // Its own proxy's password goes with it; the proxy row went with the account.
@@ -466,16 +536,17 @@ impl Engine {
 /// after a complete round: a reminder that is due by now must see the
 /// answers that came with it.
 pub(crate) fn restore_parked(ctx: &Ctx<'_>) -> Result<(), Error> {
-    {
-        let mut storage = ctx.lock()?;
-        let restored = storage.restore_parked(ctx.account)?;
-        if restored.is_empty() {
-            return Ok(());
-        }
+    let mut storage = ctx.lock()?;
+    let restored = storage.restore_parked(ctx.account)?;
+    if !restored.is_empty() {
         storage.publish(Event::MessagesUpserted(restored));
         reminders::announce(&storage)?;
+        storage.wake_snooze();
     }
-    ctx.shared.wake_snooze_timer();
+    // A plain invitation can have no tags, snooze or saved record at all.
+    if storage.restore_calendar_sources(ctx.account)? {
+        storage.publish(Event::CalendarEventsChanged);
+    }
     Ok(())
 }
 
@@ -509,33 +580,29 @@ fn without_oauth_secret(settings: &ServerSettings) -> Cow<'_, ServerSettings> {
     }
 }
 
-/// Whether `next` opens another mailbox of the JMAP login than `previous`.
-/// One named and the server's preferred one count as two: which one the
-/// server prefers can change, and only it knows.
-fn opens_other_mailbox(previous: &ServerSettings, next: &ServerSettings) -> bool {
-    matches!(
-        (previous, next),
-        (ServerSettings::Jmap(previous), ServerSettings::Jmap(next))
-            if next.account_id != previous.account_id
-    )
-}
-
-/// Whether `next` leaves the submissions that `previous` accepted where they
-/// can be found: the same JMAP account, or the same Graph mailbox. A protocol
-/// that holds no submission on its server has none to lose.
-fn same_submission_server(previous: &ServerSettings, next: &ServerSettings) -> bool {
-    match (previous, next) {
-        (ServerSettings::Jmap(previous), ServerSettings::Jmap(next)) => {
-            next.session_url == previous.session_url
-                && next.username == previous.username
-                && next.account_id == previous.account_id
-        }
-        (ServerSettings::Graph(previous), ServerSettings::Graph(next)) => {
-            next.mailbox == previous.mailbox
-        }
-        (ServerSettings::Jmap(_) | ServerSettings::Graph(_), _) => false,
-        _ => true,
+/// Folder and message ids are local to a login on one JMAP server. A
+/// different login using the very same account id must also start fresh.
+fn opens_other_mailbox(
+    storage: &dyn crate::Storage,
+    id: AccountId,
+    previous: &ServerSettings,
+    next: &ServerSettings,
+) -> Result<bool, StorageError> {
+    let (ServerSettings::Jmap(previous), ServerSettings::Jmap(next)) = (previous, next) else {
+        return Ok(false);
+    };
+    if driver::jmap::same_mailbox(previous, next) {
+        return Ok(false);
     }
+    // Choosing the default instead of a named id (or vice versa) always
+    // follows the mailbox switch flow. An unconnected account without a
+    // remote cache still uses the normal outgoing-server review on edits.
+    Ok(next.account_id != previous.account_id
+        || storage.opened_mailbox(id)?.is_some()
+        || storage
+            .mailboxes(Some(id))?
+            .iter()
+            .any(|folder| !folder.local))
 }
 
 /// The display name as stored: trimmed, bounded, free of control characters

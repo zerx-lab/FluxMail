@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use fluxmail_proto::{Event, MailboxId, MessageId, MessageSummary};
 
 use super::{Placed, Round};
-use crate::engine::moves::release_sources;
+use crate::engine::moves::{announce_handoffs, release_sources, remove_synced};
 use crate::ops::{self, Copied, Fingerprint, Op, Origin, Sourced};
 use crate::shared::Locked;
 use crate::{
@@ -1412,21 +1412,21 @@ impl Round<'_> {
             }
             self.transfer_refetch.insert(to);
         }
-        let mut removed = lost;
-        if !removed.is_empty() {
-            storage.delete_messages(&removed)?;
+        // These come back when the folder is read again.
+        if !lost.is_empty() {
+            remove_synced(storage, lost)?;
         }
         if !moves.is_empty() {
             let relocated = storage.relocate_messages(&moves)?;
-            removed.extend(relocated.dropped);
-            for upserted in [relocated.moved, relocated.marked] {
-                if !upserted.is_empty() {
-                    storage.publish(Event::MessagesUpserted(upserted));
-                }
+            if !relocated.moved.is_empty() {
+                storage.publish(Event::MessagesUpserted(relocated.moved));
             }
-        }
-        if !removed.is_empty() {
-            storage.publish(Event::MessagesRemoved { ids: removed });
+            announce_handoffs(storage, relocated.marked, relocated.relinked)?;
+            if !relocated.dropped.is_empty() {
+                storage.publish(Event::MessagesRemoved {
+                    ids: relocated.dropped,
+                });
+            }
         }
         Ok(())
     }
@@ -1552,8 +1552,7 @@ impl Round<'_> {
             let ids: Vec<MessageId> = items.iter().map(|origin| origin.id).collect();
             let held = storage.summaries(&ids)?;
             let unread = held.iter().filter(|message| !message.flags.seen).count();
-            storage.delete_messages(&ids)?;
-            storage.publish(Event::MessagesRemoved { ids });
+            remove_synced(storage, ids)?;
             ops::shift_counts(
                 &mut **storage,
                 to,
@@ -1598,11 +1597,10 @@ impl Round<'_> {
                 replace(&mut upserted, restored);
             }
         }
-        for upserted in [upserted, relocated.marked] {
-            if !upserted.is_empty() {
-                storage.publish(Event::MessagesUpserted(upserted));
-            }
+        if !upserted.is_empty() {
+            storage.publish(Event::MessagesUpserted(upserted));
         }
+        announce_handoffs(storage, relocated.marked, relocated.relinked)?;
         if !relocated.dropped.is_empty() {
             storage.publish(Event::MessagesRemoved {
                 ids: relocated.dropped,

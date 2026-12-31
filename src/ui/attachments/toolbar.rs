@@ -3,7 +3,7 @@
 use nsh_base::{MenuEvent, theme};
 use nsh_core::prelude::*;
 
-use super::filters::{filter_button, pick_period};
+use super::filters::{filter_button, pick_period, preset_button};
 use super::{Action, Controls, Cursor, Direction, Filters, Kind, Period, choices, count_label};
 use crate::i18n::tr;
 use crate::ui::button::sized_icon_button;
@@ -23,7 +23,7 @@ const KINDS: [(Kind, &str); 5] = [
 /// The page's commands above the list. `found` is how many files match and
 /// whether more are still being looked for. Of `popups`, the first holds
 /// while the pointer's filter popover is open and the second while a source
-/// or period menu is.
+/// or period menu is. The third opens the saved filters dialog.
 pub(crate) fn toolbar(
     filters: Signal<Filters>,
     found: (Memo<usize>, Memo<bool>),
@@ -31,10 +31,10 @@ pub(crate) fn toolbar(
     search: ElementRef,
     cursor: Cursor,
     controls: Controls,
-    popups: (Signal<bool>, Signal<bool>),
+    popups: (Signal<bool>, Signal<bool>, Signal<bool>),
 ) -> impl IntoElement {
     let (count, loading) = found;
-    let (filtering, choosing) = popups;
+    let (filtering, choosing, presets) = popups;
     let follow = move |event: &MenuEvent| {
         if let MenuEvent::OpenChange(open, _) = event {
             choosing.set(*open);
@@ -119,6 +119,7 @@ pub(crate) fn toolbar(
                             .child(count_text()),
                     )
                     .child(search)
+                    .child(preset_button(presets))
                     .child(
                         ui::header_button(Icon::Refresh, "attachments.refresh", move || {
                             loading.get()

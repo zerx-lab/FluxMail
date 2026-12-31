@@ -48,17 +48,69 @@ pub(crate) fn shown_revision(revision: impl Fn() -> u64 + 'static) -> Memo<u64> 
     })
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Notice {
     pub(crate) id: u64,
     pub(crate) title: &'static str,
     pub(crate) subject: Option<SharedString>,
     pub(crate) message: Message,
     pub(crate) sync_account: Option<AccountId>,
+    pub(crate) task: Option<FollowUpNotice>,
+    pub(crate) calendar: Option<CalendarNotice>,
+    /// Also identifies invitation notices without an actionable token.
+    calendar_account: Option<AccountId>,
     /// A sync the app started by itself failed: answers go before it.
     background_sync: bool,
     /// The outbox entry that failed.
     outbox: Option<OutboxId>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct CalendarNotice {
+    pub(crate) token: String,
+    pub(crate) end: i64,
+}
+
+impl CalendarNotice {
+    fn system_id(&self) -> Option<String> {
+        // Older reminders without a token shared one system identifier.
+        // It could now refer to a different calendar.
+        (!self.token.is_empty()).then(|| format!("calendar:{}", self.token))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FollowUpNotice {
+    pub(crate) message: MessageId,
+    pub(super) at: i64,
+    pub(super) source: FollowUpSource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FollowUpSource {
+    Task,
+    Reply,
+    /// The reply notification was already shown when the task rang.
+    /// Keep its system id but let the independent task outlive a reply.
+    Both,
+}
+
+impl FollowUpNotice {
+    pub(super) fn system_id(self) -> String {
+        let prefix = match self.source {
+            FollowUpSource::Task => "task",
+            FollowUpSource::Reply | FollowUpSource::Both => "reply",
+        };
+        format!("{prefix}:{}:{}", self.message.get(), self.at)
+    }
+
+    pub(super) fn labels(self) -> (&'static str, &'static str) {
+        if self.source == FollowUpSource::Reply {
+            ("organizer.reply.alarm", "organizer.reply.due_now")
+        } else {
+            ("organizer.task.alarm", "organizer.task.due_now")
+        }
+    }
 }
 
 /// One message moved: where from, where to, and the junk marks it had when
@@ -197,6 +249,8 @@ pub(crate) enum NewsAction {
 pub(crate) struct Notifications {
     queue: Signal<VecDeque<Rc<Notice>>>,
     sync_deferrals: Signal<usize>,
+    sync_cards: Signal<Vec<AccountId>>,
+    outbox_deferrals: Signal<Vec<u64>>,
     movement: Signal<Option<Rc<MoveReceipt>>>,
     offer: Signal<Option<(u64, Rc<UndoOffer>)>>,
     done: Signal<Option<(u64, SharedString)>>,
@@ -211,6 +265,8 @@ impl Notifications {
         Self {
             queue: signal(VecDeque::new()),
             sync_deferrals: signal(0),
+            sync_cards: signal(Vec::new()),
+            outbox_deferrals: signal(Vec::new()),
             movement: signal(None),
             offer: signal(None),
             done: signal(None),
@@ -240,8 +296,146 @@ impl Notifications {
             subject,
             message,
             sync_account: None,
+            task: None,
+            calendar: None,
+            calendar_account: None,
             background_sync: false,
             outbox: None,
+        }
+    }
+
+    pub(super) fn task(self, item: FollowUpNotice, subject: Option<&str>) {
+        let (title, body) = item.labels();
+        self.enqueue_answer(Notice {
+            task: Some(item),
+            ..self.notice(
+                title,
+                subject.map(|text| text.chars().take(160).collect::<String>().into()),
+                Message::Label(body),
+            )
+        });
+    }
+
+    pub(super) fn has_follow_up(self, item: FollowUpNotice) -> bool {
+        self.pending_follow_up(item).is_some()
+    }
+
+    pub(super) fn pending_follow_up(self, item: FollowUpNotice) -> Option<FollowUpNotice> {
+        self.queue.with_untracked(|queue| {
+            queue
+                .iter()
+                .filter_map(|notice| notice.task)
+                .find(|pending| pending.message == item.message && pending.at == item.at)
+        })
+    }
+
+    pub(super) fn keep_task(self, message: MessageId, at: i64) {
+        let reply = FollowUpNotice {
+            message,
+            at,
+            source: FollowUpSource::Reply,
+        };
+        if !self.has_follow_up(reply) {
+            return;
+        }
+        self.queue.update(|queue| {
+            if let Some(item) = queue.iter_mut().find(|notice| notice.task == Some(reply)) {
+                let both = FollowUpNotice {
+                    source: FollowUpSource::Both,
+                    ..reply
+                };
+                let (title, body) = both.labels();
+                let notice = Rc::make_mut(item);
+                notice.task = Some(both);
+                notice.title = title;
+                notice.message = Message::Label(body);
+            }
+        });
+    }
+
+    pub(super) fn clear_follow_ups(self, gone: impl Fn(FollowUpNotice) -> bool) {
+        let remove = |notice: &Rc<Notice>| notice.task.is_some_and(&gone);
+        if self.queue.with_untracked(|queue| queue.iter().any(remove)) {
+            let mut withdrawn = Vec::new();
+            self.queue.update(|queue| {
+                queue.retain(|notice| {
+                    if let Some(item) = notice.task.filter(|item| gone(*item)) {
+                        withdrawn.push(item);
+                        return false;
+                    }
+                    true
+                })
+            });
+            for item in withdrawn {
+                close_notification(item.system_id());
+            }
+        }
+    }
+
+    pub(super) fn dismiss_follow_up(self, message: MessageId, at: i64) {
+        self.clear_follow_ups(|item| item.message == message && item.at == at);
+    }
+
+    pub(super) fn calendar(
+        self,
+        account: Option<AccountId>,
+        token: Option<String>,
+        end: i64,
+        subject: SharedString,
+        body: &'static str,
+    ) -> u64 {
+        let notice = Notice {
+            calendar_account: account,
+            calendar: token.map(|token| CalendarNotice { token, end }),
+            ..self.notice(
+                "notifications.calendar",
+                Some(subject),
+                Message::Label(body),
+            )
+        };
+        let id = notice.id;
+        if notice.calendar.is_some() {
+            self.enqueue_answer(notice);
+        } else {
+            self.enqueue(notice);
+        }
+        id
+    }
+
+    pub(super) fn calendar_waiting(self, id: u64) -> bool {
+        self.queue
+            .with_untracked(|q| q.iter().any(|notice| notice.id == id))
+    }
+
+    pub(super) fn clear_calendar_account(self, account: AccountId) {
+        self.clear_calendar_notices(|notice| notice.calendar_account == Some(account));
+    }
+
+    /// Opening a system notification also acknowledges its in-app copy.
+    pub(crate) fn dismiss_calendar(self, token: &str) {
+        self.clear_calendar_notices(|notice| {
+            notice
+                .calendar
+                .as_ref()
+                .is_some_and(|item| item.token == token)
+        });
+    }
+
+    fn clear_calendar_notices(self, gone: impl Fn(&Notice) -> bool) {
+        let mut withdrawn = Vec::new();
+        self.queue.update(|queue| {
+            queue.retain(|notice| {
+                if !gone(notice) {
+                    return true;
+                }
+                if let Some(id) = notice.calendar.as_ref().and_then(CalendarNotice::system_id) {
+                    withdrawn.push(id);
+                }
+                false
+            })
+        });
+        for id in withdrawn {
+            close_notification(id);
         }
     }
 
@@ -354,6 +548,46 @@ impl Notifications {
         });
     }
 
+    /// While the account's recovery controls are on screen, show its
+    /// background error on that card. Leave it in the queue until dismissed
+    /// or resolved. Answers to explicit retries and sign-ins stay on top.
+    pub(crate) fn card_sync(self, account: AccountId) -> Memo<Option<Rc<Notice>>> {
+        self.sync_cards.update(|cards| cards.push(account));
+        cleanup(move || {
+            if let Some(mut cards) = self.sync_cards.try_get()
+                && let Some(at) = cards.iter().position(|id| *id == account)
+            {
+                cards.swap_remove(at);
+                self.sync_cards.try_set(cards);
+            }
+        });
+        computed(move || {
+            self.queue.with(|q| {
+                q.iter()
+                    .find(|n| n.background_sync && n.sync_account == Some(account))
+                    .cloned()
+            })
+        })
+    }
+
+    /// A dialog reviewing the unqueued part of a merge must keep its
+    /// controls clear of delivery failures from the queued part. Leave the
+    /// notices in their queue, including on a switch to another surface.
+    pub(crate) fn defer_outbox(self) {
+        let Some(dialog) = self.dialogs.with_untracked(|stack| stack.last().copied()) else {
+            return;
+        };
+        self.outbox_deferrals.update(|list| list.push(dialog));
+        cleanup(move || {
+            if let Some(mut list) = self.outbox_deferrals.try_get()
+                && let Some(at) = list.iter().position(|id| *id == dialog)
+            {
+                list.remove(at);
+                self.outbox_deferrals.try_set(list);
+            }
+        });
+    }
+
     pub(crate) fn top_dialog(self) -> Option<u64> {
         self.dialogs.with(|dialogs| dialogs.last().copied())
     }
@@ -363,9 +597,23 @@ impl Notifications {
             return None;
         }
         let defer = self.sync_deferrals.get() > 0;
+        // The reader can finish loading behind a form. Keep its error
+        // queued until the reader's retry button is visible again.
+        let defer_reader = defer && dialog.is_some();
+        let defer_outbox =
+            dialog.is_some_and(|id| self.outbox_deferrals.with(|list| list.contains(&id)));
         self.queue.with(|q| {
             q.iter()
-                .find(|n| !defer || n.sync_account.is_none())
+                .find(|n| {
+                    (!defer || n.sync_account.is_none())
+                        && !(n.background_sync
+                            && n.sync_account.is_some_and(|account| {
+                                self.sync_cards.with(|cards| cards.contains(&account))
+                            }))
+                        && (!defer_reader || n.title != "mail.reader.failed")
+                        && (!defer_outbox || n.outbox.is_none())
+                        && (dialog.is_none() || (n.task.is_none() && n.calendar.is_none()))
+                })
                 .cloned()
         })
     }
@@ -502,7 +750,22 @@ impl Notifications {
     }
 
     pub(crate) fn dismiss(self, id: u64) {
-        self.queue.update(|q| q.retain(|notice| notice.id != id));
+        let mut system_id = None;
+        self.queue.update(|q| {
+            q.retain(|notice| {
+                if notice.id == id {
+                    system_id = notice
+                        .task
+                        .map(FollowUpNotice::system_id)
+                        .or_else(|| notice.calendar.as_ref().and_then(CalendarNotice::system_id));
+                    return false;
+                }
+                true
+            })
+        });
+        if let Some(id) = system_id {
+            close_notification(id);
+        }
     }
 
     /// NSH draws native dialogs above their window's overlays. Move the one

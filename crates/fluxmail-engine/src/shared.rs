@@ -1,9 +1,9 @@
 //! The state the engine's callers and its sync workers share: storage,
 //! subscribers, the host's services and the worker registry.
 //!
-//! Locks are taken in one order: the configuration lock, then storage, then
-//! workers, then states, then subscribers. Storage is never held across a
-//! network, secret-store or discovery call.
+//! Locks are taken in one order: the configuration lock, then the rule pass,
+//! then storage, then workers, then states, then subscribers. Storage is never
+//! held across a network, secret-store or discovery call.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use fluxmail_proto::{
@@ -20,6 +21,7 @@ use fluxmail_proto::{
 
 use crate::category::classify;
 use crate::driver::{Job, Reply, Request};
+use crate::engine::calendar::CalendarDeletion;
 use crate::engine::snooze::{self, Tick};
 use crate::idle::IdleStop;
 use crate::{
@@ -31,8 +33,18 @@ mod ahead;
 
 struct StorageState {
     store: Box<dyn Storage>,
+    /// Advances once per writable lock, including sync writes whose event
+    /// is intentionally delayed until the end of the round.
+    write_revision: u64,
+    /// At most one Undo offer. The same lock serializes deletion, expiry,
+    /// import and restoration of this event.
+    calendar_undo: Option<Box<CalendarDeletion>>,
     /// Last observed source revision, initialized on first mutable access.
     attachment_revision: Option<u64>,
+    /// The POP3 accounts whose removal is being confirmed: nothing more is
+    /// downloaded into them and the local rules leave their mail alone. Not
+    /// stored, so a restart holds none.
+    held_downloads: HashSet<AccountId>,
 }
 
 impl StorageState {
@@ -103,6 +115,8 @@ pub(crate) struct Shared {
     /// settings), which spans network and secret-store calls the storage
     /// lock must not.
     configure: Mutex<()>,
+    /// See [`Shared::rules_pass`].
+    rules_passes: Mutex<HashMap<AccountId, Arc<Mutex<()>>>>,
     /// The channel to the thread that ends snoozes when they come due; a
     /// leaf lock, held only to send.
     snooze_timer: Mutex<Option<mpsc::Sender<Tick>>>,
@@ -368,6 +382,12 @@ struct Worker {
     signals: Arc<Signals>,
 }
 
+struct PendingReply {
+    answer: mpsc::Receiver<Result<Reply, Error>>,
+    /// The worker that accepted this job, even after a replacement starts.
+    signals: Arc<Signals>,
+}
+
 impl Worker {
     /// `false` when the thread has ended.
     fn send(&self, control: Control) -> bool {
@@ -414,7 +434,10 @@ impl Shared {
             withheld: Mutex::new(withheld),
             storage: Mutex::new(StorageState {
                 store: services.storage,
+                write_revision: 0,
+                calendar_undo: None,
                 attachment_revision: None,
+                held_downloads: HashSet::new(),
             }),
             subscribers: Mutex::new(Vec::new()),
             list_scope: Mutex::new(None),
@@ -453,6 +476,7 @@ impl Shared {
             closed: AtomicBool::new(false),
             submissions: Default::default(),
             configure: Mutex::new(()),
+            rules_passes: Default::default(),
             snooze_timer: Mutex::new(None),
             retention_ran: AtomicI64::new(i64::MIN),
             calendar_reminders: Mutex::new(HashSet::new()),
@@ -475,15 +499,43 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Hands `request` to the account's worker and waits for its answer, at
-    /// most the configured fetch timeout. The worker finishes the request
-    /// (and keeps what it downloads) even when nobody waits any longer.
+    /// A fetch can outlive its caller's timeout and still populate the cache.
+    /// Older mail advances a cursor instead: offering a retry while that job
+    /// still runs could load a second page. Wait for its actual result or
+    /// worker shutdown. Individual network reads retain their own timeouts.
     pub(crate) fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
-        let answer = self.hand_over(account, request, Abandon::default())?;
-        match answer.recv_timeout(self.options.fetch_timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::FetchTimedOut),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::SyncUnavailable(account)),
+        let history = matches!(request, Request::Older { .. });
+        let expire = request
+            .search_approval()
+            .map(|approval| approval.expired.clone());
+        let pending = self.hand_over(account, request, expire.clone().unwrap_or_default())?;
+        let wait = if history {
+            // Check stop even if the connection has not yet unwound.
+            Duration::from_millis(250)
+        } else {
+            self.options.fetch_timeout
+        };
+        loop {
+            match pending.answer.recv_timeout(wait) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::SyncUnavailable(account));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if !history => {
+                    // A one-off search may still be queued behind a sync or
+                    // login. Do not send its terms after returning local hits.
+                    // A fetch already in flight can still fill the cache.
+                    if let Some(expire) = expire {
+                        expire.abandon();
+                    }
+                    return Err(Error::FetchTimedOut);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if pending.signals.is_stopped() {
+                        return Err(Error::SyncStopped);
+                    }
+                }
+            }
         }
     }
 
@@ -499,6 +551,7 @@ impl Shared {
         abandon: &Abandon,
     ) -> Result<Reply, Error> {
         self.hand_over(account, request, abandon.clone())?
+            .answer
             .recv()
             .unwrap_or(Err(Error::SyncUnavailable(account)))
     }
@@ -511,9 +564,9 @@ impl Shared {
         request: Request,
         abandon: &Abandon,
     ) -> Result<Reply, Error> {
-        let answer = self.hand_over(account, request, abandon.clone())?;
+        let pending = self.hand_over(account, request, abandon.clone())?;
         loop {
-            match answer.recv_timeout(STOP_CHECK) {
+            match pending.answer.recv_timeout(STOP_CHECK) {
                 Ok(result) => return result,
                 Err(_) if abandon.is_abandoned() => return Err(Error::ExportStopped),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -555,18 +608,24 @@ impl Shared {
         account: AccountId,
         request: Request,
         abandon: Abandon,
-    ) -> Result<mpsc::Receiver<Result<Reply, Error>>, Error> {
+    ) -> Result<PendingReply, Error> {
         let (reply, answer) = mpsc::channel();
         let job = Job {
             request,
             reply,
             abandon,
         };
-        if self.send(account, Control::Request(Box::new(job))) {
-            Ok(answer)
-        } else {
-            Err(Error::SyncUnavailable(account))
+        let workers = self.workers();
+        let worker = workers
+            .get(&account)
+            .ok_or(Error::SyncUnavailable(account))?;
+        if !worker.send(Control::Request(Box::new(job))) {
+            return Err(Error::SyncUnavailable(account));
         }
+        Ok(PendingReply {
+            answer,
+            signals: Arc::clone(&worker.signals),
+        })
     }
 
     /// Takes the storage. Whoever applies a change publishes its events
@@ -585,6 +644,9 @@ impl Shared {
         let (sender, receiver) = async_channel::unbounded();
         let first = {
             let mut subscribers = self.subscribers();
+            // The last receiver may have gone away since the last publish.
+            // Its replacement must wake reminders waiting for a listener.
+            subscribers.retain(|sender| !sender.is_closed());
             subscribers.push(sender);
             subscribers.len() == 1
         };
@@ -596,7 +658,12 @@ impl Shared {
     }
 
     pub(crate) fn subscriber_count(&self) -> usize {
-        self.subscribers().len()
+        // A timer can run after the window dropped its receiver and before
+        // any further publish would have removed the sender.
+        self.subscribers()
+            .iter()
+            .filter(|sender| !sender.is_closed())
+            .count()
     }
 
     // A sender list stays valid whatever panicked while it was held, so a
@@ -614,6 +681,17 @@ impl Shared {
 
     fn workers(&self) -> MutexGuard<'_, HashMap<AccountId, Worker>> {
         self.workers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The account's lock to hold while the local rules deal with one of its
+    /// messages, so that whoever holds its mail still can wait for what that
+    /// message changes. Take it before the storage.
+    pub(crate) fn rules_pass(&self, account: AccountId) -> Arc<Mutex<()>> {
+        let mut passes = self
+            .rules_passes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(passes.entry(account).or_default())
     }
 
     /// Serializes account configurations: hold the guard for the whole
@@ -670,6 +748,16 @@ impl Shared {
             state,
             retry_at,
         }));
+    }
+
+    /// A user can explicitly retry an unreachable server, but a queued
+    /// search must not override a new sign-in requirement or rate limit.
+    pub(crate) fn permits_checked_search(&self, account: AccountId) -> bool {
+        match self.states().get(&account) {
+            Some((SyncState::NotConfigured, _)) => false,
+            Some((SyncState::Failed(failure), _)) => failure.kind == FailureKind::Unavailable,
+            _ => true,
+        }
     }
 
     /// Whether the last sync found that the mailbox the account opens is
@@ -913,6 +1001,29 @@ pub(crate) struct Locked<'a> {
 }
 
 impl Locked<'_> {
+    pub(crate) fn write_revision(&self) -> u64 {
+        self.storage.write_revision
+    }
+
+    pub(crate) fn calendar_undo(&mut self) -> &mut Option<Box<CalendarDeletion>> {
+        &mut self.storage.calendar_undo
+    }
+
+    /// Holds or releases the account's downloads; `false` when they were so
+    /// already.
+    pub(crate) fn hold_downloads(&mut self, account: AccountId, hold: bool) -> bool {
+        if hold {
+            self.storage.held_downloads.insert(account)
+        } else {
+            self.storage.held_downloads.remove(&account)
+        }
+    }
+
+    /// Read it under the lock that stores a download.
+    pub(crate) fn downloads_held(&self, account: AccountId) -> bool {
+        self.storage.held_downloads.contains(&account)
+    }
+
     /// Announce the committed write even if pruning fails or the caller
     /// abandons its reply. The same lock covers eviction across all accounts.
     pub(crate) fn cache_part(
@@ -1128,6 +1239,7 @@ impl DerefMut for Locked<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if !self.mutated {
             self.mutated = true;
+            self.storage.write_revision = self.storage.write_revision.wrapping_add(1);
             if self.storage.attachment_revision.is_none() {
                 self.storage.attachment_revision = self.storage.revision();
             }
@@ -1138,6 +1250,11 @@ impl DerefMut for Locked<'_> {
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
+        // A reminder can come back with whatever was just stored; the timer
+        // may have nothing else to wake it.
+        if self.mutated && self.storage.store.take_restored_alarm() {
+            self.shared.wake_snooze_timer();
+        }
         // Compare while still holding the storage lock. Index fills change
         // only the results revision, so they cannot trigger another scan.
         if self.mutated

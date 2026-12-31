@@ -137,6 +137,11 @@ pub struct ContactFields {
     pub phones: Vec<ContactPhone>,
     #[serde(default)]
     pub organization: String,
+    /// The first organizational unit of `ORG`. Missing on older cards and
+    /// clients, which must not clear a department they never received.
+    /// An explicit empty value removes it on the next update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
     #[serde(default)]
     pub notes: String,
     /// The given name (the second part of `N`); empty when the card has
@@ -182,6 +187,46 @@ pub struct ContactGroup {
     /// The CardDAV address book the group is synced with; `None` for a
     /// group of this device.
     pub source: Option<ContactSource>,
+    /// The physical book of a synced group. Missing for older servers and
+    /// uploads whose destination is not yet known.
+    #[serde(default)]
+    pub book: Option<String>,
+}
+
+/// One saved team compared with one local group. Only contacts in the
+/// chosen physical book can be selected, once each regardless of how many
+/// addresses they have. The comparison itself never changes membership.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactGroupReview {
+    pub name: String,
+    /// Matching people who have not joined this group.
+    pub additions: Vec<ContactSummary>,
+    /// Same-book members outside the filter. These are retained unless
+    /// the user specifically asks to take them out of this group.
+    pub outside: Vec<ContactSummary>,
+    /// Matching people already in the group.
+    pub included: Vec<ContactSummary>,
+    /// Resolved members of other books and pending uploads. Always kept.
+    pub other_books: u32,
+    /// Existing member keys without a unique contact. Always kept.
+    pub unresolved: u32,
+    /// Matching contacts whose UID cannot identify them in a local group.
+    pub ambiguous: u32,
+    /// Binds the group, original member keys, filter and reviewed people.
+    pub version: Bytes,
+}
+
+impl std::fmt::Debug for ContactGroupReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContactGroupReview").finish_non_exhaustive()
+    }
+}
+
+impl ContactGroupReview {
+    /// An empty or disappeared department cannot authorize any removals.
+    pub fn has_team(&self) -> bool {
+        !self.additions.is_empty() || !self.included.is_empty()
+    }
 }
 
 /// Where a synced contact lives.
@@ -214,6 +259,20 @@ pub struct Contact {
     pub source: Option<ContactSource>,
 }
 
+/// Saved contacts sharing one organization and department in one physical
+/// address book. Empty labels mean the corresponding field is blank.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactTeam {
+    /// Opaque collection identity. Distinct books can share a display name.
+    pub book: String,
+    pub source: Option<ContactSource>,
+    pub organization: String,
+    pub department: String,
+    pub count: u32,
+    /// A contact name to help distinguish books with the same label.
+    pub example: String,
+}
+
 /// Which part of the address book to browse.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
@@ -228,9 +287,26 @@ pub enum ContactScope {
     /// Saved contacts kept only on this device.
     Local,
     Account(AccountId),
+    /// Restrict to a physical book from `ContactTeams`. Match exact labels
+    /// (including blanks) when supplied, and words within the job title.
+    Team {
+        book: String,
+        organization: Option<String>,
+        department: Option<String>,
+        title: String,
+    },
     Group(ContactId),
     /// Contacts the person exchanges mail with.
     Frequent,
+    /// Saved contacts sharing an entire email address with another saved
+    /// card in the same address book. Includes secondary addresses.
+    Duplicates,
+    /// The cards sharing this address in the current book of `contact`.
+    /// Empty if that card no longer has it or there is no duplicate.
+    SharedAddress {
+        contact: ContactId,
+        address: String,
+    },
     /// Contacts with these ids, in the requested sort order.
     Ids(Vec<ContactId>),
 }
@@ -268,11 +344,35 @@ pub struct ContactSummary {
     pub uid: String,
     pub name: String,
     pub organization: String,
+    #[serde(default)]
+    pub department: String,
+    #[serde(default)]
+    pub title: String,
+    /// Matches `ContactTeam::book`. None until a remote book is established.
+    #[serde(default)]
+    pub book: Option<String>,
     pub emails: Vec<ContactEmail>,
     pub collected: bool,
     pub uses: u32,
     pub last_used: Option<i64>,
     pub source: Option<ContactSource>,
+}
+
+impl ContactSummary {
+    /// Compare the card and its destination as reviewed in a contact list.
+    /// Exchanged mail can change usage counters without changing the person.
+    pub fn same_recipient(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.uid == other.uid
+            && self.source == other.source
+            && self.book == other.book
+            && self.collected == other.collected
+            && self.name == other.name
+            && self.organization == other.organization
+            && self.department == other.department
+            && self.title == other.title
+            && self.emails == other.emails
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +385,76 @@ pub struct ContactPage {
     /// [`ContactSort::Name`] has them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub initials: Vec<char>,
+    /// For duplicate views only, the shared addresses of each item in
+    /// order. Matched before text filtering and pagination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_addresses: Vec<Vec<String>>,
+}
+
+/// One physical team or local group, as seen from the selected sender.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMergeSource {
+    pub account: AccountId,
+    pub identity: crate::IdentityId,
+    pub sender: String,
+    pub scope: ContactScope,
+}
+
+/// An in-memory mailing list. Only this sender's book and local contacts
+/// are eligible. The version also covers the original group's member keys.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMergeReview {
+    pub group_name: Option<String>,
+    pub people: Vec<ContactSummary>,
+    /// Group members of another account or a book not yet established.
+    pub excluded: u32,
+    /// Member keys that no longer resolve to exactly one saved contact.
+    pub unresolved: u32,
+    pub version: Bytes,
+}
+
+impl ContactMergeReview {
+    pub const MAX_ROWS: usize = 1_000;
+}
+
+/// Only these fields may be used in a template filled from the directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactMergeField {
+    Name,
+    Email,
+    Organization,
+    Department,
+    Title,
+}
+
+impl ContactMergeField {
+    /// For a contact with multiple addresses, only the one chosen to
+    /// receive this message may appear in the message.
+    pub fn value<'a>(self, person: &'a ContactSummary, address: &'a str) -> &'a str {
+        match self {
+            Self::Name => &person.name,
+            Self::Email => address,
+            Self::Organization => &person.organization,
+            Self::Department => &person.department,
+            Self::Title => &person.title,
+        }
+        .trim()
+    }
+}
+
+/// The review behind a single attempt. IDs are in request order, including
+/// on a retry of just the rows which did not enter the outbox.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactMergeSelection {
+    pub scope: ContactScope,
+    pub expected: Bytes,
+    pub ids: Vec<ContactId>,
+    pub columns: std::collections::BTreeMap<String, ContactMergeField>,
+    /// The reviewed template text. Attachments travel in MergeRequest.
+    pub subject: String,
+    pub text: Option<String>,
+    pub html: Option<String>,
 }
 
 /// What an import of vCard text did, contacts and groups together. A card
@@ -293,6 +463,69 @@ pub struct ContactPage {
 pub struct ContactImport {
     pub added: u32,
     pub updated: u32,
+}
+
+/// A local vCard import before anything has been written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactImportReview {
+    /// Changes if matching local entries are replaced.
+    pub changes: ContactImport,
+    /// Up to three local entries that would be replaced, in file order.
+    pub examples: Vec<String>,
+    /// Opaque version of the file and its matching local entries.
+    pub version: Bytes,
+}
+
+/// A mapped spreadsheet row. Only these five columns leave the importer.
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactRosterRow {
+    pub name: String,
+    pub address: String,
+    pub organization: String,
+    pub department: String,
+    pub title: String,
+}
+
+impl std::fmt::Debug for ContactRosterRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContactRosterRow").finish_non_exhaustive()
+    }
+}
+
+impl ContactRosterRow {
+    /// The same bounds as one mail merge.
+    pub const MAX_ROWS: usize = 1_000;
+    pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+}
+
+/// What one row can do in the local address book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactRosterAction {
+    Add,
+    /// A saved local contact can receive missing work details.
+    Fill,
+    /// A single matching entry from mail history can become a saved contact.
+    SaveHistory,
+    Unchanged,
+    Invalid,
+    /// Repeated address or two rows targeting different aliases of one card.
+    Repeated,
+    /// More than one existing card holds the address.
+    Ambiguous,
+    /// The existing card belongs to a service or is waiting for upload.
+    Remote,
+    /// Existing nonempty information conflicts with the roster.
+    Mismatch,
+    Forgotten,
+}
+
+/// A local roster review. Outcomes are in input order. The opaque version
+/// covers the mapped rows and the local matches they could change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactRosterReview {
+    pub outcomes: Vec<ContactRosterAction>,
+    pub version: Bytes,
 }
 
 /// The CardDAV server of an account (RFC 6352). Its address books sync with

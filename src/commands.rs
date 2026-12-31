@@ -162,6 +162,33 @@ impl TriageAction {
     }
 }
 
+/// The four destinations in the organizer of the current mail list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OrganizerSection {
+    Tasks,
+    Subscriptions,
+    Storage,
+    Expenses,
+}
+
+impl OrganizerSection {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Tasks,
+        Self::Subscriptions,
+        Self::Storage,
+        Self::Expenses,
+    ];
+
+    fn command_title(self) -> &'static str {
+        match self {
+            Self::Tasks => "organizer.command.tasks",
+            Self::Subscriptions => "organizer.command.subscriptions",
+            Self::Storage => "organizer.command.storage",
+            Self::Expenses => "organizer.command.expenses",
+        }
+    }
+}
+
 /// A command of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Command {
@@ -173,6 +200,8 @@ pub(crate) enum Command {
     Triage(TriageAction),
     /// Puts the focus in the mail list's search field.
     SearchMail,
+    AdvancedSearch,
+    Organize(OrganizerSection),
     /// Asks the servers of the mail shown for new messages.
     SyncMail,
     /// Shows a mailbox in the mail.
@@ -285,6 +314,8 @@ pub(crate) struct ListTarget {
     /// Whether the list shows now (tracked).
     pub(crate) in_front: Rc<dyn Fn() -> bool>,
     pub(crate) search: Rc<dyn Fn()>,
+    pub(crate) advanced_search: Rc<dyn Fn()>,
+    pub(crate) organize: Rc<dyn Fn(OrganizerSection)>,
     /// Whether a sync can start now (tracked).
     pub(crate) can_sync: Rc<dyn Fn() -> bool>,
     pub(crate) sync: Rc<dyn Fn()>,
@@ -461,7 +492,13 @@ impl Command {
     }
 
     fn mail() -> Vec<Command> {
-        let mut mail = vec![Command::Compose, Command::SearchMail, Command::SyncMail];
+        let mut mail = vec![
+            Command::Compose,
+            Command::SearchMail,
+            Command::AdvancedSearch,
+            Command::SyncMail,
+        ];
+        mail.extend(OrganizerSection::ALL.map(Command::Organize));
         mail.extend(MessageAction::ALL.map(Command::Message));
         mail.extend(TriageAction::ALL.map(Command::Triage));
         mail
@@ -530,6 +567,8 @@ impl Command {
             Command::Message(action) => Some(action.label()),
             Command::Triage(action) => Some(action.label()),
             Command::SearchMail => Some("mail.search_label"),
+            Command::AdvancedSearch => Some("mail.advanced.title"),
+            Command::Organize(section) => Some(section.command_title()),
             Command::SyncMail => Some("mail.refresh"),
             Command::GoTo(mailbox) => Some(mailbox.label()),
             Command::Calendar => Some("calendar.title"),
@@ -566,8 +605,11 @@ impl Command {
                     .unwrap_or_else(|| action.label()),
             ),
             Command::SearchMail => UiLabel::Key("mail.search_label"),
+            Command::AdvancedSearch => UiLabel::Key("mail.advanced.title"),
+            Command::Organize(section) => UiLabel::Key(section.command_title()),
             Command::SyncMail => UiLabel::Key("mail.refresh"),
             Command::GoTo(mailbox) => UiLabel::Key(mailbox.label()),
+            Command::Calendar if !is_desktop() => UiLabel::Key("calendar.open_local"),
             Command::Calendar => UiLabel::Key("calendar.title"),
             Command::NewEvent => UiLabel::Key("calendar.new_event"),
             Command::Contacts => UiLabel::Key("contacts.title"),
@@ -608,6 +650,8 @@ impl Command {
             | Command::Message(_)
             | Command::Triage(_)
             | Command::SearchMail
+            | Command::AdvancedSearch
+            | Command::Organize(_)
             | Command::SyncMail => Group::Mail,
             Command::GoTo(_)
             | Command::Calendar
@@ -669,21 +713,22 @@ impl Command {
     pub(crate) fn acts_on_page(self) -> bool {
         matches!(
             self,
-            Command::Message(_) | Command::Triage(_) | Command::SearchMail | Command::SyncMail
+            Command::Message(_)
+                | Command::Triage(_)
+                | Command::SearchMail
+                | Command::AdvancedSearch
+                | Command::Organize(_)
+                | Command::SyncMail
         )
     }
 
     /// Whether the command exists on this target at all, whatever is shown:
-    /// the calendar, and closing a pane, a tab or the window, belong to the
-    /// desktops.
+    /// closing a pane, a tab or the window belongs to the desktops.
     pub(crate) fn available_on_target(self) -> bool {
         match self {
-            Command::Calendar
-            | Command::NewEvent
-            | Command::Update
-            | Command::ClosePane
-            | Command::CloseTab
-            | Command::CloseWindow => is_desktop(),
+            Command::Update | Command::ClosePane | Command::CloseTab | Command::CloseWindow => {
+                is_desktop()
+            }
             _ => true,
         }
     }
@@ -703,7 +748,6 @@ impl Command {
             }
         }
         match self {
-            Command::Calendar | Command::NewEvent => is_desktop(),
             // Phones and tablets have neither tabs nor a window of the app's.
             Command::ClosePane => is_desktop() && cx.panes.closable(),
             Command::CloseTab => is_desktop() && cx.nav.active().closable_with(cx.extensions),
@@ -720,7 +764,9 @@ impl Command {
             }
             Command::Message(action) => cx.mail.label(action).is_some(),
             Command::Triage(action) => cx.mail.triage_label(action).is_some(),
-            Command::SearchMail => cx.mail.list().is_some(),
+            Command::SearchMail | Command::AdvancedSearch | Command::Organize(_) => {
+                cx.mail.list().is_some()
+            }
             Command::SyncMail => cx.mail.list().is_some_and(|list| (list.can_sync)()),
             Command::Settings(section) => section.is_available(),
             Command::Extension(id) => cx
@@ -792,6 +838,16 @@ impl Command {
             Command::SearchMail => {
                 if let Some(list) = mail.list() {
                     (list.search)();
+                }
+            }
+            Command::AdvancedSearch => {
+                if let Some(list) = mail.list() {
+                    (list.advanced_search)();
+                }
+            }
+            Command::Organize(section) => {
+                if let Some(list) = mail.list() {
+                    (list.organize)(section);
                 }
             }
             Command::SyncMail => {
@@ -877,6 +933,8 @@ mod tests {
                 | Command::Message(_)
                 | Command::Triage(_)
                 | Command::SearchMail
+                | Command::AdvancedSearch
+                | Command::Organize(_)
                 | Command::SyncMail => Group::Mail,
                 Command::GoTo(_)
                 | Command::Calendar

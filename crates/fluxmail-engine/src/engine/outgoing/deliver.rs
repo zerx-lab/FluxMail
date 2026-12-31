@@ -7,7 +7,7 @@ use fluxmail_proto::{
     MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
 };
 
-use super::invitation::remember_sent_invitation;
+use super::invitation::{dispatch, organizer, remember_sent_invitation};
 use super::relay::{Failed, Relay, Route};
 use super::{
     MDN_SENT, announce_outbox, answer_lost, cannot_hide_recipients, configured, delivers_copies,
@@ -128,6 +128,9 @@ fn follows_queued_change(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool, Err
 /// Whether there is something to do for `entry` at `now`: no hold runs, and
 /// it did not fail for good.
 fn is_due(entry: &OutboxEntry, now: i64) -> bool {
+    if entry.item.state == OutboxState::Returned {
+        return false;
+    }
     match &entry.phase {
         // Polling does not clear a failed cancellation or exclude a new cancel request.
         OutboxPhase::ServerPending { until, cancel, .. } => return *cancel || *until <= now,
@@ -148,6 +151,50 @@ fn is_due(entry: &OutboxEntry, now: i64) -> bool {
     !limited && !failed
 }
 
+/// Only a fresh submission needs a current sender. Never lose track of a
+/// server hold, a partial delivery or a filing by treating it as unsent.
+pub(super) fn verify_submission(storage: &Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+    dispatch::verify(storage, entry)?;
+    if entry.item.kind != OutboxKind::Send
+        || super::made_by_engine(entry)
+        || entry.item.accepted
+        || entry.delivered
+        || !matches!(
+            entry.phase,
+            OutboxPhase::Ready
+                | OutboxPhase::UndoWindow { .. }
+                | OutboxPhase::LocalHold { .. }
+                | OutboxPhase::Staged {
+                    submitting: false,
+                    ..
+                }
+        )
+    {
+        return Ok(());
+    }
+    // Compare the actual envelope, including any selected server identity.
+    // Changing the default must neither redirect nor invalidate queued mail.
+    let account = entry.item.account;
+    let identities = storage.identities(Some(account))?;
+    let matches_sender =
+        |address: &EmailAddress| compose::wire_address(address.as_str()) == entry.envelope.from;
+    let remote = entry.envelope.identity.as_deref();
+    let valid = if identities.is_empty() && remote.is_none() {
+        // The account address is the implicit identity until the first
+        // identity has been created.
+        matches_sender(&configured(&**storage, account)?.address)
+    } else {
+        identities.iter().any(|identity| {
+            matches_sender(&identity.address)
+                && remote.is_none_or(|id| identity.remote_id.as_deref() == Some(id))
+        })
+    };
+    if !valid {
+        return Err(super::sender_changed());
+    }
+    Ok(())
+}
+
 /// Claims work under one lock, against cancellation or explicit retry.
 fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     let mut storage = ctx.lock()?;
@@ -159,11 +206,24 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     // auxiliary history write. An irrevocable server hold counts only once
     // its release time has passed, even if filing the copy then fails.
     let released = matches!(entry.phase, OutboxPhase::ServerHeld { until } if until <= now);
+    dispatch::confirmed(&mut storage, &entry)?;
     if entry.item.accepted || (entry.item.kind == OutboxKind::Send && (entry.delivered || released))
     {
         finish_attachment_send(&mut storage, id);
     }
     if !is_due(&entry, now) {
+        return Ok(None);
+    }
+    // Never let a stale sender or invitation block other mail. An uncertain
+    // delivery keeps its original checkpoint and must be reconciled first.
+    if !answer_lost(&entry)
+        && let Err(error) = verify_submission(&storage, &entry)
+    {
+        if !matches!(error, Error::CalendarChanged | Error::OutgoingInvalid(_)) {
+            return Err(error);
+        }
+        storage.set_outbox_state(id, &OutboxState::Failed(Failure::from(error)))?;
+        announce_outbox(&storage)?;
         return Ok(None);
     }
     let account = configured(&*storage, entry.item.account)?;
@@ -227,6 +287,7 @@ fn delivery_action(phase: &OutboxPhase, sending: bool, smtp: bool) -> DeliveryAc
             submission,
             until,
             cancel,
+            ..
         } => DeliveryAction::Reconcile(submission, *until, *cancel),
         OutboxPhase::ServerHeld { .. } => {
             if smtp {
@@ -297,7 +358,10 @@ fn deliver(
         .any(|copy| matches!(copy.state, CopyState::Waiting | CopyState::Held { .. }));
     // The recipients still to go may have been given up: no submission has
     // recorded what the others were sent.
-    if entry.reached && entry.phase.accepted() {
+    // Also replay a local meeting if the process stopped between acceptance
+    // and recording the organizer, or a server hold has just expired.
+    if (entry.reached && entry.phase.accepted()) || organizer::ready(entry, ctx.shared.clock.now())
+    {
         remember_sent_invitation(ctx, entry)?;
     }
     // The account may have moved to another server since the send.
@@ -527,6 +591,11 @@ fn send_copy(
     envelope.stored_parts.clear();
     let record = |state: CopyState| -> Result<(), Error> {
         let mut storage = ctx.lock()?;
+        if state == CopyState::Submitting && only_copies(entry) && !entry.item.accepted {
+            // A preceding blind copy may already have gone out.
+            let current = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+            verify_submission(&storage, &current)?;
+        }
         let current = storage.set_outbox_copy(id, recipient, &state)?;
         // A Bcc-only send has no main submission. Record its first actual
         // delivery before the separate phase checkpoint.
@@ -719,6 +788,7 @@ fn start_hold(
         } else {
             hold_submitting(until)
         };
+        verify_submission(&storage, entry)?;
         checkpoint(&mut storage, id, &phase)?;
         (raw, seconds)
     };
@@ -754,6 +824,7 @@ fn start_hold(
                 submission,
                 until,
                 cancel: false,
+                return_to_editor: false,
             }),
         )?;
         announce_outbox(&storage)?;
@@ -847,7 +918,7 @@ fn hand_to_smtp(
         return Ok(Handoff::Canceled);
     };
     within_limit(&raw, features.max_size)?;
-    set_phase(ctx, id, &OutboxPhase::Submitting)?;
+    submitting_entry(ctx, entry, &OutboxPhase::Submitting)?;
     let sent = match relay.send(route, id, envelope, &raw) {
         Ok(()) => Ok(()),
         // The refusal showed that the server takes fewer recipients at once
@@ -909,7 +980,7 @@ fn hand_to_store(
     } else {
         None
     };
-    set_phase(ctx, id, &hold_submitting(until))?;
+    submitting_entry(ctx, entry, &hold_submitting(until))?;
     let sent = session.submit(&raw, envelope, filed_in.as_deref());
     session.close();
     Ok(match handed(ctx, id, until, sent)? {
@@ -1205,6 +1276,7 @@ fn reconcile_submission(
                         submission: submission.to_owned(),
                         until,
                         cancel: false,
+                        return_to_editor: false,
                     }),
                 )?;
                 announce_outbox(&storage)?;
@@ -1255,7 +1327,29 @@ fn settle_submission(
             Ok(true)
         }
         SubmissionStatus::Canceled => {
-            finish_cancel(&mut ctx.lock()?, entry)?;
+            let mut storage = ctx.lock()?;
+            // The request can arrive while submission_status is in flight.
+            // Use the latest intent and change both checkpoints together.
+            let Some(current) = storage.outbox_entry(entry.item.id)? else {
+                return Ok(false);
+            };
+            if matches!(
+                current.phase,
+                OutboxPhase::ServerPending {
+                    cancel: true,
+                    return_to_editor: true,
+                    ..
+                }
+            ) {
+                storage.set_outbox_progress(
+                    entry.item.id,
+                    Some(&OutboxState::Returned),
+                    Some(&OutboxPhase::Ready),
+                )?;
+                announce_outbox(&storage)?;
+            } else {
+                finish_cancel(&mut storage, &current)?;
+            }
             Ok(true)
         }
     }
@@ -1299,7 +1393,7 @@ fn submit(
                 Burl::Plain(copy) => staged = copy,
             }
         }
-        set_phase(ctx, id, &submitting(staged.as_ref()))?;
+        submitting_entry(ctx, entry, &submitting(staged.as_ref()))?;
         if let Err(failed) = relay.send(&route, id, &entry.envelope, raw) {
             // Only a lost connection leaves it open whether the message
             // arrived: any other failure is the server's answer that it did
@@ -1334,7 +1428,7 @@ fn submit(
     } else {
         None
     };
-    set_phase(ctx, id, &OutboxPhase::Submitting)?;
+    submitting_entry(ctx, entry, &OutboxPhase::Submitting)?;
     let submitted = match replacement_id(ctx, entry)? {
         Some(replaces) => {
             session.submit_replacing(raw, &entry.envelope, sent.as_deref(), &replaces)
@@ -1412,9 +1506,9 @@ fn submit_by_url(
         Prepared::Plain(copy) => return Ok(Burl::Plain(copy)),
         Prepared::Ready { copy, url } => (copy, url),
     };
-    set_phase(
+    submitting_entry(
         ctx,
-        id,
+        entry,
         &OutboxPhase::Staged {
             copy: copy.clone(),
             submitting: true,
@@ -2297,38 +2391,32 @@ fn store_session(
     account: &Account,
     settings: &ServerSettings,
 ) -> Result<Box<dyn StoreSession>, Error> {
-    let (connector, endpoint, username, account_id, purpose) = match settings {
-        ServerSettings::Jmap(jmap) => (
-            &ctx.shared.jmap,
-            jmap.session_url.as_str(),
-            jmap.username.as_str(),
-            jmap.account_id.as_deref(),
-            TokenPurpose::Mail,
-        ),
-        ServerSettings::Graph(graph) => (
-            &ctx.shared.graph,
-            "",
-            graph.mailbox.as_ref().map_or("", EmailAddress::as_str),
-            None,
-            TokenPurpose::Graph,
-        ),
+    let session = match settings {
+        ServerSettings::Jmap(jmap) => driver::jmap::open(ctx, jmap)?,
+        ServerSettings::Graph(graph) => {
+            let (session, _) = credentials::sign_in_for(
+                ctx.shared,
+                account.id,
+                &settings.auth(),
+                TokenPurpose::Graph,
+                |credential| {
+                    ctx.shared.graph.connect_account(
+                        "",
+                        &Login {
+                            username: graph.mailbox.as_ref().map_or("", EmailAddress::as_str),
+                            credential,
+                        },
+                        None,
+                    )
+                },
+            )?;
+            session
+        }
         ServerSettings::Gmail(gmail) => {
             return driver::gmail::open(ctx.shared, account.id, account.address.as_str(), gmail);
         }
         _ => return Err(protocol("the account no longer uses an object store")),
     };
-    let auth = settings.auth();
-    let (session, _) =
-        credentials::sign_in_for(ctx.shared, account.id, &auth, purpose, |credential| {
-            connector.connect_account(
-                endpoint,
-                &Login {
-                    username,
-                    credential,
-                },
-                account_id,
-            )
-        })?;
     ctx.shared
         .submissions
         .store(account.id, session.features(), ctx.shared.clock.now());
@@ -2337,6 +2425,12 @@ fn store_session(
 
 fn set_phase(ctx: &Ctx<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Error> {
     checkpoint(&mut ctx.lock()?, id, phase)
+}
+
+fn submitting_entry(ctx: &Ctx<'_>, entry: &OutboxEntry, phase: &OutboxPhase) -> Result<(), Error> {
+    let mut storage = ctx.lock()?;
+    verify_submission(&storage, entry)?;
+    checkpoint(&mut storage, entry.item.id, phase)
 }
 
 fn checkpoint(storage: &mut Locked<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Error> {
@@ -2368,6 +2462,7 @@ fn mark_submitted(
     let current = storage
         .set_outbox_progress(entry.item.id, state, Some(phase))?
         .ok_or(Error::OutboxNotFound(entry.item.id))?;
+    dispatch::confirmed(&mut storage, &current)?;
     if current.item.accepted && !only_copies(entry) {
         finish_attachment_send(&mut storage, entry.item.id);
     }
@@ -2379,7 +2474,7 @@ fn mark_submitted(
             .send(ctx.account, crate::shared::Control::PushFlags);
     }
     drop(storage);
-    remember_sent_invitation(ctx, entry)
+    remember_sent_invitation(ctx, &current)
 }
 
 /// The wait after a rate limit that does not say how long it lasts, and after
@@ -2468,6 +2563,11 @@ fn mark_failed(ctx: &Ctx<'_>, entry: &OutboxEntry, error: Error) -> Result<(), E
     let Some(current) = storage.outbox_entry(id)? else {
         return Ok(()); // Concurrent cancellation or account removal.
     };
+    // A failure publishing the new outbox must never requeue mail that
+    // was already given back by its server.
+    if current.item.state == OutboxState::Returned {
+        return Ok(());
+    }
     let now = ctx.shared.clock.now();
     // A copy that ran into the limit was just held, with its own count.
     let copy_limited = current.copies.iter().find_map(|copy| match copy.state {

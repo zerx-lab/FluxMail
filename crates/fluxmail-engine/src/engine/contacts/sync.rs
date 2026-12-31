@@ -819,7 +819,7 @@ impl<'a> Pass<'a> {
             let local = recovery_copy(stored, now)?;
             storage.update_contact(&local)?;
             // Only this device's groups can list a contact of this device.
-            rename_member(&mut *storage, &None, &uid, &local.contact.uid, now)?;
+            rename_member(&mut *storage, None, &uid, &local.contact.uid, now)?;
             self.outcome.changed = true;
             self.outcome.conflicted = true;
         }
@@ -916,7 +916,7 @@ impl<'a> Pass<'a> {
         match current.state {
             ContactState::Deleted => {
                 if current.members.is_none() {
-                    leave_groups(storage, &current.contact, self.shared.clock.now())?;
+                    leave_groups(storage, &current, self.shared.clock.now())?;
                 }
                 storage.delete_contact(current.contact.id)?;
             }
@@ -1186,7 +1186,7 @@ impl<'a> Pass<'a> {
         if let Some(old) = &existing {
             rename_member(
                 storage,
-                &None,
+                None,
                 &old.contact.uid,
                 &stored.contact.uid,
                 self.shared.clock.now(),

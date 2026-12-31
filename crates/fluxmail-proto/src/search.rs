@@ -21,14 +21,19 @@ pub enum SearchScope {
 
 /// What a search matches. Every given criterion must hold; text criteria
 /// match case-insensitively anywhere in their field.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SearchCriteria {
     /// Anywhere: correspondents, subject or body.
+    #[debug(skip)]
     pub text: Option<String>,
+    #[debug(skip)]
     pub from: Option<String>,
     /// Any recipient: `To`, `Cc` or `Bcc`.
+    #[debug(skip)]
     pub to: Option<String>,
+    #[debug(skip)]
     pub subject: Option<String>,
+    #[debug(skip)]
     pub body: Option<String>,
     /// Dated on or after, seconds since the Unix epoch.
     pub since: Option<i64>,
@@ -38,6 +43,12 @@ pub struct SearchCriteria {
     pub flagged: Option<bool>,
     /// Matches a known attachment flag. An unknown flag matches neither value.
     pub has_attachments: Option<bool>,
+    /// Whether the complete RFC 5322 original of this copy is stored
+    /// locally. Neither a preview nor an indexed attachment is sufficient.
+    /// Both values are evaluated on-device, even for a remote search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_original: Option<bool>,
+    #[debug(skip)]
     pub keyword: Option<String>,
     /// Saved to its mailbox on or after, seconds since the Unix epoch: the
     /// time the server filed the message (IMAP `SAVEDATE`, RFC 8514), which
@@ -69,11 +80,13 @@ pub struct SearchCriteria {
     /// Judged on the stored messages whose body was read here (the names
     /// are indexed with the body text), so a search with it asks no server.
     #[serde(default)]
+    #[debug(skip)]
     pub attachment_name: Option<String>,
     /// Some attachment of the message has a media type (`type/subtype`)
     /// that contains this: `application/pdf`, or `image/` for every image.
     /// Judged like [`attachment_name`](Self::attachment_name).
     #[serde(default)]
+    #[debug(skip)]
     pub attachment_type: Option<String>,
     /// Carries the tag, as [`MailView::Tag`](crate::MailView::Tag) counts
     /// it. Judged on the stored messages, so a search with it asks no
@@ -83,6 +96,21 @@ pub struct SearchCriteria {
 }
 
 impl SearchCriteria {
+    /// Whether these criteria can only be checked against mail on this
+    /// device. A search with any one of them sends no criteria to a server.
+    #[must_use]
+    pub fn local_only(&self) -> bool {
+        self.tag.is_some()
+            || self.local_original.is_some()
+            || [&self.attachment_name, &self.attachment_type]
+                .into_iter()
+                .any(|criterion| {
+                    criterion
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+    }
+
     /// These criteria with [`older_than`](Self::older_than) and
     /// [`younger_than`](Self::younger_than) turned into the dates they mean
     /// at `now` (seconds since the Unix epoch): the narrower of the date
@@ -149,9 +177,9 @@ impl SearchCursor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum RemoteSearch {
-    /// The search did not ask the servers: [`Search::remote`] is `false`, or
-    /// the criteria can only be judged on the messages stored here
-    /// ([`SearchCriteria::attachment_name`], [`SearchCriteria::attachment_type`]).
+    /// No server was asked. The request was local, the criteria are
+    /// [`SearchCriteria::local_only`], or the scope has no searchable
+    /// server folder.
     NotRequested,
     /// Every server asked answered; the messages include what they found.
     Complete,
@@ -168,9 +196,10 @@ pub enum RemoteSearch {
 /// `<mark>` and `</mark>`. A client may render it as markup or strip the tags
 /// and decode the three entities for plain text. The same form comes from a
 /// JMAP server (`SearchSnippet/get`, RFC 8621 §5) and from the local index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchSnippet {
     pub message: MessageId,
+    #[debug(skip)]
     pub text: String,
 }
 
@@ -292,6 +321,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_eligibility_uses_the_same_nonempty_attachment_filters_as_search() {
+        let mut criteria = SearchCriteria {
+            body: Some("invoice".into()),
+            has_attachments: Some(true),
+            attachment_name: Some("  ".into()),
+            attachment_type: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(!criteria.local_only());
+        criteria.attachment_type = Some(" application/pdf ".into());
+        assert!(criteria.local_only());
+        criteria.attachment_type = None;
+        criteria.attachment_name = Some("receipt".into());
+        assert!(criteria.local_only());
+        criteria.attachment_name = None;
+        criteria.local_original = Some(false);
+        assert!(criteria.local_only());
+    }
+
+    #[test]
     fn relative_ages_become_the_dates_they_mean_and_keep_the_narrower_bound() {
         let criteria = SearchCriteria {
             older_than: Some(3_600),
@@ -366,5 +415,6 @@ mod tests {
         assert_eq!(search.cursor, None);
         assert_eq!(search.criteria.attachment_name, None);
         assert_eq!(search.criteria.attachment_type, None);
+        assert_eq!(search.criteria.local_original, None);
     }
 }

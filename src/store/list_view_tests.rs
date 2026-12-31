@@ -1,6 +1,10 @@
 //! The mail list's header and empty states over the real engine, with sync
 //! states told and page reads held back as a slow server would.
 
+mod records;
+mod server;
+mod team;
+
 use std::{
     cell::{Cell, RefCell},
     path::Path,
@@ -11,12 +15,13 @@ use std::{
 
 use fluxmail_engine::{MailboxRecord, NewMessage, Storage};
 use fluxmail_proto::{
-    MailView, MailboxRole, MessageFlags, MessageScope, MessageSummary, NewAccount, ThreadId,
+    GmailSettings, MailView, MailboxRole, MessageFlags, MessageScope, MessageSummary, NewAccount,
+    RemoteSearch, SavedSearchId, Search, SearchCriteria, SearchScope, ServerSettings, ThreadId,
 };
 use fluxmail_store_sqlite::SqliteStorage;
 use nsh_core::platform::{Idiom, Os};
 use nsh_engine::{EngineConfig, Root};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use serde_json::json;
 use tempfile::tempdir;
 
@@ -24,6 +29,7 @@ use super::*;
 use crate::backend::{Backend, open_ephemeral};
 
 const ACCOUNT: AccountId = AccountId::new(1);
+const OTHER: AccountId = AccountId::new(2);
 const MESSAGE: MessageId = MessageId::new(1);
 const SUBJECT: &str = "Dome schedule";
 /// The newer message a server tells of while others keep changing.
@@ -46,16 +52,92 @@ static COUNTED: AtomicU32 = AtomicU32::new(u32::MAX);
 static RELOADS: AtomicU32 = AtomicU32::new(u32::MAX);
 
 thread_local! {
+    /// In the scripted two-account fixture, only a requested worker finishes.
+    static SYNC_FIXTURE: Cell<Option<Store>> = const { Cell::new(None) };
     static GATE: RefCell<Option<(Sender<()>, Receiver<()>)>> = const { RefCell::new(None) };
     static READS: Cell<u32> = const { Cell::new(0) };
     /// Whether [`ARRIVAL`] is there and pages are read slowly.
     static ARRIVED: Cell<bool> = const { Cell::new(false) };
+    /// A saved search restored with server lookup enabled. The local engine
+    /// supplies its real matches and the scripted server supplies the status.
+    static SEARCH_ONLINE: Cell<bool> = const { Cell::new(false) };
+    /// The next read of a message's record fails.
+    static FAIL_RECORD: Cell<bool> = const { Cell::new(false) };
 }
 
 struct HoldingBackend(SharedBackend);
 
 impl Backend for HoldingBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if let Some(answer) = team::reading::response(&query) {
+            return Box::pin(async move { Ok(answer) });
+        }
+        if let Some(answer) = team::calendar::response(&query) {
+            return answer;
+        }
+        if matches!(&query, Query::Organizer(_)) {
+            team::before_page();
+            if ARRIVED.get() {
+                let answer = self.0.request(query);
+                return Box::pin(async move {
+                    timer(SLOW_READ).await;
+                    answer.await
+                });
+            }
+        }
+        if matches!(&query, Query::MessageRecord(_)) && FAIL_RECORD.replace(false) {
+            return Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "not ready")) });
+        }
+        if matches!(&query, Query::ValidateAttachments { files } if files.len() == 2) {
+            team::attachments::before_commit();
+        }
+        let remote = match &query {
+            Query::SearchChecked {
+                search,
+                address,
+                settings,
+            } => Some((search, Some((address, settings)))),
+            Query::Search(search) if search.remote => Some((search, None)),
+            _ => None,
+        };
+        if let Some((search, target)) = remote {
+            let recording = server::record(search, target);
+            let checked = target.is_some();
+            let later = search.cursor.is_some();
+            let local = self.0.request(Query::Search(Search {
+                remote: false,
+                cursor: if recording {
+                    None
+                } else {
+                    search.cursor.clone()
+                },
+                ..search.clone()
+            }));
+            let online = SEARCH_ONLINE.get();
+            return Box::pin(async move {
+                let response = local.await?;
+                if let Response::Search(mut page) = response {
+                    page.remote = if server::conflict() {
+                        RemoteSearch::Failed(Failure::new(FailureKind::Conflict, "stale target"))
+                    } else if server::no_folder() {
+                        RemoteSearch::NotRequested
+                    } else if online {
+                        if recording {
+                            server::publish(&mut page, later);
+                        }
+                        RemoteSearch::Complete
+                    } else {
+                        RemoteSearch::Failed(Failure::new(FailureKind::Unavailable, "offline"))
+                    };
+                    return Ok(if checked {
+                        Response::SearchChecked(page)
+                    } else {
+                        Response::Search(page)
+                    });
+                }
+                Ok(response)
+            });
+        }
         // The sidebar counts what is set aside with a page read of its own.
         let listed = matches!(
             &query,
@@ -98,6 +180,26 @@ impl Backend for HoldingBackend {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if team::calendar::reply(&command) {
+            return Box::pin(async { Ok(()) });
+        }
+        if let Some(store) = SYNC_FIXTURE.get()
+            && let Command::Sync { account } = &command
+        {
+            let account = *account;
+            return Box::pin(async move {
+                for id in [ACCOUNT, OTHER] {
+                    if account.is_none_or(|target| target == id) {
+                        store.apply(Event::SyncStateChanged(AccountSync {
+                            account: id,
+                            state: SyncState::Idle,
+                            retry_at: None,
+                        }));
+                    }
+                }
+                Ok(())
+            });
+        }
         self.0.send(command)
     }
 
@@ -115,6 +217,66 @@ fn open_holding() -> BoxFuture<Result<SharedBackend, Failure>> {
 fn ListApp() -> impl IntoElement {
     let shell = crate::app_shell(open_holding, None, None);
     let store = use_context::<Store>().unwrap();
+    let nav = use_context::<crate::nav::Nav>().unwrap();
+    server::fixture(store);
+    team::fixture(store);
+    on_host_event("open-account", move |id| {
+        nav.open_account_settings(serde_json::from_value(id.clone()).unwrap());
+    });
+    on_host_event("remove-other", move |_| {
+        store.apply(Event::AccountRemoved { id: OTHER });
+    });
+    on_host_event("two-accounts", move |scenario| {
+        SYNC_FIXTURE.set(Some(store));
+        let first_sync = scenario.as_str() == Some("first-sync");
+        let second = if first_sync || scenario.as_bool() == Some(true) {
+            "Ada"
+        } else {
+            "Ben"
+        };
+        for (id, name, address) in [
+            (ACCOUNT, "Ada", "ada@example.org"),
+            (OTHER, second, "ben@example.org"),
+        ] {
+            store.apply(Event::AccountUpdated(Account {
+                id,
+                display_name: name.to_owned(),
+                address: EmailAddress::parse(address).unwrap(),
+                settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+                sync_interval_secs: None,
+            }));
+            store.apply(Event::SyncStateChanged(AccountSync {
+                account: id,
+                state: if first_sync && id == ACCOUNT {
+                    SyncState::Syncing
+                } else {
+                    SyncState::Idle
+                },
+                retry_at: None,
+            }));
+        }
+    });
+    on_host_event("worker", move |event| {
+        store.apply(Event::SyncStateChanged(
+            serde_json::from_value(event.clone()).unwrap(),
+        ));
+    });
+    on_host_event("saved-search", move |event| {
+        let id = SavedSearchId::new(1);
+        store.apply(Event::SavedSearchesChanged(vec![SavedSearch {
+            id,
+            name: "Saved sky".to_owned(),
+            search: serde_json::from_value(event.clone()).unwrap(),
+        }]));
+        nav.select_mailbox(crate::nav::Mailbox::SmartFolder(id));
+    });
+    on_host_event("fail-record", |_| FAIL_RECORD.set(true));
+    on_host_event("search-online", |event| {
+        SEARCH_ONLINE.set(event.as_bool().unwrap());
+    });
+    on_host_event("indexed", move |_| {
+        store.apply(Event::MessagesUpserted(Vec::new()));
+    });
     on_host_event("sync", move |state| {
         store.apply(Event::SyncStateChanged(AccountSync {
             account: ACCOUNT,
@@ -203,6 +365,14 @@ fn start(data: &Path) -> Headless {
 
 /// The desktop app on an inbox of `message` alone, or of nothing.
 fn start_with(data: &Path, message: Option<NewMessage>) -> Headless {
+    start_for(data, message, Idiom::Desktop)
+}
+
+fn start_for(data: &Path, message: Option<NewMessage>, idiom: Idiom) -> Headless {
+    start_messages(data, message.into_iter().collect(), idiom)
+}
+
+fn start_messages(data: &Path, messages: Vec<NewMessage>, idiom: Idiom) -> Headless {
     let mut storage = SqliteStorage::open(&data.join("fluxmail.sqlite")).unwrap();
     // Without server settings no worker tells sync states of its own.
     let (account, _) = storage
@@ -227,19 +397,22 @@ fn start_with(data: &Path, message: Option<NewMessage>) -> Headless {
         .unwrap()
         .mailbox
         .id;
-    if let Some(message) = message {
-        let stored = storage.insert_messages(inbox, vec![message]).unwrap();
-        assert_eq!(stored.added[0].id, MESSAGE);
+    if !messages.is_empty() {
+        let stored = storage.insert_messages(inbox, messages).unwrap();
+        assert_eq!(stored.added.first().unwrap().id, MESSAGE);
     }
     drop(storage);
 
-    let mut config = EngineConfig {
-        viewport: Size::new(px(1280.0), px(860.0)),
-        ..EngineConfig::new(crate::configure_root(Root::of::<ListApp>()))
-    };
+    let mut config = EngineConfig::new(crate::configure_root(Root::of::<ListApp>()));
     config.data_dir = Some(data.to_owned());
-    config.environment.os = Os::MacOs;
-    config.environment.idiom = Idiom::Desktop;
+    config.environment.idiom = idiom;
+    if idiom == Idiom::Phone {
+        config.viewport = Size::new(px(390.0), px(844.0));
+        config.environment.os = Os::Android;
+    } else {
+        config.viewport = Size::new(px(1280.0), px(860.0));
+        config.environment.os = Os::MacOs;
+    }
     Headless::start(config).unwrap()
 }
 
@@ -279,6 +452,406 @@ fn the_list_header_says_how_the_sync_stands() {
     app.send_host_event("sync", json!(SyncState::Idle)).unwrap();
     app.wait_for(SCOPE).unwrap();
     assert!(!app.screen().matches(INCOMPLETE).unwrap());
+}
+
+#[test]
+fn a_busy_account_does_not_hide_or_block_another_accounts_failed_sync() {
+    const SCOPE: &str = "id:pane-mailbox >> text:Mail sync is incomplete";
+    const EMPTY: &str = "id:pane-mailbox >> text:No messages";
+    const RUNNING: &str = "id:pane-mailbox >> text:Syncing mail…";
+    let dir = tempdir().unwrap();
+    let mut app = start_with(dir.path(), None);
+    app.wait_for(EMPTY).unwrap();
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    worker(&mut app, OTHER, SyncState::Syncing, None);
+    app.wait_for(RUNNING).unwrap();
+    worker(&mut app, ACCOUNT, failed(FailureKind::Unavailable), None);
+    app.wait_for(SCOPE).unwrap();
+    app.wait_for("id:mail-sync-problems >> role:button[Retry sync for ada@example.org]")
+        .unwrap();
+    assert!(!app.screen().matches(EMPTY).unwrap());
+    assert!(!app.screen().matches(RUNNING).unwrap());
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.press("role:button[Sync mail]").unwrap();
+    app.wait_for_gone("id:mail-sync-problems", GONE).unwrap();
+    // A global request would have finished Ben's sync too.
+    app.wait_for(RUNNING).unwrap();
+    app.wait_for(EMPTY).unwrap();
+}
+
+fn worker(app: &mut Headless, account: AccountId, state: SyncState, retry_at: Option<i64>) {
+    app.send_host_event(
+        "worker",
+        json!(AccountSync {
+            account,
+            state,
+            retry_at
+        }),
+    )
+    .unwrap();
+}
+
+fn failed(kind: FailureKind) -> SyncState {
+    SyncState::Failed(Failure::new(kind, "could not reach this server"))
+}
+
+const EDIT_FIRST: &str = "role:button[Edit the name and color of ada@example.org]";
+const EDIT_OTHER: &str = "role:button[Edit the name and color of ben@example.org]";
+const ALL_ACCOUNTS: &str = "role:button[Show all accounts]";
+
+fn phone_with_namesakes(data: &Path) -> Headless {
+    let mut app = start_for(data, None, Idiom::Phone);
+    app.wait_for("label:Search mail").unwrap();
+    app.send_host_event("two-accounts", json!(true)).unwrap();
+    app
+}
+
+#[test]
+fn phone_recovery_opens_only_the_failed_account_and_can_show_every_account() {
+    const OPEN: &str = "id:mail-sync-problems >> role:button[Open settings for ben@example.org]";
+    let dir = tempdir().unwrap();
+    let mut app = phone_with_namesakes(dir.path());
+    worker(&mut app, OTHER, failed(FailureKind::Unauthenticated), None);
+    app.wait_for(OPEN).unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(ALL_ACCOUNTS).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    assert!(!app.screen().matches(EDIT_FIRST).unwrap());
+
+    app.press(ALL_ACCOUNTS).unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    app.wait_for_gone(ALL_ACCOUNTS, GONE).unwrap();
+}
+
+#[test]
+fn phone_account_focus_ends_on_removal_or_a_general_visit() {
+    let dir = tempdir().unwrap();
+    let mut app = phone_with_namesakes(dir.path());
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    app.wait_for(ALL_ACCOUNTS).unwrap();
+    app.back().unwrap();
+    app.wait_for("role:button[Accounts]").unwrap();
+    app.press("role:button[Accounts]").unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    assert!(!app.screen().matches(ALL_ACCOUNTS).unwrap());
+
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    app.wait_for(ALL_ACCOUNTS).unwrap();
+    app.wait_for_gone(EDIT_FIRST, GONE).unwrap();
+    app.send_host_event("remove-other", json!(null)).unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for_gone(EDIT_OTHER, GONE).unwrap();
+    assert!(!app.screen().matches(ALL_ACCOUNTS).unwrap());
+}
+
+#[test]
+fn phone_account_switch_asks_before_discarding_a_profile_draft() {
+    const NAME: &str = "label:Display name";
+    const DRAFT: &str = "Ada Lovelace";
+    let dir = tempdir().unwrap();
+    let mut app = phone_with_namesakes(dir.path());
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    app.wait_for(EDIT_OTHER).unwrap();
+    app.press(EDIT_OTHER).unwrap();
+    app.wait_for(NAME).unwrap();
+    app.clear(NAME).unwrap();
+    app.type_text(NAME, DRAFT).unwrap();
+    app.send_host_event("open-account", json!(OTHER)).unwrap();
+    assert!(app.screen().dialogs().is_empty());
+    assert_eq!(app.screen().input_text(NAME).unwrap(), Some(DRAFT));
+
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    app.send_host_event("open-account", json!(ACCOUNT)).unwrap();
+    assert_eq!(app.screen().dialogs().len(), 1);
+    assert_eq!(app.screen().input_text(NAME).unwrap(), Some(DRAFT));
+
+    app.on_dialog(|_| DialogAnswer::Press("Discard changes".to_owned()));
+    app.send_host_event("open-account", json!(ACCOUNT)).unwrap();
+    app.wait_for(EDIT_FIRST).unwrap();
+    app.wait_for_gone(NAME, GONE).unwrap();
+    assert!(!app.screen().matches(EDIT_OTHER).unwrap());
+    assert_eq!(app.screen().dialogs().len(), 2);
+}
+
+#[test]
+fn retry_skips_paused_and_signed_out_accounts_and_keeps_the_retry_time() {
+    const SYNC: &str = "role:button[Sync mail]";
+    const MENU: &str = "id:mail-sync-problems >> role:button[Review accounts]";
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    worker(
+        &mut app,
+        ACCOUNT,
+        failed(FailureKind::Unauthenticated),
+        None,
+    );
+    worker(
+        &mut app,
+        OTHER,
+        failed(FailureKind::RateLimited),
+        Some(2_100_000_000),
+    );
+    app.wait_for(MENU).unwrap();
+    assert!(!app.screen().enabled(SYNC).unwrap());
+    assert!(app.shows("Mail sync is incomplete"));
+    worker(&mut app, ACCOUNT, failed(FailureKind::Unavailable), None);
+    app.wait_until("may retry Ada alone", GONE, |s| s.enabled(SYNC) == Ok(true))
+        .unwrap();
+    app.press(MENU).unwrap();
+    let retry = "role:menuitem[Retry sync for ada@example.org]";
+    app.wait_for(retry).unwrap();
+    assert!(!app.shows("Retry sync for ben@example.org"));
+    app.press(retry).unwrap();
+    app.wait_for("id:mail-sync-problems >> text:/Paused until .*ben@example.org/")
+        .unwrap();
+    app.wait_for("Mail sync is incomplete").unwrap();
+    assert!(!app.shows("Mail sync is paused"));
+    assert!(!app.screen().matches(MENU).unwrap());
+    // Without a retry time the line says why it is paused.
+    worker(&mut app, OTHER, failed(FailureKind::RateLimited), None);
+    app.wait_for("id:mail-sync-problems >> text:/rate limit · ben@example.org/")
+        .unwrap();
+    worker(
+        &mut app,
+        ACCOUNT,
+        failed(FailureKind::Unauthenticated),
+        None,
+    );
+    worker(&mut app, OTHER, SyncState::Idle, None);
+    app.wait_for("id:mail-sync-problems >> role:button[Open settings for ada@example.org]")
+        .unwrap();
+    app.press(SYNC).unwrap();
+    app.wait(SETTLED).unwrap();
+    assert!(app.shows("Sign in again to sync ada@example.org"));
+}
+
+#[test]
+fn a_filtered_search_does_not_warn_about_an_unrelated_accounts_sync() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    worker(&mut app, OTHER, failed(FailureKind::Unavailable), None);
+    app.wait_for("id:mail-sync-problems").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.press("role:button[Advanced search]").unwrap();
+    app.wait_for("role:button[Run search]").unwrap();
+    app.type_text("label:Subject", "Dome").unwrap();
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[Ada]").unwrap();
+    app.press("role:button[Run search]").unwrap();
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for_gone("id:mail-sync-problems", GONE).unwrap();
+    app.press("role:button[Sync mail]").unwrap();
+    app.wait(SETTLED).unwrap();
+    app.press("role:button[Clear search]").unwrap();
+    app.wait_for("id:mail-sync-problems >> role:button[Retry sync for ben@example.org]")
+        .unwrap();
+}
+
+fn saved_sky(app: &mut Headless, scope: SearchScope, subject: &str, remote: bool) {
+    app.send_host_event(
+        "saved-search",
+        json!(Search {
+            scope,
+            criteria: SearchCriteria {
+                subject: Some(subject.to_owned()),
+                ..Default::default()
+            },
+            remote,
+            limit: 50,
+            cursor: None,
+        }),
+    )
+    .unwrap();
+}
+
+const FIRST_SYNC: &str = "text:/More matches may appear as the first sync finishes/";
+
+#[test]
+fn advanced_search_waits_only_for_first_syncs_in_its_scope() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!("first-sync"))
+        .unwrap();
+    app.type_text("label:Search mail", "Elsewhere").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("On this device · all accounts").unwrap();
+    app.wait_for(FIRST_SYNC).unwrap();
+    app.wait_for("text:/Local copies in this scope: 1/")
+        .unwrap();
+    assert!(!app.shows("No matching messages"));
+    let choose = |app: &mut Headless, address: &str| {
+        app.press("role:button[Advanced search]").unwrap();
+        app.wait_for("role:button[Run search]").unwrap();
+        app.press("role:button[Account]").unwrap();
+        app.press(&format!("role:menuitemradio[Ada · {address}]"))
+            .unwrap();
+        app.press("role:button[Run search]").unwrap();
+        app.wait_for(&format!("On this device · {address}"))
+            .unwrap();
+    };
+    choose(&mut app, "ben@example.org");
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Local copies in this scope: 0/")
+        .unwrap();
+    assert!(!app.screen().matches(FIRST_SYNC).unwrap());
+    choose(&mut app, "ada@example.org");
+    app.wait_for(FIRST_SYNC).unwrap();
+    app.wait_for("text:/Local copies in this scope: 1/")
+        .unwrap();
+    assert!(!app.shows("No matching messages"));
+    worker(&mut app, ACCOUNT, SyncState::Idle, None);
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for_gone(FIRST_SYNC, GONE).unwrap();
+    worker(&mut app, ACCOUNT, SyncState::Syncing, None);
+    app.wait(SETTLED).unwrap();
+    assert!(app.shows("No matching messages"));
+    assert!(!app.screen().matches(FIRST_SYNC).unwrap());
+}
+
+#[test]
+fn phone_smart_folders_keep_rows_and_explain_their_own_initial_sync() {
+    let dir = tempdir().unwrap();
+    let mut app = start_for(
+        dir.path(),
+        Some(NewMessage {
+            uid: 1,
+            subject: SUBJECT.to_owned(),
+            ..Default::default()
+        }),
+        Idiom::Phone,
+    );
+    app.wait_for("label:Search mail").unwrap();
+    app.send_host_event("two-accounts", json!("first-sync"))
+        .unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", false);
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for("text:Dome schedule").unwrap();
+    app.wait_for("id:search-limits").unwrap();
+    app.wait_for(FIRST_SYNC).unwrap();
+    saved_sky(&mut app, SearchScope::Account(OTHER), "Dome", false);
+    app.wait_for("On this device · ben@example.org").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for_gone(FIRST_SYNC, GONE).unwrap();
+    app.wait_for_gone("text:Dome schedule", GONE).unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Other", false);
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for(FIRST_SYNC).unwrap();
+    assert!(!app.shows("No matching messages"));
+    worker(&mut app, ACCOUNT, failed(FailureKind::Unavailable), None);
+    app.wait_for("id:mail-sync-problems >> role:button[Retry sync for ada@example.org]")
+        .unwrap();
+    app.wait_for_gone(FIRST_SYNC, GONE).unwrap();
+}
+
+#[test]
+fn removing_the_account_in_advanced_search_requires_an_explicit_new_scope() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(true)).unwrap();
+    app.press("role:button[Advanced search]").unwrap();
+    let run = "role:button[Run search]";
+    app.wait_for(run).unwrap();
+    app.type_text("label:Subject", "Dome").unwrap();
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[Ada · ben@example.org]")
+        .unwrap();
+    app.wait_for("text:/Local copies in this scope: 0/")
+        .unwrap();
+    app.send_host_event("remove-other", json!(null)).unwrap();
+    app.wait_for("Choose an available account or folder for this search.")
+        .unwrap();
+    assert!(!app.screen().enabled(run).unwrap());
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Dome")
+    );
+    app.press("role:button[Account]").unwrap();
+    app.press("role:menuitemradio[Ada]").unwrap();
+    app.wait_for("text:/Local copies in this scope: 1/")
+        .unwrap();
+    app.press(run).unwrap();
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+}
+
+#[test]
+fn a_saved_search_keeps_local_matches_and_retries_an_incomplete_server_search() {
+    const TRY: &str = "id:search-limits >> role:button[Try again]";
+    const PARTIAL: &str = "Couldn’t search every server. Some matches may be missing.";
+    const EMPTY: &str = "No matches in the available mail";
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.send_host_event("two-accounts", json!(null)).unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", true);
+    app.wait_for("Device and servers · ada@example.org")
+        .unwrap();
+    app.wait_for(PARTIAL).unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+    saved_sky(&mut app, SearchScope::All, "Elsewhere", true);
+    app.wait_for("Device and servers · All accounts").unwrap();
+    app.wait_for(EMPTY).unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+    assert!(!app.shows("No matching messages"));
+    app.send_host_event("search-online", json!(true)).unwrap();
+    app.press(TRY).unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for_gone("id:search-limits", GONE).unwrap();
+    assert!(!app.shows(EMPTY));
+    app.send_host_event("search-online", json!(false)).unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", true);
+    app.wait_for(PARTIAL).unwrap();
+    saved_sky(&mut app, SearchScope::Account(ACCOUNT), "Dome", false);
+    app.wait_for("On this device · ada@example.org").unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+    app.wait_for_gone(TRY, GONE).unwrap();
+    assert!(!app.shows(PARTIAL));
+    app.press("role:tab[Inbox]").unwrap();
+    app.wait_for("id:pane-mailbox >> text:All accounts")
+        .unwrap();
+    assert!(!app.shows(PARTIAL));
+}
+
+#[test]
+fn an_empty_search_recounts_newly_indexed_bodies_without_changing_the_query() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path());
+    app.type_text("label:Search mail", "Elsewhere").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    db.set_message_text(
+        MESSAGE,
+        &fluxmail_engine::MessageText {
+            text: "Sky chart".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.wait_for("text:/Bodies indexed: 1/").unwrap();
+    assert!(app.shows("No matching messages"));
+    db.set_message_text(
+        MESSAGE,
+        &fluxmail_engine::MessageText {
+            text: "Elsewhere under the dome".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    app.send_host_event("indexed", json!(null)).unwrap();
+    app.wait_for("id:pane-mailbox >> text:Dome schedule")
+        .unwrap();
+    app.wait_for_gone("No matching messages", GONE).unwrap();
+    assert!(!app.screen().matches("id:search-limits").unwrap());
 }
 
 #[test]

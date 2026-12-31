@@ -156,6 +156,65 @@ fn the_identity_the_engine_names_sends_the_message() {
 }
 
 #[test]
+fn a_named_identity_that_changed_on_another_device_cannot_send_as_its_old_address() {
+    let fake = Fake::start();
+    let sent = fake.with(|model| {
+        model.config.max_delayed_send = 120;
+        model.add_identity("fallback", "*@example.com");
+        model.mailbox("Sent")
+    });
+    let mut session = connect(&fake);
+    let envelope = Envelope::new(USER, vec!["bob@example.org".to_owned()]).with_identity("i1");
+    session.submit(RAW, &envelope, None).unwrap();
+    // The old identity is still cached, and a wildcard covers the
+    // address. Neither authorizes the selected id for this address.
+    fake.with(|model| {
+        model.edit_identity("i1", |identity| identity.email = "other@example.com".into());
+    });
+    fake.clear_log();
+    for error in [
+        session.submit(RAW, &envelope, None).unwrap_err(),
+        session
+            .submit_delayed(RAW, &envelope, Some(&sent), 120)
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.kind, RemoteErrorKind::Protocol);
+        assert!(error.message.contains(USER), "{}", error.message);
+        assert!(error.message.contains("i1"), "{}", error.message);
+    }
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|request| !request.path.starts_with("/jmap/upload/"))
+    );
+    fake.with(|model| {
+        assert_eq!(model.sent.len(), 1);
+        assert!(model.emails.is_empty());
+    });
+}
+
+#[test]
+fn explicit_aliases_and_wildcards_use_the_same_address_matching_as_implicit_ones() {
+    let fake = Fake::start();
+    fake.with(|model| {
+        model.add_identity("alias", "Ada+Team@xn--bcher-kva.example");
+        model.add_identity("domain", "*@xn--bcher-kva.example");
+    });
+    let mut session = connect(&fake);
+    for (id, address) in [
+        ("alias", "ada+team@xn--bcher-kva.example"),
+        ("domain", "other@XN--BCHER-KVA.EXAMPLE"),
+    ] {
+        let envelope = Envelope::new(address, vec!["bob@example.org".to_owned()]).with_identity(id);
+        session.submit(RAW, &envelope, None).unwrap();
+    }
+    let outside = Envelope::new(USER, vec!["bob@example.org".to_owned()]).with_identity("domain");
+    let error = session.submit(RAW, &outside, None).unwrap_err();
+    assert_eq!(error.kind, RemoteErrorKind::Protocol);
+    fake.with(|model| assert_eq!(model.sent.len(), 2));
+}
+
+#[test]
 fn an_identity_the_account_does_not_have_is_refused_before_anything_is_stored() {
     let fake = Fake::start();
     let mut session = connect(&fake);

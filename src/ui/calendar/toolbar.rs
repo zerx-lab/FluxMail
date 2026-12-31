@@ -75,15 +75,26 @@ pub(crate) fn week_badge(label: impl Fn() -> String + 'static) -> impl IntoEleme
 /// A command of the calendar's header labelled by `label`, whose tooltip
 /// says its shortcut `keys` too.
 pub(crate) fn keyed_button(label: &'static str, keys: &'static str) -> ButtonElement {
-    sized_button(Variant::Outline, ButtonSize::Sm, crate::i18n::tr(label)).when(
-        is_desktop(),
-        |button| {
-            button.tooltip(tip(
-                move || format!("{}  {}", nsh_core::t!(label), key_label(keys)),
-                Placement::Bottom,
-            ))
-        },
+    with_keys(
+        sized_button(Variant::Outline, ButtonSize::Sm, crate::i18n::tr(label)),
+        label,
+        keys,
     )
+}
+
+/// `button`, named by the translation of `label`, with a tooltip that says
+/// its shortcut `keys` too.
+pub(crate) fn with_keys(
+    button: ButtonElement,
+    label: &'static str,
+    keys: &'static str,
+) -> ButtonElement {
+    button.when(is_desktop(), |button| {
+        button.tooltip(tip(
+            move || format!("{}  {}", nsh_core::t!(label), key_label(keys)),
+            Placement::Bottom,
+        ))
+    })
 }
 
 /// A command of the calendar's header showing `glyph` alone, named by the

@@ -2,11 +2,13 @@
 //! deleting one, answering an invitation. Moves and deletions happen at once
 //! and offer to take themselves back.
 
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use fluxmail_proto::{
-    CalendarEvent, CalendarOccurrence, InvitationResponse, MessageId, ParticipationStatus,
+    CALENDAR_UNDO_SECONDS, CalendarEvent, CalendarOccurrence, CalendarReplyScope,
+    InvitationResponse, MessageId, ParticipationStatus,
 };
+use nsh_core::prelude::timer;
 
 use super::{
     Planner,
@@ -46,14 +48,103 @@ pub(super) fn status_key(status: ParticipationStatus) -> &'static str {
     }
 }
 
-/// Answers the invitation `message` holds; whether it went on its way.
-pub(super) async fn answer(store: Store, message: MessageId, response: InvitationResponse) -> bool {
-    let sent = store.respond_to_invitation(message, response).await;
-    if let Err(error) = sent {
-        store.report("mail.reader.invitation.reply_failed", error);
-        return false;
+/// Keep the meeting visible when the person chose an answer: its time or
+/// invitation may change while the scope question is open.
+pub(super) async fn answer(
+    planner: Planner,
+    occurrence: Rc<CalendarOccurrence>,
+    response: InvitationResponse,
+    current: impl Fn() -> bool,
+) {
+    if current()
+        && let Err(error) = answer_selected(planner, &occurrence, response, &current).await
+        && current()
+    {
+        planner
+            .store
+            .report("mail.reader.invitation.reply_failed", error);
     }
-    true
+}
+
+async fn answer_selected(
+    planner: Planner,
+    occurrence: &CalendarOccurrence,
+    response: InvitationResponse,
+    current: impl Fn() -> bool,
+) -> Result<(), Message> {
+    let store = planner.store;
+    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let mut scope = CalendarReplyScope::Occurrence;
+    if occurrence.recurring {
+        let event = store
+            .calendar_event(occurrence.event)
+            .await?
+            .filter(|event| event.uid == occurrence.uid && event.calendar == occurrence.calendar)
+            .ok_or(Message::Label("calendar.reply.changed"))?;
+        if !current() {
+            return Ok(());
+        }
+        // A separately invited week can arrive without the series.
+        if let Some(message) = event.message.filter(|_| event.recurrence.is_some()) {
+            let name = titled(&occurrence.summary);
+            let title = match response {
+                InvitationResponse::Accepted => nsh_core::t!("calendar.reply.accept", name = name),
+                InvitationResponse::Tentative => {
+                    nsh_core::t!("calendar.reply.tentative", name = name)
+                }
+                InvitationResponse::Declined => nsh_core::t!("calendar.reply.decline", name = name),
+            };
+            let when = When::of(occurrence);
+            let shown = [when.date_text(), when.hours_text()]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let choice = ui::choose_text(
+                title,
+                nsh_core::t!("calendar.reply.hint", when = shown),
+                [
+                    ("one", "calendar.reply.one"),
+                    ("all", "calendar.reply.series"),
+                ],
+            )
+            .await?;
+            scope = match choice.as_deref() {
+                Some("one") => CalendarReplyScope::Occurrence,
+                Some("all") => CalendarReplyScope::Series { message },
+                _ => return Ok(()),
+            };
+        }
+    }
+    if !current() {
+        return Ok(());
+    }
+    let original = store
+        .respond_to_calendar_invitation(occurrence.clone(), zone, scope, response)
+        .await?;
+    if !current() {
+        return Ok(());
+    }
+    if let Some(original) = original {
+        if ui::confirm_text(
+            nsh_core::t!("calendar.reply.unsupported"),
+            nsh_core::t!("calendar.reply.original_hint"),
+            "calendar.reply.open_original",
+        )
+        .await?
+            && current()
+        {
+            open_mail(planner, original, occurrence);
+        }
+        return Ok(());
+    }
+    if occurrence.recurring {
+        store.notifications().done(match scope {
+            CalendarReplyScope::Occurrence => nsh_core::t!("calendar.reply.queued_one"),
+            CalendarReplyScope::Series { .. } => nsh_core::t!("calendar.reply.queued_series"),
+        });
+    }
+    Ok(())
 }
 
 /// Opens the mail an event is from.
@@ -202,18 +293,28 @@ fn remove(planner: Planner, event: CalendarEvent, occurrence: &CalendarOccurrenc
 /// agreed: only the mail can bring it back.
 pub(super) fn discard(planner: Planner, occurrence: Rc<CalendarOccurrence>) {
     let store = planner.store;
+    let current = planner.calendar_guard(occurrence.calendar);
     planner.put_away();
     store.run_operation(async move {
-        if let Err(error) = discard_agreed(store, &occurrence).await {
+        if let Err(error) = discard_agreed(store, &occurrence, current).await
+            && current()
+        {
             store.report("calendar.delete_failed", error);
         }
     });
 }
 
-async fn discard_agreed(store: Store, occurrence: &CalendarOccurrence) -> Result<(), Message> {
+async fn discard_agreed(
+    store: Store,
+    occurrence: &CalendarOccurrence,
+    current: impl Fn() -> bool,
+) -> Result<(), Message> {
     let Some(event) = store.calendar_event(occurrence.event).await? else {
         return Ok(());
     };
+    if !current() || event.calendar != occurrence.calendar || event.uid != occurrence.uid {
+        return Ok(());
+    }
     let series = event.recurrence.is_some();
     let agreed = ui::confirm_destructive(
         nsh_core::t!(
@@ -228,7 +329,7 @@ async fn discard_agreed(store: Store, occurrence: &CalendarOccurrence) -> Result
         "calendar.delete",
     )
     .await?;
-    if !agreed {
+    if !agreed || !current() {
         return Ok(());
     }
     // Without its series, a single instance is an event of its own.
@@ -241,16 +342,32 @@ async fn discard_agreed(store: Store, occurrence: &CalendarOccurrence) -> Result
 fn offer_back(planner: Planner, text: String, event: CalendarEvent, gone: bool) {
     let store = planner.store;
     let id = event.id;
+    let calendar = event.calendar;
+    let draft = (!gone).then(|| editor::restored(&event));
+    let uid = event.uid;
     let notifications = store.notifications();
     notifications.offer_undo(text, move || {
-        let draft = editor::restored(&event, gone);
+        let draft = draft.clone();
+        let uid = uid.clone();
         store.run_operation(async move {
-            if let Err(error) = store.save_calendar_event(draft).await {
+            let saved = match draft {
+                Some(draft) => store.save_calendar_event(draft).await,
+                None => store.undo_calendar_deletion(calendar, id, uid).await,
+            };
+            if let Err(error) = saved {
                 store.report("calendar.save_failed", error);
             }
         });
     });
     let offer = notifications.latest_offer().map(|offer| (id, offer));
+    if gone && let Some((_, key)) = offer {
+        // Hovering or opening a dialog can pause a normal toast. Never
+        // offer to bring an event back once its deletion snapshot expires.
+        store.run_operation(async move {
+            timer(Duration::from_secs(u64::from(CALENDAR_UNDO_SECONDS))).await;
+            notifications.consume_offer(key);
+        });
+    }
     let _ = planner.undoes.try_with(|undoes| *undoes = offer);
 }
 

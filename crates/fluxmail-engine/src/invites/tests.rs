@@ -274,6 +274,39 @@ const ACCOUNT: AccountId = AccountId::new(1);
 
 const GRACE: &str = "grace@example.org";
 
+#[test]
+fn invitation_address_keys_match_only_valid_idn_domains_without_repairing_attendees() {
+    for name in ["Ada", "阿达"] {
+        let unicode = format!("{name}@bücher.de");
+        let wire = format!("{name}@xn--bcher-kva.de");
+        assert!(same_address(&unicode, &wire.to_ascii_uppercase()));
+        assert_eq!(address_key(&unicode), address_key(&wire));
+        for other in [
+            format!("{name}+staff@bücher.de"),
+            format!("{name}@buecher.de"),
+            format!("{name} @bücher.de"),
+            format!("<{unicode}>"),
+            format!("{name}@bücher.de\n"),
+            format!("{name}@xn--bcher-kva.de\r"),
+        ] {
+            let valid = if other.contains("xn--") {
+                &unicode
+            } else {
+                &wire
+            };
+            assert!(!same_address(valid, &other), "{other:?}");
+            assert_ne!(address_key(valid), address_key(&other), "{other:?}");
+        }
+    }
+    for malformed in ["bad..name", "<user>", "a@b", "two,people", "\u{202e}person"] {
+        assert!(!same_address(
+            &format!("{malformed}@bücher.de"),
+            &format!("{malformed}@xn--bcher-kva.de")
+        ));
+    }
+    assert!(!same_address("Áda@bücher.de", "áda@xn--bcher-kva.de"));
+}
+
 /// Feeds `messages` in order the way reading them does, returning the record.
 /// Answers come from who gives them, everything else from the organizer.
 fn feed(messages: &[Invitation]) -> Option<InvitationRecord> {

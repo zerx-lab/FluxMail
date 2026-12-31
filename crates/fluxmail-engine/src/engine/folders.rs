@@ -22,7 +22,7 @@ const MAX_NAME_CHARS: usize = 255;
 
 /// The name as stored: trimmed, non-empty, bounded, free of control
 /// characters and of the characters that separate a path.
-fn folder_name(raw: &str) -> Result<&str, Error> {
+pub(super) fn folder_name(raw: &str) -> Result<&str, Error> {
     let name = raw.trim();
     let bad = name.is_empty()
         || name.chars().count() > MAX_NAME_CHARS
@@ -530,6 +530,6 @@ fn keep_labeled_messages(
     if !relocated.moved.is_empty() {
         storage.publish(Event::MessagesUpserted(relocated.moved));
     }
-    super::marks::announce(storage, relocated.marked);
+    super::moves::announce_handoffs(storage, relocated.marked, relocated.relinked)?;
     Ok(relocated.dropped)
 }

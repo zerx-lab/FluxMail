@@ -23,6 +23,7 @@ pub mod entity;
 mod identities;
 mod invitations;
 mod junk;
+mod kept_records;
 mod key_publications;
 mod keys;
 mod local_rules;
@@ -32,6 +33,7 @@ mod messages;
 mod migrate;
 mod network;
 mod notifications;
+mod organizer;
 mod outbox;
 mod parked;
 mod pop;
@@ -40,6 +42,7 @@ mod receipts;
 mod relocate;
 mod reminders;
 mod remote_content;
+mod removal;
 mod retention;
 mod saved_searches;
 mod search;
@@ -79,7 +82,7 @@ use fluxmail_proto::{
     SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, ServerSettings, Tag, TagId,
     ThreadId, ThreadSummary, TrustedCertificate,
 };
-use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
+use fluxmail_proto::{CorrespondenceCursor, MessageRecord, ScopeCounts, ScopePick};
 use rusqlite::Connection;
 
 pub use migrate::SchemaMode;
@@ -93,6 +96,8 @@ const ENTITY_PREFIX: &str = concat!(module_path!(), "::entity::*");
 #[derive(Debug)]
 pub struct SqliteStorage {
     worker: Worker,
+    /// See [`Storage::take_restored_alarm`].
+    restored_alarm: bool,
 }
 
 /// Why a database could not be opened.
@@ -181,6 +186,7 @@ impl SqliteStorage {
         migrate::prepare(&mut connection, steps, backup_base)?;
         Ok(Self {
             worker: Worker::start(connection, mode)?,
+            restored_alarm: false,
         })
     }
 }
@@ -271,7 +277,11 @@ impl Storage for SqliteStorage {
             .run(move |db| mailboxes::switch(db, id, &settings, &abandoned))
     }
 
-    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError> {
+    fn opened_mailbox(&self, id: AccountId) -> Result<Option<String>, StorageError> {
+        self.worker.run(move |db| parked::opened(db, id))
+    }
+
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<bool, StorageError> {
         let opened = opened.to_owned();
         self.worker
             .run(move |db| parked::set_opened(db, id, &opened))
@@ -279,6 +289,23 @@ impl Storage for SqliteStorage {
 
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError> {
         self.worker.run(move |db| parked::restore(db, account))
+    }
+
+    fn restore_calendar_sources(&mut self, account: AccountId) -> Result<bool, StorageError> {
+        self.worker
+            .run(move |db| parked::calendar_sources::restore(db, account))
+    }
+
+    fn account_removal_data(
+        &self,
+        account: &Account,
+    ) -> Result<(fluxmail_proto::AccountRemovalData, Option<MessageId>), StorageError> {
+        let id = account.id;
+        let pop3 = matches!(
+            account.settings,
+            Some(fluxmail_proto::ServerSettings::Pop3(_))
+        );
+        self.worker.run(move |db| removal::data(db, id, pop3))
     }
 
     fn delete_account(&mut self, id: AccountId) -> Result<bool, StorageError> {
@@ -293,6 +320,11 @@ impl Storage for SqliteStorage {
         let display_name = display_name.to_owned();
         self.worker
             .run(move |db| accounts::set_display_name(db, id, &display_name))
+    }
+
+    fn record_mail_sync(&mut self, account: AccountId, at: i64) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| accounts::record_sync(db, account, at))
     }
 
     fn set_account_sync_interval(
@@ -320,8 +352,11 @@ impl Storage for SqliteStorage {
         listing: &[MailboxRecord],
     ) -> Result<MailboxesReplaced, StorageError> {
         let listing = listing.to_vec();
-        self.worker
-            .run(move |db| mailboxes::replace(db, account, &listing))
+        let (replaced, alarm) = self
+            .worker
+            .run(move |db| mailboxes::replace(db, account, &listing))?;
+        self.restored_alarm |= alarm;
+        Ok(replaced)
     }
 
     fn insert_mailbox(
@@ -517,7 +552,23 @@ impl Storage for SqliteStorage {
     ) -> Result<AttachmentResults, StorageError> {
         let filter = filter.clone();
         self.worker
-            .run(move |db| attachment_results::attachment_results(db, &filter, offset, limit))
+            .run(move |db| attachment_results::attachment_results(db, &filter, offset, limit, None))
+    }
+
+    fn message_files(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError> {
+        self.worker.run(move |db| {
+            let mut page = attachment_results::attachment_results(
+                db,
+                &AttachmentFilter::default(),
+                0,
+                1,
+                Some(message),
+            )?;
+            Ok(page.groups.pop())
+        })
     }
 
     fn attachment_revision(&self) -> Result<u64, StorageError> {
@@ -621,10 +672,10 @@ impl Storage for SqliteStorage {
             .run(move |db| attachment_usage::finish_send(db, id))
     }
 
-    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
+    fn part_len(&self, message: MessageId, part: &PartId) -> Result<Option<u64>, StorageError> {
         let part = part.clone();
         self.worker
-            .run(move |db| attachment_index::part_cached(db, message, part))
+            .run(move |db| attachment_index::part_len(db, message, part))
     }
 
     fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError> {
@@ -692,8 +743,11 @@ impl Storage for SqliteStorage {
         copied: &HashSet<Uid>,
     ) -> Result<Inserted, StorageError> {
         let copied = copied.clone();
-        self.worker
-            .run(move |db| messages::insert(db, mailbox, messages, &copied, |_, _| Ok(())))
+        let (inserted, alarm) = self
+            .worker
+            .run(move |db| messages::insert(db, mailbox, messages, &copied, |_, _| Ok(())))?;
+        self.restored_alarm |= alarm;
+        Ok(inserted)
     }
 
     fn import_messages(
@@ -703,7 +757,7 @@ impl Storage for SqliteStorage {
         texts: Vec<MessageText>,
         queue: Option<QueueImport>,
     ) -> Result<Inserted, StorageError> {
-        self.worker.run(move |db| {
+        let (inserted, alarm) = self.worker.run(move |db| {
             messages::insert(db, mailbox, messages, &HashSet::new(), |txn, inserted| {
                 for (summary, text) in inserted.added.iter_mut().zip(&texts) {
                     if let Some(updated) = bodies::set_text_within(txn, summary.id, text)? {
@@ -717,7 +771,9 @@ impl Storage for SqliteStorage {
                 }
                 Ok(())
             })
-        })
+        })?;
+        self.restored_alarm |= alarm;
+        Ok(inserted)
     }
 
     fn set_flags(
@@ -1008,8 +1064,42 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| messages::delete(db, &ids))
     }
 
+    fn remove_synced_copies(
+        &mut self,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let ids = ids.to_vec();
+        let (changed, alarm) = self
+            .worker
+            .run(move |db| relocate::remove_synced_copies(db, &ids))?;
+        self.restored_alarm |= alarm;
+        Ok(changed)
+    }
+
+    fn take_restored_alarm(&mut self) -> bool {
+        std::mem::take(&mut self.restored_alarm)
+    }
+
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError> {
         self.worker.run(move |db| messages::dirty(db, account))
+    }
+
+    fn keep_on_transfer(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        self.worker
+            .run(move |db| organizer::keep_on_transfer(db, &ids))
+    }
+
+    fn pending_accounts(&self, ids: &[MessageId]) -> Result<Vec<AccountId>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = ids.iter().map(|id| id.get()).collect();
+        self.worker
+            .run(move |db| messages::pending_accounts(db, &ids))
     }
 
     fn message_location(&self, id: MessageId) -> Result<Option<MessageLocation>, StorageError> {
@@ -1043,8 +1133,11 @@ impl Storage for SqliteStorage {
         pending: bool,
     ) -> Result<Relocated, StorageError> {
         let ids = ids.to_vec();
-        self.worker
-            .run(move |db| relocate::move_messages(db, &ids, to, pending))
+        let (done, alarm) = self
+            .worker
+            .run(move |db| relocate::move_messages(db, &ids, to, pending))?;
+        self.restored_alarm |= alarm;
+        Ok(done)
     }
 
     fn copy_messages(
@@ -1060,7 +1153,9 @@ impl Storage for SqliteStorage {
 
     fn relocate_messages(&mut self, moves: &[Relocation]) -> Result<Relocated, StorageError> {
         let moves = moves.to_vec();
-        self.worker.run(move |db| relocate::relocate(db, &moves))
+        let (done, alarm) = self.worker.run(move |db| relocate::relocate(db, &moves))?;
+        self.restored_alarm |= alarm;
+        Ok(done)
     }
 
     // Bodies and parts
@@ -1100,6 +1195,14 @@ impl Storage for SqliteStorage {
 
     fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError> {
         self.worker.run(move |db| bodies::state(db, id))
+    }
+
+    fn mail_originals(
+        &self,
+        scope: &fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError> {
+        let scope = scope.clone();
+        self.worker.run(move |db| bodies::originals(db, scope))
     }
 
     fn unindexed_bodies(&self, limit: u32) -> Result<Vec<MessageId>, StorageError> {
@@ -1146,9 +1249,13 @@ impl Storage for SqliteStorage {
             .run(move |db| bodies::set_part(db, id, &part, data))
     }
 
-    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
+    fn prune_parts_for(
+        &mut self,
+        account: Option<AccountId>,
+        max_bytes: u64,
+    ) -> Result<u64, StorageError> {
         self.worker
-            .run(move |db| bodies::prune_parts(db, max_bytes))
+            .run(move |db| bodies::prune_parts(db, account, max_bytes))
     }
 
     // Threads
@@ -1202,6 +1309,16 @@ impl Storage for SqliteStorage {
             .run(move |db| search::search(db, scope, &criteria, after, limit))
     }
 
+    fn search_ids(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        let criteria = criteria.clone();
+        self.worker
+            .run(move |db| search::search_ids(db, scope, &criteria))
+    }
+
     fn correspondence(
         &self,
         request: &fluxmail_proto::Correspondence,
@@ -1233,6 +1350,140 @@ impl Storage for SqliteStorage {
     }
 
     // Saved searches
+
+    fn organizer(
+        &self,
+        request: &fluxmail_proto::OrganizerQuery,
+    ) -> Result<fluxmail_proto::OrganizerPage, StorageError> {
+        let request = request.clone();
+        self.worker.run(move |db| organizer::page(db, &request))
+    }
+
+    fn task_labels(
+        &self,
+        account: AccountId,
+        field: fluxmail_proto::TaskLabelField,
+        text: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let text = text.to_owned();
+        self.worker
+            .run(move |db| organizer::task_labels(db, account, field, &text))
+    }
+
+    fn local_mail_coverage(
+        &self,
+        scope: fluxmail_proto::SearchScope,
+    ) -> Result<fluxmail_proto::LocalMailCoverage, StorageError> {
+        self.worker.run(move |db| organizer::coverage(db, scope))
+    }
+
+    fn next_task_reminder(&self) -> Result<Option<(MessageId, i64)>, StorageError> {
+        self.worker.run(organizer::next_task_reminder)
+    }
+
+    fn message_record(
+        &self,
+        id: MessageId,
+    ) -> Result<Option<fluxmail_proto::MessageRecord>, StorageError> {
+        self.worker.run(move |db| organizer::record(db, id))
+    }
+
+    fn set_message_record(
+        &mut self,
+        id: MessageId,
+        record: &fluxmail_proto::MessageRecord,
+    ) -> Result<bool, StorageError> {
+        let record = record.clone();
+        self.worker.run(move |db| organizer::save(db, id, &record))
+    }
+
+    fn replace_message_records(
+        &mut self,
+        updates: &[(MessageId, MessageRecord, MessageRecord)],
+    ) -> Result<bool, StorageError> {
+        let updates = updates.to_vec();
+        self.worker
+            .run(move |db| organizer::replace_records(db, &updates))
+    }
+
+    fn subscription_target(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<(fluxmail_proto::SubscriptionKey, String)>, StorageError> {
+        self.worker
+            .run(move |db| organizer::subscription_target(db, message))
+    }
+
+    fn subscription_requested(
+        &self,
+        key: &fluxmail_proto::SubscriptionKey,
+    ) -> Result<bool, StorageError> {
+        let key = key.clone();
+        self.worker
+            .run(move |db| organizer::subscription_requested(db, key))
+    }
+
+    fn record_subscription_request(
+        &mut self,
+        message: MessageId,
+        key: &fluxmail_proto::SubscriptionKey,
+        opened: &str,
+        at: i64,
+    ) -> Result<bool, StorageError> {
+        let key = key.clone();
+        let opened = opened.to_owned();
+        self.worker.run(move |db| {
+            crate::db::write(db, |txn| {
+                organizer::record_subscription_request(txn, message, &key, &opened, at)
+            })
+        })
+    }
+
+    fn protected_from_cleanup(
+        &self,
+        ids: &[MessageId],
+        policy: fluxmail_proto::RetentionPolicy,
+        cutoff: i64,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+        self.worker
+            .run(move |db| organizer::protected(db, &ids, policy, cutoff))
+    }
+
+    fn parked_record_count(&self, account: AccountId) -> Result<u32, StorageError> {
+        self.worker
+            .run(move |db| organizer::parked_record_count(db, account))
+    }
+
+    fn record_sources(
+        &self,
+        account: AccountId,
+        links: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<fluxmail_engine::RecordSource>, StorageError> {
+        let links = links.map(<[String]>::to_vec);
+        self.worker
+            .run(move |db| organizer::sources(db, account, links.as_deref(), limit))
+    }
+
+    fn add_message_records(
+        &mut self,
+        additions: &[fluxmail_engine::RecordChange],
+    ) -> Result<Vec<MessageSummary>, StorageError> {
+        let additions = additions.to_vec();
+        self.worker
+            .run(move |db| organizer::add_records(db, &additions))
+    }
+
+    fn attachment_cache_for(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
+        self.worker.run(move |db| organizer::cache(db, account))
+    }
 
     fn saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {
         self.worker.run(saved_searches::list)
@@ -1508,12 +1759,16 @@ impl Storage for SqliteStorage {
 
     // Outbox
 
-    fn enqueue_outbox_copies(
+    fn enqueue_outbox_work(
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
+        dispatch: Option<fluxmail_engine::InvitationDispatch>,
+        supersedes: Option<OutboxId>,
+        meeting: Option<fluxmail_engine::InvitationProof>,
     ) -> Result<OutboxEntry, StorageError> {
-        self.worker.run(move |db| outbox::enqueue(db, new, copies))
+        self.worker
+            .run(move |db| outbox::enqueue(db, new, copies, dispatch, supersedes, meeting))
     }
 
     fn outbox_copy_raw(
@@ -1887,6 +2142,27 @@ impl Storage for SqliteStorage {
         self.worker.run(move |db| invitations::put(db, &record))
     }
 
+    fn invitation_proof(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<fluxmail_engine::InvitationProof>, StorageError> {
+        let (uid, instance) = (uid.to_owned(), instance.to_owned());
+        self.worker
+            .run(move |db| invitations::proof(db, account, &uid, &instance))
+    }
+
+    fn confirm_invitation(
+        &mut self,
+        record: &InvitationRecord,
+        proof: fluxmail_engine::InvitationProof,
+    ) -> Result<bool, StorageError> {
+        let record = record.clone();
+        self.worker
+            .run(move |db| invitations::confirm(db, &record, proof))
+    }
+
     fn calendars(&self) -> Result<Vec<Calendar>, StorageError> {
         self.worker.run(calendar::calendars)
     }
@@ -1933,13 +2209,21 @@ impl Storage for SqliteStorage {
             .run(move |db| calendar::calendar_events(db, from, to))
     }
 
-    fn insert_calendar_event(
+    fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {
+        let events = events.to_vec();
+        self.worker
+            .run(move |db| calendar::import_events(db, &events))
+    }
+
+    fn insert_calendar_event_with_reminders(
         &mut self,
         event: &CalendarEvent,
+        fires: &[fluxmail_engine::CalendarReminderFire],
     ) -> Result<CalendarEvent, StorageError> {
         let event = event.clone();
+        let fires = fires.to_vec();
         self.worker
-            .run(move |db| calendar::insert_calendar_event(db, &event))
+            .run(move |db| calendar::insert_calendar_event(db, &event, &fires))
     }
 
     fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError> {
@@ -1948,7 +2232,10 @@ impl Storage for SqliteStorage {
             .run(move |db| calendar::update_calendar_event(db, &event))
     }
 
-    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError> {
+    fn delete_calendar_event_with_reminders(
+        &mut self,
+        id: CalendarEventId,
+    ) -> Result<Option<Vec<fluxmail_engine::CalendarReminderFire>>, StorageError> {
         self.worker
             .run(move |db| calendar::delete_calendar_event(db, id))
     }
@@ -1963,16 +2250,31 @@ impl Storage for SqliteStorage {
             .run(move |db| calendar::calendar_reminder_fired(db, event, occurrence, minutes_before))
     }
 
-    fn record_calendar_reminder(
+    fn save_calendar_reminder(
         &mut self,
         event: CalendarEventId,
-        occurrence: i64,
-        minutes_before: u32,
-        fired_at: i64,
-    ) -> Result<(), StorageError> {
-        self.worker.run(move |db| {
-            calendar::record_calendar_reminder(db, event, occurrence, minutes_before, fired_at)
-        })
+        fire: fluxmail_engine::CalendarReminderFire,
+        previous: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let previous = previous.map(str::to_owned);
+        self.worker
+            .run(move |db| calendar::save_calendar_reminder(db, event, &fire, previous.as_deref()))
+    }
+
+    fn calendar_reminder_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<(CalendarEventId, fluxmail_engine::CalendarReminderFire)>, StorageError>
+    {
+        let token = token.to_owned();
+        self.worker
+            .run(move |db| calendar::calendar_reminder_by_token(db, &token))
+    }
+
+    fn snoozed_calendar_reminders(
+        &self,
+    ) -> Result<Vec<(CalendarEventId, fluxmail_engine::CalendarReminderFire)>, StorageError> {
+        self.worker.run(calendar::snoozed_calendar_reminders)
     }
 
     fn contacts(&self, terms: &[String]) -> Result<Vec<StoredContact>, StorageError> {
@@ -2009,6 +2311,14 @@ impl Storage for SqliteStorage {
         let contact = contact.clone();
         self.worker
             .run(move |db| contacts::update_contact(db, &contact))
+    }
+
+    fn import_contact_roster(
+        &mut self,
+        writes: Vec<fluxmail_engine::ContactRosterWrite>,
+    ) -> Result<(), StorageError> {
+        self.worker
+            .run(move |db| contacts::import_contact_roster(db, writes))
     }
 
     fn replace_contact_with_recovery(

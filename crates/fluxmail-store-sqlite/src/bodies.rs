@@ -127,6 +127,7 @@ pub(crate) fn set_text_within(
         .set(message::ActiveModel {
             preview: Set(Some(text.preview.clone())),
             has_attachments: Set(Some(text.has_attachments)),
+            body_indexed: Set(true),
             ..Default::default()
         })
         .filter(message::Column::Id.eq(id.get()))
@@ -219,6 +220,59 @@ pub(crate) fn unindexed(
         .collect()
 }
 
+/// A single metadata query for a trip's worth of selected mail. Access only
+/// the primary key of message_bodies, even for very large attachments.
+pub(crate) fn originals(
+    db: &impl ConnectionTrait,
+    scope: fluxmail_proto::OriginalScope,
+) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError> {
+    use fluxmail_proto::{AccountId, MailOriginal, ORIGINALS_PER_FOLDER, OriginalScope};
+    let (filter, limit, mut args) = match scope {
+        OriginalScope::Selection(ids) => {
+            let selected: Vec<i64> = ids.into_iter().map(|id| id.get()).collect();
+            (
+                "m.id IN (SELECT value FROM json_each(?))",
+                "",
+                vec![crate::convert::encode(&selected)?.into()],
+            )
+        }
+        OriginalScope::Folder(mailbox) => (
+            "m.mailbox_id = ? AND m.pending = 0 AND body.message_id IS NULL",
+            " LIMIT ?",
+            vec![mailbox.get().into()],
+        ),
+        OriginalScope::FolderUpTo { mailbox, max_bytes } => (
+            "m.mailbox_id = ? AND m.pending = 0 AND body.message_id IS NULL AND m.size BETWEEN 1 AND ?",
+            " LIMIT ?",
+            vec![mailbox.get().into(), i64::from(max_bytes).into()],
+        ),
+    };
+    let sql = format!(
+        "SELECT m.id, m.mailbox_id, a.account_id, a.generation, m.size,
+                body.message_id IS NOT NULL AS stored
+           FROM messages m JOIN attachment_index a ON a.message_id = m.id
+           LEFT JOIN message_bodies body ON body.message_id = m.id
+          WHERE {filter} ORDER BY m.date DESC, m.id DESC{limit}"
+    );
+    if !limit.is_empty() {
+        args.push(i64::from(ORIGINALS_PER_FOLDER).into());
+    }
+    query(db, &sql, args)?
+        .iter()
+        .map(|row| {
+            Ok(MailOriginal {
+                message: MessageId::new(column(row, "id")?),
+                account: AccountId::new(column(row, "account_id")?),
+                mailbox: MailboxId::new(column(row, "mailbox_id")?),
+                generation: u64::try_from(column::<i64>(row, "generation")?)
+                    .map_err(StorageError::backend)?,
+                size: u32::try_from(column::<i64>(row, "size")?).map_err(StorageError::backend)?,
+                local: column::<i64>(row, "stored")? != 0,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn unpreviewed(
     db: &impl ConnectionTrait,
     mailbox: MailboxId,
@@ -303,12 +357,21 @@ pub(crate) fn part(
     id: MessageId,
     part: &PartId,
 ) -> Result<Option<Vec<u8>>, StorageError> {
-    Ok(message_part::Entity::find()
-        .filter(message_part::Column::MessageId.eq(id.get()))
-        .filter(message_part::Column::Part.eq(part.0.as_str()))
-        .one(db)
-        .map_err(backend)?
-        .map(|row| row.data))
+    let read = |message: MessageId| {
+        message_part::Entity::find()
+            .filter(message_part::Column::MessageId.eq(message.get()))
+            .filter(message_part::Column::Part.eq(part.0.as_str()))
+            .one(db)
+            .map_err(backend)
+            .map(|row| row.map(|row| row.data))
+    };
+    let direct = read(id)?;
+    if direct.is_none()
+        && let Some(owner) = crate::attachment_usage::pinned_copy(db, id, part)?
+    {
+        return read(owner);
+    }
+    Ok(direct)
 }
 
 pub(crate) fn set_part(
@@ -342,15 +405,39 @@ pub(crate) fn set_part(
     })
 }
 
+/// The same scope for the space estimate and the deletion. Resolve the
+/// current owner from the message, independent of attachment index state.
+pub(crate) fn part_scope(
+    account: Option<fluxmail_proto::AccountId>,
+) -> (&'static str, Vec<sea_orm::sea_query::Value>) {
+    if let Some(owner) = account {
+        (
+            "m.message_id IN (SELECT msg.id FROM messages msg JOIN mailboxes box ON box.id = msg.mailbox_id WHERE box.account_id = ?)",
+            vec![owner.get().into()],
+        )
+    } else {
+        ("1", Vec::new())
+    }
+}
+
 /// Deletes the oldest evictable parts until their total fits `max_bytes`.
-pub(crate) fn prune_parts(db: &DatabaseConnection, max_bytes: u64) -> Result<u64, StorageError> {
+pub(crate) fn prune_parts(
+    db: &DatabaseConnection,
+    account: Option<fluxmail_proto::AccountId>,
+    max_bytes: u64,
+) -> Result<u64, StorageError> {
+    let (scope, args) = part_scope(account);
+    let evictable = format!(
+        "{scope} AND NOT EXISTS (SELECT 1 FROM attachment_pins p
+                               WHERE p.message_id = m.message_id AND p.part = m.part)"
+    );
     write(db, |txn| {
         let rows = query(
             txn,
-            "SELECT COALESCE(SUM(length(data)), 0) AS total FROM message_parts m
-             WHERE NOT EXISTS (SELECT 1 FROM attachment_pins p
-                               WHERE p.message_id = m.message_id AND p.part = m.part)",
-            Vec::new(),
+            &format!(
+                "SELECT COALESCE(SUM(length(data)), 0) AS total FROM message_parts m WHERE {evictable}"
+            ),
+            args.clone(),
         )?;
         let Some(row) = rows.first() else {
             return Ok(0);
@@ -364,11 +451,10 @@ pub(crate) fn prune_parts(db: &DatabaseConnection, max_bytes: u64) -> Result<u64
         let mut freed = 0;
         let held = query(
             txn,
-            "SELECT id, length(data) AS size FROM message_parts m
-             WHERE NOT EXISTS (SELECT 1 FROM attachment_pins p
-                               WHERE p.message_id = m.message_id AND p.part = m.part)
-             ORDER BY id",
-            Vec::new(),
+            &format!(
+                "SELECT id, length(data) AS size FROM message_parts m WHERE {evictable} ORDER BY id"
+            ),
+            args,
         )?;
         for row in &held {
             if total <= max_bytes {

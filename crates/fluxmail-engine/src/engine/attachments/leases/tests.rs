@@ -145,6 +145,70 @@ fn set(source: &AttachmentRef, operation: u64, retained: bool) -> Query {
 }
 
 #[test]
+fn local_message_files_are_exact_account_scoped_and_do_not_mark_a_file_used() {
+    let (rig, source) = reader(0);
+    let message = source.message;
+    let query = |account| {
+        rig.engine
+            .query(Query::LocalMessageFiles { account, message })
+    };
+    let other = rig.fx.account("other@example.com").id;
+    assert!(matches!(query(other), Err(Error::MessageNotFound(id)) if id == message));
+    assert!(!rig.fx.storage.attachment_member(&source).unwrap());
+    let first = query(rig.account).unwrap();
+    let Response::LocalMessageFiles(Some(group)) = &first else {
+        panic!("missing message files");
+    };
+    assert_eq!(group.group.message.id, source.message);
+    assert_eq!(group.group.message.account, rig.account);
+    assert_eq!(group.generation, source.generation);
+    assert_eq!(group.matched, std::slice::from_ref(&source.part));
+    assert_eq!(group.group.attachments.len(), 1);
+    assert_eq!(
+        group.group.attachments.first().unwrap().name.as_deref(),
+        Some("report.bin")
+    );
+    assert_eq!(query(rig.account).unwrap(), first);
+    assert!(matches!(query(other), Err(Error::MessageNotFound(_))));
+    assert!(recent(&rig).groups.is_empty());
+    let mailbox = rig
+        .fx
+        .storage
+        .seed_mailbox(rig.account, "More", MailboxRole::Other, 1);
+    // The global catalog also holds server-only files, which have no
+    // stored message and must never stand in for this particular message.
+    let mut storage = rig.fx.storage.clone();
+    let archived = crate::ArchivedFiles {
+        remote: "25".to_owned(),
+        date: group.group.message.date.saturating_add(1),
+        subject: "File".to_owned(),
+        from: None,
+        to: Vec::new(),
+        files: group.group.attachments.clone(),
+    };
+    assert!(
+        storage
+            .archive_attachments(mailbox, &crate::ArchiveCoverage::default(), vec![archived])
+            .unwrap()
+    );
+    assert_eq!(
+        storage.message_files(message).unwrap().as_ref(),
+        Some(group)
+    );
+    let missing = rig.fx.storage.seed_message(mailbox, 3, "File", 1).id;
+    assert!(storage.message_files(missing).unwrap().is_none());
+    assert_eq!(
+        rig.engine
+            .query(Query::LocalMessageFiles {
+                account: rig.account,
+                message: missing,
+            })
+            .unwrap(),
+        Response::LocalMessageFiles(None)
+    );
+}
+
+#[test]
 fn reader_first_use_publishes_only_real_files_and_never_rebinds_a_reused_part() {
     let (rig, source) = reader(0);
     let secure = AttachmentRef {
@@ -310,4 +374,101 @@ fn cancellation_wins_before_commit_and_replays_never_change_pins() {
             .unwrap()
     );
     assert!(recent(&rig).groups.first().unwrap().retained.is_empty());
+}
+
+#[test]
+fn local_attachment_preview_uses_only_this_generation_and_charges_the_actual_source() {
+    use fluxmail_proto::LocalAttachmentPreview;
+    let (rig, source) = reader(1024);
+    // A reader fixture starts with the MIME body only. A search must
+    // resolve the exact attachment from the catalog, as the center does.
+    rig.engine
+        .query(Query::RefreshAttachmentIndex {
+            account: Some(rig.account),
+            before: None,
+            limit: 5,
+            cached_only: vec![rig.account],
+            download: false,
+        })
+        .unwrap();
+    assert!(rig.fx.storage.attachment_member(&source).unwrap());
+    let read = |file: &AttachmentRef, remaining| {
+        let Response::LocalAttachmentPreview(result) = rig
+            .engine
+            .query(Query::LocalAttachmentPreview {
+                source: file.clone(),
+                remaining,
+            })
+            .unwrap()
+        else {
+            panic!("local preview response expected")
+        };
+        result
+    };
+    let body_size = rig.fx.storage.body_len(source.message).unwrap().unwrap();
+    let none = LocalAttachmentPreview {
+        data: None,
+        inspected: 0,
+    };
+    assert_eq!(read(&source, body_size - 1), none);
+    assert_eq!(
+        read(&source, body_size),
+        LocalAttachmentPreview {
+            data: Some(Bytes(b"old".to_vec())),
+            inspected: body_size
+        }
+    );
+    let mut db = rig.fx.storage.clone();
+    assert!(!db.part_cached(source.message, &source.part).unwrap());
+    db.set_message_part(source.message, &source.part, b"old".to_vec())
+        .unwrap();
+    assert_eq!(read(&source, 2), none);
+    assert_eq!(
+        read(&source, 3),
+        LocalAttachmentPreview {
+            data: Some(Bytes(b"old".to_vec())),
+            inspected: 3
+        }
+    );
+    let mut stale = source.clone();
+    stale.generation = stale.generation.wrapping_add(1);
+    assert_eq!(read(&stale, u64::MAX), none);
+    let mut protected = source.clone();
+    protected.part = PartId("secure:1".into());
+    assert_eq!(read(&protected, u64::MAX), none);
+    assert!(recent(&rig).groups.is_empty());
+    assert!(
+        db.summaries(&[source.message])
+            .unwrap()
+            .iter()
+            .all(|m| !m.flags.seen)
+    );
+}
+
+#[test]
+fn comparing_files_skips_unknown_sources_and_does_not_record_use() {
+    let (rig, source) = reader(1024);
+    let mut wrong = source.clone();
+    wrong.generation = wrong.generation.wrapping_add(1);
+    let mut absent = source.clone();
+    absent.message = fluxmail_proto::MessageId::new(444);
+    let Response::CompareAttachments(report) = rig
+        .engine
+        .query(Query::CompareAttachments {
+            files: vec![wrong.clone(), absent.clone(), wrong.clone()],
+        })
+        .unwrap()
+    else {
+        panic!("comparison expected");
+    };
+    assert_eq!(report.unverified, vec![wrong, absent]);
+    assert!(report.identical.is_empty());
+    assert!(recent(&rig).groups.is_empty());
+    assert!(
+        rig.engine
+            .query(Query::CompareAttachments {
+                files: vec![source; fluxmail_proto::MAX_COMPARE_FILES + 1]
+            })
+            .is_err()
+    );
 }

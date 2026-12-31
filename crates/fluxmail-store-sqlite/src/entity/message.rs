@@ -36,6 +36,9 @@ pub struct Model {
     pub dirty: bool,
     #[sea_orm(column_type = "Text")]
     pub preview: Option<String>,
+    /// Mirrors `message_search.body IS NOT NULL` for cheap scope counts.
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub body_indexed: bool,
     /// The conversation: the lowest id among the messages linked together
     /// and the threads merged into it (see `threads`).
     #[sea_orm(default_value = 0)]

@@ -1165,6 +1165,37 @@ pub(crate) fn busy_except(
         .collect())
 }
 
+/// Local work must survive a failed upload. Only provisional copies are
+/// at risk. A queued move can be rolled back in place, and the original
+/// of a transfer can still acquire work while its copy is being sent.
+pub(crate) fn ensure_durable(storage: &dyn Storage, ids: &[MessageId]) -> Result<(), Error> {
+    let accounts = storage.pending_accounts(ids)?;
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    let selected: HashSet<_> = ids.iter().copied().collect();
+    for account in accounts {
+        for entry in storage.queued_ops(account)? {
+            if !matches!(entry.kind, OpKind::Append | OpKind::Copy) {
+                continue;
+            }
+            let pending = match Op::decode(&entry) {
+                Some(Op::Append { items, .. }) => items.iter().any(|id| selected.contains(id)),
+                Some(Op::Copy { items, .. }) => {
+                    items.iter().any(|copy| selected.contains(&copy.copy))
+                }
+                // An unreadable queue must not be taken as proof of delivery.
+                None => true,
+                _ => false,
+            };
+            if pending {
+                return Err(Error::CopyPending);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The messages, of any account, that are moving to another account: their
 /// copy waits in a queue for its server, and the original goes once the
 /// server holds it. Until then no structural change to the original is

@@ -22,7 +22,9 @@ pub enum RetentionAction {
 ///
 /// Messages that are snoozed, set aside or pinned, and those with a
 /// [`ReplyReminder`](crate::ReplyReminder) that has not fired, are left
-/// alone. The days of a message that came back from a snooze count from its
+/// alone. A local task, expense, retained attachment or calendar link also
+/// protects a message across labels of the same account.
+/// The days of a message that came back from a snooze count from its
 /// return ([`MessageSummary::returned_at`](crate::MessageSummary::returned_at)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RetentionPolicy {

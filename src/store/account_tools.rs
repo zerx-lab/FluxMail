@@ -641,14 +641,42 @@ impl Store {
         Ok(())
     }
 
-    /// The mailboxes a JMAP sign-in opens: the person's own and shared ones.
-    pub(crate) async fn jmap_accounts(self, account: AccountId) -> ServerData<Vec<JmapAccount>> {
-        self.ask(Query::JmapAccounts { account }, |response| match response {
-            Response::JmapAccounts(accounts) => Some(accounts),
-            _ => None,
-        })
-        .await
-        .into()
+    /// The server's mailbox list and, in default mode, the mailbox that
+    /// this sign-in actually opened. A failed lookup is not an unbound login.
+    pub(crate) async fn jmap_accounts(
+        self,
+        account: AccountId,
+        default: bool,
+    ) -> ServerData<(Vec<JmapAccount>, Option<String>)> {
+        let accounts = match self
+            .ask(Query::JmapAccounts { account }, |response| match response {
+                Response::JmapAccounts(accounts) => Some(accounts),
+                _ => None,
+            })
+            .await
+        {
+            Ok(accounts) => accounts,
+            Err(failure) => return Err(failure).into(),
+        };
+        let opened = if default {
+            match self.jmap_opened_account(account).await {
+                Ok(opened) => opened,
+                Err(message) => return ServerData::Failed(message),
+            }
+        } else {
+            None
+        };
+        ServerData::Ready((accounts, opened))
+    }
+
+    pub(crate) async fn jmap_opened_account(
+        self,
+        account: AccountId,
+    ) -> Result<Option<String>, Message> {
+        match self.query_raw(Query::JmapOpenedAccount { account }).await {
+            Ok(Response::JmapOpenedAccount(opened)) => Ok(opened),
+            _ => Err(Message::Label("accounts.mailboxes.binding_failed")),
+        }
     }
 
     /// The messages the server holds for a JMAP account whose mailbox is no

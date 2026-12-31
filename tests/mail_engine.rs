@@ -1288,11 +1288,34 @@ fn view_from_list_layout_reopens_the_moved_message_in_its_own_tab() -> Result<()
     app.wait_for("role:button[Not spam]")?;
     app.press("role:button[Close Meeting]")?;
     app.wait_for_gone("role:tab[Meeting]", GONE)?;
-    // The message sorts just past the first page. It stays on top until the
-    // next page loads, or the list centers its row there. Either way the
-    // message and this neighbor show.
-    app.wait_for("id:pane-mailbox >> text:Meeting")?;
-    app.wait_for("Spam 49")
+    // Spam 56 through 4 all sort before Meeting. When the direct lookup
+    // wins, Meeting stays above the newest row. When paging wins it is
+    // revealed in date order at the end, just below Spam 4.
+    const MEETING: &str = "id:pane-mailbox >> text:Meeting";
+    const OLDEST: &str = "id:pane-mailbox >> text:Spam 4";
+    app.wait_until("the moved row and its exact neighbors", GONE, |screen| {
+        let subjects = screen
+            .texts()
+            .into_iter()
+            .filter(|text| *text == "Meeting" || text.starts_with("Spam "))
+            .collect::<Vec<_>>();
+        subjects.starts_with(&["Meeting", "Spam 56", "Spam 55"])
+            || subjects.ends_with(&["Spam 5", "Spam 4", "Meeting"])
+    })?;
+    app.press(MEETING)?;
+    app.wait_for("role:tab[Meeting]")?;
+    app.wait_for("Meet tomorrow.")?;
+    app.wait_for("role:button[Not spam]")?;
+    app.press("role:button[Close Meeting]")?;
+    app.wait_for_gone("role:tab[Meeting]", GONE)?;
+    // Even the detached-first path must load the rows beyond the first 50.
+    app.wait_for(MEETING)?;
+    app.wait_for_gone(LOAD_MORE, GONE)?;
+    if !app.screen().matches(OLDEST)? {
+        app.scroll(MEETING, px(5000.0))?;
+    }
+    app.wait_for(OLDEST)?;
+    app.wait_for("id:pane-mailbox >> text:Spam 6")
 }
 
 #[test]

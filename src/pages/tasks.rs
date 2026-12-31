@@ -1,6 +1,9 @@
 //! The outbox: title-bar bell popover on desktop and modal dialog on compact
 //! screens, showing live outgoing queue items plus recent completed tasks.
 
+mod reply;
+pub(crate) use reply::{calendar_time, reply_delivery, reply_status};
+
 use fluxmail_proto::{
     BlindCopy, BlindCopyState, ComposeId, OperationId, OperationKind, OutboxId, OutboxItem,
     OutboxKind, OutboxState, PendingOperation,
@@ -223,26 +226,57 @@ struct OutboxRequest {
     id: OutboxId,
     action: OutboxAction,
     subject: SharedString,
+    returned: bool,
+    invitation: bool,
 }
 
 impl OutboxRequest {
     async fn run(self, store: Store, nav: Nav, leave: impl Fn()) -> Result<(), Message> {
-        match self.action {
+        let result = match self.action {
             OutboxAction::Retry => store.retry_outgoing(self.id).await,
             OutboxAction::Edit => super::edit_outgoing(store, nav, self.id, leave).await,
             OutboxAction::Cancel => {
+                let (title, hint, confirm) = if self.returned {
+                    (
+                        "compose.outbox.returned.delete_title",
+                        "compose.outbox.returned.delete_hint",
+                        "compose.outbox.returned.delete_confirm",
+                    )
+                } else {
+                    (
+                        "compose.outbox.cancel_title",
+                        "compose.outbox.cancel_hint",
+                        "compose.outbox.cancel_confirm",
+                    )
+                };
                 let confirmed = ui::confirm_destructive(
-                    nsh_core::t!("compose.outbox.cancel_title", subject = self.subject),
-                    "compose.outbox.cancel_hint",
-                    "compose.outbox.cancel_confirm",
+                    nsh_core::t!(title, subject = self.subject),
+                    hint,
+                    confirm,
                 )
                 .await?;
                 if confirmed {
+                    // A different reply can have replaced this one while
+                    // the question was open. Never act on its successor.
+                    if self.invitation
+                        && !store.current_outbox().await?.iter().any(|item| {
+                            item.id == self.id
+                                && item.invitation_reply.is_some()
+                                && self.action.available(item)
+                        })
+                    {
+                        return Err(Message::Label("calendar.delivery.changed"));
+                    }
                     store.cancel_outgoing(self.id).await
                 } else {
                     Ok(())
                 }
             }
+        };
+        if self.invitation {
+            result.map_err(Message::for_invitation_reply)
+        } else {
+            result
         }
     }
 }
@@ -260,15 +294,7 @@ impl OutboxAction {
                     && item.scheduled.is_none_or(|scheduled| !scheduled.on_server)
                     && item.undo.is_none_or(|undo| !undo.on_server)
             }
-            Self::Cancel => {
-                if let Some(scheduled) = item.scheduled {
-                    return scheduled.cancelable && !scheduled.cancellation_requested;
-                }
-                if let Some(undo) = item.undo {
-                    return !undo.cancellation_requested;
-                }
-                !matches!(item.state, OutboxState::Working)
-            }
+            Self::Cancel => Store::can_cancel_outgoing(item),
         }
     }
 }
@@ -298,7 +324,9 @@ fn active_task_row(
             action.available(it).then(|| OutboxRequest {
                 id: it.id,
                 action,
-                subject: task_subject(&it.subject),
+                subject: reply::subject(it),
+                returned: it.state == OutboxState::Returned,
+                invitation: it.invitation_reply.is_some(),
             })
         });
         if let Some(req) = req {
@@ -339,6 +367,16 @@ fn active_task_row(
                         }),
                 ),
         )
+        .child(when(
+            move || {
+                item.with(|it| {
+                    it.invitation_reply
+                        .as_ref()
+                        .is_some_and(|reply| reply.recurrence_id.is_some())
+                })
+            },
+            move || ui::note(move || item.with(|it| reply::instance(it).unwrap_or_default())),
+        ))
         .child(when(
             move || item.with(|it| it.scheduled.is_some()),
             move || {
@@ -413,11 +451,13 @@ fn active_task_row(
                     .child(when(
                         move || available(OutboxAction::Cancel),
                         move || {
-                            ui::sized_button(
-                                Variant::Ghost,
-                                ButtonSize::Xs,
-                                tr("compose.outbox.cancel"),
-                            )
+                            ui::sized_button(Variant::Ghost, ButtonSize::Xs, move || {
+                                if item.with(|it| it.state == OutboxState::Returned) {
+                                    nsh_core::t!("compose.outbox.returned.delete")
+                                } else {
+                                    nsh_core::t!("compose.outbox.cancel")
+                                }
+                            })
                             .disabled(move || pending.with(Option::is_some))
                             .on_press(move || run(OutboxAction::Cancel))
                         },
@@ -683,6 +723,7 @@ fn status_key(item: &OutboxItem) -> &'static str {
         "compose.outbox.scheduled"
     } else {
         match (item.kind, &item.state) {
+            (_, OutboxState::Returned) => "compose.outbox.returned.status",
             (_, OutboxState::Failed(_)) => outbox_failure(item),
             (OutboxKind::Send, _) if item.accepted && !item.partial => {
                 if item.undelivered.is_empty() {
@@ -777,6 +818,19 @@ mod tests {
     }
 
     #[test]
+    fn a_returned_message_is_available_only_to_edit_or_delete() {
+        let item = OutboxItem {
+            state: OutboxState::Returned,
+            scheduled: None,
+            ..held()
+        };
+        assert_eq!(status_key(&item), "compose.outbox.returned.status");
+        assert!(!OutboxAction::Retry.available(&item));
+        assert!(OutboxAction::Edit.available(&item));
+        assert!(OutboxAction::Cancel.available(&item));
+    }
+
+    #[test]
     fn a_server_hold_already_canceling_cannot_be_canceled_again() {
         let item = held();
         assert!(!OutboxAction::Cancel.available(&item));
@@ -803,6 +857,7 @@ mod tests {
             }),
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         }
     }

@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    ArchiveFormat, Auth, Command, Event, ExportSource, ImportReport, MailboxRole, MessageFlags,
-    MessageFormat, MessageId, Pop3Retention, Pop3Settings, Query, Response, Screening,
-    ServerSettings,
+    AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Auth, Bytes, Command,
+    Event, ExportReport, ExportSource, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS,
+    MailImportSource, MailboxId, MailboxRole, MessageFlags, MessageFormat, MessageId,
+    Pop3MaildirInbox, Pop3Retention, Pop3Settings, Query, Response, Screening, ServerSettings,
 };
 
 use super::super::acceptance::{
@@ -11,10 +12,10 @@ use super::super::acceptance::{
 };
 use crate::engine::rig::{Rig, server};
 use crate::testing::{Call, FakeFiles, Fixture, MemoryStorage, imap_settings, unseen};
-use crate::{Engine, FileEntry, FileError, FileErrorKind, FileWriter, Files, Storage};
+use crate::{Engine, FileEntry, FileError, FileErrorKind, FileWriter, Files, Services, Storage};
 
 /// A file system that reads `left` more files, then fails until it is set
-/// again.
+/// again. A file that holds `interrupted` cannot be read either.
 #[derive(Clone)]
 struct FailingReads {
     files: FakeFiles,
@@ -47,8 +48,22 @@ impl Files for FailingReads {
         *left = left
             .checked_sub(1)
             .ok_or_else(|| FileError::new(FileErrorKind::Io, "the disk is gone"))?;
-        self.files.read(path)
+        let data = self.files.read(path)?;
+        if data == b"interrupted" {
+            return Err(FileError::new(FileErrorKind::Io, "a bad sector"));
+        }
+        Ok(data)
     }
+}
+
+/// The fixture's services, with no file readable that holds `interrupted`.
+fn interrupting(fx: &Fixture) -> Services {
+    let mut services = fx.services();
+    services.files = Box::new(FailingReads {
+        files: fx.files.clone(),
+        left: Arc::new(Mutex::new(usize::MAX)),
+    });
+    services
 }
 
 fn with_id(id: &str, subject: &str) -> String {
@@ -69,10 +84,8 @@ fn imports(engine: &Engine, run: impl FnOnce()) -> Vec<ImportReport> {
         .collect()
 }
 
-#[test]
-fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_rest() {
-    let fx = Fixture::new();
-    let account = fx.account("ada@example.com").id;
+fn local_archive(fx: &Fixture, address: &str) -> (AccountId, MailboxId) {
+    let account = fx.account(address).id;
     let imap = imap_settings();
     fx.storage
         .clone()
@@ -95,6 +108,226 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
         .unwrap()
         .mailbox
         .id;
+    (account, mailbox)
+}
+
+#[test]
+fn a_pop3_tree_keeps_the_server_inbox_and_uidls_and_reuses_only_a_confirmed_local_folder() {
+    let fx = Fixture::new();
+    let (account, archive) = local_archive(&fx, "ada@example.com");
+    let (other, _) = local_archive(&fx, "grace@example.com");
+    let mut storage = fx.storage.clone();
+    let inbox = storage.seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let remote = storage.seed_message(inbox, 1, "On server", 10).id;
+    storage
+        .mark_downloaded(account, &["uidl-1".to_owned()], 20)
+        .unwrap();
+    let before = storage.downloaded_uidls(account).unwrap();
+    let foreign = storage
+        .create_local_mailbox(other, vec!["Imported".into()], MailboxRole::Other)
+        .unwrap()
+        .mailbox
+        .id;
+    let root = with_id("one@x", "Restore me");
+    fx.files.put("box/new/one", root.as_bytes());
+    fx.files
+        .put("box/.Kept/cur/two", with_id("two@x", "Second").as_bytes());
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let run = |request, name: &str, mailbox, messages| {
+        engine.execute(Command::ImportMailTracked {
+            request: Bytes(vec![request; ImportReport::REQUEST_BYTES]),
+            source: MailImportSource::Pop3MaildirTree {
+                account,
+                path: "box".to_owned(),
+                inbox: Pop3MaildirInbox {
+                    name: name.to_owned(),
+                    mailbox,
+                    messages,
+                },
+            },
+            checks: Vec::new(),
+        })
+    };
+    assert!(run(1, "Imported", Some(foreign), 1).is_err());
+    assert!(run(2, "INBOX", Some(inbox), 1).is_err());
+    assert!(run(3, "Imported", None, 2).is_err());
+    assert!(run(4, "kept", None, 1).is_err());
+    assert!(run(5, "Kept", Some(archive), 1).is_err());
+    assert!(storage.listing(archive).is_empty());
+    let reports = imports(&engine, || run(6, "Imported", None, 1).unwrap());
+    let first = reports.first().unwrap();
+    assert_eq!((first.stored, first.skipped), (2, 0));
+    let saved = first.local_inbox.unwrap();
+    let destination = storage.mailbox(saved).unwrap().unwrap();
+    assert!(destination.local);
+    assert_eq!(destination.mailbox.account, account);
+    assert_eq!(destination.mailbox.path, ["Imported"]);
+    assert!(run(7, "Imported", None, 1).is_err());
+    let again = imports(&engine, || run(8, "Imported", Some(saved), 1).unwrap());
+    let second = again.first().unwrap();
+    assert_eq!((second.stored, second.skipped), (0, 2));
+    assert_eq!(second.local_inbox, Some(saved));
+    assert_eq!(storage.listing(archive).len(), 1);
+    assert_eq!(storage.listing(inbox).first().unwrap().id, remote);
+    assert_eq!(storage.listing(inbox).len(), 1);
+    assert_eq!(storage.downloaded_uidls(account).unwrap(), before);
+    assert!(storage.listing(foreign).is_empty());
+    let local_id = storage.listing(saved).first().unwrap().id;
+    assert_eq!(
+        storage.message_body(local_id).unwrap().unwrap(),
+        root.as_bytes()
+    );
+    assert!(pending_kinds(&engine).is_empty());
+}
+
+#[test]
+fn a_pop3_tree_retry_pins_the_created_inbox_even_when_it_has_no_message_ids() {
+    let fx = Fixture::new();
+    let (account, archive) = local_archive(&fx, "ada@example.com");
+    fx.files.put("box/cur/one", PLAIN);
+    fx.files.put("box/.Kept/cur/two", b"interrupted");
+    let engine = Engine::new(interrupting(&fx), crate::testing::manual_sync(50));
+    let run = |request, mailbox, checks| {
+        engine.execute(Command::ImportMailTracked {
+            request: Bytes(vec![request; ImportReport::REQUEST_BYTES]),
+            source: MailImportSource::Pop3MaildirTree {
+                account,
+                path: "box".to_owned(),
+                inbox: Pop3MaildirInbox {
+                    name: "Imported".into(),
+                    mailbox,
+                    messages: 1,
+                },
+            },
+            checks,
+        })
+    };
+    let failed = imports(&engine, || run(1, None, Vec::new()).unwrap());
+    let failed = failed.first().unwrap();
+    assert!(failed.failure.is_some());
+    assert_eq!(failed.checks.len(), 1);
+    let saved = failed.local_inbox.unwrap();
+    fx.files.put("box/.Kept/cur/two", QUOTING);
+    let finished = imports(&engine, || {
+        run(2, Some(saved), failed.checks.clone()).unwrap()
+    });
+    let finished = finished.first().unwrap();
+    assert_eq!((finished.stored, finished.skipped), (1, 1));
+    assert_eq!(fx.storage.listing(saved).len(), 1);
+    assert_eq!(fx.storage.listing(archive).len(), 1);
+    let mut storage = fx.storage.clone();
+    storage.delete_mailbox(saved).unwrap();
+    let replacement = storage
+        .create_local_mailbox(account, vec!["Imported".into()], MailboxRole::Other)
+        .unwrap();
+    assert!(run(3, Some(saved), failed.checks.clone()).is_err());
+    assert!(storage.listing(replacement.mailbox.id).is_empty());
+}
+
+#[test]
+fn tracked_imports_publish_their_own_receipt_even_for_the_same_mailbox() {
+    let fx = Fixture::new();
+    let (account, mailbox) = local_archive(&fx, "ada@example.com");
+    fx.files.put("box/cur/01", PLAIN);
+    fx.files.put("box/cur/02", QUOTING);
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let file = MailImportSource::File {
+        mailbox,
+        format: MessageFormat::Eml,
+        data: Bytes(PLAIN.to_vec()),
+    };
+    let directory = MailImportSource::Maildir {
+        mailbox,
+        path: "box".to_owned(),
+    };
+    let run = |request, source| {
+        engine.execute(Command::ImportMailTracked {
+            request,
+            source,
+            checks: Vec::new(),
+        })
+    };
+    let invalid = imports(&engine, || {
+        for len in [
+            0,
+            ImportReport::REQUEST_BYTES - 1,
+            ImportReport::REQUEST_BYTES + 1,
+        ] {
+            assert!(run(Bytes(vec![0; len]), file.clone()).is_err());
+        }
+    });
+    assert!(invalid.is_empty());
+    assert!(fx.storage.listing(mailbox).is_empty());
+
+    let one = Bytes(vec![1; ImportReport::REQUEST_BYTES]);
+    let two = Bytes(vec![2; ImportReport::REQUEST_BYTES]);
+    let start = std::sync::Barrier::new(2);
+    let reports = imports(&engine, || {
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                run(one.clone(), file).unwrap();
+            });
+            start.wait();
+            run(two.clone(), directory).unwrap();
+            first.join().unwrap();
+        });
+    });
+    assert_eq!(reports.len(), 2);
+    for (request, stored) in [(one, 1), (two, 2)] {
+        let report = reports
+            .iter()
+            .find(|r| r.request.as_ref() == Some(&request))
+            .unwrap();
+        assert_eq!((report.account, report.mailbox), (account, Some(mailbox)));
+        assert_eq!((report.stored, report.skipped), (stored, 0));
+        assert!(report.checks.is_empty() && report.failure.is_none());
+    }
+    assert_eq!(fx.storage.listing(mailbox).len(), 3);
+}
+
+#[test]
+fn a_tracked_retry_reports_its_own_request_and_checks_only_the_prior_copies() {
+    let fx = Fixture::new();
+    let (_, mailbox) = local_archive(&fx, "ada@example.com");
+    for index in 0..20 {
+        fx.files.put(&format!("box/cur/{index:02}"), PLAIN);
+    }
+    fx.files.put("box/cur/20", b"interrupted");
+    let engine = Engine::new(interrupting(&fx), crate::testing::manual_sync(50));
+    let run = |id, checks| {
+        let request = Bytes(vec![id; ImportReport::REQUEST_BYTES]);
+        let mut reports = imports(&engine, || {
+            engine
+                .execute(Command::ImportMailTracked {
+                    request: request.clone(),
+                    source: MailImportSource::Maildir {
+                        mailbox,
+                        path: "box".to_owned(),
+                    },
+                    checks,
+                })
+                .unwrap();
+        });
+        assert_eq!(reports.len(), 1);
+        let report = reports.pop().unwrap();
+        assert_eq!(report.request, Some(request));
+        report
+    };
+    let first = run(1, Vec::new());
+    assert!(first.failure.is_some());
+    assert_eq!((first.stored, first.checks.len()), (20, 20));
+    fx.files.put("box/cur/20", PLAIN);
+    let retry = run(2, first.checks);
+    assert_eq!((retry.stored, retry.skipped), (1, 20));
+    assert!(retry.failure.is_none() && retry.checks.is_empty());
+    assert_eq!(fx.storage.listing(mailbox).len(), 21);
+}
+
+#[test]
+fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_rest() {
+    let fx = Fixture::new();
+    let (account, mailbox) = local_archive(&fx, "ada@example.com");
     for index in 0..50 {
         fx.files.put(
             &format!("box/cur/{index:02}.M:2,S"),
@@ -132,11 +365,15 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
     assert_eq!(
         reports,
         [ImportReport {
+            request: None,
+            local_inbox: None,
             account,
             mailbox: Some(mailbox),
             stored: 30,
             skipped: 20,
+            left_out: 0,
             unconfirmed: 0,
+            checks: Vec::new(),
             failure: None,
         }]
     );
@@ -150,6 +387,97 @@ fn an_import_that_fails_midway_says_what_it_kept_and_a_retry_brings_only_the_res
     subjects.dedup();
     assert_eq!(subjects.len(), 50);
     assert_eq!(fx.storage.listing(mailbox).len(), 50);
+}
+
+#[test]
+fn a_retry_checks_the_exact_original_at_each_position_without_collapsing_equal_mail() {
+    let fx = Fixture::new();
+    let (account, mailbox) = local_archive(&fx, "ada@example.com");
+    let (_, other) = local_archive(&fx, "grace@example.com");
+    let moved = fx
+        .storage
+        .clone()
+        .create_local_mailbox(account, vec!["Moved".to_owned()], MailboxRole::Other)
+        .unwrap()
+        .mailbox
+        .id;
+    for index in 0..22 {
+        fx.files.put(&format!("box/cur/{index:02}"), PLAIN);
+    }
+    fx.files.put("box/cur/20", b"interrupted");
+    let engine = Engine::new(interrupting(&fx), crate::testing::manual_sync(50));
+    let initial = imports(&engine, || {
+        engine
+            .execute(Command::ImportMaildir {
+                mailbox,
+                path: "box".to_owned(),
+            })
+            .unwrap();
+    });
+    let first = initial.first().unwrap();
+    assert_eq!((first.stored, first.checks.len()), (20, 20));
+    let retry = |mailbox, checks| Command::RetryMailImport {
+        source: MailImportSource::Maildir {
+            mailbox,
+            path: "box".to_owned(),
+        },
+        checks,
+    };
+    let mut checks = first.checks.iter().copied();
+    let check = checks.next().unwrap();
+    let second = checks.next().unwrap();
+    assert!(
+        engine
+            .execute(retry(mailbox, vec![check; MAX_IMPORT_CHECKS + 1]))
+            .is_err()
+    );
+    assert!(engine.execute(retry(mailbox, vec![check, check])).is_err());
+    assert_eq!(fx.storage.listing(mailbox).len(), 20);
+
+    // Another attempt fails at the very same point. It must not duplicate
+    // the 20 identical originals or forget their evidence.
+    let again = imports(&engine, || {
+        engine
+            .execute(retry(mailbox, first.checks.clone()))
+            .unwrap();
+    });
+    let again = again.first().unwrap();
+    assert_eq!((again.stored, again.skipped), (0, 20));
+    assert_eq!(again.checks, first.checks);
+
+    fx.files.put("box/cur/20", PLAIN);
+    let mut storage = fx.storage.clone();
+    storage.delete_messages(&[check.message]).unwrap();
+    storage
+        .move_messages(&[second.message], moved, false)
+        .unwrap();
+    fx.files.put("box/cur/02", QUOTING);
+    let done = imports(&engine, || {
+        engine
+            .execute(retry(mailbox, again.checks.clone()))
+            .unwrap();
+    });
+    let done = done.first().unwrap();
+    assert_eq!((done.stored, done.skipped), (5, 17));
+    assert!(done.checks.is_empty() && done.failure.is_none());
+    assert_eq!(storage.listing(mailbox).len(), 23);
+    assert_eq!(storage.listing(moved).len(), 1);
+
+    // Another account has none of these copies. Even fabricated checks
+    // with its mailbox id cannot cause an omission.
+    let foreign = first
+        .checks
+        .iter()
+        .map(|check| fluxmail_proto::ImportCheck {
+            mailbox: other,
+            ..*check
+        })
+        .collect();
+    let imported = imports(&engine, || {
+        engine.execute(retry(other, foreign)).unwrap();
+    });
+    assert_eq!(imported.first().unwrap().stored, 22);
+    assert_eq!(storage.listing(other).len(), 22);
 }
 
 #[test]
@@ -344,15 +672,19 @@ fn a_message_exported_from_a_folder_is_not_imported_into_it_again() {
     assert_eq!((reports[0].stored, reports[0].skipped), (0, 1));
 }
 
-/// A file system where the messages `doomed` are deleted from `storage` as
-/// the first message of an export is written.
-struct DeletingFiles {
-    files: FakeFiles,
-    storage: MemoryStorage,
-    doomed: Mutex<Vec<MessageId>>,
+enum DuringExport {
+    Delete(Vec<MessageId>),
+    Move(MessageId, MailboxId),
 }
 
-impl Files for DeletingFiles {
+/// Simulate a sync changing the mail as the first export file is opened.
+struct ChangingFiles {
+    files: FakeFiles,
+    storage: MemoryStorage,
+    change: Mutex<Option<DuringExport>>,
+}
+
+impl Files for ChangingFiles {
     fn join(&self, dir: &str, name: &str) -> String {
         self.files.join(dir, name)
     }
@@ -362,8 +694,16 @@ impl Files for DeletingFiles {
     }
 
     fn create(&self, path: &str) -> Result<Box<dyn FileWriter>, FileError> {
-        let doomed = std::mem::take(&mut *self.doomed.lock().unwrap());
-        self.storage.clone().delete_messages(&doomed).unwrap();
+        let mut storage = self.storage.clone();
+        match self.change.lock().unwrap().take() {
+            Some(DuringExport::Delete(doomed)) => {
+                storage.delete_messages(&doomed).unwrap();
+            }
+            Some(DuringExport::Move(id, to)) => {
+                storage.move_messages(&[id], to, false).unwrap();
+            }
+            None => {}
+        }
         self.files.create(path)
     }
 
@@ -390,6 +730,126 @@ fn big(subject: &str) -> Vec<u8> {
         raw.extend_from_slice(b"\r\n");
     }
     raw
+}
+
+fn report(response: Response) -> ExportReport {
+    match response {
+        Response::ExportMailbox(report)
+        | Response::ExportAccount(report)
+        | Response::ExportArchive(report) => report,
+        response => panic!("unexpected response: {response:?}"),
+    }
+}
+
+#[test]
+fn local_only_exports_skip_missing_originals_without_fetching_them() {
+    let fx = server();
+    fx.server.deliver_raw("INBOX", PLAIN, unseen());
+    fx.server
+        .deliver_raw("INBOX", QUOTING, everything_but_unread());
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let plain = rig.id_of(inbox, "Plain");
+    rig.fx
+        .storage
+        .clone()
+        .set_message_body(plain, PLAIN.to_vec(), String::new())
+        .unwrap();
+    rig.fx.files.put("out/.keep", b"");
+    rig.fx.server.clear_calls();
+
+    let export = |scope, format, path: &str| {
+        report(
+            rig.engine
+                .query(Query::ExportArchive {
+                    scope,
+                    format,
+                    source: ArchiveSource::LocalOnly,
+                    path: path.to_owned(),
+                })
+                .unwrap(),
+        )
+    };
+    let all = export(
+        ArchiveScope::Account(rig.account),
+        ArchiveFormat::Maildir,
+        "out/tree",
+    );
+    assert_eq!((all.messages, all.skipped, all.unreadable), (1, 0, 1));
+    let files = rig.fx.files.paths();
+    let path = files
+        .iter()
+        .find(|name| name.starts_with("out/tree/new/"))
+        .unwrap();
+    assert_eq!(rig.fx.files.file(path).unwrap(), PLAIN);
+
+    let limited = |filter, path| {
+        export(
+            ArchiveScope::Mailbox {
+                mailbox: inbox,
+                filter,
+            },
+            ArchiveFormat::Mbox,
+            path,
+        )
+    };
+    let unread = limited(ArchiveFilter::Unread, "out/unread");
+    assert_eq!((unread.messages, unread.unreadable), (1, 0));
+    let starred = limited(ArchiveFilter::Starred, "out/starred");
+    assert_eq!((starred.messages, starred.unreadable), (0, 1));
+    assert_eq!(rig.fx.server.raw_fetches(), 0);
+}
+
+#[test]
+fn exporting_selected_ids_across_accounts_is_ordered_bounded_and_exact() {
+    let fx = Fixture::new();
+    let mut storage = fx.storage.clone();
+    let mut add = |address, subject: &str, cached: bool| {
+        let account = fx.account(address).id;
+        let mailbox = storage
+            .create_local_mailbox(account, vec!["Kept".to_owned()], MailboxRole::Archive)
+            .unwrap()
+            .mailbox
+            .id;
+        let messages = [subject, "Unselected"].map(|name| crate::NewMessage {
+            subject: name.to_owned(),
+            raw: cached.then(|| with_id(name, name).into_bytes()),
+            ..Default::default()
+        });
+        storage
+            .insert_messages(mailbox, messages.into())
+            .unwrap()
+            .added
+            .into_iter()
+            .find(|message| message.subject == subject)
+            .unwrap()
+            .id
+    };
+    let first = add("ada@example.com", "First", true);
+    let second = add("bob@example.com", "Second", true);
+    let missing = add("cora@example.com", "Missing", false);
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    fx.files.put("out/.keep", b"");
+    let export = |ids, format| {
+        engine.query(Query::ExportArchive {
+            scope: ArchiveScope::Messages(ids),
+            format,
+            source: ArchiveSource::LocalOnly,
+            path: "out/selection".to_owned(),
+        })
+    };
+    assert!(export(vec![], ArchiveFormat::Mbox).is_err());
+    assert!(export(vec![first; MAX_ARCHIVE_SELECTION + 1], ArchiveFormat::Mbox).is_err());
+    assert!(export(vec![first], ArchiveFormat::Maildir).is_err());
+    assert_eq!(fx.files.paths(), ["out/.keep"]);
+
+    let ids = vec![second, MessageId::new(9999), second, missing, first];
+    let done = report(export(ids, ArchiveFormat::Mbox).unwrap());
+    assert_eq!((done.messages, done.skipped, done.unreadable), (2, 1, 1));
+    let file = String::from_utf8(fx.files.file("out/selection").unwrap()).unwrap();
+    assert_eq!(file.matches("Subject: Second").count(), 1);
+    assert!(file.find("Subject: Second").unwrap() < file.find("Subject: First").unwrap());
+    assert!(!file.contains("Unselected"));
 }
 
 #[test]
@@ -496,6 +956,100 @@ fn an_export_goes_on_past_a_message_the_server_refuses_and_counts_it() {
     let text = String::from_utf8_lossy(&file);
     assert!(text.contains("Subject: One") && text.contains("Subject: Three"));
     assert!(!text.contains("Subject: Two"), "{text}");
+}
+
+#[test]
+fn mislabeled_files_cannot_queue_an_upload_or_create_an_empty_message() {
+    let rig = Rig::new(server());
+    let mailbox = rig.mailbox("Archive").id;
+    for (format, bytes) in [
+        (MessageFormat::Eml, &b"%PDF-1.7\nBinary"[..]),
+        (MessageFormat::Eml, b"{\"format\":1}"),
+        (
+            MessageFormat::Mbox,
+            b"From - Mon Dec  1 00:00:00 2025\nplain text\n",
+        ),
+    ] {
+        assert!(import(&rig.engine, mailbox, format, bytes).is_err());
+    }
+    rig.fx.files.put("box/cur/1.M1:2,S", b"not a message");
+    rig.fx.files.put("box/cur/2.M2:2,S", b"nor is this");
+    assert!(
+        rig.engine
+            .execute(Command::ImportMaildir {
+                mailbox,
+                path: "box".to_owned()
+            })
+            .is_err()
+    );
+    assert!(rig.messages(mailbox).is_empty());
+    assert!(pending_kinds(&rig.engine).is_empty());
+}
+
+/// A header line that lost its indent, as some mail carries.
+const BROKEN_HEADER: &str = "Subject: Broken\r\nlost its indent\r\n\r\nHello\r\n";
+
+#[test]
+fn a_broken_header_does_not_keep_an_archive_out_and_what_is_no_mail_is_counted() {
+    let fx = Fixture::new();
+    let (_, mailbox) = local_archive(&fx, "ada@example.com");
+    fx.files.put("box/cur/1", BROKEN_HEADER.as_bytes());
+    fx.files.put("box/cur/2", b"not a message");
+    fx.files.put("box/cur/3", PLAIN);
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+
+    let reports = imports(&engine, || {
+        engine
+            .execute(Command::ImportMaildir {
+                mailbox,
+                path: "box".to_owned(),
+            })
+            .unwrap();
+    });
+    let [report] = reports.as_slice() else {
+        panic!("one report expected: {reports:?}");
+    };
+    assert_eq!((report.stored, report.left_out), (2, 1));
+    assert!(report.failure.is_none());
+}
+
+#[test]
+fn an_unquoted_from_line_of_a_body_stays_in_its_message_where_a_chunk_ends() {
+    let fx = Fixture::new();
+    let (_, mailbox) = local_archive(&fx, "ada@example.com");
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let separator = "From - Mon Dec  1 00:00:00 2025\n";
+    // Twenty messages are stored at a time: the last of them has the line.
+    let file: String = (0..22)
+        .map(|index| {
+            let tail = if index == 19 {
+                format!("\n{separator}the rest of it\n")
+            } else {
+                String::new()
+            };
+            format!("{separator}Subject: Mail {index}\n\nHello\n{tail}\n")
+        })
+        .collect();
+
+    let reports = imports(&engine, || {
+        import(&engine, mailbox, MessageFormat::Mbox, file.as_bytes()).unwrap();
+    });
+
+    let [report] = reports.as_slice() else {
+        panic!("one report expected: {reports:?}");
+    };
+    assert_eq!((report.stored, report.left_out), (22, 0));
+    let listed = fx.storage.listing(mailbox);
+    let cut = listed
+        .iter()
+        .find(|message| message.subject == "Mail 19")
+        .unwrap();
+    let raw = fx.storage.message_body(cut.id).unwrap().unwrap();
+    assert!(
+        raw.ends_with(b"Hello\r\n\r\nFrom - Mon Dec  1 00:00:00 2025\r\nthe rest of it\r\n"),
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
 }
 
 #[test]
@@ -653,10 +1207,10 @@ fn mail_deleted_during_an_export_does_not_end_it() {
     // The last one of the first page, and one further down.
     let doomed = vec![listed[99].id, listed[180].id];
     let mut services = fx.services();
-    services.files = Box::new(DeletingFiles {
+    services.files = Box::new(ChangingFiles {
         files: fx.files.clone(),
         storage: fx.storage.clone(),
-        doomed: Mutex::new(doomed),
+        change: Mutex::new(Some(DuringExport::Delete(doomed))),
     });
     let engine = Engine::new(services, crate::testing::manual_sync(50));
 
@@ -665,6 +1219,80 @@ fn mail_deleted_during_an_export_does_not_end_it() {
 
     assert_eq!((done.messages, done.skipped), (248, 2));
     assert_eq!(fx.files.paths().len(), 248);
+}
+
+#[test]
+fn an_account_export_writes_a_moved_message_once_where_it_was_listed() {
+    for (format, move_first) in [
+        (ArchiveFormat::Mbox, false),
+        (ArchiveFormat::Maildir, false),
+        // The first original has already been read when its Maildir file
+        // opens. It must not turn up again in the second folder.
+        (ArchiveFormat::Maildir, true),
+    ] {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.com").id;
+        let seed = |name: &str, role, body: &[u8]| {
+            let mut storage = fx.storage.clone();
+            let folder = storage
+                .create_local_mailbox(account, vec![name.to_owned()], role)
+                .unwrap()
+                .mailbox
+                .id;
+            let id = storage.seed_message(folder, 1, name, 123).id;
+            storage
+                .set_message_body(id, body.to_vec(), String::new())
+                .unwrap();
+            (folder, id)
+        };
+        let (inbox, first) = seed("Inbox", MailboxRole::Inbox, PLAIN);
+        let (archive, second) = seed("Archive", MailboxRole::Archive, QUOTING);
+        let change = if move_first {
+            DuringExport::Move(first, archive)
+        } else {
+            DuringExport::Move(second, inbox)
+        };
+        let mut services = fx.services();
+        services.files = Box::new(ChangingFiles {
+            files: fx.files.clone(),
+            storage: fx.storage.clone(),
+            change: Mutex::new(Some(change)),
+        });
+        let engine = Engine::new(services, crate::testing::manual_sync(50));
+        let done = report(
+            engine
+                .query(Query::ExportArchive {
+                    scope: ArchiveScope::Account(account),
+                    source: ArchiveSource::LocalOnly,
+                    format,
+                    path: "tree".to_owned(),
+                })
+                .unwrap(),
+        );
+        assert_eq!((done.messages, done.skipped), (2, 0), "{format:?}");
+        assert_eq!(done.unreadable, 0);
+        let (archived, inboxed): (Vec<_>, Vec<_>) = fx
+            .files
+            .paths()
+            .into_iter()
+            .partition(|path| path.contains("Archive"));
+        for (paths, here, elsewhere) in [
+            (inboxed, "Subject: Plain", "Subject: Quoting"),
+            (archived, "Subject: Quoting", "Subject: Plain"),
+        ] {
+            let text: String = paths
+                .iter()
+                .filter_map(|path| fx.files.file(path))
+                .map(|data| String::from_utf8_lossy(&data).into_owned())
+                .collect();
+            assert_eq!(text.matches(here).count(), 1, "{format:?}: {text}");
+            assert!(!text.contains(elsewhere), "{format:?}: {text}");
+        }
+        assert_eq!(
+            fx.storage.listing(archive).len(),
+            if move_first { 2 } else { 0 }
+        );
+    }
 }
 
 #[test]
@@ -692,6 +1320,41 @@ fn folders_of_one_name_in_and_beside_the_inbox_export_apart() {
     assert_eq!(mail_in(".Archive"), [PLAIN], "{paths:?}");
     assert_eq!(mail_in(".INBOX.Archive"), [QUOTING], "{paths:?}");
     assert_eq!(mail_in(".Work"), [PLAIN], "{paths:?}");
+}
+
+#[test]
+fn a_maildir_tree_checks_subfolder_names_before_importing_the_inbox() {
+    let rig = Rig::new(server());
+    let inbox = rig.mailbox("INBOX").id;
+    let before = rig.fx.storage.mailbox_list(rig.account);
+    for (index, bad) in [".A..B", ".100%", "Projects", ".%41"].iter().enumerate() {
+        let tree = format!("bad{index}");
+        rig.fx.files.put(&format!("{tree}/cur/one"), PLAIN);
+        rig.fx.files.put(&format!("{tree}/.A/new/two"), QUOTING);
+        rig.fx.files.put(&format!("{tree}/{bad}/cur/three"), PLAIN);
+        let reports = imports(&rig.engine, || {
+            let error = rig
+                .engine
+                .execute(Command::ImportMaildirTree {
+                    account: rig.account,
+                    path: tree,
+                })
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidTransfer(_)));
+        });
+        assert!(reports.is_empty());
+        assert!(rig.messages(inbox).is_empty());
+        assert_eq!(rig.fx.storage.mailbox_list(rig.account), before);
+    }
+    rig.fx.files.put("empty/.metadata/readme", b"metadata");
+    assert!(
+        rig.engine
+            .execute(Command::ImportMaildirTree {
+                account: rig.account,
+                path: "empty".to_owned(),
+            })
+            .is_err()
+    );
 }
 
 #[test]

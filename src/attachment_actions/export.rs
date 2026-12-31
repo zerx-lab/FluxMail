@@ -7,7 +7,7 @@ use fluxmail_proto::{Attachment, AttachmentAction, AttachmentRef, MessageId, Par
 use nsh_core::element::{blocking, open_path};
 use nsh_core::prelude::{file_dialog, spawn, untracked};
 
-use super::{AttachmentActions, AttachmentData, AttachmentSource, history_source, record_use};
+use super::{AttachmentActions, AttachmentData, AttachmentSource, record_use};
 use crate::attachment_security::{PolicyDecision, evaluate_action};
 use crate::extensions::Extensions;
 use crate::mail_security::sanitize_filename;
@@ -65,11 +65,13 @@ impl AttachmentActions {
             AttachmentSource::Entry(data) => Ok(data),
             AttachmentSource::Part(attachment) => {
                 let bytes = self.full(message, attachment.part.clone()).await?;
-                Ok(AttachmentData {
-                    source: history_source(message, self.generation, &attachment),
+                Ok(AttachmentData::from_part(
+                    message,
+                    self.generation,
                     attachment,
                     bytes,
-                })
+                    self.original.is_some(),
+                ))
             }
         }
     }
@@ -92,17 +94,19 @@ impl AttachmentActions {
                 (AttachmentSource::Part(attachment), Some((stamp, bytes)))
                     if actions.generation == Some(stamp) =>
                 {
-                    AttachmentSource::Entry(AttachmentData {
-                        source: history_source(message, actions.generation, &attachment),
+                    AttachmentSource::Entry(AttachmentData::from_part(
+                        message,
+                        actions.generation,
                         attachment,
                         bytes,
-                    })
+                        actions.original.is_some(),
+                    ))
                 }
                 (source, _) => source,
             };
             let name = attachment_filename(source.attachment());
             let Some(dest) = file_dialog()
-                .file_name(&name)
+                .file_name(automatic_name(&name, 0))
                 .save_file()
                 .await
                 .map_err(Message::Unavailable)?
@@ -123,10 +127,14 @@ impl AttachmentActions {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map_or(name, str::to_owned);
+            data.validate(self.store).await?;
             // The system dialog already asked about replacing a file there.
             blocking(move || save_as(&dest, &data.bytes))
                 .await
                 .map_err(|e| Message::Internal(e.to_string()))??;
+            if let Some(source) = &data.source {
+                self.saved_individually(source);
+            }
             record_use(self.store, data.source);
             self.store.notifications().done(nsh_core::t!(
                 "mail.reader.attachment_saved",
@@ -168,16 +176,24 @@ impl AttachmentActions {
                 }
                 PolicyDecision::Allow | PolicyDecision::Warn => false,
             };
-            let file_name = attachment_filename(&data.attachment);
-            let path = private_files::write(Purpose::Attachment, file_name, data.bytes).await?;
+            let file_name = automatic_name(&attachment_filename(&data.attachment), 0);
+            data.validate(self.store).await?;
+            let path =
+                private_files::write(Purpose::Attachment, file_name, data.bytes.clone()).await?;
             let copy = path.clone();
             let marked = blocking(move || quarantine::mark(&copy))
                 .await
                 .map_err(|e| Message::Internal(e.to_string()))?;
             // The system runs an unmarked program without asking.
-            if !marked && !confirmed && !confirm_open().await? {
-                private_files::discard(path).await;
-                return Ok(());
+            if !marked && !confirmed {
+                let decision = match confirm_open().await {
+                    Ok(true) => data.validate(self.store).await.map(|()| true),
+                    result => result,
+                };
+                if !matches!(decision, Ok(true)) {
+                    private_files::discard(path).await;
+                    return decision.map(|_| ());
+                }
             }
             if let Err(error) = open_path(path.clone()).await {
                 private_files::discard(path).await;
@@ -242,6 +258,38 @@ pub(super) async fn confirm_save(name: &str, count: usize) -> Result<bool, Messa
     .await
 }
 
+/// Budget for a single disk component, including the collision suffix.
+/// Only generated names come here. A path chosen in Save As is used as is.
+fn automatic_name(name: &str, index: u32) -> String {
+    const LIMIT: usize = 255;
+    if index == 0 && name.len() <= LIMIT {
+        return name.to_owned();
+    }
+    let suffix = if index == 0 {
+        String::new()
+    } else {
+        format!(" ({index})")
+    };
+    let (stem, extension) = name
+        .rfind('.')
+        .filter(|&at| at > 0 && at + 1 < name.len())
+        .map_or((name, ""), |at| name.split_at(at));
+    // Never shorten a pathological extension into a different file type.
+    let extension = if extension.len() + suffix.len() < LIMIT {
+        extension
+    } else {
+        ".bin"
+    };
+    let room = LIMIT - suffix.len() - extension.len();
+    if stem.len() <= room {
+        return format!("{stem}{suffix}{extension}");
+    }
+    // The marker also keeps a truncated stem from ending in a dot/space
+    // or turning into a reserved device name on Windows.
+    let (head, _) = stem.split_at(stem.floor_char_boundary(room - 1));
+    format!("{head}~{suffix}{extension}")
+}
+
 /// Reserve the name atomically. A collision must never replace another file
 /// (including one already counted as saved).
 fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
@@ -252,12 +300,8 @@ fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
 
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
-        _ => (name, None),
-    };
-    let mut path = dir.join(name);
-    for index in 1_u32..=u32::MAX {
+    for index in 0_u32..=u32::MAX {
+        let path = dir.join(automatic_name(name, index));
         match std::fs::File::create_new(&path) {
             Ok(mut file) => {
                 if let Err(error) = file.write_all(bytes) {
@@ -270,12 +314,7 @@ fn write_unique(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf
                 quarantine::mark(&path);
                 return Ok(path);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                path.set_file_name(match ext {
-                    Some(ext) => format!("{stem} ({index}).{ext}"),
-                    None => format!("{stem} ({index})"),
-                });
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
     }
@@ -325,6 +364,42 @@ mod tests {
             let mark = xattr::get(&path, "com.apple.quarantine").unwrap();
             assert!(mark.is_some(), "{}", path.display());
         }
+    }
+
+    #[test]
+    fn automatic_names_leave_room_for_unicode_and_collision_numbers() {
+        let folder = tempfile::tempdir().unwrap();
+        for name in [
+            format!("{}.pdf", "a".repeat(251)),
+            format!("{}.pdf", "发票".repeat(70)),
+        ] {
+            let first = write_unique(folder.path(), &name, b"original").unwrap();
+            let second = write_unique(folder.path(), &name, b"second").unwrap();
+            assert_eq!(std::fs::read(&first).unwrap(), b"original");
+            assert_eq!(std::fs::read(&second).unwrap(), b"second");
+            assert!(
+                second
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .ends_with(" (1).pdf")
+            );
+            assert_eq!(
+                first.file_name().unwrap(),
+                automatic_name(&name, 0).as_str()
+            );
+            for index in [0, 1, 10, u32::MAX] {
+                let candidate = automatic_name(&name, index);
+                assert!(candidate.len() <= 255);
+                assert!(candidate.ends_with(".pdf"));
+                assert!(private_files::is_file_name(&candidate));
+            }
+        }
+        let extension = format!("note.{}", "x".repeat(300));
+        assert_eq!(automatic_name(&extension, 1), "note (1).bin");
+        assert_eq!(automatic_name("note.tar.gz", 2), "note.tar (2).gz");
+        assert_eq!(automatic_name("invoice", 2), "invoice (2)");
     }
 
     #[test]
@@ -425,11 +500,13 @@ mod tests {
                 inline: false,
                 location: AttachmentLocation::Cached,
             };
-            AttachmentData {
-                source: history_source(MessageId::new(1), Some(42), &attachment),
+            AttachmentData::from_part(
+                MessageId::new(1),
+                Some(42),
                 attachment,
-                bytes: Arc::new(vec![1]),
-            }
+                Arc::new(vec![1]),
+                false,
+            )
         };
         let used: Vec<_> = [("1", "a.txt"), ("2", "../b.txt"), ("secure:3", "c.txt")]
             .into_iter()

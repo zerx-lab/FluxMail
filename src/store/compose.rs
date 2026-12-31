@@ -1,23 +1,31 @@
 //! Composition commands and typed query results. The engine owns messages and delivery state.
 
+mod merge;
+
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use fluxmail_proto::{
     AccountId, Command, ComposeId, DiscoveredKey, Draft, DraftSource, EditableDraft, EmailAddress,
     EncryptionRecommendation, Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId,
-    OutboxId, OutboxItem, OutboxKind, Query, QuoteRequest, Response, ScheduledSend, ServerSettings,
-    SubmissionCapabilities, Template, TemplateDraft, TemplateId, TemplateRequest,
+    OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, QuotedBody, Response,
+    ScheduledSend, ServerSettings, SubmissionCapabilities, Template, TemplateDraft, TemplateId,
+    TemplateRequest,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
-use nsh_core::prelude::SharedString;
+use nsh_core::prelude::{SharedString, timer};
 
-use super::{Message, Store};
+use super::{
+    Message, RecipientPolicy, Store,
+    gmail::{Either, race},
+};
 
 static NEXT_COMPOSE: AtomicU64 = AtomicU64::new(1);
 
@@ -26,6 +34,17 @@ static NEXT_COMPOSE: AtomicU64 = AtomicU64::new(1);
 const UNDO_SECONDS: u32 = 8;
 
 const TOO_LATE: Message = Message::Label("compose.outbox.too_late");
+
+/// The outbox keeps the copy for manual recovery after this window closes.
+const RETURN_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UndoSend {
+    /// The original composer may be reopened.
+    TakenBack,
+    /// The server refused or hasn't answered. The outbox owns the only copy.
+    InOutbox,
+}
 
 /// Allocates a distinct id for each compose session in this app.
 pub(crate) fn next_compose_id() -> ComposeId {
@@ -95,11 +114,52 @@ pub(crate) enum Submission {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ComposeSender {
     pub(crate) account: AccountId,
+    /// Local to this session. A delegated mailbox may change without a
+    /// change to either the identity id or its address, even on a switch back.
+    pub(crate) mailbox: u64,
     pub(crate) identity: IdentityId,
     pub(crate) address: SharedString,
 }
 
 impl Store {
+    pub(super) fn retire_senders(self, account: AccountId) {
+        self.sender_epochs.update(|epochs| {
+            let epoch = epochs.entry(account).or_default();
+            *epoch = epoch.wrapping_add(1);
+        });
+        self.retire_invitation_calendar(account);
+    }
+
+    pub(crate) fn sender_epoch(self, account: AccountId) -> u64 {
+        self.sender_epochs
+            .with(|epochs| epochs.get(&account).copied().unwrap_or_default())
+    }
+
+    pub(crate) fn sender_current(self, sender: &ComposeSender) -> bool {
+        self.sender_epoch(sender.account) == sender.mailbox
+            && self.accounts.with(|accounts| {
+                accounts
+                    .iter()
+                    .any(|a| a.id == sender.account && a.settings.is_some())
+            })
+    }
+
+    /// Capture the approved destination for the engine's final check. UI
+    /// generations alone cannot see a switch whose event is still in flight.
+    pub(crate) fn sender_fingerprint(self, sender: &ComposeSender) -> Result<String, Message> {
+        if self.sender_epoch(sender.account) == sender.mailbox
+            && let Some(mailbox) = self.accounts.with_untracked(|accounts| {
+                accounts
+                    .iter()
+                    .find(|a| a.id == sender.account && a.settings.is_some())
+                    .map(fluxmail_proto::Account::mailbox_fingerprint)
+            })
+        {
+            return Ok(mailbox);
+        }
+        Err(Message::Label("compose.mailbox.changed"))
+    }
+
     /// Configured accounts in account order, with each account's default first.
     pub(crate) async fn compose_senders(self) -> Result<Vec<ComposeSender>, Message> {
         let mut identities = self.identities().await?;
@@ -114,6 +174,7 @@ impl Store {
                         .filter(move |identity| identity.account == account.id)
                         .map(|identity| ComposeSender {
                             account: identity.account,
+                            mailbox: self.sender_epoch(identity.account),
                             identity: identity.id,
                             address: Arc::<str>::from(identity.address.as_str()).into(),
                         })
@@ -122,29 +183,95 @@ impl Store {
         }))
     }
 
-    /// Builds a quote and resolves the exact sender, which may be an alias.
+    /// A quote with a historical From but no matching identity must wait
+    /// for the writer to choose. Older backends can omit both fields.
+    pub(crate) fn quote_needs_sender(draft: &Draft) -> bool {
+        draft.identity.is_none() && draft.expected_sender.is_some()
+    }
+
+    /// The account owning a message is only known after reading it. Keep
+    /// the sparse set of changed generations for this read, not the whole
+    /// account list. Even an A → B → A switch invalidates an earlier read.
+    pub(crate) fn draft_read(self) -> impl Fn(&Draft) -> Result<(), Message> {
+        let epochs = self.sender_epochs.get_untracked();
+        move |draft| {
+            let epoch = epochs.get(&draft.account).copied().unwrap_or_default();
+            if self.sender_epoch(draft.account) != epoch
+                || draft.expected_mailbox.as_ref().is_some_and(|expected| {
+                    !self.accounts.with_untracked(|accounts| {
+                        accounts.iter().any(|account| {
+                            account.id == draft.account
+                                && account.mailbox_fingerprint() == *expected
+                        })
+                    })
+                })
+            {
+                return Err(Message::Label("compose.mailbox.source_changed"));
+            }
+            Ok(())
+        }
+    }
+
+    /// Quick replies have no sender or recipient picker. The last value is
+    /// the quote without its signature, for a reply moved into the composer.
     pub(crate) async fn prepare_quote(
         self,
         request: QuoteRequest,
+    ) -> Result<(Draft, ComposeSender, Option<QuotedBody>), Message> {
+        let current = self.draft_read();
+        let (draft, unsigned) = self.quoted_draft(request).await?;
+        current(&draft)?;
+        if Self::quote_needs_sender(&draft) {
+            return Err(Message::Label("compose.quote.open_editor"));
+        }
+        let (mut draft, sender) = self.resolve_quote(draft).await?;
+        current(&draft)?;
+        // A quick reply can go directly to SendWithUndo.
+        draft.expected_mailbox = Some(self.sender_fingerprint(&sender)?);
+        Ok((draft, sender, unsigned))
+    }
+
+    /// Resolves the exact sender, which may be an alias.
+    pub(crate) async fn resolve_quote(
+        self,
+        mut draft: Draft,
     ) -> Result<(Draft, ComposeSender), Message> {
-        let draft = self.quoted_draft(request).await?;
+        let mailbox = self.sender_epoch(draft.account);
         let identity = self
             .identities()
             .await?
             .into_iter()
-            .find(|identity| draft.identity == Some(identity.id))
+            .find(|identity| {
+                draft.account == identity.account && draft.identity == Some(identity.id)
+            })
             .ok_or(Message::NotFound)?;
+        // Quick replies can go straight to SendWithUndo. A full composer
+        // updates this again if the writer picks another identity.
+        if draft
+            .expected_sender
+            .as_deref()
+            .is_some_and(|selected| selected != identity.address.as_str())
+        {
+            return Err(Message::Label("compose.files.sender_missing"));
+        }
+        draft.expected_sender = Some(identity.address.to_string());
         let sender = ComposeSender {
             account: draft.account,
+            mailbox,
             identity: identity.id,
             address: Arc::<str>::from(identity.address.as_str()).into(),
         };
         Ok((draft, sender))
     }
 
-    pub(crate) async fn quoted_draft(self, request: QuoteRequest) -> Result<Draft, Message> {
+    /// The quoted draft, and its quote without the signature when it holds
+    /// one.
+    pub(crate) async fn quoted_draft(
+        self,
+        request: QuoteRequest,
+    ) -> Result<(Draft, Option<QuotedBody>), Message> {
         match self.request(Query::QuotedDraft { request }).await? {
-            Response::QuotedDraft(draft) => Ok(draft),
+            Response::QuotedDraft { draft, unsigned } => Ok((draft, unsigned)),
             _ => Err(Message::Internal("expected a quoted draft".to_owned())),
         }
     }
@@ -156,8 +283,10 @@ impl Store {
         mut draft: Draft,
         submission: Submission,
         sender: &ComposeSender,
+        reviewed: Option<&RecipientPolicy>,
     ) -> Result<(), Message> {
-        // One constraint binds the whole submission, including delayed sends.
+        draft.expected_sender = Some(sender.address.to_string());
+        // Older engines also check the address on files from the mailbox.
         for file in &mut draft.attachments {
             if let fluxmail_proto::AttachmentContent::Staged {
                 source: Some(_),
@@ -176,11 +305,23 @@ impl Store {
         let replaces = match saved {
             Some(id) => self
                 .draft_account(id)
-                .await
+                .await?
                 .filter(|account| *account == draft.account)
                 .map(|_| id),
             None => None,
         };
+        // Looking up the saved draft can yield. Check the actual mailbox and
+        // the reviewed domain list at the last point before submitting.
+        if sender.account != draft.account {
+            return Err(Message::Label("compose.mailbox.changed"));
+        }
+        draft.expected_mailbox = Some(self.sender_fingerprint(sender)?);
+        if submission != Submission::SaveDraft {
+            self.check_recipient_policy(
+                draft.account,
+                reviewed.ok_or(Message::Label("office.domains.changed"))?,
+            )?;
+        }
         self.send(match submission {
             Submission::SaveDraft => Command::SaveDraft { draft, replaces },
             Submission::Send => Command::SendMessage { draft, replaces },
@@ -196,7 +337,11 @@ impl Store {
                 server_hold,
             },
         })
-        .await?;
+        .await
+        .map_err(|error| match error {
+            Message::Conflict if replaces.is_some() => Message::Label("compose.edit.busy"),
+            other => other,
+        })?;
         if submission != Submission::SaveDraft {
             let left = self.session_drafts.with(|drafts| {
                 let draft = drafts.entry(compose).or_default();
@@ -228,6 +373,7 @@ impl Store {
                 (DraftSource::Outbox(_), Message::Conflict) => TOO_LATE,
                 (DraftSource::Outbox(id), error) => self.outbox_refused(id, error),
                 (DraftSource::Message(_), Message::NotFound) => Message::Label("compose.edit.gone"),
+                (DraftSource::Message(_), Message::Conflict) => Message::Label("compose.edit.busy"),
                 (DraftSource::Message(_), error) => error,
             }),
         }
@@ -253,6 +399,14 @@ impl Store {
             .with(|drafts| drafts.entry(compose).or_default().saved = draft);
     }
 
+    pub(crate) fn edits_draft(self, compose: ComposeId, id: MessageId) -> bool {
+        self.session_drafts.with(|drafts| {
+            drafts
+                .get(&compose)
+                .is_some_and(|draft| !draft.sent && draft.saved == Some(id))
+        })
+    }
+
     /// Lets `next` go on with the draft that `sent`, taken back, had saved.
     pub(crate) fn pass_draft_on(self, sent: ComposeId, next: ComposeId) {
         let saved = self
@@ -261,69 +415,132 @@ impl Store {
         self.adopt_draft(next, saved);
     }
 
-    /// Takes back what `compose` sent with [`Submission::SendWithUndo`].
-    /// `Ok` means that it does not go out.
-    pub(crate) async fn undo_send(self, compose: ComposeId) -> Result<(), Message> {
-        let id = self
-            .current_outbox()
-            .await?
-            .iter()
-            .find(|item| item.compose == compose && item.kind == OutboxKind::Send)
-            .map(|item| item.id)
-            .ok_or(TOO_LATE)?;
-        self.take_back_outgoing(id).await
-    }
-
-    /// Removes `id` from the outbox. Unlike [`Self::cancel_outgoing`], `Ok`
-    /// means that it is gone and does not go out: a server that holds it has
-    /// given it back.
-    pub(crate) async fn take_back_outgoing(self, id: OutboxId) -> Result<(), Message> {
-        let (changed, changes) = async_channel::unbounded();
-        let subscription = self.subscribe_events(move |event| {
-            let sent = match event {
-                Event::MessageSent { id: sent, .. } => *sent == id,
-                Event::OutboxChanged(_) => false,
-                _ => return,
-            };
-            changed.try_send(sent).ok();
-        });
-        let taken = self.confirm_taken_back(id, &changes).await;
-        self.unsubscribe_event(subscription);
-        taken
-    }
-
-    async fn confirm_taken_back(
+    /// Restores only the message this editor sent. A server may have taken
+    /// it between reading the outbox and attempting the local claim.
+    pub(crate) async fn undo_send(
         self,
-        id: OutboxId,
-        changes: &async_channel::Receiver<bool>,
-    ) -> Result<(), Message> {
+        account: AccountId,
+        compose: ComposeId,
+    ) -> Result<UndoSend, Message> {
+        let mut matching = self.current_outbox().await?.into_iter().filter(|item| {
+            item.account == account && item.compose == compose && item.kind == OutboxKind::Send
+        });
+        let item = matching.next().ok_or(TOO_LATE)?;
+        if matching.next().is_some() || item.accepted || item.partial || item.scheduled.is_some() {
+            return Err(TOO_LATE);
+        }
+        if item.state == OutboxState::Returned
+            || item.undo.is_some_and(|undo| undo.cancellation_requested)
+        {
+            return Ok(UndoSend::InOutbox);
+        }
+        if item.undo.is_none_or(|undo| !undo.on_server) {
+            match self.take_back_outgoing(item.id).await {
+                Ok(()) => return Ok(UndoSend::TakenBack),
+                Err(error) if error == TOO_LATE => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.return_held_send(item).await
+    }
+
+    /// The engine checks and removes the local entry under one lock. A
+    /// server-held message cannot be claimed, even if editing began locally.
+    pub(crate) async fn take_back_outgoing(self, id: OutboxId) -> Result<(), Message> {
         self.send(Command::TakeBackOutgoing { id })
             .await
-            .map_err(|error| match self.outbox_refused(id, error) {
-                // The entry is being worked on, or its server keeps it.
-                Message::Invalid(_) | Message::Conflict => TOO_LATE,
-                error => error,
-            })?;
-        loop {
-            // The request was taken. Should the outbox not answer now, what
-            // was written must still come back.
-            let Ok(outbox) = self.current_outbox().await else {
-                return Ok(());
-            };
-            while let Ok(sent) = changes.try_recv() {
-                if sent {
-                    return Err(TOO_LATE);
+            .map_err(|error| self.take_back_refused(id, error))
+    }
+
+    fn take_back_refused(self, id: OutboxId, error: Message) -> Message {
+        match self.outbox_refused(id, error) {
+            Message::Invalid(_) | Message::Conflict => TOO_LATE,
+            error => error,
+        }
+    }
+
+    async fn return_held_send(self, item: OutboxItem) -> Result<UndoSend, Message> {
+        let OutboxItem {
+            id,
+            account,
+            compose,
+            subject,
+            ..
+        } = item;
+        let (reply, incoming) = async_channel::bounded(1);
+        let requested = Cell::new(false);
+        let subscription = self.subscribe_events(move |event| {
+            let answer = match event {
+                Event::MessageSent {
+                    id: sent,
+                    account: owner,
+                } if (*sent, *owner) == (id, account) => {
+                    Err(Message::Label("compose.undo.delivered"))
                 }
-            }
-            let Some(item) = outbox.iter().find(|item| item.id == id) else {
-                return Ok(());
+                Event::OutgoingCanceled {
+                    id: gone,
+                    account: owner,
+                } if (*gone, *owner) == (id, account) => {
+                    // Someone else claimed or discarded it.
+                    Err(Message::Label("compose.outbox.gone"))
+                }
+                Event::AccountRemoved { id: gone } if *gone == account => Err(Message::NotFound),
+                Event::OutboxChanged(items) => {
+                    let Some(item) = items.iter().find(|item| {
+                        item.id == id
+                            && item.account == account
+                            && item.compose == compose
+                            && item.kind == OutboxKind::Send
+                    }) else {
+                        // A disappearance alone says nothing about delivery.
+                        return;
+                    };
+                    if item.accepted || item.partial {
+                        Err(TOO_LATE)
+                    } else if item.state == OutboxState::Returned {
+                        Ok(UndoSend::TakenBack)
+                    } else if item.undo.is_some_and(|undo| undo.cancellation_requested) {
+                        requested.set(true);
+                        return;
+                    } else if requested.get() && matches!(item.state, OutboxState::Failed(_)) {
+                        // The outbox displays the refusal or uncertain outcome.
+                        Ok(UndoSend::InOutbox)
+                    } else {
+                        return;
+                    }
+                }
+                _ => return,
             };
-            let asked = item.undo.is_some_and(|undo| undo.cancellation_requested)
-                || item
-                    .scheduled
-                    .is_some_and(|scheduled| scheduled.cancellation_requested);
-            if !asked || changes.recv().await != Ok(false) {
-                return Err(TOO_LATE);
+            reply.try_send(answer).ok();
+        });
+        let answer = async {
+            self.send(Command::ReturnHeldOutgoing {
+                id,
+                account,
+                compose,
+            })
+            .await
+            .map_err(|error| self.take_back_refused(id, error))?;
+            incoming.recv().await.map_err(|_| Message::NotReady)?
+        };
+        let result = race(answer, timer(RETURN_WAIT)).await;
+        self.unsubscribe_event(subscription);
+        match result {
+            Either::First(Ok(UndoSend::TakenBack)) => {
+                // A second window may already have claimed it. Only the
+                // successful claimant may restore a second, editable copy.
+                self.take_back_outgoing(id).await?;
+                Ok(UndoSend::TakenBack)
+            }
+            Either::First(other) => other,
+            Either::Second(()) => {
+                self.notifications.push_outbox(
+                    id,
+                    "compose.undo.pending",
+                    (!subject.trim().is_empty()).then(|| subject.into()),
+                    Message::Label("compose.undo.pending_hint"),
+                );
+                Ok(UndoSend::InOutbox)
             }
         }
     }
@@ -331,16 +548,27 @@ impl Store {
     /// Takes back the draft saves of `compose` that have not reached the
     /// mailbox, and waits for one already on its way. Returns whether any was
     /// taken back, so what it held is saved nowhere.
-    pub(crate) async fn withdraw_draft_saves(self, compose: ComposeId) -> bool {
+    pub(crate) async fn withdraw_draft_saves(
+        self,
+        compose: ComposeId,
+        sender: &ComposeSender,
+    ) -> bool {
         let (changed, changes) = async_channel::bounded(1);
+        let account = sender.account;
         let subscription = self.subscribe_events(move |event| {
-            if matches!(event, Event::OutboxChanged(_)) {
+            if matches!(event, Event::OutboxChanged(_))
+                || matches!(event, Event::AccountRemoved { id } if *id == account)
+                || matches!(event, Event::AccountUpdated(a) | Event::AccountAdded(a) if a.id == account)
+            {
                 // Full means a change is already waiting to be looked at.
                 changed.try_send(()).ok();
             }
         });
         let mut withdrawn = false;
         while let Ok(outbox) = self.current_outbox().await {
+            if !self.sender_current(sender) {
+                break;
+            }
             let Some(save) = outbox
                 .iter()
                 .find(|item| item.compose == compose && item.kind == OutboxKind::SaveDraft)
@@ -383,21 +611,32 @@ impl Store {
 
     /// The account that holds `id`, while it is still a draft: one moved
     /// elsewhere is no longer the composer's to remove.
-    async fn draft_account(self, id: MessageId) -> Option<AccountId> {
-        let summary = self.message_summary(id).await.ok()?;
+    async fn draft_account(self, id: MessageId) -> Result<Option<AccountId>, Message> {
+        // Losing contact with storage is not evidence that the original is
+        // gone. Sending without its ID would bypass the duplicate check.
+        let summary = match self.message_summary(id).await {
+            Ok(summary) => summary,
+            Err(Message::NotFound) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let draft = summary.flags.draft
             || self.mailboxes.with_untracked(|mailboxes| {
                 mailboxes.iter().any(|mailbox| {
                     mailbox.id == summary.mailbox && mailbox.role == MailboxRole::Drafts
                 })
             });
-        draft.then_some(summary.account)
+        Ok(draft.then_some(summary.account))
     }
 
     fn discard_draft(self, id: MessageId) {
         self.run_operation(async move {
-            if self.draft_account(id).await.is_none() {
-                return;
+            match self.draft_account(id).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return,
+                Err(error) => {
+                    self.report("notifications.draft_left", error);
+                    return;
+                }
             }
             if let Err(error) = self.delete_message(id, true).await {
                 self.report("notifications.draft_left", error);
@@ -513,10 +752,46 @@ impl Store {
         .await
     }
 
-    /// Queues one message per row. A failure may leave the rows before the
-    /// refused one queued.
-    pub(crate) async fn send_merge(self, request: MergeRequest) -> Result<(), Message> {
-        self.send(Command::SendMerge { request }).await
+    pub(crate) async fn contact_merge_review(
+        self,
+        source: fluxmail_proto::ContactMergeSource,
+    ) -> Result<fluxmail_proto::ContactMergeReview, Message> {
+        match self.request(Query::ContactMergeReview { source }).await? {
+            Response::ContactMergeReview(review)
+                if !review.version.0.is_empty()
+                    && review.people.len() <= fluxmail_proto::ContactMergeReview::MAX_ROWS =>
+            {
+                Ok(review)
+            }
+            _ => Err(Message::Internal("expected a contact merge review".into())),
+        }
+    }
+
+    /// Queues one message per row. Only after `submitting` can a failure
+    /// leave some messages in the outbox. Preflight checks never queue any.
+    pub(crate) async fn send_merge(
+        self,
+        mut request: MergeRequest,
+        reviewed: &RecipientPolicy,
+        selection: Option<fluxmail_proto::ContactMergeSelection>,
+        sender: &ComposeSender,
+        submitting: impl FnOnce(),
+    ) -> Result<merge::Submission, Message> {
+        let senders = self.compose_senders().await?;
+        request.expected_mailbox = Some(self.sender_fingerprint(sender)?);
+        if sender.account != request.account
+            || Some(sender.identity) != request.identity
+            || Some(sender.address.as_str()) != request.expected_sender.as_deref()
+            || !senders.contains(sender)
+        {
+            return Err(Message::Label("compose.merge.retry_sender.unavailable"));
+        }
+        self.check_recipient_policy(request.account, reviewed)?;
+        if self.backend.get().is_none() {
+            return Err(Message::NotReady);
+        }
+        submitting();
+        Ok(self.queue_merge(request, selection).await)
     }
 
     /// The outbox as the engine has it now, ahead of events still arriving.
@@ -580,6 +855,23 @@ impl Store {
         self.send(Command::RetryOutgoing { id })
             .await
             .map_err(|error| self.outbox_refused(id, error))
+    }
+
+    /// Shared by the task panel and both views of an invitation. A reply
+    /// accepted by the server may still be waiting to file its sent copy.
+    pub(crate) fn can_cancel_outgoing(item: &OutboxItem) -> bool {
+        if item.invitation_reply.is_some()
+            && (item.accepted || matches!(item.state, OutboxState::Working))
+        {
+            return false;
+        }
+        if let Some(scheduled) = item.scheduled {
+            return scheduled.cancelable && !scheduled.cancellation_requested;
+        }
+        if let Some(undo) = item.undo {
+            return !undo.cancellation_requested;
+        }
+        !matches!(item.state, OutboxState::Working)
     }
 
     pub(crate) async fn cancel_outgoing(self, id: OutboxId) -> Result<(), Message> {

@@ -52,7 +52,7 @@
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use fluxmail_proto::{
     AccountId, ComposeId, Correspondent, DraftHeader, EmailAddress, FlagChange, Identity,
@@ -292,12 +292,14 @@ impl Outcome {
 /// Runs the account's rules and automatic reply on `arrivals`, the unread
 /// mail that arrived in its inbox. A message that cannot be dealt with is
 /// logged and the others go on; the first such failure is returned in the
-/// end. `source` reads a message the account has not stored whole.
+/// end. `source` reads a message the account has not stored whole. While the
+/// account is held, what has not been dealt with leaves `arrivals` and is
+/// noted in `signals` again, for a later pass.
 pub(crate) fn run(
     shared: &Arc<Shared>,
     signals: &Signals,
     account: AccountId,
-    arrivals: Vec<MessageId>,
+    arrivals: &mut Vec<MessageId>,
     source: &mut Source<'_>,
 ) -> Result<(), Error> {
     let ctx = Ctx {
@@ -313,7 +315,7 @@ pub(crate) fn run(
             return Ok(());
         };
         let messages: Vec<MessageSummary> = storage
-            .summaries(&arrivals)?
+            .summaries(arrivals)?
             .into_iter()
             .filter(|summary| summary.account == account && plan.inboxes.contains(&summary.mailbox))
             .collect();
@@ -332,12 +334,25 @@ pub(crate) fn run(
         .iter()
         .any(|rule| rule.conditions.contains(&RuleCondition::HasAttachment));
     let mut failure = None;
-    for summary in &messages {
+    let mut ran = messages.len();
+    for (done, summary) in messages.iter().enumerate() {
         let raw = if needs_source || (checks_attachments && summary.has_attachments.is_none()) {
             run.raw_of(summary.id, source)
         } else {
             None
         };
+        let pass = shared.rules_pass(account);
+        let _pass = pass.lock().unwrap_or_else(PoisonError::into_inner);
+        // A removal being confirmed has counted this mail where it is. The
+        // queue is in memory: quitting with a POP3 account's removal still
+        // being asked about leaves what waits here unfiltered.
+        if run.ctx.lock()?.downloads_held(account) {
+            let waiting: Vec<_> = messages.iter().skip(done).map(|left| left.id).collect();
+            arrivals.retain(|id| !waiting.contains(id));
+            signals.note_arrivals(&waiting);
+            ran = done;
+            break;
+        }
         if let Err(error) = run.message(summary, raw.as_deref()) {
             log::warn!(
                 "account {account}: cannot run the rules on message {}: {error}",
@@ -348,6 +363,7 @@ pub(crate) fn run(
     }
     let landed: Vec<_> = messages
         .iter()
+        .take(ran)
         .map(|summary| (summary.id, summary.mailbox))
         .collect();
     if let Err(error) = run

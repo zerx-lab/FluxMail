@@ -329,6 +329,9 @@ impl Engine {
                 return Ok(());
             }
             let target_ids: Vec<MessageId> = targets.into_iter().collect();
+            if !add_effective.is_empty() {
+                crate::ops::ensure_durable(&*storage, &target_ids)?;
+            }
             let placed = place(&*storage, target_ids.clone())?;
             let before_by_id: BTreeMap<MessageId, MessageSummary> = storage
                 .summaries(&target_ids)?

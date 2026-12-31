@@ -9,7 +9,9 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::{Action, Direction, Kind, Period, Sort};
+use super::{Action, Direction, Filters, Period};
+#[cfg(test)]
+use super::{Kind, Sort};
 use crate::{
     attachment_search::{SearchError, Terms, Window as SearchWindow},
     i18n::tr,
@@ -29,16 +31,6 @@ const SIZES: [(&str, &str); 4] = [
     (">10MB", "10 MB"),
     (">25MB", "25 MB"),
 ];
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Filters {
-    pub query: String,
-    pub kind: Kind,
-    pub direction: Direction,
-    pub period: Period,
-    pub sort: Sort,
-    pub recent: bool,
-}
 
 fn error_key(error: SearchError) -> &'static str {
     match error {
@@ -573,6 +565,7 @@ pub(crate) fn advanced(
     filters: Signal<Filters>,
     act: impl Fn(Action) + Copy + 'static,
     open: Signal<bool>,
+    presets: Signal<bool>,
     error: impl Fn() -> Option<&'static str> + 'static,
 ) -> impl IntoElement {
     let desktop = is_desktop();
@@ -580,7 +573,7 @@ pub(crate) fn advanced(
         .flex_shrink_0()
         .px(ui::GUTTER)
         .when(!desktop, |v| v.pb_1())
-        .child((!desktop).then(|| shortcuts(filters, act, open)))
+        .child((!desktop).then(|| shortcuts(filters, act, open, presets)))
         .child(dynamic(move || {
             error().map(|key| {
                 view()
@@ -598,10 +591,21 @@ pub(crate) fn advanced(
         .child((!desktop).then(|| when(move || open.get(), move || editor(filters, open))))
 }
 
+pub(super) fn preset_button(presets: Signal<bool>) -> impl IntoElement {
+    ui::sized_icon_button(
+        ButtonSize::Sm,
+        ui::Icon::Bookmark,
+        tr("attachment_preset.title"),
+    )
+    .test_id("attachment-presets")
+    .on_press(move || presets.set(true))
+}
+
 fn shortcuts(
     filters: Signal<Filters>,
     act: impl Fn(Action) + Copy + 'static,
     open: Signal<bool>,
+    presets: Signal<bool>,
 ) -> impl IntoElement {
     let summary = computed(move || {
         filters.with(|f| Terms::parse(&f.query).map(|terms| (terms.count(), terms.local)))
@@ -655,6 +659,7 @@ fn shortcuts(
             .disabled(malformed)
             .on_press(move || open.set(true)),
         )
+        .child(preset_button(presets))
         .child(when(
             move || filters.with(|f| f.recent),
             move || {

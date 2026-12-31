@@ -7,34 +7,94 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    Account, AccountId, ComposeId, GmailView, MailCategory, MailView, MailboxId, MailboxRole,
-    MessageId, MessageScope, SavedSearchId, TagId,
+    Account, AccountId, ComposeId, Correspondent, Draft, GmailView, MailCategory, MailView,
+    MailboxId, MailboxRole, MessageId, MessageScope, NewAttachment, QuotedBody, SavedSearchId,
+    TagId,
 };
 use nsh_base::ColumnVisibility;
 use nsh_core::prelude::*;
 
 use crate::{
     extensions::{ExtensionId, Extensions},
-    store::{AddMethod, Store, next_compose_id},
+    store::{AddMethod, ComposeSender, Store, next_compose_id},
     ui::{Icon, UiLabel},
 };
 
-/// A message written here before, to be edited again.
+/// A new composition has no quoted message, invitation, or delivery options.
+pub(crate) fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
+    Draft {
+        compose,
+        account,
+        identity: None,
+        expected_sender: None,
+        expected_mailbox: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: String::new(),
+        text: None,
+        html: None,
+        attachments: Vec::new(),
+        reply_of: None,
+        forward_of: None,
+        request_receipt: false,
+        protection: None,
+        dsn: None,
+        require_tls: false,
+        priority: None,
+        sensitivity: None,
+        reply_to: None,
+        headers: Vec::new(),
+        invitation: None,
+        deliver_by: None,
+    }
+}
+
+fn authored_draft(sender: &ComposeSender) -> Draft {
+    Draft {
+        identity: Some(sender.identity),
+        expected_sender: Some(sender.address.to_string()),
+        ..new_draft(next_compose_id(), sender.account)
+    }
+}
+
+/// Local provenance never travels in the draft, saved MIME or outbox.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ReviewSource {
+    Letter,
+    FollowUp(MessageId),
+    /// Exclude the original occurrence from conflict warnings.
+    Meeting(fluxmail_proto::CalendarEventId, i64),
+    Receipts(Rc<[ReceiptSource]>),
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct ReceiptSource {
+    pub(crate) message: MessageId,
+    pub(crate) date: i64,
+    pub(crate) receipt: fluxmail_proto::Expense,
+    pub(crate) notes_included: bool,
+}
+
+/// A message to resume in the full editor, including a local handoff.
 #[derive(PartialEq, Eq)]
 pub(crate) struct EditedDraft {
+    /// The local mailbox generation reviewed before opening the editor.
+    pub(crate) mailbox: u64,
     /// Everything but the files and what was written: its texts hold only
     /// the message it quotes.
-    pub(crate) draft: Rc<fluxmail_proto::Draft>,
+    pub(crate) draft: Rc<Draft>,
     /// `draft` for another sender: its quote without the signature of the
     /// one who wrote it. `None` when the quote holds none.
-    pub(crate) unsigned: Option<Rc<fluxmail_proto::Draft>>,
-    pub(crate) files: Vec<fluxmail_proto::NewAttachment>,
+    pub(crate) unsigned: Option<Rc<Draft>>,
+    pub(crate) files: Vec<NewAttachment>,
     pub(crate) text: String,
     pub(crate) html: Option<String>,
     /// The saved draft it takes the place of.
     pub(crate) replaces: Option<MessageId>,
     /// It is kept nowhere else.
     pub(crate) unsaved: bool,
+    pub(crate) source: ReviewSource,
 }
 
 /// The entry points for a new composition tab or modal.
@@ -42,9 +102,9 @@ pub(crate) struct EditedDraft {
 pub(crate) enum ComposeRequest {
     New,
     NewTo(String),
-    NewToMany(Vec<fluxmail_proto::Correspondent>),
+    NewToMany(Vec<Correspondent>),
     WithAttachments {
-        sender: crate::store::ComposeSender,
+        sender: ComposeSender,
         files: Rc<[crate::attachment_transfer::Imported]>,
     },
     Reply(MessageId, Option<SharedString>),
@@ -713,6 +773,9 @@ pub(crate) struct Nav {
     mail_target: Signal<MailTarget>,
     attachment_account: Signal<Option<AccountId>>,
     attachment_page: Signal<bool>,
+    calendar_page: Signal<bool>,
+    /// A press can start the app before the calendar or its store are ready.
+    pending_calendar_reminder: Signal<Option<String>>,
     pub(crate) attachment_selecting: Signal<bool>,
     sidebar_open: Signal<bool>,
     columns: Signal<ColumnVisibility>,
@@ -759,6 +822,8 @@ impl Nav {
             mail_target: signal(MailTarget::Unified(Mailbox::Inbox)),
             attachment_account: signal(None),
             attachment_page: signal(false),
+            calendar_page: signal(false),
+            pending_calendar_reminder: signal(None),
             attachment_selecting: signal(false),
             sidebar_open: signal(true),
             // One column at a time: the app opens on the unified inbox's
@@ -838,6 +903,50 @@ impl Nav {
 
     pub(crate) fn attachment_page_open(self) -> bool {
         self.attachment_page.get()
+    }
+
+    pub(crate) fn calendar_page_open(self) -> bool {
+        self.calendar_page.get()
+    }
+
+    pub(crate) fn open_calendar_reminder(self, token: String) {
+        self.pending_calendar_reminder.set(Some(token));
+    }
+
+    pub(crate) fn pending_calendar_reminder(self) -> Option<String> {
+        self.pending_calendar_reminder.get()
+    }
+
+    /// Only the latest press may switch pages or present an error.
+    pub(crate) fn take_calendar_reminder(self, token: &str) -> bool {
+        if self.pending_calendar_reminder.get_untracked().as_deref() != Some(token) {
+            return false;
+        }
+        self.pending_calendar_reminder.set(None);
+        true
+    }
+
+    pub(crate) fn close_calendar_page(self) {
+        self.calendar_page.set(false);
+    }
+
+    /// A new event must wait for the person to agree to leave unsaved settings.
+    pub(crate) fn show_calendar(self, then: impl FnOnce() + 'static) {
+        if is_desktop() {
+            self.activate(Tab::Calendar);
+            then();
+        } else {
+            self.leave_settings_page(move || {
+                batch(|| {
+                    self.open_over_page();
+                    self.settings_page.set(SettingsPage::Closed);
+                    self.close_extension_page();
+                    self.close_attachment_page();
+                    self.calendar_page.set(true);
+                    then();
+                })
+            });
+        }
     }
 
     pub(crate) fn close_attachment_page(self) {
@@ -1200,11 +1309,13 @@ impl Nav {
     pub(crate) fn activate(self, tab: Tab) {
         if !is_desktop() {
             match tab {
+                Tab::Calendar => self.show_calendar(|| {}),
                 Tab::Attachments => self.leave_settings_page(move || {
                     batch(|| {
                         self.open_over_page();
                         self.settings_page.set(SettingsPage::Closed);
                         self.extension_page.set(None);
+                        self.close_calendar_page();
                         if !self.attachment_page.get_untracked() {
                             self.inherit_attachment_account();
                             self.attachment_page.set(true);
@@ -1332,11 +1443,242 @@ impl Nav {
         self.open_compose_as(next_compose_id(), request);
     }
 
+    /// Start an editable message for an explicitly chosen identity. The
+    /// writer can change anything before sending. No reply metadata or
+    /// calendar instructions are inferred from the workspace it came from.
+    pub(crate) fn open_work_draft(
+        self,
+        sender: ComposeSender,
+        to: Vec<Correspondent>,
+        subject: String,
+        text: String,
+        files: Vec<NewAttachment>,
+    ) -> ComposeId {
+        let draft = Draft {
+            to,
+            subject,
+            attachments: files,
+            ..authored_draft(&sender)
+        };
+        let compose = draft.compose;
+        self.review_draft(draft, None, text, sender.mailbox);
+        compose
+    }
+
+    /// A follow-up is addressed only to the chosen person. Going back to
+    /// the same request must preserve any edits already made in its tab.
+    pub(crate) fn open_recipient_follow_up(
+        self,
+        message: MessageId,
+        sender: ComposeSender,
+        address: String,
+        subject: String,
+        text: String,
+    ) {
+        let same = |request: &ComposeRequest| {
+            matches!(request, ComposeRequest::Edit(edit)
+                if edit.source == ReviewSource::FollowUp(message)
+                    && edit.draft.account == sender.account
+                    && edit.mailbox == sender.mailbox
+                    && edit.draft.identity == Some(sender.identity)
+                    && edit.draft.to.first().is_some_and(|to| to.address == address))
+        };
+        let existing = if is_desktop() {
+            self.compose_tabs.with_untracked(|tabs| {
+                tabs.iter()
+                    .find_map(|(id, tab)| same(&tab.request).then_some(*id))
+            })
+        } else {
+            self.mobile_compose.with_untracked(|stack| {
+                stack
+                    .iter()
+                    .find_map(|tab| same(&tab.request).then_some(tab.id))
+            })
+        };
+        if existing.is_some_and(|id| self.focus_composer(|open| open.0 == id)) {
+            return;
+        }
+        let draft = Draft {
+            subject,
+            to: vec![Correspondent {
+                name: None,
+                address,
+            }],
+            ..authored_draft(&sender)
+        };
+        self.open_review(
+            draft,
+            None,
+            text,
+            sender.mailbox,
+            ReviewSource::FollowUp(message),
+        );
+    }
+
+    /// No addresses or original files are inferred from a claim.
+    pub(crate) fn open_claim_draft(
+        self,
+        sender: ComposeSender,
+        subject: String,
+        text: String,
+        files: Vec<NewAttachment>,
+        sources: Rc<[ReceiptSource]>,
+    ) {
+        let draft = Draft {
+            subject,
+            attachments: files,
+            ..authored_draft(&sender)
+        };
+        self.open_review(
+            draft,
+            None,
+            text,
+            sender.mailbox,
+            ReviewSource::Receipts(sources),
+        );
+    }
+
+    /// A reviewed directory selection goes to exactly one address field.
+    /// The blind case must never pass through a visible recipient list.
+    pub(crate) fn open_addressed_draft(
+        self,
+        sender: ComposeSender,
+        recipients: Vec<Correspondent>,
+        blind: bool,
+    ) {
+        let mut draft = authored_draft(&sender);
+        if blind {
+            draft.bcc = recipients;
+        } else {
+            draft.to = recipients;
+        }
+        self.review_draft(draft, None, String::new(), sender.mailbox);
+    }
+
+    /// Invite people to an independent meeting, never update or cancel a
+    /// calendar entry. The composer rebuilds the final roster at submission.
+    pub(crate) fn open_meeting_draft(
+        self,
+        sender: ComposeSender,
+        subject: String,
+        mut invitation: fluxmail_proto::NewInvitation,
+        source: (fluxmail_proto::CalendarEventId, i64),
+    ) {
+        let mut draft = authored_draft(&sender);
+        for person in &invitation.attendees {
+            let recipients = match person.role {
+                fluxmail_proto::ParticipantRole::Optional => &mut draft.cc,
+                fluxmail_proto::ParticipantRole::Required
+                | fluxmail_proto::ParticipantRole::Chair => &mut draft.to,
+                fluxmail_proto::ParticipantRole::NonParticipant => continue,
+            };
+            recipients.push(Correspondent {
+                name: person.name.clone(),
+                address: person.address.clone(),
+            });
+        }
+        invitation.uid = None;
+        invitation.sequence = 0;
+        invitation.method = fluxmail_proto::InvitationMethod::Request;
+        invitation.recurrence = None;
+        draft.subject = subject;
+        draft.invitation = Some(invitation);
+        self.open_review(
+            draft,
+            None,
+            String::new(),
+            sender.mailbox,
+            ReviewSource::Meeting(source.0, source.1),
+        );
+    }
+
+    /// Preserve the reviewed recipients, selected identity, quote and the
+    /// writer's unsaved text when moving into the full editor. `unsigned` is
+    /// the quote without its signature, for another sender.
+    pub(crate) fn review_draft(
+        self,
+        draft: Draft,
+        unsigned: Option<QuotedBody>,
+        text: String,
+        mailbox: u64,
+    ) {
+        self.open_review(draft, unsigned, text, mailbox, ReviewSource::Letter);
+    }
+
+    fn open_review(
+        self,
+        mut draft: Draft,
+        unsigned: Option<QuotedBody>,
+        text: String,
+        mailbox: u64,
+        source: ReviewSource,
+    ) {
+        let files = std::mem::take(&mut draft.attachments);
+        let unsigned = unsigned.map(|quote| {
+            Rc::new(Draft {
+                text: Some(quote.text),
+                html: Some(quote.html),
+                ..draft.clone()
+            })
+        });
+        self.open_compose_as(
+            draft.compose,
+            ComposeRequest::Edit(Rc::new(EditedDraft {
+                mailbox,
+                draft: Rc::new(draft),
+                unsigned,
+                files,
+                text,
+                html: None,
+                replaces: None,
+                unsaved: true,
+                source,
+            })),
+        );
+    }
+
+    /// Returns to a message being written without replacing the writer's
+    /// unsaved work with an older copy from the mailbox or outbox.
+    pub(crate) fn focus_composer(self, matches: impl Fn(ComposeId) -> bool) -> bool {
+        if is_desktop() {
+            let id = self
+                .compose_tabs
+                .with_untracked(|tabs| tabs.keys().copied().find(|id| matches(ComposeId(*id))));
+            let Some(id) = id else { return false };
+            self.activate(Tab::Compose(id));
+            return true;
+        }
+        let Some(at) = self
+            .mobile_compose
+            .with_untracked(|stack| stack.iter().rposition(|entry| matches(ComposeId(entry.id))))
+        else {
+            return false;
+        };
+        batch(|| {
+            self.dismiss_standalone_pages();
+            self.release_composer();
+            self.mobile_compose.update(|stack| {
+                if at + 1 < stack.len() {
+                    let composer = stack.remove(at);
+                    // An import or send finishes on top, just as when a new
+                    // composer opens while it is running.
+                    if stack.last().is_some_and(|top| top.busy || top.importing) {
+                        stack.insert(stack.len().saturating_sub(1), composer);
+                    } else {
+                        stack.push(composer);
+                    }
+                }
+            });
+        });
+        true
+    }
+
     /// As [`Self::open_compose`], for a session whose id the caller needs.
     pub(crate) fn open_compose_as(self, compose: ComposeId, request: ComposeRequest) {
         let id = compose.0;
         let place = self.compose_place();
-        let dirty = matches!(request, ComposeRequest::WithAttachments { .. });
+        let dirty = matches!(request, ComposeRequest::WithAttachments { .. })
+            || matches!(&request, ComposeRequest::Edit(edited) if edited.unsaved);
         if !is_desktop() {
             batch(|| {
                 self.dismiss_standalone_pages();
@@ -1573,10 +1915,37 @@ impl Nav {
     /// Opens the settings at `section`: their tab on the desktops; off them
     /// the section's page, pushed over the settings' list of sections.
     pub(crate) fn open_settings(self, section: SettingsSection) {
+        self.open_settings_at(section, None);
+    }
+
+    /// Taking the place of another account's details closes their dialogs,
+    /// so it asks as leaving the section does.
+    pub(crate) fn open_account_settings(self, account: AccountId) {
+        self.open_settings_at(SettingsSection::Accounts, Some(account));
+    }
+
+    fn open_settings_at(self, section: SettingsSection, account: Option<AccountId>) {
+        let desktop = is_desktop();
+        // A general visit keeps the desktop selection but opens the entire
+        // list on phones and tablets. A direct visit names an exact account.
+        let stays = self.section.get_untracked() == section
+            && if desktop {
+                account.is_none_or(|id| {
+                    untracked(|| {
+                        crate::store::try_use_store()
+                            .and_then(|store| self.shown_settings_account(&store.accounts()))
+                    }) == Some(id)
+                })
+            } else {
+                self.settings_account.get_untracked() == account
+            };
         let open = move || {
             batch(|| {
                 self.section.set(section);
-                if is_desktop() {
+                if !desktop || account.is_some() {
+                    self.select_settings_account(account);
+                }
+                if desktop {
                     self.dismiss_standalone_pages();
                     self.activate(Tab::Settings);
                 } else {
@@ -1586,7 +1955,7 @@ impl Nav {
                 }
             });
         };
-        if self.section.get_untracked() == section {
+        if stays {
             open();
         } else {
             self.leave_settings(open);
@@ -1609,7 +1978,7 @@ impl Nav {
         });
     }
 
-    /// The requested account in the desktop settings inspector (tracked).
+    /// The requested account in the inspector or on its own card (tracked).
     pub(crate) fn settings_account(self) -> Option<AccountId> {
         self.settings_account.get()
     }
@@ -1624,29 +1993,6 @@ impl Nav {
 
     pub(crate) fn select_settings_account(self, account: Option<AccountId>) {
         self.settings_account.set(account);
-    }
-
-    /// Opens account settings with the given account selected on desktop.
-    /// Taking the place of another account's details closes their dialogs,
-    /// so it asks as leaving the section does.
-    pub(crate) fn open_account_settings(self, account: AccountId) {
-        let open = move || {
-            batch(|| {
-                self.select_settings_account(Some(account));
-                self.open_settings(SettingsSection::Accounts);
-            });
-        };
-        let stays = self.section.get_untracked() == SettingsSection::Accounts
-            && (!is_desktop()
-                || untracked(|| {
-                    crate::store::try_use_store()
-                        .and_then(|store| self.shown_settings_account(&store.accounts()))
-                }) == Some(account));
-        if stays {
-            open();
-        } else {
-            self.leave_settings(open);
-        }
     }
 
     /// Whether the settings' page is open over the others (phones and
@@ -2179,6 +2525,12 @@ mod tests {
                     0,
                     || {
                         let nav = ensure_nav();
+                        on_host_event("resume-first-draft", move |_| {
+                            let first = nav.mobile_compose.with_untracked(|stack| {
+                                stack.first().map(|entry| ComposeId(entry.id))
+                            });
+                            nav.focus_composer(|compose| Some(compose) == first);
+                        });
                         nsh_base::button()
                             .child(text("Write another"))
                             .on_press(move || {
@@ -2207,7 +2559,7 @@ mod tests {
             return Err("The new message did not start empty".into());
         }
 
-        app.press("role:button[Switch]")?;
+        app.send_host_event("resume-first-draft", nsh_core::JsonValue::Null)?;
         app.wait_for(ONE_WAITING)?;
         if app.screen().input_text(SUBJECT)? != Some("First draft") {
             return Err("The waiting message lost its subject".into());

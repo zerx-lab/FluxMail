@@ -1,6 +1,6 @@
 //! A People API `Person` as the fields the engine keeps, and the other way:
 //! what to write so a contact holds `fields`, merged into the person the
-//! server has. What the engine does not model (a middle name, a department,
+//! server has. What the engine does not model (a middle name,
 //! the phone type `homeFax`, the group memberships) stays as the server has
 //! it.
 
@@ -136,6 +136,9 @@ pub(super) fn fields_of(person: &Value, photo: Option<ContactPhoto>) -> ContactF
             .filter_map(phone)
             .collect(),
         organization: of(organization, "name"),
+        department: organization
+            .map(|item| text(item, "department").to_owned())
+            .filter(|unit| !unit.is_empty()),
         notes: items(person, "biographies")
             .first()
             .and_then(|note| note.get("value"))
@@ -389,10 +392,17 @@ pub(super) fn patch(current: &Value, wanted: &ContactFields) -> Patch {
             typed("value", &entry.url, entry.label.as_deref())
         }),
     );
-    if (&wanted.organization, &wanted.title) != (&held.organization, &held.title) {
+    let changed_unit = wanted
+        .department
+        .as_deref()
+        .is_some_and(|unit| unit != held.department.as_deref().unwrap_or_default());
+    if changed_unit || (&wanted.organization, &wanted.title) != (&held.organization, &held.title) {
         let mut organization = first_of(current, "organizations");
         put(&mut organization, "name", &wanted.organization);
         put(&mut organization, "title", &wanted.title);
+        if let Some(unit) = &wanted.department {
+            put(&mut organization, "department", unit);
+        }
         patch.set_first(
             current,
             "organizations",

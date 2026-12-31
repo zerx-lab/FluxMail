@@ -15,6 +15,7 @@ use crate::driver::{Reply, Request, StructureOf, Structures, imap::structure};
 use crate::{AttachmentListing, Error, MessageLocation, RemoteErrorKind, ops, parse};
 
 mod archive;
+mod compare;
 mod leases;
 pub(super) use leases::Leases;
 
@@ -193,6 +194,36 @@ impl Engine {
             listed: u32::try_from(end.saturating_sub(unavailable)).unwrap_or(u32::MAX),
             cached_only,
         })
+    }
+
+    /// A workflow with a known message does not need an account-wide scan.
+    /// Reuse the catalog's visibility, inline-part and opaque-envelope rules.
+    pub(super) fn local_message_files(
+        &self,
+        account: AccountId,
+        message: MessageId,
+    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, Error> {
+        let location = {
+            let storage = self.shared.lock()?;
+            let location = storage
+                .message_location(message)?
+                .filter(|location| location.account == account)
+                .ok_or(Error::MessageNotFound(message))?;
+            if let Some(group) = storage.message_files(message)? {
+                return Ok(Some(group));
+            }
+            location
+        };
+        if !matches!(
+            self.list_local(message, location.has_attachments == Some(true), None)?,
+            Local::Listed
+        ) {
+            return Ok(None);
+        }
+        let storage = self.shared.lock()?;
+        Ok(storage.message_files(message)?.filter(|group| {
+            group.group.message.id == message && group.group.message.account == account
+        }))
     }
 
     pub(super) fn record_attachment_use(&self, source: &AttachmentRef) -> Result<(), Error> {

@@ -6,7 +6,9 @@
 //! the engine's events arrive, never when a button is pressed.
 
 mod card_dav;
+mod coverage;
 mod dkim;
+mod domains;
 pub(super) mod guard;
 mod identities;
 mod limits;
@@ -328,6 +330,7 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
     let tool = signal(None::<Tool>);
     let servers = signal(false);
     let card_dav = signal(false);
+    let history = signal(false);
     let service = move || {
         account.with(|a| match a.settings {
             Some(ServerSettings::Imap(_)) => nsh_core::t!("accounts.service.imap"),
@@ -381,7 +384,16 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                                 Some(ui::note(move || message.text()))
                             }))
                             .child(recovery(store, id, move || servers.set(true)))
-                            .child(sign_in_again(store, id)),
+                            .child(sign_in_again(store, id))
+                            .child(
+                                ui::sized_icon_label_button(
+                                    Variant::Ghost,
+                                    ui::ButtonSize::Sm,
+                                    Icon::Database,
+                                    tr("accounts.history.title"),
+                                )
+                                .on_press(move || history.set(true)),
+                            ),
                     )
                     .row(
                         ui::setting(tr("accounts.interval"))
@@ -390,6 +402,10 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                     .row(
                         ui::setting(tr("accounts.receipts.title"))
                             .field(receipt_picker(store, account)),
+                    )
+                    .row_when(
+                        move || account.with(|a| a.settings.is_some()),
+                        move || domains::setting(store, account, true),
                     )
                     .row(ui::accounts::property(
                         "accounts.card_dav.title",
@@ -428,6 +444,9 @@ fn account_info(store: Store, account: ReadSignal<Account>) -> impl IntoElement 
                     ),
             )
             .child(tool_host(store, account, tool))
+            .child(when(history, move || {
+                coverage::dialog(store, account, move || history.set(false))
+            }))
             .child(when(servers, move || {
                 server_settings_dialog(store, account, move || servers.set(false))
             }))
@@ -487,15 +506,35 @@ enum AccountDialog {
     Servers,
     Identities,
     CardDav,
+    History,
 }
 
-/// The added accounts (phones and tablets), a card each, or what to do when
-/// there are none, and the row that adds one.
+/// A recovery action opens just the affected account on phones and tablets.
+/// If it goes away, return to the list without picking another account.
 fn account_list(store: Store, nav: Nav) -> impl IntoElement {
+    effect(move || {
+        if let Some(id) = nav.settings_account()
+            && !store.account_ids().contains(&id)
+        {
+            nav.select_settings_account(None);
+        }
+    });
+    dynamic(move || {
+        let focus = nav.settings_account();
+        untracked(|| account_cards(store, nav, focus))
+    })
+}
+
+/// Keep the dialogs scoped to the current selection. Account updates still
+/// flow into each card without resetting its tools or edits.
+fn account_cards(store: Store, nav: Nav, focus: Option<AccountId>) -> impl IntoElement {
     let selected = signal(None::<(AccountId, AccountDialog)>);
     let cards = move || {
         each(
-            move || store.accounts(),
+            move || match focus {
+                Some(id) => store.server_settings_account(id).into_iter().collect(),
+                None => store.accounts(),
+            },
             |account: &Account| account.id,
             move |account, _| account_card(store, selected, account),
         )
@@ -511,7 +550,17 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
     let close = move || selected.set(None);
     view()
         .gap_3()
-        .child(ui::group_heading(tr("accounts.list.title")))
+        .child(
+            focus
+                .is_none()
+                .then(|| ui::group_heading(tr("accounts.list.title"))),
+        )
+        .child(focus.is_some().then(|| {
+            ui::group(
+                ui::nav_row(Icon::Account, tr("accounts.list.show_all"))
+                    .on_press(move || nav.open_settings(SettingsSection::Accounts)),
+            )
+        }))
         .child(
             when(
                 move || store.accounts().is_empty(),
@@ -519,10 +568,12 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
             )
             .otherwise(move || view().gap_3().child(cards())),
         )
-        .child(ui::group(
-            ui::nav_row(Icon::Plus, tr("accounts.add"))
-                .on_press(move || nav.open_add_account(AddStep::Choose)),
-        ))
+        .child(focus.is_none().then(|| {
+            ui::group(
+                ui::nav_row(Icon::Plus, tr("accounts.add"))
+                    .on_press(move || nav.open_add_account(AddStep::Choose)),
+            )
+        }))
         .child(each(
             move || account_for(AccountDialog::Servers),
             |account: &Account| account.id,
@@ -537,6 +588,11 @@ fn account_list(store: Store, nav: Nav) -> impl IntoElement {
             move || account_for(AccountDialog::CardDav),
             |account: &Account| account.id,
             move |account, _| card_dav::card_dav_dialog(store, account, close),
+        ))
+        .child(each(
+            move || account_for(AccountDialog::History),
+            |account: &Account| account.id,
+            move |account, _| coverage::dialog(store, account, close),
         ))
 }
 
@@ -565,7 +621,19 @@ fn account_card(
             .child(ui::row_divider())
             .child(sync_interval_menu(store, account, interval))
             .child(ui::row_divider())
+            .child(
+                ui::nav_row(Icon::Database, tr("accounts.history.title"))
+                    .accessibility_label(move || {
+                        Some(SharedString::from(nsh_core::t!(
+                            "accounts.history.open",
+                            address = account.with(|a| a.address.to_string())
+                        )))
+                    })
+                    .on_press(move || open(AccountDialog::History)),
+            )
+            .child(ui::row_divider())
             .child(receipt_row(store, account))
+            .child(domains::setting(store, account, false))
             .child(ui::row_divider())
             .child(
                 ui::nav_row(Icon::Pencil, tr("accounts.profile.title"))
@@ -629,6 +697,7 @@ fn account_header(
     on_credentials: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let id = account.with_untracked(|account| account.id);
+    let nav = ensure_nav();
     view()
         .gap_3()
         .px_3()
@@ -640,6 +709,13 @@ fn account_header(
             move || SharedString::from(account.with(|account| sync_status(store, account))),
             move || account.with(|account| sync_failed(store, account)),
             color_mark(id),
+        ))
+        .child(when(
+            move || {
+                nav.settings_section_page_open()
+                    && nav.settings_section() == SettingsSection::Accounts
+            },
+            move || ui::accounts::sync_notice(store, id),
         ))
         .child(recovery(store, id, on_credentials))
         .child(sign_in_again(store, id))

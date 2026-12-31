@@ -1,14 +1,15 @@
 //! Store-owned batch exports and bounded confirmation groups.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use fluxmail_proto::{Attachment, AttachmentAction, MessageId};
+use fluxmail_proto::{Attachment, AttachmentAction, AttachmentRef, MessageId};
 use nsh_core::element::blocking;
 use nsh_core::prelude::file_dialog;
 
 use super::export::{attachment_filename, confirm_save, policy};
-use super::{AttachmentActions, AttachmentData, history_source, reader_generation, record_use};
+use super::{AttachmentActions, AttachmentData, reader_generation, record_use};
 use crate::attachment_security::PolicyDecision;
 use crate::extensions::Extensions;
 use crate::store::{Message, Store};
@@ -18,11 +19,63 @@ use crate::ui::reader as styled;
 struct BatchFile {
     message: MessageId,
     generation: Option<u64>,
+    indexed: bool,
     attachment: Attachment,
     cached: Option<(u64, Arc<Vec<u8>>)>,
 }
 
+/// A retry is scoped to the current search. Keep only identities, never
+/// the chosen folder, approval decisions, filenames or file contents.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Unsaved {
+    scope: u64,
+    files: HashSet<AttachmentRef>,
+}
+
 impl AttachmentActions {
+    pub(crate) fn unsaved_count(self) -> usize {
+        self.unsaved.with(|batch| batch.files.len())
+    }
+
+    pub(crate) fn unsaved_files(self) -> Vec<AttachmentRef> {
+        self.unsaved
+            .with_untracked(|batch| batch.files.iter().cloned().collect())
+    }
+
+    pub(crate) fn dismiss_unsaved(self) {
+        self.unsaved.update(|batch| {
+            batch.scope = batch.scope.wrapping_add(1);
+            batch.files.clear();
+        });
+    }
+
+    pub(super) fn saved_individually(self, source: &AttachmentRef) {
+        if self.owner.is_live()
+            && self
+                .unsaved
+                .with_untracked(|batch| batch.files.contains(source))
+        {
+            self.unsaved.update(|batch| {
+                batch.files.remove(source);
+            });
+        }
+    }
+
+    /// The save can finish after the tab closes or switches accounts. Only
+    /// publish a result back to its original page and search.
+    fn publish_unsaved(self) -> impl FnOnce(Option<HashSet<AttachmentRef>>) {
+        let scope = self.unsaved.with_untracked(|batch| batch.scope);
+        move |remaining| {
+            if let Some(files) = remaining
+                && self.original.is_some()
+                && self.owner.is_live()
+                && self.unsaved.with_untracked(|batch| batch.scope == scope)
+            {
+                self.unsaved.set(Unsaved { scope, files });
+            }
+        }
+    }
+
     pub(crate) fn save_group(self, message: MessageId, files: &[Attachment]) {
         self.save_batch(
             files
@@ -57,6 +110,7 @@ impl AttachmentActions {
         if !styled::can_save_files() || !store.claim_attachment_batch() {
             return;
         }
+        let publish = self.publish_unsaved();
         store.run_operation(async move {
             match gather.await {
                 Some((files, missing)) => {
@@ -65,11 +119,12 @@ impl AttachmentActions {
                         .map(|(message, generation, attachment)| BatchFile {
                             message,
                             generation: Some(generation),
+                            indexed: true,
                             attachment,
                             cached: None,
                         })
                         .collect();
-                    run_batch(store, extensions, files, missing).await;
+                    publish(run_batch(store, extensions, files, missing).await);
                 }
                 None => store.report(
                     "notifications.attachment",
@@ -88,14 +143,15 @@ impl AttachmentActions {
         if !styled::can_save_files() {
             return;
         }
-        // Nothing of the page is in reach once the batch runs. Take what its
-        // cache holds now; the export itself never fills it.
+        // Take what the page cache holds now. A save does not need the
+        // original page to stay open and never fills its cache.
         let files: Vec<_> = self.cache.with(|cache| {
             files
                 .map(|(message, generation, attachment)| BatchFile {
                     cached: cache.snapshot(message, &attachment.part),
                     message,
                     generation,
+                    indexed: self.original.is_some(),
                     attachment,
                 })
                 .collect()
@@ -104,8 +160,9 @@ impl AttachmentActions {
         if files.is_empty() || !store.claim_attachment_batch() {
             return;
         }
+        let publish = self.publish_unsaved();
         store.run_operation(async move {
-            run_batch(store, extensions, files, missing).await;
+            publish(run_batch(store, extensions, files, missing).await);
             store.end_attachment_batch();
         });
     }
@@ -118,7 +175,7 @@ async fn run_batch(
     extensions: Extensions,
     mut files: Vec<BatchFile>,
     missing: usize,
-) {
+) -> Option<HashSet<AttachmentRef>> {
     let total = files.len().saturating_add(missing);
     if files.is_empty() {
         store.report(
@@ -130,7 +187,7 @@ async fn run_batch(
                 missing = missing
             )),
         );
-        return;
+        return Some(HashSet::new());
     }
     // Only a reader group can be unbound. Stamp the entire message once,
     // before the folder picker, without reaching back into the page.
@@ -145,10 +202,13 @@ async fn run_batch(
     match file_dialog().open_folder().await {
         Ok(Some(dir)) => {
             store.begin_attachment_batch(total, missing);
-            save_to_folder(store, extensions, &dir, files, missing).await;
+            Some(save_to_folder(store, extensions, &dir, files, missing).await)
         }
-        Ok(None) => {}
-        Err(error) => store.report("notifications.attachment", Message::Unavailable(error)),
+        Ok(None) => None,
+        Err(error) => {
+            store.report("notifications.attachment", Message::Unavailable(error));
+            None
+        }
     }
 }
 
@@ -161,18 +221,33 @@ async fn save_to_folder(
     dir: &Path,
     files: Vec<BatchFile>,
     missing: usize,
-) {
+) -> HashSet<AttachmentRef> {
     let total = files.len().saturating_add(missing);
-    let mut saved = 0;
+    let mut progress = Progress {
+        store,
+        dir,
+        saved: 0,
+        unsaved: files
+            .iter()
+            .filter(|file| file.indexed)
+            .filter_map(|file| {
+                Some(AttachmentRef {
+                    message: file.message,
+                    generation: file.generation?,
+                    part: file.attachment.part.clone(),
+                })
+            })
+            .collect(),
+    };
     let mut pending = PendingSaves::default();
     for file in files {
         if store.attachment_batch_stopping() {
             break;
         }
-        saved += save_batch_file(store, extensions, dir, file, &mut pending).await;
-        store.advance_attachment_batch(saved);
+        save_batch_file(&mut progress, extensions, file, &mut pending).await;
     }
-    saved += pending.flush(store, dir).await;
+    pending.flush(&mut progress).await;
+    let saved = progress.saved;
     if saved == total {
         store.notifications().done(if total == 1 {
             nsh_core::t!("mail.reader.attachment_saved_one")
@@ -204,20 +279,48 @@ async fn save_to_folder(
             }),
         );
     }
+    progress.unsaved
+}
+
+/// Count a file once its result is known. A group waiting for the person's
+/// consent is still unfinished, even if its last download has completed.
+struct Progress<'a> {
+    store: Store,
+    dir: &'a Path,
+    saved: usize,
+    unsaved: HashSet<AttachmentRef>,
+}
+
+impl Progress<'_> {
+    fn finish(&mut self, saved: bool) {
+        self.saved += usize::from(saved);
+        self.store.advance_attachment_batch(self.saved);
+    }
+
+    async fn save(&mut self, mut data: AttachmentData) {
+        let valid = data.validate(self.store).await.is_ok();
+        let original = data.catalog.take();
+        let saved = valid && save_in_folder(self.store, self.dir, data).await;
+        if saved && let Some(source) = original {
+            self.unsaved.remove(&source);
+        }
+        self.finish(saved);
+    }
 }
 
 /// Saves one file of a batch, or leaves it to `pending` where the person has
-/// to agree first. Returns how many files reached the disk.
+/// to agree first.
 async fn save_batch_file(
-    store: Store,
+    progress: &mut Progress<'_>,
     extensions: Extensions,
-    dir: &Path,
     file: BatchFile,
     pending: &mut PendingSaves,
-) -> usize {
+) {
+    let store = progress.store;
     let BatchFile {
         message,
         generation,
+        indexed,
         attachment,
         cached,
     } = file;
@@ -228,33 +331,29 @@ async fn save_batch_file(
             .await
         {
             Ok(bytes) => Arc::new(bytes),
-            Err(_) => return 0,
+            Err(_) => return progress.finish(false),
         },
     };
-    let data = AttachmentData {
-        source: history_source(message, generation, &attachment),
-        attachment,
-        bytes,
-    };
+    let data = AttachmentData::from_part(message, generation, attachment, bytes, indexed);
     match policy(extensions, message, &data, AttachmentAction::Save).await {
-        Ok(PolicyDecision::Deny) | Err(_) => 0,
+        Ok(PolicyDecision::Deny) | Err(_) => progress.finish(false),
         Ok(PolicyDecision::Confirm) => {
-            let mut saved = 0;
             // Reported sizes are estimates. Bound the bytes we actually retain,
             // and ask about a single oversized part before fetching another.
             if pending.exceeds_budget(&data) {
-                saved += pending.flush(store, dir).await;
+                pending.flush(progress).await;
             }
-            if !pending.declined {
+            if pending.declined {
+                progress.finish(false);
+            } else if !store.attachment_batch_stopping() {
                 pending.push(data);
                 if pending.full() {
-                    saved += pending.flush(store, dir).await;
+                    pending.flush(progress).await;
                 }
             }
-            saved
         }
         Ok(PolicyDecision::Allow | PolicyDecision::Warn) => {
-            usize::from(save_in_folder(store, dir, data).await)
+            progress.save(data).await;
         }
     }
 }
@@ -285,12 +384,13 @@ impl PendingSaves {
 
     /// Asks about the files that wait and saves them if the person agrees.
     /// Somebody who cancelled the batch is asked nothing more.
-    async fn flush(&mut self, store: Store, dir: &Path) -> usize {
+    async fn flush(&mut self, progress: &mut Progress<'_>) {
+        let store = progress.store;
         if store.attachment_batch_stopping() {
-            return 0;
+            return;
         }
         let Some(first) = self.files.first() else {
-            return 0;
+            return;
         };
         let name = attachment_filename(&first.attachment);
         let approved = match confirm_save(&name, self.files.len()).await {
@@ -305,14 +405,19 @@ impl PendingSaves {
             // Do not keep prompting on later batches after cancellation. Other
             // files that do not require confirmation still follow their policy.
             self.declined = true;
-            self.files.clear();
-            return 0;
         }
-        let mut saved = 0;
         for file in self.files.drain(..) {
-            saved += usize::from(save_in_folder(store, dir, file).await);
+            // The user can stop while the prompt is open or while any one
+            // of the approved files is being written to a slow disk.
+            if store.attachment_batch_stopping() {
+                break;
+            }
+            if approved {
+                progress.save(file).await;
+            } else {
+                progress.finish(false);
+            }
         }
-        saved
     }
 }
 
@@ -336,6 +441,7 @@ mod tests {
     fn attachment_confirmation_batches_bound_actual_allocations_and_tiny_files() {
         let file = |bytes| AttachmentData {
             source: None,
+            catalog: None,
             attachment: Attachment {
                 part: PartId("2".into()),
                 name: Some("report.bin".into()),

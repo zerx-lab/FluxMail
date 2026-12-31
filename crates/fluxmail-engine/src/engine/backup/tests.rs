@@ -4,7 +4,7 @@ use fluxmail_proto::{
     FailureKind, IdentityFields, IdentityId, KeyInfo, KeywordHue, MailboxRole, MatchKind,
     NewAccount, NewProxy, NewProxyRoute, Proxy, ProxyKind, ProxyLogin, ProxyRoute, Query, Response,
     RestoreReport, RestoredAccountOutcome, Rule, RuleAction, RuleCondition, Search, SearchCriteria,
-    SearchScope, SenderDecision, TextMatch,
+    SearchScope, SenderDecision, TextMatch, Vacation,
 };
 
 use crate::engine::rig::{Rig, server};
@@ -479,6 +479,51 @@ fn a_locked_store_of_secrets_does_not_stop_a_restore() {
 }
 
 #[test]
+fn tracked_restores_echo_the_right_attempt_when_interrupted_and_retried() {
+    let mut backup: super::Backup = serde_json::from_value(two_accounts_file()).unwrap();
+    let fx = Fixture::new();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let events = engine.subscribe();
+    let run = |request, backup: &super::Backup| {
+        engine.execute(Command::RestoreBackupTracked {
+            request,
+            data: Bytes(serde_json::to_vec(backup).unwrap()),
+            secret_key_passphrase: None,
+        })
+    };
+    let reports = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Event::BackupRestored(report) => Some(report),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(run(Bytes(vec![1; RestoreReport::REQUEST_BYTES - 1]), &backup).is_err());
+    assert!(fx.storage.accounts().unwrap().is_empty());
+    assert!(reports().is_empty());
+
+    let first = Bytes(vec![1; RestoreReport::REQUEST_BYTES]);
+    let second = Bytes(vec![2; RestoreReport::REQUEST_BYTES]);
+    backup.accounts.last_mut().unwrap().display_name = "two\nlines".to_owned();
+    run(first.clone(), &backup).unwrap();
+    backup.accounts.last_mut().unwrap().display_name = "Grace".to_owned();
+    run(second.clone(), &backup).unwrap();
+    let results = reports();
+    let [partial, finished] = results.as_slice() else {
+        panic!("two attempts expected: {results:?}");
+    };
+    assert_eq!(partial.request.as_ref(), Some(&first));
+    assert!(partial.failure.is_some());
+    assert_eq!(partial.accounts.len(), 1);
+    assert_eq!(finished.request.as_ref(), Some(&second));
+    assert!(finished.failure.is_none());
+    assert_eq!(finished.accounts.len(), 2);
+    let legacy = restore(&engine, &serde_json::to_vec(&backup).unwrap(), None);
+    assert_eq!(legacy.request, None);
+}
+
+#[test]
 fn a_restore_that_stops_midway_reports_what_it_did_and_can_be_done_again() {
     let mut file = two_accounts_file();
     let name = file["accounts"][1]["display_name"].take();
@@ -947,6 +992,139 @@ fn rules_wait_for_their_folders_and_come_back_whole_and_in_order() {
             rule("offer", RuleAction::Delete, false),
         ]
     );
+}
+
+#[test]
+fn a_backup_never_keeps_a_delete_rule_without_the_rule_that_stops_it() {
+    let rig = Rig::new(server());
+    let archive = rig.mailbox("Archive").id;
+    let rule = |name: &str, action, stop| Rule {
+        id: None,
+        name: name.to_owned(),
+        enabled: true,
+        all: true,
+        conditions: vec![RuleCondition::Subject(TextMatch {
+            how: MatchKind::Contains,
+            value: name.to_owned(),
+            negated: false,
+        })],
+        actions: vec![action],
+        stop,
+    };
+    rig.engine
+        .execute(Command::SetRules {
+            account: rig.account,
+            rules: vec![
+                rule("boss", RuleAction::MoveTo(archive), true),
+                rule("offer", RuleAction::Delete, false),
+            ],
+        })
+        .unwrap();
+    let full = export(&rig.engine, None);
+    let mut storage = rig.fx.storage.clone();
+    storage.delete_mailbox(archive).unwrap();
+    let backup = rig.engine.export_backup(None).unwrap();
+    assert!(
+        backup.issues.contains(
+            &BackupIssue::new(BackupItem::Rules, BackupReason::FolderMissing)
+                .of(&address("ada@example.com"))
+                .named("boss")
+        )
+    );
+    let target = Fixture::new();
+    let engine = Engine::new(target.services(), manual_sync(50));
+    restore(&engine, &backup.data, None);
+    let account = target.storage.accounts().unwrap().first().unwrap().id;
+    assert!(
+        target
+            .storage
+            .local_rules(account)
+            .unwrap()
+            .rules
+            .is_empty()
+    );
+    // Local and server folders can have the same name. Picking either one
+    // by storage order could file a private message in the wrong place.
+    let mut storage = target.storage.clone();
+    let local = storage
+        .create_local_mailbox(account, vec!["Archive".to_owned()], MailboxRole::Other)
+        .unwrap();
+    target
+        .storage
+        .seed_mailbox(account, "Archive", MailboxRole::Archive, 1);
+    let delayed = restore(&engine, &full, None);
+    assert!(
+        delayed
+            .issues
+            .iter()
+            .any(|issue| issue.item == BackupItem::Rules)
+    );
+    assert!(storage.local_rules(account).unwrap().rules.is_empty());
+    storage.delete_mailbox(local.mailbox.id).unwrap();
+    restore(&engine, &full, None);
+    assert_eq!(storage.local_rules(account).unwrap().rules.len(), 2);
+}
+
+#[test]
+fn an_automatic_reply_waits_for_its_specific_sender_and_copy_folder() {
+    let rig = Rig::new(server());
+    let mut storage = rig.fx.storage.clone();
+    let alias = storage
+        .insert_identity(rig.account, &identity("team@example.com", ""))
+        .unwrap();
+    rig.engine
+        .execute(Command::SetVacation {
+            account: rig.account,
+            vacation: Vacation {
+                identity: Some(alias.id),
+                text: "Team is away".into(),
+                enabled: true,
+                ..Vacation::default()
+            },
+        })
+        .unwrap();
+    let full = export(&rig.engine, None);
+    assert!(storage.delete_identity(alias.id).unwrap());
+    let partial = rig.engine.export_backup(None).unwrap();
+    let missing = BackupIssue::new(BackupItem::AutomaticReply, BackupReason::Incomplete)
+        .of(&address("ada@example.com"));
+    assert!(partial.issues.contains(&missing));
+    let target = Fixture::new();
+    let engine = Engine::new(target.services(), manual_sync(50));
+    restore(&engine, &partial.data, None);
+    let account = target.storage.accounts().unwrap().first().unwrap().id;
+    let reply = || target.storage.local_rules(account).unwrap().vacation;
+    assert_eq!(reply(), Vacation::default());
+
+    let mut file: super::Backup = serde_json::from_slice(&full).unwrap();
+    file.accounts.first_mut().unwrap().identities.clear();
+    let prior = restore(&engine, &serde_json::to_vec(&file).unwrap(), None);
+    assert!(prior.issues.contains(&missing));
+    assert_eq!(reply(), Vacation::default());
+
+    let team = target
+        .storage
+        .clone()
+        .insert_identity(account, &identity("TEAM@example.com", ""))
+        .unwrap();
+    file.accounts
+        .first_mut()
+        .unwrap()
+        .vacation
+        .as_mut()
+        .unwrap()
+        .fcc = Some(vec!["Copies".to_owned()]);
+    let pending = restore(&engine, &serde_json::to_vec(&file).unwrap(), None);
+    assert!(
+        pending.issues.contains(
+            &BackupIssue::new(BackupItem::AutomaticReply, BackupReason::FolderMissing)
+                .of(&address("ada@example.com"))
+        )
+    );
+    assert_eq!(reply(), Vacation::default());
+    restore(&engine, &full, None);
+    assert_eq!(reply().identity, Some(team.id));
+    assert!(reply().enabled);
 }
 
 #[test]

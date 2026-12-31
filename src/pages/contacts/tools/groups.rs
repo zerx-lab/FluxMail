@@ -16,7 +16,148 @@ use crate::{
     ui::{self, Variant},
 };
 
-use super::{Operation, Purpose, cancel, dialog, reach};
+use super::{Operation, Purpose, cancel, copy_addresses, dialog};
+use sender::Sender;
+
+mod sender;
+
+/// A local group can reference saved cards from several address books.
+/// Keep the chosen rows stable even if the list refreshes during review.
+pub(in crate::pages::contacts) fn group_from_selection(
+    store: Store,
+    mut people: Vec<ContactSummary>,
+    groups: ReadSignal<Vec<ContactGroup>>,
+    close: impl Fn(bool) + Copy + 'static,
+) -> impl IntoElement {
+    store.notifications().defer_sync();
+    people.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let count = people.len();
+    let collected = people.iter().filter(|row| row.collected).count();
+    let missing = people
+        .iter()
+        .filter(|row| {
+            !row.emails
+                .iter()
+                .any(|email| recipient_address(&email.address).is_some())
+        })
+        .count();
+    let people = stored(people);
+    let name = signal(String::new());
+    let operation = Operation::new(store);
+    let duplicate = computed(move || {
+        let name = name.with(|name| name.trim().to_lowercase());
+        !name.is_empty()
+            && groups.with(|list| {
+                list.iter()
+                    .any(|group| group.source.is_none() && group.name.trim().to_lowercase() == name)
+            })
+    });
+    let disabled = move || {
+        operation.busy.get()
+            || collected > 0
+            || count == 0
+            || duplicate.get()
+            || name.with(|name| name.trim().is_empty())
+    };
+    let submit = move || {
+        if disabled() {
+            return;
+        }
+        let name = name.with_untracked(|name| name.trim().to_owned());
+        let cards = people.get();
+        operation.run(
+            "contacts.tools.group_failure",
+            store.group_from_selection(name, cards),
+            move |()| close(true),
+        );
+    };
+    let cancel_group = move || {
+        if !operation.busy.get_untracked() {
+            close(false);
+        }
+    };
+    let compact = ui::is_compact();
+    let rows = nsh_core::element::list(
+        move || count,
+        move |at| {
+            dynamic(move || {
+                let row = people.with(|people| people.get(at.index()).cloned())?;
+                let source = if row.collected {
+                    tr("book.collected")()
+                } else {
+                    super::super::duplicates::source(store, &row)
+                };
+                let affiliation = super::super::teams::affiliation(&row);
+                let text = [affiliation, source]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                Some(
+                    view()
+                        .py_1()
+                        .gap_0p5()
+                        .child(ui::group_heading(super::super::display_name(&row)).truncate())
+                        .child(ui::caption(text).truncate()),
+                )
+            })
+        },
+    )
+    .keys(move || people.with(|people| people.iter().map(|row| row.id.get()).collect::<Vec<_>>()))
+    .estimated_item_size(px(52.0))
+    .when(compact, |list| list.flex_1().min_h(px(0.0)))
+    .when(!compact, |list| list.h(px(164.0)));
+    dialog(
+        tr("contacts.team.group"),
+        view()
+            .min_h(px(0.0))
+            .when(compact, |view| view.flex_1())
+            .child(
+                ui::dialog_body()
+                    .gap_2()
+                    .when(compact, |view| view.flex_1().min_h(px(0.0)))
+                    .child(
+                        ui::text_field("contacts.tools.group_name", name)
+                            .auto_focus()
+                            .disabled(move || operation.busy.get())
+                            .on_submit(submit),
+                    )
+                    .child(when(duplicate, || {
+                        ui::inline_error(tr("contacts.team.group_duplicate"))
+                    }))
+                    .child(ui::note(move || {
+                        nsh_core::t!("contacts.team.group_summary", count = count)
+                    }))
+                    .child((collected > 0).then(|| {
+                        ui::inline_error(move || {
+                            nsh_core::t!("contacts.team.group_collected", count = collected)
+                        })
+                    }))
+                    .child((missing > 0).then(|| {
+                        ui::note(move || {
+                            nsh_core::t!("contacts.team.group_missing", count = missing)
+                        })
+                    }))
+                    .child(rows),
+            )
+            .child(ui::dialog_footer(
+                view()
+                    .flex_1()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel(move || operation.busy.get(), cancel_group))
+                    .child(
+                        ui::button(Variant::Primary, tr("contacts.tools.create_submit"))
+                            .busy(operation.busy)
+                            .disabled(disabled)
+                            .on_press(submit),
+                    ),
+            )),
+        cancel_group,
+        true,
+    )
+}
 
 pub(super) fn edit_name(
     store: Store,
@@ -239,8 +380,24 @@ pub(super) fn add_member(
 /// Whose addresses a [`preview`] shows.
 pub(super) enum Audience {
     Group(ContactId),
-    /// Chosen contacts; one without a usable address is left out.
-    People(Vec<ContactId>),
+    People { ids: Vec<ContactId>, changed: bool },
+}
+
+pub(in crate::pages::contacts) enum SelectedAddresses {
+    Ready(Vec<Correspondent>),
+    Review { changed: bool },
+}
+
+/// A selection can span several pages. Re-read the contacts when the
+/// action is requested, including those no longer on screen.
+pub(in crate::pages::contacts) async fn selected_addresses(
+    store: Store,
+    people: Vec<ContactSummary>,
+) -> Result<SelectedAddresses, Message> {
+    let ids: Vec<_> = people.iter().map(|person| person.id).collect();
+    let expected = Preview::selection(store, people);
+    let current = Preview::load_selection(store, &ids).await?;
+    Ok(current.selected_addresses(&expected))
 }
 
 /// The people to reach and the address used for each, before `purpose` is
@@ -252,34 +409,47 @@ pub(super) fn preview(
     purpose: Purpose,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    // Keep the roster and confirmation reachable while offline. Sync
+    // notices return when this review closes, other errors stay visible.
+    store.notifications().defer_sync();
     let group = matches!(audience, Audience::Group(_));
+    let changed = signal(matches!(audience, Audience::People { changed: true, .. }));
+    let check = Operation::new(store);
+    let group_id = match &audience {
+        Audience::Group(id) => Some(*id),
+        Audience::People { .. } => None,
+    };
     let audience = Rc::new(audience);
     let preview = resource(
         move || Some(store.contacts_revision()),
         move |_, _| {
             let audience = Rc::clone(&audience);
             async move {
-                let (name, people) = match &*audience {
-                    Audience::Group(id) => store.group_recipients(*id).await?,
-                    Audience::People(ids) => {
-                        let mut people = store.contact_summaries(ids).await?;
-                        people.retain(|person| {
-                            person
-                                .emails
-                                .iter()
-                                .any(|email| recipient_address(&email.address).is_some())
-                        });
-                        (String::new(), people)
-                    }
-                };
-                Ok::<_, Message>(Preview::new(name, people, |id, address| {
-                    store.primary_address(id, address)
-                }))
+                match &*audience {
+                    Audience::Group(id) => Preview::load_group(store, *id).await,
+                    Audience::People { ids, .. } => Preview::load_selection(store, ids).await,
+                }
             }
         },
     );
     let writing = purpose == Purpose::Write;
+    let sender = writing.then(|| Sender::new(store, preview, check.busy));
     let choices = signal(Choices::new());
+    {
+        let previous = stored(None::<Preview>);
+        effect(move || {
+            if let Some(current) = preview.get()
+                && previous
+                    .replace(Some(current.clone()))
+                    .is_some_and(|held| held != current)
+            {
+                changed.set(true);
+                if let Some(sender) = sender {
+                    sender.reset(false);
+                }
+            }
+        });
+    }
     let review = computed(move || {
         preview.with(|value| value.map(|preview| choices.with(|choices| preview.review(choices))))
     });
@@ -297,10 +467,65 @@ pub(super) fn preview(
         })
     };
     let ready = move || {
-        (!writing || store.has_sending_account())
+        (!writing || store.has_sending_account() && sender.and_then(Sender::approval).is_some())
             && !preview.loading()
             && preview.error().is_none()
-            && review.with(|value| value.as_ref().is_some_and(Review::ready))
+            && !check.busy.get()
+            && review.with(|value| value.as_ref().is_some_and(|review| review.ready(group)))
+    };
+    let submit = move || {
+        if !ready() {
+            return;
+        }
+        let Some(approved) = preview.get() else {
+            return;
+        };
+        let selected = choices.get_untracked();
+        let recipients = approved.recipients(&selected, &approved.review(&selected));
+        let approval = sender.and_then(Sender::approval);
+        let expected = approval.as_ref().map(|(sender, _)| sender.clone());
+        // The selection may change in another window or during sync while
+        // addresses are being chosen. Never use a replacement implicitly.
+        let ids: Vec<_> = approved.rows.iter().map(|row| row.id).collect();
+        check.run(
+            "book.addresses.failure",
+            async move {
+                let current = match group_id {
+                    Some(id) => Preview::load_group(store, id).await?,
+                    None => Preview::load_selection(store, &ids).await?,
+                };
+                let valid = match expected {
+                    Some(expected) => store.compose_senders().await?.contains(&expected),
+                    None => true,
+                };
+                Ok((current, valid))
+            },
+            move |(current, valid)| {
+                if !valid {
+                    if let Some(sender) = sender {
+                        sender.reset(true);
+                    }
+                    return;
+                }
+                if current != approved
+                    || !preview.with(|preview| preview == Some(&approved))
+                    || choices.with_untracked(|choices| *choices != selected)
+                {
+                    changed.set(true);
+                    if let Some(sender) = sender {
+                        sender.reset(false);
+                    }
+                    preview.refetch();
+                } else if ready() && sender.and_then(Sender::approval) == approval {
+                    close();
+                    if let Some((sender, blind)) = approval {
+                        nav.open_addressed_draft(sender, recipients, blind);
+                    } else if purpose == Purpose::Copy {
+                        copy_addresses(store, recipients);
+                    }
+                }
+            },
+        );
     };
     let compact = ui::is_compact();
     let rows = move || {
@@ -329,17 +554,23 @@ pub(super) fn preview(
             })
         })
         .when(compact, |list| list.flex_1().min_h(px(0.0)))
-        .when(!compact, |list| list.h(px(224.0)))
+        .when(!compact && !writing, |list| list.h(px(224.0)))
+        .when(!compact && writing, |list| list.flex_1().min_h(px(0.0)))
     };
 
     dialog(
         title,
         view()
             .when(compact, |view| view.flex_1().min_h(px(0.0)))
+            .when(writing && !compact, |view| {
+                view.h(move || px((window().height.0 - 112.0).clamp(0.0, 620.0)))
+                    .min_h(px(0.0))
+            })
             .child(
                 ui::dialog_body()
-                    .gap_3()
-                    .when(compact, |view| view.flex_1().min_h(px(0.0)))
+                    .gap_2()
+                    .when(compact || writing, |view| view.flex_1().min_h(px(0.0)))
+                    .child(sender.map(|sender| sender.fields(store)))
                     .child(when(
                         move || preview.loading(),
                         || ui::loading_banner("contacts.loading"),
@@ -348,7 +579,11 @@ pub(super) fn preview(
                         move || preview.error().is_some(),
                         move || {
                             ui::error_state(
-                                "contacts.tools.preview_failure",
+                                if group {
+                                    "contacts.tools.preview_failure"
+                                } else {
+                                    "book.addresses.failure"
+                                },
                                 move || {
                                     preview
                                         .error()
@@ -370,11 +605,24 @@ pub(super) fn preview(
                         },
                     ))
                     .child(when(
+                        move || changed.get() && preview.error().is_none(),
+                        || ui::inline_error(tr("book.addresses.changed")),
+                    ))
+                    .child(when(
+                        move || preview.with(|value| value.is_some_and(|p| p.missing != 0)),
                         move || {
-                            preview
-                                .with(|preview| preview.is_some_and(|preview| preview.missing != 0))
+                            if group {
+                                ui::inline_error(tr("contacts.tools.group_missing_hint"))
+                                    .into_element()
+                            } else {
+                                ui::note(move || {
+                                    let skipped =
+                                        preview.with(|value| value.map_or(0, |p| p.missing));
+                                    nsh_core::t!("book.addresses.missing", count = skipped)
+                                })
+                                .into_element()
+                            }
                         },
-                        || ui::inline_error(tr("contacts.tools.group_missing_hint")),
                     ))
                     .child(when(
                         move || {
@@ -414,21 +662,8 @@ pub(super) fn preview(
                             }),
                         )
                         .disabled(move || !ready())
-                        .on_press(move || {
-                            if ready()
-                                && let Some(recipients) = preview.with(|preview| {
-                                    review.with(|review| {
-                                        preview.zip(review.as_ref()).map(|(preview, review)| {
-                                            choices
-                                                .with(|choices| preview.recipients(choices, review))
-                                        })
-                                    })
-                                })
-                            {
-                                close();
-                                reach(store, nav, purpose, recipients);
-                            }
-                        }),
+                        .busy(check.busy)
+                        .on_press(submit),
                     ),
             )),
         close,
@@ -522,6 +757,9 @@ fn recipient_row(
         .gap_1()
         .py_2()
         .child(text(name).truncate())
+        .child(
+            (!row.affiliation.is_empty()).then(|| ui::caption(row.affiliation.clone()).truncate()),
+        )
         .child(emails)
         .child(when(
             move || {
@@ -538,6 +776,10 @@ fn recipient_row(
 #[derive(Clone, PartialEq)]
 struct RecipientRow {
     id: ContactId,
+    uid: String,
+    source: Option<fluxmail_proto::ContactSource>,
+    book: Option<String>,
+    affiliation: String,
     name: SharedString,
     addresses: Vec<SharedString>,
     default: Option<usize>,
@@ -568,8 +810,8 @@ struct Review {
 }
 
 impl Review {
-    fn ready(&self) -> bool {
-        self.count != 0 && self.missing == 0 && !self.needs_choice
+    fn ready(&self, require_every_member: bool) -> bool {
+        self.count != 0 && (!require_every_member || self.missing == 0) && !self.needs_choice
     }
 
     fn summary(&self) -> String {
@@ -590,6 +832,49 @@ impl Review {
 }
 
 impl Preview {
+    async fn load_group(store: Store, id: ContactId) -> Result<Self, Message> {
+        let revision = untracked(|| store.contacts_revision());
+        let (name, people) = store.group_recipients(id).await?;
+        if untracked(|| store.contacts_revision()) != revision {
+            return Err(Message::Label("book.addresses.retry"));
+        }
+        Ok(Self::new(name, people, |id, address| {
+            store.primary_address(id, address)
+        }))
+    }
+
+    fn selection(store: Store, mut people: Vec<ContactSummary>) -> Self {
+        people.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        Self::new(String::new(), people, |id, address| {
+            store.primary_address(id, address)
+        })
+    }
+
+    async fn load_selection(store: Store, ids: &[ContactId]) -> Result<Self, Message> {
+        let revision = untracked(|| store.contacts_revision());
+        let people = store.contact_summaries(ids).await?;
+        if people.len() != ids.len() || people.is_empty() {
+            return Err(Message::Label("book.addresses.removed"));
+        }
+        // A large selection uses multiple requests. Do not combine rows
+        // read before and after a contacts change.
+        if untracked(|| store.contacts_revision()) != revision {
+            return Err(Message::Label("book.addresses.retry"));
+        }
+        Ok(Self::selection(store, people))
+    }
+
+    fn selected_addresses(&self, expected: &Self) -> SelectedAddresses {
+        let choices = Choices::new();
+        let review = self.review(&choices);
+        let changed = self != expected;
+        if changed || !review.ready(true) || !review.duplicates.is_empty() {
+            SelectedAddresses::Review { changed }
+        } else {
+            SelectedAddresses::Ready(self.recipients(&choices, &review))
+        }
+    }
+
     fn new(
         name: String,
         people: Vec<ContactSummary>,
@@ -598,6 +883,7 @@ impl Preview {
         let mut rows = Vec::with_capacity(people.len());
         let mut missing = 0;
         for person in people {
+            let affiliation = super::super::teams::affiliation(&person);
             let mut addresses = Vec::<SharedString>::new();
             let mut default = None;
             let mut conflicting_defaults = false;
@@ -626,6 +912,10 @@ impl Preview {
             }
             rows.push(RecipientRow {
                 id: person.id,
+                uid: person.uid,
+                source: person.source,
+                book: person.book,
+                affiliation,
                 name: person.name.into(),
                 addresses,
                 default,
@@ -689,6 +979,9 @@ mod tests {
             uid: id.to_string(),
             name: name.to_owned(),
             organization: String::new(),
+            department: String::new(),
+            title: String::new(),
+            book: Some("local".to_owned()),
             emails: addresses
                 .iter()
                 .map(|address| ContactEmail {
@@ -705,7 +998,52 @@ mod tests {
 
     fn draft(preview: &Preview, choices: &Choices) -> Option<Vec<Correspondent>> {
         let review = preview.review(choices);
-        review.ready().then(|| preview.recipients(choices, &review))
+        review
+            .ready(true)
+            .then(|| preview.recipients(choices, &review))
+    }
+
+    #[test]
+    fn selected_addresses_require_review_for_missing_duplicate_or_changed_recipients()
+    -> Result<(), String> {
+        let first = member(1, "Ada", &["Ada@EXAMPLE.ORG"]);
+        let unique = Preview::new(String::new(), vec![first.clone()], |_, _| false);
+        let SelectedAddresses::Ready(rows) = unique.selected_addresses(&unique) else {
+            return Err("A unique, current address should be ready".to_owned());
+        };
+        if rows.first().unwrap().address != "Ada@example.org" {
+            return Err("normalization changed the local part of an address".to_owned());
+        }
+        let changed = Preview::new(
+            String::new(),
+            vec![member(1, "Ada", &["new@example.org"])],
+            |_, _| false,
+        );
+        if !matches!(
+            changed.selected_addresses(&unique),
+            SelectedAddresses::Review { changed: true }
+        ) {
+            return Err("a changed contact bypassed review".to_owned());
+        }
+        for extra in [
+            member(2, "Duplicate", &["ada@example.org"]),
+            member(2, "Invalid", &["bad..atom@example.org"]),
+            member(2, "Missing", &[]),
+        ] {
+            let preview = Preview::new(String::new(), vec![first.clone(), extra], |_, _| false);
+            if !matches!(
+                preview.selected_addresses(&preview),
+                SelectedAddresses::Review { changed: false }
+            ) {
+                return Err("a skipped recipient bypassed review".to_owned());
+            }
+            let choices = Choices::new();
+            let review = preview.review(&choices);
+            if !review.ready(false) || preview.recipients(&choices, &review) != rows {
+                return Err("a confirmed selection did not keep the sole usable address".to_owned());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -717,6 +1055,7 @@ mod tests {
             name: "Friends".to_owned(),
             members: Vec::new(),
             source: None,
+            book: Some("local".into()),
         };
         person.collected = true;
         assert!(!can_join_group(&person, &group));
@@ -729,6 +1068,7 @@ mod tests {
             addressbook: "Contacts".to_owned(),
         };
         group.source = Some(source.clone());
+        group.book = Some("book-a".into());
         assert!(!can_join_group(&person, &group));
 
         person.source = Some(ContactSource {
@@ -743,6 +1083,13 @@ mod tests {
         assert!(!can_join_group(&person, &group));
 
         person.source = Some(source);
+        person.book = Some("book-b".into());
+        assert!(!can_join_group(&person, &group));
+        person.book = None;
+        group.book = None;
+        assert!(!can_join_group(&person, &group));
+        group.book = Some("book-a".into());
+        person.book = group.book.clone();
         assert!(can_join_group(&person, &group));
 
         group.members.push(person.id);

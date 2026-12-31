@@ -152,7 +152,6 @@ struct DetailsRef<'a> {
     given_name: &'a str,
     family_name: &'a str,
     nickname: &'a str,
-    title: &'a str,
     addresses: &'a [ContactAddress],
     birthday: Option<ContactDate>,
     anniversary: Option<ContactDate>,
@@ -169,7 +168,6 @@ struct Details {
     given_name: String,
     family_name: String,
     nickname: String,
-    title: String,
     addresses: Vec<ContactAddress>,
     birthday: Option<ContactDate>,
     anniversary: Option<ContactDate>,
@@ -204,11 +202,12 @@ fn convert(
                 emails: decode(&row.emails)?,
                 phones: decode(&row.phones)?,
                 organization: row.organization,
+                department: row.department,
                 notes: row.notes,
                 given_name: details.given_name,
                 family_name: details.family_name,
                 nickname: details.nickname,
-                title: details.title,
+                title: row.title,
                 addresses: details.addresses,
                 birthday: details.birthday,
                 anniversary: details.anniversary,
@@ -268,7 +267,6 @@ fn active(stored: &StoredContact) -> Result<contact::ActiveModel, StorageError> 
         given_name: &fields.given_name,
         family_name: &fields.family_name,
         nickname: &fields.nickname,
-        title: &fields.title,
         addresses: &fields.addresses,
         birthday: fields.birthday,
         anniversary: fields.anniversary,
@@ -282,6 +280,8 @@ fn active(stored: &StoredContact) -> Result<contact::ActiveModel, StorageError> 
         emails: Set(encode(&fields.emails)?),
         phones: Set(encode(&fields.phones)?),
         organization: Set(fields.organization.clone()),
+        department: Set(fields.department.clone()),
+        title: Set(fields.title.clone()),
         notes: Set(fields.notes.clone()),
         search: Set(contact_search_text(fields)),
         collected: Set(stored.contact.collected),
@@ -330,6 +330,8 @@ struct CandidateRow {
     uid: String,
     name: String,
     organization: String,
+    department: Option<String>,
+    title: String,
     emails: String,
     collected: bool,
     uses: u32,
@@ -352,6 +354,8 @@ pub(crate) fn contact_candidates(
             Column::Uid,
             Column::Name,
             Column::Organization,
+            Column::Department,
+            Column::Title,
             Column::Emails,
             Column::Collected,
             Column::Uses,
@@ -390,6 +394,9 @@ pub(crate) fn contact_candidates(
                     uid: row.uid,
                     name: row.name,
                     organization: row.organization,
+                    department: row.department.unwrap_or_default(),
+                    title: row.title,
+                    book: ContactCandidate::book_key(source.as_ref(), row.book_href.as_deref()),
                     emails: decode(&row.emails)?,
                     collected: row.collected,
                     uses: row.uses,
@@ -460,6 +467,25 @@ pub(crate) fn update_contact(
         Err(DbErr::RecordNotUpdated) => Ok(false),
         Err(error) => Err(backend(error)),
     }
+}
+
+pub(crate) fn import_contact_roster(
+    db: &DatabaseConnection,
+    writes: Vec<fluxmail_engine::ContactRosterWrite>,
+) -> Result<(), StorageError> {
+    write(db, |txn| {
+        for change in writes {
+            if let Some(id) = change.target() {
+                let held = contact(txn, id)?;
+                if !update_contact(txn, &change.materialize(held)?)? {
+                    return Err(StorageError::Duplicate);
+                }
+            } else {
+                insert_contact(txn, &change.materialize(None)?)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn replace_contact_with_recovery(

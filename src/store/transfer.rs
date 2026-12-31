@@ -5,7 +5,11 @@
 //! started it: leaving settings neither stops it nor loses its result. Only
 //! an export can be stopped once it runs: it changes no mail.
 
+#[cfg(test)]
+mod export_tests;
 mod files;
+mod pop3;
+mod retry;
 
 use std::{
     collections::HashSet,
@@ -15,15 +19,18 @@ use std::{
 };
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, BackupExport, BackupIssue, Command, ExportFilter, ExportProgress,
-    ExportReport, ExportRequest, ExportSource, ImportReport, MailboxId, MailboxRole, MessageId,
-    MessageSummary, Query, Response, RestoreReport, RetentionAction, RetentionPolicy, Search,
-    SearchCriteria, SearchScope, ServerSettings,
+    AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport,
+    BackupIssue, BackupReason, Bytes, Command, EmailAddress, ExportProgress, ExportReport,
+    ExportRequest, ExportSource as MailSource, FailureKind, ImportCheck, ImportReport,
+    MailImportSource, Mailbox, MailboxId, MailboxRole, MessageId, Pop3MaildirInbox, Query,
+    RecordArchive, RecordImport, RecordStateCounts, Response, RestoreReport, RetentionAction,
+    RetentionPolicy, ServerSettings,
 };
-use nsh_core::prelude::*;
+use nsh_core::{platform::Os, prelude::*};
 
 use super::{Message, Store, describe, message};
 use crate::{mail_security::sanitize_filename, picked_file::PickedFile};
+use retry::{BatchChecks, WaitingImport, WaitingRestore};
 
 pub(crate) use files::{BackupFile, write_file, write_private};
 
@@ -31,15 +38,11 @@ pub(crate) use files::{BackupFile, write_file, write_private};
 /// have missed is repeated.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// How many matches one search page asks for.
-const MATCH_PAGE: u32 = 500;
-
-const DAY_SECS: u32 = 86_400;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferJob {
     Backup,
     Restore,
+    Records,
     Export,
     Import,
 }
@@ -50,6 +53,7 @@ impl TransferJob {
         match self {
             Self::Backup => "data.backup.failed",
             Self::Restore => "data.restore.failed",
+            Self::Records => "data.records.failed",
             Self::Export => "data.export.failed",
             Self::Import => "data.import.failed",
         }
@@ -70,6 +74,8 @@ pub(crate) struct TransferProgress {
     pub(crate) counted: Option<(u32, u32)>,
     /// Whether the person stopped the export.
     pub(crate) stopping: bool,
+    /// Publication cannot be cancelled once the backup is being replaced.
+    pub(crate) publishing: bool,
     /// What the engine calls the export: the path it writes to.
     path: Option<String>,
     /// Messages an import brings, once they are counted.
@@ -89,23 +95,48 @@ pub(crate) struct ImportFailure {
 pub(crate) enum TransferOutcome {
     BackedUp {
         path: PathBuf,
+        preserved: bool,
         /// What the backup lacks.
         issues: Vec<BackupIssue>,
     },
     Restored(RestoreReport),
+    RecordsSaved {
+        path: PathBuf,
+        written: u32,
+        skipped: u32,
+        states: RecordStateCounts,
+    },
+    RecordsImported {
+        tasks: usize,
+        expenses: usize,
+        kept: u32,
+        unmatched: u32,
+        expired: u32,
+        states: RecordStateCounts,
+        answered: u32,
+        outside_sent: u32,
+    },
     Exported {
         path: PathBuf,
+        preserved: bool,
         report: ExportReport,
+        source: ArchiveSource,
+        selection: bool,
     },
     Imported {
         messages: u32,
         /// Messages the folder had already.
         skipped: u32,
+        /// Messages of the files that were not recognised as mail.
+        left_out: u32,
         /// Messages that came in though the folder may have them already.
         unconfirmed: u32,
         /// Whether the server gets the messages at the next sync.
         uploads: bool,
+        /// The separate destination for a restored POP3 inbox.
+        local_inbox: Option<String>,
         failed: Vec<ImportFailure>,
+        retry: Option<ImportRetry>,
     },
 }
 
@@ -113,12 +144,84 @@ impl TransferOutcome {
     /// One sentence for the screen and the notification.
     pub(crate) fn summary(&self) -> String {
         match self {
+            Self::BackedUp {
+                path,
+                preserved: true,
+                ..
+            } => {
+                nsh_core::t!("data.backup.safety.copy", file = file_name(path).as_ref())
+            }
+            Self::BackedUp { issues, .. } if incomplete_backup(issues) => {
+                nsh_core::t!("data.backup.safety.partial")
+            }
             Self::BackedUp { .. } => nsh_core::t!("data.backup.done"),
+            Self::RecordsSaved { written, .. } => {
+                nsh_core::t!("data.records.saved", written = *written)
+            }
+            Self::RecordsImported {
+                tasks: 0,
+                expenses: 0,
+                states,
+                ..
+            } => {
+                let count = states.set_aside + states.snoozed + states.reply_reminders;
+                if count == 0 {
+                    nsh_core::t!("data.records.no_changes")
+                } else {
+                    nsh_core::t!("data.records.state.applied", count = count)
+                }
+            }
+            Self::RecordsImported {
+                tasks, expenses, ..
+            } => nsh_core::t!(
+                "data.records.imported",
+                tasks = *tasks,
+                expenses = *expenses
+            ),
             Self::Restored(report) if report.failure.is_some() => {
                 nsh_core::t!("data.restore.stopped")
             }
             Self::Restored(report) => {
                 nsh_core::t!("data.restore.done", accounts = report.accounts.len())
+            }
+            Self::Exported {
+                path,
+                preserved: true,
+                report,
+                ..
+            } if report.unlisted > 0 => {
+                nsh_core::t!(
+                    "data.export.archive.incomplete_copy",
+                    file = file_name(path).as_ref(),
+                    messages = report.messages
+                )
+            }
+            Self::Exported {
+                path,
+                preserved: true,
+                report,
+                ..
+            } => {
+                nsh_core::t!(
+                    "data.export.archive.copy",
+                    file = file_name(path).as_ref(),
+                    messages = report.messages,
+                    missing = report.unreadable.saturating_add(report.skipped)
+                )
+            }
+            Self::Exported { report, .. } if report.unreadable > 0 || report.skipped > 0 => {
+                nsh_core::t!(
+                    "data.export.archive.partial",
+                    messages = report.messages,
+                    missing = report.unreadable.saturating_add(report.skipped)
+                )
+            }
+            Self::Exported {
+                report,
+                selection: true,
+                ..
+            } => {
+                nsh_core::t!("data.export.archive.selected", messages = report.messages)
             }
             Self::Exported { report, .. } if report.folders == 0 => {
                 nsh_core::t!("data.export.done_messages", messages = report.messages)
@@ -162,8 +265,10 @@ impl TransferOutcome {
     /// The file or folder it wrote.
     pub(crate) fn path(&self) -> Option<&Path> {
         match self {
-            Self::BackedUp { path, .. } | Self::Exported { path, .. } => Some(path),
-            Self::Restored(_) | Self::Imported { .. } => None,
+            Self::BackedUp { path, .. }
+            | Self::RecordsSaved { path, .. }
+            | Self::Exported { path, .. } => Some(path),
+            Self::Restored(_) | Self::RecordsImported { .. } | Self::Imported { .. } => None,
         }
     }
 }
@@ -175,11 +280,27 @@ pub(crate) struct TransferResult {
     pub(crate) result: Result<TransferOutcome, Message>,
 }
 
+/// What an export writes. The `to` of [`Store::export_archive`] is the file for
+/// `FolderFile` and `Messages`, and a parent folder for the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExportSource {
+    Messages(Vec<MessageId>),
+    FolderFile {
+        mailbox: MailboxId,
+        filter: ArchiveFilter,
+    },
+    FolderMaildir(MailboxId),
+    Account {
+        account: AccountId,
+        format: ArchiveFormat,
+    },
+}
+
 /// What an export takes and writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MailExport {
-    pub(crate) source: ExportSource,
-    pub(crate) filter: ExportFilter,
+    pub(crate) source: MailSource,
+    pub(crate) filter: fluxmail_proto::ExportFilter,
     pub(crate) format: ArchiveFormat,
     /// Whether mail that is only on the server comes along.
     pub(crate) server: bool,
@@ -188,15 +309,15 @@ pub(crate) struct MailExport {
 impl MailExport {
     /// Whether it writes one file; any other fills a new folder.
     pub(crate) fn is_one_file(&self) -> bool {
-        self.format == ArchiveFormat::Mbox && !matches!(self.source, ExportSource::Account(_))
+        self.format == ArchiveFormat::Mbox && !matches!(self.source, MailSource::Account(_))
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum ImportSource {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ImportSource<File = PickedFile> {
     /// mbox and eml files.
     Files {
-        files: Vec<PickedFile>,
+        files: Vec<File>,
         mailbox: MailboxId,
     },
     Maildir {
@@ -207,7 +328,65 @@ pub(crate) enum ImportSource {
     MaildirTree {
         path: PathBuf,
         account: AccountId,
+        /// Once a POP3 import has made progress, even a retry must use
+        /// the same local folder, independent of the current selection.
+        local_inbox: Option<Pop3MaildirInbox>,
     },
+}
+
+/// Only desktop paths can be reopened. A phone's picker hands over a
+/// temporary copy which is gone by the time the result is shown.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImportRetry {
+    source: ImportSource<PathBuf>,
+    account: AccountId,
+    address: EmailAddress,
+    checks: BatchChecks,
+}
+
+impl ImportRetry {
+    /// The current destination, provided the original account and folder
+    /// still exist. Changing the picker cannot redirect a retry.
+    pub(crate) fn destination(&self, store: Store) -> Option<(EmailAddress, Option<Mailbox>)> {
+        let valid = store.accounts.with(|accounts| {
+            accounts
+                .iter()
+                .any(|known| known.id == self.account && known.address == self.address)
+        });
+        if !valid {
+            return None;
+        }
+        let folder = match &self.source {
+            ImportSource::MaildirTree {
+                local_inbox: Some(inbox),
+                ..
+            } => {
+                if !store.valid_pop3_inbox(self.account, inbox) {
+                    return None;
+                }
+                None
+            }
+            ImportSource::MaildirTree { .. } => None,
+            ImportSource::Files { mailbox, .. } | ImportSource::Maildir { mailbox, .. } => {
+                Some(store.managed_folder(*mailbox)?)
+            }
+        };
+        if folder
+            .as_ref()
+            .is_some_and(|folder| folder.account != self.account || !folder.selectable)
+        {
+            return None;
+        }
+        Some((self.address.clone(), folder))
+    }
+
+    pub(crate) fn is_maildir(&self) -> bool {
+        !matches!(self.source, ImportSource::Files { .. })
+    }
+
+    pub(crate) fn has_checks(&self) -> bool {
+        !self.checks.is_empty()
+    }
 }
 
 /// The store's transfer state.
@@ -219,7 +398,8 @@ pub(super) struct Transfers {
     /// Pages that show transfers; without one a notification tells the end.
     pages: Stored<usize>,
     /// Where the running import waits for what it did.
-    imported: Stored<Option<async_channel::Sender<ImportReport>>>,
+    imported: Stored<Option<WaitingImport>>,
+    restored: Stored<Option<WaitingRestore>>,
     policies: Signal<Option<Vec<RetentionPolicy>>>,
     /// Counts the engine's policy events: an answer asked for before one is
     /// older than it.
@@ -234,6 +414,7 @@ impl Transfers {
             next_id: stored(0),
             pages: stored(0),
             imported: stored(None),
+            restored: stored(None),
             policies: signal(None),
             policy_events: stored(0),
         }
@@ -265,6 +446,30 @@ fn file_name(path: &Path) -> SharedString {
 
 fn unexpected() -> Message {
     Message::Internal("the engine gave another answer than asked for".to_owned())
+}
+
+/// Settings the server manages can be read back from it after signing in.
+fn incomplete_backup(issues: &[BackupIssue]) -> bool {
+    issues
+        .iter()
+        .any(|issue| issue.reason != BackupReason::ServerManaged)
+}
+
+/// Never replace a backup with an empty mbox or offer an empty tree as a
+/// successful export, even if every message disappeared after selection.
+fn ensure_written(report: &ExportReport, source: ArchiveSource) -> Result<(), Message> {
+    if report.messages > 0 {
+        return Ok(());
+    }
+    Err(Message::Label(
+        if source == ArchiveSource::LocalOnly && report.unreadable > 0 {
+            "data.export.archive.no_originals"
+        } else if report.unreadable > 0 || report.skipped > 0 {
+            "data.export.archive.gone"
+        } else {
+            "data.export.none"
+        },
+    ))
 }
 
 impl Store {
@@ -322,6 +527,7 @@ impl Store {
                 written: 0,
                 counted: None,
                 stopping: false,
+                publishing: false,
                 path: None,
                 messages: None,
             }));
@@ -388,6 +594,186 @@ impl Store {
         });
     }
 
+    fn check_record_source(
+        self,
+        account: AccountId,
+        epoch: u64,
+        archive: &RecordArchive,
+    ) -> Result<(), Message> {
+        let current = self.sender_epoch(account) == epoch
+            && self.accounts.with_untracked(|accounts| {
+                accounts.iter().any(|a| {
+                    a.id == account
+                        && archive
+                            .mailbox
+                            .as_ref()
+                            .is_none_or(|mailbox| *mailbox == a.mailbox_fingerprint())
+                })
+            });
+        if !current {
+            return Err(Message::Label("data.records.source_changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn record_parts(
+        self,
+        account: AccountId,
+        epoch: u64,
+    ) -> Result<Vec<RecordArchive>, Message> {
+        match self.query_raw(Query::RecordArchiveParts(account)).await {
+            Ok(Response::RecordArchiveParts(parts)) if !parts.is_empty() => {
+                let first = parts.first().ok_or(Message::MailOperation)?;
+                self.check_record_source(account, epoch, first)?;
+                if parts.iter().any(|part| part.mailbox != first.mailbox) {
+                    return Err(Message::Label("data.records.source_changed"));
+                }
+                Ok(parts)
+            }
+            Ok(_) => Err(Message::MailOperation),
+            Err(error) if error.kind == FailureKind::InvalidInput => {
+                Err(Message::Label("data.records.copy.limit"))
+            }
+            Err(error) if error.kind == FailureKind::Conflict => {
+                Err(Message::Label("data.records.wait_mailbox"))
+            }
+            Err(error) => Err(describe(&error)),
+        }
+    }
+
+    pub(crate) async fn record_archive(
+        self,
+        account: AccountId,
+        epoch: u64,
+    ) -> Result<RecordArchive, Message> {
+        match self.query_raw(Query::RecordArchive(account)).await {
+            Ok(Response::RecordArchive(archive)) => {
+                self.check_record_source(account, epoch, &archive)?;
+                Ok(archive)
+            }
+            Ok(_) => Err(Message::MailOperation),
+            Err(error) if error.kind == FailureKind::InvalidInput => {
+                Err(Message::Label("data.records.limit"))
+            }
+            Err(error) if error.kind == FailureKind::Conflict => {
+                Err(Message::Label("data.records.wait_mailbox"))
+            }
+            Err(error) => Err(describe(&error)),
+        }
+    }
+
+    /// Confirmation and the destination picker can stay open across edits,
+    /// syncs or an account removal. Compare the actual reviewed contents,
+    /// including notes and deadlines that can change without changing counts.
+    pub(crate) async fn verify_record_archive(
+        self,
+        account: AccountId,
+        epoch: u64,
+        reviewed: &RecordArchive,
+    ) -> Result<(), Message> {
+        if &self.record_archive(account, epoch).await? != reviewed {
+            return Err(Message::Label("data.records.state.export_changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_record_archive(
+        self,
+        account: AccountId,
+        epoch: u64,
+        path: PathBuf,
+        archive: RecordArchive,
+    ) {
+        self.run_transfer(
+            TransferJob::Records,
+            SharedString::default(),
+            move |_| async move {
+                self.verify_record_archive(account, epoch, &archive).await?;
+                let target = path.clone();
+                disk(move || files::write_private(&target, &archive.data)).await?;
+                Ok(Some(TransferOutcome::RecordsSaved {
+                    path,
+                    written: archive.written,
+                    skipped: archive.skipped,
+                    states: archive.states,
+                }))
+            },
+        );
+    }
+
+    pub(crate) async fn open_record_archive(
+        self,
+        path: PathBuf,
+    ) -> Result<(Bytes, RecordImport), Message> {
+        let data = PickedFile::new(path).read(files::read_records).await??;
+        self.review_records(data, "data.records.invalid").await
+    }
+
+    pub(crate) async fn pasted_records(
+        self,
+        text: String,
+    ) -> Result<(Bytes, RecordImport), Message> {
+        if !u32::try_from(text.len()).is_ok_and(|len| len <= fluxmail_proto::RECORD_ARCHIVE_LIMIT) {
+            return Err(Message::Label("data.records.paste.limit"));
+        }
+        let text = text.trim().trim_start_matches('\u{feff}');
+        if text.is_empty() {
+            return Err(Message::Label("data.records.paste.empty"));
+        }
+        self.review_records(
+            Bytes(text.as_bytes().to_vec()),
+            "data.records.paste.invalid",
+        )
+        .await
+    }
+
+    async fn review_records(
+        self,
+        data: Bytes,
+        invalid: &'static str,
+    ) -> Result<(Bytes, RecordImport), Message> {
+        match self
+            .query_raw(Query::RecordImportPreview(data.clone()))
+            .await
+        {
+            Ok(Response::RecordImportPreview(preview)) => Ok((data, preview)),
+            Ok(_) => Err(Message::MailOperation),
+            Err(error) if error.kind == FailureKind::InvalidInput => Err(Message::Label(invalid)),
+            Err(error) if error.kind == FailureKind::Conflict => {
+                Err(Message::Label("data.records.wait_mailbox"))
+            }
+            Err(error) => Err(describe(&error)),
+        }
+    }
+
+    pub(crate) fn import_records(self, data: Bytes, expected: RecordImport) {
+        self.run_transfer(
+            TransferJob::Records,
+            SharedString::default(),
+            move |_| async move {
+                let outcome = TransferOutcome::RecordsImported {
+                    tasks: expected.additions.iter().filter(|a| a.task).count(),
+                    expenses: expected.additions.iter().filter(|a| a.expense).count(),
+                    kept: expected.kept,
+                    unmatched: expected.unmatched,
+                    expired: expected.expired_reminders,
+                    states: RecordStateCounts::of(expected.additions.iter().map(|a| a.state)),
+                    answered: expected.answered,
+                    outside_sent: expected.outside_sent,
+                };
+                if !expected.additions.is_empty() {
+                    self.send(Command::ImportRecords { data, expected })
+                        .await
+                        .map_err(|message| match message {
+                            Message::Conflict => Message::Label("data.records.changed"),
+                            message => message,
+                        })?;
+                }
+                Ok(Some(outcome))
+            },
+        );
+    }
+
     /// Whether export `id` is being stopped; `None` once it has ended.
     fn stopping(self, id: u64) -> Option<bool> {
         self.transfers.running.with_untracked(|running| {
@@ -410,7 +796,7 @@ impl Store {
         self.transfers.running.update(|running| {
             if let Some(now) = running
                 .as_mut()
-                .filter(|now| now.job == TransferJob::Export)
+                .filter(|now| now.job == TransferJob::Export && !now.publishing)
             {
                 now.stopping = true;
                 name.clone_from(&now.path);
@@ -447,8 +833,13 @@ impl Store {
                     return Err(unexpected());
                 };
                 let target = path.clone();
-                disk(move || files::write_private(&target, &data.0)).await?;
-                Ok(Some(TransferOutcome::BackedUp { path, issues }))
+                let partial = incomplete_backup(&issues);
+                let written = disk(move || files::write_backup(&target, &data.0, partial)).await?;
+                Ok(Some(TransferOutcome::BackedUp {
+                    preserved: written != path,
+                    path: written,
+                    issues,
+                }))
             },
         );
     }
@@ -483,29 +874,97 @@ impl Store {
             TransferJob::Restore,
             SharedString::default(),
             move |_| async move {
-                let result = self
-                    .send(Command::RestoreBackup {
-                        data: backup.data,
-                        secret_key_passphrase,
-                    })
-                    .await;
-                ended(result)?;
-                Ok(None)
+                match self
+                    .restore_tracked(backup.data, secret_key_passphrase)
+                    .await
+                {
+                    Ok(report) => {
+                        ended(Ok(()))?;
+                        Ok(Some(TransferOutcome::Restored(report)))
+                    }
+                    Err(message) => {
+                        ended(Err(message))?;
+                        Ok(None)
+                    }
+                }
             },
         );
     }
 
-    pub(super) fn backup_restored(self, report: RestoreReport) {
-        self.settle_transfer(TransferJob::Restore, Ok(TransferOutcome::Restored(report)));
+    /// Write a selection or filtered folder to one staged mbox, or a whole
+    /// account or Maildir to its own new directory. Progress and completion
+    /// outlive the page that chose the destination.
+    pub(crate) fn export_archive(
+        self,
+        from: ExportSource,
+        source: ArchiveSource,
+        name: SharedString,
+        to: PathBuf,
+    ) {
+        let (scope, format) = match from {
+            ExportSource::Messages(ids) => (ArchiveScope::Messages(ids), ArchiveFormat::Mbox),
+            ExportSource::FolderFile { mailbox, filter } => (
+                ArchiveScope::Mailbox { mailbox, filter },
+                ArchiveFormat::Mbox,
+            ),
+            ExportSource::FolderMaildir(mailbox) => (
+                ArchiveScope::Mailbox {
+                    mailbox,
+                    filter: ArchiveFilter::All,
+                },
+                ArchiveFormat::Maildir,
+            ),
+            ExportSource::Account { account, format } => (ArchiveScope::Account(account), format),
+        };
+        let selection = matches!(scope, ArchiveScope::Messages(_));
+
+        let one_file = format == ArchiveFormat::Mbox && !matches!(scope, ArchiveScope::Account(_));
+        self.start_export(name, to, source, selection, one_file, move |path| {
+            Query::ExportArchive {
+                scope,
+                format,
+                source,
+                path,
+            }
+        });
     }
 
     /// Exports mail to the file `to`, or into a new folder below it when the
-    /// export [fills one](MailExport::is_one_file). `name` is the folder's or
-    /// account's, for the screen and for the new folder's name.
+    /// export [fills one](MailExport::is_one_file).
     pub(crate) fn export_mail(self, export: MailExport, name: SharedString, to: PathBuf) {
+        let one_file = export.is_one_file();
+        // Even without walking the server for older messages, this query
+        // may fetch originals missing from this device.
+        self.start_export(
+            name,
+            to,
+            ArchiveSource::FetchMissing,
+            false,
+            one_file,
+            move |path| {
+                Query::ExportMail(ExportRequest {
+                    source: export.source,
+                    filter: export.filter,
+                    format: export.format,
+                    server: export.server,
+                    path,
+                })
+            },
+        );
+    }
+
+    /// Both routes publish a completed result only. A partial file gets a
+    /// fresh name when replacing the previous backup would lose mail.
+    fn start_export(
+        self,
+        name: SharedString,
+        to: PathBuf,
+        source: ArchiveSource,
+        selection: bool,
+        one_file: bool,
+        query: impl FnOnce(String) -> Query + 'static,
+    ) {
         self.run_transfer(TransferJob::Export, name.clone(), move |id| async move {
-            let one_file = export.is_one_file();
-            let filtered = export.filter != ExportFilter::default();
             let path = {
                 let to = to.clone();
                 disk(move || {
@@ -518,115 +977,181 @@ impl Store {
                 })
                 .await?
             };
-            let exported = self.write_export(id, export, &path).await;
-            let exported = match exported {
-                Ok(ExportReport {
-                    messages: 0,
-                    skipped: 0,
-                    unreadable: 0,
-                    unlisted: 0,
-                    ..
-                }) if filtered => Err(Message::Label("data.export.none")),
-                exported => exported,
-            };
-            let report = match exported {
-                Ok(report) => report,
-                Err(message) => {
+            let exported = self.write_export(id, query, &path).await;
+            let stopped = self.stopping(id) == Some(true);
+            // A staged file is created by the engine, not by stage(). On
+            // failure it cleans its own file. An existing path could belong
+            // to another writer. Only the directory was created here.
+            let owned = !one_file || exported.is_ok();
+            let checked = exported.and_then(|report| {
+                ensure_written(&report, source)?;
+                Ok(report)
+            });
+            if stopped || checked.is_err() {
+                if owned {
                     disk(move || {
                         files::discard(&path);
                         Ok(())
                     })
                     .await?;
-                    if self.stopping(id) == Some(true) {
-                        self.notifications.done(nsh_core::t!("data.export.stopped"));
-                        return Ok(None);
-                    }
-                    return Err(message);
                 }
-            };
+                if stopped {
+                    self.notifications.done(nsh_core::t!("data.export.stopped"));
+                    return Ok(None);
+                }
+                return checked.map(|_| None);
+            }
+            let report = checked?;
             let path = if one_file {
+                self.update_transfer(id, |now| now.publishing = true);
                 let target = to.clone();
-                disk(move || files::commit(&path, &target)).await?;
-                to
+                let partial = report.skipped > 0 || report.unreadable > 0 || report.unlisted > 0;
+                disk(move || files::commit_archive(&path, &target, partial)).await?
             } else {
                 path
             };
-            Ok(Some(TransferOutcome::Exported { path, report }))
+            let preserved = one_file && path != to;
+            Ok(Some(TransferOutcome::Exported {
+                path,
+                preserved,
+                report,
+                source,
+                selection,
+            }))
         });
     }
 
     async fn write_export(
         self,
         id: u64,
-        export: MailExport,
+        query: impl FnOnce(String) -> Query,
         path: &Path,
     ) -> Result<ExportReport, Message> {
         let name = path_text(path)?;
+        if self.stopping(id) == Some(true) {
+            return Err(Message::Label("data.export.stopped"));
+        }
+        // The engine registers the actual output, never the previous backup
+        // we may replace after successful publication.
         self.update_transfer(id, |now| now.path = Some(name.clone()));
         self.follow_export(id, path.to_owned(), name.clone());
-        let MailExport {
-            source,
-            filter,
-            format,
-            server,
-        } = export;
-        let request = ExportRequest {
-            source,
-            filter,
-            format,
-            server,
-            path: name,
-        };
-        match self.request(Query::ExportMail(request)).await? {
-            Response::ExportMail(report) => Ok(report),
+        let query = query(name);
+        let archive = matches!(query, Query::ExportArchive { .. });
+        match self.request(query).await? {
+            Response::ExportMail(report) if !archive => Ok(report),
+            Response::ExportArchive(report) if archive => Ok(report),
             _ => Err(unexpected()),
         }
     }
 
-    /// Imports mail; `name` is the target folder's or account's.
+    /// Imports mail. Keep a desktop retry only for the files which did not
+    /// finish, including their original target. Never retain the mail bytes.
     pub(crate) fn import_mail(self, source: ImportSource, name: SharedString) {
+        self.import_with_checks(source, name, BatchChecks::default());
+    }
+
+    fn import_with_checks(self, source: ImportSource, name: SharedString, mut checks: BatchChecks) {
+        let account = match &source {
+            ImportSource::Files { mailbox, .. } | ImportSource::Maildir { mailbox, .. } => {
+                self.account_of(*mailbox)
+            }
+            ImportSource::MaildirTree { account, .. } => Some(*account),
+        };
+        let owner = account.and_then(|account| {
+            self.accounts.with_untracked(|accounts| {
+                accounts
+                    .iter()
+                    .find(|known| known.id == account)
+                    .map(|known| (account, known.address.clone()))
+            })
+        });
+        let desktop = !matches!(os(), Os::Ios | Os::Android);
+        let previous = self.transfers.last.get_untracked();
         self.run_transfer(TransferJob::Import, name, move |id| async move {
-            let (account, ended) = match source {
+            let (retry, ended) = match source {
                 ImportSource::Files { files, mailbox } => {
                     let mut ended = Vec::with_capacity(files.len());
+                    let mut failed = Vec::new();
+                    let mut seen = HashSet::new();
                     for file in files {
-                        let name = file_name(file.path());
-                        ended.push((name, self.import_file(id, file, mailbox).await));
+                        let path = file.path().to_owned();
+                        if !seen.insert(path.clone()) {
+                            continue;
+                        }
+                        let mut result = self
+                            .import_file(id, file, mailbox, checks.for_path(&path))
+                            .await;
+                        checks.observe(&path, &mut result);
+                        let name = file_name(&path);
+                        if !result.as_ref().is_ok_and(|report| report.failure.is_none()) {
+                            failed.push(path);
+                        }
+                        ended.push((name, result));
                     }
-                    (self.account_of(mailbox), ended)
+                    (
+                        ImportSource::Files {
+                            files: failed,
+                            mailbox,
+                        },
+                        ended,
+                    )
                 }
                 ImportSource::Maildir { path, mailbox } => {
-                    let (name, text) = (file_name(&path), path_text(&path)?);
-                    let found = disk(move || files::count_maildir(&path)).await?;
-                    self.update_transfer(id, |progress| progress.messages = Some(found));
-                    let report = self
-                        .import(Command::ImportMaildir {
-                            mailbox,
-                            path: text,
-                        })
-                        .await?;
-                    (self.account_of(mailbox), vec![(name, Ok(report))])
+                    let mut result = self
+                        .import_directory(
+                            id,
+                            &path,
+                            checks.for_path(&path),
+                            files::count_maildir,
+                            |path| MailImportSource::Maildir { mailbox, path },
+                        )
+                        .await;
+                    checks.observe(&path, &mut result);
+                    let name = file_name(&path);
+                    (
+                        ImportSource::Maildir { path, mailbox },
+                        vec![(name, result)],
+                    )
                 }
-                ImportSource::MaildirTree { path, account } => {
-                    let (name, text) = (file_name(&path), path_text(&path)?);
-                    let found = disk(move || files::count_maildir_tree(&path)).await?;
-                    self.update_transfer(id, |progress| progress.messages = Some(found));
-                    let report = self
-                        .import(Command::ImportMaildirTree {
+                ImportSource::MaildirTree {
+                    path,
+                    account,
+                    mut local_inbox,
+                } => {
+                    let mut result = match self
+                        .import_tree(id, &path, account, checks.for_path(&path), &mut local_inbox)
+                        .await
+                    {
+                        Ok(Some(report)) => Ok(report),
+                        Ok(None) => {
+                            // Cancellation is not a failed import. In particular
+                            // keep the receipt and checks of a cancelled retry.
+                            self.transfers.last.set(previous);
+                            return Ok(None);
+                        }
+                        Err(reason) => Err(reason),
+                    };
+                    checks.observe(&path, &mut result);
+                    let name = file_name(&path);
+                    (
+                        ImportSource::MaildirTree {
+                            path,
                             account,
-                            path: text,
-                        })
-                        .await?;
-                    (Some(account), vec![(name, Ok(report))])
+                            local_inbox,
+                        },
+                        vec![(name, result)],
+                    )
                 }
             };
             let (mut messages, mut skipped, mut unconfirmed) = (0_u32, 0_u32, 0_u32);
+            let mut left_out = 0_u32;
             let mut failed = Vec::new();
             for (name, result) in ended {
                 let (stored, reason) = match result {
                     Ok(report) => {
                         messages = messages.saturating_add(report.stored);
                         skipped = skipped.saturating_add(report.skipped);
+                        left_out = left_out.saturating_add(report.left_out);
                         unconfirmed = unconfirmed.saturating_add(report.unconfirmed);
                         let reason = report.failure.as_ref().map(message::failure);
                         (report.stored, reason)
@@ -644,32 +1169,86 @@ impl Store {
             if messages == 0 && skipped == 0 && failed.is_empty() {
                 return Ok(None);
             }
+            let local_inbox = match &retry {
+                ImportSource::MaildirTree { local_inbox, .. } => {
+                    local_inbox.as_ref().map(|target| target.name.clone())
+                }
+                _ => None,
+            };
+            let retry =
+                owner
+                    .filter(|_| desktop && !failed.is_empty())
+                    .map(|(account, address)| ImportRetry {
+                        account,
+                        address,
+                        source: retry,
+                        checks,
+                    });
             Ok(Some(TransferOutcome::Imported {
                 messages,
                 skipped,
+                left_out,
                 unconfirmed,
+                local_inbox,
                 uploads: account.is_some_and(|account| self.keeps_mail_on_server(account)),
                 failed,
+                retry,
             }))
         });
     }
 
-    /// Runs an import command and waits for its one report, which comes as an
-    /// event and may be handled after the answer.
-    async fn import(self, command: Command) -> Result<ImportReport, Message> {
-        let (sender, report) = async_channel::bounded(1);
-        self.transfers
-            .imported
-            .with(|waiting| *waiting = Some(sender));
-        self.send(command).await?;
-        report.recv().await.map_err(|_| unexpected())
+    /// Revalidate against the exact result the person clicked, even if a
+    /// different transfer completed in another view in the meantime.
+    pub(crate) fn retry_import(self, result: &Rc<TransferResult>) {
+        let current = self
+            .transfers
+            .last
+            .with_untracked(|last| last.as_ref().is_some_and(|last| Rc::ptr_eq(last, result)));
+        let Ok(TransferOutcome::Imported {
+            retry: Some(retry), ..
+        }) = &result.result
+        else {
+            return;
+        };
+        if !current || matches!(os(), Os::Ios | Os::Android) {
+            return;
+        }
+        let Some((address, folder)) = untracked(|| retry.destination(self)) else {
+            return;
+        };
+        let name = folder.map_or_else(|| address.to_string(), |folder| folder.path.join(" / "));
+        let source = match retry.source.clone() {
+            ImportSource::Files { files, mailbox } => ImportSource::Files {
+                files: PickedFile::all(files),
+                mailbox,
+            },
+            ImportSource::Maildir { path, mailbox } => ImportSource::Maildir { path, mailbox },
+            ImportSource::MaildirTree {
+                path,
+                account,
+                local_inbox,
+            } => ImportSource::MaildirTree {
+                path,
+                account,
+                local_inbox,
+            },
+        };
+        self.import_with_checks(source, name.into(), retry.checks.clone());
     }
 
-    pub(super) fn mail_imported(self, report: ImportReport) {
-        if let Some(waiting) = self.transfers.imported.with(Option::take) {
-            // An import that no longer waits needs no report.
-            waiting.try_send(report).ok();
-        }
+    async fn import_directory(
+        self,
+        id: u64,
+        path: &Path,
+        checks: Vec<ImportCheck>,
+        count: fn(&Path) -> Result<u32, Message>,
+        source: impl FnOnce(String) -> MailImportSource,
+    ) -> Result<ImportReport, Message> {
+        let text = path_text(path)?;
+        let path = path.to_owned();
+        let found = disk(move || count(&path)).await?;
+        self.update_transfer(id, |progress| progress.messages = Some(found));
+        self.import(source(text), checks).await
     }
 
     async fn import_file(
@@ -677,16 +1256,20 @@ impl Store {
         id: u64,
         file: PickedFile,
         mailbox: MailboxId,
+        checks: Vec<ImportCheck>,
     ) -> Result<ImportReport, Message> {
         let file = file.read(files::read_mail).await??;
         self.update_transfer(id, |progress| {
             progress.messages = Some(progress.messages.unwrap_or(0).saturating_add(file.messages));
         });
-        self.import(Command::ImportMessages {
-            mailbox,
-            format: file.format,
-            data: file.data,
-        })
+        self.import(
+            MailImportSource::File {
+                mailbox,
+                format: file.format,
+                data: file.data,
+            },
+            checks,
+        )
         .await
     }
 
@@ -709,40 +1292,6 @@ impl Store {
                 .and_then(|known| known.settings.as_ref())
                 .is_some_and(|settings| !matches!(settings, ServerSettings::Pop3(_)))
         })
-    }
-
-    /// The folder's messages that match and that `keep` accepts, at most
-    /// about `cap`, and whether there may be more.
-    async fn matching(
-        self,
-        mailbox: MailboxId,
-        criteria: SearchCriteria,
-        cap: usize,
-        keep: impl Fn(&MessageSummary) -> bool,
-    ) -> Result<(Vec<MessageId>, bool), Message> {
-        let mut found = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = self
-                .search_page(Search {
-                    scope: SearchScope::Mailbox(mailbox),
-                    criteria: criteria.clone(),
-                    remote: false,
-                    limit: MATCH_PAGE,
-                    cursor,
-                })
-                .await?;
-            found.extend(
-                page.messages
-                    .iter()
-                    .filter(|message| keep(message))
-                    .map(|message| message.id),
-            );
-            cursor = page.next;
-            if cursor.is_none() || found.len() >= cap {
-                return Ok((found, cursor.is_some()));
-            }
-        }
     }
 
     /// The cleanup rules; `None` until they are loaded (tracked).
@@ -819,49 +1368,18 @@ impl Store {
         })
     }
 
-    /// How many messages the policy takes now, and whether there are more
-    /// than were counted. It takes what the engine's cleanup takes: nothing
-    /// put by for later, a message back from a snooze by the time it came
-    /// back, and in Trash by the time a message got there.
+    /// Preview with the same clock and protection rules used by the timer.
     pub(crate) async fn retention_matches(
         self,
         policy: RetentionPolicy,
     ) -> Result<(usize, bool), Message> {
-        let in_trash = self.mailboxes.with_untracked(|folders| {
-            folders
-                .iter()
-                .any(|folder| folder.id == policy.mailbox && folder.role == MailboxRole::Trash)
-        });
-        let age = policy.older_than_days.saturating_mul(DAY_SECS);
-        let cutoff = crate::ui::now_seconds()
-            .map(|now| now.saturating_sub(i64::from(age)).saturating_add(1));
-        let saved_before = cutoff.filter(|_| in_trash);
-        let awaiting_reply: HashSet<MessageId> = self.reply_reminders.with_untracked(|reminders| {
-            reminders
-                .iter()
-                .filter(|reminder| !reminder.fired)
-                .map(|reminder| reminder.message)
-                .collect()
-        });
-        let criteria = SearchCriteria {
-            older_than: saved_before.is_none().then_some(age),
-            saved_before,
-            unread: policy.only_read.then_some(false),
-            flagged: policy.skip_flagged.then_some(false),
-            ..SearchCriteria::default()
-        };
-        let (messages, more) = self
-            .matching(policy.mailbox, criteria, 1000, |message| {
-                message.snoozed_until.is_none()
-                    && message
-                        .returned_at
-                        .is_none_or(|at| cutoff.is_none_or(|cutoff| at < cutoff))
-                    && !message.set_aside
-                    && !message.pinned
-                    && !awaiting_reply.contains(&message.id)
-            })
-            .await?;
-        Ok((messages.len(), more))
+        match self.request(Query::RetentionPreview(policy)).await? {
+            Response::RetentionPreview { count, more } => Ok((
+                usize::try_from(count).map_err(|_| Message::MailOperation)?,
+                more,
+            )),
+            _ => Err(Message::MailOperation),
+        }
     }
 
     pub(crate) async fn set_retention(self, policy: RetentionPolicy) -> Result<(), Message> {

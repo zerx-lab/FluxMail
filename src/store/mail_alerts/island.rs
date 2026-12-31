@@ -443,8 +443,8 @@ impl MailAlerts {
                     })
                     .await;
 
-                let mut draft = match prepared {
-                    Ok((draft, _)) => draft,
+                let (mut draft, sender, unsigned) = match prepared {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         self.restore_unsent(send_token, &reply_shared, error);
                         return;
@@ -458,6 +458,30 @@ impl MailAlerts {
                 }
 
                 draft.compose = compose_id;
+                // The notification cannot show the actual Reply-To or its
+                // other recipients. Hand off the exact quote and unsent text
+                // instead of submitting it from the overlay.
+                if !self.is_active_send(send_token) {
+                    return;
+                }
+                let Some(policy) = self.store.recipient_policy(draft.account) else {
+                    self.restore_unsent(
+                        send_token,
+                        &reply_shared,
+                        Message::Label("compose.files.sender_missing"),
+                    );
+                    return;
+                };
+                if policy.review_draft(&draft).is_some() {
+                    self.focus_main_window();
+                    self.nav
+                        .review_draft(draft, unsigned, reply_text, sender.mailbox);
+                    self.store
+                        .notifications()
+                        .done(nsh_core::t!("office.review.quick"));
+                    self.dismiss();
+                    return;
+                }
                 draft.html = None;
                 draft.text = Some(match draft.text.take() {
                     Some(quoted) if !quoted.trim().is_empty() => {

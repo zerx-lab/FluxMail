@@ -37,7 +37,7 @@ fn sign(engine: &Engine, account: AccountId, position: SignaturePosition) {
         .unwrap();
 }
 
-fn edit(engine: &Engine, source: DraftSource) -> Result<EditableDraft, Error> {
+pub(super) fn edit(engine: &Engine, source: DraftSource) -> Result<EditableDraft, Error> {
     engine
         .query(Query::EditableDraft {
             source,
@@ -53,7 +53,7 @@ fn editable(response: Response) -> EditableDraft {
     }
 }
 
-fn save(
+pub(super) fn save(
     engine: &Engine,
     events: &Receiver<Event>,
     draft: Draft,
@@ -69,7 +69,7 @@ fn save(
 }
 
 /// The draft as a composer that changed nothing hands it back.
-fn unchanged(edited: &EditableDraft) -> Draft {
+pub(super) fn unchanged(edited: &EditableDraft) -> Draft {
     let mut draft = edited.draft.clone();
     draft.text = Some(format!(
         "{}{}",
@@ -83,7 +83,12 @@ fn unchanged(edited: &EditableDraft) -> Draft {
     draft
 }
 
-fn file(name: &str, mime_type: &str, content_id: Option<&str>, data: &[u8]) -> NewAttachment {
+pub(super) fn file(
+    name: &str,
+    mime_type: &str,
+    content_id: Option<&str>,
+    data: &[u8],
+) -> NewAttachment {
     NewAttachment {
         name: name.to_owned(),
         mime_type: mime_type.to_owned(),
@@ -117,7 +122,7 @@ fn quoted(engine: &Engine, message: MessageId, kind: QuoteKind) -> Draft {
         })
         .unwrap()
     {
-        Response::QuotedDraft(draft) => draft,
+        Response::QuotedDraft { draft, .. } => draft,
         response => panic!("unexpected response: {response:?}"),
     }
 }
@@ -156,6 +161,17 @@ fn a_saved_message_is_edited_with_everything_it_was_written_with() {
 
     let edited = edit(&engine, DraftSource::Message(saved)).unwrap();
 
+    assert_eq!(
+        edited.draft.expected_mailbox,
+        Some(
+            fixture
+                .storage
+                .account(account)
+                .unwrap()
+                .unwrap()
+                .mailbox_fingerprint()
+        )
+    );
     assert_eq!(edited.replaces, Some(saved));
     assert_eq!(edited.html, written.html);
     assert_eq!(edited.text, "Hello there");
@@ -253,6 +269,7 @@ fn a_saved_forward_sent_as_someone_else_carries_only_their_signature() {
         edited.draft.text = Some(quote.text);
         edited.draft.html = Some(quote.html);
         edited.draft.identity = Some(work);
+        edited.draft.expected_sender = Some(address.to_string());
         engine
             .execute(Command::SendMessage {
                 draft: unchanged(&edited),
@@ -308,6 +325,67 @@ In-Reply-To: <original@example.org>\r\nReferences: <older@example.org> <original
 }
 
 #[test]
+fn a_queued_or_returned_replacement_keeps_the_same_draft_from_being_sent_twice() {
+    let (fixture, account, smtp) = setup();
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let saved = save(&engine, &events, draft(account), None);
+    let mut newer = draft(account);
+    newer.subject = "Revised plans".to_owned();
+    engine
+        .execute(Command::SendWithUndo {
+            draft: newer,
+            replaces: Some(saved),
+            seconds: 60,
+        })
+        .unwrap();
+    let queued = outbox(&engine).first().unwrap().id;
+    let mut other = draft(account);
+    other.compose = ComposeId(734);
+    for returned in [false, true] {
+        if returned {
+            fixture
+                .storage
+                .clone()
+                .set_outbox_progress(
+                    queued,
+                    Some(&OutboxState::Returned),
+                    Some(&OutboxPhase::Ready),
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            edit(&engine, DraftSource::Message(saved)),
+            Err(Error::MessageBusy(id)) if id == saved
+        ));
+        for command in [
+            Command::SendMessage {
+                draft: other.clone(),
+                replaces: Some(saved),
+            },
+            Command::SaveDraft {
+                draft: other.clone(),
+                replaces: Some(saved),
+            },
+        ] {
+            assert!(matches!(
+                engine.execute(command),
+                Err(Error::MessageBusy(id)) if id == saved
+            ));
+        }
+        assert_eq!(outbox(&engine).len(), 1);
+        let replacement = edit(&engine, DraftSource::Outbox(queued)).unwrap();
+        assert_eq!(replacement.draft.subject, "Revised plans");
+        assert_eq!(replacement.replaces, Some(saved));
+    }
+    engine
+        .execute(Command::TakeBackOutgoing { id: queued })
+        .unwrap();
+    assert!(edit(&engine, DraftSource::Message(saved)).is_ok());
+    assert!(outbox(&engine).is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn a_waiting_message_is_edited_with_the_recipients_it_hides() {
     let (fixture, account, smtp) = setup();
     smtp.0
@@ -324,6 +402,17 @@ fn a_waiting_message_is_edited_with_the_recipients_it_hides() {
 
     let edited = edit(&engine, DraftSource::Outbox(id)).unwrap();
 
+    assert_eq!(
+        edited.draft.expected_mailbox,
+        Some(
+            fixture
+                .storage
+                .account(account)
+                .unwrap()
+                .unwrap()
+                .mailbox_fingerprint()
+        )
+    );
     assert_eq!(edited.draft.to, written.to);
     assert_eq!(edited.draft.bcc, written.bcc);
     assert_eq!(edited.draft.attachments, written.attachments);

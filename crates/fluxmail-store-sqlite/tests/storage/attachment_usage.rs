@@ -85,6 +85,187 @@ fn retained(db: &SqliteStorage) -> Vec<PartId> {
         .collect()
 }
 
+fn labeled_mail(remote: bool) -> NewMessage {
+    let mut mail = message(1, 10);
+    mail.flags.seen = true;
+    mail.links.message_id = Some("copy@example.org".to_owned());
+    if remote {
+        mail.remote_id = Some("server-id".to_owned());
+    } else {
+        mail.email_id = Some("server-id".to_owned());
+    }
+    mail
+}
+
+fn label(db: &mut SqliteStorage, mailbox: MailboxId, message: NewMessage) -> AttachmentRef {
+    let summary = db
+        .insert_messages(mailbox, vec![message])
+        .unwrap()
+        .added
+        .remove(0);
+    publish(db, &summary)
+}
+
+#[test]
+fn a_higher_ranked_label_uses_and_releases_one_physical_offline_copy() {
+    for remote in [false, true] {
+        let (mut db, account, inbox) = with_inbox();
+        let all = add_mailbox(&mut db, account.id, "all", MailboxRole::All);
+        let original = label(&mut db, all, labeled_mail(remote));
+        assert!(db.retain_attachment(&original, Some(b"kept")).unwrap());
+        let current = label(&mut db, inbox, labeled_mail(remote));
+        assert!(!db.attachment_member(&original).unwrap());
+        assert!(db.attachment_member(&current).unwrap());
+        let filter = AttachmentFilter {
+            local_only: true,
+            max_size: Some(4),
+            sort: fluxmail_proto::AttachmentOrder::Largest,
+            ..Default::default()
+        };
+        let page = db.attachment_results(&filter, 0, 10).unwrap();
+        assert_eq!(page.total, 1);
+        let hit = page.groups.first().unwrap();
+        assert_eq!(hit.group.message.id, current.message);
+        assert_eq!(hit.retained, std::slice::from_ref(&current.part));
+        let file = hit.group.attachments.first().unwrap();
+        assert_eq!(file.location, fluxmail_proto::AttachmentLocation::Cached);
+        assert_eq!(file.size, 4);
+        assert_eq!(
+            db.part_len(current.message, &current.part).unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            db.message_part(current.message, &current.part)
+                .unwrap()
+                .unwrap(),
+            b"kept"
+        );
+        assert!(db.retain_attachment(&current, Some(b"kept")).unwrap());
+        assert!(!db.retain_attachment(&current, Some(b"late")).unwrap());
+        assert_eq!(db.attachment_cache_for(Some(account.id)).unwrap().pinned, 4);
+        assert_eq!(db.prune_parts_for(Some(account.id), 0).unwrap(), 0);
+        let rule = policy(inbox, 30, RetentionAction::Delete);
+        assert_eq!(
+            db.protected_from_cleanup(&[current.message], rule, 5000)
+                .unwrap(),
+            [current.message]
+        );
+        assert!(db.retain_attachment(&current, None).unwrap());
+        assert!(retained(&db).is_empty());
+        assert!(
+            db.protected_from_cleanup(&[current.message], rule, 5000)
+                .unwrap()
+                .is_empty()
+        );
+        let cache = db.attachment_cache_for(Some(account.id)).unwrap();
+        assert_eq!((cache.pinned, cache.evictable), (0, 4));
+        assert_eq!(db.prune_parts_for(Some(account.id), 0).unwrap(), 4);
+        assert!(!db.part_cached(current.message, &current.part).unwrap());
+        assert!(!db.part_cached(original.message, &original.part).unwrap());
+        assert_eq!(db.attachment_results(&filter, 0, 10).unwrap().total, 0);
+    }
+}
+
+#[test]
+fn the_same_server_id_on_another_account_cannot_read_or_release_a_pin() {
+    let (mut db, account, inbox) = with_inbox();
+    let all = add_mailbox(&mut db, account.id, "all", MailboxRole::All);
+    let original = label(&mut db, all, labeled_mail(true));
+    assert!(db.retain_attachment(&original, Some(b"mine")).unwrap());
+    let shown = label(&mut db, inbox, labeled_mail(true));
+    let other = db
+        .insert_account(&new_account("Bob", "bob@example.com"))
+        .unwrap();
+    let mailbox = add_mailbox(&mut db, other.id, "INBOX", MailboxRole::Inbox);
+    let unrelated = label(&mut db, mailbox, labeled_mail(true));
+    assert!(!db.part_cached(unrelated.message, &unrelated.part).unwrap());
+    assert!(
+        db.message_part(unrelated.message, &unrelated.part)
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.retain_attachment(&unrelated, None).unwrap());
+    assert_eq!(db.attachment_cache_for(Some(other.id)).unwrap().pinned, 0);
+    assert_eq!(db.attachment_cache_for(Some(account.id)).unwrap().pinned, 4);
+    assert_eq!(
+        db.message_part(shown.message, &shown.part)
+            .unwrap()
+            .unwrap(),
+        b"mine"
+    );
+}
+
+#[test]
+fn uncertain_identity_and_conflicting_contents_never_share_or_release_a_pin() {
+    for case in [
+        "header only",
+        "blank",
+        "draft",
+        "size",
+        "name",
+        "body",
+        "bytes",
+    ] {
+        let (mut db, account, inbox) = with_inbox();
+        let all = add_mailbox(&mut db, account.id, "all", MailboxRole::All);
+        let mut mail = labeled_mail(false);
+        match case {
+            "header only" => mail.email_id = None,
+            "blank" => mail.email_id = Some("  ".to_owned()),
+            "draft" => mail.flags.draft = true,
+            _ => {}
+        }
+        let original = label(&mut db, all, mail.clone());
+        assert!(db.retain_attachment(&original, Some(b"mine")).unwrap());
+        if case == "size" {
+            mail.size += 1;
+        }
+        let summary = db
+            .insert_messages(inbox, vec![mail])
+            .unwrap()
+            .added
+            .remove(0);
+        if case == "body" {
+            db.set_message_body(summary.id, b"new contents".to_vec(), String::new())
+                .unwrap();
+        }
+        let mut file = catalog_file();
+        if case == "name" {
+            file.name = Some("unrelated.txt".into());
+        }
+        db.index_attachments(summary.id, None, listing(&[file], false))
+            .unwrap();
+        let shown = AttachmentRef {
+            message: summary.id,
+            generation: db.attachment_generation(summary.id).unwrap().unwrap(),
+            part: original.part.clone(),
+        };
+        let expected = (case == "bytes").then(|| b"else".to_vec());
+        if let Some(data) = &expected {
+            db.set_message_part(shown.message, &shown.part, data.clone())
+                .unwrap();
+        }
+        assert_eq!(
+            db.message_part(shown.message, &shown.part).unwrap(),
+            expected,
+            "{case}"
+        );
+        let page = db.attachment_results(&Default::default(), 0, 10).unwrap();
+        let hit = page
+            .groups
+            .iter()
+            .find(|hit| hit.group.message.id == shown.message)
+            .unwrap();
+        assert!(hit.retained.is_empty(), "{case}");
+        assert!(db.retain_attachment(&shown, None).unwrap());
+        assert_eq!(
+            db.attachment_cache_for(Some(account.id)).unwrap().pinned,
+            4,
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn a_new_listing_keeps_what_belongs_to_the_files_it_still_has() {
     let (mut db, account, inbox) = with_inbox();

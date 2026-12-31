@@ -2,10 +2,97 @@
 //! contain only part identities, never names, addresses or message bytes.
 
 use fluxmail_engine::StorageError;
-use fluxmail_proto::{AccountId, AttachmentRef, OutboxId};
+use fluxmail_proto::{AccountId, AttachmentRef, MessageId, OutboxId, PartId};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 
 use crate::db::{backend, column, exec, query, write};
+
+/// The pin of a hidden label that the visible listing (i, f) can use.
+/// Look up just this account's server identity in the copy index. A header
+/// Message-ID, a subject or a filename by itself is never an identity.
+/// A differing decoded copy, or an original body we cannot match, wins over
+/// the inference from the server and prevents sharing in either direction.
+fn matching_pins() -> String {
+    let same = crate::messages::same_server_message_sql("shown", "hidden");
+    format!(
+        "SELECT mark.message_id
+         FROM attachment_index twin INDEXED BY attachment_copies
+         CROSS JOIN attachment_pins mark ON mark.message_id = twin.message_id AND mark.part = f.part
+         JOIN message_parts kept ON kept.message_id = mark.message_id AND kept.part = mark.part
+         JOIN attachment_files peer ON peer.message_id = twin.message_id AND peer.part = f.part
+         JOIN messages hidden ON hidden.id = twin.message_id
+         JOIN messages shown ON shown.id = i.message_id
+         JOIN mailboxes src ON src.id = hidden.mailbox_id
+         JOIN mailboxes dst ON dst.id = shown.mailbox_id
+         WHERE twin.account_id = i.account_id AND twin.copy_key = i.copy_key
+           AND twin.copy_key IS NOT NULL AND twin.eligible = 0 AND i.eligible = 1
+           AND twin.pending = 0 AND i.pending = 0
+           AND src.account_id = dst.account_id AND src.local = 0 AND dst.local = 0
+           AND src.role NOT IN ('trash','junk','drafts') AND dst.role NOT IN ('trash','junk','drafts')
+           AND hidden.snoozed_until IS NULL AND shown.snoozed_until IS NULL
+           AND shown.draft = 0 AND hidden.draft = 0 AND shown.pending = 0 AND hidden.pending = 0
+           AND length(trim(coalesce(shown.remote_id, shown.email_id), char(9,10,11,12,13,32))) > 0
+           AND {same} AND shown.size = hidden.size
+           AND (shown.email_id IS NULL OR hidden.email_id IS NULL OR shown.email_id = hidden.email_id)
+           AND peer.name IS f.name AND peer.mime_type = f.mime_type AND peer.size = f.size
+           AND peer.content_id IS f.content_id AND peer.inline = f.inline
+           AND NOT EXISTS (
+               SELECT 1 FROM attachment_index rival INDEXED BY attachment_copies
+               CROSS JOIN message_parts bytes ON bytes.message_id = rival.message_id AND bytes.part = f.part
+               WHERE rival.account_id = i.account_id AND rival.copy_key = i.copy_key
+                 AND rival.copy_key IS NOT NULL AND rival.message_id <> twin.message_id
+                 AND bytes.data IS NOT kept.data
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM message_bodies own
+               LEFT JOIN message_bodies original ON original.message_id = mark.message_id
+               WHERE own.message_id = i.message_id AND own.raw IS NOT original.raw
+           )"
+    )
+}
+
+/// Use the same owner for the offline filter, actual size, ranking and pin
+/// indicator. Messages with no server copy key keep the direct cache lookup.
+pub(crate) fn cache_join() -> String {
+    let matching = matching_pins();
+    format!(
+        "LEFT JOIN message_parts c ON c.part = f.part AND c.message_id =
+           CASE WHEN i.copy_key IS NULL THEN f.message_id
+                ELSE coalesce(({matching} LIMIT 1), f.message_id) END"
+    )
+}
+
+fn owners(
+    db: &impl ConnectionTrait,
+    message: MessageId,
+    part: &PartId,
+) -> Result<Vec<i64>, StorageError> {
+    let matching = matching_pins();
+    query(
+        db,
+        &format!(
+            "SELECT p.message_id AS owner FROM attachment_index i
+             JOIN attachment_files f ON f.message_id = i.message_id
+             CROSS JOIN attachment_pins p ON p.message_id IN ({matching}) AND p.part = f.part
+             WHERE i.message_id = ? AND i.copy_key IS NOT NULL AND f.part = ?"
+        ),
+        vec![message.get().into(), part.0.as_str().into()],
+    )?
+    .iter()
+    .map(|row| column(row, "owner"))
+    .collect()
+}
+
+pub(crate) fn pinned_copy(
+    db: &impl ConnectionTrait,
+    message: MessageId,
+    part: &PartId,
+) -> Result<Option<MessageId>, StorageError> {
+    Ok(owners(db, message, part)?
+        .first()
+        .copied()
+        .map(MessageId::new))
+}
 
 pub(crate) fn member(
     db: &impl ConnectionTrait,
@@ -71,9 +158,20 @@ pub(crate) fn retain(
         if !known {
             return Ok(false);
         }
+        let mut shared = owners(txn, source.message, &source.part)?;
         let message = source.message.get();
         let part = source.part.0;
         let changed = if let Some(bytes) = data {
+            if let Some(owner) = shared.first() {
+                // A mixed selection may include this already-kept file.
+                // Never duplicate it or replace it with a late download.
+                return Ok(!query(
+                    txn,
+                    "SELECT 1 FROM message_parts WHERE message_id = ? AND part = ? AND data = ?",
+                    vec![(*owner).into(), part.into(), bytes.into()],
+                )?
+                .is_empty());
+            }
             let marked = exec(
                 txn,
                 "INSERT INTO attachment_pins (message_id, part) VALUES (?, ?)
@@ -89,10 +187,13 @@ pub(crate) fn retain(
             )?;
             marked + stored
         } else {
+            // A label change may have left more than one identical pin on
+            // older installations. Release only confirmed owners, atomically.
+            shared.push(message);
             exec(
                 txn,
-                "DELETE FROM attachment_pins WHERE message_id = ? AND part = ?",
-                vec![message.into(), part.into()],
+                "DELETE FROM attachment_pins WHERE message_id IN (SELECT value FROM json_each(?)) AND part = ?",
+                vec![crate::convert::encode(&shared)?.into(), part.into()],
             )?
         };
         if changed != 0 {

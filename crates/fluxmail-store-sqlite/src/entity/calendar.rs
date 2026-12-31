@@ -20,6 +20,9 @@ pub struct Model {
     pub enabled: bool,
     #[sea_orm(column_type = "Integer")]
     pub read_only: bool,
+    /// Zero for a visible calendar, otherwise the owning calendar_parking row.
+    #[sea_orm(default_value = 0)]
+    pub parking: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -1,6 +1,6 @@
 //! Account operations of the [`Storage`](fluxmail_engine::Storage) impl.
 
-use fluxmail_engine::StorageError;
+use fluxmail_engine::{LeftMailbox, StorageError};
 use fluxmail_proto::{
     Account, AccountId, Identity, IdentityId, NewAccount, ServerSettings, SignaturePosition,
 };
@@ -12,6 +12,7 @@ use sea_orm::{
 use crate::convert::{self, Refused};
 use crate::db::{backend, column, duplicate_or_backend, exec, query, write};
 use crate::entity::{account, kept_mark};
+use crate::parked;
 
 pub(crate) fn list(db: &impl ConnectionTrait) -> Result<Vec<Account>, StorageError> {
     account::Entity::find()
@@ -79,9 +80,19 @@ pub(crate) fn set_settings_in(
     id: AccountId,
     settings: &ServerSettings,
 ) -> Result<Option<(Account, Option<Identity>)>, StorageError> {
+    let previous = get(txn, id)?.and_then(|account| account.settings);
+    if let Some(left) = LeftMailbox::of(previous.as_ref(), settings)
+        && parked::opened(txn, id)?.is_some()
+    {
+        match left {
+            LeftMailbox::Own => parked::close(txn, id)?,
+            LeftMailbox::Chosen => parked::park(txn, id)?,
+        }
+    }
     let updated = account::Entity::update_many()
         .set(account::ActiveModel {
             settings: Set(Some(convert::encode(settings)?)),
+            last_mail_sync: Set(None),
             ..Default::default()
         })
         .filter(account::Column::Id.eq(id.get()))
@@ -178,6 +189,19 @@ pub(crate) fn set_display_name(
         .next()
         .map(convert::account)
         .transpose()
+}
+
+pub(crate) fn record_sync(
+    db: &impl ConnectionTrait,
+    id: AccountId,
+    at: i64,
+) -> Result<(), StorageError> {
+    crate::db::exec(
+        db,
+        "UPDATE accounts SET last_mail_sync = ? WHERE id = ? AND last_mail_sync IS NOT ?",
+        vec![at.into(), id.get().into(), at.into()],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn set_sync_interval(

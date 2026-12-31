@@ -268,6 +268,48 @@ pub(crate) fn summary(
         )
 }
 
+/// Keep unprompted sync errors next to the matching card's recovery
+/// controls, without covering buttons lower down on a phone.
+pub(crate) fn sync_notice(store: Store, id: AccountId) -> impl IntoElement {
+    let notifications = store.notifications();
+    let current = notifications.card_sync(id);
+    dynamic(move || {
+        let notice = current.get()?;
+        let notice_id = notice.id;
+        Some(
+            view()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_1()
+                        .child(
+                            text(tr(notice.title))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            text(move || notice.message.text())
+                                .role(AccessibilityRole::Alert)
+                                .text_sm()
+                                .text_color(move || theme().muted_foreground),
+                        ),
+                )
+                .child(
+                    super::sized_icon_button(
+                        ButtonSize::Sm,
+                        Icon::Close,
+                        tr("notifications.dismiss"),
+                    )
+                    .on_press(move || notifications.dismiss(notice_id)),
+                ),
+        )
+    })
+}
+
 /// A form's row about an account: what it is, and its value at the end.
 pub(crate) fn property(label: &'static str, value: impl IntoElement) -> Setting {
     setting(tr(label)).control(value)

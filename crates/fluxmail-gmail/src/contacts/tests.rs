@@ -24,6 +24,39 @@ use crate::http::Http;
 
 type Check = Box<dyn FnOnce(&str, &Value) + Send>;
 
+#[test]
+fn people_changes_only_the_first_department_and_keeps_older_cards_safe() {
+    use super::person::{fields_of, patch};
+    let current = json!({
+        "names": [{"displayName": "Ada King", "givenName": "Ada", "familyName": "King"}],
+        "organizations": [
+            {"name": "Acme", "department": "R&D; Lab", "title": "Lead", "domain": "example.org"},
+            {"name": "Previous", "department": "Office"}
+        ]
+    });
+    let card = VCard::new("ada", &fields_of(&current, None), 0).serialize();
+    let mut fields = VCard::parse_all(&card).unwrap().remove(0).fields();
+    assert_eq!(fields.department.as_deref(), Some("R&D; Lab"));
+    assert!(patch(&current, &fields).body.is_empty());
+    fields.department = Some("Accounts".into());
+    let edit = patch(&current, &fields);
+    assert_eq!(edit.mask, ["organizations"]);
+    assert_eq!(
+        edit.body["organizations"],
+        json!([
+            {"name": "Acme", "department": "Accounts", "title": "Lead", "domain": "example.org"},
+            {"name": "Previous", "department": "Office"}
+        ])
+    );
+    fields.department = Some(String::new());
+    let clear = patch(&current, &fields);
+    assert!(clear.body["organizations"][0].get("department").is_none());
+    fields.department = None;
+    fields.title = "Manager".into();
+    let legacy = patch(&current, &fields);
+    assert_eq!(legacy.body["organizations"][0]["department"], "R&D; Lab");
+}
+
 struct Call {
     method: &'static str,
     path: String,

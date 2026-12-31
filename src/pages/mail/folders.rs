@@ -425,6 +425,10 @@ impl Panel {
                 .disabled(move || disabled() || !actions.with(|actions| actions.color)),
             )
         })
+        .child(super::super::offline::folder_item(
+            move || selected.get(),
+            move || self.busy.get(),
+        ))
         .child(
             ui::menu_item(Some(Icon::FileArchive), tr("data.mail.menu"), move || {
                 if let Some(id) = id() {

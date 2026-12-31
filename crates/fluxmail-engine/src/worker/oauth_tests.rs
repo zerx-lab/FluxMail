@@ -141,7 +141,7 @@ fn ask_quota(
         shared,
         signals: &signals,
         inbox: &inbox,
-        driver,
+        driver: driver.map(|live| super::test_connection(shared, account, live)),
         pending: Pending::default(),
         rounds: 0,
         failed: false,

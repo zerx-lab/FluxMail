@@ -94,6 +94,28 @@ pub(crate) fn search(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let ids = matching_ids(db, scope, criteria, after, i64::from(limit))?;
+    summaries_in_order(db, &ids)
+}
+
+/// The ids of every message [`search`] would page through, newest first.
+pub(crate) fn search_ids(
+    db: &impl ConnectionTrait,
+    scope: SearchScope,
+    criteria: &SearchCriteria,
+) -> Result<Vec<MessageId>, StorageError> {
+    // To SQLite a negative limit is none.
+    let ids = matching_ids(db, scope, criteria, None, -1)?;
+    Ok(ids.into_iter().map(MessageId::new).collect())
+}
+
+fn matching_ids(
+    db: &impl ConnectionTrait,
+    scope: SearchScope,
+    criteria: &SearchCriteria,
+    after: Option<(i64, MessageId)>,
+    limit: i64,
+) -> Result<Vec<i64>, StorageError> {
     let text = text_of(criteria, true);
 
     let mut joins = String::new();
@@ -179,7 +201,7 @@ pub(crate) fn search(
     } else {
         format!(" WHERE {}", conditions.join(" AND "))
     };
-    values.push(i64::from(limit).into());
+    values.push(limit.into());
 
     let rows = query(
         db,
@@ -193,7 +215,7 @@ pub(crate) fn search(
     for row in &rows {
         ids.push(column::<i64>(row, "id")?);
     }
-    summaries_in_order(db, &ids)
+    Ok(ids)
 }
 
 /// Adds the criteria on the columns of the message aliased `alias`, with
@@ -234,6 +256,14 @@ fn column_conditions(
     if let Some(wanted) = criteria.has_attachments {
         conditions.push(format!("{alias}.has_attachments = ?"));
         values.push(wanted.into());
+    }
+    if let Some(wanted) = criteria.local_original {
+        // Apply before the anti-join chooses a representative for a
+        // multi-label message. The newest copy may only have a preview.
+        let op = if wanted { "EXISTS" } else { "NOT EXISTS" };
+        conditions.push(format!(
+            "{op} (SELECT 1 FROM message_bodies AS body WHERE body.message_id = {alias}.id)"
+        ));
     }
     if let Some(keyword) = &criteria.keyword {
         conditions.push(format!(

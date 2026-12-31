@@ -1,0 +1,1097 @@
+//! Message-linked, private organization. All writes and their notifications
+//! are ordered under the same storage guard as message removal and moves.
+
+mod archive;
+
+use fluxmail_proto::{
+    AccountId, Event, MailTask, MailboxRole, MessageId, MessageRecord, OrganizerItem,
+    OrganizerPage, OrganizerQuery, OrganizerView, TaskLabelField, TaskStatus, TaskStepChange,
+    TaskStepSelection,
+};
+
+use super::Engine;
+use crate::Error;
+
+/// Read flags and a newly indexed preview may change between review and
+/// save. The source, local record and inherited dates must still match.
+fn same_task_source(current: &OrganizerItem, shown: &OrganizerItem) -> bool {
+    let mail = &current.message;
+    let expected = &shown.message;
+    mail.account == expected.account
+        && mail.mailbox == expected.mailbox
+        && mail.id == expected.id
+        && mail.from == expected.from
+        && mail.subject == expected.subject
+        && mail.date == expected.date
+        && mail.follow_up == expected.follow_up
+        && current.reminder == shown.reminder
+        && current.record == shown.record
+}
+
+impl Engine {
+    pub(super) fn organizer(&self, mut query: OrganizerQuery) -> Result<OrganizerPage, Error> {
+        query.limit = query.limit.min(Self::MAX_PAGE_SIZE);
+        if let OrganizerView::SelectedTasks(ids) = &query.view
+            && ids.len() > OrganizerView::MAX_SELECTED_TASKS
+        {
+            return Err(Error::InvalidSearch(
+                "too many selected messages".to_owned(),
+            ));
+        }
+        query.text = query.text.trim().to_owned();
+        if !query.step_owner_is_scoped() {
+            return Err(Error::InvalidSearch(
+                "invalid step owner or missing account".to_owned(),
+            ));
+        }
+        if let OrganizerView::TeamTasks {
+            project, person, ..
+        }
+        | OrganizerView::StepTasks {
+            project, person, ..
+        } = &mut query.view
+        {
+            for label in [project, person].into_iter().flatten() {
+                *label = label.trim().to_owned();
+                if !MailTask::valid_label(label) {
+                    return Err(Error::InvalidSearch("invalid task label".to_owned()));
+                }
+            }
+        }
+        if query.text.chars().count() > 512
+            || query.text.contains('\0')
+            || query.dated.is_some_and(|(start, end)| start >= end)
+        {
+            return Err(Error::InvalidSearch("invalid organizer filter".to_owned()));
+        }
+        Ok(self.shared.lock()?.organizer(&query)?)
+    }
+
+    pub(super) fn task_labels(
+        &self,
+        account: AccountId,
+        field: TaskLabelField,
+        text: &str,
+    ) -> Result<Vec<String>, Error> {
+        let text = text.trim();
+        if !MailTask::valid_label(text) {
+            return Err(Error::InvalidSearch("invalid task label".to_owned()));
+        }
+        Ok(self.shared.lock()?.task_labels(account, field, text)?)
+    }
+
+    pub(super) fn message_record(&self, id: MessageId) -> Result<MessageRecord, Error> {
+        self.shared
+            .lock()?
+            .message_record(id)?
+            .ok_or(Error::MessageNotFound(id))
+    }
+
+    pub(super) fn set_message_record(
+        &self,
+        id: MessageId,
+        expected: &MessageRecord,
+        record: &MessageRecord,
+    ) -> Result<(), Error> {
+        self.write_record(id, expected, record, None)
+    }
+
+    pub(super) fn set_selected_task(
+        &self,
+        expected: &OrganizerItem,
+        task: Option<MailTask>,
+    ) -> Result<(), Error> {
+        let mut record = expected.record.clone();
+        record.task = task;
+        self.write_record(
+            expected.message.id,
+            &expected.record,
+            &record,
+            Some(expected),
+        )
+    }
+
+    pub(super) fn change_task_steps(
+        &self,
+        account: AccountId,
+        selections: Vec<TaskStepSelection>,
+        change: &TaskStepChange,
+    ) -> Result<(), Error> {
+        if selections.is_empty() || selections.len() > TaskStepSelection::MAX_MESSAGES {
+            return Err(Error::InvalidRecord("invalid action batch size".to_owned()));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for selection in &selections {
+            let message = &selection.expected.message;
+            if message.account != account || !ids.insert(message.id) {
+                return Err(Error::InvalidRecord("invalid action selection".to_owned()));
+            }
+        }
+        let ids = ids.into_iter().collect::<Vec<_>>();
+        let mut storage = self.shared.lock()?;
+        let current = storage.organizer(&OrganizerQuery::selected_tasks(account, ids.clone()))?;
+        if current.next.is_some() || current.items.len() != ids.len() {
+            return Err(Error::RecordChanged);
+        }
+        let mut updates = Vec::with_capacity(ids.len());
+        for selection in selections {
+            let row = &selection.expected;
+            if !current.items.iter().any(|item| same_task_source(item, row)) {
+                return Err(Error::RecordChanged);
+            }
+            let task = selection.edited_task(change).ok_or_else(|| {
+                Error::InvalidRecord("invalid action indices or owner".to_owned())
+            })?;
+            if row.record.task.as_ref() == Some(&task) {
+                continue;
+            }
+            let mut next = row.record.clone();
+            next.task = Some(task);
+            validate(&next)?;
+            updates.push((row.message.id, selection.expected.record, next));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        crate::ops::ensure_durable(&*storage, &ids)?;
+        if !storage.replace_message_records(&updates)? {
+            return Err(Error::RecordChanged);
+        }
+        for (message, _, _) in updates {
+            storage.publish(Event::MessageRecordChanged { message });
+        }
+        Ok(())
+    }
+
+    fn write_record(
+        &self,
+        id: MessageId,
+        expected: &MessageRecord,
+        record: &MessageRecord,
+        selection: Option<&OrganizerItem>,
+    ) -> Result<(), Error> {
+        validate(record)?;
+        let mut storage = self.shared.lock()?;
+        let current = if let Some(shown) = selection {
+            // The last row in a long operation may have moved or gained
+            // a reminder after the initial review. Re-read the indexed ID
+            // under the write lock. A read flag alone can change harmlessly.
+            let message = &shown.message;
+            let query = OrganizerQuery::selected_tasks(message.account, vec![id]);
+            let row = storage
+                .organizer(&query)?
+                .items
+                .pop()
+                .ok_or(Error::RecordChanged)?;
+            if !same_task_source(&row, shown) {
+                return Err(Error::RecordChanged);
+            }
+            row.record
+        } else {
+            storage
+                .message_record(id)?
+                .ok_or(Error::MessageNotFound(id))?
+        };
+        if current == *record {
+            return Ok(());
+        }
+        if current != *expected {
+            return Err(Error::RecordChanged);
+        }
+        if record != &MessageRecord::default() {
+            crate::ops::ensure_durable(&*storage, &[id])?;
+        }
+        let alarm = record.task.as_ref().and_then(|task| task.remind_at);
+        let changed = current.task.as_ref().and_then(|task| task.remind_at) != alarm;
+        if changed && alarm.is_some_and(|at| at <= self.shared.clock.now()) {
+            return Err(Error::InvalidRecord(
+                "choose a future reminder time".to_owned(),
+            ));
+        }
+        if !storage.set_message_record(id, record)? {
+            return Err(Error::MessageNotFound(id));
+        }
+        storage.publish(Event::MessageRecordChanged { message: id });
+        drop(storage);
+        if changed {
+            self.shared.wake_snooze_timer();
+        }
+        Ok(())
+    }
+
+    pub(super) fn account_attachment_cache(
+        &self,
+        account: fluxmail_proto::AccountId,
+    ) -> Result<fluxmail_proto::AttachmentCache, Error> {
+        let storage = self.shared.lock()?;
+        if storage.account(account)?.is_none() {
+            return Err(Error::AccountNotFound(account));
+        }
+        Ok(storage.attachment_cache_for(Some(account))?)
+    }
+
+    pub(super) fn clear_attachment_cache(
+        &self,
+        account: Option<fluxmail_proto::AccountId>,
+        expected: Option<fluxmail_proto::AttachmentCache>,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        if let Some(account) = account
+            && storage.account(account)?.is_none()
+        {
+            return Err(Error::AccountNotFound(account));
+        }
+        if let Some(expected) = expected
+            && storage.attachment_cache_for(account)? != expected
+        {
+            return Err(Error::AttachmentCacheChanged);
+        }
+        let bytes = storage.prune_parts_for(account, 0)?;
+        storage.publish(Event::AttachmentCacheCleared { bytes });
+        Ok(())
+    }
+}
+
+/// Wait for a subscriber before consuming an alarm missed during downtime.
+/// The record update and the announcement are ordered with moves and deletes.
+pub(super) fn reminders(
+    shared: &crate::shared::Shared,
+    storage: &mut crate::shared::Locked<'_>,
+) -> Result<Option<i64>, Error> {
+    if shared.subscriber_count() == 0 {
+        return Ok(None);
+    }
+    let now = shared.clock.now();
+    // Yield the storage guard between batches on a long overdue backlog.
+    for _ in 0..32 {
+        let Some((id, at)) = storage.next_task_reminder()? else {
+            return Ok(None);
+        };
+        if at > now {
+            return Ok(Some(at));
+        }
+        let mut record = storage
+            .message_record(id)?
+            .ok_or(Error::MessageNotFound(id))?;
+        let task = record.task.as_mut().ok_or(Error::RecordChanged)?;
+        task.remind_at = None;
+        let active = task.status != TaskStatus::Done;
+        let message = storage
+            .summaries(&[id])?
+            .into_iter()
+            .next()
+            .ok_or(Error::MessageNotFound(id))?;
+        let show = active
+            && !message.flags.draft
+            && storage.mailbox(message.mailbox)?.is_some_and(|stored| {
+                !matches!(
+                    stored.mailbox.role,
+                    MailboxRole::Trash | MailboxRole::Junk | MailboxRole::Drafts
+                )
+            });
+        if !storage.set_message_record(id, &record)? {
+            return Err(Error::MessageNotFound(id));
+        }
+        storage.publish(if show {
+            Event::TaskReminder {
+                message: id,
+                subject: message.subject,
+                at,
+            }
+        } else {
+            Event::MessageRecordChanged { message: id }
+        });
+    }
+    Ok(Some(now))
+}
+
+fn validate(record: &MessageRecord) -> Result<(), Error> {
+    let valid_text = |text: &str, limit| {
+        text.chars().count() <= limit
+            && !text
+                .chars()
+                .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    };
+    if (record.task.is_none() && !record.other_tasks.is_empty())
+        || (record.expense.is_none() && !record.other_expenses.is_empty())
+    {
+        return Err(Error::InvalidRecord(
+            "a saved version requires a current record".to_owned(),
+        ));
+    }
+    for task in record.task.iter().chain(&record.other_tasks) {
+        if !MailTask::valid_label(&task.project) || !MailTask::valid_label(&task.person) {
+            return Err(Error::InvalidRecord("invalid task label".to_owned()));
+        }
+        if task.steps.len() > MailTask::MAX_STEPS
+            || task.steps.iter().any(|step| !step.is_valid())
+            || (task.status == TaskStatus::Done && task.has_open_steps())
+        {
+            return Err(Error::InvalidRecord("invalid follow-up actions".to_owned()));
+        }
+        if !valid_text(&task.note, 2048)
+            || task.remind_at.is_some_and(|at| {
+                task.status == TaskStatus::Done
+                    || !(-62_135_596_800..=253_402_300_799).contains(&at)
+                    || task.due.is_some_and(|end| at > end)
+            })
+            || task
+                .due
+                .is_some_and(|at| !(-62_135_596_800..=253_402_300_799).contains(&at))
+        {
+            return Err(Error::InvalidRecord(
+                "invalid follow-up date or note".to_owned(),
+            ));
+        }
+    }
+    for expense in record.expense.iter().chain(&record.other_expenses) {
+        if !valid_text(&expense.note, 2048) || !valid_text(&expense.number, 128) {
+            return Err(Error::InvalidRecord(
+                "invalid expense reference or note".to_owned(),
+            ));
+        }
+        if (expense.hundredths.is_some() || !expense.currency.is_empty())
+            && (expense.currency.len() != 3
+                || !expense.currency.bytes().all(|ch| ch.is_ascii_uppercase()))
+        {
+            return Err(Error::InvalidRecord(
+                "expected a three-letter currency".to_owned(),
+            ));
+        }
+        if expense.hundredths.is_some_and(|n| n > 99_999_999_999_999) {
+            return Err(Error::InvalidRecord("amount is too large".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{Fixture, manual_sync};
+    use fluxmail_proto::{Command, Expense, ExpenseStatus, MailboxRole, TaskStatus};
+
+    #[test]
+    fn action_batch_checks_all_sources_before_changing_any_record_and_preserves_the_parent() {
+        use crate::Storage;
+        use fluxmail_proto::{ReplyReminder, TaskStep};
+
+        let fx = Fixture::new();
+        fx.clock.set(1_000);
+        let account = fx.account("ada@example.org").id;
+        let other = fx.account("ben@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let first = fx.storage.seed_message(inbox, 1, "Monday", 1).id;
+        let last = fx.storage.seed_message(inbox, 2, "Friday", 2).id;
+        let task = MailTask {
+            status: TaskStatus::Waiting,
+            note: "Private".into(),
+            person: "Buyer".into(),
+            project: "Hardware".into(),
+            due: Some(3000),
+            remind_at: Some(2000),
+            steps: vec![
+                TaskStep {
+                    title: "Review".into(),
+                    person: "Lee".into(),
+                    done: false,
+                },
+                TaskStep {
+                    title: "Review".into(),
+                    person: "Kim".into(),
+                    done: true,
+                },
+            ],
+        };
+        let record = MessageRecord {
+            task: Some(task.clone()),
+            other_tasks: vec![MailTask {
+                project: "Other".into(),
+                ..task.clone()
+            }],
+            ..Default::default()
+        };
+        let mut db = fx.storage.clone();
+        for id in [first, last] {
+            db.set_message_record(id, &record).unwrap();
+        }
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let select = |id, indices: Vec<u32>| TaskStepSelection {
+            expected: engine
+                .organizer(OrganizerQuery::selected_tasks(account, vec![id]))
+                .unwrap()
+                .items
+                .pop()
+                .unwrap(),
+            indices,
+        };
+        let batch = |account, selections, change| Command::ChangeTaskSteps {
+            account,
+            selections,
+            change,
+        };
+        let open = || vec![select(first, vec![0]), select(last, vec![0])];
+        let complete = TaskStepChange::Complete;
+        let apply = |selections| engine.execute(batch(account, selections, complete.clone()));
+        for invalid in [vec![], vec![1], vec![0, 0], vec![u32::MAX]] {
+            assert!(matches!(
+                apply(vec![select(first, vec![0]), select(last, invalid)]),
+                Err(Error::InvalidRecord(_))
+            ));
+        }
+        let row = select(first, vec![0]);
+        for invalid in [
+            vec![],
+            vec![row.clone(), row.clone()],
+            vec![row.clone(); TaskStepSelection::MAX_MESSAGES + 1],
+        ] {
+            assert!(matches!(apply(invalid), Err(Error::InvalidRecord(_))));
+        }
+        assert!(
+            engine
+                .execute(batch(other, open(), complete.clone()))
+                .is_err()
+        );
+        for label in ["", " Lee", "Kim\nPrivate", "\u{200b}", "\u{200d}\u{fe0f}"] {
+            assert!(matches!(
+                engine.execute(batch(account, open(), TaskStepChange::Assign(label.into()))),
+                Err(Error::InvalidRecord(_))
+            ));
+        }
+        let stale = open();
+        db.put_reply_reminder(&ReplyReminder {
+            account,
+            message: last,
+            due: 2500,
+            fired: false,
+        })
+        .unwrap();
+        assert!(matches!(apply(stale), Err(Error::RecordChanged)));
+        let stale = open();
+        let mut edited = record.clone();
+        edited.task.as_mut().unwrap().note = "Changed".into();
+        db.set_message_record(last, &edited).unwrap();
+        assert!(matches!(apply(stale), Err(Error::RecordChanged)));
+        assert!(events.try_recv().is_err());
+        assert_eq!(db.message_record(first).unwrap(), Some(record.clone()));
+        assert_eq!(db.message_record(last).unwrap(), Some(edited.clone()));
+
+        let command = batch(account, open(), TaskStepChange::Assign("Mo".into()));
+        let encoded = serde_json::to_vec(&command).unwrap();
+        let decoded = serde_json::from_slice::<Command>(&encoded).unwrap();
+        assert_eq!(command, decoded);
+        engine.execute(decoded).unwrap();
+        for id in [first, last] {
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Event::MessageRecordChanged { message: id }
+            );
+        }
+        engine
+            .execute(batch(account, open(), TaskStepChange::Assign("Mo".into())))
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        apply(open()).unwrap();
+        for (id, mut original) in [(first, record), (last, edited)] {
+            assert_eq!(
+                events.try_recv().unwrap(),
+                Event::MessageRecordChanged { message: id }
+            );
+            let step = original.task.as_mut().unwrap().steps.first_mut().unwrap();
+            step.person = "Mo".into();
+            step.done = true;
+            assert_eq!(db.message_record(id).unwrap(), Some(original));
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn selected_tasks_check_scope_location_and_reminders_through_apply_and_undo() {
+        use crate::Storage;
+        use fluxmail_proto::{Query, ReplyReminder};
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let account = fx.account("ada@example.org").id;
+        let other = fx.account("other@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let archive = fx
+            .storage
+            .seed_mailbox(account, "Archive", MailboxRole::Archive, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Planning", 1).id;
+        let mut db = fx.storage.clone();
+        let baseline = MessageRecord {
+            expense: Some(Expense {
+                status: ExpenseStatus::Pending,
+                hundredths: Some(120),
+                currency: "EUR".to_owned(),
+                number: "P1".to_owned(),
+                note: "Travel".to_owned(),
+            }),
+            ..Default::default()
+        };
+        db.set_message_record(id, &baseline).unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let too_many = OrganizerQuery::selected_tasks(
+            account,
+            vec![id; OrganizerView::MAX_SELECTED_TASKS + 1],
+        );
+        assert!(matches!(
+            engine.query(Query::Organizer(too_many)),
+            Err(Error::InvalidSearch(_))
+        ));
+        let read = || {
+            engine
+                .organizer(OrganizerQuery::selected_tasks(account, vec![id]))
+                .unwrap()
+                .items
+                .pop()
+                .unwrap()
+        };
+        let apply = |row: &OrganizerItem, task| {
+            engine.execute(Command::SetSelectedTask {
+                expected: Box::new(row.clone()),
+                task,
+            })
+        };
+        let fresh = read();
+        let task = Some(MailTask {
+            project: "Launch".to_owned(),
+            ..Default::default()
+        });
+        let mut foreign = fresh.clone();
+        foreign.message.account = other;
+        assert!(matches!(
+            apply(&foreign, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        db.move_messages(&[id], archive, false).unwrap();
+        assert!(matches!(
+            apply(&fresh, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        let moved = read();
+        db.put_reply_reminder(&ReplyReminder {
+            account,
+            message: id,
+            due: 2100,
+            fired: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            apply(&moved, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        let reviewed = read();
+        apply(&reviewed, task.clone()).unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::MessageRecordChanged { message: id }
+        );
+        // An identical change by a second window must not acquire undo
+        // rights over an edit it did not make.
+        assert!(matches!(
+            apply(&reviewed, task.clone()),
+            Err(Error::RecordChanged)
+        ));
+        let after = read();
+        assert_eq!(after.record.expense, baseline.expense);
+        assert_eq!(after.record.task, task);
+        assert_eq!(after.reminder, reviewed.reminder);
+        apply(&after, None).unwrap();
+        assert_eq!(read().record, baseline);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::MessageRecordChanged { message: id }
+        );
+        db.delete_messages(&[id]).unwrap();
+        assert!(matches!(apply(&reviewed, task), Err(Error::RecordChanged)));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn checked_cache_clearing_never_broadens_scope_or_discards_new_downloads() {
+        use crate::Storage;
+        use fluxmail_proto::{AccountId, AttachmentCache, PartId, Query, Response};
+        let fx = Fixture::new();
+        let owner = fx.account("ada@example.org").id;
+        let other = fx.account("eve@example.org").id;
+        let mut db = fx.storage.clone();
+        let mut add = |who, size| {
+            let inbox = db.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+            let id = db.seed_message(inbox, 1, "Flyer", 1).id;
+            db.set_message_part(id, &PartId("1".into()), vec![0; size])
+                .unwrap();
+            id
+        };
+        let first = add(owner, 40);
+        add(other, 110);
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let expected = AttachmentCache {
+            evictable: 40,
+            pinned: 0,
+        };
+        assert_eq!(
+            engine.query(Query::AccountAttachmentCache(owner)).unwrap(),
+            Response::AccountAttachmentCache(expected)
+        );
+        let clear = |account, expected| {
+            engine.execute(Command::ClearAttachmentCacheChecked { account, expected })
+        };
+        db.set_message_part(first, &PartId("2".into()), vec![1; 5])
+            .unwrap();
+        assert!(matches!(
+            clear(Some(owner), expected),
+            Err(Error::AttachmentCacheChanged)
+        ));
+        assert!(matches!(
+            clear(Some(AccountId::new(-1)), expected),
+            Err(Error::AccountNotFound(_))
+        ));
+        assert_eq!(db.attachment_cache().unwrap().evictable, 155);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, Event::AttachmentCacheCleared { .. }))
+        );
+        clear(
+            Some(owner),
+            AttachmentCache {
+                evictable: 45,
+                pinned: 0,
+            },
+        )
+        .unwrap();
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, Event::AttachmentCacheCleared { bytes: 45 }))
+        );
+        assert_eq!(db.attachment_cache().unwrap().evictable, 110);
+        clear(None, db.attachment_cache().unwrap()).unwrap();
+        assert_eq!(db.attachment_cache().unwrap().evictable, 0);
+    }
+
+    #[test]
+    fn a_reminder_that_comes_back_with_a_dropped_message_wakes_the_timer() {
+        use crate::{NewMessage, Storage, ThreadLinks};
+
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let who = fx.account("ada@example.org").id;
+        let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let sentinel = fx.storage.seed_message(inbox, 1, "Sentinel", 1).id;
+        let due = MessageRecord {
+            task: Some(MailTask {
+                remind_at: Some(900),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mail = NewMessage {
+            uid: 2,
+            date: 5,
+            links: ThreadLinks {
+                message_id: Some("back@example.org".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        fx.storage
+            .clone()
+            .set_message_record(sentinel, &due)
+            .unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let rings = |id| {
+            while !matches!(
+                events.recv_blocking().unwrap(),
+                Event::TaskReminder { message, .. } if message == id
+            ) {}
+        };
+        // The timer's only wake is spent once this rings.
+        rings(sentinel);
+        let back = {
+            let mut storage = engine.shared.lock().unwrap();
+            let first = storage
+                .insert_messages(inbox, vec![mail.clone()])
+                .unwrap()
+                .added[0]
+                .id;
+            storage.set_message_record(first, &due).unwrap();
+            storage.reset_mailbox(inbox, 2).unwrap();
+            storage.insert_messages(inbox, vec![mail]).unwrap().added[0].id
+        };
+        rings(back);
+    }
+
+    #[test]
+    fn a_missed_alarm_fires_once_after_subscription_and_never_for_trash_or_a_completed_task() {
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let who = fx.account("ada@example.org").id;
+        let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+        let trash = fx.storage.seed_mailbox(who, "Trash", MailboxRole::Trash, 1);
+        let open = fx.storage.seed_message(inbox, 1, "Timesheet", 1).id;
+        let done = fx.storage.seed_message(inbox, 2, "Done", 1).id;
+        let gone = fx.storage.seed_message(trash, 1, "Discarded", 1).id;
+        let pending = MessageRecord {
+            task: Some(MailTask {
+                status: TaskStatus::Open,
+                due: Some(2000),
+                remind_at: Some(1200),
+                note: "private".to_owned(),
+                ..Default::default()
+            }),
+            expense: None,
+            ..Default::default()
+        };
+        {
+            let engine = Engine::new(fx.services(), manual_sync(50));
+            for id in [open, done, gone] {
+                engine
+                    .set_message_record(id, &MessageRecord::default(), &pending)
+                    .unwrap();
+            }
+            let mut finished = pending.clone();
+            finished.task.as_mut().unwrap().status = TaskStatus::Done;
+            assert!(
+                engine
+                    .set_message_record(done, &pending, &finished)
+                    .is_err()
+            );
+            finished.task.as_mut().unwrap().remind_at = None;
+            engine
+                .set_message_record(done, &pending, &finished)
+                .unwrap();
+        }
+        fx.clock.set(1500);
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let mut storage = engine.shared.lock().unwrap();
+        assert_eq!(reminders(&engine.shared, &mut storage).unwrap(), None);
+        assert_eq!(storage.next_task_reminder().unwrap(), Some((open, 1200)));
+        let events = engine.subscribe();
+        assert_eq!(reminders(&engine.shared, &mut storage).unwrap(), None);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::TaskReminder {
+                message: open,
+                subject: "Timesheet".to_owned(),
+                at: 1200
+            }
+        );
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::MessageRecordChanged { message: gone }
+        );
+        assert_eq!(reminders(&engine.shared, &mut storage).unwrap(), None);
+        assert!(events.try_recv().is_err());
+        assert_eq!(storage.next_task_reminder().unwrap(), None);
+        drop(storage);
+        let task = engine.message_record(open).unwrap().task.unwrap();
+        assert_eq!(task.note, "private");
+        assert_eq!(task.due, Some(2000));
+        assert_eq!(task.remind_at, None);
+    }
+
+    #[test]
+    fn task_label_query_keeps_the_requested_field_and_rejects_invalid_fragments() {
+        use fluxmail_proto::{Query, Response};
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Plan", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        engine
+            .set_message_record(
+                id,
+                &MessageRecord::default(),
+                &MessageRecord {
+                    task: Some(MailTask {
+                        project: "Budget".into(),
+                        person: "Lee".into(),
+                        ..MailTask::default()
+                    }),
+                    ..MessageRecord::default()
+                },
+            )
+            .unwrap();
+        let query = |text: &str| {
+            engine.query(Query::TaskLabels {
+                account,
+                field: TaskLabelField::Person,
+                text: text.into(),
+            })
+        };
+        assert!(matches!(query(" LEE "), Ok(Response::TaskLabels(labels)) if labels == ["Lee"]));
+        assert!(matches!(query("Budget"), Ok(Response::TaskLabels(labels)) if labels.is_empty()));
+        assert!(matches!(query("A\nB"), Err(Error::InvalidSearch(_))));
+    }
+
+    #[test]
+    fn step_owner_queries_require_an_account_and_valid_labels() {
+        use fluxmail_proto::{Query, Response, TaskStep};
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Plan", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let record = MessageRecord {
+            task: Some(MailTask {
+                person: "Chair".into(),
+                project: "Budget".into(),
+                steps: vec![TaskStep {
+                    title: "Book room".into(),
+                    person: "Lea".into(),
+                    done: false,
+                }],
+                ..MailTask::default()
+            }),
+            ..MessageRecord::default()
+        };
+        engine
+            .set_message_record(id, &MessageRecord::default(), &record)
+            .unwrap();
+        let labels = engine.query(Query::TaskLabels {
+            account,
+            field: TaskLabelField::StepOwner,
+            text: " lE ".into(),
+        });
+        assert!(matches!(labels, Ok(Response::TaskLabels(names)) if names == ["Lea"]));
+        let find = |account, owner: &str, project: &str, person: &str| {
+            engine.query(Query::Organizer(OrganizerQuery {
+                account,
+                view: OrganizerView::StepTasks {
+                    owner: owner.into(),
+                    project: Some(project.into()),
+                    person: Some(person.into()),
+                },
+                text: String::new(),
+                dated: None,
+                after: None,
+                limit: 5,
+            }))
+        };
+        let here = Some(account);
+        assert!(matches!(
+            find(here, " LEA ", " Budget ", " Chair "),
+            Ok(Response::Organizer(page)) if page.rows == 1
+        ));
+        for result in [
+            find(None, "Lea", "", ""),
+            find(here, "  ", "", ""),
+            find(here, "A\nB", "", ""),
+            find(here, &"a".repeat(121), "", ""),
+            find(here, "Lea", "A\nB", ""),
+            find(here, "Lea", "", "A\nB"),
+        ] {
+            assert!(matches!(result, Err(Error::InvalidSearch(_))));
+        }
+    }
+
+    #[test]
+    fn action_items_guard_completion_preserve_reminders_and_reject_stale_edits() {
+        use crate::Storage;
+        use fluxmail_proto::TaskStep;
+        let fx = Fixture::new();
+        fx.clock.set(1000);
+        let account = fx.account("ada@example.org").id;
+        let folder = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(folder, 1, "Minutes", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let step = TaskStep {
+            title: "Send budget".to_owned(),
+            person: "Lee".to_owned(),
+            done: false,
+        };
+        let mut current = MessageRecord {
+            task: Some(MailTask {
+                remind_at: Some(2000),
+                steps: vec![step.clone()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        engine
+            .set_message_record(id, &MessageRecord::default(), &current)
+            .unwrap();
+        for steps in [
+            vec![TaskStep::default()],
+            vec![TaskStep {
+                title: "x".repeat(TaskStep::MAX_TITLE + 1),
+                ..step.clone()
+            }],
+            vec![TaskStep {
+                title: "A\nB".into(),
+                ..step.clone()
+            }],
+            vec![TaskStep {
+                person: "A\u{202e}B".into(),
+                ..step.clone()
+            }],
+            vec![step.clone(); MailTask::MAX_STEPS + 1],
+        ] {
+            let mut edited = current.clone();
+            edited.task.as_mut().unwrap().steps = steps;
+            assert!(matches!(
+                engine.set_message_record(id, &current, &edited),
+                Err(Error::InvalidRecord(_))
+            ));
+        }
+        let mut closed = current.clone();
+        let task = closed.task.as_mut().unwrap();
+        task.status = TaskStatus::Done;
+        task.remind_at = None;
+        assert!(matches!(
+            engine.set_message_record(id, &current, &closed),
+            Err(Error::InvalidRecord(_))
+        ));
+        assert_eq!(engine.message_record(id).unwrap(), current);
+        let before = current.clone();
+        current
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .first_mut()
+            .unwrap()
+            .done = true;
+        engine.set_message_record(id, &before, &current).unwrap();
+        assert_eq!(fx.storage.next_task_reminder().unwrap(), Some((id, 2000)));
+        assert!(matches!(
+            engine.set_message_record(id, &before, &MessageRecord::default()),
+            Err(Error::RecordChanged)
+        ));
+        closed
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .clone_from(&current.task.as_ref().unwrap().steps);
+        engine.set_message_record(id, &current, &closed).unwrap();
+        assert_eq!(fx.storage.next_task_reminder().unwrap(), None);
+        assert_eq!(engine.message_record(id).unwrap(), closed);
+    }
+
+    #[test]
+    fn project_and_person_edits_require_the_reviewed_version_and_valid_single_lines() {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Milestone", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let mut current = MessageRecord {
+            task: Some(MailTask {
+                project: "Budget".to_owned(),
+                person: "Jo".to_owned(),
+                ..MailTask::default()
+            }),
+            ..MessageRecord::default()
+        };
+        engine
+            .set_message_record(id, &MessageRecord::default(), &current)
+            .unwrap();
+        let before = current.clone();
+        current.task.as_mut().unwrap().person = "Lee".to_owned();
+        engine.set_message_record(id, &before, &current).unwrap();
+        let mut old_edit = before.clone();
+        old_edit.task.as_mut().unwrap().note = "Stale".into();
+        assert!(matches!(
+            engine.set_message_record(id, &before, &old_edit),
+            Err(Error::RecordChanged)
+        ));
+        let mut invalid = current.clone();
+        invalid.task.as_mut().unwrap().project = "Two\nlines".into();
+        assert!(matches!(
+            engine.set_message_record(id, &current, &invalid),
+            Err(Error::InvalidRecord(_))
+        ));
+        let mut invalid = current.clone();
+        invalid.other_tasks.push(MailTask {
+            person: "a".repeat(121),
+            ..MailTask::default()
+        });
+        assert!(matches!(
+            engine.set_message_record(id, &current, &invalid),
+            Err(Error::InvalidRecord(_))
+        ));
+        assert_eq!(engine.message_record(id).unwrap(), current);
+    }
+
+    #[test]
+    fn stale_or_invalid_edits_do_not_overwrite_a_newer_record_or_publish_updates() {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let inbox = fx
+            .storage
+            .seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+        let id = fx.storage.seed_message(inbox, 1, "Receipt", 1).id;
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let events = engine.subscribe();
+        let empty = MessageRecord::default();
+        let saved = MessageRecord {
+            task: Some(MailTask {
+                status: TaskStatus::Waiting,
+                due: Some(1234),
+                remind_at: None,
+                note: "Call".to_owned(),
+                ..Default::default()
+            }),
+            expense: None,
+            ..Default::default()
+        };
+        engine
+            .execute(Command::SetMessageRecord {
+                message: id,
+                expected: Box::new(empty.clone()),
+                record: Box::new(saved.clone()),
+            })
+            .unwrap();
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::MessageRecordChanged { message: id }
+        );
+        engine.set_message_record(id, &empty, &saved).unwrap();
+        assert!(matches!(
+            engine.set_message_record(id, &empty, &empty),
+            Err(Error::RecordChanged)
+        ));
+        for (currency, number, amount) in [
+            ("€", "OK", 10),
+            ("EUR", "bad\u{0}", 10),
+            ("EUR", "large", u64::MAX),
+        ] {
+            let bad = MessageRecord {
+                task: None,
+                expense: Some(Expense {
+                    status: ExpenseStatus::Pending,
+                    hundredths: Some(amount),
+                    currency: currency.to_owned(),
+                    number: number.to_owned(),
+                    note: String::new(),
+                }),
+                ..Default::default()
+            };
+            assert!(matches!(
+                engine.set_message_record(id, &saved, &bad),
+                Err(Error::InvalidRecord(_))
+            ));
+        }
+        assert_eq!(engine.message_record(id).unwrap(), saved);
+        assert!(events.try_recv().is_err());
+        engine.set_message_record(id, &saved, &empty).unwrap();
+        assert_eq!(engine.message_record(id).unwrap(), empty);
+    }
+}

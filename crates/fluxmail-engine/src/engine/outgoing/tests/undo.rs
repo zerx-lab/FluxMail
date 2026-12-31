@@ -9,6 +9,8 @@ use crate::{
     StoreFeatures, StoreSession, SubmissionStatus,
 };
 
+mod sender;
+
 const SUBMISSION: &str = "submission-1";
 const SECOND: &str = "submission-2";
 const START: i64 = 100;
@@ -454,14 +456,6 @@ fn idle(events: &Receiver<Event>) {
     });
 }
 
-/// Waits until the worker has seen to what was asked of the outbox before:
-/// it answers a request only after that. A pass over the outbox announces no
-/// `Idle` of its own.
-fn settled(engine: &Engine, account: AccountId) {
-    let nothing = crate::driver::Request::Thread { links: Vec::new() };
-    engine.shared.ask(account, nothing).unwrap();
-}
-
 /// Queues a message whose hold ends at [`UNTIL`], [`WINDOW`] whole seconds
 /// away: one more than was asked for, as the current one may be nearly over.
 fn queue_undo(engine: &Engine, account: AccountId) -> OutboxId {
@@ -484,6 +478,7 @@ fn pending(cancel: bool) -> OutboxPhase {
         submission: SUBMISSION.into(),
         until: UNTIL,
         cancel,
+        return_to_editor: false,
     }
 }
 
@@ -740,6 +735,150 @@ fn undo_restart_recovers_a_cancellation_whose_reply_was_lost() {
         Call::Cancel,
         Call::Status,
     ]);
+}
+
+#[test]
+fn returning_a_held_send_survives_a_lost_answer_and_cannot_be_retried() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    jmap.0.lock().unwrap().cancellation = CancelResult::LostReply;
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_undo(&engine, account);
+    settled(&engine, account);
+    let raw = fixture.storage.outbox_raw(id).unwrap().unwrap();
+    let request = |account, compose| Command::ReturnHeldOutgoing {
+        id,
+        account,
+        compose,
+    };
+    let compose = draft(account).compose;
+    assert!(engine.execute(Command::TakeBackOutgoing { id }).is_err());
+    assert!(engine.execute(request(account, ComposeId(99))).is_err());
+    assert!(
+        engine
+            .execute(request(AccountId::new(999), compose))
+            .is_err()
+    );
+    assert_eq!(phase(&fixture, id), pending(false));
+
+    engine.execute(request(account, compose)).unwrap();
+    assert_eq!(failed(&events, FailureKind::Unavailable), id);
+    settled(&engine, account);
+    assert!(matches!(
+        phase(&fixture, id),
+        OutboxPhase::ServerPending {
+            cancel: true,
+            return_to_editor: true,
+            ..
+        }
+    ));
+    assert!(engine.execute(request(account, compose)).is_err());
+    assert!(engine.execute(Command::TakeBackOutgoing { id }).is_err());
+    drop(engine);
+
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    until(
+        &events,
+        |event| matches!(event, Event::OutboxChanged(items) if items.iter().any(|item| item.id == id && item.state == OutboxState::Returned)),
+    );
+    settled(&engine, account);
+    assert!(engine.execute(Command::RetryOutgoing { id }).is_err());
+    fixture.clock.set(UNTIL + 100);
+    sync(&engine, &events, account);
+    assert_eq!(fixture.storage.outbox_raw(id).unwrap().unwrap(), raw);
+    assert_eq!(phase(&fixture, id), OutboxPhase::Ready);
+    let Response::EditableDraft(edited) = engine
+        .query(Query::EditableDraft {
+            source: fluxmail_proto::DraftSource::Outbox(id),
+            compose: ComposeId(99),
+        })
+        .unwrap()
+    else {
+        panic!("expected an editable message");
+    };
+    assert_eq!(edited.text, "Some body text");
+    assert_eq!(edited.draft.bcc, draft(account).bcc);
+    engine.execute(Command::TakeBackOutgoing { id }).unwrap();
+    confirmed_cancel(&events, id, account);
+    assert!(engine.execute(Command::TakeBackOutgoing { id }).is_err());
+    assert!(outbox(&engine).is_empty());
+    jmap.assert_calls(&[
+        Call::Capability,
+        Call::Delayed(WINDOW),
+        Call::Status,
+        Call::Cancel,
+        Call::Status,
+    ]);
+}
+
+#[test]
+fn a_return_requested_during_a_status_poll_keeps_the_canceled_message() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_undo(&engine, account);
+    settled(&engine, account);
+    let (gate, entered, release) = Gate::new();
+    jmap.0.lock().unwrap().status_gate = Some(gate);
+    fixture.clock.set(UNTIL);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    engine
+        .execute(Command::ReturnHeldOutgoing {
+            id,
+            account,
+            compose: draft(account).compose,
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    settled(&engine, account);
+    let items = outbox(&engine);
+    let item = items.first().unwrap();
+    assert_eq!(item.state, OutboxState::Returned);
+    assert!(item.undo.is_none());
+    assert_eq!(jmap.count(&Call::Cancel), 1);
+    request_cancel(&engine, id);
+    assert!(outbox(&engine).is_empty());
+}
+
+#[test]
+fn a_refused_return_does_not_release_a_draft_of_mail_that_can_still_go_out() {
+    let (fixture, account) = jmap_fixture();
+    let jmap = Jmap::new(WINDOW);
+    jmap.0.lock().unwrap().cancellation = CancelResult::Refused;
+    let (engine, events) = start_jmap(&fixture, &jmap);
+    idle(&events);
+    let id = queue_undo(&engine, account);
+    settled(&engine, account);
+    engine
+        .execute(Command::ReturnHeldOutgoing {
+            id,
+            account,
+            compose: draft(account).compose,
+        })
+        .unwrap();
+    assert_eq!(failed(&events, FailureKind::Conflict), id);
+    assert_eq!(phase(&fixture, id), pending(false));
+    assert!(engine.execute(Command::TakeBackOutgoing { id }).is_err());
+    jmap.0.lock().unwrap().status = SubmissionStatus::Final;
+    fixture.clock.set(UNTIL);
+    engine
+        .execute(Command::Sync {
+            account: Some(account),
+        })
+        .unwrap();
+    until(&events, |event| match event {
+        Event::OutgoingCanceled { .. } => panic!("the server refused to return the message"),
+        Event::MessageSent { id: sent, .. } => *sent == id,
+        _ => false,
+    });
+    assert!(outbox(&engine).is_empty());
 }
 
 #[test]

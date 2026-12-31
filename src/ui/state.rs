@@ -38,7 +38,7 @@ fn body(message: impl IntoReactive<SharedString>) -> Text {
 }
 
 /// A line that says why something is not offered here, in place of it.
-pub(crate) fn note(message: impl IntoReactive<SharedString>) -> impl IntoElement {
+pub(crate) fn note(message: impl IntoReactive<SharedString>) -> Text {
     text(message)
         .text_sm()
         .text_color(move || theme().muted_foreground)

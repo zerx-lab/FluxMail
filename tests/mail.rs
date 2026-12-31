@@ -469,6 +469,7 @@ fn the_sidebar_button_keeps_focus_and_mailbox_selection_when_toggled() {
 
     app.hover(SHOW_SIDEBAR).unwrap();
     app.wait_for("text:Show sidebar").unwrap();
+    assert_eq!(app.screen().count("text:Show sidebar"), Ok(1));
 
     app.press_key("space").unwrap();
 
@@ -1572,6 +1573,77 @@ mod over_page_regressions {
         app.wait_for(LIST).unwrap();
         // Nothing listens on the mail: the system leaves the app.
         assert!(app.back().is_err());
+    }
+
+    #[test]
+    fn phone_calendar_has_room_for_settings_in_landscape() {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path()).unwrap();
+        app.set_viewport(Size::new(px(590.0), px(360.0))).unwrap();
+        app.press("role:tab[Calendar]").unwrap();
+        app.wait_for("Nothing planned").unwrap();
+        app.press("role:button[Date and calendars]").unwrap();
+        let actions = "role:button[Actions for Personal]";
+        app.wait_for(actions).unwrap();
+        app.scroll(actions, px(2000.0)).unwrap();
+        for selector in ["role:switch[Personal]", actions] {
+            let layout = app.screen().layout(selector).unwrap().unwrap();
+            assert!(!layout.clipped && !layout.hidden, "{selector}: {layout:?}");
+            assert!(
+                layout.bounds.bottom() <= px(360.0),
+                "{selector}: {layout:?}"
+            );
+        }
+        app.scroll(actions, px(-2000.0)).unwrap();
+        let day = "id:calendar-navigator >> role:button[/^Go to /] >> nth=0";
+        let cell = bounds(app.screen(), day);
+        assert!(
+            cell.size.width >= px(48.0) && cell.size.height >= px(48.0),
+            "{cell:?}"
+        );
+        app.press(day).unwrap();
+        app.wait_for_gone(actions, GONE).unwrap();
+        app.press("role:button[Date and calendars]").unwrap();
+        app.wait_for(actions).unwrap();
+        app.scroll(actions, px(2000.0)).unwrap();
+        app.press(actions).unwrap();
+        app.wait_for("Import .ics file…").unwrap();
+    }
+
+    #[test]
+    fn phone_calendar_search_and_back_keep_the_mail_list_available() -> Result<(), String> {
+        let dir = tempdir().unwrap();
+        let mut app = phone_with_mail(dir.path())?;
+        app.set_viewport(Size::new(px(360.0), px(640.0)))?;
+        app.press("role:tab[Calendar]")?;
+        app.wait_for("Nothing planned")?;
+        let new = bounds(app.screen(), "role:button[New event]");
+        if new.right() > px(360.0) {
+            return Err(format!("New event extends beyond the phone: {new:?}"));
+        }
+        app.press("role:button[New event]")?;
+        app.type_text("label:Title", "Meet the team")?;
+        app.press("role:button[Save event]")?;
+        app.wait_for("role:button[/Meet the team, Personal/]")?;
+        app.press("role:button[Find events]")?;
+        app.type_text("label:Search visible calendars", "TEAM")?;
+        app.wait_for("role:button[/^Meet the team · /]")?;
+        app.back()?;
+        app.wait_for_gone("label:Search visible calendars", GONE)?;
+        app.press("role:button[Date and calendars]")?;
+        app.wait_for("role:switch[Personal]")?;
+        app.back()?;
+        app.wait_for_gone("role:switch[Personal]", GONE)?;
+        app.back()?;
+        app.wait_for(LIST)?;
+        app.wait_for_gone("role:button[Find events]", GONE)?;
+        app.press("role:tab[Calendar]")?;
+        app.wait_for("role:button[/Meet the team, Personal/]")?;
+        app.press("role:tab[Attachments]")?;
+        app.wait_for("id:attachment-center")?;
+        app.back()?;
+        app.wait_for(LIST)?;
+        Ok(())
     }
 
     #[test]

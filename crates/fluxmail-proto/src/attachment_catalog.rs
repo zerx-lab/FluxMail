@@ -38,6 +38,34 @@ pub struct AttachmentRef {
     pub part: PartId,
 }
 
+/// A comparison is a bounded, local operation. No file content or hashes
+/// are returned. The first item of a group is first in the requested order.
+pub const MAX_COMPARE_FILES: usize = 128;
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentComparison {
+    /// Only groups containing at least two byte-for-byte identical files.
+    pub identical: Vec<Vec<AttachmentRef>>,
+    /// Remote, stale or over the local read budget. Never assume these match.
+    pub unverified: Vec<AttachmentRef>,
+}
+
+/// One explicitly selected part for a local search. Never opens a server
+/// connection, decrypts protected mail or adds a file to recent history.
+/// No payload if stale, unavailable or over the read budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAttachmentPreview {
+    pub data: Option<crate::Bytes>,
+    /// Includes reading the MIME source even if decoding failed. Subtract
+    /// this from the batch allowance before asking about the next file.
+    pub inspected: u64,
+}
+
+impl LocalAttachmentPreview {
+    pub const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    pub const BATCH_BYTES: u64 = 128 * 1024 * 1024;
+    pub const MAX_FILES: usize = 128;
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentCategory {
@@ -86,11 +114,12 @@ pub enum AttachmentOrder {
     Smallest,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AttachmentFilter {
     pub account: Option<AccountId>,
     /// Each term must occur in the message context or in the same filename.
+    #[debug(skip)]
     pub query: String,
     pub kind: AttachmentCategory,
     pub sent: Option<bool>,
@@ -98,12 +127,15 @@ pub struct AttachmentFilter {
     pub dates: Option<(i64, i64)>,
     pub sort: AttachmentOrder,
     /// Case-insensitive filename suffix without the leading dot.
+    #[debug(skip)]
     pub extension: Option<String>,
     /// Inclusive decoded-byte bounds on each matching file.
     pub min_size: Option<u64>,
     pub max_size: Option<u64>,
+    #[debug(skip)]
     pub from: Option<String>,
     /// Searches To and Cc, not the sender.
+    #[debug(skip)]
     pub to: Option<String>,
     pub local_only: bool,
     /// Only successfully used files, newest use first, grouped by message.

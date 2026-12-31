@@ -1,9 +1,10 @@
 use fluxmail_proto::{
     AttachmentContent, Command, ComposeId, Draft, EmailAddress, IdentityFields, MailboxRole,
-    MessageId, Query, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, Response,
+    MessageId, Query, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, QuotedBody, Response,
     SignaturePosition,
 };
 
+use crate::Storage;
 use crate::engine::rig::{self, Rig};
 use crate::testing::unseen;
 
@@ -36,15 +37,23 @@ fn style() -> QuoteStyle {
 }
 
 fn start(raw: &str) -> (Rig, MessageId) {
+    start_in("INBOX", raw)
+}
+
+fn start_in(folder: &str, raw: &str) -> (Rig, MessageId) {
     let fx = rig::server();
     fx.server.add_mailbox("Sent", Some(MailboxRole::Sent));
-    fx.server.deliver_raw("INBOX", raw.as_bytes(), unseen());
+    fx.server.deliver_raw(folder, raw.as_bytes(), unseen());
     let rig = Rig::new(fx);
-    let id = rig.messages(rig.mailbox("INBOX").id)[0].id;
+    let id = rig.messages(rig.mailbox(folder).id).first().unwrap().id;
     (rig, id)
 }
 
 fn quote(rig: &Rig, message: MessageId, kind: QuoteKind) -> Draft {
+    quoted(rig, message, kind).0
+}
+
+fn quoted(rig: &Rig, message: MessageId, kind: QuoteKind) -> (Draft, Option<QuotedBody>) {
     match rig
         .engine
         .query(Query::QuotedDraft {
@@ -59,7 +68,7 @@ fn quote(rig: &Rig, message: MessageId, kind: QuoteKind) -> Draft {
         })
         .unwrap()
     {
-        Response::QuotedDraft(draft) => draft,
+        Response::QuotedDraft { draft, unsigned } => (draft, unsigned),
         response => panic!("{response:?}"),
     }
 }
@@ -74,6 +83,17 @@ fn a_reply_goes_to_the_sender_and_quotes_the_text() {
 
     let draft = quote(&rig, id, QuoteKind::Reply);
 
+    assert_eq!(
+        draft.expected_mailbox,
+        Some(
+            rig.fx
+                .storage
+                .account(rig.account)
+                .unwrap()
+                .unwrap()
+                .mailbox_fingerprint()
+        )
+    );
     assert_eq!(addresses(&draft.to), ["bob@example.org"]);
     assert!(draft.cc.is_empty());
     assert_eq!(draft.subject, "Re: Plans");
@@ -158,6 +178,77 @@ fn a_follow_up_to_the_account_s_own_message_keeps_the_address_that_sent_it() {
         assert_eq!(draft.identity, Some(shop.id));
         assert_eq!(addresses(&draft.to), ["bob@example.org"]);
     }
+    for kind in [QuoteKind::ForwardInline, QuoteKind::ForwardAttachment] {
+        let draft = quote(&rig, id, kind);
+        assert_eq!(draft.identity, Some(shop.id));
+        assert_eq!(draft.expected_sender.as_deref(), Some("shop@example.com"));
+        assert!(draft.to.is_empty() && draft.cc.is_empty());
+    }
+}
+
+#[test]
+fn a_retired_alias_in_sent_requires_an_explicit_sender_and_new_recipients() {
+    let (rig, id) = start_in(
+        "Sent",
+        "From: former@example.com\r\nReply-To: team@example.com\r\nTo: bob@example.org\r\n\
+Cc: eve@example.net\r\nSubject: Order\r\n\r\nOriginal order\r\n",
+    );
+    for kind in [
+        QuoteKind::Reply,
+        QuoteKind::ReplyAll,
+        QuoteKind::ForwardInline,
+        QuoteKind::ForwardAttachment,
+    ] {
+        let mut draft = quote(&rig, id, kind);
+        assert_eq!(draft.identity, None);
+        assert_eq!(draft.expected_sender.as_deref(), Some("former@example.com"));
+        assert!(draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty());
+        draft
+            .to
+            .push(crate::testing::person(None, "customer@example.org"));
+        assert!(matches!(
+            rig.engine.execute(Command::SendMessage {
+                draft,
+                replaces: None
+            }),
+            Err(crate::Error::OutgoingInvalid(_))
+        ));
+    }
+}
+
+#[test]
+fn moving_an_incoming_message_to_sent_does_not_turn_its_recipients_into_reply_targets() {
+    let (rig, id) = start_in("Sent", PLAIN);
+    let reply = quote(&rig, id, QuoteKind::ReplyAll);
+    assert_eq!(reply.identity, None);
+    assert!(reply.to.is_empty() && reply.cc.is_empty());
+    assert!(reply.text.unwrap().contains("Hello"));
+    let Response::Identities(identities) = rig.engine.query(Query::Identities).unwrap() else {
+        panic!("not identities");
+    };
+    let writer = identities.first().unwrap();
+    let Response::QuotedDraft { draft: reply, .. } = rig
+        .engine
+        .query(Query::QuotedDraft {
+            request: QuoteRequest {
+                message: id,
+                kind: QuoteKind::Reply,
+                compose: ComposeId(8),
+                identity: Some(writer.id),
+                signature_identity: None,
+                style: style(),
+            },
+        })
+        .unwrap()
+    else {
+        panic!("not a quoted draft");
+    };
+    assert_eq!(reply.identity, Some(writer.id));
+    assert_eq!(
+        reply.expected_sender.as_deref(),
+        Some(writer.address.as_str())
+    );
+    assert!(reply.to.is_empty() && reply.cc.is_empty());
 }
 
 #[test]
@@ -363,11 +454,20 @@ fn the_signature_sits_above_or_below_the_quote_as_the_identity_says() {
             })
             .unwrap();
 
-        let text = quote(&rig, id, QuoteKind::Reply).text.unwrap();
+        let (draft, unsigned) = quoted(&rig, id, QuoteKind::Reply);
 
+        let text = draft.text.unwrap();
         let signature = text.find("Ada Lovelace").unwrap();
         let quoted = text.find("> Hello").unwrap();
         assert_eq!(signature < quoted, above, "{text:?}");
+        // The same quote, for a sender chosen once the original is gone.
+        let unsigned = unsigned.unwrap();
+        assert!(unsigned.text.contains("> Hello"), "{unsigned:?}");
+        assert!(unsigned.html.contains("Hello"), "{unsigned:?}");
+        assert!(
+            !unsigned.text.contains("Ada Lovelace") && !unsigned.html.contains("Ada Lovelace"),
+            "{unsigned:?}"
+        );
     }
 }
 

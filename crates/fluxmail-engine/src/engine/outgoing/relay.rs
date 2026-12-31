@@ -260,7 +260,11 @@ fn narrow(route: &Route<'_, '_>, id: OutboxId, later: &[String], first: bool) ->
 
 /// Apple's IMAP preset uses the local part; SMTP requires the full address
 /// (https://support.apple.com/102525). Preserve explicit login overrides.
-fn smtp_username<'a>(host: &str, address: &'a str, username: Option<&'a str>) -> &'a str {
+pub(in crate::engine) fn smtp_username<'a>(
+    host: &str,
+    address: &'a str,
+    username: Option<&'a str>,
+) -> &'a str {
     let username = username.unwrap_or(address);
     if host.eq_ignore_ascii_case("smtp.mail.me.com")
         && let Some((local, "icloud.com" | "me.com" | "mac.com")) = address.split_once('@')

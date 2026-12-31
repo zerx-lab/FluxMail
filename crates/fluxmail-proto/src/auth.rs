@@ -336,14 +336,17 @@ pub enum DkimAlgorithm {
 }
 
 /// Where a DKIM signing key comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum DkimKeySource {
     /// Generate a new key.
     Generate(DkimAlgorithm),
     /// An existing private key: PEM, PKCS #8 (`PRIVATE KEY`) or PKCS #1
     /// (`RSA PRIVATE KEY`). RSA keys need 2048 bits or more.
-    Import { private_key: String },
+    Import {
+        #[debug(skip)]
+        private_key: String,
+    },
 }
 
 /// An identity's DKIM signing setup and the record that publishes its key.

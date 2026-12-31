@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use fluxmail_proto::{
-    AccountId, Event, FlagChange, MailboxId, MailboxRole, MessageId, RetentionAction,
+    AccountId, Event, FlagChange, Mailbox, MailboxId, MailboxRole, MessageId, RetentionAction,
     RetentionPolicy, SearchCriteria, SearchScope,
 };
 
@@ -42,13 +42,26 @@ impl Engine {
         Ok(self.shared.lock()?.retention_policies()?)
     }
 
+    pub(super) fn retention_preview(&self, policy: RetentionPolicy) -> Result<(u32, bool), Error> {
+        const LIMIT: u32 = 1000;
+        validate_age(&policy)?;
+        let storage = self.shared.lock()?;
+        let folder = storage
+            .mailbox(policy.mailbox)?
+            .ok_or(Error::MailboxNotFound(policy.mailbox))?;
+        let ids = candidates(
+            &self.shared,
+            &*storage,
+            &policy,
+            &folder.mailbox,
+            usize::try_from(LIMIT).unwrap_or(usize::MAX),
+        )?;
+        let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        Ok((count.min(LIMIT), count > LIMIT))
+    }
+
     pub(super) fn set_retention(&self, policy: RetentionPolicy) -> Result<(), Error> {
-        if !(1..=RetentionPolicy::MAX_DAYS).contains(&policy.older_than_days) {
-            return Err(Error::InvalidRetention(format!(
-                "a retention policy keeps messages for 1 to {} days",
-                RetentionPolicy::MAX_DAYS
-            )));
-        }
+        validate_age(&policy)?;
         {
             let mut storage = self.shared.lock()?;
             let mailbox = storage
@@ -115,6 +128,67 @@ pub(crate) fn check(shared: &Arc<Shared>, storage: &mut Locked<'_>) -> Result<Op
     ))
 }
 
+fn validate_age(policy: &RetentionPolicy) -> Result<(), Error> {
+    if !(1..=RetentionPolicy::MAX_DAYS).contains(&policy.older_than_days) {
+        return Err(Error::InvalidRetention(format!(
+            "a retention policy keeps messages for 1 to {} days",
+            RetentionPolicy::MAX_DAYS
+        )));
+    }
+    Ok(())
+}
+
+/// Preview and execution share the clock, age rules and all local protections.
+/// Fetch one more eligible item to distinguish a full preview from truncation.
+fn candidates(
+    shared: &Shared,
+    storage: &dyn Storage,
+    policy: &RetentionPolicy,
+    folder: &Mailbox,
+    limit: usize,
+) -> Result<Vec<MessageId>, Error> {
+    // At least `older_than_days` ago.
+    let cutoff = shared
+        .clock
+        .now()
+        .saturating_sub(i64::from(policy.older_than_days).saturating_mul(DAY))
+        .saturating_add(1);
+    let in_trash = folder.role == MailboxRole::Trash;
+    let criteria = SearchCriteria {
+        before: (!in_trash).then_some(cutoff),
+        saved_before: in_trash.then_some(cutoff),
+        unread: policy.only_read.then_some(false),
+        flagged: policy.skip_flagged.then_some(false),
+        ..SearchCriteria::default()
+    };
+    let page_len = usize::try_from(PAGE).unwrap_or(usize::MAX);
+    let mut busy = ops::busy(storage, folder.account)?;
+    busy.extend(ops::in_flight(storage)?);
+    let mut ids = Vec::new();
+    let mut after = None;
+    loop {
+        let page = storage.search(SearchScope::Mailbox(policy.mailbox), &criteria, after, PAGE)?;
+        after = page.last().map(|message| (message.date, message.id));
+        let full = page.len() >= page_len;
+        let possible: Vec<_> = page
+            .iter()
+            .filter(|message| !busy.contains(&message.id))
+            .map(|message| message.id)
+            .collect();
+        // A different label (including Gmail's All Mail) can carry the
+        // only snooze or reply reminder. Check all copies in one lookup.
+        let protected: HashSet<_> = storage
+            .protected_from_cleanup(&possible, *policy, cutoff)?
+            .into_iter()
+            .collect();
+        ids.extend(possible.into_iter().filter(|id| !protected.contains(id)));
+        if !full || ids.len() > limit {
+            break;
+        }
+    }
+    Ok(ids)
+}
+
 /// Archives, trashes or deletes the messages of the policy's folder that
 /// are old enough and not left alone by its options or put by for later; how
 /// many it dealt with. A message that a queued operation has yet to place is
@@ -128,51 +202,7 @@ fn apply(
         return Ok(0);
     };
     let account = stored.mailbox.account;
-    // At least `older_than_days` ago.
-    let cutoff = shared
-        .clock
-        .now()
-        .saturating_sub(i64::from(policy.older_than_days).saturating_mul(DAY))
-        .saturating_add(1);
-    let in_trash = stored.mailbox.role == MailboxRole::Trash;
-    let criteria = SearchCriteria {
-        before: (!in_trash).then_some(cutoff),
-        saved_before: in_trash.then_some(cutoff),
-        unread: policy.only_read.then_some(false),
-        flagged: policy.skip_flagged.then_some(false),
-        ..SearchCriteria::default()
-    };
-    let awaiting_reply: HashSet<MessageId> = storage
-        .reply_reminders()?
-        .into_iter()
-        .filter(|reminder| !reminder.fired)
-        .map(|reminder| reminder.message)
-        .collect();
-    let page_len = usize::try_from(PAGE).unwrap_or(usize::MAX);
-    let mut ids = Vec::new();
-    let mut after = None;
-    loop {
-        let page = storage.search(SearchScope::Mailbox(policy.mailbox), &criteria, after, PAGE)?;
-        after = page.last().map(|message| (message.date, message.id));
-        let full = page.len() >= page_len;
-        ids.extend(
-            page.iter()
-                .filter(|message| {
-                    message.snoozed_until.is_none()
-                        && message.returned_at.is_none_or(|at| at < cutoff)
-                        && !message.set_aside
-                        && !message.pinned
-                        && !awaiting_reply.contains(&message.id)
-                })
-                .map(|message| message.id),
-        );
-        if !full {
-            break;
-        }
-    }
-    let mut busy = ops::busy(&**storage, account)?;
-    busy.extend(ops::in_flight(&**storage)?);
-    ids.retain(|id| !busy.contains(id));
+    let ids = candidates(shared, &**storage, policy, &stored.mailbox, usize::MAX)?;
     if ids.is_empty() {
         return Ok(0);
     }

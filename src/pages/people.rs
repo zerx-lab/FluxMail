@@ -687,6 +687,9 @@ mod tests {
                             uid: "ada".to_owned(),
                             name: "Ada".to_owned(),
                             organization: String::new(),
+                            department: String::new(),
+                            title: String::new(),
+                            book: Some("local".to_owned()),
                             emails: vec![new_email("ada@example.org")],
                             collected: false,
                             uses,
@@ -695,6 +698,7 @@ mod tests {
                         }],
                         total: 1,
                         initials: Vec::new(),
+                        duplicate_addresses: Vec::new(),
                     }))
                 }
                 Query::Accounts => Ok(Response::Accounts(Vec::new())),

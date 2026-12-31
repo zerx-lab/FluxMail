@@ -132,6 +132,33 @@ pub(super) enum Verdict {
 }
 
 impl Check {
+    /// Before asking someone to approve an optional warning, surface any
+    /// known reason their explicit protection choice cannot be met. The
+    /// engine still makes its own decision on the final draft.
+    pub(super) async fn blocker(self, option: Protection) -> Option<String> {
+        let assessment = self.assessment().await.ok()?;
+        let coverage = assessment.coverage(option.scheme);
+        if (option.sign || option.encrypt) && !coverage.own {
+            return Some(
+                Status::NoOwnKey {
+                    scheme: option.scheme,
+                    from: self.subject.from,
+                }
+                .text(),
+            );
+        }
+        if option.encrypt && !coverage.missing.is_empty() {
+            return Some(
+                Status::Blocked {
+                    scheme: option.scheme,
+                    missing: coverage.missing.clone(),
+                }
+                .text(),
+            );
+        }
+        None
+    }
+
     pub(super) async fn run(self) -> Verdict {
         let mut unknown = None;
         if self.advise {
@@ -291,9 +318,10 @@ pub(super) struct Parts<E> {
     pub(super) protection: Signal<Option<Protection>>,
     /// The writer chose the protection: a recommendation no longer may.
     pub(super) chosen: Signal<bool>,
-    /// The draft was encrypted when it was taken up again, and holds a quote
-    /// whose original is not known here.
-    pub(super) sealed: bool,
+    /// The quote may hold what was encrypted, and no message here says so:
+    /// that of an encrypted draft taken up again, or of an original that a
+    /// mailbox switch took.
+    pub(super) sealed: Signal<bool>,
     /// Whether a draft was encrypted when it was taken up again: one that was
     /// not has been in the clear already. `None` for a new message.
     pub(super) was_encrypted: Option<bool>,
@@ -394,19 +422,24 @@ impl<E: Fn() + Copy + 'static> Security<E> {
     }
 
     /// What is still to be found out before the message as it stands may be
-    /// sent or, without `sends`, saved; `None` when there is nothing.
+    /// sent or, without sends, saved. Keep explicit key checks separate
+    /// from the recommendation and encrypted-quote review.
     pub(super) fn check(self, sends: bool) -> Option<Check> {
+        let check = self.snapshot(sends);
+        if check.protection.is_some_and(|option| option.encrypt)
+            || (!check.advise && check.subject.original.is_none() && !check.sealed)
+        {
+            return None;
+        }
+        Some(check)
+    }
+
+    pub(super) fn snapshot(self, sends: bool) -> Check {
         untracked(|| {
             let protection = self.parts.protection.get();
-            if protection.is_some_and(|option| option.encrypt) {
-                return None;
-            }
             let subject = self.parts.subject();
-            let sealed = self.parts.sealed;
+            let sealed = self.parts.sealed.get();
             let advise = sends && protection.is_none() && !self.parts.chosen.get();
-            if !advise && subject.original.is_none() && !sealed {
-                return None;
-            }
             let quotes = self.parts.quote.with(|quote| {
                 quote
                     .as_ref()
@@ -419,7 +452,7 @@ impl<E: Fn() + Copy + 'static> Security<E> {
                 }
                 _ => None,
             });
-            Some(Check {
+            Check {
                 store: self.parts.store,
                 subject,
                 known,
@@ -428,7 +461,7 @@ impl<E: Fn() + Copy + 'static> Security<E> {
                 advise,
                 sealed,
                 doubts: self.parts.was_encrypted.unwrap_or(quotes),
-            })
+            }
         })
     }
 

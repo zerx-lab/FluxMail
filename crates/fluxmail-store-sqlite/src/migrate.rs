@@ -49,6 +49,8 @@ const MESSAGE_CONTENT_STEP: &str = "ALTER TABLE messages ADD COLUMN priority INT
     ) STRICT, WITHOUT ROWID;";
 
 const ATTACHMENT_USAGE_STEP: &str = include_str!("migrate/attachment_usage.sql");
+const ATTACHMENT_ARCHIVE_STEP: &str = include_str!("migrate/attachment_archive.sql");
+const ATTACHMENT_ARCHIVE_FILES_STEP: &str = include_str!("migrate/attachment_archive_files.sql");
 
 /// Schema steps; the database's `user_version` is the number applied.
 /// Append only: a released step never changes, and an entity edit comes with
@@ -646,9 +648,181 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     INVITATION_SENDER_STEP,
     COPIED_LOGOS_STEP,
     ATTACHMENT_USAGE_STEP,
-    include_str!("migrate/attachment_archive.sql"),
-    include_str!("migrate/attachment_archive_files.sql"),
+    ATTACHMENT_ARCHIVE_STEP,
+    ATTACHMENT_ARCHIVE_FILES_STEP,
+    "CREATE TABLE message_records (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        record TEXT NOT NULL CHECK(json_valid(record))
+    ) STRICT;
+    CREATE INDEX messages_lists ON messages(mailbox_id, date, id)
+        WHERE list_id IS NOT NULL OR unsubscribe_hint IS NOT NULL;",
+    // A manually linked event outlives the original mail. The invitation
+    // mirror has its own life cycle, so only unlink a local calendar.
+    "CREATE INDEX calendar_events_by_message ON calendar_events(message_id)
+        WHERE message_id IS NOT NULL;
+    CREATE TRIGGER detach_local_event AFTER DELETE ON messages
+    BEGIN
+        UPDATE calendar_events SET message_id = NULL
+         WHERE message_id = OLD.id AND calendar_id IN (SELECT id FROM calendars WHERE kind = 'local');
+    END;",
+    // SeaORM's SQLite schema reader requires named index columns.
+    "ALTER TABLE message_records ADD COLUMN remind_at INTEGER;
+    UPDATE message_records SET remind_at = json_extract(record,'$.task.remind_at');
+    CREATE INDEX record_reminders ON message_records(remind_at, message_id)
+        WHERE remind_at IS NOT NULL;",
+    // Count indexed bodies from a covering index, without having to read
+    // the FTS contents again every time a person opens advanced search.
+    "ALTER TABLE messages ADD COLUMN body_indexed INTEGER NOT NULL DEFAULT 0;
+    UPDATE messages SET body_indexed = 1
+        WHERE id IN (SELECT rowid FROM message_search WHERE body IS NOT NULL);
+    CREATE INDEX messages_by_body_index ON messages(mailbox_id, body_indexed);",
+    "ALTER TABLE accounts ADD COLUMN last_mail_sync INTEGER;",
+    "CREATE TABLE unsubscribe_requests (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        requested_at INTEGER NOT NULL
+    ) STRICT;",
+    "ALTER TABLE parked_messages ADD COLUMN record TEXT
+        CHECK (record IS NULL OR json_valid(record));
+     ALTER TABLE parked_messages ADD COLUMN unsubscribe_requested_at INTEGER;",
+    // Keep existing reminder history. Only new deliveries can be opened
+    // or deferred. Old versions could leave fires after account removal.
+    "DELETE FROM calendar_reminder_fires
+        WHERE NOT EXISTS (SELECT 1 FROM calendar_events WHERE id = event_id);
+    ALTER TABLE calendar_reminder_fires ADD COLUMN instance_start INTEGER;
+    ALTER TABLE calendar_reminder_fires ADD COLUMN notice_token TEXT;
+    ALTER TABLE calendar_reminder_fires ADD COLUMN snoozed_until INTEGER;
+    CREATE UNIQUE INDEX calendar_reminders_by_notice ON calendar_reminder_fires(notice_token)
+        WHERE notice_token IS NOT NULL;
+    CREATE INDEX calendar_reminders_by_wake ON calendar_reminder_fires(snoozed_until)
+        WHERE snoozed_until IS NOT NULL;",
+    // SQLite allows repeated NULLs in a unique index. Match the entity in
+    // both build modes while retaining legacy fires which have no token.
+    "DROP INDEX IF EXISTS calendar_reminders_by_notice;
+    CREATE UNIQUE INDEX calendar_reminders_by_notice ON calendar_reminder_fires(notice_token);",
+    // Preserve the last accepted list request across deletion of its issue.
+    // Old parked issues have no List-Id until they are restored.
+    "CREATE TABLE subscription_requests (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        opened TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        list_id TEXT NOT NULL,
+        requested_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, opened, sender, list_id)
+    ) STRICT;
+    INSERT INTO subscription_requests (account_id, opened, sender, list_id, requested_at)
+        SELECT a.id, coalesce(a.opened_mailbox, ''),
+           lower(trim(coalesce(m.sender_address, ''), ' ' || char(9, 10, 13))),
+           lower(trim(coalesce(m.list_id, ''), ' ' || char(9, 10, 13))),
+           max(u.requested_at)
+        FROM unsubscribe_requests u
+        JOIN messages m ON m.id = u.message_id
+        JOIN mailboxes b ON b.id = m.mailbox_id
+        JOIN accounts a ON a.id = b.account_id
+        WHERE trim(coalesce(m.sender_address, ''), ' ' || char(9, 10, 13)) <> ''
+        GROUP BY 1, 2, 3, 4;",
+    CONTACT_DEPARTMENT_STEP,
+    CONTACT_DIRECTORY_STEP,
+    // There is no safe way to infer local authorship from existing iTIP mail.
+    "ALTER TABLE invitations ADD COLUMN organizer_proof TEXT;",
+    CALENDAR_PARKING_STEP,
+    DELEGATED_MARKS_STEP,
+    CALENDAR_SOURCE_LINKS_STEP,
+    KEPT_RECORDS_STEP,
 ];
+
+/// What is kept of the messages sync drops before their new copy is stored
+/// (see `kept_records`).
+const KEPT_RECORDS_STEP: &str = "CREATE TABLE kept_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        opened TEXT,
+        link TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        record TEXT CHECK (record IS NULL OR json_valid(record)),
+        unsubscribe_requested_at INTEGER
+    ) STRICT;
+    CREATE INDEX kept_records_by_link ON kept_records (account_id, link);";
+
+/// No historical mail can be inferred from a meeting UID. Only a switch
+/// with the original server message still present can populate this table.
+const CALENDAR_SOURCE_LINKS_STEP: &str = "CREATE TABLE calendar_source_links (
+        event_id INTEGER NOT NULL REFERENCES calendar_events (id) ON DELETE CASCADE,
+        old_message_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        opened TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        remote_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        date INTEGER NOT NULL,
+        link TEXT,
+        PRIMARY KEY (event_id, old_message_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX calendar_source_links_by_mailbox ON calendar_source_links (account_id, opened);";
+
+/// Keep calendar/event ids, deferred reminders and organizer evidence intact
+/// across mailbox switches. Existing data belongs to the current scope (0).
+const CALENDAR_PARKING_STEP: &str = "CREATE TABLE calendar_parking (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        opened TEXT,
+        UNIQUE (account_id, opened)
+    ) STRICT;
+    ALTER TABLE calendars ADD COLUMN parking INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE scoped_invitations (
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        parking INTEGER NOT NULL DEFAULT 0,
+        uid TEXT NOT NULL,
+        instance TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        cancelled INTEGER NOT NULL,
+        organizer TEXT,
+        response TEXT,
+        attendees TEXT NOT NULL,
+        sent_by TEXT,
+        stamp INTEGER,
+        sender TEXT,
+        organizer_proof TEXT,
+        PRIMARY KEY (account_id, parking, uid, instance)
+    ) STRICT, WITHOUT ROWID;
+    INSERT INTO scoped_invitations
+        (account_id, uid, instance, sequence, cancelled, organizer, response,
+         attendees, sent_by, stamp, sender, organizer_proof)
+    SELECT account_id, uid, instance, sequence, cancelled, organizer, response,
+           attendees, sent_by, stamp, sender, organizer_proof FROM invitations;
+    DROP TABLE invitations;
+    ALTER TABLE scoped_invitations RENAME TO invitations;";
+
+/// Keep deleted-copy marks within the JMAP mailbox that owned the copy.
+/// A pre-migration row has no reliable owning mailbox. Leave it unscoped:
+/// ordinary accounts can reclaim it, but no delegate may guess it belongs
+/// to that mailbox. Active messages already have their own mark columns.
+const DELEGATED_MARKS_STEP: &str = "ALTER TABLE kept_marks ADD COLUMN opened TEXT;
+    CREATE TRIGGER kept_marks_scope AFTER INSERT ON kept_marks
+    WHEN new.opened IS NULL AND EXISTS (
+        SELECT 1 FROM accounts WHERE id = new.account_id AND opened_mailbox IS NOT NULL
+    )
+    BEGIN
+        UPDATE kept_marks SET opened =
+            (SELECT opened_mailbox FROM accounts WHERE id = new.account_id)
+        WHERE id = new.id;
+    END;
+    ALTER TABLE parked_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE parked_messages ADD COLUMN set_aside INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE parked_messages ADD COLUMN muted INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE parked_messages ADD COLUMN screening INTEGER NOT NULL DEFAULT 0;";
+
+/// Make directory queries independent of the size of photos and notes.
+const CONTACT_DIRECTORY_STEP: &str = "ALTER TABLE contacts ADD COLUMN department TEXT;
+     ALTER TABLE contacts ADD COLUMN title TEXT NOT NULL DEFAULT '';
+     UPDATE contacts SET
+         department = CASE WHEN json_type(details, '$.department') = 'text'
+                           THEN json_extract(details, '$.department') END,
+         title = CASE WHEN json_type(details, '$.title') = 'text'
+                      THEN json_extract(details, '$.title') ELSE '' END
+     WHERE json_valid(details);";
+
+const CONTACT_DEPARTMENT_STEP: &str = "-- Recover departments from saved contact cards.";
 
 /// [`copy_logos`] is all of this step.
 const COPIED_LOGOS_STEP: &str = "-- Puts copies any thread can draw in place of brand logos.";
@@ -1128,9 +1302,10 @@ pub(crate) fn prepare(
     if matches!(plan, MigrationPlan::Open) {
         return Ok(());
     }
+    let applied = align_record_preview(connection, steps, current)?;
     for (version, step) in (1_i64..)
         .zip(steps)
-        .skip_while(|(version, _)| *version <= current)
+        .skip_while(|(version, _)| *version <= applied)
     {
         apply(connection, version, step)
             .map_err(|source| OpenError::Migration { version, source })?;
@@ -1140,6 +1315,47 @@ pub(crate) fn prepare(
         remove_leftover(&origin_path(base));
     }
     Ok(())
+}
+
+/// Preview builds started writing mail records immediately after attachment
+/// usage. The two archive steps were released at those numbers instead. Only
+/// the preview has the records schema without an archive. Add both missing
+/// steps and move its version forward together, after the normal backup, so
+/// an interrupted upgrade never looks like a half-migrated released build.
+fn align_record_preview(
+    connection: &mut Connection,
+    steps: &[&str],
+    current: i64,
+) -> Result<i64, OpenError> {
+    let version = |sql: &str| {
+        (1_i64..)
+            .zip(steps)
+            .find_map(|(number, &step)| (step == sql).then_some(number))
+    };
+    let (Some(first), Some(last)) = (
+        version(ATTACHMENT_ARCHIVE_STEP),
+        version(CALENDAR_SOURCE_LINKS_STEP),
+    ) else {
+        return Ok(current);
+    };
+    if current < first || current > last - 2 {
+        return Ok(current);
+    }
+    let preview: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_records')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'messages_lists')
+            AND NOT EXISTS(SELECT 1 FROM sqlite_master
+                WHERE name IN ('attachment_archive', 'attachment_archive_files', 'attachment_coverage'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if !preview {
+        return Ok(current);
+    }
+    let version = current + 2;
+    let sql = format!("{ATTACHMENT_ARCHIVE_STEP}\n{ATTACHMENT_ARCHIVE_FILES_STEP}");
+    apply(connection, version, &sql).map_err(|source| OpenError::Migration { version, source })?;
+    Ok(version)
 }
 
 #[derive(Clone, Copy)]
@@ -1176,6 +1392,7 @@ fn apply(connection: &mut Connection, version: i64, step: &str) -> rusqlite::Res
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let backfill: Option<fn(&Connection) -> rusqlite::Result<()>> = match step {
         CONTACT_FIELDS_STEP => Some(backfill_contact_vcards),
+        CONTACT_DEPARTMENT_STEP => Some(backfill_contact_departments),
         CATEGORY_STEP => Some(categories::backfill),
         GENERATED_CONTACTS_STEP => Some(drop_generated_contacts),
         INVITATION_SENDER_STEP => Some(add_invitation_sender),
@@ -1241,6 +1458,33 @@ fn backfill_contact_vcards(db: &Connection) -> rusqlite::Result<()> {
             search,
             row.get::<_, i64>(0)?
         ])?;
+    }
+    Ok(())
+}
+
+/// Older clients preserved all ORG components in the original card.
+/// Keep edits to other details and the pending upload state intact.
+fn backfill_contact_departments(db: &Connection) -> rusqlite::Result<()> {
+    let mut select = db.prepare(
+        "SELECT id, vcard FROM contacts
+         WHERE vcard IS NOT NULL AND members IS NULL AND json_valid(details)",
+    )?;
+    let mut update = db.prepare(
+        "UPDATE contacts SET details = json_set(details, '$.department', ?1), search = search || ?2
+         WHERE id = ?3 AND coalesce(json_extract(details, '$.department'), ?1) = ?1",
+    )?;
+    let mut rows = select.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some((fields, None)) = fluxmail_engine::saved_vcard_details(row.get_ref(1)?.as_str()?)
+        else {
+            continue;
+        };
+        if let Some(department) = fields.department {
+            // Same bound as importing the card in the current engine.
+            let department: String = department.chars().take(512).collect();
+            let line = format!("\n{}", department.to_lowercase());
+            update.execute(rusqlite::params![department, line, row.get::<_, i64>(0)?])?;
+        }
     }
     Ok(())
 }

@@ -23,8 +23,7 @@ pub struct Model {
     pub organization: String,
     #[sea_orm(column_type = "Text")]
     pub notes: String,
-    /// What a search looks in, lowercase: the name, addresses, phone numbers
-    /// and organization.
+    /// Lowercase search terms, including the organization, department and title.
     #[sea_orm(column_type = "Text")]
     pub search: String,
     #[sea_orm(column_type = "Integer")]
@@ -53,7 +52,7 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub state: String,
     /// JSON object of what a contact has besides the columns above: its
-    /// given and family name, nickname, title, postal addresses, birthday,
+    /// given and family name, nickname, postal addresses, birthday,
     /// anniversary, web addresses, photo and categories (`ContactDetails`).
     #[sea_orm(column_type = "Text", default_value = "{}")]
     pub details: String,
@@ -61,6 +60,11 @@ pub struct Model {
     /// contact.
     #[sea_orm(column_type = "Text")]
     pub members: Option<String>,
+    /// Kept outside the photo-bearing details for directory listings.
+    #[sea_orm(column_type = "Text")]
+    pub department: Option<String>,
+    #[sea_orm(column_type = "Text", default_value = "")]
+    pub title: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

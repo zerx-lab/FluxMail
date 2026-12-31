@@ -39,6 +39,9 @@ mod unused;
 #[path = "storage/attachment_usage.rs"]
 mod attachment_usage;
 
+#[path = "storage/calendar_parking.rs"]
+mod calendar_parking;
+
 // What the engine's in-memory storage does with a deleted account and with
 // marks, this one does too.
 #[path = "../../fluxmail-engine/src/testing/account_semantics.rs"]
@@ -1875,11 +1878,10 @@ impl Secrets for MemorySecrets {
     }
 }
 
-#[test]
-fn engine_over_sqlite_applies_commands_and_publishes_events() {
-    let engine = Engine::new(
+fn engine_with_storage(storage: SqliteStorage) -> Engine {
+    Engine::new(
         Services {
-            storage: Box::new(SqliteStorage::open_in_memory().unwrap()),
+            storage: Box::new(storage),
             secrets: Box::new(MemorySecrets(Mutex::new(HashMap::new()))),
             connector: Box::new(UnusedService),
             discovery: Box::new(UnusedService),
@@ -1904,7 +1906,12 @@ fn engine_over_sqlite_applies_commands_and_publishes_events() {
             scratch: None,
         },
         EngineOptions::default(),
-    );
+    )
+}
+
+#[test]
+fn engine_over_sqlite_applies_commands_and_publishes_events() {
+    let engine = engine_with_storage(SqliteStorage::open_in_memory().unwrap());
     let events = engine.subscribe();
 
     engine
@@ -3056,6 +3063,99 @@ fn switching_the_mailbox_forgets_the_old_one_but_no_local_folder() {
     assert_eq!(row.sync_state.as_deref(), Some("s1"));
     let theirs = MessageScope::Mailbox(filled[1].0);
     assert_eq!(storage.messages(theirs, None, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn private_records_and_one_click_requests_return_only_with_their_own_mailbox() {
+    use fluxmail_proto::{
+        Expense, ExpenseStatus, MailTask, MessageRecord, OrganizerQuery, OrganizerView, TaskStatus,
+    };
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let who = db
+        .insert_account(&new_account("Ada", "ada@example.org"))
+        .unwrap()
+        .id;
+    let next = settings("example.org", Security::Tls, Security::StartTls);
+    let fill = |db: &mut SqliteStorage, name: &str| {
+        db.set_opened_mailbox(who, name).unwrap();
+        let folder = add_mailbox(db, who, "Inbox", MailboxRole::Inbox);
+        let email = NewMessage {
+            list_id: Some("daily".to_owned()),
+            from: Some(Correspondent {
+                name: None,
+                address: "daily@example.org".to_owned(),
+            }),
+            ..remote_message("m1", 120)
+        };
+        db.insert_messages(folder, vec![email]).unwrap().added[0].id
+    };
+    let groups = OrganizerQuery {
+        view: OrganizerView::Subscriptions,
+        account: Some(who),
+        text: String::new(),
+        dated: None,
+        after: None,
+        limit: 5,
+    };
+    let first = fill(&mut db, "own");
+    let original = MessageRecord {
+        task: Some(MailTask {
+            status: TaskStatus::Waiting,
+            note: "Private".to_owned(),
+            due: None,
+            remind_at: Some(260),
+            ..Default::default()
+        }),
+        expense: Some(Expense {
+            status: ExpenseStatus::Pending,
+            number: "R21".to_owned(),
+            note: "Station".to_owned(),
+            currency: "CNY".to_owned(),
+            hundredths: Some(400),
+        }),
+        ..Default::default()
+    };
+    db.set_message_record(first, &original).unwrap();
+    db.record_unsubscribe(first, 129).unwrap();
+    db.switch_mailbox(who, &next, &[]).unwrap().unwrap();
+    let other = fill(&mut db, "team");
+    assert!(db.restore_parked(who).unwrap().is_empty());
+    assert!(db.next_task_reminder().unwrap().is_none());
+    assert_eq!(
+        db.message_record(other).unwrap(),
+        Some(MessageRecord::default())
+    );
+    assert_eq!(
+        db.organizer(&groups).unwrap().items[0].unsubscribe_requested_at,
+        None
+    );
+    let kept = db.local_mail_coverage(SearchScope::Account(who)).unwrap();
+    assert_eq!((kept.tasks, kept.expenses), (1, 1));
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::Role(MailboxRole::Inbox))
+            .unwrap()
+            .tasks,
+        0
+    );
+    db.switch_mailbox(who, &next, &[]).unwrap().unwrap();
+    let back = fill(&mut db, "own");
+    let mut edited = original.clone();
+    edited.task = None;
+    edited.expense.as_mut().unwrap().note = "Edited since".to_owned();
+    db.set_message_record(back, &edited).unwrap();
+    assert_eq!(db.restore_parked(who).unwrap().len(), 1);
+    let found = db.message_record(back).unwrap().unwrap();
+    assert_eq!(found.task, original.task);
+    assert_eq!(found.expense, edited.expense);
+    assert!(found.other_tasks.is_empty());
+    assert_eq!(found.other_expenses, [original.expense.unwrap()]);
+    assert_eq!(db.next_task_reminder().unwrap(), Some((back, 260)));
+    assert_eq!(
+        db.organizer(&groups).unwrap().items[0].unsubscribe_requested_at,
+        Some(129)
+    );
+    assert_eq!(db.local_mail_coverage(SearchScope::All).unwrap().tasks, 1);
+    assert!(db.restore_parked(who).unwrap().is_empty());
 }
 
 #[test]
@@ -5952,6 +6052,31 @@ fn a_staged_submission_copy_survives_reopening() {
 }
 
 #[test]
+fn a_returned_message_keeps_the_local_copy_without_an_active_hold_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (id, raw) = {
+        let mut storage = SqliteStorage::open(&path).unwrap();
+        let account = storage
+            .insert_account(&new_account("Ada", "ada@example.com"))
+            .unwrap();
+        let draft = queued(account.id, 1, "Returned", 10);
+        let raw = draft.raw.clone();
+        let id = storage.enqueue_outbox(draft).unwrap().item.id;
+        storage
+            .set_outbox_progress(id, Some(&OutboxState::Returned), Some(&OutboxPhase::Ready))
+            .unwrap();
+        (id, raw)
+    };
+    let storage = SqliteStorage::open(&path).unwrap();
+    let item = storage.outbox_entry(id).unwrap().unwrap().item;
+    assert_eq!(item.state, OutboxState::Returned);
+    assert!(item.undo.is_none() && item.scheduled.is_none());
+    assert!(!item.accepted);
+    assert_eq!(storage.outbox_raw(id).unwrap().unwrap(), raw);
+}
+
+#[test]
 fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fluxmail.sqlite");
@@ -5980,6 +6105,7 @@ fn outbox_undo_deadlines_and_cancellation_survive_reopening() {
                 submission: "remote-5".to_owned(),
                 until: 22,
                 cancel: true,
+                return_to_editor: true,
             },
             SendUndo {
                 until: 22,
@@ -6073,6 +6199,7 @@ fn a_scheduled_send_keeps_its_time_through_its_phases_and_a_reopening() {
                     submission: "remote-1".to_owned(),
                     until: 500,
                     cancel: true,
+                    return_to_editor: false,
                 }),
             )
             .unwrap();
@@ -7838,6 +7965,211 @@ fn invitation_record(account: AccountId, instance: &str) -> InvitationRecord {
 }
 
 #[test]
+fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let (account, identity) = storage
+        .insert_account_with_identity(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let record = invitation_record(account.id, "");
+    let original = MessageId::new(40);
+    let reply = engine::InvitationDispatch {
+        choice: fluxmail_proto::InvitationReply {
+            message: original,
+            uid: record.uid.clone(),
+            sequence: record.sequence,
+            recurrence_id: None,
+            response: InvitationResponse::Tentative,
+        },
+        identity: identity.id,
+        attendee: record.attendees.first().unwrap().participant.clone(),
+        request: Box::new(fluxmail_proto::Invitation {
+            method: fluxmail_proto::InvitationMethod::Request,
+            uid: record.uid.clone(),
+            sequence: record.sequence,
+            recurrence_id: None,
+            stamp: record.stamp,
+            summary: None,
+            location: None,
+            description: None,
+            start: None,
+            end: None,
+            recurrence: None,
+            exdates: Vec::new(),
+            status: None,
+            comment: None,
+            organizer: Some(Participant {
+                address: "bob@example.org".to_owned(),
+                ..record.attendees.first().unwrap().participant.clone()
+            }),
+            sent_by: None,
+            attendees: Vec::new(),
+            exceptions: Vec::new(),
+            state: Default::default(),
+        }),
+        attendance_only: true,
+        version: Some((record.sequence, record.stamp)),
+        series: None,
+        previous: None,
+        participant: record.attendees.first().cloned(),
+    };
+    let mail = || NewOutbox {
+        reply_of: Some(original),
+        ..queued(account.id, 0, "Invitation", 10)
+    };
+    let original = storage
+        .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), None, None)
+        .unwrap();
+    let id = original.item.id;
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(storage.outbox_entry(id).unwrap().as_ref(), Some(&original));
+    assert_eq!(original.item.invitation_reply, Some(reply.choice.clone()));
+    let mut wrong = reply.clone();
+    wrong.choice.recurrence_id = Some(fluxmail_proto::EventTime {
+        zone: fluxmail_proto::EventZone::Utc,
+        seconds: 1_764_547_200,
+        all_day: false,
+    });
+    assert!(
+        storage
+            .enqueue_outbox_work(mail(), vec![], Some(wrong), Some(id), None)
+            .is_err()
+    );
+    assert_eq!(storage.outbox(None).unwrap(), [original]);
+    let mut changed = reply.clone();
+    changed.choice.response = InvitationResponse::Declined;
+    changed.attendee.status = ParticipationStatus::Declined;
+    let updated = storage
+        .enqueue_outbox_work(mail(), vec![], Some(changed.clone()), Some(id), None)
+        .unwrap();
+    assert_ne!(updated.item.id, id);
+    assert!(!storage.delete_outbox(id).unwrap());
+    let next = updated.item.id;
+    storage
+        .set_outbox_progress(next, None, Some(&OutboxPhase::Submitting))
+        .unwrap();
+    assert!(
+        storage
+            .enqueue_outbox_work(mail(), vec![], Some(reply.clone()), Some(next), None)
+            .is_err()
+    );
+    storage
+        .set_outbox_progress(next, None, Some(&OutboxPhase::Submitted))
+        .unwrap();
+    assert!(
+        storage
+            .enqueue_outbox_work(mail(), vec![], Some(reply), Some(next), None)
+            .is_err()
+    );
+    drop(storage);
+    let storage = SqliteStorage::open(&path).unwrap();
+    let all = storage.outbox(None).unwrap();
+    assert_eq!(all.len(), 1);
+    let remaining = all.first().unwrap();
+    assert!(remaining.item.accepted);
+    assert_eq!(remaining.dispatch.as_ref(), Some(&changed));
+    assert_eq!(remaining.meeting, None);
+}
+
+#[test]
+fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let (ada, identity) = storage
+        .insert_account_with_identity(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let bob = storage
+        .insert_account(&new_account("Bob", "bob@example.org"))
+        .unwrap();
+    let proof = engine::InvitationProof {
+        identity: identity.id,
+        digest: [7; 32],
+    };
+    let event = invitation_record(ada.id, "");
+    let theirs = invitation_record(bob.id, "");
+    let other = invitation_record(ada.id, "20261215T090000Z");
+    assert!(!storage.confirm_invitation(&event, proof).unwrap());
+    for record in [&event, &theirs, &other] {
+        assert!(storage.put_invitation(record).unwrap());
+    }
+    let mail = storage
+        .enqueue_outbox_work(
+            queued(ada.id, 0, "Meeting", 10),
+            vec![],
+            None,
+            None,
+            Some(proof),
+        )
+        .unwrap();
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        storage.outbox_entry(mail.item.id).unwrap().unwrap().meeting,
+        Some(proof)
+    );
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        None
+    );
+    let confirmed = engine::InvitationProof {
+        digest: [8; 32],
+        ..proof
+    };
+    assert!(storage.confirm_invitation(&event, confirmed).unwrap());
+    assert!(storage.delete_outbox(mail.item.id).unwrap());
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        Some(confirmed)
+    );
+    assert_eq!(
+        storage
+            .invitation_proof(ada.id, &other.uid, &other.instance)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        storage.invitation_proof(bob.id, &theirs.uid, "").unwrap(),
+        None
+    );
+
+    let mut updated = event.clone();
+    updated.attendees.first_mut().unwrap().participant.status = ParticipationStatus::Accepted;
+    assert!(storage.put_invitation(&updated).unwrap());
+    assert_eq!(
+        storage.invitation_proof(ada.id, &updated.uid, "").unwrap(),
+        Some(confirmed)
+    );
+    updated.sequence += 1;
+    assert!(storage.put_invitation(&updated).unwrap());
+    assert_eq!(
+        storage.invitation_proof(ada.id, &updated.uid, "").unwrap(),
+        None
+    );
+    assert!(!storage.confirm_invitation(&event, confirmed).unwrap());
+    assert!(storage.confirm_invitation(&updated, confirmed).unwrap());
+    updated.cancelled = true;
+    assert!(storage.put_invitation(&updated).unwrap());
+    assert_eq!(
+        storage.invitation_proof(ada.id, &updated.uid, "").unwrap(),
+        None
+    );
+    assert!(!storage.confirm_invitation(&updated, confirmed).unwrap());
+    assert!(storage.confirm_invitation(&other, confirmed).unwrap());
+    assert!(storage.delete_account(ada.id).unwrap());
+    assert_eq!(
+        storage
+            .invitation_proof(ada.id, &other.uid, &other.instance)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn what_an_account_remembers_of_an_event_is_kept_per_instance_and_goes_with_the_account() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let ada = storage
@@ -8330,6 +8662,83 @@ fn names(contacts: Vec<StoredContact>) -> Vec<String> {
 }
 
 #[test]
+fn contact_roster_rolls_back_an_insert_on_late_failure_then_retries_without_losing_details() {
+    use fluxmail_proto::{Bytes, ContactPhoto, ContactRosterAction, ContactRosterRow};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    let mut existing = stored_contact("Bea", "bea@example.org");
+    existing.contact.fields.notes = "Private notes".into();
+    existing.contact.fields.photo = Some(ContactPhoto {
+        media_type: "image/png".into(),
+        data: Bytes(vec![1, 2, 3, 4]),
+    });
+    existing.vcard = Some(
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bea\r\nEMAIL:bea@example.org\r\nX-ORG-CODE:123\r\nEND:VCARD\r\n".into(),
+    );
+    let id = storage.insert_contact(&existing).unwrap();
+    let engine = engine_with_storage(storage);
+    let rows = ["Ada", "Bea"].map(|name| ContactRosterRow {
+        name: name.into(),
+        address: format!("{}@example.org", name.to_lowercase()),
+        organization: "Acme".into(),
+        department: "Research".into(),
+        title: "Analyst".into(),
+    });
+    let review = || {
+        let Response::ContactRosterReview(review) = engine
+            .query(Query::ContactRosterReview {
+                rows: rows.to_vec(),
+            })
+            .unwrap()
+        else {
+            panic!("expected a roster review");
+        };
+        review
+    };
+    let first = review();
+    assert_eq!(
+        first.outcomes,
+        [ContactRosterAction::Add, ContactRosterAction::Fill]
+    );
+    let apply = || {
+        engine.execute(Command::ImportContactRoster {
+            rows: rows.to_vec(),
+            expected: first.version.clone(),
+            fill_empty: true,
+        })
+    };
+    let failure = Connection::open(&path).unwrap();
+    failure
+        .execute_batch(
+            "CREATE TRIGGER reject_roster BEFORE UPDATE ON contacts
+             BEGIN SELECT RAISE(ABORT, 'roster write failed'); END;",
+        )
+        .unwrap();
+    assert!(apply().is_err());
+    assert_eq!(review(), first);
+    failure
+        .execute_batch("DROP TRIGGER reject_roster;")
+        .unwrap();
+    apply().unwrap();
+    assert_eq!(review().outcomes, [ContactRosterAction::Unchanged; 2]);
+    assert!(apply().is_err());
+    drop(failure);
+    drop(engine);
+    let storage = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    assert_eq!(storage.contacts(&[]).unwrap().len(), 2);
+    let saved = storage.contact(id).unwrap().unwrap();
+    assert_eq!(saved.contact.fields.notes, existing.contact.fields.notes);
+    assert_eq!(saved.contact.fields.photo, existing.contact.fields.photo);
+    assert_eq!(saved.contact.fields.department.as_deref(), Some("Research"));
+    assert_eq!(saved.contact.uid, existing.contact.uid);
+    let vcard = saved.vcard.unwrap();
+    assert!(vcard.contains("X-ORG-CODE:123"));
+    assert!(vcard.contains("ORG:Acme;Research"));
+}
+
+#[test]
 fn contact_projection_and_exact_address_lookup_preserve_visible_duplicates() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let account = storage
@@ -8346,6 +8755,8 @@ fn contact_projection_and_exact_address_lookup_preserve_visible_duplicates() {
         .unwrap();
     let mut saved = synced_contact(account, "Ada", "ada@example.org", "/dav/book/ada.vcf");
     saved.contact.fields.nickname = "Countess".to_owned();
+    saved.contact.fields.department = Some("Research".to_owned());
+    saved.contact.fields.title = "Analyst".to_owned();
     saved.contact.fields.photo = Some(fluxmail_proto::ContactPhoto {
         media_type: "image/png".to_owned(),
         data: fluxmail_proto::Bytes(vec![1, 2, 3]),
@@ -8375,6 +8786,15 @@ fn contact_projection_and_exact_address_lookup_preserve_visible_duplicates() {
         "Current name"
     );
     assert!(row.search.contains("countess"));
+    assert!(row.search.contains("research"));
+    assert_eq!(row.summary.department, "Research");
+    assert_eq!(row.summary.title, "Analyst");
+    assert!(
+        row.summary
+            .book
+            .as_ref()
+            .is_some_and(|book| !book.contains("/dav/"))
+    );
     let mut exact = storage.contacts_by_email("ADA@Example.Org").unwrap();
     exact.sort_by_key(|row| row.contact.id);
     assert_eq!(
@@ -9404,6 +9824,7 @@ fn a_search_across_folders_lists_one_copy_of_a_message_on_every_page() {
 
     for scope in [SearchScope::All, SearchScope::Account(ada.id)] {
         assert_eq!(find(&storage, scope, wanted.clone()), received);
+        assert_eq!(storage.search_ids(scope, &wanted).unwrap(), received);
         for size in 1..=4 {
             assert_eq!(paged(&storage, scope, &wanted, size).concat(), received);
         }
@@ -9413,6 +9834,46 @@ fn a_search_across_folders_lists_one_copy_of_a_message_on_every_page() {
         archived,
         "one folder lists its own copies"
     );
+}
+
+#[test]
+fn search_checks_originals_before_selecting_a_copy_and_applying_page_limits() {
+    let (mut db, ada, inbox) = with_inbox();
+    let archived = add_mailbox(&mut db, ada.id, "All Mail", MailboxRole::All);
+    let rows = || {
+        [("g1", 400), ("g2", 300), ("g3", 200)]
+            .map(|(id, date)| NewMessage {
+                raw: None,
+                ..remote_message(id, date)
+            })
+            .to_vec()
+    };
+    let old = ids(&db.insert_messages(archived, rows()).unwrap().added);
+    let new = ids(&db.insert_messages(inbox, rows()).unwrap().added);
+    for id in old.iter().take(2).chain(new.iter().skip(1).take(1)) {
+        db.set_message_body(*id, b"Subject: Remote\r\n\r\nTrip".to_vec(), String::new())
+            .unwrap();
+    }
+    let by = |present| SearchCriteria {
+        local_original: Some(present),
+        ..SearchCriteria::default()
+    };
+    let first_saved = old.first().unwrap();
+    let [first, second, third]: &[MessageId; 3] = new.as_slice().try_into().unwrap();
+    for size in 1..=3 {
+        assert_eq!(
+            paged(&db, SearchScope::All, &by(true), size).concat(),
+            [*first_saved, *second]
+        );
+        assert_eq!(
+            paged(&db, SearchScope::All, &by(false), size).concat(),
+            [*first, *third]
+        );
+    }
+    assert_eq!(find(&db, SearchScope::Mailbox(inbox), by(true)), [*second]);
+    db.set_message_body(*first, b"Subject: Trip".to_vec(), String::new())
+        .unwrap();
+    assert_eq!(find(&db, SearchScope::All, by(false)), [*third]);
 }
 
 #[test]
@@ -9435,6 +9896,10 @@ fn search_pages_follow_each_other_without_repeating_or_skipping_among_equal_date
     let invoices = text("invoice");
     let whole = find(&storage, SearchScope::All, invoices.clone());
     assert_eq!(whole.len(), 10);
+    assert_eq!(
+        storage.search_ids(SearchScope::All, &invoices).unwrap(),
+        whole
+    );
     // Newest first, and the greater id first among messages of one date.
     let dated: Vec<i64> = storage
         .search(SearchScope::All, &invoices, None, 100)
@@ -12271,7 +12736,9 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         CalendarEvent, CalendarEventId, CalendarKind, EventOverride, EventReminder, EventStatus,
         EventTime, EventZone,
     };
-    let mut storage = SqliteStorage::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calendar.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
     let calendar = storage
         .insert_calendar(
             "Personal",
@@ -12326,6 +12793,9 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
                 status: ParticipationStatus::Declined,
                 rsvp: false,
             }],
+            replace_attendees: false,
+            inherit_answers: true,
+            invited_addresses: vec!["ada@example.org".to_owned()],
             message: Some(MessageId::new(6)),
         }],
         status: EventStatus::Confirmed,
@@ -12408,6 +12878,137 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
             .calendar_reminder_fired(inserted.id, 1_000, 10)
             .unwrap()
     );
+    // SQLite can assign the deleted row id to a new meeting at the same
+    // time. Undo must attach the old history only to the restored meeting.
+    let start = far.start.seconds;
+    let alarm = fluxmail_engine::CalendarReminderFire {
+        occurrence: start,
+        minutes_before: 10,
+        fired_at: start - 600,
+        instance_start: Some(start),
+        notice_token: Some("notice".to_owned()),
+        snoozed_until: Some(start - 300),
+    };
+    assert!(
+        storage
+            .save_calendar_reminder(far.id, alarm.clone(), None)
+            .unwrap()
+    );
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert_eq!(
+        storage.snoozed_calendar_reminders().unwrap(),
+        [(far.id, alarm.clone())]
+    );
+    let fires = storage
+        .delete_calendar_event_with_reminders(far.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fires.as_slice(), std::slice::from_ref(&alarm));
+    assert!(
+        storage
+            .calendar_reminder_by_token("notice")
+            .unwrap()
+            .is_none()
+    );
+    let other = storage
+        .insert_calendar_event(&CalendarEvent {
+            uid: "other@example.org".to_owned(),
+            ..far.clone()
+        })
+        .unwrap();
+    assert_eq!(other.id, far.id);
+    let restored = storage
+        .insert_calendar_event_with_reminders(&far, &fires)
+        .unwrap();
+    assert_ne!(restored.id, other.id);
+    assert_eq!(
+        storage.calendar_reminder_by_token("notice").unwrap(),
+        Some((restored.id, alarm.clone()))
+    );
+    let delivered = fluxmail_engine::CalendarReminderFire {
+        notice_token: Some("again".to_owned()),
+        snoozed_until: None,
+        ..alarm.clone()
+    };
+    assert!(
+        storage
+            .save_calendar_reminder(restored.id, delivered, Some("notice"))
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .save_calendar_reminder(restored.id, alarm, Some("notice"))
+            .unwrap()
+    );
+    assert!(storage.snoozed_calendar_reminders().unwrap().is_empty());
+    assert!(
+        storage
+            .calendar_reminder_by_token("notice")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage
+            .calendar_reminder_by_token("again")
+            .unwrap()
+            .unwrap()
+            .0,
+        restored.id
+    );
+    assert!(
+        !storage
+            .calendar_reminder_fired(other.id, start, 10)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .calendar_reminder_fired(restored.id, start, 10)
+            .unwrap()
+    );
+
+    // Removing an account also removes its invitation calendar. A new
+    // local event taking over the invitation's id must not inherit its alarm.
+    let account = storage
+        .insert_account(&new_account("Ada", "ada@example.com"))
+        .unwrap();
+    let invites = storage
+        .insert_calendar(
+            "Invites",
+            KeywordHue::Teal,
+            CalendarKind::Invitations,
+            Some(account.id),
+            true,
+        )
+        .unwrap();
+    let invitation = storage
+        .insert_calendar_event(&CalendarEvent {
+            calendar: invites.id,
+            ..far.clone()
+        })
+        .unwrap();
+    storage
+        .record_calendar_reminder(invitation.id, start, 10, start - 600)
+        .unwrap();
+    assert!(storage.delete_account(account.id).unwrap());
+    let replacement = storage
+        .insert_calendar_event(&CalendarEvent {
+            uid: "replacement@example.org".to_owned(),
+            ..far.clone()
+        })
+        .unwrap();
+    assert_eq!(replacement.id, invitation.id);
+    assert!(
+        !storage
+            .calendar_reminder_fired(replacement.id, start, 10)
+            .unwrap()
+    );
+    assert!(
+        storage
+            .calendar_reminder_fired(restored.id, start, 10)
+            .unwrap()
+    );
+
     assert!(storage.delete_calendar_event(inserted.id).unwrap());
     assert!(storage.calendar_event(inserted.id).unwrap().is_none());
     assert!(
@@ -12420,6 +13021,111 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
     // Removing the calendar removes its events.
     assert!(storage.delete_calendar(calendar.id).unwrap());
     assert!(storage.calendar_event(far.id).unwrap().is_none());
+    assert!(storage.calendar_event(restored.id).unwrap().is_none());
+    assert!(
+        !storage
+            .calendar_reminder_fired(restored.id, start, 10)
+            .unwrap()
+    );
+}
+
+#[test]
+fn offline_folder_size_limit_skips_full_pages_of_large_and_unknown_messages() {
+    use fluxmail_proto::{ORIGINALS_PER_FOLDER, OriginalScope};
+    let (mut storage, _, inbox) = with_inbox();
+    let rows = (1..=ORIGINALS_PER_FOLDER + 51)
+        .map(|n| NewMessage {
+            size: match n {
+                1..=51 => 100,
+                _ if n % 2 == 0 => 0,
+                _ => 101,
+            },
+            ..message(n, i64::from(n))
+        })
+        .collect();
+    let added = storage.insert_messages(inbox, rows).unwrap().added;
+    let page = |max_bytes| OriginalScope::FolderUpTo {
+        mailbox: inbox,
+        max_bytes,
+    };
+    assert!(storage.mail_originals(&page(0)).unwrap().is_empty());
+    assert!(storage.mail_originals(&page(99)).unwrap().is_empty());
+    let first = storage
+        .mail_originals(&OriginalScope::Folder(inbox))
+        .unwrap();
+    assert!(first.iter().all(|item| item.size == 0 || item.size > 100));
+    let small = storage.mail_originals(&page(100)).unwrap();
+    assert_eq!(small.len(), usize::try_from(ORIGINALS_PER_FOLDER).unwrap());
+    assert!(small.iter().all(|item| item.size == 100 && !item.local));
+    let last = added.first().unwrap().id;
+    assert!(small.iter().all(|item| item.message != last));
+    for item in small {
+        storage
+            .set_message_body(item.message, b"Subject: a\r\n\r\nb".to_vec(), String::new())
+            .unwrap();
+    }
+    let tail = storage.mail_originals(&page(100)).unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail.first().unwrap().message, last);
+    assert_eq!(
+        storage
+            .mail_originals(&OriginalScope::Folder(inbox))
+            .unwrap(),
+        first
+    );
+}
+
+#[test]
+fn offline_originals_separate_downloaded_mail_from_previews_and_page_only_missing_messages() {
+    use fluxmail_proto::{ORIGINALS_PER_FOLDER, OriginalScope};
+    let (mut storage, _, inbox) = with_inbox();
+    let mut rows: Vec<_> = (1..=ORIGINALS_PER_FOLDER + 2)
+        .map(|n| NewMessage {
+            preview: Some("server snippet".to_owned()),
+            ..message(n, i64::from(n))
+        })
+        .collect();
+    rows.push(NewMessage {
+        raw: Some(b"Subject: ready\r\n\r\nhello".to_vec()),
+        ..message(99, 99)
+    });
+    let added = storage.insert_messages(inbox, rows).unwrap().added;
+    let latest = added.last().unwrap().id;
+    let earliest = added.first().unwrap().id;
+    let ids = vec![earliest, latest, earliest, MessageId::new(-1)];
+    let check = storage
+        .mail_originals(&OriginalScope::Selection(ids))
+        .unwrap();
+    assert_eq!(check.len(), 2);
+    let held = check.first().unwrap();
+    assert_eq!(held.message, latest);
+    assert!(held.local);
+    assert_eq!(held.size, 1099);
+    assert_eq!(
+        storage.attachment_generation(latest).unwrap(),
+        Some(held.generation)
+    );
+    assert!(!check.last().unwrap().local);
+    let folder = OriginalScope::Folder(inbox);
+    let batch = storage.mail_originals(&folder).unwrap();
+    assert_eq!(batch.len(), usize::try_from(ORIGINALS_PER_FOLDER).unwrap());
+    assert!(
+        batch
+            .iter()
+            .all(|i| !i.local && i.message != latest && i.message != earliest)
+    );
+    for item in batch {
+        storage
+            .set_message_body(
+                item.message,
+                b"Subject: x\r\n\r\ncached".to_vec(),
+                String::new(),
+            )
+            .unwrap();
+    }
+    let remaining = storage.mail_originals(&folder).unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining.last().unwrap().message, earliest);
 }
 
 #[test]

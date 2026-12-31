@@ -1017,7 +1017,7 @@ fn selected_message(
             notices::phishing(is_phishing),
             protection,
             unsubscribing,
-            actions::invitation(store, id, body, focus),
+            actions::invitation(store, id, body, selected, focus),
             receipt::receipt_bar(store, id, body, selected, role, opened, focus),
             outcome::outcomes(store, id, body, selected, move || {
                 role() == Some(MailboxRole::Sent)

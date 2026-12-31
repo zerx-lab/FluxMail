@@ -83,6 +83,14 @@ pub(super) fn ios_escape(id: u64, dismiss: impl Fn() + 'static) {
     }
 }
 
+/// Reserve a compact form's footer for its own actions and errors.
+/// Background mail notices return when the form is closed.
+pub(crate) fn defer_form_sync() {
+    if untracked(super::is_compact) {
+        use_store().notifications().defer_sync();
+    }
+}
+
 /// A panel `width` wide at most over the window, holding `content`, named
 /// `name` (tracked) for screen readers. The window dims behind it; Escape
 /// runs `on_close`, which can go back a step or confirm a discard before
@@ -216,18 +224,29 @@ pub(crate) fn dialog_title_when(
     in_footer: impl Fn() -> bool + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
+    dialog_title_when_with_disabled_close(title, in_footer, || false, on_close)
+}
+
+/// [`dialog_title_when`] for a dialog that cannot be dismissed during an
+/// operation.
+pub(crate) fn dialog_title_when_with_disabled_close(
+    title: impl Fn() -> String + 'static,
+    in_footer: impl Fn() -> bool + 'static,
+    disabled: impl Fn() -> bool + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
     let close = if is_desktop() {
-        let on_close = Rc::new(on_close);
+        let actions = Rc::new((disabled, on_close));
         when(
             move || !in_footer(),
             move || {
-                let on_close = Rc::clone(&on_close);
-                close_button(|| false, move || on_close())
+                let (state, press) = (Rc::clone(&actions), Rc::clone(&actions));
+                close_button(move || state.0(), move || press.1())
             },
         )
         .into_element()
     } else {
-        close_button(|| false, on_close).into_element()
+        close_button(disabled, on_close).into_element()
     };
     header(heading(title), Some(close))
 }

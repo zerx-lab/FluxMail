@@ -27,11 +27,19 @@ use crate::{
 
 /// A read. The engine answers each with exactly one [`Response`] variant:
 /// the one named like the query.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Query {
     /// Every account, in the order they were added.
     Accounts,
+    /// A local review for [`Command::RemoveAccountChecked`].
+    AccountRemovalImpact(AccountId),
+    /// Local outbox entries that would send or upload mail to a different
+    /// host or login. This inspection does not sign in or take a password.
+    OutgoingServerChange {
+        account: AccountId,
+        settings: Box<ServerSettings>,
+    },
     /// The servers an address most likely uses, best first: a known
     /// provider's, else what the domain publishes (Mozilla autoconfig, DNS
     /// SRV, Exchange and Microsoft autodiscover, JMAP well-known). Several
@@ -99,6 +107,22 @@ pub enum Query {
         offset: u32,
         limit: u32,
     },
+    /// Catalog files of this exact message in this account. Only locally
+    /// stored metadata and MIME sources are consulted. A listed file may
+    /// still need to be downloaded if the caller chooses to use it.
+    LocalMessageFiles {
+        account: AccountId,
+        message: MessageId,
+    },
+    /// Compare selected catalog entries using local bytes only.
+    CompareAttachments {
+        files: Vec<crate::AttachmentRef>,
+    },
+    /// Read a catalogued part already on this device. No remote fallback.
+    LocalAttachmentPreview {
+        source: crate::AttachmentRef,
+        remaining: u64,
+    },
     /// Up to `limit` messages of `scope`, newest first, older than `before`
     /// when given (the last message of the previous page).
     Messages {
@@ -128,6 +152,28 @@ pub enum Query {
     /// [`Messages`](Self::Messages), its cursor outlives the message it was
     /// taken from.
     ScopePage(crate::ScopePageRequest),
+    /// Local mail, grouped or filtered for a specific inbox task.
+    Organizer(crate::OrganizerQuery),
+    /// Up to twenty distinct labels on this account's current tasks.
+    /// Newest messages first, with literal substring matching.
+    TaskLabels {
+        account: AccountId,
+        field: crate::TaskLabelField,
+        text: String,
+    },
+    MessageRecord(MessageId),
+    RecordArchive(AccountId),
+    /// Independently importable JSON documents of at most 240 KiB each.
+    /// Keeps all folders of a message together under the usual account limit.
+    /// Returns at least one part, including for an empty account. Only the
+    /// first part counts skipped messages.
+    RecordArchiveParts(AccountId),
+    RecordImportPreview(Bytes),
+    /// Counts local copies only. Never starts a sync or remote search.
+    LocalMailCoverage(crate::SearchScope),
+    AttachmentCache,
+    /// Only the temporary and offline-kept parts for this account.
+    AccountAttachmentCache(AccountId),
     /// A page of what some senders have in the folders of one role, newest
     /// first: each copy that lies there, whatever other folders or labels
     /// hold the message too, and also those the folder's list leaves out
@@ -196,6 +242,16 @@ pub enum Query {
     MessageSource {
         id: MessageId,
     },
+    /// Offline reading preview. Only consults local metadata, newest first.
+    /// Removed copies are absent. Never marks anything read.
+    MailOriginals(crate::OriginalScope),
+    /// Fetch one confirmed source through its account's worker and return its
+    /// stored length without transporting the content to the UI.
+    DownloadOriginal {
+        message: MessageId,
+        mailbox: MailboxId,
+        generation: u64,
+    },
     /// RFC 5322 bytes for forwarding as an attachment, without the original
     /// message's Bcc and Resent-Bcc fields.
     ForwardedMessage {
@@ -259,16 +315,19 @@ pub enum Query {
     },
     /// Append only at the current offset; no empty or oversized writes.
     AppendAttachmentStage {
+        #[debug(skip)]
         token: String,
         offset: u64,
         bytes: Bytes,
     },
     /// Publish a copy only once, at the exact declared length.
     FinishAttachmentStage {
+        #[debug(skip)]
         token: String,
     },
     /// Whole-file staging from older clients may not have a probe.
     StagedAttachmentProbe {
+        #[debug(skip)]
         token: String,
     },
     /// Stage a private, immutable editor copy, returning its opaque token.
@@ -276,6 +335,7 @@ pub enum Query {
         bytes: Bytes,
     },
     StagedAttachment {
+        #[debug(skip)]
         token: String,
     },
     /// Like `Attachment`, but reject reused part numbers after a source change.
@@ -288,6 +348,16 @@ pub enum Query {
     /// Messages matching a search, newest first, with what asking the
     /// servers came to.
     Search(Search),
+    /// Search one account, using the server only while the approved address
+    /// and credential-free settings still match its live connection. Repeat
+    /// the original target on every page. A stale target yields local hits.
+    SearchChecked {
+        search: Search,
+        #[debug(skip)]
+        address: EmailAddress,
+        #[debug(skip)]
+        settings: ServerSettings,
+    },
     /// Local messages with exact matches in the stored From, To or Cc fields.
     Correspondence(crate::Correspondence),
     /// For each entry of `people`, one person's complete addresses, how
@@ -325,6 +395,7 @@ pub enum Query {
     /// stored protected needs [`Command::UnlockKey`] first.
     ExportSecretKey {
         id: KeyId,
+        #[debug(skip)]
         passphrase: String,
     },
     /// The PKCS #10 request (PEM) a certificate authority issues the
@@ -479,6 +550,8 @@ pub enum Query {
     ContactPage {
         request: ContactPageRequest,
     },
+    /// Saved contacts grouped by physical book, organization and department.
+    ContactTeams,
     /// Every visible card holding this exact address, ignoring ASCII case.
     /// Saved cards precede collected cards, then by id.
     ContactsByEmail {
@@ -495,6 +568,22 @@ pub enum Query {
     /// [`FailureKind::NotFound`](crate::FailureKind) when there is none.
     Contact {
         id: ContactId,
+    },
+    /// Checks the selected list rows against their current cards and
+    /// returns opaque versions for a batch deletion confirmation. The
+    /// versions are in contact ID order, independent of selection order.
+    ContactRemovalReview {
+        people: Vec<crate::ContactSummary>,
+    },
+    /// Checks the entire file without writing. Conflicting versions of a
+    /// UID or a contact/group collision are refused before any import.
+    VcardImportReview {
+        data: Bytes,
+    },
+    /// Preview a local employee roster without searching any remote directory.
+    ContactRosterReview {
+        #[debug(skip)]
+        rows: Vec<crate::ContactRosterRow>,
     },
     /// The contacts and contact groups as one vCard file (RFC 6350), in the
     /// order of `ids`; an id that does not exist is refused. An empty `ids`
@@ -518,11 +607,38 @@ pub enum Query {
     DiscoverCardDav {
         account: AccountId,
         username: Option<String>,
+        #[debug(skip)]
         password: Option<String>,
     },
     /// Every calendar: the local ones and each account's invitation calendar,
     /// oldest first.
     Calendars,
+    /// Read an iCalendar file without changing a calendar or sending invitations.
+    CalendarImportPreview {
+        calendar: CalendarId,
+        data: Bytes,
+    },
+    /// A calendar, or one series in it, as an iCalendar file.
+    CalendarExport {
+        calendar: CalendarId,
+        event: Option<CalendarEventId>,
+    },
+    /// A standalone iCalendar copy of the reviewed occurrence. Do not
+    /// include participants, private notes, reminders or the original UID.
+    CalendarShare {
+        occurrence: Box<CalendarOccurrence>,
+        #[serde(default)]
+        zone: Option<String>,
+        #[serde(default)]
+        include_location: bool,
+    },
+    /// The identity of a locally authored, fully accepted meeting, if its
+    /// version, time and guests still match. No addresses or mail needed.
+    CalendarOrganizer {
+        account: AccountId,
+        event: CalendarEventId,
+        instance: i64,
+    },
     /// Instances of the events of enabled calendars between `from` and `to`
     /// (seconds since the Unix epoch), with recurring events expanded.
     /// `zone` is the IANA zone floating times are read in; `None` reads them
@@ -537,6 +653,12 @@ pub enum Query {
     /// stored.
     CalendarEvent {
         id: CalendarEventId,
+    },
+    /// Resolves a delivered reminder to the current occurrence. Returns
+    /// None after the occurrence ends, changes time or is no longer visible.
+    CalendarReminder {
+        #[debug(skip)]
+        token: String,
     },
     /// A draft that quotes a stored message, to answer or forward it: the
     /// recipients, the subject, the quoted text and HTML, and for a forward
@@ -581,6 +703,12 @@ pub enum Query {
     JmapAccounts {
         account: AccountId,
     },
+    /// The JMAP mailbox selected for this account's local cache. Only
+    /// the opaque id within this login is returned. None before the
+    /// server has resolved an initial default.
+    JmapOpenedAccount {
+        account: AccountId,
+    },
     /// The messages the server holds for later of an `account` whose mailbox
     /// is no longer available: nothing can cancel them or learn what becomes
     /// of them. Empty while the mailbox is available. Answered with
@@ -609,6 +737,13 @@ pub enum Query {
     /// The contact groups of the address book, by name. Ask again after
     /// [`Event::ContactsChanged`].
     ContactGroups,
+    /// Compare the saved contacts of one team with a local group. Only a
+    /// [`crate::ContactScope::Team`] scope is accepted.
+    ContactGroupReview {
+        id: ContactId,
+        #[debug(skip)]
+        scope: crate::ContactScope,
+    },
     /// The keyservers the engine looks keys up on, in the order it asks
     /// them ([`Query::DiscoverKeys`]) and publishes to
     /// ([`Command::PublishKey`]). Until [`Command::SetKeyservers`] is used,
@@ -619,6 +754,12 @@ pub enum Query {
     KeyPublications,
     /// The message templates, by name regardless of case.
     Templates,
+    /// A local group or a team viewed from one sending identity. No
+    /// message is created, and no remote directory lookup is performed.
+    ContactMergeReview {
+        #[debug(skip)]
+        source: crate::ContactMergeSource,
+    },
     /// A draft made of a template: its subject and bodies with the
     /// request's values filled in. Nothing is saved; the draft is sent back
     /// as [`Command::SendMessage`] or kept as a draft.
@@ -629,6 +770,40 @@ pub enum Query {
     ReplyReminders,
     /// The retention policies, by folder.
     RetentionPolicies,
+    /// A read-only run of the same selection used for scheduled cleanup.
+    RetentionPreview(RetentionPolicy),
+    /// Writes every message of a folder to `path` through the host the
+    /// engine runs in, a piece at a time, so that a folder larger than memory
+    /// exports: [`ArchiveFormat::Mbox`](crate::ArchiveFormat) makes one mbox
+    /// file, [`ArchiveFormat::Maildir`](crate::ArchiveFormat) a Maildir
+    /// directory. A message whose text is not stored is fetched from its
+    /// server first, like [`Query::MessageSource`]. A file that is half
+    /// written when the export fails is not left behind. Refused with
+    /// [`FailureKind::Unsupported`](crate::FailureKind) by a host that cannot
+    /// write files.
+    ExportMailbox {
+        mailbox: MailboxId,
+        format: crate::ArchiveFormat,
+        path: String,
+    },
+    /// As [`Query::ExportMailbox`] for every selectable folder of an
+    /// account: with `Mbox` into the directory `path`, one file per folder;
+    /// with `Maildir` as a Maildir++ tree below `path`.
+    ExportAccount {
+        account: AccountId,
+        format: crate::ArchiveFormat,
+        path: String,
+    },
+    /// Streams a folder, account or explicit selection through the host's
+    /// file writer. The caller supplies a new staging path and decides
+    /// whether to keep the result after inspecting the report. Use that same
+    /// path for [progress](Event::ExportProgress) and [cancellation](Command::StopExport).
+    ExportArchive {
+        scope: crate::ArchiveScope,
+        format: crate::ArchiveFormat,
+        source: crate::ArchiveSource,
+        path: String,
+    },
     /// Writes messages to a path through the host the engine runs in, a
     /// piece at a time, so that a folder larger than memory exports. A folder
     /// or single messages make one mbox file
@@ -655,6 +830,7 @@ pub enum Query {
     /// not part of it: see [`Query::ExportMail`].
     ExportBackup {
         #[serde(default)]
+        #[debug(skip)]
         secret_key_passphrase: Option<String>,
     },
     /// Whether the settings changed on this device since `state`
@@ -713,10 +889,12 @@ pub enum Query {
 }
 
 /// The answer to a [`Query`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Response {
     Accounts(Vec<Account>),
+    AccountRemovalImpact(crate::AccountRemovalImpact),
+    OutgoingServerChange(Vec<OutboxId>),
     ServerSettings(Vec<ServerSettings>),
     NetworkSettings(NetworkSettings),
     ServerCertificate(Vec<CertificateInfo>),
@@ -727,6 +905,9 @@ pub enum Response {
     ScanAttachmentArchive(crate::ArchiveProgress),
     OpenArchived(Option<crate::AttachmentMatch>),
     AttachmentResults(crate::AttachmentResults),
+    LocalMessageFiles(Option<crate::AttachmentMatch>),
+    CompareAttachments(crate::AttachmentComparison),
+    LocalAttachmentPreview(crate::LocalAttachmentPreview),
     Threads(Vec<ThreadSummary>),
     Thread(Vec<ThreadNode>),
     ThreadPage(crate::CorrespondencePage),
@@ -737,6 +918,8 @@ pub enum Response {
     ReaderBody(Option<MessageBody>),
     RemoteHtml(Option<String>),
     MessageSource(MessageSource),
+    MailOriginals(Vec<crate::MailOriginal>),
+    DownloadOriginal(u64),
     ForwardedMessage(Bytes),
     MessageAuthentication(MessageAuthentication),
     SenderLogo(Option<SenderLogo>),
@@ -751,13 +934,14 @@ pub enum Response {
     SetAttachmentRetained,
     AttachmentStorageFull,
     AttachmentRetentionCanceled,
-    BeginAttachmentStage(String),
+    BeginAttachmentStage(#[debug(skip)] String),
     AppendAttachmentStage,
     FinishAttachmentStage(crate::StagedProbe),
     StagedAttachmentProbe(Option<crate::StagedProbe>),
-    StageAttachment(String),
+    StageAttachment(#[debug(skip)] String),
     StagedAttachment(Bytes),
     Search(SearchResult),
+    SearchChecked(SearchResult),
     Correspondence(crate::CorrespondencePage),
     CorrespondenceStats(Vec<crate::CorrespondenceStats>),
     MessageSummary(MessageSummary),
@@ -789,37 +973,63 @@ pub enum Response {
     DiscoveredKeys(Vec<DiscoveredKey>),
     AutocryptPreference(AutocryptPreference),
     EncryptionRecommendation(EncryptionRecommendation),
-    AutocryptSetupCode(String),
+    AutocryptSetupCode(#[debug(skip)] String),
     DiscoverOAuth(CustomOAuth),
     Contacts(Vec<Contact>),
     ContactPage(ContactPage),
+    ContactTeams(Vec<crate::ContactTeam>),
     ContactsByEmail(Vec<Contact>),
     ContactAccounts(Vec<AccountId>),
     RememberRecipients(bool),
     ForgottenAddresses(Vec<String>),
     Contact(Contact),
+    ContactRemovalReview(Vec<Bytes>),
+    VcardImportReview(crate::ContactImportReview),
+    ContactRosterReview(crate::ContactRosterReview),
     ExportVcard(Bytes),
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
     Calendars(Vec<Calendar>),
+    CalendarImportPreview(crate::CalendarImport),
+    CalendarExport(Bytes),
+    CalendarShare(Bytes),
+    CalendarOrganizer(Option<IdentityId>),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
-    QuotedDraft(Draft),
+    CalendarReminder(Option<Box<CalendarOccurrence>>),
+    QuotedDraft {
+        draft: Draft,
+        /// The quote of `draft` without the signature, as
+        /// [`EditableDraft::unsigned`](crate::EditableDraft) has it; `None`
+        /// when the quote holds none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unsigned: Option<crate::QuotedBody>,
+    },
     EditableDraft(Box<crate::EditableDraft>),
     RemoteContentRules(Vec<RemoteContentRule>),
     RevocationCertificate(String),
     JmapAccounts(Vec<JmapAccount>),
+    JmapOpenedAccount(Option<String>),
     SharingPrincipals(Vec<SharingPrincipal>),
     KeywordColors(Vec<crate::KeywordColor>),
     SavedSearches(Vec<SavedSearch>),
     Tags(Vec<Tag>),
     ContactGroups(Vec<ContactGroup>),
+    ContactGroupReview(crate::ContactGroupReview),
     Keyservers(Vec<Keyserver>),
     KeyPublications(Vec<KeyPublication>),
     Templates(Vec<Template>),
+    ContactMergeReview(#[debug(skip)] crate::ContactMergeReview),
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
     RetentionPolicies(Vec<RetentionPolicy>),
+    RetentionPreview {
+        count: u32,
+        more: bool,
+    },
+    ExportMailbox(crate::ExportReport),
+    ExportAccount(crate::ExportReport),
+    ExportArchive(crate::ExportReport),
     ExportMail(crate::ExportReport),
     ExportBackup(crate::BackupExport),
     SettingsEdited(bool),
@@ -827,6 +1037,15 @@ pub enum Response {
     NewMailSettings(crate::NewMailSettings),
     SenderGroups(Vec<crate::SenderGroup>),
     ScopePage(crate::ScopePage),
+    Organizer(crate::OrganizerPage),
+    TaskLabels(Vec<String>),
+    MessageRecord(crate::MessageRecord),
+    RecordArchive(crate::RecordArchive),
+    RecordArchiveParts(Vec<crate::RecordArchive>),
+    RecordImportPreview(crate::RecordImport),
+    LocalMailCoverage(crate::LocalMailCoverage),
+    AttachmentCache(crate::AttachmentCache),
+    AccountAttachmentCache(crate::AttachmentCache),
     SenderCopies(crate::CorrespondencePage),
     SenderPolicies(crate::SenderPolicies),
     ScreenedSenders(Vec<crate::ScreenedSender>),
@@ -838,7 +1057,7 @@ pub enum Response {
 
 /// A change request. Accepting it returns nothing; its effect arrives as
 /// [`Event`]s, to every subscriber, the sender included.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Command {
     RecordAttachmentUse {
@@ -851,6 +1070,7 @@ pub enum Command {
         operation: u64,
     },
     ReleaseStagedAttachment {
+        #[debug(skip)]
         token: String,
     },
     AddAccount(NewAccount),
@@ -862,7 +1082,18 @@ pub enum Command {
     ConfigureAccount {
         id: AccountId,
         settings: ServerSettings,
+        #[debug(skip)]
         secret: Option<String>,
+    },
+    /// Apply a reviewed change of servers. A different account configuration
+    /// or set of affected outbox entries returns [`FailureKind::Conflict`](crate::FailureKind).
+    ConfigureAccountChecked {
+        id: AccountId,
+        previous: Box<ServerSettings>,
+        settings: ServerSettings,
+        #[debug(skip)]
+        secret: Option<String>,
+        expected: Vec<OutboxId>,
     },
     /// As [`Command::ConfigureAccount`], for settings that open another
     /// mailbox of the same login. `abandon` names the messages of
@@ -873,11 +1104,29 @@ pub enum Command {
     OpenMailbox {
         id: AccountId,
         settings: ServerSettings,
+        #[debug(skip)]
         secret: Option<String>,
         abandon: Vec<OutboxId>,
     },
     RemoveAccount {
         id: AccountId,
+    },
+    /// Recheck the reviewed impact under the removal lock. A change returns
+    /// [`FailureKind::Conflict`](crate::FailureKind) and leaves the account intact.
+    RemoveAccountChecked {
+        id: AccountId,
+        expected: crate::AccountRemovalImpact,
+    },
+    /// Keeps what a POP3 account would download out of it, and its local
+    /// rules off what already arrived, while its removal is being confirmed,
+    /// so that what [`Query::AccountRemovalImpact`] counted stays true;
+    /// `hold: false` lets both go on. A request that has to download fails
+    /// with [`FailureKind::DownloadsHeld`](crate::FailureKind). Holding any
+    /// other account changes nothing. The engine does not store the hold: a
+    /// restart releases it.
+    HoldDownloads {
+        id: AccountId,
+        hold: bool,
     },
     /// Changes the account's display name, validated like the one of
     /// [`Command::AddAccount`]; the address stays. Answered with
@@ -927,6 +1176,7 @@ pub enum Command {
     /// the sign-in waiting for the right one.
     CompleteAuthorization {
         account: AccountId,
+        #[debug(skip)]
         redirect_url: String,
     },
     /// Starts signing the account in with an OAuth 2.0 provider through the
@@ -1002,6 +1252,9 @@ pub enum Command {
     /// one. Into another account's folder a message goes as a copy that
     /// keeps its flags; its original is deleted once that account's server
     /// holds the copy (one the server refuses stays where it was).
+    /// Linked work on a departing message refuses the command with
+    /// [`crate::FailureKind::TransferProtected`]. Work added while the copy
+    /// is in flight is kept with the original ([`Event::TransferOriginalsKept`]).
     MoveMessages {
         messages: Vec<MessageId>,
         to: MailboxId,
@@ -1057,6 +1310,37 @@ pub enum Command {
     Snooze {
         messages: Vec<MessageId>,
         until: Option<i64>,
+    },
+    /// Keep private notes, task state and receipt details on this device.
+    /// Reject stale edits instead of overwriting a change from another window.
+    SetMessageRecord {
+        message: MessageId,
+        expected: Box<crate::MessageRecord>,
+        record: Box<crate::MessageRecord>,
+    },
+    /// Apply or undo a local follow-up on one reviewed message. Recheck
+    /// its account, folder, private record and inherited dates atomically.
+    SetSelectedTask {
+        expected: Box<crate::OrganizerItem>,
+        task: Option<crate::MailTask>,
+    },
+    /// Update only the reviewed open actions in a single account. Reject
+    /// the entire selection if any of the source records changed.
+    ChangeTaskSteps {
+        account: AccountId,
+        selections: Vec<crate::TaskStepSelection>,
+        change: crate::TaskStepChange,
+    },
+    ImportRecords {
+        data: Bytes,
+        expected: crate::RecordImport,
+    },
+    /// Evict unpinned decoded parts. Raw messages and saved files are unchanged.
+    ClearAttachmentCache,
+    /// Recheck the reviewed byte counts under the same lock as eviction.
+    ClearAttachmentCacheChecked {
+        account: Option<AccountId>,
+        expected: crate::AttachmentCache,
     },
     /// Pins messages, or unpins them. Kept on this device only: it survives
     /// restarts and follows a message to another folder. Announced with
@@ -1240,12 +1524,19 @@ pub enum Command {
     CancelOutgoing {
         id: OutboxId,
     },
-    /// [`CancelOutgoing`](Self::CancelOutgoing) for a message that is to be
-    /// written again: refused, with the entry left as it is, when someone has
-    /// the message, or may have it
-    /// ([`FailureKind::Unconfirmed`](crate::FailureKind::Unconfirmed)).
+    /// Claims a local entry for editing. Only succeeds once removed, and
+    /// only when no recipient can have received it. A server-held entry must
+    /// first be returned by [`Self::ReturnHeldOutgoing`].
     TakeBackOutgoing {
         id: OutboxId,
+    },
+    /// Requests the return of this composition from its server. Success
+    /// means requested only. Once [`crate::OutboxState::Returned`] appears,
+    /// the local copy can be claimed with [`Self::TakeBackOutgoing`].
+    ReturnHeldOutgoing {
+        id: OutboxId,
+        account: AccountId,
+        compose: crate::ComposeId,
     },
     /// Ends the undo window of every send this device holds, which then goes
     /// out now: for an app about to be suspended. Scheduled sends, those a
@@ -1283,6 +1574,13 @@ pub enum Command {
         id: MessageId,
         method: UnsubscribeMethod,
     },
+    /// One confirmed list in a batch. Verify one-click again and submit
+    /// only for this exact latest issue, with no previous request in the
+    /// group. Manual retries from the reader use UnsubscribeConfirmed.
+    UnsubscribeListOnce {
+        message: MessageId,
+        expected: crate::SubscriptionKey,
+    },
     /// Makes the identity sign its outgoing mail with DKIM, replacing an
     /// earlier key. `domain` is the signing domain (`d=`): the address's
     /// domain or a parent of it. The key's DNS record is read back with
@@ -1312,6 +1610,7 @@ pub enum Command {
     /// or the engine stops.
     UnlockKey {
         id: KeyId,
+        #[debug(skip)]
         passphrase: String,
     },
     LockKey {
@@ -1508,6 +1807,7 @@ pub enum Command {
     /// protected.
     SendAutocryptSetupMessage {
         account: AccountId,
+        #[debug(skip)]
         setup_code: String,
     },
     /// Opens the Autocrypt Setup Message `message` with `setup_code` and
@@ -1516,6 +1816,7 @@ pub enum Command {
     /// [`FailureKind::InvalidInput`](crate::FailureKind).
     ImportAutocryptSetupMessage {
         message: MessageId,
+        #[debug(skip)]
         setup_code: String,
     },
     /// Adds a contact. With `account`, the contact is created in that
@@ -1564,6 +1865,13 @@ pub enum Command {
     RemoveContacts {
         ids: Vec<ContactId>,
     },
+    /// Checks every original before removing any. Changed or missing cards
+    /// are a conflict. Usage statistics alone do not invalidate the review.
+    RemoveContactsChecked {
+        people: Vec<crate::ContactSummary>,
+        /// From [`Query::ContactRemovalReview`] for this same set of contacts.
+        expected: Vec<Bytes>,
+    },
     /// Enable or disable collecting contacts from mail history. Retains existing records.
     SetRememberRecipients {
         enabled: bool,
@@ -1586,6 +1894,22 @@ pub enum Command {
     ImportVcard {
         data: Bytes,
     },
+    /// Import exactly the reviewed file. A changed local match invalidates
+    /// the review before the first write. When `replace_existing` is false
+    /// only new cards and groups are added.
+    ImportVcardChecked {
+        data: Bytes,
+        expected: Bytes,
+        replace_existing: bool,
+    },
+    /// Commit the exact preview in one local transaction. Existing cards and
+    /// mail history stay untouched unless the person opted into filling gaps.
+    ImportContactRoster {
+        #[debug(skip)]
+        rows: Vec<crate::ContactRosterRow>,
+        expected: Bytes,
+        fill_empty: bool,
+    },
     /// Keeps the account's CardDAV server, or forgets it with `None` (the
     /// contacts synced from it go too). `password` is kept in the secret
     /// store as the server's own password; `None` keeps the one held while
@@ -1598,6 +1922,7 @@ pub enum Command {
         account: AccountId,
         settings: Option<CardDavSettings>,
         #[serde(default)]
+        #[debug(skip)]
         password: Option<String>,
     },
     /// Syncs the account's address books now: uploads what changed here,
@@ -1623,10 +1948,26 @@ pub enum Command {
     DeleteCalendar {
         id: CalendarId,
     },
+    /// Adds new UIDs to a writable local calendar in one transaction.
+    /// A changed preview refuses the write. Existing events are never replaced.
+    ImportCalendar {
+        calendar: CalendarId,
+        data: Bytes,
+        expected: crate::CalendarImport,
+    },
     /// Creates an event (`id` is `None`) or replaces the one `id` names.
     /// Answered with [`Event::CalendarEventsChanged`].
     SaveCalendarEvent {
         draft: CalendarEventDraft,
+    },
+    /// Answers the invitation seen in a calendar. The engine checks the
+    /// occurrence again in its display zone before queueing any mail.
+    /// A moved occurrence keeps its original recurrence ID.
+    RespondToCalendarInvitation {
+        occurrence: Box<CalendarOccurrence>,
+        zone: Option<String>,
+        scope: crate::CalendarReplyScope,
+        response: InvitationResponse,
     },
     /// Removes an event, or one instance of a recurring event when
     /// `recurrence_id` names it. Of a series in an invitation calendar only
@@ -1636,6 +1977,20 @@ pub enum Command {
         id: CalendarEventId,
         #[serde(default)]
         recurrence_id: Option<EventTime>,
+    },
+    /// Restores the latest whole local event deleted in this engine during
+    /// the short Undo window. A replacement with the same UID wins.
+    UndoCalendarDeletion {
+        calendar: CalendarId,
+        id: CalendarEventId,
+        uid: String,
+    },
+    /// Announce this one reminder again in 5, 10 or 30 minutes, before
+    /// the occurrence ends. The event and its other reminders stay intact.
+    SnoozeCalendarReminder {
+        #[debug(skip)]
+        token: String,
+        minutes: u32,
     },
     /// Sets the limits of a quota root of an IMAP account (`SETQUOTA`,
     /// RFC 9208): each resource in `limits` gets its limit, and a resource
@@ -1718,8 +2073,10 @@ pub enum Command {
     ChangeKeyPassphrase {
         id: KeyId,
         #[serde(default)]
+        #[debug(skip)]
         current: Option<String>,
         #[serde(default)]
+        #[debug(skip)]
         new: Option<String>,
     },
     /// Moves messages to Outlook's Focused tab (`true`) or Other tab
@@ -1805,6 +2162,26 @@ pub enum Command {
         members: Vec<ContactId>,
         #[serde(default)]
         account: Option<AccountId>,
+    },
+    /// Create one local group from exactly these reviewed saved contacts.
+    /// Refuse a changed, missing or ambiguous member and an existing local
+    /// group of the same name. Answered with [`Event::ContactsChanged`].
+    CreateContactGroupChecked {
+        name: String,
+        #[debug(skip)]
+        people: Vec<crate::ContactSummary>,
+    },
+    /// Apply only explicitly chosen changes from [`Query::ContactGroupReview`].
+    /// The same group and team must still match the review. This only edits
+    /// one local group and publishes [`Event::ContactsChanged`].
+    ApplyContactGroupReview {
+        id: ContactId,
+        #[debug(skip)]
+        scope: crate::ContactScope,
+        #[debug(skip)]
+        expected: Bytes,
+        add: Vec<ContactId>,
+        remove: Vec<ContactId>,
     },
     /// Renames a contact group. Answered with [`Event::ContactsChanged`].
     RenameContactGroup {
@@ -1894,6 +2271,24 @@ pub enum Command {
     /// nothing.
     SendMerge {
         request: MergeRequest,
+        /// Fresh random bytes for this attempt, never addresses, credentials
+        /// or mail data. If supplied, expect [`Event::MergeQueued`] even on
+        /// refusal. Its absence is not evidence that nothing was queued.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[debug(skip)]
+        receipt: Option<Bytes>,
+    },
+    /// Like [`Command::SendMerge`] with a mandatory contact-list review.
+    /// Separate so an older server cannot silently discard the checks.
+    SendContactMerge {
+        #[debug(skip)]
+        request: MergeRequest,
+        #[debug(skip)]
+        selection: Box<crate::ContactMergeSelection>,
+        /// As in [`Command::SendMerge`]. Must be [`MergeRequest::RECEIPT_BYTES`] long.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[debug(skip)]
+        receipt: Option<Bytes>,
     },
     /// Asks to be reminded to follow up on a sent message when `due` (Unix
     /// seconds, in the future) passes without an answer from anyone else in
@@ -1944,8 +2339,26 @@ pub enum Command {
         account: AccountId,
         path: String,
     },
-    /// Ends the running export to `path` ([`Query::ExportMail`]), which then
-    /// fails. Without effect when none runs.
+    /// Re-read one partially imported source. Only the original positions
+    /// and local copies in its [`ImportReport`](crate::ImportReport) are
+    /// eligible for an additional byte-for-byte check without a Message-ID.
+    RetryMailImport {
+        source: crate::MailImportSource,
+        checks: Vec<crate::ImportCheck>,
+    },
+    /// Import one source and echo the caller's fresh 16-byte request id
+    /// in [`Event::MailImported`]. Never reuse it for another file or a
+    /// retry. Omitting checks performs an ordinary import. Only an explicit
+    /// retry supplies the prior attempt's checks for this source.
+    ImportMailTracked {
+        request: Bytes,
+        source: crate::MailImportSource,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        checks: Vec<crate::ImportCheck>,
+    },
+    /// Stops the export writing to `path` ([`Query::ExportMail`],
+    /// [`Query::ExportArchive`], [`Query::ExportMailbox`] or [`Query::ExportAccount`]).
+    /// The query then fails. Without effect when none runs.
     StopExport {
         path: String,
     },
@@ -1966,6 +2379,16 @@ pub enum Command {
     RestoreBackup {
         data: Bytes,
         #[serde(default)]
+        #[debug(skip)]
+        secret_key_passphrase: Option<String>,
+    },
+    /// As [`Command::RestoreBackup`], with a fresh 16-byte request id echoed
+    /// in [`Event::BackupRestored`], including a restore that stops midway.
+    RestoreBackupTracked {
+        request: Bytes,
+        data: Bytes,
+        #[serde(default)]
+        #[debug(skip)]
         secret_key_passphrase: Option<String>,
     },
     /// Brings this device up to `data`, the shared copy as
@@ -2036,7 +2459,7 @@ impl Event {
 }
 
 /// A change to the engine's state, in the order the engine applied it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Event {
     /// The visible attachment sources have changed and may need scanning.
@@ -2060,6 +2483,11 @@ pub enum Event {
     /// Messages that arrived or changed; each replaces any with its id.
     MessagesUpserted(Vec<MessageSummary>),
     MessagesRemoved {
+        ids: Vec<MessageId>,
+    },
+    /// These messages acquired linked work during a cross-account move.
+    /// The destination has the copies, and these originals were retained.
+    TransferOriginalsKept {
         ids: Vec<MessageId>,
     },
     SyncStateChanged(AccountSync),
@@ -2109,6 +2537,19 @@ pub enum Event {
     },
     /// The whole outbox, replacing what was known of it.
     OutboxChanged(Vec<OutboxItem>),
+    /// The exact prefix committed for this merge attempt, in request order.
+    /// Published once for a valid receipt, including an empty prefix when
+    /// preflight fails. Only rows after this prefix are safe to submit again.
+    /// Queued messages may already have left the outbox.
+    MergeQueued {
+        #[debug(skip)]
+        receipt: Bytes,
+        account: AccountId,
+        identity: Option<IdentityId>,
+        first: crate::ComposeId,
+        rows: u32,
+        queued: Vec<OutboxId>,
+    },
     /// A queued message was sent and has left the outbox.
     MessageSent {
         id: OutboxId,
@@ -2131,6 +2572,7 @@ pub enum Event {
     AuthorizationRequested {
         account: AccountId,
         provider: OAuthProvider,
+        #[debug(skip)]
         url: String,
     },
     /// The grant is kept; the account can be configured with OAuth 2.0.
@@ -2148,7 +2590,9 @@ pub enum Event {
     DeviceCodeIssued {
         account: AccountId,
         provider: OAuthProvider,
+        #[debug(skip)]
         user_code: String,
+        #[debug(skip)]
         verification_uri: String,
         expires_at: i64,
     },
@@ -2213,8 +2657,11 @@ pub enum Event {
     /// synced): ask again with [`Query::Contacts`].
     ContactsChanged,
     /// What an import of contacts did: published exactly once by each
-    /// [`Command::ImportVcard`] that is answered `Ok`, before the answer.
+    /// [`Command::ImportVcard`] or [`Command::ImportVcardChecked`] that is
+    /// answered `Ok`, before the answer.
     ContactsImported(crate::ContactImport),
+    /// A reviewed local roster finished. Only counts are broadcast.
+    ContactRosterImported(crate::ContactImport),
     /// The account's CardDAV server after a change made here.
     CardDavChanged {
         account: AccountId,
@@ -2228,6 +2675,11 @@ pub enum Event {
     CalendarEventsChanged,
     /// An event's reminder came due while the engine runs.
     CalendarReminder {
+        /// Identifies this delivery without exposing an organizer's UID.
+        /// Earlier versions only supplied the event's reusable row id.
+        #[serde(default)]
+        #[debug(skip)]
+        token: Option<String>,
         event: CalendarEventId,
         calendar: CalendarId,
         /// The start of the occurrence the reminder is for, seconds since the
@@ -2237,6 +2689,9 @@ pub enum Event {
         /// whole day, the start of that day there. It may have passed.
         #[serde(default)]
         start: i64,
+        /// The instant after which this reminder can no longer be deferred.
+        #[serde(default)]
+        end: i64,
         #[serde(default)]
         all_day: bool,
         minutes_before: u32,
@@ -2249,6 +2704,26 @@ pub enum Event {
     /// The saved searches after a change made here, by name, replacing what
     /// was known.
     SavedSearchesChanged(Vec<SavedSearch>),
+    MessageRecordChanged {
+        message: MessageId,
+    },
+    MessageRecordsImported {
+        account: AccountId,
+    },
+    /// A one-click request was accepted and its local timestamp saved.
+    UnsubscribeRequested {
+        message: MessageId,
+        at: i64,
+    },
+    /// The local follow-up's one-shot reminder was consumed.
+    TaskReminder {
+        message: MessageId,
+        subject: String,
+        at: i64,
+    },
+    AttachmentCacheCleared {
+        bytes: u64,
+    },
     /// The tags after a change made here, by name, replacing what was known.
     TagsChanged(Vec<Tag>),
     /// The keyserver list after a change made here, replacing what was
@@ -2273,15 +2748,17 @@ pub enum Event {
     RetentionChanged(Vec<RetentionPolicy>),
     /// What an import did, after the events of its messages: published
     /// exactly once by each [`Command::ImportMessages`],
-    /// [`Command::ImportMaildir`] and [`Command::ImportMaildirTree`] that
+    /// [`Command::ImportMaildir`], [`Command::ImportMaildirTree`],
+    /// [`Command::RetryMailImport`] and [`Command::ImportMailTracked`] that
     /// is answered `Ok`, before the answer. An import that fails after it
     /// stored or skipped a message is answered `Ok` too, with
     /// [`ImportReport::failure`](crate::ImportReport) set, because its
     /// messages stay. One that is refused or fails before that changed no
     /// folder's mail: it is answered with the failure and publishes none.
     MailImported(crate::ImportReport),
-    /// How far an export is ([`Query::ExportMail`]): once its messages are
-    /// counted, about every second from then on, and at its last message.
+    /// Progress of an export that can be stopped by [`Command::StopExport`].
+    /// Sent once its messages are counted, about every second from then on,
+    /// and at its last message.
     ExportProgress(crate::ExportProgress),
     /// What a restored backup did, after the events of its changes.
     BackupRestored(crate::RestoreReport),
@@ -2608,6 +3085,8 @@ mod tests {
             compose: ComposeId(11),
             account: AccountId::new(7),
             identity: None,
+            expected_sender: None,
+            expected_mailbox: None,
             to: vec![person("bob@example.org")],
             cc: Vec::new(),
             bcc: vec![person("eve@example.org")],
@@ -2728,6 +3207,7 @@ mod tests {
             }),
             accepted: true,
             partial: true,
+            invitation_reply: None,
             undelivered: vec![
                 crate::BlindCopy {
                     address: "carol@example.org".to_owned(),
@@ -2869,6 +3349,78 @@ mod tests {
     }
 
     #[test]
+    fn changing_servers_with_queued_mail_survives_json() {
+        let account = AccountId::new(8);
+        let expected = vec![OutboxId::new(3), OutboxId::new(7)];
+        round_trip(&Query::OutgoingServerChange {
+            account,
+            settings: Box::new(settings()),
+        });
+        round_trip(&Response::OutgoingServerChange(expected.clone()));
+        round_trip(&Command::ConfigureAccountChecked {
+            id: account,
+            previous: Box::new(settings()),
+            settings: settings(),
+            secret: Some("password".into()),
+            expected,
+        });
+    }
+
+    #[test]
+    fn checked_search_and_its_local_fallback_survive_json() {
+        round_trip(&Query::SearchChecked {
+            search: Search {
+                scope: SearchScope::Account(AccountId::new(3)),
+                criteria: SearchCriteria {
+                    text: Some("invoice".to_owned()),
+                    ..SearchCriteria::default()
+                },
+                remote: true,
+                limit: 30,
+                cursor: Some(SearchCursor::after(&summary())),
+            },
+            address: address(),
+            settings: settings(),
+        });
+        round_trip(&Response::SearchChecked(SearchResult {
+            messages: vec![summary()],
+            remote: RemoteSearch::NotRequested,
+            next: None,
+            snippets: Vec::new(),
+        }));
+    }
+
+    #[test]
+    fn account_removal_review_survives_json() {
+        let account = AccountId::new(8);
+        let expected = crate::AccountRemovalImpact {
+            account,
+            local: crate::AccountRemovalData {
+                pop3_originals: 29,
+                contact_changes: 2,
+                invitations: 1,
+                ..Default::default()
+            },
+            unsent: 1,
+            server_held: 2,
+            returned: 8,
+            unconfirmed: 3,
+            unfinished: 4,
+            operations: 5,
+            private_keys: 6,
+            signing_keys: 7,
+            local_rules: true,
+            version: crate::Bytes(vec![1, 2]),
+        };
+        round_trip(&Query::AccountRemovalImpact(account));
+        round_trip(&Response::AccountRemovalImpact(expected.clone()));
+        round_trip(&Command::RemoveAccountChecked {
+            id: account,
+            expected,
+        });
+    }
+
+    #[test]
     fn every_query_and_response_survives_json() {
         let id = MessageId::new(9);
         let account = AccountId::new(7);
@@ -2927,6 +3479,29 @@ mod tests {
             translations: vec!["你好".to_owned(), "世界".to_owned()],
         }));
         round_trip(&Query::MessageSource { id });
+        let folder = MailboxId::new(11);
+        round_trip(&Query::MailOriginals(crate::OriginalScope::Selection(
+            vec![id],
+        )));
+        round_trip(&Query::MailOriginals(crate::OriginalScope::Folder(folder)));
+        round_trip(&Query::MailOriginals(crate::OriginalScope::FolderUpTo {
+            mailbox: folder,
+            max_bytes: 10 * 1024 * 1024,
+        }));
+        round_trip(&Response::MailOriginals(vec![crate::MailOriginal {
+            message: id,
+            account: AccountId::new(3),
+            mailbox: folder,
+            generation: 4,
+            size: 85,
+            local: false,
+        }]));
+        round_trip(&Query::DownloadOriginal {
+            message: id,
+            mailbox: folder,
+            generation: 4,
+        });
+        round_trip(&Response::DownloadOriginal(85));
         round_trip(&Query::ForwardedMessage { id });
         round_trip(&Query::MessageAuthentication { id });
         round_trip(&Query::SenderLogo { message: id });
@@ -3018,6 +3593,9 @@ mod tests {
             }],
         }]));
         round_trip(&Query::JmapAccounts { account });
+        round_trip(&Query::JmapOpenedAccount { account });
+        round_trip(&Response::JmapOpenedAccount(None));
+        round_trip(&Response::JmapOpenedAccount(Some("A2".to_owned())));
         round_trip(&Query::StrandedOutgoing { account });
         round_trip(&Query::SharingPrincipals { account });
         round_trip(&Response::JmapAccounts(vec![crate::JmapAccount {
@@ -3270,6 +3848,7 @@ mod tests {
                     superseded: true,
                     response: Some(InvitationResponse::Tentative),
                     refused: true,
+                    unexpanded_recurrence: true,
                 },
             })),
             safe_html: Some("<p>Hello</p>".to_owned()),
@@ -3410,7 +3989,15 @@ mod tests {
             r#"["mbox","eml"]"#
         );
         round_trip(&Response::Identities(vec![identity()]));
-        round_trip(&Response::Outbox(vec![outbox_item()]));
+        let mut answer = outbox_item();
+        answer.invitation_reply = Some(crate::InvitationReply {
+            message: MessageId::new(6),
+            uid: "weekly@example.org".to_owned(),
+            sequence: 2,
+            recurrence_id: None,
+            response: crate::InvitationResponse::Accepted,
+        });
+        round_trip(&Response::Outbox(vec![outbox_item(), answer]));
         round_trip(&Response::Keys(vec![key()]));
         round_trip(&Response::ExportKey("-----BEGIN PGP".to_owned()));
         round_trip(&Response::RevocationCertificate(
@@ -3682,6 +4269,11 @@ mod tests {
             Command::TakeBackOutgoing {
                 id: OutboxId::new(5),
             },
+            Command::ReturnHeldOutgoing {
+                id: OutboxId::new(5),
+                account: AccountId::new(7),
+                compose: crate::ComposeId(8),
+            },
             Command::EndUndoWindows,
             Command::RetryOutgoing {
                 id: OutboxId::new(5),
@@ -3697,6 +4289,14 @@ mod tests {
             Command::UnsubscribeConfirmed {
                 id,
                 method: UnsubscribeMethod::OneClick,
+            },
+            Command::UnsubscribeListOnce {
+                message: id,
+                expected: crate::SubscriptionKey {
+                    account: AccountId::new(7),
+                    sender: "news@example.org".into(),
+                    list: "weekly.example.org".into(),
+                },
             },
             Command::SetDkimKey {
                 identity: IdentityId::new(2),
@@ -3831,6 +4431,7 @@ mod tests {
             },
             Event::MessagesUpserted(vec![summary()]),
             Event::MessagesRemoved { ids: vec![id] },
+            Event::TransferOriginalsKept { ids: vec![id] },
             Event::sync_state(account, SyncState::Syncing),
             Event::NewMail {
                 account,
@@ -4228,6 +4829,149 @@ mod tests {
     }
 
     #[test]
+    fn debug_hides_credentials_without_changing_what_reaches_the_engine() {
+        const PRIVATE: &str = "fixture-private-value";
+        fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(value: T) {
+            assert!(serde_json::to_string(&value).unwrap().contains(PRIVATE));
+            round_trip(&value);
+            assert!(!format!("{value:?}").contains(PRIVATE));
+            assert!(!format!("{value:#?}").contains(PRIVATE));
+        }
+        let id = AccountId::new(42);
+        let key = KeyId::new(6);
+        check(Command::ConfigureAccount {
+            id,
+            settings: settings(),
+            secret: Some(PRIVATE.into()),
+        });
+        check(Command::ConfigureAccountChecked {
+            id,
+            previous: Box::new(settings()),
+            settings: settings(),
+            expected: vec![OutboxId::new(8)],
+            secret: Some(PRIVATE.into()),
+        });
+        check(Command::OpenMailbox {
+            id,
+            settings: settings(),
+            secret: Some(PRIVATE.into()),
+            abandon: vec![],
+        });
+        check(Query::DiscoverCardDav {
+            account: id,
+            username: None,
+            password: Some(PRIVATE.into()),
+        });
+        check(Command::SetCardDav {
+            account: id,
+            settings: None,
+            password: Some(PRIVATE.into()),
+        });
+        check(Event::AuthorizationRequested {
+            account: id,
+            provider: OAuthProvider::Google,
+            url: format!("https://example.org/auth?state={PRIVATE}"),
+        });
+        check(Command::CompleteAuthorization {
+            account: id,
+            redirect_url: format!("https://example.org/redirect?code={PRIVATE}"),
+        });
+        check(Event::DeviceCodeIssued {
+            account: id,
+            provider: OAuthProvider::Microsoft,
+            user_code: PRIVATE.into(),
+            verification_uri: format!("https://example.org/verify?code={PRIVATE}"),
+            expires_at: 999,
+        });
+        check(Query::ExportBackup {
+            secret_key_passphrase: Some(PRIVATE.into()),
+        });
+        check(Query::ExportSecretKey {
+            id: key,
+            passphrase: PRIVATE.into(),
+        });
+        check(Command::UnlockKey {
+            id: key,
+            passphrase: PRIVATE.into(),
+        });
+        check(Command::ChangeKeyPassphrase {
+            id: key,
+            current: Some(format!("old-{PRIVATE}")),
+            new: Some(format!("new-{PRIVATE}")),
+        });
+        check(Command::ImportKey(KeyImport {
+            account: Some(id),
+            data: Bytes::default(),
+            passphrase: Some(PRIVATE.into()),
+        }));
+        check(Command::GenerateKey {
+            account: id,
+            options: KeyGeneration {
+                passphrase: Some(PRIVATE.into()),
+                ..Default::default()
+            },
+        });
+        check(DkimKeySource::Import {
+            private_key: PRIVATE.into(),
+        });
+        check(Response::AutocryptSetupCode(PRIVATE.into()));
+        check(Command::SendAutocryptSetupMessage {
+            account: id,
+            setup_code: PRIVATE.into(),
+        });
+        check(Query::AppendAttachmentStage {
+            token: PRIVATE.into(),
+            offset: 0,
+            bytes: Bytes::default(),
+        });
+        check(Response::StageAttachment(PRIVATE.into()));
+    }
+
+    #[test]
+    fn diagnostic_search_requests_keep_scope_without_terms_or_server_logins() {
+        let terms = Some("private-invoice".to_owned());
+        let search = Search {
+            scope: SearchScope::Account(AccountId::new(7)),
+            criteria: SearchCriteria {
+                text: terms.clone(),
+                from: terms.clone(),
+                to: terms.clone(),
+                subject: terms.clone(),
+                body: terms.clone(),
+                attachment_name: terms.clone(),
+                ..Default::default()
+            },
+            remote: true,
+            cursor: None,
+            limit: 8,
+        };
+        for request in [
+            Query::Search(search.clone()),
+            Query::SearchChecked {
+                search,
+                address: address(),
+                settings: settings(),
+            },
+            Query::AttachmentResults {
+                filter: crate::AttachmentFilter {
+                    query: "private-invoice".into(),
+                    from: terms.clone(),
+                    to: terms,
+                    ..Default::default()
+                },
+                offset: 0,
+                limit: 8,
+            },
+        ] {
+            round_trip(&request);
+            let diagnostic = format!("{request:?}");
+            assert!(diagnostic.contains("limit: 8"));
+            assert!(!diagnostic.contains("private-invoice"));
+            assert!(!diagnostic.contains("example.com"));
+        }
+    }
+
+    #[test]
     fn a_proxy_password_never_shows_in_debug_output() {
         let command = Command::SetProxy {
             proxy: Some(NewProxy {
@@ -4435,6 +5179,16 @@ mod tests {
 
     #[test]
     fn attachment_catalog_round_trips() {
+        let account = AccountId::new(2);
+        let expected = crate::AttachmentCache {
+            evictable: 50,
+            pinned: 90,
+        };
+        round_trip(&Query::AccountAttachmentCache(account));
+        round_trip(&Response::AccountAttachmentCache(expected));
+        for account in [None, Some(account)] {
+            round_trip(&Command::ClearAttachmentCacheChecked { account, expected });
+        }
         let source = crate::AttachmentRef {
             message: MessageId::new(8),
             generation: 23,
@@ -4443,6 +5197,18 @@ mod tests {
         round_trip(&Query::ValidateAttachments {
             files: vec![source.clone()],
         });
+        round_trip(&Query::LocalAttachmentPreview {
+            source: source.clone(),
+            remaining: crate::LocalAttachmentPreview::BATCH_BYTES,
+        });
+        for data in [None, Some(Bytes(vec![0, 128, 255]))] {
+            round_trip(&Response::LocalAttachmentPreview(
+                crate::LocalAttachmentPreview {
+                    data,
+                    inspected: 512,
+                },
+            ));
+        }
         round_trip(&Query::SetAttachmentRetained {
             source: source.clone(),
             retained: true,
@@ -4501,6 +5267,9 @@ mod tests {
                 uid: "uid-8".to_owned(),
                 name: "张小明".to_owned(),
                 organization: "Example".to_owned(),
+                department: "Engineering".to_owned(),
+                title: "Designer".to_owned(),
+                book: Some("local".to_owned()),
                 emails: Vec::new(),
                 collected: false,
                 uses: 3,
@@ -4509,7 +5278,37 @@ mod tests {
             }],
             total: 4,
             initials: vec!['Z'],
+            duplicate_addresses: vec![vec!["ada@example.org".to_owned()]],
         };
+        round_trip(&Query::ContactTeams);
+        round_trip(&Response::ContactTeams(vec![crate::ContactTeam {
+            book: "local".to_owned(),
+            source: None,
+            organization: "Example".to_owned(),
+            department: "Engineering".to_owned(),
+            count: 1,
+            example: "张小明".to_owned(),
+        }]));
+        for scope in [
+            ContactScope::Team {
+                book: "local".to_owned(),
+                organization: Some("Example".to_owned()),
+                department: None,
+                title: "Designer".to_owned(),
+            },
+            ContactScope::Duplicates,
+            ContactScope::SharedAddress {
+                contact: ContactId::new(8),
+                address: "ada@example.org".to_owned(),
+            },
+        ] {
+            round_trip(&Query::ContactPage {
+                request: ContactPageRequest {
+                    scope,
+                    ..ContactPageRequest::default()
+                },
+            });
+        }
         round_trip(&Query::ContactPage {
             request: ContactPageRequest {
                 search: "zhang".to_owned(),
@@ -4518,6 +5317,48 @@ mod tests {
                 offset: 1,
                 limit: 1,
             },
+        });
+        round_trip(&Query::ContactRemovalReview {
+            people: page.items.clone(),
+        });
+        let expected = vec![Bytes(vec![1; 32])];
+        round_trip(&Response::ContactRemovalReview(expected.clone()));
+        round_trip(&Command::RemoveContactsChecked {
+            people: page.items.clone(),
+            expected,
+        });
+        round_trip(&Command::CreateContactGroupChecked {
+            name: "Research".to_owned(),
+            people: page.items.clone(),
+        });
+        let id = ContactId::new(9);
+        let scope = ContactScope::Team {
+            book: "local".to_owned(),
+            organization: Some("Example".to_owned()),
+            department: Some("Engineering".to_owned()),
+            title: String::new(),
+        };
+        let query = Query::ContactGroupReview {
+            id,
+            scope: scope.clone(),
+        };
+        round_trip(&query);
+        assert!(!format!("{query:?}").contains("Engineering"));
+        let expected = Bytes(vec![7; 32]);
+        let review = Response::ContactGroupReview(crate::ContactGroupReview {
+            name: "Engineering".to_owned(),
+            additions: page.items.clone(),
+            version: expected.clone(),
+            ..Default::default()
+        });
+        round_trip(&review);
+        assert!(!format!("{review:?}").contains("Engineering"));
+        round_trip(&Command::ApplyContactGroupReview {
+            id,
+            scope,
+            expected,
+            add: vec![ContactId::new(8)],
+            remove: vec![ContactId::new(10)],
         });
         round_trip(&Response::ContactPage(page));
         round_trip(&Query::ContactsByEmail {
@@ -4581,6 +5422,40 @@ mod tests {
         round_trip(&Query::ExportVcard {
             ids: vec![ContactId::new(7), ContactId::new(9)],
         });
+        let data = Bytes(b"BEGIN:VCARD\r\nFN:Ada\r\nEND:VCARD\r\n".to_vec());
+        round_trip(&Query::VcardImportReview { data: data.clone() });
+        let rows = vec![crate::ContactRosterRow {
+            address: "private@example.org".into(),
+            department: "Operations".into(),
+            ..Default::default()
+        }];
+        let review = Query::ContactRosterReview { rows: rows.clone() };
+        round_trip(&review);
+        assert!(!format!("{review:?}").contains("private@example.org"));
+        round_trip(&Response::ContactRosterReview(crate::ContactRosterReview {
+            outcomes: vec![crate::ContactRosterAction::Add],
+            version: Bytes(vec![1]),
+        }));
+        let commit = Command::ImportContactRoster {
+            rows,
+            expected: Bytes(vec![1]),
+            fill_empty: false,
+        };
+        round_trip(&commit);
+        assert!(!format!("{commit:?}").contains("private@example.org"));
+        round_trip(&Response::VcardImportReview(crate::ContactImportReview {
+            changes: crate::ContactImport {
+                added: 1,
+                updated: 2,
+            },
+            examples: vec!["Ada".to_owned()],
+            version: Bytes(vec![1, 2]),
+        }));
+        round_trip(&Command::ImportVcardChecked {
+            data,
+            expected: Bytes(vec![1, 2]),
+            replace_existing: false,
+        });
         round_trip(&Query::CardDav {
             account: AccountId::new(2),
         });
@@ -4639,6 +5514,10 @@ mod tests {
         round_trip(&Event::ContactsImported(crate::ContactImport {
             added: 2,
             updated: 1,
+        }));
+        round_trip(&Event::ContactRosterImported(crate::ContactImport {
+            added: 3,
+            updated: 2,
         }));
         round_trip(&Event::CardDavChanged {
             account: AccountId::new(2),
@@ -4729,6 +5608,7 @@ mod tests {
             name: "Friends".to_owned(),
             members: vec![ContactId::new(7), ContactId::new(9)],
             source: None,
+            book: Some("local".to_owned()),
         };
         round_trip(&Query::ContactGroups);
         round_trip(&Response::ContactGroups(vec![group]));
@@ -4814,6 +5694,9 @@ mod tests {
                 reminders: None,
                 cancelled: false,
                 attendees: Vec::new(),
+                replace_attendees: false,
+                inherit_answers: true,
+                invited_addresses: vec!["ada@example.org".to_owned()],
                 message: Some(MessageId::new(5)),
             }],
             status: EventStatus::Confirmed,
@@ -4824,6 +5707,18 @@ mod tests {
             created: 1,
             updated: 2,
         };
+        let mut old = serde_json::to_value(event.overrides.first().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("invited_addresses");
+        old.as_object_mut().unwrap().remove("inherit_answers");
+        let restored: EventOverride = serde_json::from_value(old).unwrap();
+        assert!(restored.invited_addresses.is_empty());
+        assert!(!restored.replace_attendees);
+        assert!(!restored.inherit_answers);
+        assert_eq!(restored.message, Some(MessageId::new(5)));
+        round_trip(&EventOverride {
+            replace_attendees: true,
+            ..restored
+        });
         round_trip(&Query::Calendars);
         round_trip(&Query::CalendarEvents {
             from: 0,
@@ -4831,8 +5726,19 @@ mod tests {
             zone: Some("Europe/Berlin".to_owned()),
         });
         round_trip(&Query::CalendarEvent { id: event.id });
+        round_trip(&Query::CalendarOrganizer {
+            account: AccountId::new(2),
+            event: event.id,
+            instance: time.seconds,
+        });
+        round_trip(&Response::CalendarOrganizer(None));
+        round_trip(&Response::CalendarOrganizer(Some(IdentityId::new(5))));
+        round_trip(&Query::CalendarReminder {
+            token: "notice".to_owned(),
+        });
+        round_trip(&Response::CalendarReminder(None));
         round_trip(&Response::Calendars(vec![calendar.clone()]));
-        round_trip(&Response::CalendarEvents(vec![CalendarOccurrence {
+        let occurrence = CalendarOccurrence {
             event: event.id,
             calendar: calendar.id,
             uid: event.uid.clone(),
@@ -4849,7 +5755,31 @@ mod tests {
             attendees: Vec::new(),
             message: event.message,
             reminders: Vec::new(),
-        }]));
+        };
+        round_trip(&Response::CalendarEvents(vec![occurrence.clone()]));
+        for include_location in [false, true] {
+            round_trip(&Query::CalendarShare {
+                occurrence: Box::new(occurrence.clone()),
+                zone: Some("Europe/Berlin".to_owned()),
+                include_location,
+            });
+        }
+        round_trip(&Response::CalendarShare(crate::Bytes(
+            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
+        )));
+        for scope in [
+            crate::CalendarReplyScope::Occurrence,
+            crate::CalendarReplyScope::Series {
+                message: MessageId::new(4),
+            },
+        ] {
+            round_trip(&Command::RespondToCalendarInvitation {
+                occurrence: Box::new(occurrence.clone()),
+                zone: Some("Europe/Berlin".to_owned()),
+                scope,
+                response: InvitationResponse::Tentative,
+            });
+        }
         round_trip(&Response::CalendarEvent(Some(Box::new(event.clone()))));
         let draft = CalendarEventDraft {
             id: Some(event.id),
@@ -4888,21 +5818,44 @@ mod tests {
                 id: event.id,
                 recurrence_id: Some(time.clone()),
             },
+            Command::UndoCalendarDeletion {
+                calendar: calendar.id,
+                id: event.id,
+                uid: event.uid.clone(),
+            },
+            Command::SnoozeCalendarReminder {
+                token: "notice".to_owned(),
+                minutes: 5,
+            },
         ] {
             round_trip(&command);
         }
         round_trip(&Event::CalendarsChanged);
         round_trip(&Event::CalendarEventsChanged);
         round_trip(&Event::CalendarReminder {
+            token: Some("notice".to_owned()),
             event: event.id,
             calendar: calendar.id,
             occurrence: time.seconds,
             start: time.seconds,
+            end: time.seconds + 3600,
             all_day: false,
             minutes_before: 10,
             summary: "Standup".to_owned(),
             location: Some("Room 1".to_owned()),
         });
+        let old: Event = serde_json::from_str(
+            r#"{"type":"calendar_reminder","data":{"event":1,"calendar":3,"occurrence":100,"minutes_before":10,"summary":"Standup","location":null}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            Event::CalendarReminder {
+                token: None,
+                end: 0,
+                ..
+            }
+        ));
         // A calendar command without optional fields reads them as absent.
         let command: Command =
             serde_json::from_str(r#"{"type":"save_calendar_event","data":{"draft":{"calendar":3,"summary":"Lunch","start":{"seconds":1,"zone":"utc","all_day":false}}}}"#)
@@ -4935,7 +5888,13 @@ mod tests {
             },
         });
         round_trip(&Query::RemoteContentRules);
-        round_trip(&Response::QuotedDraft(draft()));
+        round_trip(&Response::QuotedDraft {
+            draft: draft(),
+            unsigned: Some(crate::QuotedBody {
+                text: "\n\n> quoted".to_owned(),
+                html: "<p><br></p><blockquote type=\"cite\">quoted</blockquote>".to_owned(),
+            }),
+        });
         for source in [
             crate::DraftSource::Message(MessageId::new(9)),
             crate::DraftSource::Outbox(crate::OutboxId::new(4)),
@@ -5109,6 +6068,8 @@ mod tests {
         round_trip(&Event::KeyPublicationsChanged(vec![published]));
         round_trip(&Command::SendMessage {
             draft: Draft {
+                expected_sender: Some("ada@example.org".into()),
+                expected_mailbox: Some("reviewed-mailbox".into()),
                 attachments: vec![NewAttachment {
                     name: "original.eml".to_owned(),
                     mime_type: "message/rfc822".to_owned(),
@@ -5201,22 +6162,95 @@ mod tests {
             draft: template.draft.clone(),
         });
         round_trip(&Command::RemoveTemplate { id: template.id });
+        let merge = crate::MergeRequest {
+            template: template.id,
+            checked_attachments: template.draft.attachments.clone(),
+            account: AccountId::new(1),
+            identity: Some(IdentityId::new(2)),
+            expected_sender: Some("ada@example.org".into()),
+            expected_mailbox: None,
+            compose: ComposeId(100),
+            rows: vec![MergeRow { to: ada, values }],
+        };
+        let legacy = Command::SendMerge {
+            request: merge.clone(),
+            receipt: None,
+        };
+        round_trip(&legacy);
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
+                .contains("\"receipt\"")
+        );
+        let token = Bytes(vec![5; MergeRequest::RECEIPT_BYTES]);
         round_trip(&Command::SendMerge {
             request: crate::MergeRequest {
-                template: template.id,
-                checked_attachments: template.draft.attachments.clone(),
-                account: AccountId::new(1),
-                identity: Some(IdentityId::new(2)),
-                compose: ComposeId(100),
-                rows: vec![MergeRow { to: ada, values }],
+                expected_mailbox: Some("reviewed-mailbox".into()),
+                ..merge.clone()
             },
+            receipt: Some(token.clone()),
         });
+        round_trip(&Event::MergeQueued {
+            receipt: token.clone(),
+            account: merge.account,
+            identity: merge.identity,
+            first: merge.compose,
+            rows: 1,
+            queued: vec![OutboxId::new(71)],
+        });
+        let scope = crate::ContactScope::Group(ContactId::new(8));
+        let lookup = Query::ContactMergeReview {
+            source: crate::ContactMergeSource {
+                account: merge.account,
+                identity: IdentityId::new(2),
+                sender: "ada@example.org".into(),
+                scope: scope.clone(),
+            },
+        };
+        round_trip(&lookup);
+        assert!(!format!("{lookup:?}").contains("ada@"));
+        let expected = Bytes(vec![7; 32]);
+        let result = Response::ContactMergeReview(crate::ContactMergeReview {
+            group_name: Some("Private".into()),
+            people: Vec::new(),
+            excluded: 2,
+            unresolved: 1,
+            version: expected.clone(),
+        });
+        round_trip(&result);
+        assert!(!format!("{result:?}").contains("Private"));
+        let command = Command::SendContactMerge {
+            request: merge,
+            receipt: Some(token),
+            selection: Box::new(crate::ContactMergeSelection {
+                scope,
+                expected,
+                ids: vec![ContactId::new(1)],
+                columns: BTreeMap::from([("name".into(), crate::ContactMergeField::Name)]),
+                subject: template.draft.subject.clone(),
+                text: template.draft.text.clone(),
+                html: template.draft.html.clone(),
+            }),
+        };
+        round_trip(&command);
+        assert!(!format!("{command:?}").contains("ada@"));
         round_trip(&Event::TemplatesChanged(vec![template]));
         // A request without values or identity, as an older client writes it.
         let bare: TemplateRequest =
             serde_json::from_str(r#"{"template":3,"account":1,"compose":7}"#).unwrap();
         assert_eq!(bare.identity, None);
         assert!(bare.values.is_empty());
+        let older: crate::MergeRequest =
+            serde_json::from_str(r#"{"template":3,"account":1,"compose":7,"rows":[]}"#).unwrap();
+        assert_eq!(older.expected_sender, None);
+        let older = serde_json::to_value(draft()).unwrap();
+        assert!(older.get("expected_sender").is_none());
+        assert_eq!(
+            serde_json::from_value::<Draft>(older)
+                .unwrap()
+                .expected_sender,
+            None
+        );
 
         let reminder = ReplyReminder {
             message: MessageId::new(9),
@@ -5283,6 +6317,27 @@ mod tests {
         round_trip(&Command::StopExport {
             path: "/tmp/inbox".to_owned(),
         });
+        round_trip(&Query::ExportAccount {
+            account,
+            format: ArchiveFormat::Mbox,
+            path: "/tmp/ada".to_owned(),
+        });
+        for scope in [
+            crate::ArchiveScope::Account(account),
+            crate::ArchiveScope::Mailbox {
+                mailbox,
+                filter: crate::ArchiveFilter::Unread,
+            },
+            crate::ArchiveScope::Messages(vec![MessageId::new(8), MessageId::new(2)]),
+        ] {
+            round_trip(&Query::ExportArchive {
+                scope,
+                format: ArchiveFormat::Mbox,
+                source: crate::ArchiveSource::LocalOnly,
+                path: "/tmp/ada.mbox".to_owned(),
+            });
+        }
+        round_trip(&Response::ExportArchive(ExportReport::default()));
         round_trip(&Event::ExportProgress(ExportProgress {
             path: "/tmp/inbox".to_owned(),
             done: 2,
@@ -5311,7 +6366,31 @@ mod tests {
             account,
             path: "/tmp/ada".to_owned(),
         });
+        round_trip(&Command::ImportMailTracked {
+            request: Bytes(vec![7; crate::ImportReport::REQUEST_BYTES]),
+            source: crate::MailImportSource::MaildirTree {
+                account,
+                path: "/tmp/ada".to_owned(),
+            },
+            checks: Vec::new(),
+        });
+        round_trip(&Command::RetryMailImport {
+            source: crate::MailImportSource::Maildir {
+                mailbox,
+                path: "/tmp/inbox".to_owned(),
+            },
+            checks: vec![crate::ImportCheck {
+                position: 2,
+                mailbox,
+                message: MessageId::new(10),
+            }],
+        });
         round_trip(&Command::RestoreBackup {
+            data: Bytes(b"{}".to_vec()),
+            secret_key_passphrase: None,
+        });
+        round_trip(&Command::RestoreBackupTracked {
+            request: Bytes(vec![9; RestoreReport::REQUEST_BYTES]),
             data: Bytes(b"{}".to_vec()),
             secret_key_passphrase: None,
         });
@@ -5377,11 +6456,15 @@ mod tests {
             unfinished: true,
         }));
         round_trip(&Event::MailImported(crate::ImportReport {
+            request: None,
+            local_inbox: None,
             account,
             mailbox: Some(mailbox),
             stored: 2,
             skipped: 1,
+            left_out: 1,
             unconfirmed: 1,
+            checks: Vec::new(),
             failure: None,
         }));
         round_trip(&Event::NewMailSettingsChanged(NewMailSettings {

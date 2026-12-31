@@ -1,8 +1,9 @@
 //! Exporting an account, a folder or single messages to files.
 //!
 //! The engine writes through the host's [`Files`](crate::Files), one message
-//! at a time: a message is read (fetched from its server first when its text
-//! is not stored, as [`Query::MessageSource`](fluxmail_proto::Query) does),
+//! at a time: a message is read (unless only local originals are wanted, one
+//! whose text is not stored is fetched from its server first, as
+//! [`Query::MessageSource`](fluxmail_proto::Query) does),
 //! framed, and written, so that a folder larger than memory exports. An mbox
 //! file is written in pieces of about [`EXPORT_CHUNK`] bytes, a Maildir
 //! message in one piece into `tmp` and then moved to `cur` or `new`, as
@@ -18,13 +19,13 @@
 mod tests;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, ArchiveFormat, Correspondent, Event, ExportFilter, ExportProgress, ExportReport,
-    ExportRequest, ExportSource, MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary,
-    SearchCriteria, SearchScope,
+    AccountId, ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, Correspondent, Event,
+    ExportFilter, ExportProgress, ExportReport, ExportRequest, ExportSource, MAX_ARCHIVE_SELECTION,
+    MailboxId, MailboxRole, MessageFlags, MessageId, MessageSummary, SearchCriteria, SearchScope,
 };
 
 use super::maildir::{self, CUR, FOLDER_MARKER, NEW, TMP};
@@ -32,14 +33,11 @@ use super::{add, mbox};
 use crate::driver::{self, Head, RemoteHead, Reply, Request};
 use crate::engine::Engine;
 use crate::engine::read::Stored;
-use crate::shared::{STOP_CHECK, Shared};
+use crate::shared::STOP_CHECK;
 use crate::{Abandon, Error, RemoteErrorKind, Storage, StoredMailbox, Uid, ops, parse, retry};
 
 /// How many stored messages are looked up at a time.
 const PAGE: usize = 100;
-
-/// How many messages one page holds while the ids of a folder are listed.
-const LISTING_PAGE: u32 = 1000;
 
 /// How many messages a server describes in one request.
 const HEADS: usize = 50;
@@ -74,24 +72,113 @@ impl Engine {
         request: &ExportRequest,
         abandon: &Abandon,
     ) -> Result<ExportReport, Error> {
-        let _running = Running::start(&self.shared, &request.path, abandon)?;
+        let running = Running::start(self, &request.path, abandon)?;
         let mut filter = request.filter.clone();
         filter.from = filter
             .from
             .map(|from| from.trim().to_lowercase())
             .filter(|from| !from.is_empty());
-        Export {
-            engine: self,
-            request,
+        let mut export = Export {
+            running,
+            format: request.format,
+            path: &request.path,
+            server: request.server,
+            originals: ArchiveSource::FetchMissing,
             filter,
-            abandon,
             report: ExportReport::default(),
-            done: 0,
-            total: 0,
-            announced: None,
-            reached: Cell::new(false),
+        };
+        match &request.source {
+            ExportSource::Account(account) => export.account(*account)?,
+            ExportSource::Mailbox(mailbox) => export.mailbox(*mailbox)?,
+            ExportSource::Messages(messages) => {
+                if messages.is_empty() {
+                    return Err(Error::InvalidTransfer("no message to export".to_owned()));
+                }
+                export.picked(messages)?;
+            }
         }
-        .run()
+        Ok(export.report)
+    }
+
+    /// Writes the messages of one folder to `path`: an mbox file, or a
+    /// Maildir directory.
+    pub(in crate::engine) fn export_mailbox(
+        &self,
+        mailbox: MailboxId,
+        format: ArchiveFormat,
+        path: &str,
+        abandon: &Abandon,
+    ) -> Result<ExportReport, Error> {
+        self.export_archive(
+            ArchiveScope::Mailbox {
+                mailbox,
+                filter: ArchiveFilter::All,
+            },
+            format,
+            ArchiveSource::FetchMissing,
+            path,
+            abandon,
+        )
+    }
+
+    /// Writes every selectable folder of the account below `path`: with
+    /// `Mbox` one file per folder, with `Maildir` a Maildir++ tree.
+    pub(in crate::engine) fn export_account(
+        &self,
+        account: AccountId,
+        format: ArchiveFormat,
+        path: &str,
+        abandon: &Abandon,
+    ) -> Result<ExportReport, Error> {
+        self.export_archive(
+            ArchiveScope::Account(account),
+            format,
+            ArchiveSource::FetchMissing,
+            path,
+            abandon,
+        )
+    }
+
+    /// Writes what `scope` names of the mail stored here, its missing
+    /// originals fetched or left out as `source` says.
+    pub(in crate::engine) fn export_archive(
+        &self,
+        scope: ArchiveScope,
+        format: ArchiveFormat,
+        source: ArchiveSource,
+        path: &str,
+        abandon: &Abandon,
+    ) -> Result<ExportReport, Error> {
+        let mut export = Export {
+            running: Running::start(self, path, abandon)?,
+            format,
+            path,
+            server: false,
+            originals: source,
+            filter: ExportFilter::default(),
+            report: ExportReport::default(),
+        };
+        match scope {
+            ArchiveScope::Account(account) => export.account(account)?,
+            ArchiveScope::Mailbox { mailbox, filter } => {
+                export.filter.unread = (filter == ArchiveFilter::Unread).then_some(true);
+                export.filter.flagged = (filter == ArchiveFilter::Starred).then_some(true);
+                export.mailbox(mailbox)?;
+            }
+            ArchiveScope::Messages(ids) => {
+                if format != ArchiveFormat::Mbox
+                    || !(1..=MAX_ARCHIVE_SELECTION).contains(&ids.len())
+                {
+                    return Err(Error::InvalidTransfer(
+                        "expected a nonempty, bounded mbox selection".to_owned(),
+                    ));
+                }
+                export.picked(&ids)?;
+                // The one file counts as a folder here.
+                export.report.folders = 1;
+            }
+        }
+        Ok(export.report)
     }
 
     /// Ends the running export to `path`, if there is one.
@@ -102,14 +189,32 @@ impl Engine {
 
 /// An export that can be stopped by its path, for as long as this lives.
 struct Running<'a> {
-    shared: &'a Shared,
+    engine: &'a Engine,
     path: &'a str,
+    abandon: &'a Abandon,
+    done: u32,
+    total: u32,
+    /// The second of the last progress announced.
+    announced: Option<i64>,
+    /// Whether a server answered a request of this export.
+    reached: Cell<bool>,
 }
 
 impl<'a> Running<'a> {
-    fn start(shared: &'a Shared, path: &'a str, abandon: &Abandon) -> Result<Self, Error> {
-        if shared.begin_export(path, abandon) {
-            Ok(Self { shared, path })
+    fn start(engine: &'a Engine, path: &'a str, abandon: &'a Abandon) -> Result<Self, Error> {
+        if abandon.is_abandoned() {
+            return Err(Error::ExportStopped);
+        }
+        if engine.shared.begin_export(path, abandon) {
+            Ok(Self {
+                engine,
+                path,
+                abandon,
+                done: 0,
+                total: 0,
+                announced: None,
+                reached: Cell::new(false),
+            })
         } else {
             Err(Error::InvalidTransfer(
                 "another export writes to this path".to_owned(),
@@ -120,7 +225,7 @@ impl<'a> Running<'a> {
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.shared.end_export(self.path);
+        self.engine.shared.end_export(self.path);
     }
 }
 
@@ -159,97 +264,111 @@ struct Entry {
 type Visit<'a> = dyn FnMut(&Entry, &[u8]) -> Result<(), Error> + 'a;
 
 struct Export<'a> {
-    engine: &'a Engine,
-    request: &'a ExportRequest,
-    /// The request's, with `from` in lowercase and absent when empty.
+    running: Running<'a>,
+    format: ArchiveFormat,
+    path: &'a str,
+    /// Whether mail that is only on the server goes into the export.
+    server: bool,
+    /// Whether a stored message without its original is fetched or left out.
+    originals: ArchiveSource,
+    /// With `from` in lowercase and absent when empty.
     filter: ExportFilter,
-    abandon: &'a Abandon,
     report: ExportReport,
-    done: u32,
-    total: u32,
-    /// The second of the last progress announced.
-    announced: Option<i64>,
-    /// Whether a server answered a request of this export.
-    reached: Cell<bool>,
 }
 
 impl Export<'_> {
-    fn run(mut self) -> Result<ExportReport, Error> {
-        let request = self.request;
-        match &request.source {
-            ExportSource::Account(account) => self.account(*account)?,
-            ExportSource::Mailbox(mailbox) => {
-                let stored = self
-                    .engine
-                    .shared
-                    .lock()?
-                    .mailbox(*mailbox)?
-                    .ok_or(Error::MailboxNotFound(*mailbox))?;
-                if !stored.mailbox.selectable {
-                    return Err(Error::MailboxUnusable(*mailbox));
-                }
-                let selection = self.select(&stored)?;
-                self.count(selection.len())?;
-                self.write(&selection, &request.path, true)?;
-                self.report.folders = 1;
-            }
-            ExportSource::Messages(messages) => {
-                if messages.is_empty() {
-                    return Err(Error::InvalidTransfer("no message to export".to_owned()));
-                }
-                let mut seen = HashSet::new();
-                let selection = Selection {
-                    held: messages
-                        .iter()
-                        .copied()
-                        .filter(|id| seen.insert(*id))
-                        .collect(),
-                    unfiltered: true,
-                    server: None,
-                };
-                self.count(selection.len())?;
-                self.write(&selection, &request.path, true)?;
-            }
+    /// One folder, as an mbox file or a Maildir.
+    fn mailbox(&mut self, mailbox: MailboxId) -> Result<(), Error> {
+        let engine = self.running.engine;
+        let stored = engine
+            .shared
+            .lock()?
+            .mailbox(mailbox)?
+            .ok_or(Error::MailboxNotFound(mailbox))?;
+        if !stored.mailbox.selectable {
+            return Err(Error::MailboxUnusable(mailbox));
         }
-        Ok(self.report)
+        let listed = self.on_server(&stored)?;
+        let selection = {
+            let storage = engine.shared.lock()?;
+            // Read again: a first sync may have numbered it meanwhile.
+            let stored = storage
+                .mailbox(mailbox)?
+                .ok_or(Error::MailboxNotFound(mailbox))?;
+            self.select(&*storage, &stored, listed)?
+        };
+        self.running.count(selection.len())?;
+        self.write(&selection, self.path, true)?;
+        self.report.folders = 1;
+        Ok(())
+    }
+
+    /// The picked messages, each once, in the order they were picked.
+    fn picked(&mut self, messages: &[MessageId]) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        let selection = Selection {
+            held: messages
+                .iter()
+                .copied()
+                .filter(|id| seen.insert(*id))
+                .collect(),
+            unfiltered: true,
+            server: None,
+        };
+        self.running.count(selection.len())?;
+        self.write(&selection, self.path, true)
     }
 
     /// Every selectable folder: with `Mbox` one file per folder, with
     /// `Maildir` a Maildir++ tree. A folder the filter leaves empty is not
     /// written.
     fn account(&mut self, account: AccountId) -> Result<(), Error> {
-        let path = self.request.path.as_str();
-        let folders: Vec<StoredMailbox> = {
-            let storage = self.engine.shared.lock()?;
-            storage
-                .account(account)?
-                .ok_or(Error::AccountNotFound(account))?;
-            storage
-                .mailboxes(Some(account))?
-                .into_iter()
-                .filter(|stored| stored.mailbox.selectable)
-                .collect()
+        let path = self.path;
+        let engine = self.running.engine;
+        // The server is listed first: no lock is held meanwhile.
+        let mut listed = HashMap::new();
+        if self.server {
+            let folders = selectable_folders(&*engine.shared.lock()?, account)?;
+            for stored in &folders {
+                listed.insert(stored.mailbox.id, self.on_server(stored)?);
+            }
+        }
+        // Take the membership of every folder together. Listing the next
+        // folder after writing the first could count a move twice or omit
+        // it entirely without reporting a skipped message. The lock is
+        // released before any file is written.
+        let (folders, selections) = {
+            let storage = engine.shared.lock()?;
+            let folders = selectable_folders(&*storage, account)?;
+            let selections = folders
+                .iter()
+                .map(|stored| {
+                    let listed = listed.remove(&stored.mailbox.id).unwrap_or_default();
+                    self.select(&*storage, stored, listed)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            (folders, selections)
         };
         let filtered = self.filter != ExportFilter::default();
         // Named among all the folders, so that a folder is called the same
         // whatever the filter leaves out.
-        let names = folder_names(self.request.format, &folders);
-        let mut chosen = Vec::with_capacity(folders.len());
-        let mut total = 0_usize;
-        for (stored, name) in folders.iter().zip(names) {
-            let selection = self.select(stored)?;
-            total = total.saturating_add(selection.len());
-            if !(filtered && selection.len() == 0) {
-                chosen.push((name, selection));
-            }
-        }
-        self.count(total)?;
+        let chosen: Vec<_> = folder_names(self.format, &folders)
+            .into_iter()
+            .zip(selections)
+            .filter(|(_, selection)| !(filtered && selection.len() == 0))
+            .collect();
+        self.running.count(
+            chosen
+                .iter()
+                .fold(0, |total, (_, chosen)| total.saturating_add(chosen.len())),
+        )?;
 
-        let files = &*self.engine.shared.files;
+        let files = &*engine.shared.files;
         files.create_dir_all(path)?;
-        match self.request.format {
+        match self.format {
             ArchiveFormat::Mbox => {
                 for (name, selection) in &chosen {
+                    self.running.check()?;
                     let file = files.join(path, &format!("{name}.mbox"));
                     self.write(selection, &file, true)?;
                     add(&mut self.report.folders, 1);
@@ -261,6 +380,7 @@ impl Export<'_> {
                     files.create_dir_all(&files.join(path, part))?;
                 }
                 for (name, selection) in &chosen {
+                    self.running.check()?;
                     add(&mut self.report.folders, 1);
                     if name.is_empty() {
                         self.write(selection, path, false)?;
@@ -275,18 +395,27 @@ impl Export<'_> {
         Ok(())
     }
 
+    /// What the folder's server lists of it, when mail that is only there
+    /// goes into the export.
+    fn on_server(&mut self, stored: &StoredMailbox) -> Result<Vec<String>, Error> {
+        self.running.check()?;
+        if !self.server || stored.local || ops::is_placeholder(&stored.remote) {
+            return Ok(Vec::new());
+        }
+        self.listed(stored.mailbox.account, stored.mailbox.id)
+    }
+
     /// The messages of the folder the export takes, newest first, those its
     /// list hides (snoozed, set aside, held or blocked senders) included.
-    fn select(&mut self, stored: &StoredMailbox) -> Result<Selection, Error> {
-        self.check()?;
-        let (account, mailbox) = (stored.mailbox.account, stored.mailbox.id);
-        let on_server =
-            self.request.server && !stored.local && !ops::is_placeholder(&stored.remote);
-        let mut ids = if on_server {
-            self.listed(account, mailbox)?
-        } else {
-            Vec::new()
-        };
+    /// Of `ids`, which its server lists, those not stored here.
+    fn select(
+        &self,
+        storage: &dyn Storage,
+        stored: &StoredMailbox,
+        mut ids: Vec<String>,
+    ) -> Result<Selection, Error> {
+        self.running.check()?;
+        let mailbox = stored.mailbox.id;
         let criteria = SearchCriteria {
             since: self.filter.since,
             before: self.filter.before,
@@ -295,17 +424,12 @@ impl Export<'_> {
             from: self.filter.from.clone(),
             ..SearchCriteria::default()
         };
-        let storage = self.engine.shared.lock()?;
-        let held = message_ids(&*storage, mailbox, &criteria)?;
+        let held = storage.search_ids(SearchScope::Mailbox(mailbox), &criteria)?;
         if !ids.is_empty() {
-            // Read again: a first sync may have numbered it meanwhile.
-            let stored = storage
-                .mailbox(mailbox)?
-                .ok_or(Error::MailboxNotFound(mailbox))?;
             let known: HashSet<String> = storage
                 .refs_in(mailbox, 1..=Uid::MAX)?
                 .iter()
-                .filter_map(|message| driver::listed_id(&stored, message))
+                .filter_map(|message| driver::listed_id(stored, message))
                 .collect();
             ids.retain(|id| !known.contains(id));
         }
@@ -313,7 +437,7 @@ impl Export<'_> {
             held,
             unfiltered: false,
             server: (!ids.is_empty()).then_some(ServerMail {
-                account,
+                account: stored.mailbox.account,
                 mailbox,
                 ids,
             }),
@@ -324,7 +448,7 @@ impl Export<'_> {
     /// server that refuses to list the folder is counted, and the export goes
     /// on with what is here.
     fn listed(&mut self, account: AccountId, mailbox: MailboxId) -> Result<Vec<String>, Error> {
-        let row = self.engine.shared.lock()?.account(account)?;
+        let row = self.running.engine.shared.lock()?.account(account)?;
         let Some(settings) = row.and_then(|row| row.settings) else {
             return Ok(Vec::new());
         };
@@ -348,10 +472,11 @@ impl Export<'_> {
         );
         let mut ids = Vec::new();
         if driver::stores_what_it_lists(&settings) {
-            let stored = self.patiently(|export| {
-                export.ask(
+            let stored = self.running.patiently(|running| {
+                running.ask(
                     account,
                     Request::Search {
+                        approval: None,
                         mailboxes: vec![mailbox],
                         criteria: criteria.clone(),
                         limit: 1,
@@ -366,8 +491,9 @@ impl Export<'_> {
         let mut page = None;
         loop {
             let listed = self
-                .patiently(|export| {
-                    export.ask(
+                .running
+                .patiently(|running| {
+                    running.ask(
                         account,
                         Request::List {
                             mailbox,
@@ -402,7 +528,7 @@ impl Export<'_> {
     }
 
     fn write(&mut self, selection: &Selection, path: &str, make_dirs: bool) -> Result<(), Error> {
-        match self.request.format {
+        match self.format {
             ArchiveFormat::Mbox => self.mbox(selection, path),
             ArchiveFormat::Maildir => self.maildir(selection, path, make_dirs),
         }
@@ -410,7 +536,7 @@ impl Export<'_> {
 
     /// One mbox file at `path`. Dropped half written, the file goes.
     fn mbox(&mut self, selection: &Selection, path: &str) -> Result<(), Error> {
-        let mut writer = self.engine.shared.files.create(path)?;
+        let mut writer = self.running.engine.shared.files.create(path)?;
         let mut buffer = Vec::new();
         self.each(selection, &mut |entry, raw| {
             let sender = entry.sender.as_deref();
@@ -424,6 +550,7 @@ impl Export<'_> {
         if !buffer.is_empty() {
             writer.write_all(&buffer)?;
         }
+        self.running.check()?;
         writer.finish()?;
         Ok(())
     }
@@ -431,7 +558,7 @@ impl Export<'_> {
     /// The Maildir `path`; `make_dirs` when its `cur`, `new` and `tmp` are
     /// not made yet.
     fn maildir(&mut self, selection: &Selection, path: &str, make_dirs: bool) -> Result<(), Error> {
-        let files = &*self.engine.shared.files;
+        let files = &*self.running.engine.shared.files;
         if make_dirs {
             files.create_dir_all(path)?;
             for part in [CUR, NEW, TMP] {
@@ -451,19 +578,20 @@ impl Export<'_> {
     }
 
     /// Hands `visit` every message of the selection with its text, a page at
-    /// a time. A message deleted meanwhile is counted as skipped, and one
-    /// whose text cannot be had now (its server refuses it, or a move has yet
-    /// to place it) as unreadable.
+    /// a time. A message moved to another folder meanwhile is written where it
+    /// was listed. One deleted meanwhile is counted as skipped, and one whose
+    /// text cannot be had now (it is not here and not to be fetched, its
+    /// server refuses it, or a move has yet to place it) as unreadable.
     fn each(&mut self, selection: &Selection, visit: &mut Visit<'_>) -> Result<(), Error> {
         for ids in selection.held.chunks(PAGE) {
-            let page = self.engine.shared.lock()?.summaries(ids)?;
+            let page = self.running.engine.shared.lock()?.summaries(ids)?;
             let gone = ids.len().saturating_sub(page.len());
             add(&mut self.report.skipped, gone);
-            self.advance(gone)?;
+            self.running.advance(gone)?;
             for summary in &page {
-                self.check()?;
+                self.running.check()?;
                 self.held(summary, selection.unfiltered, visit)?;
-                self.advance(1)?;
+                self.running.advance(1)?;
             }
         }
         let Some(server) = &selection.server else {
@@ -472,13 +600,13 @@ impl Export<'_> {
         for ids in server.ids.chunks(HEADS) {
             let heads = self.heads(server, ids)?;
             for (id, head) in ids.iter().zip(heads) {
-                self.check()?;
+                self.running.check()?;
                 match head {
                     Head::Found(head) => self.remote(server, id, &head, visit)?,
                     Head::Gone => add(&mut self.report.skipped, 1),
                     Head::Unreadable => add(&mut self.report.unreadable, 1),
                 }
-                self.advance(1)?;
+                self.running.advance(1)?;
             }
         }
         Ok(())
@@ -496,10 +624,15 @@ impl Export<'_> {
         if left_out || !self.takes_files(files) {
             return Ok(());
         }
-        let raw = match self.patiently(|export| export.source(summary.id)) {
-            Ok(raw) => raw,
+        let raw = match self.original(summary.id) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                add(&mut self.report.unreadable, 1);
+                return Ok(());
+            }
             Err(error) => return self.left_out(error),
         };
+        self.running.check()?;
         let entry = Entry {
             name: format!("M{}", summary.id.get()),
             sender: sender(summary.from.as_ref()),
@@ -508,6 +641,26 @@ impl Export<'_> {
         };
         self.finish(&entry, &raw, files, visit)?;
         Ok(())
+    }
+
+    /// The original of a stored message; `None` when it is not here and the
+    /// export fetches none.
+    fn original(&self, id: MessageId) -> Result<Option<Vec<u8>>, Error> {
+        match self.originals {
+            ArchiveSource::FetchMissing => self
+                .running
+                .patiently(|running| running.source(id))
+                .map(Some),
+            ArchiveSource::LocalOnly => {
+                let storage = self.running.engine.shared.lock()?;
+                match storage.message_body(id)? {
+                    None if storage.message_location(id)?.is_none() => {
+                        Err(Error::MessageNotFound(id))
+                    }
+                    held => Ok(held),
+                }
+            }
+        }
     }
 
     fn remote(
@@ -523,8 +676,9 @@ impl Export<'_> {
             return Ok(());
         }
         let raw = self
-            .patiently(|export| {
-                export.ask(
+            .running
+            .patiently(|running| {
+                running.ask(
                     server.account,
                     Request::Raw {
                         mailbox: server.mailbox,
@@ -626,8 +780,9 @@ impl Export<'_> {
     /// together, each is asked for alone.
     fn heads(&self, server: &ServerMail, ids: &[String]) -> Result<Vec<Head>, Error> {
         let heads = self
-            .patiently(|export| {
-                export.ask(
+            .running
+            .patiently(|running| {
+                running.ask(
                     server.account,
                     Request::Heads {
                         mailbox: server.mailbox,
@@ -651,24 +806,9 @@ impl Export<'_> {
             heads => heads,
         }
     }
+}
 
-    fn source(&self, id: MessageId) -> Result<Vec<u8>, Error> {
-        let source = |id, location| Request::Source { id, location };
-        match self.engine.stored_or_request(id, source)? {
-            Stored::Reply(reply) => reply.source(),
-            Stored::Missing(account, request) => self.ask(account, request)?.source(),
-        }
-    }
-
-    fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
-        let reply = self
-            .engine
-            .shared
-            .ask_until_stopped(account, request, self.abandon)?;
-        self.reached.set(true);
-        Ok(reply)
-    }
-
+impl Running<'_> {
     /// What `attempt` gives, tried again while its server holds requests back
     /// or, after one has answered, cannot be reached. Without any answer yet
     /// the person is offline and hears so at once.
@@ -706,6 +846,23 @@ impl Export<'_> {
         Ok(())
     }
 
+    fn source(&self, id: MessageId) -> Result<Vec<u8>, Error> {
+        let source = |id, location| Request::Source { id, location };
+        match self.engine.stored_or_request(id, source)? {
+            Stored::Reply(reply) => reply.source(),
+            Stored::Missing(account, request) => self.ask(account, request)?.source(),
+        }
+    }
+
+    fn ask(&self, account: AccountId, request: Request) -> Result<Reply, Error> {
+        let reply = self
+            .engine
+            .shared
+            .ask_until_stopped(account, request, self.abandon)?;
+        self.reached.set(true);
+        Ok(reply)
+    }
+
     fn check(&self) -> Result<(), Error> {
         if self.abandon.is_abandoned() {
             Err(Error::ExportStopped)
@@ -729,6 +886,7 @@ impl Export<'_> {
     }
 
     fn announce(&mut self) -> Result<(), Error> {
+        self.check()?;
         let shared = &self.engine.shared;
         let now = Some(shared.clock.now());
         if self.announced == now && self.done < self.total {
@@ -738,7 +896,7 @@ impl Export<'_> {
         shared
             .lock()?
             .publish(Event::ExportProgress(ExportProgress {
-                path: self.request.path.clone(),
+                path: self.path.to_owned(),
                 done: self.done,
                 total: self.total,
             }));
@@ -786,27 +944,23 @@ fn folder_names(format: ArchiveFormat, folders: &[StoredMailbox]) -> Vec<String>
     names
 }
 
-fn sender(from: Option<&Correspondent>) -> Option<String> {
-    from.map(|from| from.address.as_str().to_owned())
+/// The folders of the account that hold messages.
+fn selectable_folders(
+    storage: &dyn Storage,
+    account: AccountId,
+) -> Result<Vec<StoredMailbox>, Error> {
+    storage
+        .account(account)?
+        .ok_or(Error::AccountNotFound(account))?;
+    Ok(storage
+        .mailboxes(Some(account))?
+        .into_iter()
+        .filter(|stored| stored.mailbox.selectable)
+        .collect())
 }
 
-/// The ids of the folder's messages that match, newest first. They are
-/// listed under one lock, so nothing changes between two pages.
-fn message_ids(
-    storage: &dyn Storage,
-    mailbox: MailboxId,
-    criteria: &SearchCriteria,
-) -> Result<Vec<MessageId>, Error> {
-    let mut ids = Vec::new();
-    let mut after = None;
-    loop {
-        let page = storage.search(SearchScope::Mailbox(mailbox), criteria, after, LISTING_PAGE)?;
-        let Some(last) = page.last() else {
-            return Ok(ids);
-        };
-        after = Some((last.date, last.id));
-        ids.extend(page.iter().map(|summary| summary.id));
-    }
+fn sender(from: Option<&Correspondent>) -> Option<String> {
+    from.map(|from| from.address.as_str().to_owned())
 }
 
 /// Whether `error`, which asking for one message or folder gave, says

@@ -781,21 +781,25 @@ impl JmapSession {
         from: &str,
         wanted: Option<&str>,
     ) -> Result<(String, Option<String>), RemoteError> {
-        let pick = |identities: &[IdentityDoc]| match wanted {
-            Some(id) => identities
-                .iter()
-                .find(|identity| identity.id == id)
-                .map(|identity| identity.id.clone()),
-            None => pick_identity(identities, from),
-        };
-        if let Some(context) = &self.submit
-            && let Some(id) = pick(&context.identities)
+        if wanted.is_none()
+            && let Some(context) = &self.submit
+            && let Some(id) = pick_identity(&context.identities, from)
         {
             return Ok((id, context.drafts.clone()));
         }
-        // Unknown, or a new identity since the last look: ask the server.
+        // An explicit selection may have been queued on this device before
+        // the address changed elsewhere. Check the current document, never
+        // another identity that happens to cover the old address.
         let context = self.load_submit_context()?;
-        let found = pick(&context.identities).map(|id| (id, context.drafts.clone()));
+        let found = match wanted {
+            Some(id) => context
+                .identities
+                .iter()
+                .find(|identity| identity.id == id)
+                .and_then(|identity| pick_identity(slice::from_ref(identity), from)),
+            None => pick_identity(&context.identities, from),
+        }
+        .map(|id| (id, context.drafts.clone()));
         let known: Vec<&str> = context
             .identities
             .iter()
@@ -805,7 +809,9 @@ impl JmapSession {
         self.submit = Some(context);
         found.ok_or_else(|| {
             protocol(match wanted {
-                Some(id) => format!("the account has no identity {id} (it has: {known})"),
+                Some(id) => format!(
+                    "the account has no identity {id} that sends as {from} (it has: {known})"
+                ),
                 None => format!("no identity of the account sends as {from} (it has: {known})"),
             })
         })
@@ -1011,6 +1017,22 @@ mod tests {
         );
         assert_eq!(pick_identity(&identities, "bob@other.org"), None);
         assert_eq!(pick_identity(&identities, "no-at-sign"), None);
+    }
+
+    #[test]
+    fn identity_selection_matches_an_international_domain_on_the_wire() {
+        let identities = [
+            identity("w", "*@Bücher.example"),
+            identity("a", "Ada+Team@Bücher.example"),
+        ];
+        assert_eq!(
+            pick_identity(&identities, "ada+team@xn--bcher-kva.example").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            pick_identity(&identities, "other@XN--BCHER-KVA.EXAMPLE").as_deref(),
+            Some("w")
+        );
     }
 
     #[test]

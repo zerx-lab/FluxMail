@@ -9,12 +9,13 @@
 //! card is named by the URL of its resource (`href`) and versioned by its
 //! entity tag (`etag`), both opaque to the engine.
 
-use fluxmail_proto::{Contact, ContactFields, ContactSummary};
+use fluxmail_proto::{Contact, ContactFields, ContactSource, ContactSummary};
+use sha2::{Digest, Sha256};
 
 use crate::{Login, RemoteError};
 
 /// The text storage searches a contact by: its name, nickname, addresses,
-/// phone numbers, organization, title and categories, lowercase, one per
+/// phone numbers, organization, department, title and categories, one per
 /// line. A search term finds the contact when it is somewhere in this text.
 pub fn contact_search_text(fields: &ContactFields) -> String {
     let mut text = fields.name.to_lowercase();
@@ -28,6 +29,7 @@ pub fn contact_search_text(fields: &ContactFields) -> String {
     }
     for line in [&fields.organization, &fields.nickname, &fields.title]
         .into_iter()
+        .chain(&fields.department)
         .chain(&fields.categories)
     {
         text.push('\n');
@@ -42,6 +44,24 @@ pub fn contact_search_text(fields: &ContactFields) -> String {
 pub struct ContactCandidate {
     pub summary: ContactSummary,
     pub search: String,
+}
+
+impl ContactCandidate {
+    /// A stable opaque collection identity. A pending upload without a
+    /// collection must never be mistaken for a local or same-named book.
+    pub fn book_key(source: Option<&ContactSource>, href: Option<&str>) -> Option<String> {
+        match (source, href) {
+            (None, None) => Some("local".to_owned()),
+            (Some(source), Some(href)) if !href.trim().is_empty() => {
+                let digest = Sha256::new()
+                    .chain_update(source.account.get().to_be_bytes())
+                    .chain_update(href.as_bytes())
+                    .finalize();
+                Some(format!("{digest:x}"))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Recovers contact details and group membership from a saved vCard for
@@ -95,6 +115,17 @@ pub struct StoredContact {
     /// contact. A group has a card, and no fields but its name.
     pub members: Option<Vec<String>>,
     pub state: ContactState,
+}
+
+/// A reviewed change to a local directory. Storage materializes each card
+/// inside its transaction so photos and saved vCards need not stay in RAM
+/// for the whole batch.
+#[derive(Clone)]
+pub struct ContactRosterWrite {
+    pub(crate) original: Option<ContactSummary>,
+    pub(crate) incoming: ContactFields,
+    pub(crate) uid: String,
+    pub(crate) at: i64,
 }
 
 /// An address book the engine found on an account's server.

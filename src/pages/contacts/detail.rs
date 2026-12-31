@@ -69,6 +69,7 @@ fn content(
     };
     let affiliation = [
         fields.title.as_str(),
+        fields.department.as_deref().unwrap_or_default(),
         fields.organization.as_str(),
         fields.nickname.as_str(),
     ]
@@ -180,6 +181,7 @@ fn content(
         view()
             .gap_4()
             .child(identity(name, chip_address, affiliation, avatar_picture))
+            .child(super::duplicates::links(book, id))
             .child(actions),
     );
     if !addresses.is_empty() {

@@ -164,7 +164,7 @@ impl Engine {
         // connection (RFC 9661); it has no ManageSieve endpoint to keep a
         // session to.
         if let ServerSettings::Jmap(jmap) = &settings {
-            let mut session = driver::jmap::open(&self.shared, account, jmap, None)?.sieve()?;
+            let mut session = driver::jmap::open_for_rules(&self.shared, account, jmap)?.sieve()?;
             let result = operation(&mut *session);
             session.logout();
             return Ok(result?);

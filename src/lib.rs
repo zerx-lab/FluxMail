@@ -20,6 +20,7 @@ pub mod bridge;
 #[cfg(not(target_arch = "wasm32"))]
 mod cloud;
 mod commands;
+mod csv;
 pub mod extensions;
 mod i18n;
 mod mail_colors;
@@ -277,6 +278,12 @@ fn app_shell(
     pages::ensure_compose_cache(nav);
     pages::provide_book();
     pages::provide_label_dialogs();
+    pages::provide_record_dialogs();
+    pages::provide_workflows();
+    pages::provide_offline();
+    if !is_desktop() {
+        pages::provide_planner();
+    }
     pages::provide_export_dialog();
     let extensions = Extensions::new();
     provide_context(extensions);
@@ -332,8 +339,17 @@ fn app_shell(
             .child((!is_desktop()).then(pages::over_pages))
             .child(pages::standalone_mail_pages())
             .child((!is_desktop()).then(pages::mobile_compose_dialog))
+            .children(
+                (!is_desktop())
+                    .then(pages::calendar_dialogs)
+                    .into_iter()
+                    .flatten(),
+            )
             .child(pages::contact_editor_overlay())
             .child(pages::label_dialogs())
+            .child(pages::record_dialog())
+            .child(pages::workflow_dialog())
+            .child(pages::offline_dialog())
             .child(pages::export_dialog())
             .child(pages::block_sender_dialog())
             // Over any dialog: a refused certificate is judged where the

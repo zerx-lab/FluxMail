@@ -5,8 +5,8 @@ use fluxmail_proto::{
 
 use super::{Http, setup, start, start_with_verifier, until};
 use crate::engine::Engine;
-use crate::parse;
 use crate::testing::{person, unseen};
+use crate::{Clock, parse};
 
 const ONE_CLICK: &[u8] = b"Subject: one-click\r\nList-Unsubscribe: <https://lists.example.org/u/abc>, <mailto:list@example.org?subject=remove>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody";
 const ONE_CLICK_PAGE_ONLY: &[u8] = b"Subject: one-click page\r\nList-Unsubscribe: <https://lists.example.org/u/def>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nBody";
@@ -108,7 +108,7 @@ fn a_verified_post_requires_the_confirmed_method() {
     let (fixture, _, smtp) = setup();
     fixture.server.deliver_raw("INBOX", ONE_CLICK, unseen());
     let http = Http::default();
-    let (engine, _events) = start(&fixture, &smtp, http.clone());
+    let (engine, events) = start(&fixture, &smtp, http.clone());
     let id = by_subject(&engine, "one-click");
     let mail = UnsubscribeMethod::Mailto {
         address: "list@example.org".into(),
@@ -124,6 +124,11 @@ fn a_verified_post_requires_the_confirmed_method() {
         FailureKind::Unsubscribe(fluxmail_proto::UnsubscribeError::Changed)
     );
     assert!(http.0.lock().unwrap().is_empty());
+    let requested = Event::UnsubscribeRequested {
+        message: id,
+        at: fixture.clock.now(),
+    };
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == requested));
     engine
         .execute(Command::UnsubscribeConfirmed {
             id,
@@ -131,6 +136,200 @@ fn a_verified_post_requires_the_confirmed_method() {
         })
         .unwrap();
     assert_eq!(*http.0.lock().unwrap(), ["https://lists.example.org/u/abc"]);
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == requested));
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+fn issue(title: &str, day: u8) -> String {
+    format!(
+        "From: News <News@example.org>\r\nSubject: {title}\r\nDate: {day} Dec 2023 12:00:00 +0000\r\nList-Id: <Weekly.Example.org>\r\nList-Unsubscribe: <https://lists.example.org/{title}>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nRead me."
+    )
+}
+
+#[test]
+fn a_successful_post_survives_cleanup_while_waiting_for_the_response() {
+    use crate::{Storage, UnsubscribeHttp};
+    use fluxmail_proto::UnsubscribeError;
+    use std::sync::mpsc;
+
+    struct Delayed {
+        http: Http,
+        posted: mpsc::Sender<()>,
+        resume: async_channel::Receiver<()>,
+    }
+    impl UnsubscribeHttp for Delayed {
+        fn allows_url(&self, url: &str) -> bool {
+            self.http.allows_url(url)
+        }
+
+        fn post_one_click(&self, url: &str) -> Result<(), UnsubscribeError> {
+            self.http.post_one_click(url)?;
+            if url.ends_with("/current") {
+                self.posted.send(()).unwrap();
+                self.resume.recv_blocking().unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    let (fixture, _, smtp) = setup();
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("previous", 1).as_bytes(), unseen());
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("current", 2).as_bytes(), unseen());
+    let http = Http::default();
+    let (posted, reached) = mpsc::channel();
+    let (release, resume) = async_channel::bounded(1);
+    let delayed = Delayed {
+        http: http.clone(),
+        posted,
+        resume,
+    };
+    let (engine, events) = start_with_verifier(&fixture, &smtp, delayed, true);
+    let previous = by_subject(&engine, "previous");
+    let current = by_subject(&engine, "current");
+    let (key, _) = fixture
+        .storage
+        .subscription_target(current)
+        .unwrap()
+        .unwrap();
+    let batch = |message| {
+        engine.execute(Command::UnsubscribeListOnce {
+            message,
+            expected: key.clone(),
+        })
+    };
+    std::thread::scope(|scope| {
+        let post = scope.spawn(|| batch(current));
+        let arrived = reached.recv_timeout(std::time::Duration::from_secs(5));
+        if arrived.is_ok() {
+            engine
+                .shared
+                .lock()
+                .unwrap()
+                .delete_messages(&[current])
+                .unwrap();
+        }
+        release.send_blocking(()).unwrap();
+        arrived.unwrap();
+        post.join().unwrap().unwrap();
+    });
+    assert!(fixture.storage.subscription_requested(&key).unwrap());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(
+            |e| matches!(e, Event::UnsubscribeRequested { message, .. } if message == current)
+        )
+    );
+    assert!(matches!(
+        batch(previous),
+        Err(crate::Error::Unsubscribe(UnsubscribeError::Changed))
+    ));
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        ["https://lists.example.org/current"]
+    );
+    engine
+        .execute(Command::UnsubscribeConfirmed {
+            id: previous,
+            method: UnsubscribeMethod::OneClick,
+        })
+        .unwrap();
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        [
+            "https://lists.example.org/current",
+            "https://lists.example.org/previous"
+        ]
+    );
+}
+
+#[test]
+fn account_removal_revokes_an_in_flight_unsubscribe_even_if_its_id_is_reused() {
+    let (fixture, id, smtp) = setup();
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("current", 2).as_bytes(), unseen());
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let claim = engine
+        .claim_subscription(by_subject(&engine, "current"), None)
+        .unwrap();
+    assert!(claim.live());
+    engine.execute(Command::RemoveAccount { id }).unwrap();
+    assert!(!claim.live());
+}
+
+#[test]
+fn batch_unsubscribe_skips_replaced_issues_and_other_windows_without_sending_twice() {
+    use fluxmail_proto::{SubscriptionKey, UnsubscribeError};
+    let (fixture, account, smtp) = setup();
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("previous", 1).as_bytes(), unseen());
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("current", 2).as_bytes(), unseen());
+    let http = Http::default();
+    let (engine, events) = start(&fixture, &smtp, http.clone());
+    let previous = by_subject(&engine, "previous");
+    let current = by_subject(&engine, "current");
+    let group = SubscriptionKey {
+        account,
+        sender: "news@example.org".into(),
+        list: "weekly.example.org".into(),
+    };
+    let run =
+        |message, expected| engine.execute(Command::UnsubscribeListOnce { message, expected });
+    let changed = |result: Result<(), crate::Error>| {
+        assert!(
+            matches!(
+                result,
+                Err(crate::Error::Unsubscribe(UnsubscribeError::Changed))
+            ),
+            "{result:?}"
+        );
+    };
+    // No substituting the latest issue, even if it advertises the same method.
+    changed(run(previous, group.clone()));
+    changed(run(
+        current,
+        SubscriptionKey {
+            sender: "another@example.org".into(),
+            ..group.clone()
+        },
+    ));
+    // A reader or another batch already verifying any issue claims the group.
+    let active = engine.claim_subscription(previous, None).unwrap();
+    changed(run(current, group.clone()));
+    drop(active);
+    assert!(http.0.lock().unwrap().is_empty());
+    run(current, group.clone()).unwrap();
+    changed(run(current, group.clone()));
+    fixture
+        .server
+        .deliver_raw("INBOX", issue("later", 3).as_bytes(), unseen());
+    super::sync(&engine, &events, account);
+    let later = by_subject(&engine, "later");
+    changed(run(later, group));
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        ["https://lists.example.org/current"]
+    );
+    // An explicit review and retry in the reader is still possible.
+    engine
+        .execute(Command::UnsubscribeConfirmed {
+            id: later,
+            method: UnsubscribeMethod::OneClick,
+        })
+        .unwrap();
+    assert_eq!(
+        *http.0.lock().unwrap(),
+        [
+            "https://lists.example.org/current",
+            "https://lists.example.org/later"
+        ]
+    );
     assert!(smtp.0.lock().unwrap().sends.is_empty());
 }
 
@@ -154,6 +353,10 @@ fn blocked_post_needs_separate_consent_for_the_original_mail_alternative() {
     assert_eq!(
         Failure::from(failed).kind,
         FailureKind::Unsubscribe(fluxmail_proto::UnsubscribeError::Blocked)
+    );
+    assert!(
+        !std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, Event::UnsubscribeRequested { .. }))
     );
     let Response::UnsubscribeMail(method) = engine
         .query(Query::UnsubscribeMail { message: id })

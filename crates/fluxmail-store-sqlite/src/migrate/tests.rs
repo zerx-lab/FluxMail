@@ -29,6 +29,34 @@ fn version_one(path: &Path) {
     connection.pragma_update(None, "user_version", 1).unwrap();
 }
 
+#[test]
+fn mail_sync_time_survives_reopening_and_clears_when_reconfiguring_the_account() {
+    use fluxmail_proto::SearchScope;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    version_one(&path);
+    let id = AccountId::new(1);
+    let scope = SearchScope::Account(id);
+    let mut db = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    assert_eq!(db.local_mail_coverage(scope).unwrap().last_sync, None);
+    db.record_mail_sync(id, 1_800_000_000).unwrap();
+    drop(db);
+    let mut db = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+    assert_eq!(
+        db.local_mail_coverage(scope).unwrap().last_sync,
+        Some(1_800_000_000)
+    );
+    assert_eq!(
+        db.local_mail_coverage(SearchScope::All).unwrap().last_sync,
+        None
+    );
+    db.set_account_settings(id, &imap_settings())
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.local_mail_coverage(scope).unwrap().last_sync, None);
+}
+
 fn user_version_of(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
@@ -90,6 +118,166 @@ fn imap_settings() -> ServerSettings {
         auth: Auth::Password,
         sieve: None,
     })
+}
+
+#[test]
+fn mark_upgrade_preserves_unscoped_rows_without_assigning_them_to_a_delegate() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|sql| *sql == DELEGATED_MARKS_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address, opened_mailbox)
+             VALUES (1, 'Ada', 'ada@example.org', 'team'), (2, 'Li', 'li@example.org', NULL);
+         INSERT INTO kept_marks
+             (account_id, link, sender, date, thread, pinned, set_aside, muted, screening)
+             VALUES (1, 'old', 'eve@example.org', 3, 1, 1, 1, 1, 0),
+                    (2, 'old', 'eve@example.org', 3, 2, 1, 1, 1, 0);
+         INSERT INTO parked_messages
+             (account_id, opened, folder, remote_id, sender, date, tags, reminder_due, reminder_fired)
+             VALUES (1, 'other', 'Inbox', 'm1', 'eve@example.org', 3, '[]', 8000, 1);",
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    db.execute_batch(
+        "INSERT INTO kept_marks
+             (account_id, link, sender, date, thread, pinned, set_aside, muted, screening)
+             VALUES (1, 'new', 'eve@example.org', 6, 3, 1, 1, 1, 0),
+                    (2, 'new', 'eve@example.org', 6, 4, 1, 1, 1, 0);",
+    )
+    .unwrap();
+    let scoped = db
+        .prepare("SELECT opened FROM kept_marks WHERE set_aside = 1 ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(scoped, [None, None, Some("team".to_owned()), None]);
+    assert_eq!(
+        db.query_row(
+            "SELECT reminder_due FROM parked_messages
+             WHERE opened = 'other' AND reminder_fired = 1
+               AND pinned = 0 AND set_aside = 0 AND muted = 0 AND screening = 0",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        8000
+    );
+}
+
+#[test]
+fn calendar_parking_upgrade_preserves_the_current_mailbox_and_all_invitation_fields() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|s| *s == CALENDAR_PARKING_STEP)
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
+              VALUES (1, 'Ada', 'ada@example.org', 'shared');
+           INSERT INTO calendars (id, name, color, kind, account_id, enabled, read_only)
+              VALUES (5, 'Shared', '"blue"', 'invitations', 1, 0, 1);
+           INSERT INTO invitations
+              (account_id, uid, instance, sequence, cancelled, organizer, response, attendees,
+               sent_by, stamp, sender, organizer_proof)
+              VALUES (1, 'recurring', 'second', 6, 0, 'ada@example.org', 'accepted', '[]',
+                      'host@example.org', 100, 'calendar@example.org', '{"evidence":true}'),
+                     (1, 'recurring', '', 5, 1, NULL, NULL, '[]', NULL, NULL, NULL, NULL);"#,
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let count = |sql| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM calendars WHERE id=5 AND parking=0 AND enabled=0 AND read_only=1"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            r#"SELECT count(*) FROM invitations WHERE account_id=1 AND parking=0 AND uid='recurring'
+               AND ((instance='second' AND sequence=6 AND cancelled=0 AND organizer='ada@example.org'
+                       AND response='accepted' AND attendees='[]' AND sent_by='host@example.org'
+                       AND stamp=100 AND sender='calendar@example.org' AND organizer_proof='{"evidence":true}')
+                 OR (instance='' AND sequence=5 AND cancelled=1 AND organizer_proof IS NULL))"#
+        ),
+        2
+    );
+    db.execute_batch("DELETE FROM accounts WHERE id=1").unwrap();
+    assert_eq!(count("SELECT count(*) FROM invitations"), 0);
+}
+
+#[test]
+fn one_click_migration_keeps_latest_success_per_list_until_account_removal() {
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| step.contains("CREATE TABLE subscription_requests"))
+        .unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    db.pragma_update(None, "foreign_keys", "ON").unwrap();
+    prepare(&mut db, &MIGRATIONS[..step], None).unwrap();
+    db.execute_batch(
+        r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
+               VALUES (1, 'Ada', 'ada@example.org', 'shared'), (2, 'Bob', 'bob@example.org', NULL);
+           INSERT INTO mailboxes (id, account_id, remote, path, role)
+               VALUES (1, 1, 'Inbox', '["Inbox"]', 'inbox'), (2, 2, 'Inbox', '["Inbox"]', 'inbox');
+           INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen, flagged,
+                                 answered, draft, size, has_attachments, sender, list_id)
+               VALUES (1, 1, 1, '', '[]', 1, 0, 0, 0, 0, 1, 0, '{"address":" News@EXAMPLE.ORG "}', ' Daily '),
+                      (2, 1, 2, '', '[]', 2, 0, 0, 0, 0, 1, 0, '{"address":"news@example.org"}', 'daily'),
+                      (3, 1, 3, '', '[]', 3, 0, 0, 0, 0, 1, 0, NULL, 'daily'),
+                      (4, 2, 1, '', '[]', 4, 0, 0, 0, 0, 1, 0, '{"address":"news@example.org"}', NULL);
+           INSERT INTO unsubscribe_requests (message_id, requested_at)
+               VALUES (1, 52), (2, 46), (3, 90), (4, 74);"#,
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    db.execute_batch("DELETE FROM messages").unwrap();
+    let rows = db
+        .prepare("SELECT account_id, opened, sender, list_id, requested_at FROM subscription_requests ORDER BY account_id")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?, r.get::<_, i64>(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                1,
+                "shared".into(),
+                "news@example.org".into(),
+                "daily".into(),
+                52
+            ),
+            (
+                2,
+                String::new(),
+                "news@example.org".into(),
+                String::new(),
+                74
+            ),
+        ]
+    );
+    db.execute_batch("DELETE FROM accounts").unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM subscription_requests", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -186,6 +374,88 @@ fn attachment_catalog_upgrade_queues_only_visible_candidates_including_old_imap_
         storage.message_body(pending[2].id).unwrap().unwrap(),
         b"file"
     );
+}
+
+#[test]
+fn archive_releases_and_record_previews_at_overlapping_versions_keep_their_data() {
+    let version = |step| MIGRATIONS.iter().position(|sql| *sql == step).unwrap() + 1;
+    let release = version(ATTACHMENT_ARCHIVE_FILES_STEP);
+    let last_preview = version(CALENDAR_SOURCE_LINKS_STEP) - 2;
+    for (preview, count) in [
+        (false, release),
+        (true, release - 1),
+        (true, release),
+        (true, last_preview),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.sqlite");
+        let steps: Vec<_> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|&sql| {
+                !preview || !matches!(sql, ATTACHMENT_ARCHIVE_STEP | ATTACHMENT_ARCHIVE_FILES_STEP)
+            })
+            .take(count)
+            .collect();
+        let mut db = Connection::open(&path).unwrap();
+        prepare(&mut db, &steps, None).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.com');
+               INSERT INTO mailboxes (id, account_id, remote, path, role)
+                   VALUES (1, 1, 'Inbox', '["Inbox"]', 'inbox');
+               INSERT INTO messages (id, mailbox_id, uid, subject, recipients, cc,
+                                     date, seen, flagged, answered, draft, size)
+                   VALUES (1, 1, 1, 'Minutes', '[]', '[]', 20, 0, 0, 0, 0, 8);"#,
+        )
+        .unwrap();
+        let (insert, read) = if preview {
+            (
+                r#"INSERT INTO message_records (message_id, record)
+                   VALUES (1, '{"note":"Budget"}');"#,
+                "SELECT json_extract(record, '$.note') FROM message_records WHERE message_id = 1",
+            )
+        } else {
+            (
+                "INSERT INTO attachment_archive (id, account_id, mailbox_id, remote, date, subject,
+                        sender, recipients, context, sender_search, recipients_search, file_count)
+                    VALUES (1, 1, 1, '2', 1, 'Budget', 'null', '[]', '', '', '', 1);
+                 INSERT INTO attachment_archive_files VALUES
+                    (1, 0, '1', 'report.txt', 'text/plain', 3, 0, 'report.txt');",
+                "SELECT subject FROM attachment_archive AS a
+                 JOIN attachment_archive_files AS f ON f.archive_id = a.id WHERE f.name = 'report.txt'",
+            )
+        };
+        db.execute_batch(insert).unwrap();
+        let original = user_version(&db).unwrap();
+        assert_eq!(original, i64::try_from(count).unwrap());
+        prepare(&mut db, MIGRATIONS, Some(&path)).unwrap();
+        assert_eq!(
+            user_version(&db).unwrap(),
+            i64::try_from(MIGRATIONS.len()).unwrap()
+        );
+        for table in [
+            "attachment_archive_files",
+            "message_records",
+            "calendar_source_links",
+        ] {
+            assert!(object_exists(&path, table), "{table}");
+        }
+
+        let backup = backup_path(&path, original);
+        assert_eq!(user_version_of(&backup), original);
+        assert_eq!(object_exists(&backup, "message_records"), preview);
+        assert_eq!(object_exists(&backup, "attachment_archive_files"), !preview);
+        for db in [db, Connection::open(&backup).unwrap()] {
+            let value: String = db.query_row(read, [], |row| row.get(0)).unwrap();
+            assert_eq!(value, "Budget");
+            let subject: String = db
+                .query_row("SELECT subject FROM messages WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(subject, "Minutes");
+        }
+    }
 }
 
 #[test]
@@ -381,6 +651,135 @@ fn contact_migration_recovers_details_and_group_members_from_saved_cards() {
         )
         .unwrap();
     assert_eq!(member, "abc");
+}
+
+#[test]
+fn calendar_source_links_never_guess_old_mail_and_expire_with_the_event() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CALENDAR_SOURCE_LINKS_STEP)
+        .unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
+    db.execute_batch(
+        "INSERT INTO accounts (id, display_name, address) VALUES (1, 'Ada', 'ada@example.org');
+         INSERT INTO calendars (id, name, color, kind, account_id, enabled, read_only)
+             VALUES (2, 'Meetings', 'blue', 'invitations', 1, 1, 1);
+         INSERT INTO calendar_events
+             (id, calendar_id, uid, summary, start_json, end_json, start_seconds, end_seconds,
+              exdates, overrides, status, organizer, attendees, reminders, message_id, created, updated)
+             VALUES (3, 2, 'weekly', 'Review', '{}', '{}', 100, 200,
+                     '[]', '[]', 'confirmed', 'null', '[]', '[]', 7, 1, 1);",
+    ).unwrap();
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let count = || {
+        db.query_row("SELECT count(*) FROM calendar_source_links", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 0);
+    let plan: String = db
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT event_id FROM calendar_source_links
+         WHERE account_id = 1 AND opened = 'team'",
+            [],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("calendar_source_links_by_mailbox"), "{plan}");
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    db.execute_batch(
+        "INSERT INTO calendar_source_links (event_id, old_message_id, account_id, opened,
+              folder, remote_id, sender, date)
+         SELECT id, message_id, 1, 'team', 'inbox', 'm7', 'guest@example.org', 50
+             FROM calendar_events WHERE id = 3;",
+    )
+    .unwrap();
+    assert_eq!(count(), 1);
+    db.execute("DELETE FROM calendar_events WHERE id = 3", [])
+        .unwrap();
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn department_migration_indexes_saved_units_without_overwriting_local_edits() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CONTACT_DEPARTMENT_STEP)
+        .unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
+    let card = "BEGIN:VCARD\nVERSION:4.0\nFN:Ada\nORG:Acme\\; Inc;R&D\\; Labs;West\nEND:VCARD\n";
+    for (uid, text, details) in [
+        ("ada", card, r#"{"title":"Lead","extra":3}"#),
+        ("edited", card, r#"{"department":"Local"}"#),
+        ("broken", "not a card", "{}"),
+    ] {
+        db.execute(
+            "INSERT INTO contacts (uid, name, emails, phones, organization, notes, search,
+                 collected, uses, addressbook, vcard, state, details)
+             VALUES (?1, 'Ada', '[]', '[]', 'Acme; Inc', '', 'ada', 0, 0, '', ?2, 'modified', ?3)",
+            [uid, text, details],
+        )
+        .unwrap();
+    }
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let matches: i64 = db
+        .query_row(
+            "SELECT count(*) FROM contacts WHERE
+         (uid = 'ada' AND department = 'R&D; Labs' AND title = 'Lead'
+          AND json_extract(details, '$.department') = 'R&D; Labs'
+          AND json_extract(details, '$.title') = 'Lead' AND json_extract(details, '$.extra') = 3
+          AND state = 'modified' AND search = 'ada' || char(10) || 'r&d; labs' AND vcard = ?1)
+         OR (uid = 'edited' AND json_extract(details, '$.department') = 'Local' AND search = 'ada')
+         OR (uid = 'broken' AND details = '{}' AND search = 'ada')",
+            [card],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(matches, 3);
+}
+
+#[test]
+fn directory_migration_projects_only_text_fields_and_keeps_unknown_details() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let step = MIGRATIONS
+        .iter()
+        .position(|step| *step == CONTACT_DIRECTORY_STEP)
+        .unwrap();
+    prepare(&mut db, MIGRATIONS.split_at(step).0, None).unwrap();
+    for (uid, details) in [
+        (
+            "valid",
+            r#"{"title":"Engineer","department":"Lab","extra":"kept"}"#,
+        ),
+        ("empty", r#"{"department":""}"#),
+        ("old", r#"{"title":"Designer"}"#),
+        ("wrong", r#"{"department":[],"title":123}"#),
+        ("broken", "broken"),
+    ] {
+        db.execute(
+            "INSERT INTO contacts (uid, name, emails, phones, organization, notes, search,
+                 collected, uses, addressbook, state, details)
+             VALUES (?1, 'Ada', '[]', '[]', 'Acme', '', 'ada', 0, 0, '', 'clean', ?2)",
+            [uid, details],
+        )
+        .unwrap();
+    }
+    prepare(&mut db, MIGRATIONS, None).unwrap();
+    let projected: i64 = db
+        .query_row(
+            "SELECT count(*) FROM contacts WHERE
+         (uid = 'valid' AND department = 'Lab' AND title = 'Engineer' AND details LIKE '%kept%')
+         OR (uid = 'empty' AND department = '' AND title = '')
+         OR (uid = 'old' AND department IS NULL AND title = 'Designer')
+         OR (uid IN ('wrong', 'broken') AND department IS NULL AND title = '')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(projected, 5);
 }
 
 #[test]
@@ -1943,6 +2342,11 @@ fn the_search_step_keeps_the_index_and_the_trigger_and_queues_read_bodies_for_th
 
     // What the index held is searchable as before, and a deleted message
     // still takes its entry with it.
+    let coverage = storage.local_mail_coverage(SearchScope::All).unwrap();
+    assert_eq!(
+        (coverage.messages, coverage.indexed, coverage.originals),
+        (3, 2, 1)
+    );
     let by = |storage: &SqliteStorage, criteria: SearchCriteria| -> Vec<i64> {
         storage
             .search(SearchScope::All, &criteria, None, 10)

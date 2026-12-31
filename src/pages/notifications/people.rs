@@ -11,7 +11,7 @@ use crate::{
     i18n::tr,
     recipient::recipient_address,
     store::{MailAlerts, Message, Store},
-    ui::{self, ModalPlacement, Variant, composer::recipient_choice_row},
+    ui::{self, ModalPlacement, Variant, composer::recipient_check_row},
 };
 
 /// Contacts shown at once; the search finds the others.
@@ -227,7 +227,7 @@ fn picker(editor: Editor, close: impl Fn() + Copy + 'static) -> impl IntoElement
                 _ => None,
             })
         });
-        recipient_choice_row(
+        recipient_check_row(
             move || {
                 person.with(|person| {
                     person.as_ref().map_or_else(String::new, |person| {

@@ -48,6 +48,17 @@ pub enum InvitationResponse {
     Declined,
 }
 
+/// How much of the invitation selected in a calendar an answer covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CalendarReplyScope {
+    /// The selected meeting, including one occurrence of a series.
+    Occurrence,
+    /// The series as a whole, leaving individual replies in place. The
+    /// originating message may differ from the selected occurrence's.
+    Series { message: MessageId },
+}
+
 /// Where an attendee stands (`PARTSTAT`, RFC 5545 section 3.2.12), for an
 /// event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -154,6 +165,10 @@ pub struct InvitationState {
     /// that: the calendar was not changed.
     #[serde(default)]
     pub refused: bool,
+    /// The message specifies a series the calendar cannot fully expand.
+    /// Its first visible event is not necessarily a standalone meeting.
+    #[serde(default)]
+    pub unexpanded_recurrence: bool,
 }
 
 /// The event of an iTIP message: the first `VEVENT` of its `text/calendar`
@@ -262,10 +277,23 @@ pub struct EventOverride {
     /// The organizer cancelled this instance.
     #[serde(default)]
     pub cancelled: bool,
-    /// Who stands differently for this instance than for the event, or is
-    /// invited to it alone; everybody else is as the event has them.
+    /// Changes to the series list, unless replace_attendees is set.
     #[serde(default)]
     pub attendees: Vec<Participant>,
+    /// Explicit local list for just this instance. An empty list means
+    /// nobody. Older records and iTIP replies remain incremental changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_attendees: bool,
+    /// An exception sent with the series may specify its own participants
+    /// and roles while inheriting answers for matching, unanswered guests.
+    /// A separate request never infers an answer from the series.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_answers: bool,
+    /// The addresses explicitly invited by the organizer's request for this
+    /// instance. Empty on a status-only change or an older record, which
+    /// inherits the series list. Individual replies never replace the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invited_addresses: Vec<String>,
     /// The mail message this change came from, when it came from mail.
     #[serde(default)]
     pub message: Option<MessageId>,
@@ -332,6 +360,9 @@ pub struct CalendarEventDraft {
     pub recurrence: Option<String>,
     #[serde(default)]
     pub exdates: Vec<EventTime>,
+    /// When editing a single occurrence, pass one override with its exact
+    /// recurrence_id and replace_attendees to change that list. Otherwise
+    /// leave empty to keep the existing list, including any exceptions.
     #[serde(default)]
     pub overrides: Vec<EventOverride>,
     #[serde(default)]
@@ -411,3 +442,21 @@ pub struct NewInvitation {
     /// status starts as not answered.
     pub attendees: Vec<Participant>,
 }
+
+/// A local import uses the same bytes for review and commit. Counts refer to
+/// series or standalone events, never the individual dates of a recurrence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarImport {
+    pub add: u32,
+    pub duplicates: u32,
+    pub skipped: u32,
+    /// The alarms of the added series that FluxMail cannot keep as reminders.
+    #[serde(default)]
+    pub alarms_skipped: u32,
+}
+
+/// Keep the in-process iCalendar preview and transfer bounded.
+pub const MAX_CALENDAR_BYTES: usize = 8 * 1024 * 1024;
+
+/// The local deletion snapshot lives at most as long as the Undo notice.
+pub const CALENDAR_UNDO_SECONDS: u32 = 8;

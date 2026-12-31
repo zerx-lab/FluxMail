@@ -281,6 +281,45 @@ impl VCard {
         (!uid.is_empty()).then(|| uid.to_owned())
     }
 
+    pub(crate) fn has_conflicting_uids(&self) -> bool {
+        let mut values = self
+            .properties
+            .iter()
+            .filter(|property| property.name == "UID")
+            .map(Property::text);
+        values
+            .next()
+            .is_some_and(|first| values.any(|next| next.trim() != first.trim()))
+    }
+
+    /// Compare repeated cards after the importer has checked their visible
+    /// fields and identity. Line order, producer and revision are incidental.
+    /// Preserve differences the editor cannot show, such as vendor fields.
+    pub(crate) fn same_import_properties(&self, other: &Self) -> bool {
+        fn lines(card: &VCard) -> Vec<String> {
+            let mut lines: Vec<_> = card
+                .properties
+                .iter()
+                .filter(|property| {
+                    !matches!(property.name.as_str(), "VERSION" | "UID" | "PRODID" | "REV")
+                })
+                .map(|property| {
+                    if is_member(&property.name)
+                        && property.group.is_none()
+                        && property.params.is_empty()
+                    {
+                        format!("MEMBER:{}", member_key(&property.value))
+                    } else {
+                        line_of(property)
+                    }
+                })
+                .collect();
+            lines.sort_unstable();
+            lines
+        }
+        self == other || lines(self) == lines(other)
+    }
+
     /// Gives the card `uid` unless it has one.
     pub fn ensure_uid(&mut self, uid: &str) {
         if self.uid().is_none() {
@@ -328,12 +367,7 @@ impl VCard {
                 })
             })
             .collect();
-        let organization = self
-            .first("ORG")
-            .and_then(|property| components(&property.value).into_iter().next())
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let organization = self.organization_parts();
         let name_parts = self
             .first("N")
             .map(|property| components(&property.value))
@@ -349,7 +383,11 @@ impl VCard {
             name: self.name(),
             emails,
             phones,
-            organization,
+            organization: organization
+                .first()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default(),
+            department: organization.get(1).map(|s| s.trim().to_owned()),
             notes: self
                 .first("NOTE")
                 .map(Property::text)
@@ -497,8 +535,12 @@ impl VCard {
                 }
             });
         }
-        if fields.organization != held.organization {
-            self.set_organization(&fields.organization);
+        if fields.organization != held.organization || fields.department != held.department {
+            self.set_organization(
+                &fields.organization,
+                fields.department.as_deref(),
+                self.organization_parts().get(2..).unwrap_or_default(),
+            );
         }
         if fields.notes != held.notes {
             let value = (!fields.notes.is_empty()).then(|| escape(&fields.notes));
@@ -599,27 +641,33 @@ impl VCard {
         self.set("N", Some(value));
     }
 
-    /// Sets the name of `ORG`, keeping the units after it (a department, a
-    /// team). Emptying it removes them too: they are units of that
-    /// organization.
-    fn set_organization(&mut self, name: &str) {
-        if name.is_empty() {
+    /// The first ORG as its name followed by each unit in descending order.
+    pub fn organization_parts(&self) -> Vec<String> {
+        self.first("ORG")
+            .map(|property| components(&property.value))
+            .unwrap_or_default()
+    }
+
+    /// Write the first ORG without dropping its parameters or other ORGs.
+    /// Keep an empty department in place so subunits retain their levels.
+    pub fn set_organization(&mut self, name: &str, department: Option<&str>, subunits: &[String]) {
+        if name.is_empty()
+            && department.is_none()
+            && subunits.is_empty()
+            && self.properties.iter().filter(|p| p.name == "ORG").count() <= 1
+        {
             self.set("ORG", None);
             return;
         }
-        let mut parts = self
-            .first("ORG")
-            .map(|property| components(&property.value))
-            .unwrap_or_default();
-        match parts.first_mut() {
-            Some(first) => name.clone_into(first),
-            None => parts.push(name.to_owned()),
+        let mut value = escape(name);
+        if department.is_some() || !subunits.is_empty() {
+            value.push(';');
+            value.push_str(&escape(department.unwrap_or_default()));
         }
-        let value = parts
-            .iter()
-            .map(|part| escape(part))
-            .collect::<Vec<_>>()
-            .join(";");
+        for unit in subunits {
+            value.push(';');
+            value.push_str(&escape(unit));
+        }
         self.set("ORG", Some(value));
     }
 

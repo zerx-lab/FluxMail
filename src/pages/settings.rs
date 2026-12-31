@@ -130,6 +130,7 @@ pub(super) enum MobileOver {
     Contacts,
     ContactDetail,
     Attachments,
+    Calendar,
     Extension(ExtensionId),
 }
 
@@ -168,6 +169,7 @@ pub(crate) fn provide_over_pages() -> OverPages {
     let open = move || {
         book.open.get()
             || nav.attachment_page_open()
+            || nav.calendar_page_open()
             || nav.settings_page_open()
             || nav.extension_page().is_some()
     };
@@ -214,6 +216,7 @@ pub(crate) fn provide_over_pages() -> OverPages {
                     book.close();
                     nav.close_settings_page();
                     nav.close_attachment_page();
+                    nav.close_calendar_page();
                     nav.close_extension_page();
                 });
             }
@@ -235,6 +238,9 @@ pub(super) fn over_stack(nav: Nav, book: super::contacts::Book, wide: bool) -> V
     }
     if nav.attachment_page_open() {
         stack.push(MobileOver::Attachments);
+    }
+    if nav.calendar_page_open() {
+        stack.push(MobileOver::Calendar);
     }
     if nav.settings_page_open() {
         stack.push(MobileOver::Settings);
@@ -266,6 +272,7 @@ pub(super) fn close_over(nav: Nav, book: super::contacts::Book, item: MobileOver
         MobileOver::Contacts => book.close(),
         MobileOver::ContactDetail => book.selected.set(None),
         MobileOver::Attachments => attachment_back(nav),
+        MobileOver::Calendar => nav.close_calendar_page(),
         MobileOver::Settings => nav.close_settings_page(),
         MobileOver::SettingsSection => nav.close_settings_section_page(),
         MobileOver::FluxMailAccount => nav.select_settings_section(SettingsSection::Accounts),
@@ -396,6 +403,10 @@ pub(super) fn compact_page(
             .pop_on_back(move || !nav.attachment_selecting.get())
             .on_back_press(move || nav.attachment_selecting.set(false))
             .on_dismiss(move || nav.close_attachment_page()),
+        MobileOver::Calendar => ui::page(tr("calendar.title"))
+            .back(move || nav.close_calendar_page())
+            .fill(super::calendar::calendar_surface())
+            .on_dismiss(move || nav.close_calendar_page()),
         MobileOver::Settings => ui::page(tr("settings.title"))
             .back(move || nav.close_settings_page())
             .fill(ui::reading_column(settings_home(nav, extensions)))
@@ -439,6 +450,9 @@ fn wide_over_page(
         MobileOver::Attachments => ui::page(tr("attachments.title"))
             .back(move || attachment_back(nav))
             .overlay(mobile_attachments(nav)),
+        MobileOver::Calendar => ui::page(tr("calendar.title"))
+            .back(move || nav.close_calendar_page())
+            .overlay(super::calendar::calendar_surface()),
         MobileOver::Settings => ui::page(tr("settings.title"))
             .back(move || nav.close_settings_page())
             .overlay(ui::reading_column(settings_home(nav, extensions))),

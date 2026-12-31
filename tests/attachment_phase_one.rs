@@ -122,9 +122,13 @@ fn seed(dir: &Path, address: &str, sender: bool, files: &[(&str, &str)]) {
 }
 
 fn start(dir: &Path, phone: bool) -> Headless {
+    start_at(dir, phone, 1_893_456_000)
+}
+
+fn start_at(dir: &Path, phone: bool, now: u64) -> Headless {
     let mut cfg = EngineConfig::new(nsh_app_fluxmail::test_root());
     cfg.data_dir = Some(dir.to_owned());
-    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(1_893_456_000));
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(now));
     cfg.environment.locale_settings.time_zone = TimeZone::parse("UTC").unwrap();
     if phone {
         cfg.environment.os = Os::Android;
@@ -732,4 +736,448 @@ fn phone_back_exits_selection_and_compose_with_selection_starts_without_recipien
     app.back().unwrap();
     app.wait_for_gone(PICKER, GONE).unwrap();
     app.wait_for(CHART).unwrap();
+}
+
+#[test]
+fn find_local_text_narrows_a_selection_without_using_file_names_or_changing_history() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[
+            ("old.txt", "合同编号 PR-203\napproved"),
+            ("PR-203.txt", "The wrong account"),
+            ("other.txt", "Private message body."),
+        ],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("old.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    let open = |app: &mut Headless| {
+        click(app, "role:button[Organize selected files]");
+        click(app, "role:menuitem[Find in selected files…]");
+        app.wait_for("label:Text to find").unwrap();
+    };
+    open(&mut app);
+    app.type_text("label:Text to find", "pr-203").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Matches 1 · Searched 3 · Couldn’t check 0")
+        .unwrap();
+    app.wait_for("id:attachment-find-rows >> text:/合同编号 PR-203 approved/")
+        .unwrap();
+    app.clear("label:Text to find").unwrap();
+    app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
+    app.type_text("label:Text to find", "ops@example.org")
+        .unwrap();
+    click(&mut app, "role:button[Find]");
+    app.wait_for("Matches 0 · Searched 3 · Couldn’t check 0")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Select matches only]")
+            .unwrap()
+    );
+    app.press_key("escape").unwrap();
+    app.wait_for("3 selected").unwrap();
+    open(&mut app);
+    app.type_text("label:Text to find", "合同编号").unwrap();
+    click(&mut app, "role:button[Find]");
+    click(&mut app, "role:button[Select matches only]");
+    app.wait_for("1 selected").unwrap();
+    app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
+    let db = storage(dir.path());
+    let page = db
+        .attachment_results(
+            &fluxmail_proto::AttachmentFilter {
+                recent: true,
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+    assert!(page.groups.is_empty());
+    let inbox = db.mailboxes(None).unwrap().first().unwrap().mailbox.id;
+    let messages = db
+        .messages(fluxmail_proto::MessageScope::Mailbox(inbox), None, 10)
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(!messages.first().unwrap().flags.seen);
+}
+
+#[test]
+fn find_local_text_on_a_phone_keeps_selection_when_the_user_goes_back() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("brief.txt", "Weekend plan 14:30")],
+    );
+    let mut app = start(dir.path(), true);
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("brief.txt").unwrap();
+    click(&mut app, "id:attachment-select-mode");
+    click(&mut app, FIRST);
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Find in selected files…]");
+    app.wait_for("label:Text to find").unwrap();
+    app.type_text("label:Text to find", "PLAN").unwrap();
+    click(&mut app, "role:button[Find]");
+    app.wait_for("id:attachment-find-rows >> text:/Weekend plan/")
+        .unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
+    app.wait_for("id:attachment-send-selected").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:attachment-send-selected", GONE)
+        .unwrap();
+}
+
+#[test]
+fn comparison_only_deselects_the_extra_copy_confirmed_by_the_person() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[
+            ("invoice.txt", "Paid total: 10"),
+            ("receipt.txt", "Paid total: 10"),
+            ("invoice.txt", "Paid total: 20"),
+        ],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    app.wait_for("receipt.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    let compare = |app: &mut Headless| {
+        click(app, "role:button[Organize selected files]");
+        click(app, "role:menuitem[Compare file contents]");
+        app.wait_for("id:attachment-comparison").unwrap();
+        app.wait_for("Distinct contents · Stays selected").unwrap();
+    };
+    compare(&mut app);
+    app.press_key("escape").unwrap();
+    app.wait_for("3 selected").unwrap();
+    compare(&mut app);
+    click(&mut app, "role:button[/^receipt.txt · /]");
+    click(&mut app, "role:button[Select one per group]");
+    app.wait_for("2 selected").unwrap();
+    click(&mut app, "id:attachment-clear-selection");
+    app.wait_for("receipt.txt").unwrap();
+    click(&mut app, "id:attachment-select-all");
+    app.wait_for("3 selected").unwrap();
+}
+
+#[test]
+fn comparison_never_claims_files_are_distinct_without_two_readable_files() {
+    use fluxmail_engine::AttachmentListing;
+    use fluxmail_proto::{Attachment, AttachmentLocation, PartId};
+
+    for cached in [false, true] {
+        let dir = tempdir().unwrap();
+        seed(dir.path(), "ada@example.org", false, &[]);
+        {
+            let mut db = storage(dir.path());
+            let inbox = db.mailboxes(None).unwrap().remove(0).mailbox.id;
+            let id = db
+                .insert_messages(
+                    inbox,
+                    vec![NewMessage {
+                        uid: 2,
+                        date: 1_700_000_001,
+                        subject: "Offline check".into(),
+                        has_attachments: Some(true),
+                        ..NewMessage::default()
+                    }],
+                )
+                .unwrap()
+                .added
+                .remove(0)
+                .id;
+            let files = ["1", "2"]
+                .into_iter()
+                .map(|part| Attachment {
+                    part: PartId(part.into()),
+                    name: Some(format!("report-{part}.txt")),
+                    mime_type: "text/plain".into(),
+                    size: 4,
+                    content_id: None,
+                    inline: false,
+                    location: AttachmentLocation::Remote,
+                })
+                .collect();
+            let listing = AttachmentListing {
+                files,
+                incomplete: false,
+                refused: false,
+            };
+            assert!(db.index_attachments(id, None, listing).unwrap());
+            if cached {
+                db.set_message_part(id, &PartId("1".into()), b"data".to_vec())
+                    .unwrap();
+            }
+        }
+        let mut app = start(dir.path(), false);
+        click(&mut app, CENTER);
+        app.wait_for("report-2.txt").unwrap();
+        click(&mut app, "id:attachment-select-all");
+        app.wait_for("2 selected").unwrap();
+        click(&mut app, "role:button[Organize selected files]");
+        click(&mut app, "role:menuitem[Compare file contents]");
+        app.wait_for("id:attachment-comparison").unwrap();
+        let readable = usize::from(cached);
+        app.wait_for(&format!(
+            "This device could read {readable} of 2 files. At least two are needed to check for duplicates."
+        ))
+        .unwrap();
+        if cached {
+            app.wait_for("Readable on this device · Stays selected")
+                .unwrap();
+        }
+        assert!(!app.shows("No duplicates among the checked files."));
+        assert!(!app.shows("Distinct contents · Stays selected"));
+        assert!(!app.shows("Select one per group"));
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:attachment-comparison", GONE).unwrap();
+        app.wait_for("2 selected").unwrap();
+        click(&mut app, "role:button[Organize selected files]");
+        click(&mut app, "role:menuitem[Find in selected files…]");
+        app.wait_for("label:Text to find").unwrap();
+        app.type_text("label:Text to find", "data").unwrap();
+        click(&mut app, "role:button[Find]");
+        app.wait_for(&format!(
+            "Matches {readable} · Searched {readable} · Couldn’t check {}",
+            2 - readable
+        ))
+        .unwrap();
+        app.wait_for("Local copy unavailable or over the read limit")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("id:attachment-find-rows", GONE).unwrap();
+        app.wait_for("2 selected").unwrap();
+    }
+}
+
+#[test]
+fn a_receipt_is_recorded_directly_from_a_selected_attachment() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("train.txt", "Rail")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    click(&mut app, FIRST);
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Record expense…]");
+    app.wait_for("role:button[Save record]").unwrap();
+    app.type_text("label:Note", "Team trip").unwrap();
+    click(&mut app, "role:button[Save record]");
+    app.wait_for_gone("role:button[Save record]", GONE).unwrap();
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Record expense…]");
+    app.wait_for("Team trip").unwrap();
+}
+
+#[test]
+fn page_shortcuts_leave_the_selection_alone_under_the_record_editor() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("train.txt", "Rail"), ("taxi.txt", "Cab")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    click(&mut app, FIRST);
+    app.wait_for("1 selected").unwrap();
+    click(&mut app, "role:button[Organize selected files]");
+    click(&mut app, "role:menuitem[Record expense…]");
+    app.wait_for("role:button[Save record]").unwrap();
+    // From the last field on to a button, where typing keys are commands.
+    app.type_text("label:Note", "Team trip").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("mod+a").unwrap();
+    assert!(!app.shows("2 selected"));
+}
+
+#[test]
+fn the_saved_filters_dialog_closes_when_its_tab_is_left() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("train.txt", "Rail")],
+    );
+    let mut app = start(dir.path(), false);
+    click(&mut app, CENTER);
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    // The settings shortcut works over a dialog and leaves its tab.
+    app.press_key("mod+,").unwrap();
+    app.wait_for_gone(PRESET_NAME, GONE).unwrap();
+    // Nor does it come back with the tab.
+    click(&mut app, "role:tab[Attachment Center] >> nth=0");
+    app.wait_for("train.txt").unwrap();
+    assert!(!app.screen().matches(PRESET_NAME).unwrap());
+}
+
+const PRESETS: &str = "id:attachment-presets";
+const PRESET_NAME: &str = "label:Filter name";
+const PRESET_SAVE: &str = "id:attachment-preset-save";
+const APPLY_REPORTS: &str = "role:button[Apply “Reports”]";
+const REMOVE_REPORTS: &str = "role:button[Remove saved filter “Reports”]";
+
+fn save_reports(app: &mut Headless) {
+    click(app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    app.type_text(PRESET_NAME, "  Reports  ").unwrap();
+    click(app, PRESET_SAVE);
+    app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+}
+
+#[test]
+fn applying_the_same_attachment_filter_after_midnight_moves_its_calendar_window() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North")],
+    );
+    // The fixture's message arrived on 14 November 2023 at 22:13:20 UTC.
+    let mut app = start_at(dir.path(), false, 1_700_006_390);
+    click(&mut app, CENTER);
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, "role:button[Date range: All time]");
+    click(&mut app, "role:menuitemradio[Today]");
+    app.wait_for("role:button[Date range: Today]").unwrap();
+    save_reports(&mut app);
+    app.wait_for("chart.txt").unwrap();
+    app.run_for(Duration::from_secs(12)).unwrap();
+    click(&mut app, PRESETS);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for("No matching attachments").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    click(&mut app, "role:button[Clear search and filters]");
+    app.wait_for("chart.txt").unwrap();
+}
+
+#[test]
+fn saved_attachment_filters_are_scoped_and_work_in_the_compose_picker_after_restart() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        true,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    seed(
+        dir.path(),
+        "ben@example.org",
+        false,
+        &[("chart2.txt", "Other")],
+    );
+    {
+        let mut app = start(dir.path(), false);
+        click(&mut app, CENTER);
+        click(&mut app, "role:button[ada@example.org]");
+        app.wait_for("notes.txt").unwrap();
+        app.type_text(SEARCH, "chart from:grace type:txt").unwrap();
+        app.wait_for_gone("notes.txt", GONE).unwrap();
+        click(&mut app, FIRST);
+        app.wait_for("1 selected").unwrap();
+        save_reports(&mut app);
+        app.wait_for("1 selected").unwrap();
+        click(&mut app, "role:button[ben@example.org]");
+        app.wait_for("chart2.txt").unwrap();
+        click(&mut app, PRESETS);
+        app.wait_for(PRESET_SAVE).unwrap();
+        assert!(!app.screen().matches(APPLY_REPORTS).unwrap());
+        app.press_key("escape").unwrap();
+        app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+    }
+    let mut app = start(dir.path(), false);
+    app.press_key("Control+n").unwrap();
+    picker(&mut app);
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, PRESETS);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    assert!(!app.shows("chart2.txt"));
+    assert!(!app.shows("1 selected"));
+    click(&mut app, FIRST);
+    click(&mut app, ADD);
+    app.wait_for(CHART).unwrap();
+    assert!(!app.screen().matches(NOTES).unwrap());
+}
+
+#[test]
+fn a_phone_confirms_replacing_and_removing_a_saved_attachment_filter() {
+    let dir = tempdir().unwrap();
+    seed(
+        dir.path(),
+        "ada@example.org",
+        false,
+        &[("chart.txt", "North"), ("notes.txt", "South")],
+    );
+    let mut app = start(dir.path(), true);
+    app.set_viewport(Size::new(px(360.0), px(660.0))).unwrap();
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("notes.txt").unwrap();
+    app.type_text(SEARCH, "chart").unwrap();
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    save_reports(&mut app);
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "notes").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+
+    app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_NAME).unwrap();
+    app.type_text(PRESET_NAME, "Reports").unwrap();
+    click(&mut app, PRESET_SAVE);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for_gone("notes.txt", GONE).unwrap();
+    app.wait_for("chart.txt").unwrap();
+
+    app.clear(SEARCH).unwrap();
+    app.type_text(SEARCH, "notes").unwrap();
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.on_dialog(|_| DialogAnswer::Press("Replace".to_owned()));
+    save_reports(&mut app);
+    app.clear(SEARCH).unwrap();
+    app.wait_for("chart.txt").unwrap();
+    click(&mut app, PRESETS);
+    click(&mut app, APPLY_REPORTS);
+    app.wait_for_gone("chart.txt", GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+
+    app.on_dialog(|_| DialogAnswer::Press("Remove".to_owned()));
+    click(&mut app, PRESETS);
+    click(&mut app, REMOVE_REPORTS);
+    app.wait_for_gone(APPLY_REPORTS, GONE).unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone(PRESET_SAVE, GONE).unwrap();
+    app.wait_for("notes.txt").unwrap();
+    assert!(!app.shows("chart.txt"));
+    drop(app);
+
+    let mut app = start(dir.path(), true);
+    click(&mut app, "role:tab[Attachments]");
+    app.wait_for("chart.txt").unwrap();
+    app.wait_for("notes.txt").unwrap();
+    click(&mut app, PRESETS);
+    app.wait_for(PRESET_SAVE).unwrap();
+    assert!(!app.screen().matches(APPLY_REPORTS).unwrap());
 }

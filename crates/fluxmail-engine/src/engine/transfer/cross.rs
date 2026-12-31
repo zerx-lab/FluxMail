@@ -219,6 +219,194 @@ fn a_move_from_a_pop3_folder_to_an_imap_folder_waits_for_the_server_to_hold_the_
 }
 
 #[test]
+fn a_private_task_blocks_the_whole_cross_account_move_but_can_stay_with_an_explicit_copy() {
+    let pair = inbox_of_two();
+    let rig = &pair.rig;
+    let inbox = pair.id(true, MailboxRole::Inbox);
+    let archive = pair.id(false, MailboxRole::Archive);
+    let plain = rig.id_of(inbox, "Plain");
+    let other = rig.id_of(inbox, "Quoting");
+    let task = confidential_task();
+    pair.execute(Command::SetMessageRecord {
+        message: plain,
+        expected: Box::default(),
+        record: Box::new(task.clone()),
+    })
+    .unwrap();
+    let error = pair
+        .execute(Command::MoveMessages {
+            messages: vec![other, plain],
+            to: archive,
+        })
+        .unwrap_err();
+    assert_eq!(
+        fluxmail_proto::Failure::from(error).kind,
+        fluxmail_proto::FailureKind::TransferProtected
+    );
+    assert!(rig.messages(archive).is_empty());
+    assert_eq!(subjects(rig, inbox), ["Plain", "Quoting"]);
+    assert!(pending_kinds(&rig.engine).is_empty());
+
+    pair.execute(Command::CopyMessages {
+        messages: vec![plain],
+        to: archive,
+    })
+    .unwrap();
+    let copy = rig.id_of(archive, "Plain");
+    assert_eq!(rig.engine.message_record(plain).unwrap(), task);
+    assert_eq!(
+        rig.engine.message_record(copy).unwrap(),
+        fluxmail_proto::MessageRecord::default()
+    );
+    assert_eq!(subjects(rig, inbox), ["Plain", "Quoting"]);
+
+    // Filing in the original account keeps the work on this same row.
+    pair.execute(Command::MoveMessages {
+        messages: vec![plain],
+        to: pair.id(true, MailboxRole::Archive),
+    })
+    .unwrap();
+    rig.sync();
+    assert_eq!(rig.engine.message_record(plain).unwrap(), task);
+}
+
+fn confidential_task() -> fluxmail_proto::MessageRecord {
+    fluxmail_proto::MessageRecord {
+        task: Some(fluxmail_proto::MailTask {
+            status: fluxmail_proto::TaskStatus::Waiting,
+            due: None,
+            remind_at: None,
+            note: "Personal note, not for the other account".to_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_task_added_in_flight_keeps_the_original_when_the_copy_reaches_the_server() {
+    let pair = inbox_of_two();
+    let rig = &pair.rig;
+    let local = pair.id(false, MailboxRole::Archive);
+    let archive = pair.id(true, MailboxRole::Archive);
+    import(&rig.engine, local, MessageFormat::Mbox, &kept(10)).unwrap();
+    let original = rig.id_of(local, "Kept");
+    rig.drain();
+    rig.fx.server.set_unreachable(true);
+    pair.execute(Command::MoveMessages {
+        messages: vec![original],
+        to: archive,
+    })
+    .unwrap();
+    rig.until_failed();
+    let task = confidential_task();
+    pair.execute(Command::SetMessageRecord {
+        message: original,
+        expected: Box::default(),
+        record: Box::new(task.clone()),
+    })
+    .unwrap();
+    let news = rig.engine.subscribe();
+    rig.fx.server.set_unreachable(false);
+    rig.sync();
+    assert_eq!(rig.fx.server.uids_of("Archive").len(), 1);
+    assert!(pending_kinds(&rig.engine).is_empty());
+    assert_eq!(subjects(rig, local), ["Kept"]);
+    assert_eq!(rig.engine.message_record(original).unwrap(), task);
+    let copy = rig.id_of(archive, "Kept");
+    assert_eq!(
+        rig.engine.message_record(copy).unwrap(),
+        fluxmail_proto::MessageRecord::default()
+    );
+    let kept: Vec<_> = std::iter::from_fn(|| news.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::TransferOriginalsKept { ids } => Some(ids),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept, [vec![original]]);
+}
+
+#[test]
+fn a_provisional_target_cannot_take_private_work_until_its_server_holds_it() {
+    for refused in [false, true] {
+        let pair = inbox_of_two();
+        let rig = &pair.rig;
+        let local = pair.id(false, MailboxRole::Archive);
+        let to = pair.id(true, MailboxRole::Archive);
+        import(&rig.engine, local, MessageFormat::Mbox, &kept(2000)).unwrap();
+        let original = rig.id_of(local, "Kept");
+        rig.drain();
+        rig.fx.server.set_unreachable(true);
+        let messages = vec![original];
+        pair.execute(if refused {
+            Command::MoveMessages { messages, to }
+        } else {
+            Command::CopyMessages { messages, to }
+        })
+        .unwrap();
+        rig.until_failed();
+        let placeholder = rig.id_of(to, "Kept");
+        let task = |message| Command::SetMessageRecord {
+            message,
+            expected: Box::default(),
+            record: Box::new(confidential_task()),
+        };
+        for change in [
+            task(placeholder),
+            Command::SetPinned {
+                messages: vec![original, placeholder],
+                pinned: true,
+            },
+            Command::SetAside {
+                messages: vec![placeholder],
+                aside: true,
+            },
+            Command::Snooze {
+                messages: vec![placeholder],
+                until: Some(i64::MAX),
+            },
+        ] {
+            assert!(matches!(pair.execute(change), Err(Error::CopyPending)));
+        }
+        assert!(!rig.stored(original).pinned);
+        assert!(
+            rig.engine
+                .message_record(placeholder)
+                .unwrap()
+                .task
+                .is_none()
+        );
+        // The source still accepts edits while its new copy waits.
+        if refused {
+            pair.execute(task(original)).unwrap();
+            rig.fx.server.set_append_limit(Some(1000));
+            rig.fx.server.set_unreachable(false);
+            pair.execute(Command::Sync {
+                account: Some(rig.account),
+            })
+            .unwrap();
+            rig.until_failed();
+            assert!(rig.messages(to).is_empty());
+            assert_eq!(
+                rig.engine.message_record(original).unwrap(),
+                confidential_task()
+            );
+        } else {
+            rig.fx.server.set_unreachable(false);
+            rig.sync();
+            pair.execute(task(placeholder)).unwrap();
+            assert_eq!(
+                rig.engine.message_record(placeholder).unwrap(),
+                confidential_task()
+            );
+            assert!(rig.engine.message_record(original).unwrap().task.is_none());
+        }
+        assert!(pending_kinds(&rig.engine).is_empty());
+    }
+}
+
+#[test]
 fn a_copy_from_a_pop3_folder_to_an_imap_folder_leaves_the_original() {
     let pair = inbox_of_two();
     let rig = &pair.rig;

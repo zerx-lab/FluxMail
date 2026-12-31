@@ -1,18 +1,19 @@
 //! Queries on mail: lists, threads, message content, search and quotas.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, AttachmentLocation, Bytes, CodeExposure, Correspondence, CorrespondenceCursor,
-    CorrespondencePage, CorrespondenceStats, Event, MailboxId, MailboxRole, MessageBody, MessageId,
-    MessageScope, MessageSource, MessageSummary, PartId, Quota, QuotaLimit, QuotaRoot,
-    RemoteSearch, Report, ReportKind, Search, SearchCriteria, SearchCursor, SearchResult,
-    SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
+    CorrespondencePage, CorrespondenceStats, EmailAddress, Event, MailboxId, MailboxRole,
+    MessageBody, MessageId, MessageScope, MessageSource, MessageSummary, PartId, Quota, QuotaLimit,
+    QuotaRoot, RemoteSearch, Report, ReportKind, Search, SearchCriteria, SearchCursor,
+    SearchResult, SearchScope, SearchSnippet, ServerSettings, ThreadId, ThreadNode, ThreadSummary,
 };
 
 use super::authentication::{arrival, receiving_hosts};
 use super::{Engine, keys, outgoing};
-use crate::driver::{self, Capability, Reply, Request};
+use crate::driver::{self, Capability, Reply, Request, SearchApproval, SearchTarget};
 use crate::ops;
 use crate::parse;
 use crate::threading;
@@ -329,6 +330,68 @@ impl Engine {
         })
     }
 
+    pub(super) fn mail_originals(
+        &self,
+        scope: fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, Error> {
+        use fluxmail_proto::OriginalScope;
+        let storage = self.shared.lock()?;
+        match &scope {
+            OriginalScope::Selection(ids) if ids.len() > fluxmail_proto::MAX_ORIGINALS => {
+                return Err(Error::InvalidSearch(
+                    "too many selected mail originals".to_owned(),
+                ));
+            }
+            OriginalScope::Folder(mailbox) | OriginalScope::FolderUpTo { mailbox, .. }
+                if storage.mailbox(*mailbox)?.is_none() =>
+            {
+                return Err(Error::MailboxNotFound(*mailbox));
+            }
+            _ => {}
+        }
+        Ok(storage.mail_originals(&scope)?)
+    }
+
+    /// Check the preview under the same guard as the source location. A move,
+    /// UID reset or replacement must not fetch a different message. A worker
+    /// can return bytes that lost a race during the download; count success
+    /// only once the requested original is actually on disk.
+    pub(super) fn download_original(
+        &self,
+        id: MessageId,
+        mailbox: MailboxId,
+        generation: u64,
+    ) -> Result<u64, Error> {
+        let original = || {
+            let storage = self.shared.lock()?;
+            let location = storage
+                .message_location(id)?
+                .ok_or(Error::MessageNotFound(id))?;
+            if location.mailbox != mailbox || storage.attachment_generation(id)? != Some(generation)
+            {
+                return Err(Error::MessageGone(id));
+            }
+            let len = storage.body_len(id)?;
+            if len.is_none() && ops::busy(&*storage, location.account)?.contains(&id) {
+                return Err(Error::MessageBusy(id));
+            }
+            Ok((location, len))
+        };
+        let (location, len) = original()?;
+        if let Some(len) = len {
+            return Ok(len);
+        }
+        if location.local {
+            return Err(Error::MessageGone(id));
+        }
+        // Worker fetches the original without marking the message read,
+        // loading external resources, or decrypting it for display.
+        self.shared
+            .ask(location.account, Request::Source { id, location })?
+            .source()?;
+        original()?.1.ok_or(Error::MessageGone(id))
+    }
+
     /// One part of the message, decoded; with `range` (offset, length)
     /// only those bytes of it, which an IMAP server cuts itself. The server
     /// is not asked once the caller has given up with `abandon`.
@@ -472,7 +535,31 @@ impl Engine {
     /// The answer's `next` continues after its last message; pages cut at
     /// the same date still follow each other exactly, since the order is
     /// date, then id.
-    pub(super) fn search(&self, search: Search) -> Result<SearchResult, Error> {
+    pub(super) fn search(
+        &self,
+        search: Search,
+        approved: Option<(EmailAddress, ServerSettings)>,
+    ) -> Result<SearchResult, Error> {
+        let target = if let Some((address, settings)) = approved {
+            let SearchScope::Account(account) = search.scope else {
+                return Err(Error::InvalidSearch(
+                    "a checked search requires one account".to_owned(),
+                ));
+            };
+            if matches!(settings.auth(), fluxmail_proto::Auth::OAuth2(fluxmail_proto::OAuthProvider::Custom(client)) if client.holds_secret())
+            {
+                return Err(Error::InvalidSearch(
+                    "a search must not contain credentials".to_owned(),
+                ));
+            }
+            Some(Arc::new(SearchTarget {
+                account,
+                address,
+                settings,
+            }))
+        } else {
+            None
+        };
         let after = search
             .cursor
             .as_ref()
@@ -482,17 +569,12 @@ impl Engine {
                 })
             })
             .transpose()?;
-        let asks_servers = search.remote && !judged_here_only(&search.criteria);
-        let remote = if asks_servers {
-            RemoteSearch::Complete
-        } else {
-            RemoteSearch::NotRequested
-        };
+        let asks_servers = search.remote && !search.criteria.local_only();
         let limit = search.limit.min(Self::MAX_PAGE_SIZE);
         if limit == 0 {
             return Ok(SearchResult {
                 messages: Vec::new(),
-                remote,
+                remote: RemoteSearch::NotRequested,
                 next: None,
                 snippets: Vec::new(),
             });
@@ -506,7 +588,11 @@ impl Engine {
             let storage = self.shared.lock()?;
             // One more than the page tells whether another page follows.
             let hits = storage.search(search.scope, &criteria, after, limit.saturating_add(1))?;
-            let servers = if asks_servers {
+            let approved = match &target {
+                Some(target) if asks_servers => target.current(&self.shared, &*storage)?,
+                _ => asks_servers,
+            };
+            let servers = if approved {
                 searchable(&*storage, search.scope)?
             } else {
                 BTreeMap::new()
@@ -516,7 +602,13 @@ impl Engine {
         let mut more = hits.len() > page;
         if servers.is_empty() {
             hits.truncate(page);
-            return self.with_snippets(hits, more, remote, &criteria, Vec::new());
+            return self.with_snippets(
+                hits,
+                more,
+                RemoteSearch::NotRequested,
+                &criteria,
+                Vec::new(),
+            );
         }
         let mut remote = RemoteSearch::Complete;
         let mut snippets = Vec::new();
@@ -543,7 +635,7 @@ impl Engine {
                 after,
                 limit,
             };
-            match self.server_hits(account, &mailboxes, &narrowed, &page) {
+            match self.server_hits(account, &mailboxes, &narrowed, &page, target.as_ref()) {
                 Ok(found) => {
                     snippets.extend(found.snippets);
                     more |= found.reached.is_some();
@@ -566,10 +658,16 @@ impl Engine {
                         hits.push(summary);
                     }
                 }
+                Err(Error::SearchTargetChanged | Error::SyncStopped) if target.is_some() => {
+                    // A connection may already have searched the approved
+                    // server before a retry encountered the changed target.
+                    remote = RemoteSearch::Failed(Error::SearchTargetChanged.into());
+                }
                 // Nor can one that cannot be signed in to.
                 Err(
                     error @ (Error::Remote(_)
                     | Error::SyncUnavailable(_)
+                    | Error::DownloadsHeld
                     | Error::FetchTimedOut
                     | Error::Auth(_)
                     | Error::PasswordMissing(_)
@@ -609,12 +707,14 @@ impl Engine {
         mailboxes: &[MailboxId],
         narrowed: &SearchCriteria,
         page: &SearchPage<'_>,
+        target: Option<&Arc<SearchTarget>>,
     ) -> Result<ServerHits, Error> {
         let mut limit = page.limit;
         loop {
             let request = Request::Search {
                 mailboxes: mailboxes.to_vec(),
                 criteria: narrowed.clone(),
+                approval: target.cloned().map(SearchApproval::new),
                 limit,
             };
             let (mut hits, snippets) = self.shared.ask(account, request).and_then(Reply::hits)?;
@@ -624,6 +724,11 @@ impl Engine {
             hits.retain(|hit| page.after.is_none_or(|after| (hit.date, hit.id) < after));
             {
                 let storage = self.shared.lock()?;
+                if let Some(target) = target
+                    && !target.current(&self.shared, &*storage)?
+                {
+                    return Err(Error::SearchTargetChanged);
+                }
                 leave_out_other_dates(&*storage, page.criteria, &mut hits)?;
                 leave_out_shown_copies(&*storage, page, &mut hits)?;
             }
@@ -848,7 +953,10 @@ fn searchable(
         }
     };
     mailboxes.retain(|stored| {
-        stored.mailbox.selectable && !stored.local && !ops::is_placeholder(&stored.remote)
+        stored.mailbox.selectable
+            && stored.mailbox.rights.is_none_or(|rights| rights.read)
+            && !stored.local
+            && !ops::is_placeholder(&stored.remote)
     });
     let mut labelled = BTreeSet::new();
     if matches!(scope, SearchScope::All | SearchScope::Account(_)) {
@@ -879,20 +987,6 @@ fn searchable(
         }
     }
     Ok(servers)
-}
-
-/// Whether only the messages stored here can be judged against `criteria`:
-/// the names and types of files are indexed with the text of the bodies
-/// read here, and no server is asked to match them.
-fn judged_here_only(criteria: &SearchCriteria) -> bool {
-    criteria.tag.is_some()
-        || [&criteria.attachment_name, &criteria.attachment_type]
-            .into_iter()
-            .any(|criterion| {
-                criterion
-                    .as_deref()
-                    .is_some_and(|text| !text.trim().is_empty())
-            })
 }
 
 /// `criteria` narrowed to the dates a cursor leaves: its own second or

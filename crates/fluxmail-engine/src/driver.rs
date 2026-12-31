@@ -11,14 +11,14 @@
 //! this module are the only places that name a protocol.
 
 use std::ops::ControlFlow;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use fluxmail_proto::{
-    AccountId, AclEntry, AclRights, Correspondent, Event, Identity, IdentityFields, JmapAccount,
-    KeywordColor, KeywordHue, MailboxId, MessageBody, MessageFlags, MessageId, MessageSummary,
-    PartId, Quota, QuotaLimit, QuotaRoot, SearchCriteria, SearchSnippet, ServerSettings,
-    SharingPrincipal, Vacation,
+    AccountId, AclEntry, AclRights, Correspondent, EmailAddress, Event, Identity, IdentityFields,
+    JmapAccount, KeywordColor, KeywordHue, MailboxId, MessageBody, MessageFlags, MessageId,
+    MessageSummary, PartId, Quota, QuotaLimit, QuotaRoot, SearchCriteria, SearchSnippet,
+    ServerSettings, SharingPrincipal, Vacation,
 };
 
 use crate::idle::IdleStop;
@@ -142,6 +142,8 @@ pub(crate) enum Request {
         mailboxes: Vec<MailboxId>,
         criteria: SearchCriteria,
         limit: u32,
+        /// Travels with the search across reconnects and folder boundaries.
+        approval: Option<SearchApproval>,
     },
     /// The account's quotas.
     Quota,
@@ -479,6 +481,33 @@ impl Reply {
     }
 }
 
+/// Identifies the server and mailbox of an approved search. This carries
+/// only the same public settings as an account listing, never a password.
+#[derive(PartialEq, Eq)]
+pub(crate) struct SearchTarget {
+    pub(crate) account: AccountId,
+    pub(crate) address: EmailAddress,
+    pub(crate) settings: ServerSettings,
+}
+
+impl std::fmt::Debug for SearchTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchTarget")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SearchTarget {
+    pub(crate) fn current(&self, shared: &Shared, storage: &dyn Storage) -> Result<bool, Error> {
+        Ok(!matches!(self.settings, ServerSettings::Pop3(_))
+            && storage.account(self.account)?.is_some_and(|account| {
+                account.address == self.address && account.settings.as_ref() == Some(&self.settings)
+            })
+            && shared.permits_checked_search(self.account))
+    }
+}
+
 /// A [`Request`] and where its answer goes.
 #[derive(Debug)]
 pub(crate) struct Job {
@@ -487,15 +516,79 @@ pub(crate) struct Job {
     pub(crate) abandon: Abandon,
 }
 
+/// Permission to send the search terms to this account for this request.
+#[derive(Debug)]
+pub(crate) struct SearchApproval {
+    target: Arc<SearchTarget>,
+    pub(crate) expired: Abandon,
+}
+
+impl SearchApproval {
+    pub(crate) fn new(target: Arc<SearchTarget>) -> Self {
+        Self {
+            target,
+            expired: Abandon::default(),
+        }
+    }
+
+    /// Recheck the active account immediately before submitting terms.
+    /// A login, opening a folder or a previous search can take a while.
+    pub(crate) fn check(&self, ctx: &Ctx<'_>) -> Result<(), Error> {
+        self.check_in(ctx, &*ctx.lock()?)
+    }
+
+    /// A response can race a switch to another server or delegated mailbox.
+    /// Verify its destination under the same lock that will save its hits.
+    pub(crate) fn check_in(&self, ctx: &Ctx<'_>, storage: &dyn Storage) -> Result<(), Error> {
+        if self.target.account != ctx.account || !self.target.current(ctx.shared, storage)? {
+            return Err(Error::SearchTargetChanged);
+        }
+        // Even acquiring the storage lock can outlive the caller.
+        if self.expired.is_abandoned() {
+            return Err(Error::FetchTimedOut);
+        }
+        Ok(())
+    }
+}
+
+impl Request {
+    pub(crate) fn search_approval(&self) -> Option<&SearchApproval> {
+        match self {
+            Self::Search { approval, .. } => approval.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// A reused connection may still point to the old server. Conversely,
+    /// a deferred request may predate the current connection.
+    pub(crate) fn check_target(
+        &self,
+        ctx: &Ctx<'_>,
+        live: Option<&SearchTarget>,
+    ) -> Result<(), Error> {
+        if let Some(approval) = self.search_approval() {
+            if live.is_some_and(|live| live != approval.target.as_ref()) {
+                return Err(Error::SearchTargetChanged);
+            }
+            approval.check(ctx)?;
+        }
+        Ok(())
+    }
+}
+
 impl Job {
-    /// Whether the answer is not worth getting any more. A file nobody waits
-    /// for is not, nor what is read without storing it; anything else is
-    /// kept for later all the same.
+    /// Skip abandoned file reads, uncached requests and expired one-off
+    /// searches. Other requests can populate the cache after callers leave.
     pub(crate) fn is_abandoned(&self) -> bool {
+        if let Some(approval) = self.request.search_approval() {
+            return approval.expired.is_abandoned();
+        }
         matches!(
             self.request,
             Request::Part { .. }
                 | Request::PartRange { .. }
+                | Request::Source { .. }
+                | Request::Search { .. }
                 | Request::List { .. }
                 | Request::Heads { .. }
                 | Request::Raw { .. }
@@ -596,18 +689,33 @@ pub(crate) trait Driver: Serve + Send {
     fn hang_up(&mut self);
 }
 
+/// The exact configuration that opened the connection stays with it. Reading
+/// it back from storage after login would race a concurrent reconfiguration.
+pub(crate) struct Connected {
+    pub(crate) live: Box<dyn Driver>,
+    pub(crate) target: SearchTarget,
+}
+
 /// Logs the account of `ctx` in and returns its driver.
-pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Box<dyn Driver>, Error> {
+pub(crate) fn connect(ctx: &Ctx<'_>) -> Result<Connected, Error> {
     let id = ctx.account;
     let account = ctx.lock()?.account(id)?.ok_or(Error::AccountNotFound(id))?;
     let settings = account.settings.ok_or(Error::AccountNotConfigured(id))?;
-    match &settings {
+    let live = match &settings {
         ServerSettings::Imap(imap) => imap::connect(ctx, imap),
         ServerSettings::Pop3(pop3) => pop3::connect(ctx, pop3),
         ServerSettings::Jmap(jmap) => jmap::connect(ctx, jmap),
         ServerSettings::Graph(graph) => graph::connect(ctx, graph),
         ServerSettings::Gmail(gmail) => gmail::connect(ctx, gmail, account.address.as_str()),
-    }
+    }?;
+    Ok(Connected {
+        live,
+        target: SearchTarget {
+            account: id,
+            address: account.address,
+            settings,
+        },
+    })
 }
 
 /// Whether the protocol of `settings` can keep contacts next to the mail

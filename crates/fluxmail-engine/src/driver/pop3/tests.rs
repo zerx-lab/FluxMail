@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fluxmail_proto::{
-    Auth, Command, Endpoint, Event, FailureKind, FlagChange, MailboxId, MailboxRole, MessageId,
-    MessageScope, OAuthProvider, PartId, Query, Response, SearchCriteria, Security, ServerSettings,
-    SyncState,
+    Auth, Command, Endpoint, Event, Failure, FailureKind, FlagChange, MailboxId, MailboxRole,
+    MessageId, MessageScope, OAuthProvider, PartId, Query, RemoteSearch, Response, Search,
+    SearchCriteria, SearchScope, Security, ServerSettings, SyncState,
 };
 
 use super::*;
@@ -387,6 +387,21 @@ impl Rig {
             .id
     }
 
+    /// How many messages the inbox holds.
+    fn count(&self) -> u32 {
+        let inbox = self.inbox();
+        self.shared
+            .lock()
+            .unwrap()
+            .mailboxes(Some(self.account))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.mailbox.id == inbox)
+            .unwrap()
+            .mailbox
+            .total
+    }
+
     fn sync(&mut self) -> Result<(), Error> {
         self.driver.sync(
             &Ctx {
@@ -497,6 +512,94 @@ fn sync_fetches_a_window_then_older_and_does_not_confuse_session_numbers() {
 }
 
 #[test]
+fn held_downloads_keep_new_originals_on_the_server_until_released() {
+    let mut rig = Rig::new(Pop3Retention::DeleteAfterDownload, 5);
+    rig.fake.deliver("a", "before the question");
+    rig.sync().unwrap();
+    assert!(rig.shared.lock().unwrap().hold_downloads(rig.account, true));
+
+    rig.fake.deliver("b", "while asked");
+    rig.sync().unwrap();
+    // Neither stored here nor deleted there.
+    assert_eq!(rig.count(), 1);
+    assert_eq!(rig.fake.remaining(), ["b"]);
+
+    assert!(
+        rig.shared
+            .lock()
+            .unwrap()
+            .hold_downloads(rig.account, false)
+    );
+    rig.sync().unwrap();
+    assert_eq!(rig.count(), 2);
+    assert!(rig.fake.remaining().is_empty());
+}
+
+#[test]
+fn a_hold_fails_server_fetches_with_its_own_reason_and_keeps_local_hits() {
+    let fixture = Fixture::new();
+    let account = fixture.account("ada@example.com").id;
+    let fake = Fake::default();
+    fake.deliver("a", "older");
+    fake.deliver("b", "newer");
+    let mut services = fixture.services();
+    services.pop3 = Box::new(fake.clone());
+    let engine = Engine::new(services, manual_sync(1));
+    let events = engine.subscribe();
+    engine
+        .execute(Command::ConfigureAccount {
+            id: account,
+            settings: ServerSettings::Pop3(settings(Pop3Retention::Keep)),
+            secret: Some(PASSWORD.to_owned()),
+        })
+        .unwrap();
+    wait_idle(&events);
+    engine
+        .execute(Command::HoldDownloads {
+            id: account,
+            hold: true,
+        })
+        .unwrap();
+
+    let Response::Mailboxes(boxes) = engine.query(Query::Mailboxes).unwrap() else {
+        panic!("not mailboxes");
+    };
+    let inbox = boxes
+        .iter()
+        .find(|mailbox| mailbox.role == MailboxRole::Inbox)
+        .unwrap()
+        .id;
+    let older = engine
+        .execute(Command::FetchOlder {
+            mailbox: inbox,
+            count: 1,
+        })
+        .unwrap_err();
+    assert_eq!(Failure::from(older).kind, FailureKind::DownloadsHeld);
+
+    // A server search keeps what is here and says why it got no further.
+    let search = Query::Search(Search {
+        scope: SearchScope::Account(account),
+        criteria: SearchCriteria {
+            from: Some("sender@example.test".to_owned()),
+            ..SearchCriteria::default()
+        },
+        remote: true,
+        limit: 10,
+        cursor: None,
+    });
+    let Response::Search(found) = engine.query(search).unwrap() else {
+        panic!("not a search");
+    };
+    assert_eq!(found.messages.len(), 1);
+    assert!(
+        matches!(&found.remote, RemoteSearch::Failed(failure) if failure.kind == FailureKind::DownloadsHeld),
+        "{:?}",
+        found.remote
+    );
+}
+
+#[test]
 fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
     let mut rig = Rig::new(Pop3Retention::Keep, 1);
     for uid in ["a", "b", "c", "d"] {
@@ -506,6 +609,7 @@ fn sparse_search_does_not_move_the_history_boundary_or_hide_unseen_mail() {
     rig.sync().unwrap();
     let inbox = rig.inbox();
     rig.serve(&Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria: SearchCriteria {
             subject: Some("a".to_owned()),
@@ -559,6 +663,7 @@ fn new_mail_a_search_downloads_is_still_announced_and_old_mail_is_not() {
     rig.fake.deliver("new-match", "new-match");
     let inbox = rig.inbox();
     rig.serve(&Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria: SearchCriteria {
             subject: Some("match".to_owned()),
@@ -1031,6 +1136,7 @@ fn a_search_by_date_finds_older_mail_without_a_date() {
         let since = rig.clock.now() - 60;
         let found = rig
             .serve(&Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria: SearchCriteria {
                     since: Some(since),
@@ -1062,6 +1168,7 @@ fn a_search_goes_on_past_a_message_the_server_does_not_hand_out() {
         .insert("a".to_owned());
     let inbox = rig.inbox();
     let request = Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria: SearchCriteria {
             body: Some("Body for".to_owned()),
@@ -1160,6 +1267,7 @@ fn remote_search_uses_top_or_retr_and_keeps_only_whole_hits() {
         let inbox = rig.inbox();
         let found = rig
             .serve(&Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria: SearchCriteria {
                     subject: Some("SEARCH".to_owned()),
@@ -1195,6 +1303,7 @@ fn search_keeps_even_nonmatching_messages_the_server_may_drop_once_retrieved() {
     let inbox = rig.inbox();
     let found = rig
         .serve(&Request::Search {
+            approval: None,
             mailboxes: vec![inbox],
             criteria: SearchCriteria {
                 subject: Some("search".to_owned()),

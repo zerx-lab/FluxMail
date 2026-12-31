@@ -1069,6 +1069,38 @@ pub struct MessageSource {
     pub raw: Bytes,
 }
 
+/// The largest explicit selection checked in one offline reading preview.
+pub const MAX_ORIGINALS: usize = 10_000;
+/// Bound the work and data usage of a folder download. The next preview
+/// advances over messages already kept in full.
+pub const ORIGINALS_PER_FOLDER: u32 = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalScope {
+    /// Exact local copies, including those already on disk.
+    Selection(Vec<MessageId>),
+    /// Newest missing originals among messages already synced in one folder.
+    Folder(MailboxId),
+    /// Apply the limit to the server's estimate *before* taking a page.
+    /// Excludes messages with unknown size, even when the limit is zero.
+    FolderUpTo { mailbox: MailboxId, max_bytes: u32 },
+}
+
+/// A small local snapshot for offline reading. A search hit, a server preview
+/// and an individually cached attachment do not constitute a complete source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailOriginal {
+    pub message: MessageId,
+    pub account: AccountId,
+    pub mailbox: MailboxId,
+    /// Changes when the source named by this message changes.
+    pub generation: u64,
+    /// Server estimate, in bytes. Zero means the size is unknown.
+    pub size: u32,
+    pub local: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

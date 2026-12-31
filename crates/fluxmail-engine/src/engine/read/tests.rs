@@ -8,6 +8,8 @@ use crate::engine::rig::{Rig, server};
 use crate::testing::{Call, Fixture, manual_sync, seen, unseen};
 use crate::{Engine, Error, MessageText, NewMessage, Storage};
 
+mod checked;
+
 fn message(subject: &str, date: &str) -> Vec<u8> {
     format!(
         "Date: {date}\r\nFrom: Bob <bob@example.org>\r\nTo: Ada <ada@example.com>\r\n\
@@ -81,8 +83,31 @@ fn a_tag_filter_is_judged_here_and_not_sent_to_servers() {
         tag: Some(TagId::new(1)),
         ..SearchCriteria::default()
     };
-    assert!(super::judged_here_only(&mutual));
-    assert!(!super::judged_here_only(&SearchCriteria::default()));
+    assert!(mutual.local_only());
+    assert!(!SearchCriteria::default().local_only());
+}
+
+#[test]
+fn a_remote_request_for_a_local_folder_keeps_hits_without_claiming_a_server_answer() {
+    let rig = Rig::new(server());
+    let mut storage = rig.fx.storage.clone();
+    let owner = rig.mailbox("INBOX").account;
+    let folder = storage
+        .create_local_mailbox(owner, vec!["Local".into()], MailboxRole::Other)
+        .unwrap()
+        .mailbox
+        .id;
+    storage.seed_message(folder, 1, "Local chart", 1);
+    rig.fx.server.clear_calls();
+    let mut request = search(SearchScope::Mailbox(folder), SearchCriteria::default(), 10);
+    request.remote = true;
+    let result = run(&rig, request).unwrap();
+    assert_eq!(subjects(&result), ["Local chart"]);
+    assert_eq!(result.remote, RemoteSearch::NotRequested);
+    assert!(rig.fx.server.calls().iter().all(|call| !matches!(
+        call,
+        Call::Search(_) | Call::SearchMailboxes(_) | Call::SearchFetch { .. }
+    )));
 }
 
 #[test]
@@ -615,6 +640,42 @@ fn unread_and_flagged_filters_combine_with_a_role_and_a_cursor() {
     let mut flat: Vec<&str> = paged.iter().flatten().map(String::as_str).collect();
     flat.sort_unstable();
     assert_eq!(flat, ["Unread one", "Unread two"]);
+}
+
+#[test]
+fn original_availability_is_local_even_if_a_search_asks_for_server_results() {
+    let fx = server();
+    for subject in ["Flight", "Ticket"] {
+        fx.server.deliver_raw(
+            "INBOX",
+            &message(subject, "Mon, 01 Dec 2025 11:00:00 +0000"),
+            unseen(),
+        );
+    }
+    let rig = Rig::new(fx);
+    let inbox = rig.mailbox("INBOX").id;
+    let id = rig.id_of(inbox, "Flight");
+    rig.engine.query(Query::MessageSource { id }).unwrap();
+    rig.fx.server.clear_calls();
+    for (ready, expected) in [(true, "Flight"), (false, "Ticket")] {
+        let mut request = search(
+            SearchScope::All,
+            SearchCriteria {
+                local_original: Some(ready),
+                ..SearchCriteria::default()
+            },
+            1,
+        );
+        request.remote = true;
+        let result = run(&rig, request).unwrap();
+        assert_eq!(result.remote, RemoteSearch::NotRequested);
+        assert_eq!(subjects(&result), [expected]);
+        assert!(result.next.is_none());
+    }
+    assert!(rig.fx.server.calls().iter().all(|call| !matches!(
+        call,
+        Call::Search(_) | Call::SearchMailboxes(_) | Call::SearchFetch { .. }
+    )));
 }
 
 #[test]

@@ -1,11 +1,17 @@
 //! The dialog with every field of an event, and the drafts that save, move
 //! and bring back events.
 
+pub(super) mod free;
+mod participants;
+mod reminders;
+pub(super) mod reuse;
+
 use std::rc::Rc;
 
 use fluxmail_proto::{
     CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
-    CalendarOccurrence, EventReminder, EventTime, EventZone, ParticipationStatus,
+    CalendarOccurrence, EventOverride, EventReminder, EventTime, EventZone, MessageId, Participant,
+    ParticipationStatus,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -36,8 +42,18 @@ pub(super) enum Edit {
     New {
         when: When,
         title: String,
+        message: Option<MessageId>,
         calendar: Option<CalendarId>,
         failed: Option<Message>,
+    },
+    /// Only the visible details of one occurrence, on a new date.
+    Reuse {
+        when: When,
+        calendar: Option<CalendarId>,
+        title: String,
+        location: String,
+        description: String,
+        reminders: Vec<EventReminder>,
     },
     /// The whole event, and the occurrence of it that was pressed.
     Event {
@@ -49,7 +65,7 @@ pub(super) enum Edit {
 impl Edit {
     fn event(&self) -> Option<&CalendarEvent> {
         match self {
-            Self::New { .. } => None,
+            Self::New { .. } | Self::Reuse { .. } => None,
             Self::Event { event, .. } => Some(event),
         }
     }
@@ -62,33 +78,16 @@ pub(super) fn overlay(planner: Planner) -> impl IntoElement {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reminder {
-    None,
-    Before(u32),
-    /// Several, or a time this menu does not offer: kept as they are.
-    Kept,
-}
-
-const REMINDERS: [(Reminder, &str); 7] = [
-    (Reminder::None, "calendar.reminder.none"),
-    (Reminder::Before(0), "calendar.reminder.start"),
-    (Reminder::Before(5), "calendar.reminder.5"),
-    (Reminder::Before(10), "calendar.reminder.10"),
-    (Reminder::Before(15), "calendar.reminder.15"),
-    (Reminder::Before(30), "calendar.reminder.30"),
-    (Reminder::Before(60), "calendar.reminder.60"),
-];
-
 /// When a reminder comes, as the form's menu calls it where that has it.
 pub(super) fn reminder_text(minutes: u32) -> String {
     const HOUR: u32 = 60;
     const DAY: u32 = 24 * HOUR;
-    let offered = REMINDERS
+    let offered = reminders::PRESETS
         .iter()
-        .find(|(offered, _)| *offered == Reminder::Before(minutes));
+        .find(|(offered, _)| *offered == Some(minutes));
     match offered {
         Some((_, key)) => nsh_core::t!(*key),
+        None if minutes == 1 => nsh_core::t!("calendar.team.reminders.minute"),
         None if minutes == DAY => nsh_core::t!("calendar.reminder.day"),
         None if minutes.is_multiple_of(DAY) => {
             nsh_core::t!("calendar.reminder.days", count = minutes / DAY)
@@ -100,42 +99,25 @@ pub(super) fn reminder_text(minutes: u32) -> String {
     }
 }
 
-impl Reminder {
-    fn of(event: &CalendarEvent) -> Self {
-        Self::from_list(&event.reminders)
-    }
-
-    fn from_list(reminders: &[EventReminder]) -> Self {
-        match reminders {
-            [] => Self::None,
-            [one] => {
-                let choice = Self::Before(one.minutes_before);
-                if REMINDERS.iter().any(|(offered, _)| *offered == choice) {
-                    choice
-                } else {
-                    Self::Kept
-                }
-            }
-            _ => Self::Kept,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Repeat {
     Never,
     Daily,
+    Weekdays,
     Weekly,
+    Biweekly,
     Monthly,
     Yearly,
     /// A rule this menu does not offer: kept as it is.
     Kept,
 }
 
-const REPEATS: [(Repeat, &str); 5] = [
+const REPEATS: [(Repeat, &str); 7] = [
     (Repeat::Never, "calendar.repeat.none"),
     (Repeat::Daily, "calendar.repeat.daily"),
+    (Repeat::Weekdays, "calendar.repeat.weekdays"),
     (Repeat::Weekly, "calendar.repeat.weekly"),
+    (Repeat::Biweekly, "calendar.repeat.biweekly"),
     (Repeat::Monthly, "calendar.repeat.monthly"),
     (Repeat::Yearly, "calendar.repeat.yearly"),
 ];
@@ -147,11 +129,17 @@ impl Repeat {
         match self {
             Self::Never | Self::Kept => None,
             Self::Daily => Some("FREQ=DAILY".to_owned()),
-            Self::Weekly => {
+            Self::Weekdays => Some("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR".to_owned()),
+            Self::Weekly | Self::Biweekly => {
                 let code = usize::try_from(day.weekday().to_monday_zero_offset())
                     .ok()
                     .and_then(|index| CODES.get(index))?;
-                Some(format!("FREQ=WEEKLY;BYDAY={code}"))
+                let interval = if self == Self::Biweekly {
+                    ";INTERVAL=2"
+                } else {
+                    ""
+                };
+                Some(format!("FREQ=WEEKLY{interval};BYDAY={code}"))
             }
             Self::Monthly => Some(format!("FREQ=MONTHLY;BYMONTHDAY={}", day.day())),
             Self::Yearly => Some(format!(
@@ -162,18 +150,57 @@ impl Repeat {
         }
     }
 
-    fn of(event: &CalendarEvent, day: Option<Date>) -> Self {
+    fn of(event: &CalendarEvent, day: Option<Date>) -> (Self, String) {
         let Some(rule) = event.recurrence.as_deref() else {
-            return Self::Never;
+            return (Self::Never, String::new());
         };
-        REPEATS
+        // Recognize only rules the form can reproduce. In particular, an
+        // imported custom UNTIL or a different BYDAY must stay intact.
+        let (base, count) = rule
+            .rsplit_once(";COUNT=")
+            .filter(|(_, count)| {
+                count
+                    .parse::<u32>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == *count)
+            })
+            .unwrap_or((rule, ""));
+        let repeat = REPEATS
             .iter()
             .map(|(repeat, _)| *repeat)
             .find(|repeat| {
+                if *repeat == Self::Weekdays
+                    && day.is_some_and(|date| date.weekday().to_monday_zero_offset() >= 5)
+                {
+                    return false;
+                }
                 day.and_then(|day| repeat.rule(day))
-                    .is_some_and(|offered| offered == rule)
+                    .is_some_and(|offered| offered == base)
             })
-            .unwrap_or(Self::Kept)
+            .unwrap_or(Self::Kept);
+        if repeat == Self::Kept {
+            (repeat, String::new())
+        } else {
+            (repeat, count.to_owned())
+        }
+    }
+
+    fn limited(self, day: Date, count: &str) -> Result<Option<String>, &'static str> {
+        if self == Self::Weekdays && day.weekday().to_monday_zero_offset() >= 5 {
+            return Err("calendar.repeat.weekday_start");
+        }
+        let Some(mut rule) = self.rule(day) else {
+            return Ok(None);
+        };
+        let text = count.trim();
+        if !text.is_empty() {
+            let count = text
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0 && text.bytes().all(|c| c.is_ascii_digit()))
+                .ok_or("calendar.repeat.invalid_count")?;
+            rule.push_str(&format!(";COUNT={count}"));
+        }
+        Ok(Some(rule))
     }
 }
 
@@ -184,18 +211,20 @@ struct Fields {
     title: String,
     location: String,
     description: String,
+    attendees: Rc<Vec<Participant>>,
     /// Instants. Of a whole-day event only the days count, the end's being
     /// its last day.
     start: Option<i64>,
     end: Option<i64>,
     all_day: bool,
     calendar: Option<CalendarId>,
-    reminder: Reminder,
+    reminders: Rc<Vec<EventReminder>>,
     repeat: Repeat,
+    count: String,
 }
 
 /// The instant of an event's time here; a floating one is this zone's.
-fn instant(time: &EventTime) -> Option<i64> {
+pub(super) fn instant(time: &EventTime) -> Option<i64> {
     match time.zone {
         EventZone::Floating => Timestamp::from_second(time.seconds)
             .ok()?
@@ -243,14 +272,26 @@ fn own_day(start: &EventTime) -> Option<Date> {
 
 /// How often `event` repeats, as the form's menu calls it.
 pub(super) fn repeat_text(event: &CalendarEvent) -> String {
-    let repeat = Fields::of(event).repeat;
-    REPEATS
+    let fields = Fields::of(event);
+    let repeat = fields.repeat;
+    let name = REPEATS
         .iter()
         .find(|(offered, _)| *offered == repeat)
         .map_or_else(
             || nsh_core::t!("calendar.repeat.custom"),
             |(_, key)| nsh_core::t!(*key),
+        );
+    if fields.count.is_empty() {
+        name
+    } else if fields.count.trim() == "1" {
+        nsh_core::t!("calendar.repeat.finite_one", repeat = name)
+    } else {
+        nsh_core::t!(
+            "calendar.repeat.finite",
+            repeat = name,
+            count = fields.count
         )
+    }
 }
 
 /// Whether `occurrence` of the series `event` can only go to `when` by
@@ -282,7 +323,7 @@ pub(super) fn moves_alone(
     match series.repeat {
         // The rule names its days itself: a move to another day leaves it
         // behind.
-        Repeat::Kept => old != new,
+        Repeat::Kept | Repeat::Weekdays => old != new,
         // The rule takes the day of the month its series starts on, which
         // is not `new` where a month's end lies between them; between `old`
         // and `new`, the others would not all go as far.
@@ -294,7 +335,7 @@ pub(super) fn moves_alone(
                         || series.repeat == Repeat::Yearly && start.month() != new.month()
                 })
         }
-        Repeat::Never | Repeat::Daily | Repeat::Weekly => false,
+        Repeat::Never | Repeat::Daily | Repeat::Weekly | Repeat::Biweekly => false,
     }
 }
 
@@ -318,6 +359,7 @@ pub(super) fn new_event(
     let edit = Edit::New {
         when,
         title: title.clone(),
+        message: None,
         calendar,
         failed: None,
     };
@@ -387,11 +429,10 @@ fn carried_start(
     model::days_later(start, days, zone)
 }
 
-/// What brings `event` back as it was, over the one it is now, or, once it
-/// is deleted, as a new one.
-pub(super) fn restored(event: &CalendarEvent, deleted: bool) -> CalendarEventDraft {
+/// Returns a move or a change to one occurrence to its previous state.
+pub(super) fn restored(event: &CalendarEvent) -> CalendarEventDraft {
     CalendarEventDraft {
-        id: (!deleted).then_some(event.id),
+        id: Some(event.id),
         recurrence_id: None,
         calendar: event.calendar,
         summary: event.summary.clone(),
@@ -418,18 +459,38 @@ impl Fields {
                 when,
                 calendar: chosen,
                 ..
+            }
+            | Edit::Reuse {
+                when,
+                calendar: chosen,
+                ..
             } => {
                 let mut fields = Self {
                     title: String::new(),
                     location: String::new(),
                     description: String::new(),
+                    attendees: Rc::default(),
                     start: None,
                     end: None,
                     all_day: false,
                     calendar: chosen.or(calendar),
-                    reminder: Reminder::Before(10),
+                    reminders: Rc::new(vec![EventReminder { minutes_before: 10 }]),
                     repeat: Repeat::Never,
+                    count: String::new(),
                 };
+                if let Edit::Reuse {
+                    title,
+                    location,
+                    description,
+                    reminders,
+                    ..
+                } = edit
+                {
+                    fields.title.clone_from(title);
+                    fields.location.clone_from(location);
+                    fields.description.clone_from(description);
+                    fields.reminders = Rc::new(reminders.clone());
+                }
                 fields.take(*when);
                 fields
             }
@@ -443,12 +504,14 @@ impl Fields {
             title: event.summary.clone(),
             location: event.location.clone().unwrap_or_default(),
             description: event.description.clone().unwrap_or_default(),
+            attendees: Rc::new(event.attendees.clone()),
             start: instant(&event.start),
             end: instant(&event.end),
             all_day: false,
             calendar: Some(event.calendar),
-            reminder: Reminder::of(event),
+            reminders: Rc::new(event.reminders.clone()),
             repeat: Repeat::Never,
+            count: String::new(),
         };
         if event.start.all_day {
             fields.take(When {
@@ -457,7 +520,7 @@ impl Fields {
                 all_day: true,
             });
         }
-        fields.repeat = Repeat::of(event, own_day(&event.start));
+        (fields.repeat, fields.count) = Repeat::of(event, own_day(&event.start));
         fields
     }
 
@@ -487,7 +550,8 @@ impl Fields {
             title: occurrence.summary.clone(),
             location: occurrence.location.clone().unwrap_or_default(),
             description: occurrence.description.clone().unwrap_or_default(),
-            reminder: Reminder::from_list(&occurrence.reminders),
+            attendees: Rc::new(occurrence.attendees.clone()),
+            reminders: Rc::new(occurrence.reminders.clone()),
             ..Self::of(event)
         };
         fields.take(When::of(occurrence));
@@ -514,29 +578,61 @@ impl Fields {
             title: kept(self.title, &old.title, &next.title),
             location: kept(self.location, &old.location, &next.location),
             description: kept(self.description, &old.description, &next.description),
+            // A guest of this occurrence must never silently become a
+            // participant of the entire series, or vice versa.
+            attendees: Rc::clone(&next.attendees),
             start,
             end,
             all_day,
             calendar: next.calendar,
-            reminder: kept(self.reminder, &old.reminder, &next.reminder),
+            reminders: Rc::clone(&next.reminders),
             repeat: next.repeat,
+            count: next.count.clone(),
         }
     }
 
     /// What the person changed since `base`, over the event as it is in
     /// `latest`.
-    fn rebased(&self, base: &Self, latest: &Self) -> Self {
+    fn rebased(&self, base: &Self, latest: &Self) -> Result<Self, &'static str> {
+        // Unlike a switch of scope, a refresh keeps edits to the guest list,
+        // alerts and rule. Don't lose an answer or combine unrelated edits to
+        // the same list or recurrence rule.
+        fn reconcile<T: PartialEq>(mine: T, old: T, next: T) -> Result<T, &'static str> {
+            if mine == old {
+                Ok(next)
+            } else if next == old || next == mine {
+                Ok(mine)
+            } else {
+                Err("calendar.team.changed")
+            }
+        }
+        let (repeat, count) = reconcile(
+            (self.repeat, &self.count),
+            (base.repeat, &base.count),
+            (latest.repeat, &latest.count),
+        )?;
         let carried = self.clone().carried(base, latest, Some);
         // An end changed on its own is what the person chose: it does not move
         // along with a start that changed elsewhere.
         let end_alone =
             self.end != base.end && (self.start, self.all_day) == (base.start, base.all_day);
-        Self {
+        Ok(Self {
             end: if end_alone { self.end } else { carried.end },
             calendar: kept(self.calendar, &base.calendar, &latest.calendar),
-            repeat: kept(self.repeat, &base.repeat, &latest.repeat),
+            attendees: Rc::clone(reconcile(
+                &self.attendees,
+                &base.attendees,
+                &latest.attendees,
+            )?),
+            reminders: Rc::clone(reconcile(
+                &self.reminders,
+                &base.reminders,
+                &latest.reminders,
+            )?),
+            repeat,
+            count: count.clone(),
             ..carried
-        }
+        })
     }
 
     /// Its end once it starts at `start`, as long as it is.
@@ -579,7 +675,8 @@ impl Fields {
         (days.0 <= days.1).then_some(days)
     }
 
-    /// The time taken, `None` while it does not end after it starts.
+    /// The time taken, `None` while it ends before it starts, or a whole day
+    /// with it.
     fn interval(&self) -> Option<(i64, i64)> {
         if self.all_day {
             let (first, last) = self.days()?;
@@ -589,7 +686,7 @@ impl Fields {
             ));
         }
         let (start, end) = (self.start?, self.end?);
-        (start < end).then_some((start, end))
+        (start <= end).then_some((start, end))
     }
 
     /// When it takes place, as it is saved: by the clocks the series `event`
@@ -645,6 +742,13 @@ impl Fields {
         }
         let calendar = self.calendar.ok_or("calendar.calendar_required")?;
         let event = edit.event();
+        // Only an event that came without length is saved without one.
+        if !self.all_day
+            && self.start == self.end
+            && (event.is_none() || initial.start != initial.end)
+        {
+            return Err("calendar.end_after_start");
+        }
         let (mut start, mut end) = self.times(event).ok_or("calendar.end_after_start")?;
         let day = own_day(&start).ok_or("calendar.end_after_start")?;
         if scope == Scope::Occurrence
@@ -655,10 +759,20 @@ impl Fields {
             let unchanged = (self.start, self.end, self.all_day)
                 == (initial.start, initial.end, initial.all_day);
             let (single_start, single_end) = if unchanged {
-                (
-                    occurrence_time(occurrence.start, occurrence.all_day, &event.start.zone),
-                    occurrence_time(occurrence.end, occurrence.all_day, &event.end.zone),
-                )
+                // A moved meeting can name different zones from the series.
+                // Editing its notes must not rewrite those original times.
+                let change = occurrence_override(event, occurrence);
+                let moved = change.and_then(|change| change.start.as_ref());
+                let start = moved.cloned().unwrap_or_else(|| {
+                    occurrence_time(occurrence.start, occurrence.all_day, &event.start.zone)
+                });
+                let end = change
+                    .and_then(|change| change.end.clone())
+                    .unwrap_or_else(|| {
+                        let zone = moved.map_or(&event.end.zone, |start| &start.zone);
+                        occurrence_time(occurrence.end, occurrence.all_day, zone)
+                    });
+                (start, end)
             } else {
                 (start.clone(), end.clone())
             };
@@ -666,9 +780,28 @@ impl Fields {
                 let value = value.trim();
                 (!value.is_empty()).then(|| value.to_owned())
             };
+            let instance = occurrence_instance(event, occurrence);
+            let mut overrides = Vec::new();
+            if self.attendees != initial.attendees {
+                overrides.push(EventOverride {
+                    recurrence_id: instance.clone(),
+                    start: None,
+                    end: None,
+                    summary: None,
+                    location: None,
+                    description: None,
+                    reminders: None,
+                    cancelled: false,
+                    attendees: self.attendees.as_ref().clone(),
+                    replace_attendees: true,
+                    inherit_answers: false,
+                    invited_addresses: Vec::new(),
+                    message: None,
+                });
+            }
             return Ok(CalendarEventDraft {
                 id: Some(event.id),
-                recurrence_id: Some(occurrence_instance(event, occurrence)),
+                recurrence_id: Some(instance),
                 calendar: event.calendar,
                 summary: self.title.trim().to_owned(),
                 description: text(&self.description),
@@ -677,21 +810,15 @@ impl Fields {
                 end: Some(single_end),
                 recurrence: event.recurrence.clone(),
                 exdates: Vec::new(),
-                overrides: Vec::new(),
-                reminders: match self.reminder {
-                    Reminder::None => Vec::new(),
-                    Reminder::Before(minutes_before) => {
-                        vec![EventReminder { minutes_before }]
-                    }
-                    Reminder::Kept => occurrence.reminders.clone(),
-                },
+                overrides,
+                reminders: self.reminders.as_ref().clone(),
                 attendees: event.attendees.clone(),
                 message: event.message,
             });
         }
         let mut exdates = Vec::new();
         let mut overrides = Vec::new();
-        let mut recurrence = self.repeat.rule(day);
+        let mut recurrence = self.repeat.limited(day, &self.count)?;
         if let Some(event) = event {
             if self.repeat == Repeat::Kept {
                 recurrence.clone_from(&event.recurrence);
@@ -752,13 +879,13 @@ impl Fields {
             recurrence,
             exdates,
             overrides,
-            reminders: match self.reminder {
-                Reminder::None => Vec::new(),
-                Reminder::Before(minutes_before) => vec![EventReminder { minutes_before }],
-                Reminder::Kept => event.map(|e| e.reminders.clone()).unwrap_or_default(),
+            reminders: self.reminders.as_ref().clone(),
+            attendees: self.attendees.as_ref().clone(),
+            message: match edit {
+                Edit::New { message, .. } => *message,
+                Edit::Reuse { .. } => None,
+                Edit::Event { event, .. } => event.message,
             },
-            attendees: event.map(|e| e.attendees.clone()).unwrap_or_default(),
-            message: event.and_then(|e| e.message),
         })
     }
 }
@@ -846,7 +973,7 @@ async fn over_latest(
         Fields::new(&edit, None)
     };
     mine.rebased(base, &latest)
-        .draft(&edit, &latest, scope)
+        .and_then(|fields| fields.draft(&edit, &latest, scope))
         .map_err(Message::Label)
 }
 
@@ -876,7 +1003,26 @@ pub(super) fn occurrence_instance(
     event: &CalendarEvent,
     occurrence: &CalendarOccurrence,
 ) -> EventTime {
-    occurrence_time(occurrence.instance, event.start.all_day, &event.start.zone)
+    occurrence_override(event, occurrence).map_or_else(
+        || occurrence_time(occurrence.instance, event.start.all_day, &event.start.zone),
+        |change| change.recurrence_id.clone(),
+    )
+}
+
+/// The original recurrence id identifies the exception, even when it
+/// moved to another date or the file wrote the id in a different zone.
+pub(super) fn occurrence_override<'a>(
+    event: &'a CalendarEvent,
+    item: &CalendarOccurrence,
+) -> Option<&'a EventOverride> {
+    event.overrides.iter().find(|change| {
+        let id = &change.recurrence_id;
+        if id.all_day {
+            id.seconds == item.instance
+        } else {
+            instant(id) == Some(item.instance)
+        }
+    })
 }
 
 /// The start of `instance` once its series starts at `to` instead of `from`:
@@ -938,12 +1084,55 @@ impl Feedback {
     }
 }
 
-/// What the conflict check found for one interval.
+/// An occurrence can move independently of the rest of its series. The
+/// other occurrences must still reserve their time when it does.
+#[derive(Clone, Copy)]
+pub(super) struct Editing {
+    id: CalendarEventId,
+    instance: i64,
+    scope: Signal<Scope>,
+}
+
+fn blocks(planner: Planner, own: Option<Editing>, event: &CalendarOccurrence) -> bool {
+    let same = own.is_some_and(|own| {
+        event.event == own.id
+            && (own.scope.get() == Scope::Series || event.instance == own.instance)
+    });
+    !same && planner.answer(event) != Some(ParticipationStatus::Declined)
+}
+
+/// The clock, visible calendars and events can all change while the form
+/// is open. Only display the answer for the current range and revision.
 #[derive(Clone, PartialEq)]
-struct Conflicts {
-    interval: (i64, i64),
-    first: Option<Rc<CalendarOccurrence>>,
-    others: usize,
+struct Window {
+    from: i64,
+    to: i64,
+    zone: Option<String>,
+    revision: u64,
+}
+
+impl Window {
+    fn new(store: Store, (from, to): (i64, i64)) -> Self {
+        Self {
+            from,
+            to,
+            zone: ui::local_zone().iana_name().map(str::to_owned),
+            revision: store.calendar_revision(),
+        }
+    }
+
+    async fn events(&self, store: Store) -> Result<Rc<Vec<CalendarOccurrence>>, Message> {
+        // All-day dates use UTC midnight, so fetch a day beyond either edge
+        // and compare their actual local midnights when checking overlap.
+        store
+            .calendar_events(
+                self.from.saturating_sub(DAY),
+                self.to.saturating_add(DAY),
+                self.zone.clone(),
+            )
+            .await
+            .map(Rc::new)
+    }
 }
 
 /// What `interval` (tracked) overlaps in the calendars that show, but for
@@ -952,48 +1141,39 @@ struct Conflicts {
 pub(super) fn conflicts(
     planner: Planner,
     interval: Memo<Option<(i64, i64)>>,
-    own: Option<CalendarEventId>,
+    own: Option<Editing>,
 ) -> Memo<Option<String>> {
     let store = planner.store;
+    let window = computed(move || interval.get().map(|span| Window::new(store, span)));
     let found = resource(
-        move || interval.get(),
-        move |(from, to), _| async move {
-            let zone = untracked(ui::local_zone).iana_name().map(str::to_owned);
-            // Whole days are kept as UTC dates: a day more on each side
-            // finds them in every zone.
-            let near = store
-                .calendar_events(from.saturating_sub(DAY), to.saturating_add(DAY), zone)
-                .await?;
-            let mut over = near.into_iter().filter(|other| {
-                Some(other.event) != own
-                    && untracked(|| planner.answer(other)) != Some(ParticipationStatus::Declined)
-                    && When::of(other)
-                        .instants()
-                        .is_some_and(|(start, end)| start < to && end > from)
-            });
-            let first = over.next().map(Rc::new);
-            Ok::<_, Message>(Conflicts {
-                interval: (from, to),
-                first,
-                others: over.count(),
-            })
+        move || window.get(),
+        move |window, _| async move {
+            let events = window.events(store).await?;
+            Ok::<_, Message>((window, events))
         },
     );
     computed(move || {
-        let found = found.get()?;
-        if interval.get() != Some(found.interval) {
+        let (range, events) = found.get()?;
+        if found.loading() || found.error().is_some() || range != window.get()? {
             return None;
         }
-        let first = found.first?;
-        let time = When::of(&first).text();
-        Some(if found.others == 0 {
+        let mut over = events.iter().filter(|event| {
+            blocks(planner, own, event)
+                && When::of(event)
+                    .instants()
+                    .is_some_and(|(start, end)| start < range.to && end > range.from)
+        });
+        let first = over.next()?;
+        let time = When::of(first).text();
+        let others = over.count();
+        Some(if others == 0 {
             nsh_core::t!("calendar.conflict", name = &first.summary, time = time)
         } else {
             nsh_core::t!(
                 "calendar.conflict_more",
                 name = &first.summary,
                 time = time,
-                count = found.others
+                count = others
             )
         })
     })
@@ -1001,6 +1181,7 @@ pub(super) fn conflicts(
 
 fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let store = planner.store;
+    store.notifications().defer_sync();
     let owner = Owner::current();
     let first_calendar = planner.usual_calendar();
     let recurring = edit.event().is_some_and(|event| event.recurrence.is_some());
@@ -1018,27 +1199,33 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     };
     let (typed, failed) = match edit.as_ref() {
         Edit::New { title, failed, .. } => (title.clone(), failed.clone()),
-        Edit::Event { .. } => (opening.title.clone(), None),
+        Edit::Event { .. } | Edit::Reuse { .. } => (opening.title.clone(), None),
     };
     let title = signal(typed);
     let location = signal(opening.location.clone());
     let description = signal(opening.description.clone());
+    let attendees = signal(Rc::clone(&opening.attendees));
+    let roster = participants::Manager::new(store, attendees);
     let start = signal(opening.start);
     let end = signal(opening.end);
     let all_day = signal(opening.all_day);
     let calendar = signal(opening.calendar);
-    let reminder = signal(opening.reminder);
+    let reminders = signal(Rc::clone(&opening.reminders));
+    let alarms = reminders::Panel::new(reminders);
     let repeat = signal(opening.repeat);
+    let count = signal(opening.count.clone());
     let fields = move || Fields {
         title: title.get(),
         location: location.get(),
         description: description.get(),
+        attendees: attendees.get(),
         start: start.get(),
         end: end.get(),
         all_day: all_day.get(),
         calendar: calendar.get(),
-        reminder: reminder.get(),
+        reminders: reminders.get(),
         repeat: repeat.get(),
+        count: count.get(),
     };
     let work = signal(Work::Idle);
     let locked = move || work.get() != Work::Idle;
@@ -1049,7 +1236,11 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let held_start = signal(opening.start);
     // The calendar and the rule chosen for the series, while the form is
     // about one instance, which has neither of its own.
-    let held_series = stored((series_base.calendar, series_base.repeat));
+    let held_series = stored((
+        series_base.calendar,
+        series_base.repeat,
+        series_base.count.clone(),
+    ));
     // What the end is short of while whole days are on, which the hours get
     // back.
     let trimmed = stored(0_i64);
@@ -1068,13 +1259,14 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             let (whole, from) = (now.all_day, now.start);
             let carry = |start| carried_start(event, occurrence, next, start, whole);
             let fields = if next == Scope::Occurrence {
-                held_series.replace((now.calendar, now.repeat));
+                held_series.replace((now.calendar, now.repeat, now.count.clone()));
                 now.carried(&series_base, &occurrence_base, carry)
             } else {
-                let (calendar, repeat) = held_series.get();
+                let (calendar, repeat, count) = held_series.get();
                 Fields {
                     calendar,
                     repeat,
+                    count,
                     ..now.carried(&occurrence_base, &series_base, carry)
                 }
             };
@@ -1092,15 +1284,65 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 title.set(fields.title);
                 location.set(fields.location);
                 description.set(fields.description);
+                attendees.set(fields.attendees);
                 start.set(fields.start);
                 end.set(fields.end);
                 all_day.set(fields.all_day);
                 calendar.set(fields.calendar);
-                reminder.set(fields.reminder);
+                reminders.set(fields.reminders);
                 repeat.set(fields.repeat);
+                count.set(fields.count);
                 held_start.set(fields.start);
                 scope.set(next);
                 feedback.set(None);
+            });
+        }
+    };
+    let apply_scope = {
+        let series_base = Rc::clone(&series_base);
+        let occurrence_base = Rc::clone(&occurrence_base);
+        move |next| {
+            let current = scope.get_untracked();
+            if current == next || work.get_untracked() != Work::Idle {
+                return;
+            }
+            let base = match current {
+                Scope::Series => &series_base,
+                Scope::Occurrence => &occurrence_base,
+            };
+            let people_changed = attendees.get_untracked() != base.attendees;
+            let alerts_changed = reminders.get_untracked() != base.reminders;
+            if !people_changed && !alerts_changed {
+                apply_scope(next);
+                return;
+            }
+            work.set(Work::Confirming);
+            let apply_scope = apply_scope.clone();
+            store.run_operation(async move {
+                let change = ui::confirm_destructive(
+                    nsh_core::t!(if alerts_changed && people_changed {
+                        "calendar.team.reminders.both"
+                    } else if alerts_changed {
+                        "calendar.team.reminders.switch_title"
+                    } else {
+                        "calendar.team.roster.switch_title"
+                    }),
+                    if alerts_changed {
+                        "calendar.team.reminders.switch_hint"
+                    } else {
+                        "calendar.team.roster.switch_hint"
+                    },
+                    "calendar.discard",
+                )
+                .await;
+                if owner.is_live() {
+                    work.set(Work::Idle);
+                    match change {
+                        Ok(true) => apply_scope(next),
+                        Ok(false) => {}
+                        Err(error) => feedback.set(Some(Feedback::Failed(error))),
+                    }
+                }
             });
         }
     };
@@ -1197,6 +1439,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             });
         }
     };
+    let picked_time = signal(matches!(edit.as_ref(), Edit::Reuse { .. }));
     let submit = {
         let edit = Rc::clone(&edit);
         let series_base = Rc::clone(&series_base);
@@ -1226,6 +1469,10 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             });
             let settle = settle.clone();
             let event = draft.id;
+            let reveal = picked_time
+                .get_untracked()
+                .then(|| start.get_untracked().and_then(local_date))
+                .flatten();
             let edit = Rc::clone(&edit);
             store.run_operation(async move {
                 let saved = match over_latest(store, &edit, &base, &mine, about, draft).await {
@@ -1234,6 +1481,9 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 };
                 if let Some(event) = event.filter(|_| saved.is_ok()) {
                     planner.withdraw_undo(event);
+                }
+                if let Some(date) = reveal.filter(|_| saved.is_ok() && owner.is_live()) {
+                    planner.go_to(date);
                 }
                 settle("calendar.save_failed", saved);
             });
@@ -1261,16 +1511,26 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             title: String::new(),
             location: String::new(),
             description: String::new(),
+            attendees: Rc::default(),
             start: start.get(),
             end: end.get(),
             all_day: all_day.get(),
             calendar: None,
-            reminder: Reminder::None,
+            reminders: Rc::default(),
             repeat: Repeat::Never,
+            count: String::new(),
         }
         .interval()
     });
-    let conflict = conflicts(planner, interval, event_id);
+    let own = match edit.as_ref() {
+        Edit::Event { event, occurrence } => Some(Editing {
+            id: event.id,
+            instance: occurrence.instance,
+            scope,
+        }),
+        Edit::New { .. } | Edit::Reuse { .. } => None,
+    };
+    let conflict = conflicts(planner, interval, own);
 
     let heading = tr(if event_id.is_some() {
         "calendar.edit_event"
@@ -1305,11 +1565,23 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 .into_element()
         }
     });
-    let kept_reminder =
-        occurrence_base.reminder == Reminder::Kept || series_base.reminder == Reminder::Kept;
     let kept_repeat = series_base.repeat == Repeat::Kept;
     let content = ui::dialog_body()
         .gap_4()
+        .child(
+            matches!(
+                edit.as_ref(),
+                Edit::New {
+                    message: Some(_),
+                    ..
+                }
+            )
+            .then(|| ui::note(tr("calendar.from_mail.hint"))),
+        )
+        .child(
+            matches!(edit.as_ref(), Edit::Reuse { .. })
+                .then(|| ui::note(tr("calendar.reuse.hint"))),
+        )
         .child(
             ui::text_field("calendar.field.title", title)
                 .placeholder("calendar.field.title_placeholder")
@@ -1324,6 +1596,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 let one = apply_scope.clone();
                 let all = apply_scope.clone();
                 choice_field(
+                    element_ref(),
                     "calendar.field.edit_scope",
                     move || {
                         if scope.get() == Scope::Occurrence {
@@ -1385,6 +1658,23 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             move || conflict.with(Option::is_some),
             move || ui::caution(move || conflict.get().unwrap_or_default()),
         ))
+        .child(when(
+            move || {
+                !all_day.get()
+                    && (scope.get() == Scope::Occurrence || repeat.get() == Repeat::Never)
+            },
+            move || {
+                free::finder(planner, own, start, interval, locked, move |when| {
+                    batch(|| {
+                        start.set(Some(when.start));
+                        held_start.set(Some(when.start));
+                        end.set(Some(when.end));
+                        picked_time.set(true);
+                        edited();
+                    });
+                })
+            },
+        ))
         .child(
             ui::text_field("mail.reader.invitation.location", location)
                 .placeholder("calendar.field.location_placeholder")
@@ -1392,6 +1682,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 .disabled(locked)
                 .on_edit(edited),
         )
+        .child(roster.button(locked))
         .child(calendar_select(planner, calendar, move || {
             locked() || scope.get() == Scope::Occurrence
         }))
@@ -1409,15 +1700,19 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 )
             },
         ))
-        .child(select(
-            "calendar.field.reminder",
-            REMINDERS
-                .into_iter()
-                .chain(kept_reminder.then_some((Reminder::Kept, "calendar.reminder.custom")))
-                .collect(),
-            reminder,
-            locked,
+        .child(when(
+            move || {
+                scope.get() == Scope::Series
+                    && !matches!(repeat.get(), Repeat::Never | Repeat::Kept)
+            },
+            move || {
+                ui::text_field("calendar.repeat.count", count)
+                    .optional()
+                    .disabled(locked)
+                    .on_edit(edited)
+            },
         ))
+        .child(alarms.field(store, work, feedback))
         .child(
             ui::text_field("calendar.field.description", description)
                 .placeholder("calendar.field.description_placeholder")
@@ -1459,7 +1754,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                     ),
             ),
     );
-    framed(heading, request_close, content, footer)
+    framed(heading, request_close, content, footer, roster, alarms)
 }
 
 /// The dialog around a scrolling body.
@@ -1468,12 +1763,31 @@ fn framed(
     on_close: impl Fn() + Clone + 'static,
     content: impl IntoElement,
     footer: impl IntoElement,
+    roster: participants::Manager,
+    alarms: reminders::Panel,
 ) -> impl IntoElement {
+    let dismiss = on_close.clone();
     ui::modal(
-        title,
+        move || {
+            if roster.open.get() {
+                nsh_core::t!("calendar.team.roster.title")
+            } else if alarms.open.get() {
+                nsh_core::t!("calendar.team.reminders.title")
+            } else {
+                title()
+            }
+        },
         EDITOR_WIDTH,
         ModalPlacement::Adaptive,
-        on_close.clone(),
+        move || {
+            if roster.open.get_untracked() {
+                roster.close();
+            } else if alarms.open.get_untracked() {
+                alarms.close();
+            } else {
+                dismiss();
+            }
+        },
         view()
             .min_h(px(0.0))
             .style_when(ui::is_compact, |s| s.flex_1())
@@ -1481,15 +1795,26 @@ fn framed(
                 || !ui::is_compact(),
                 |s| s.h(move || px((window().height.0 - 48.0).clamp(0.0, 680.0))),
             )
-            .child(ui::dialog_title(title, on_close))
             .child(
-                scroll()
+                view()
                     .flex_1()
                     .min_h(px(0.0))
-                    .keyboard_taps(KeyboardTaps::Handled)
-                    .child(content),
+                    .style_when(
+                        move || roster.open.get() || alarms.open.get(),
+                        |s| s.hidden(),
+                    )
+                    .child(ui::dialog_title(title, on_close))
+                    .child(
+                        scroll()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .keyboard_taps(KeyboardTaps::Handled)
+                            .child(content),
+                    )
+                    .child(footer),
             )
-            .child(footer),
+            .child(when(move || roster.open.get(), move || roster.form()))
+            .child(when(move || alarms.open.get(), move || alarms.form())),
     )
 }
 
@@ -1516,7 +1841,13 @@ fn select<T: Copy + PartialEq + 'static>(
             move || value.set(option),
         )
     });
-    choice_field(label, move || shown.get(), disabled, items.collect())
+    choice_field(
+        element_ref(),
+        label,
+        move || shown.get(),
+        disabled,
+        items.collect(),
+    )
 }
 
 pub(super) fn calendar_select(
@@ -1545,10 +1876,17 @@ pub(super) fn calendar_select(
             move || value.set(Some(id)),
         )
     });
-    choice_field("calendar.field.calendar", shown, disabled, items.collect())
+    choice_field(
+        element_ref(),
+        "calendar.field.calendar",
+        shown,
+        disabled,
+        items.collect(),
+    )
 }
 
 fn choice_field(
+    trigger: ElementRef,
     label: &'static str,
     shown: impl Fn() -> String + Copy + 'static,
     disabled: impl Fn() -> bool + Copy + 'static,
@@ -1561,13 +1899,80 @@ fn choice_field(
         .gap_3()
         .child(ui::caption(tr(label)))
         .child(
-            ui::trailing_menu(ui::menu_button(ButtonSize::Md, shown, move || {
-                nsh_core::t!(
-                    "calendar.field_value",
-                    field = nsh_core::t!(label),
-                    value = shown()
-                )
-            }))
+            ui::trailing_menu(
+                ui::menu_button(ButtonSize::Md, shown, move || {
+                    nsh_core::t!(
+                        "calendar.field_value",
+                        field = nsh_core::t!(label),
+                        value = shown()
+                    )
+                })
+                .element_ref(&trigger),
+            )
             .children(items.into_iter().map(move |item| item.disabled(disabled))),
         )
+}
+
+#[test]
+fn rebasing_keeps_guest_alert_and_count_edits_without_overwriting_a_new_answer() {
+    use fluxmail_proto::ParticipantRole;
+
+    let guest = Participant {
+        address: "pat@example.org".into(),
+        name: None,
+        role: ParticipantRole::Required,
+        status: ParticipationStatus::NeedsAction,
+        rsvp: true,
+    };
+    let base = Fields {
+        title: "Design sync".into(),
+        location: String::new(),
+        description: String::new(),
+        attendees: Rc::new(vec![guest.clone()]),
+        start: None,
+        end: None,
+        all_day: false,
+        calendar: None,
+        reminders: Rc::default(),
+        repeat: Repeat::Weekly,
+        count: "3".into(),
+    };
+    let mine = Fields {
+        attendees: Rc::new(vec![Participant {
+            role: ParticipantRole::Optional,
+            ..guest.clone()
+        }]),
+        reminders: Rc::new(vec![EventReminder { minutes_before: 15 }]),
+        count: "5".into(),
+        ..base.clone()
+    };
+    let renamed = Fields {
+        title: "Product sync".into(),
+        ..base.clone()
+    };
+    let expected = Fields {
+        title: renamed.title.clone(),
+        ..mine.clone()
+    };
+    assert!(mine.rebased(&base, &renamed).unwrap() == expected);
+    assert!(renamed.rebased(&base, &mine).unwrap() == expected);
+    let answered = Fields {
+        attendees: Rc::new(vec![Participant {
+            status: ParticipationStatus::Accepted,
+            ..guest
+        }]),
+        ..base.clone()
+    };
+    assert!(matches!(
+        mine.rebased(&base, &answered),
+        Err("calendar.team.changed")
+    ));
+    let rescheduled = Fields {
+        repeat: Repeat::Monthly,
+        ..base.clone()
+    };
+    assert!(matches!(
+        mine.rebased(&base, &rescheduled),
+        Err("calendar.team.changed")
+    ));
 }

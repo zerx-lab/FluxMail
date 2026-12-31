@@ -12,7 +12,7 @@ use super::{
 use crate::store::Store;
 use fluxmail_proto::{
     AccountId, ArchivedId, Attachment, AttachmentFilter, AttachmentResults, Command, FailureKind,
-    MessageId, Query, Response,
+    MessageId, MessageSummary, Query, Response,
 };
 use nsh_core::prelude::{Signal, batch, signal, untracked};
 
@@ -174,7 +174,11 @@ impl Center {
         let mut cached_only = if retry {
             Vec::new()
         } else {
-            self.store.refused_accounts()
+            self.store
+                .refused_accounts()
+                .into_iter()
+                .filter(|id| account.is_none_or(|scope| scope == *id))
+                .collect()
         };
         let mut unavailable = 0_u32;
         let mut restarted = false;
@@ -204,6 +208,9 @@ impl Center {
                 }
             };
             cached_only = page.cached_only;
+            if page.unavailable > 0 && !cached_only.is_empty() {
+                self.store.attachments_wait_for_sync(&cached_only);
+            }
             unavailable = unavailable.saturating_add(page.unavailable);
             listed = listed.saturating_add(page.listed);
             pages = pages.saturating_add(1);
@@ -341,13 +348,43 @@ impl Center {
 
     /// Finds the selected files again, on every page. It goes by the
     /// selection as it is now and needs nothing of the page after that, so
-    /// the page may close. `None` if the files could not be looked up. Who may
-    /// drop it under way releases `holder` of [`Center::opening`] then.
+    /// the page may close. A cancellable operation must release its holder.
     pub(super) fn gather(self, holder: Holder) -> impl Future<Output = Option<Gathered>> + 'static {
+        let gathered = self.gather_files(Some(holder), None);
+        async move { gathered.await.map(|(files, _)| files) }
+    }
+
+    /// The checked rows are still the person's original selection. A retry
+    /// asks only for files missing from the last completed batch.
+    pub(super) fn retry_save(self) {
+        let files = self.actions.unsaved_files();
+        if !files.is_empty() {
+            let gathered =
+                self.gather_files(Some(Holder::fresh()), Some(Selection::for_retry(files)));
+            self.actions
+                .save_gathered(async move { gathered.await.map(|(files, _)| files) });
+        }
+    }
+
+    /// Finding and comparing are local only. Return the existing mail
+    /// metadata, including archived rows, without opening them on the server.
+    pub(super) fn gather_local(
+        self,
+    ) -> impl Future<Output = Option<(Gathered, HashMap<MessageId, MessageSummary>)>> + 'static
+    {
+        self.gather_files(None, None)
+    }
+
+    fn gather_files(
+        self,
+        holder: Option<Holder>,
+        retry: Option<Selection>,
+    ) -> impl Future<Output = Option<(Gathered, HashMap<MessageId, MessageSummary>)>> + 'static
+    {
         let (question, wanted, expanded) = self.display.with_untracked(|d| {
             (
                 d.question.clone(),
-                d.choices.selection.clone(),
+                retry.unwrap_or_else(|| d.choices.selection.clone()),
                 d.choices.expanded.keys().copied().collect::<HashSet<_>>(),
             )
         });
@@ -358,6 +395,7 @@ impl Center {
             if siblings.is_empty() {
                 return Some((files, missing));
             }
+            let holder = holder?;
             let fetched = fetch_archived(store, display, (opening, holder), files, &siblings).await;
             opening.release(holder);
             fetched.map(|(files, lost)| (files, missing + lost))
@@ -366,6 +404,7 @@ impl Center {
             let (_, filter) = question?;
             'pass: for _ in 0..PASSES {
                 let mut left = wanted.clone();
+                let mut messages = HashMap::new();
                 let mut siblings = HashMap::new();
                 let mut files = Vec::with_capacity(wanted.count);
                 let mut offset = 0;
@@ -381,7 +420,9 @@ impl Center {
                         if left.parts(id, hit.generation).is_none() {
                             continue;
                         }
-                        if ArchivedId::of(id).is_some() {
+                        if holder.is_none() {
+                            messages.insert(id, hit.group.message);
+                        } else if ArchivedId::of(id).is_some() {
                             siblings.insert(id, hit.group.attachments.clone());
                         }
                         // A local-only or recent result can lose one sibling
@@ -398,12 +439,12 @@ impl Center {
                         }
                     }
                     if left.count == 0 {
-                        return finish(files, 0, siblings).await;
+                        return Some((finish(files, 0, siblings).await?, messages));
                     }
                     let Some(next) = hits.next else {
                         let missing = left.count;
                         gone.try_set(Some((current, left)));
-                        return finish(files, missing, siblings).await;
+                        return Some((finish(files, missing, siblings).await?, messages));
                     };
                     offset = next;
                 }

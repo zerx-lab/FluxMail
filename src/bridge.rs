@@ -251,6 +251,9 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     let nav = ensure_nav();
     pages::ensure_compose_cache(nav);
     pages::provide_label_dialogs();
+    pages::provide_record_dialogs();
+    pages::provide_workflows();
+    pages::provide_offline();
     pages::provide_export_dialog();
     let extensions = ensure_extensions();
     let alerts = if let Some(existing) = crate::store::try_use_mail_alerts() {
@@ -262,6 +265,9 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
     };
     bind_active_app(store, nav, prefs, extensions);
     let mobile_root = root_provider && !is_desktop();
+    if mobile_root {
+        pages::provide_planner();
+    }
     let over = mobile_root.then(pages::provide_over_pages);
     let hidden =
         move || nav.standalone_page().is_some() || over.is_some_and(|over| over.covering());
@@ -283,8 +289,17 @@ pub fn AppProvider(props: AppProviderProps) -> impl IntoElement {
         .child(mobile_root.then(pages::over_pages))
         .child(root_provider.then(pages::standalone_mail_pages))
         .child(mobile_root.then(pages::mobile_compose_dialog))
+        .children(
+            mobile_root
+                .then(pages::calendar_dialogs)
+                .into_iter()
+                .flatten(),
+        )
         .child(root_provider.then(pages::contact_editor_overlay))
         .child(root_provider.then(pages::label_dialogs))
+        .child(root_provider.then(pages::record_dialog))
+        .child(root_provider.then(pages::workflow_dialog))
+        .child(root_provider.then(pages::offline_dialog))
         .child(root_provider.then(pages::export_dialog))
         .child(mobile_root.then(|| {
             when(

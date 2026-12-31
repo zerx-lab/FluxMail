@@ -10,24 +10,42 @@ use super::{
 };
 use crate::{
     i18n::tr,
+    mail_security::clean_invisible_text,
     store::{Message, ServerData, Store},
     ui::{self, UiLabel, Variant},
 };
 
 fn label(mailbox: &JmapAccount) -> String {
+    let name = clean_invisible_text(&mailbox.name).replace(char::is_control, " ");
+    let name = name.trim();
+    let name = if name.is_empty() || name == mailbox.id || name.contains("://") {
+        nsh_core::t!("accounts.mailboxes.unnamed")
+    } else {
+        name.to_owned()
+    };
     match (mailbox.is_personal, mailbox.is_read_only) {
-        (true, false) => mailbox.name.clone(),
-        (true, true) => nsh_core::t!("accounts.mailboxes.read_only", name = &mailbox.name),
-        (false, false) => nsh_core::t!("accounts.mailboxes.shared", name = &mailbox.name),
+        (true, false) => name,
+        (true, true) => nsh_core::t!("accounts.mailboxes.read_only", name = name),
+        (false, false) => nsh_core::t!("accounts.mailboxes.shared", name = name),
         (false, true) => {
-            nsh_core::t!("accounts.mailboxes.shared_read_only", name = &mailbox.name)
+            nsh_core::t!("accounts.mailboxes.shared_read_only", name = name)
         }
     }
 }
 
+/// A display name must come from this server's list. Never fall back to an
+/// opaque ID, the login address or the session URL.
+fn listed(mailboxes: &[JmapAccount], id: &str) -> Option<String> {
+    let mut matching = mailboxes.iter().filter(|mailbox| mailbox.id == id);
+    let mailbox = matching.next()?;
+    matching.next().is_none().then(|| label(mailbox))
+}
+
 /// What switching does, naming the messages of `stranded` it loses sight of.
-fn consequence(stranded: &[OutboxItem]) -> String {
-    let mut text = nsh_core::t!("accounts.mailboxes.confirm_hint");
+fn consequence(destination: &str, stranded: &[OutboxItem]) -> String {
+    let mut text = nsh_core::t!("accounts.mailboxes.destination", name = destination);
+    text.push_str("\n\n");
+    text.push_str(&nsh_core::t!("accounts.mailboxes.confirm_hint"));
     if stranded.is_empty() {
         return text;
     }
@@ -65,9 +83,20 @@ pub(super) fn mailboxes_dialog(
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let id = account.with_untracked(|account| account.id);
-    let known = signal(ServerData::<Vec<JmapAccount>>::Loading);
-    // The server's id of the mailbox; `None` opens the one it prefers.
+    let known = signal(ServerData::<(Vec<JmapAccount>, Option<String>)>::Loading);
+    // Keep the configured mode distinct from the actual opened mailbox.
     let original = settings.account_id.clone();
+    let default = original.is_none();
+    let current = {
+        let expected = settings.clone();
+        let epoch = store.sender_epoch(id);
+        computed(move || {
+            store.sender_epoch(id) == epoch
+                && account.with(|account| {
+                    account.id == id && matches!(&account.settings, Some(ServerSettings::Jmap(actual)) if *actual == expected)
+                })
+        })
+    };
     let picked = signal(original.clone());
     let takes_secret = settings.auth.takes_secret();
     let secret_label = if settings.auth == Auth::Token {
@@ -82,7 +111,7 @@ pub(super) fn mailboxes_dialog(
     let load = move || {
         known.set(ServerData::Loading);
         store.run_operation(async move {
-            let answer = store.jmap_accounts(id).await;
+            let answer = store.jmap_accounts(id, default).await;
             known.try_set(answer);
         });
     };
@@ -103,9 +132,23 @@ pub(super) fn mailboxes_dialog(
     let save = {
         let changed = changed.clone();
         move || {
-            if saving.get_untracked() || !untracked(&changed) {
+            if saving.get_untracked() || !untracked(&changed) || !untracked(|| current.get()) {
                 return;
             }
+            let target = picked.get_untracked();
+            let Some((destination, opened)) = known.with_untracked(|known| {
+                let ServerData::Ready((mailboxes, opened)) = known else {
+                    return None;
+                };
+                let name = match target.as_deref() {
+                    None => nsh_core::t!("accounts.mailboxes.default"),
+                    Some(id) => listed(mailboxes, id)?,
+                };
+                Some((name, opened.clone()))
+            }) else {
+                error.set(Some(Message::Label("accounts.mailboxes.changed")));
+                return;
+            };
             let secret = secret.get_untracked();
             if takes_secret && secret.is_empty() {
                 error.set(Some(Message::Label("accounts.mailboxes.secret_missing")));
@@ -116,7 +159,7 @@ pub(super) fn mailboxes_dialog(
                 saving.set(true);
             });
             let settings = ServerSettings::Jmap(JmapSettings {
-                account_id: picked.get_untracked(),
+                account_id: target,
                 ..settings.clone()
             });
             let auth = settings.auth();
@@ -124,13 +167,22 @@ pub(super) fn mailboxes_dialog(
             store.run_operation(async move {
                 let result = async {
                     let stranded = store.stranded_outgoing(id).await?;
+                    if saving.try_get() != Some(true) || !current.get() {
+                        return Err(Message::Label("accounts.mailboxes.changed"));
+                    }
                     let agreed = ui::confirm_destructive_text(
                         nsh_core::t!("accounts.mailboxes.confirm_title"),
-                        consequence(&stranded),
+                        consequence(&destination, &stranded),
                         "accounts.mailboxes.confirm",
                     )
                     .await?;
                     if agreed {
+                        if (default && store.jmap_opened_account(id).await? != opened)
+                            || saving.try_get() != Some(true)
+                            || !current.get()
+                        {
+                            return Err(Message::Label("accounts.mailboxes.changed"));
+                        }
                         let abandon = stranded.iter().map(|item| item.id).collect();
                         store.open_mailbox(id, settings, secret, abandon).await?;
                     }
@@ -150,7 +202,7 @@ pub(super) fn mailboxes_dialog(
     let on_submit = save.clone();
     let needs_secret = {
         let changed = changed.clone();
-        move || takes_secret && changed()
+        move || takes_secret && current.get() && changed()
     };
     let body = ui::dialog_body()
         .gap_4()
@@ -159,10 +211,26 @@ pub(super) fn mailboxes_dialog(
             "accounts.mailboxes.loading",
             "accounts.mailboxes.failed",
             load,
-            move |mailboxes| {
-                let gone = original
-                    .as_ref()
-                    .is_some_and(|open| mailboxes.iter().all(|mailbox| mailbox.id != *open));
+            move |(mailboxes, opened)| {
+                if !current.get() {
+                    return ui::inline_error(tr("accounts.mailboxes.changed")).into_element();
+                }
+                let status = match (original.as_deref(), opened.as_deref()) {
+                    (Some(id), _) if listed(&mailboxes, id).is_none() => {
+                        Some(ui::inline_error(tr("accounts.mailboxes.gone")).into_element())
+                    }
+                    (Some(_), _) => None,
+                    (None, Some(id)) => Some(match listed(&mailboxes, id) {
+                        Some(name) => {
+                            ui::note(nsh_core::t!("accounts.mailboxes.bound", name = name))
+                                .into_element()
+                        }
+                        None => {
+                            ui::inline_error(tr("accounts.mailboxes.bound_gone")).into_element()
+                        }
+                    }),
+                    (None, None) => Some(ui::note(tr("accounts.mailboxes.first")).into_element()),
+                };
                 // Options are places in the list; the first is the default.
                 let ids: Vec<Option<String>> = std::iter::once(None)
                     .chain(mailboxes.iter().map(|mailbox| Some(mailbox.id.clone())))
@@ -186,9 +254,12 @@ pub(super) fn mailboxes_dialog(
                         })
                     },
                     move |at: usize| {
+                        let Some(target) = ids.get(at) else {
+                            return;
+                        };
                         batch(|| {
                             error.set(None);
-                            picked.set(ids.get(at).cloned().flatten());
+                            picked.set(target.clone());
                         });
                     },
                 )
@@ -196,8 +267,13 @@ pub(super) fn mailboxes_dialog(
                 .disabled(move || saving.get());
                 view()
                     .gap_3()
-                    .child(gone.then(|| ui::inline_error(tr("accounts.mailboxes.gone"))))
+                    .child(status)
                     .child(ui::form().row(choice))
+                    .child(when(
+                        move || !default && picked.with(Option::is_none),
+                        || ui::note(tr("accounts.mailboxes.first")),
+                    ))
+                    .into_element()
             },
         ))
         .child(when(needs_secret, move || {
@@ -229,7 +305,7 @@ pub(super) fn mailboxes_dialog(
                 .child(
                     ui::button(Variant::Primary, tr("accounts.mailboxes.save"))
                         .busy(move || saving.get())
-                        .disabled(move || saving.get() || !changed())
+                        .disabled(move || saving.get() || !current.get() || !changed())
                         .on_press(save),
                 ),
         ),

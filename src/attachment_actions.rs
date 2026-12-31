@@ -4,7 +4,10 @@
 
 mod batch;
 mod export;
+mod find;
 mod preview;
+
+pub(crate) use find::TextMatch;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -116,6 +119,7 @@ pub(crate) struct AttachmentActions {
     original: Option<Nav>,
     /// The files being saved or opened one by one.
     busy: Signal<HashSet<(MessageId, PartId)>>,
+    unsaved: Signal<batch::Unsaved>,
     preview: Signal<Option<AttachmentPreviewState>>,
     /// What fills the preview. Another preview takes its place, so that a
     /// file nobody waits for holds up no other.
@@ -158,6 +162,7 @@ impl AttachmentActions {
             original,
             generation: None,
             busy: signal(HashSet::new()),
+            unsaved: signal(batch::Unsaved::default()),
             preview: signal(None),
             preview_task: stored(None),
             cache,
@@ -261,12 +266,58 @@ impl AttachmentSource {
 
 #[derive(Clone, PartialEq)]
 struct AttachmentData {
+    /// Recent use is recorded for a MIME part, never for an archive entry.
     source: Option<AttachmentRef>,
+    /// A center action must still refer to a visible file when it writes.
+    /// An extracted entry keeps the identity of the containing archive here.
+    catalog: Option<AttachmentRef>,
     attachment: Attachment,
     bytes: Arc<Vec<u8>>,
 }
 
 impl AttachmentData {
+    fn from_part(
+        message: MessageId,
+        generation: Option<u64>,
+        attachment: Attachment,
+        bytes: Arc<Vec<u8>>,
+        indexed: bool,
+    ) -> Self {
+        Self {
+            source: history_source(message, generation, &attachment),
+            catalog: generation
+                .filter(|_| indexed)
+                .map(|generation| AttachmentRef {
+                    message,
+                    generation,
+                    part: attachment.part.clone(),
+                }),
+            attachment,
+            bytes,
+        }
+    }
+
+    /// A cache hit, a folder picker and a security confirmation can all
+    /// outlive the original. Check locally without downloading a second time.
+    async fn validate(&self, store: Store) -> Result<(), Message> {
+        let Some(source) = &self.catalog else {
+            // A reader can show unindexed and decrypted parts.
+            return Ok(());
+        };
+        match store
+            .query_raw(Query::ValidateAttachments {
+                files: vec![source.clone()],
+            })
+            .await
+        {
+            Ok(Response::ValidateAttachments(valid)) if valid == [true] => Ok(()),
+            Ok(Response::ValidateAttachments(_)) => {
+                Err(Message::Label("attachments.export.changed"))
+            }
+            _ => Err(Message::Label("attachments.selection_failed")),
+        }
+    }
+
     async fn inspect(
         &self,
         extensions: Extensions,

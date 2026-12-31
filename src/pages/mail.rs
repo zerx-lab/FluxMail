@@ -337,6 +337,7 @@ fn sidebar(store: Store, nav: Nav) -> AnyElement {
                 .p_2()
                 .child(super::contacts::mobile_button())
                 .child(super::mobile_attachment_button(nav))
+                .child(super::mobile_calendar_button(nav))
                 .child(
                     ui::icon_label_button(Variant::Ghost, Icon::Settings, tr("settings.title"))
                         .justify_start()
@@ -656,12 +657,12 @@ fn folder_row(
     .accessibility_value(move || ui::unread_value(unread()))
     .child(ui::count_badge(std::rc::Rc::new(unread)))
     .on_press(move || nav.select_folder(folder.with_untracked(|folder| folder.id)));
-    if !incoming {
-        return row.into_element();
-    }
     ui::context_menu(row)
-        .child(super::mark_all_read_item(store, move || {
-            vec![MessageScope::Mailbox(id())]
-        }))
+        .child(
+            incoming.then(|| {
+                super::mark_all_read_item(store, move || vec![MessageScope::Mailbox(id())])
+            }),
+        )
+        .child(super::offline::folder_item(move || Some(id()), || false))
         .into_element()
 }

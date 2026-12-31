@@ -28,6 +28,7 @@ mod marks;
 pub(crate) mod moves;
 mod network;
 pub(crate) mod notify;
+mod organizer;
 pub(crate) mod outgoing;
 mod outlook;
 mod place;
@@ -43,6 +44,7 @@ pub(crate) mod senders;
 pub(crate) mod sieve;
 pub(crate) mod site_icons;
 pub(crate) mod snooze;
+mod subscriptions;
 mod tags;
 mod templates;
 mod transfer;
@@ -68,6 +70,7 @@ mod trust;
 pub struct Engine {
     shared: Arc<Shared>,
     attachments: attachments::Leases,
+    subscriptions: subscriptions::Claims,
 }
 
 impl Engine {
@@ -107,6 +110,7 @@ impl Engine {
         Self {
             shared,
             attachments: attachments::Leases::new(scratch),
+            subscriptions: subscriptions::Claims::default(),
         }
     }
 
@@ -121,6 +125,12 @@ impl Engine {
     pub fn query_unless(&self, query: Query, abandon: &Abandon) -> Result<Response, Error> {
         match query {
             Query::Accounts => Ok(Response::Accounts(self.shared.lock()?.accounts()?)),
+            Query::AccountRemovalImpact(id) => self
+                .account_removal_impact(id)
+                .map(Response::AccountRemovalImpact),
+            Query::OutgoingServerChange { account, settings } => self
+                .outgoing_server_change(account, &settings)
+                .map(Response::OutgoingServerChange),
             Query::ServerSettings { address } => self
                 .discovered_settings(&address)
                 .map(Response::ServerSettings),
@@ -194,6 +204,15 @@ impl Engine {
             } => self
                 .refresh_attachment_index(account, before, limit, cached_only, download)
                 .map(Response::RefreshAttachmentIndex),
+            Query::CompareAttachments { files } => self
+                .compare_attachments(files)
+                .map(Response::CompareAttachments),
+            Query::LocalAttachmentPreview { source, remaining } => self
+                .local_attachment_preview(&source, remaining)
+                .map(Response::LocalAttachmentPreview),
+            Query::LocalMessageFiles { account, message } => self
+                .local_message_files(account, message)
+                .map(Response::LocalMessageFiles),
             Query::AttachmentArchive { account } => self
                 .attachment_archive(account)
                 .map(Response::AttachmentArchive),
@@ -237,6 +256,14 @@ impl Engine {
             }
             Query::RemoteHtml { id } => self.remote_html(id).map(Response::RemoteHtml),
             Query::MessageSource { id } => self.message_source(id).map(Response::MessageSource),
+            Query::MailOriginals(scope) => self.mail_originals(scope).map(Response::MailOriginals),
+            Query::DownloadOriginal {
+                message,
+                mailbox,
+                generation,
+            } => self
+                .download_original(message, mailbox, generation)
+                .map(Response::DownloadOriginal),
             Query::ForwardedMessage { id } => {
                 self.forwarded_message(id).map(Response::ForwardedMessage)
             }
@@ -283,7 +310,14 @@ impl Engine {
                 check()?;
                 Ok(Response::IndexedAttachment(bytes))
             }
-            Query::Search(search) => self.search(search).map(Response::Search),
+            Query::Search(search) => self.search(search, None).map(Response::Search),
+            Query::SearchChecked {
+                search,
+                address,
+                settings,
+            } => self
+                .search(search, Some((address, settings)))
+                .map(Response::SearchChecked),
             Query::Correspondence(request) => {
                 self.correspondence(request).map(Response::Correspondence)
             }
@@ -305,6 +339,7 @@ impl Engine {
                 self.contacts(&search, limit).map(Response::Contacts)
             }
             Query::ContactPage { request } => self.contact_page(request).map(Response::ContactPage),
+            Query::ContactTeams => self.contact_teams().map(Response::ContactTeams),
             Query::ContactsByEmail { address } => self
                 .contacts_by_email(&address)
                 .map(Response::ContactsByEmail),
@@ -316,15 +351,50 @@ impl Engine {
                 self.forgotten_addresses().map(Response::ForgottenAddresses)
             }
             Query::Contact { id } => self.contact(id).map(Response::Contact),
+            Query::ContactRemovalReview { people } => self
+                .contact_removal_review(people)
+                .map(Response::ContactRemovalReview),
+            Query::VcardImportReview { data } => self
+                .vcard_import_review(data)
+                .map(Response::VcardImportReview),
+            Query::ContactRosterReview { rows } => self
+                .contact_roster_review(rows)
+                .map(Response::ContactRosterReview),
             Query::ExportVcard { ids } => self.export_vcard(&ids).map(Response::ExportVcard),
             Query::ContactGroups => self.contact_groups().map(Response::ContactGroups),
+            Query::ContactGroupReview { id, scope } => self
+                .contact_group_review(id, &scope)
+                .map(Response::ContactGroupReview),
             Query::Calendars => self.calendars().map(Response::Calendars),
+            Query::CalendarImportPreview { calendar, data } => self
+                .calendar_import(calendar, &data.0, None)
+                .map(Response::CalendarImportPreview),
+            Query::CalendarExport { calendar, event } => self
+                .calendar_export(calendar, event)
+                .map(Response::CalendarExport),
+            Query::CalendarShare {
+                occurrence,
+                zone,
+                include_location,
+            } => self
+                .calendar_share(&occurrence, zone.as_deref(), include_location)
+                .map(Response::CalendarShare),
+            Query::CalendarOrganizer {
+                account,
+                event,
+                instance,
+            } => self
+                .calendar_organizer(account, event, instance)
+                .map(Response::CalendarOrganizer),
             Query::CalendarEvents { from, to, zone } => self
                 .calendar_events(from, to, zone)
                 .map(Response::CalendarEvents),
             Query::CalendarEvent { id } => self
                 .calendar_event(id)
                 .map(|event| Response::CalendarEvent(event.map(Box::new))),
+            Query::CalendarReminder { token } => self
+                .calendar_reminder(&token)
+                .map(|item| Response::CalendarReminder(item.map(Box::new))),
             Query::CardDav { account } => self.card_dav(account).map(Response::CardDav),
             Query::DiscoverCardDav {
                 account,
@@ -403,9 +473,9 @@ impl Engine {
             Query::AutocryptSetupCode => self
                 .autocrypt_setup_code()
                 .map(Response::AutocryptSetupCode),
-            Query::QuotedDraft { request } => {
-                self.quoted_draft(&request).map(Response::QuotedDraft)
-            }
+            Query::QuotedDraft { request } => self
+                .quoted_draft(&request)
+                .map(|(draft, unsigned)| Response::QuotedDraft { draft, unsigned }),
             Query::EditableDraft { source, compose } => self
                 .editable_draft(source, compose)
                 .map(|draft| Response::EditableDraft(Box::new(draft))),
@@ -420,6 +490,9 @@ impl Engine {
             Query::JmapAccounts { account } => {
                 self.jmap_accounts(account).map(Response::JmapAccounts)
             }
+            Query::JmapOpenedAccount { account } => self
+                .jmap_opened_account(account)
+                .map(Response::JmapOpenedAccount),
             Query::SharingPrincipals { account } => self
                 .sharing_principals(account)
                 .map(Response::SharingPrincipals),
@@ -429,11 +502,40 @@ impl Engine {
             Query::SavedSearches => self.saved_searches().map(Response::SavedSearches),
             Query::Tags => self.tags().map(Response::Tags),
             Query::Templates => self.templates().map(Response::Templates),
+            Query::ContactMergeReview { source } => self
+                .contact_merge_review(&source)
+                .map(Response::ContactMergeReview),
             Query::TemplateDraft { request } => {
                 self.template_draft(&request).map(Response::TemplateDraft)
             }
             Query::ReplyReminders => self.reply_reminders().map(Response::ReplyReminders),
+            Query::RetentionPreview(policy) => {
+                let (count, more) = self.retention_preview(policy)?;
+                Ok(Response::RetentionPreview { count, more })
+            }
             Query::RetentionPolicies => self.retention_policies().map(Response::RetentionPolicies),
+            Query::ExportMailbox {
+                mailbox,
+                format,
+                path,
+            } => self
+                .export_mailbox(mailbox, format, &path, abandon)
+                .map(Response::ExportMailbox),
+            Query::ExportAccount {
+                account,
+                format,
+                path,
+            } => self
+                .export_account(account, format, &path, abandon)
+                .map(Response::ExportAccount),
+            Query::ExportArchive {
+                scope,
+                format,
+                source,
+                path,
+            } => self
+                .export_archive(scope, format, source, &path, abandon)
+                .map(Response::ExportArchive),
             Query::ExportMail(request) => self
                 .export_mail(&request, abandon)
                 .map(Response::ExportMail),
@@ -464,6 +566,33 @@ impl Engine {
                     .lock()?
                     .sender_groups(scope, by, before, limit)?,
             )),
+            Query::Organizer(request) => self.organizer(request).map(Response::Organizer),
+            Query::TaskLabels {
+                account,
+                field,
+                text,
+            } => self
+                .task_labels(account, field, &text)
+                .map(Response::TaskLabels),
+            Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
+            Query::RecordArchive(account) => {
+                self.record_archive(account).map(Response::RecordArchive)
+            }
+            Query::RecordArchiveParts(account) => self
+                .record_archive_parts(account)
+                .map(Response::RecordArchiveParts),
+            Query::RecordImportPreview(data) => self
+                .record_import_preview(data)
+                .map(Response::RecordImportPreview),
+            Query::LocalMailCoverage(scope) => Ok(Response::LocalMailCoverage(
+                self.shared.lock()?.local_mail_coverage(scope)?,
+            )),
+            Query::AttachmentCache => Ok(Response::AttachmentCache(
+                self.shared.lock()?.attachment_cache()?,
+            )),
+            Query::AccountAttachmentCache(account) => self
+                .account_attachment_cache(account)
+                .map(Response::AccountAttachmentCache),
             Query::ScopePage(request) => self.scope_page(&request).map(Response::ScopePage),
             Query::SenderCopies(request) => {
                 self.sender_copies(&request).map(Response::SenderCopies)
@@ -499,14 +628,31 @@ impl Engine {
                 id,
                 settings,
                 secret,
-            } => self.configure_account(id, &settings, secret.as_deref(), &[]),
+            } => self.configure_account(id, &settings, secret.as_deref(), &[], None),
+            Command::ConfigureAccountChecked {
+                id,
+                previous,
+                settings,
+                secret,
+                expected,
+            } => self.configure_account(
+                id,
+                &settings,
+                secret.as_deref(),
+                &[],
+                Some((&previous, &expected)),
+            ),
             Command::OpenMailbox {
                 id,
                 settings,
                 secret,
                 abandon,
-            } => self.configure_account(id, &settings, secret.as_deref(), &abandon),
-            Command::RemoveAccount { id } => self.remove_account(id),
+            } => self.configure_account(id, &settings, secret.as_deref(), &abandon, None),
+            Command::RemoveAccount { id } => self.remove_account(id, None),
+            Command::RemoveAccountChecked { id, expected } => {
+                self.remove_account(id, Some(&expected))
+            }
+            Command::HoldDownloads { id, hold } => self.hold_downloads(id, hold),
             Command::UpdateAccount { id, display_name } => self.update_account(id, &display_name),
             Command::SetAccountSyncInterval { id, interval_secs } => {
                 self.set_account_sync_interval(id, interval_secs)
@@ -550,6 +696,9 @@ impl Engine {
             }
             Command::RemoveContact { id } => self.remove_contact(id, None),
             Command::RemoveContacts { ids } => self.remove_contacts(&ids),
+            Command::RemoveContactsChecked { people, expected } => {
+                self.remove_contacts_checked(people, expected)
+            }
             Command::RemoveContactChecked { original } => {
                 self.remove_contact(original.id, Some(&original))
             }
@@ -557,12 +706,32 @@ impl Engine {
             Command::RestoreForgottenAddresses { addresses } => {
                 self.restore_forgotten_addresses(&addresses)
             }
-            Command::ImportVcard { data } => self.import_vcard(data),
+            Command::ImportVcard { data } => self.import_vcard(data, None, true),
+            Command::ImportVcardChecked {
+                data,
+                expected,
+                replace_existing,
+            } => self.import_vcard(data, Some(expected), replace_existing),
+            Command::ImportContactRoster {
+                rows,
+                expected,
+                fill_empty,
+            } => self.import_contact_roster(rows, expected, fill_empty),
             Command::AddContactGroup {
                 name,
                 members,
                 account,
             } => self.add_contact_group(&name, &members, account),
+            Command::CreateContactGroupChecked { name, people } => {
+                self.create_contact_group_checked(&name, &people)
+            }
+            Command::ApplyContactGroupReview {
+                id,
+                scope,
+                expected,
+                add,
+                remove,
+            } => self.apply_contact_group_review(id, &scope, expected, &add, &remove),
             Command::RenameContactGroup { id, name } => self.rename_contact_group(id, &name),
             Command::AddContactGroupMembers { id, members } => {
                 self.add_contact_group_members(id, &members)
@@ -584,9 +753,28 @@ impl Engine {
                 enabled,
             } => self.save_calendar(id, name, color, enabled),
             Command::DeleteCalendar { id } => self.delete_calendar(id),
+            Command::ImportCalendar {
+                calendar,
+                data,
+                expected,
+            } => self
+                .calendar_import(calendar, &data.0, Some(expected))
+                .map(drop),
             Command::SaveCalendarEvent { draft } => self.save_calendar_event(draft),
+            Command::RespondToCalendarInvitation {
+                occurrence,
+                zone,
+                scope,
+                response,
+            } => self.respond_to_calendar_invitation(*occurrence, zone.as_deref(), scope, response),
             Command::DeleteCalendarEvent { id, recurrence_id } => {
                 self.delete_calendar_event(id, recurrence_id)
+            }
+            Command::UndoCalendarDeletion { calendar, id, uid } => {
+                self.undo_calendar_deletion(calendar, id, &uid)
+            }
+            Command::SnoozeCalendarReminder { token, minutes } => {
+                self.snooze_calendar_reminder(&token, minutes)
             }
             Command::RemoveDirectory { id } => self.remove_directory(id),
             Command::ImportDiscoveredCertificate {
@@ -629,6 +817,22 @@ impl Engine {
             } => self.set_quota(account, root, limits),
             Command::SetJunkFilter { account, enabled } => self.set_junk_filter(account, enabled),
             Command::Snooze { messages, until } => self.snooze(messages, until),
+            Command::SetMessageRecord {
+                message,
+                expected,
+                record,
+            } => self.set_message_record(message, &expected, &record),
+            Command::SetSelectedTask { expected, task } => self.set_selected_task(&expected, task),
+            Command::ChangeTaskSteps {
+                account,
+                selections,
+                change,
+            } => self.change_task_steps(account, selections, &change),
+            Command::ImportRecords { data, expected } => self.import_records(data, expected),
+            Command::ClearAttachmentCache => self.clear_attachment_cache(None, None),
+            Command::ClearAttachmentCacheChecked { account, expected } => {
+                self.clear_attachment_cache(account, Some(expected))
+            }
             Command::SetPinned { messages, pinned } => self.set_pinned(messages, pinned),
             Command::SetAside { messages, aside } => self.set_aside(messages, aside),
             Command::MuteThreads { threads, muted } => self.mute_threads(threads, muted),
@@ -673,6 +877,11 @@ impl Engine {
             Command::SaveDraft { draft, replaces } => self.save_draft(draft, replaces),
             Command::CancelOutgoing { id } => self.cancel_outgoing(id),
             Command::TakeBackOutgoing { id } => self.take_back_outgoing(id),
+            Command::ReturnHeldOutgoing {
+                id,
+                account,
+                compose,
+            } => self.return_held_outgoing(id, account, compose),
             Command::EndUndoWindows => self.end_undo_windows(),
             Command::RetryOutgoing { id } => self.retry_outgoing(id),
             Command::SendReceipt { message } => self.send_receipt(message),
@@ -682,8 +891,15 @@ impl Engine {
                 response,
                 comment,
             } => self.respond_to_invitation(account, message, response, comment),
-            Command::Unsubscribe { message } => self.unsubscribe(message, None),
-            Command::UnsubscribeConfirmed { id, method } => self.unsubscribe(id, Some(method)),
+            Command::Unsubscribe { message } => self.unsubscribe(message, None, None),
+            Command::UnsubscribeConfirmed { id, method } => {
+                self.unsubscribe(id, Some(method), None)
+            }
+            Command::UnsubscribeListOnce { message, expected } => self.unsubscribe(
+                message,
+                Some(fluxmail_proto::UnsubscribeMethod::OneClick),
+                Some(expected),
+            ),
             Command::SetDkimKey {
                 identity,
                 domain,
@@ -724,7 +940,12 @@ impl Engine {
             Command::AddTemplate { name, draft } => self.add_template(&name, draft),
             Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, draft),
             Command::RemoveTemplate { id } => self.remove_template(id),
-            Command::SendMerge { request } => self.send_merge(request),
+            Command::SendMerge { request, receipt } => self.send_merge(request, None, receipt),
+            Command::SendContactMerge {
+                request,
+                selection,
+                receipt,
+            } => self.send_merge(request, Some(*selection), receipt),
             Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),
             Command::CancelReplyReminder { message } => self.cancel_reply_reminder(message),
             Command::SetRetention { policy } => self.set_retention(policy),
@@ -797,6 +1018,12 @@ impl Engine {
             Command::ImportMaildirTree { account, path } => {
                 self.import_maildir_tree(account, &path)
             }
+            Command::RetryMailImport { source, checks } => self.import_from(None, source, checks),
+            Command::ImportMailTracked {
+                request,
+                source,
+                checks,
+            } => self.import_from(Some(request), source, checks),
             Command::StopExport { path } => {
                 self.stop_export(&path);
                 Ok(())
@@ -810,7 +1037,12 @@ impl Engine {
             Command::RestoreBackup {
                 data,
                 secret_key_passphrase,
-            } => self.restore_backup(&data.0, secret_key_passphrase.as_deref()),
+            } => self.restore_backup(None, &data.0, secret_key_passphrase.as_deref()),
+            Command::RestoreBackupTracked {
+                request,
+                data,
+                secret_key_passphrase,
+            } => self.restore_backup(Some(request), &data.0, secret_key_passphrase.as_deref()),
             Command::SetMailboxNotify { mailbox, notify } => {
                 self.set_mailbox_notify(mailbox, notify)
             }

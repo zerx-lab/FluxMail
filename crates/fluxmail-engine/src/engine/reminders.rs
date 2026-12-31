@@ -45,6 +45,7 @@ impl Engine {
                     "only a sent message can have a reply reminder".to_owned(),
                 ));
             }
+            crate::ops::ensure_durable(&*storage, &[message])?;
             storage.put_reply_reminder(&ReplyReminder {
                 message,
                 account: summary.account,
@@ -82,6 +83,10 @@ impl Engine {
 /// waits.
 pub(crate) fn check(shared: &Shared, storage: &mut Locked<'_>) -> Result<Option<i64>, Error> {
     let now = shared.clock.now();
+    // The initial timer pass runs before the app can subscribe. Keep an
+    // unanswered reminder pending until someone can receive FollowUpNeeded.
+    // A reply found during downtime still ends the reminder immediately.
+    let heard = shared.subscriber_count() > 0;
     let mut next: Option<i64> = None;
     let mut answered = Vec::new();
     let mut fired = Vec::new();
@@ -96,7 +101,7 @@ pub(crate) fn check(shared: &Shared, storage: &mut Locked<'_>) -> Result<Option<
         }
         if replied(&**storage, &reminder, &mut own)? {
             answered.push(reminder.message);
-        } else {
+        } else if heard {
             fired.push(reminder);
         }
     }
@@ -139,7 +144,7 @@ pub(crate) fn cancel_answered(ctx: &Ctx<'_>) -> Result<(), Error> {
 }
 
 /// Whether the conversation of the reminder's message holds an answer.
-fn replied(
+pub(super) fn replied(
     storage: &dyn Storage,
     reminder: &ReplyReminder,
     own: &mut BTreeMap<AccountId, Vec<String>>,

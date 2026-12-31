@@ -82,6 +82,8 @@ struct Script {
     hold_keys: bool,
     /// Unlocking and reporting are not done until the release.
     hold_commands: bool,
+    /// Another client changed the meeting before the next reply or retry.
+    reply_conflict: bool,
     /// The first question for the keys fails.
     refuse_keys: RefCell<bool>,
     /// The first check of the sender fails, and the next one is not done
@@ -207,6 +209,13 @@ impl Backend for ScriptedBackend {
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
         match command {
+            Command::RetryOutgoing { .. }
+            | Command::RespondToInvitation {
+                response: fluxmail_proto::InvitationResponse::Declined,
+                ..
+            } if self.script.reply_conflict => {
+                Box::pin(async { Err(Failure::new(FailureKind::Conflict, "meeting changed")) })
+            }
             Command::UnlockKey { .. } => {
                 let released = self.released(self.script.hold_commands);
                 let keys_changed = Rc::clone(&self.keys_changed);
@@ -269,6 +278,11 @@ fn ScriptedApp() -> impl IntoElement {
     });
     on_host_event("release", |_| drop(GATE.take()));
     let (store, prefs) = (use_store(), use_preferences());
+    on_host_event("outbox", move |items| {
+        store.apply(Event::OutboxChanged(
+            serde_json::from_value(items.clone()).unwrap(),
+        ));
+    });
     on_host_event("remove-keys", move |_| {
         spawn(async move {
             for key in store.message_keys().await.unwrap_or_default() {
@@ -346,6 +360,25 @@ fn message(uid: u32, from: &str, text: &str) -> NewMessage {
     }
 }
 
+fn invitation_message() -> NewMessage {
+    let mut first = message(1, SENDER, FIRST_TEXT);
+    first.raw = Some(
+        format!(
+            "From: {SENDER}\r\nTo: {OWNER}\r\nSubject: Subject 1\r\nMessage-ID: <1@example.org>\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=meeting\r\n\r\n\
+         --meeting\r\nContent-Type: text/plain\r\n\r\n{FIRST_TEXT}\r\n\
+         --meeting\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n\
+         BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
+         UID:review@example.org\r\nSEQUENCE:2\r\nDTSTAMP:20260101T120000Z\r\n\
+         DTSTART:20300101T090000Z\r\nDTEND:20300101T100000Z\r\nSUMMARY:Lens review\r\n\
+         ORGANIZER:mailto:{SENDER}\r\nATTENDEE;RSVP=TRUE:mailto:{OWNER}\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n--meeting--\r\n"
+        )
+        .into_bytes(),
+    );
+    first
+}
+
 /// The app on [`FIRST`], which is from `from`.
 fn start(from: &str, script: &serde_json::Value) -> (TempDir, Headless) {
     let dir = tempdir().unwrap();
@@ -375,14 +408,13 @@ fn start(from: &str, script: &serde_json::Value) -> (TempDir, Headless) {
         .unwrap()
         .mailbox
         .id;
+    let first = if script.get("meeting").is_some() {
+        invitation_message()
+    } else {
+        message(1, from, FIRST_TEXT)
+    };
     store
-        .insert_messages(
-            inbox,
-            vec![
-                message(1, from, FIRST_TEXT),
-                message(2, SENDER, SECOND_TEXT),
-            ],
-        )
+        .insert_messages(inbox, vec![first, message(2, SENDER, SECOND_TEXT)])
         .unwrap();
     store
         .put_key(NewKey {
@@ -428,6 +460,104 @@ fn open(app: &mut Headless, id: MessageId, text: &str) {
 
 fn release(app: &mut Headless) {
     app.send_host_event("release", json!(null)).unwrap();
+}
+
+#[test]
+fn retrying_or_changing_a_reply_explains_a_meeting_conflict() {
+    const CHANGED: &str = "The invitation or reply has changed, or the reply is being sent. Check the latest invitation and the outbox.";
+    const ADDRESS: &str = "That address is already added.";
+    const DISMISS: &str = "role:button[Dismiss notification]";
+    let (dir, mut app) = start(SENDER, &json!({"meeting": true, "reply_conflict": true}));
+    dismiss_sync_notice(&mut app);
+    app.wait_for("role:button[Accept]").unwrap();
+    app.press("role:button[Accept]").unwrap();
+    app.wait_for("Reply failed · Accept").unwrap();
+    app.wait_for("Send failed").unwrap();
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone("Send failed", GONE).unwrap();
+
+    app.press("role:button[Try again]").unwrap();
+    app.wait_for("Couldn’t update the outbox").unwrap();
+    app.wait_for(CHANGED).unwrap();
+    assert!(!app.shows(ADDRESS));
+    app.press(DISMISS).unwrap();
+    app.wait_for_gone(CHANGED, GONE).unwrap();
+
+    app.press("role:button[Decline]").unwrap();
+    app.wait_for(CHANGED).unwrap();
+    assert!(!app.shows(ADDRESS));
+    assert!(app.shows("Reply failed · Accept"));
+    assert_eq!(storage(dir.path()).outbox(None).unwrap().len(), 1);
+}
+
+#[test]
+fn an_open_invitation_follows_only_its_own_version_until_the_server_accepts() {
+    use fluxmail_proto::{ComposeId, InvitationReply, InvitationResponse, OutboxKind};
+
+    const ACCEPT: &str = "role:button[Accept]";
+    const CANCEL: &str = "role:button[Cancel reply…]";
+    let (dir, mut app) = start(SENDER, &json!({"meeting": true}));
+    app.wait_for(ACCEPT).unwrap();
+    let account = AccountId::new(1);
+    let entry = |id, account, sequence| OutboxItem {
+        id: OutboxId::new(id),
+        compose: ComposeId(0),
+        account,
+        kind: OutboxKind::Send,
+        subject: "Accepted: Lens review".to_owned(),
+        to: Vec::new(),
+        queued_at: 0,
+        state: OutboxState::Queued,
+        undo: None,
+        scheduled: None,
+        accepted: false,
+        partial: false,
+        undelivered: Vec::new(),
+        invitation_reply: Some(InvitationReply {
+            message: FIRST,
+            uid: "review@example.org".to_owned(),
+            sequence,
+            recurrence_id: None,
+            response: InvitationResponse::Accepted,
+        }),
+    };
+    // Neither an earlier request with the same UID nor another account's
+    // copy applies to the invitation that is open.
+    let mut items = vec![entry(1, AccountId::new(2), 2), entry(2, account, 1)];
+    app.send_host_event("outbox", json!(items)).unwrap();
+    assert!(!app.screen().matches(CANCEL).unwrap());
+    assert!(app.screen().enabled(ACCEPT).unwrap());
+    items.push(entry(3, account, 2));
+    app.send_host_event("outbox", json!(items)).unwrap();
+    app.wait_for("Reply queued · Accept").unwrap();
+    app.wait_for(CANCEL).unwrap();
+    assert!(!app.screen().enabled(ACCEPT).unwrap());
+
+    items.last_mut().unwrap().state = OutboxState::Working;
+    app.send_host_event("outbox", json!(items)).unwrap();
+    app.wait_for("Sending reply · Accept").unwrap();
+    assert!(!app.screen().matches(CANCEL).unwrap());
+    assert!(!app.screen().enabled("role:button[Decline]").unwrap());
+
+    // Persist the confirmed state before the outbox announces it, as a
+    // worker does. Filing the sent copy can fail after successful delivery.
+    let mut db = storage(dir.path());
+    let mut record = db
+        .invitation(account, "review@example.org", "")
+        .unwrap()
+        .unwrap();
+    record.response = Some(InvitationResponse::Accepted);
+    assert!(db.put_invitation(&record).unwrap());
+    drop(db);
+    let sent = items.last_mut().unwrap();
+    sent.accepted = true;
+    sent.state = OutboxState::Failed(Failure::new(FailureKind::Unavailable, "filing failed"));
+    app.send_host_event("outbox", json!(items)).unwrap();
+    app.wait_for("text:/^Accepted$/").unwrap();
+    assert!(!app.screen().matches(CANCEL).unwrap());
+    assert!(!app.screen().enabled(ACCEPT).unwrap());
+    assert!(app.screen().enabled("role:button[Decline]").unwrap());
+    assert!(app.shows(FIRST_TEXT));
 }
 
 /// Clicks a link to [`PAY`] in the message's page.

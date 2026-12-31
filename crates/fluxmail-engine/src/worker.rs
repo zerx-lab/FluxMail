@@ -20,7 +20,9 @@ use fluxmail_proto::{
     AccountId, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageId, SyncState,
 };
 
-use crate::driver::{self, Driver, Job, Reply, Request, Scope, Serve, Structures};
+use crate::driver::{
+    self, Connected, Driver, Job, Reply, Request, Scope, SearchTarget, Serve, Structures,
+};
 use crate::engine::{
     accounts, authentication, authorize, contacts, outgoing, reminders, rules, senders, site_icons,
 };
@@ -31,7 +33,7 @@ use crate::{
     RemoteErrorKind, retry,
 };
 
-type Connection = Option<Box<dyn Driver>>;
+type Connection = Option<Connected>;
 
 /// How many bodies one step of the index backfill reads.
 const INDEX_BATCH: u32 = 100;
@@ -335,7 +337,11 @@ impl Worker<'_> {
         if self.refetch.at.is_some_and(|due| current >= due) {
             self.refetch.at = None;
             // Only a full round lists the folders.
-            match self.driver.as_ref().and_then(|driver| driver.unsynced()) {
+            match self
+                .driver
+                .as_ref()
+                .and_then(|driver| driver.live.unsynced())
+            {
                 Some(unsynced) if !unsynced.listing => {
                     self.pending.mailboxes.extend(unsynced.mailboxes);
                 }
@@ -379,7 +385,7 @@ impl Worker<'_> {
         let min_poll = self
             .driver
             .as_ref()
-            .and_then(|driver| driver.min_poll_interval());
+            .and_then(|driver| driver.live.min_poll_interval());
         let custom = account_sync_interval(&self.ctx);
         poll_cadence(
             self.ctx.shared.options.poll_interval,
@@ -456,8 +462,8 @@ impl Worker<'_> {
     }
 
     fn hang_up(&mut self) {
-        if let Some(mut live) = self.driver.take() {
-            live.hang_up();
+        if let Some(mut connection) = self.driver.take() {
+            connection.live.hang_up();
         }
     }
 
@@ -470,12 +476,12 @@ impl Worker<'_> {
             .driver
             .as_mut()
             .filter(|_| outcome.is_ok())
-            .and_then(|driver| driver.take_refusal());
+            .and_then(|driver| driver.live.take_refusal());
         let unsynced = self
             .driver
             .as_ref()
             .filter(|_| outcome.is_ok())
-            .and_then(|driver| driver.unsynced());
+            .and_then(|driver| driver.live.unsynced());
         let quota_wait = outcome.as_ref().err().and_then(quota_delay);
         let quota_retry = quota_wait.and_then(after);
         // Being told to stop or to log in again cuts a round short: what it
@@ -483,8 +489,8 @@ impl Worker<'_> {
         if self.pending.end.is_some() || self.signals.is_stopped() {
             return;
         }
-        let arrivals = self.signals.take_arrivals();
-        let unruled = self.run_local_rules(arrivals.clone());
+        let mut arrivals = self.signals.take_arrivals();
+        let unruled = self.run_local_rules(&mut arrivals);
         self.collect_contacts(&arrivals);
         if outcome.is_ok() {
             self.restore_parked();
@@ -532,6 +538,20 @@ impl Worker<'_> {
                     self.scan_contacts();
                 }
                 if let Some(state) = state {
+                    // A partial poll, a push update or a failed retry must
+                    // not make an account's entire history look current.
+                    if full && matches!(state, SyncState::Idle) {
+                        let at = self.shared.clock.now();
+                        if let Err(error) = self.ctx.lock().and_then(|mut db| {
+                            db.record_mail_sync(account, at)?;
+                            Ok(())
+                        }) && !self.signals.is_stopped()
+                        {
+                            log::warn!(
+                                "account {account}: could not record last mail sync: {error}"
+                            );
+                        }
+                    }
                     self.shared.set_sync(account, state, retry_at, self.signals);
                 }
                 if full {
@@ -620,8 +640,9 @@ impl Worker<'_> {
     /// Applies the account's own rules and automatic reply (see
     /// [`rules::local`]) to the mail the round found, over the round's
     /// connection when a message has to be read from the server. Returns
-    /// what kept the rules from doing all they ask.
-    fn run_local_rules(&mut self, arrivals: Vec<MessageId>) -> Option<Error> {
+    /// what kept the rules from doing all they ask. Mail a held account
+    /// keeps for later leaves `arrivals` and stays queued.
+    fn run_local_rules(&mut self, arrivals: &mut Vec<MessageId>) -> Option<Error> {
         if arrivals.is_empty() {
             return None;
         }
@@ -831,11 +852,11 @@ impl Worker<'_> {
             pending,
             ..
         } = self;
-        let live = connected(ctx, driver)?;
+        let Connected { live, target } = connected(ctx, driver)?;
         let outcome = live.sync(ctx, scope, &mut |serve| {
-            interlude(ctx, inbox, pending, serve)
+            interlude(ctx, inbox, pending, serve, target)
         });
-        announce_alerts(ctx, live);
+        announce_alerts(ctx, live.as_mut());
         outcome
     }
 
@@ -850,7 +871,11 @@ impl Worker<'_> {
         if listening || !self.ctx.shared.options.idle {
             return;
         }
-        let Some(listen) = self.driver.as_ref().and_then(|live| live.listener()) else {
+        let Some(listen) = self
+            .driver
+            .as_ref()
+            .and_then(|connection| connection.live.listener())
+        else {
             return;
         };
         self.listener = idle::start(self.shared, self.ctx.account, self.signals, listen);
@@ -895,17 +920,16 @@ impl Worker<'_> {
             pending,
             ..
         } = self;
-        let Some(live) = driver.as_deref_mut() else {
+        let Some(Connected { live, target }) = driver.as_mut() else {
             return;
         };
-        let outcome = live.prefetch(
-            ctx,
-            &mut |serve| match interlude(ctx, inbox, pending, serve) {
-                ControlFlow::Continue(()) if pending.has_work() => ControlFlow::Break(()),
-                flow => flow,
-            },
-        );
-        announce_alerts(ctx, live);
+        let outcome = live.prefetch(ctx, &mut |serve| match interlude(
+            ctx, inbox, pending, serve, target,
+        ) {
+            ControlFlow::Continue(()) if pending.has_work() => ControlFlow::Break(()),
+            flow => flow,
+        });
+        announce_alerts(ctx, live.as_mut());
         match outcome {
             Ok(()) | Err(Error::SyncStopped) => {}
             Err(error) => {
@@ -991,9 +1015,15 @@ impl Worker<'_> {
     }
 
     fn dispatch(&mut self, request: &Request) -> Result<Reply, Error> {
-        let live = connected(&self.ctx, &mut self.driver)?;
+        // Don't start a new login for an already obsolete request. Check
+        // again after connecting, as a login can span a configuration change.
+        if self.driver.is_none() {
+            request.check_target(&self.ctx, None)?;
+        }
+        let Connected { live, target } = connected(&self.ctx, &mut self.driver)?;
+        request.check_target(&self.ctx, Some(target))?;
         let result = live.serve(&self.ctx, request);
-        announce_alerts(&self.ctx, live);
+        announce_alerts(&self.ctx, live.as_mut());
         result
     }
 }
@@ -1087,6 +1117,7 @@ fn interlude(
     inbox: &Receiver<Control>,
     pending: &mut Pending,
     serve: &mut dyn Serve,
+    target: &SearchTarget,
 ) -> ControlFlow<()> {
     while pending.end.is_none() {
         if pending.outbox_due() {
@@ -1099,7 +1130,7 @@ fn interlude(
                 break;
             }
             while let Some(job) = asked.next() {
-                if answer_between(ctx, pending, serve, job).is_break() {
+                if answer_between(ctx, pending, serve, target, job).is_break() {
                     pending.requests.extend(asked);
                     return ControlFlow::Break(());
                 }
@@ -1110,7 +1141,7 @@ fn interlude(
             break;
         };
         if let Some(job) = pending.note(control) {
-            answer_between(ctx, pending, serve, job)?;
+            answer_between(ctx, pending, serve, target, job)?;
         }
     }
     if pending.end.is_some() || ctx.signals.is_stopped() {
@@ -1126,6 +1157,7 @@ fn answer_between(
     ctx: &Ctx<'_>,
     pending: &mut Pending,
     serve: &mut dyn Serve,
+    target: &SearchTarget,
     job: Job,
 ) -> ControlFlow<()> {
     if job.is_abandoned() {
@@ -1133,7 +1165,10 @@ fn answer_between(
     }
     let result = match stored(ctx, &job.request) {
         Ok(Some(reply)) => Ok(reply),
-        Ok(None) => serve.serve(ctx, &job.request),
+        Ok(None) => job
+            .request
+            .check_target(ctx, Some(target))
+            .and_then(|()| serve.serve(ctx, &job.request)),
         Err(error) => Err(error),
     };
     if is_rejected(&result) {
@@ -1373,12 +1408,12 @@ fn now() -> Instant {
 fn connected<'s>(
     ctx: &Ctx<'_>,
     connection: &'s mut Connection,
-) -> Result<&'s mut dyn Driver, Error> {
+) -> Result<&'s mut Connected, Error> {
     let live = match connection.take() {
         Some(live) => live,
         None => driver::connect(ctx)?,
     };
-    Ok(&mut **connection.insert(live))
+    Ok(connection.insert(live))
 }
 
 /// Announces the texts the server said must be shown, in the order it said
@@ -1425,6 +1460,19 @@ fn stored(ctx: &Ctx<'_>, request: &Request) -> Result<Option<Reply>, Error> {
 }
 
 #[cfg(test)]
+fn test_connection(shared: &Shared, account: AccountId, live: Box<dyn Driver>) -> Connected {
+    let row = shared.lock().unwrap().account(account).unwrap().unwrap();
+    Connected {
+        live,
+        target: SearchTarget {
+            account,
+            address: row.address,
+            settings: row.settings.unwrap_or_else(crate::testing::settings),
+        },
+    }
+}
+
+#[cfg(test)]
 mod alert_tests;
 
 #[cfg(test)]
@@ -1461,6 +1509,7 @@ mod deadline_tests {
                 submission: "server".into(),
                 until: 104,
                 cancel: false,
+                return_to_editor: false,
             },
         ];
         assert_eq!(
@@ -1536,6 +1585,7 @@ mod deadline_tests {
                 submission: "server".into(),
                 until,
                 cancel,
+                return_to_editor: false,
             };
             assert_eq!(
                 outbox_wake_delay(std::iter::once(pending), 100, 100),

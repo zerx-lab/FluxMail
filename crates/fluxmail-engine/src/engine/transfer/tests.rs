@@ -112,6 +112,29 @@ fn from_lines_are_quoted_one_level_deeper_and_read_back_exactly() {
 }
 
 #[test]
+fn every_exported_message_comes_back_apart_whatever_its_headers() {
+    let normal: &[u8] = b"Subject: Normal\r\n\r\nHello\r\n";
+    let custom: &[u8] = b"X-Note: nothing known\r\n\r\nOnly custom headers\r\n";
+    let bare: &[u8] = b"\r\nNo headers at all\r\n";
+    for odd in [custom, bare] {
+        for originals in [[normal, odd, normal], [odd, normal, normal]] {
+            let file: Vec<u8> = originals
+                .iter()
+                .flat_map(|raw| exported(Some("a@example.org"), raw))
+                .collect();
+
+            let read: Vec<Vec<u8>> = mbox::read(&file)
+                .unwrap()
+                .into_iter()
+                .map(|message| message.raw)
+                .collect();
+
+            assert_eq!(read, originals.map(|raw| [UNFLAGGED, raw].concat()));
+        }
+    }
+}
+
+#[test]
 fn an_mboxo_file_reads_alike() {
     // mboxo quotes only the lines that are `From `, and a writer that does
     // not quote at all leaves a line that is no separator where it is.
@@ -123,6 +146,25 @@ fn an_mboxo_file_reads_alike() {
         b"Subject: One\r\n\r\nFrom quoted\r\nFrom the beginning of time\r\n"
     );
     assert_eq!(read[1].raw, b"Subject: Two\r\n\r\nbody\r\n");
+}
+
+#[test]
+fn unescaped_timed_examples_stay_in_the_body_of_old_archives() {
+    let file = b"From daemon Fri Jul  4 9:30 PDT 97 remote from host\n\
+Subject: Original\n\n\
+From now on at 10:30 check your mail.\n\n\
+From sample 10:30\nSubject: Example only\n\n\
+From a@x Thu, 1 Jul 1999 13:00:00 +0200\nSubject: Next\n\nDone\n";
+    let messages = mbox::read(file).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages.first().unwrap().raw,
+        b"Subject: Original\r\n\r\nFrom now on at 10:30 check your mail.\r\n\r\nFrom sample 10:30\r\nSubject: Example only\r\n"
+    );
+    assert_eq!(
+        messages.last().unwrap().raw,
+        b"Subject: Next\r\n\r\nDone\r\n"
+    );
 }
 
 #[test]
@@ -150,6 +192,41 @@ fn status_headers_give_the_flags_and_deleted_is_dropped() {
     // Expunged (0x0008) is not a flag to keep, and the body is not a header.
     let flags = read("X-Mozilla-Status: 0008\n");
     assert_eq!(flags, fluxmail_proto::MessageFlags::default());
+}
+
+#[test]
+fn legacy_headers_are_preserved_and_mislabeled_documents_are_not_mail() {
+    let message = mbox::read_eml(b"\xef\xbb\xbfSubject: Older\n folded\n\n\xff\n").unwrap();
+    assert_eq!(message.raw, b"Subject: Older\r\n folded\r\n\r\n\xff\r\n");
+    assert!(mbox::read_eml(b"Not an email.").is_err());
+    let mut archive =
+        b"\xef\xbb\xbfFrom - Wed Jan  1 10:00:00 2025\nSubject: One\n\nFrom now on: follow up.\n"
+            .to_vec();
+    let messages = mbox::read(&archive).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages
+            .first()
+            .unwrap()
+            .raw
+            .ends_with(b"From now on: follow up.\r\n")
+    );
+    // An unquoted `From ` line of the body does not cut the message short.
+    archive.extend_from_slice(b"\nFrom - Wed Jan  1 11:00:00 2025\n%PDF-1.7\n");
+    let messages = mbox::read(&archive).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages
+            .first()
+            .unwrap()
+            .raw
+            .ends_with(b"\r\n\r\nFrom - Wed Jan  1 11:00:00 2025\r\n%PDF-1.7\r\n")
+    );
+    // One broken header line of the first message does not refuse the file;
+    // a text without any mail field is still no mbox.
+    let broken = b"From - Wed Jan  1 10:00:00 2025\nSubject: One\nlost its indent\n";
+    assert_eq!(mbox::read(broken).unwrap().len(), 1);
+    assert!(mbox::read(b"From - Wed Jan  1 10:00:00 2025\nplain notes\n").is_err());
 }
 
 #[test]

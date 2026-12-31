@@ -4,6 +4,11 @@
 //! account and the mail merge, seen from the outside: the screen and what the
 //! outbox holds.
 
+#[path = "compose_security/directory.rs"]
+mod directory;
+#[path = "compose_security/meeting.rs"]
+mod meeting;
+
 use std::{
     path::Path,
     time::{Duration, UNIX_EPOCH},
@@ -188,6 +193,161 @@ fn start_phone(path: &Path) -> Headless {
 
 fn queued(path: &Path) -> usize {
     storage(path).outbox(None).unwrap().len()
+}
+
+const EXTERNAL_SETTINGS: &str = "role:button[Review external recipients for ada@example.org]";
+const EXTERNAL_SWITCH: &str = "role:switch[Warn before emailing outside my organization]";
+const DOMAINS: &str = "label:Internal email domains";
+const SAVE_SETTINGS: &str = "role:button[Save settings]";
+
+fn configure_domains(path: &Path) {
+    let mut app = Headless::start(config(path)).unwrap();
+    app.wait_for("role:tab[Inbox]").unwrap();
+    app.press_key("Meta+,").unwrap();
+    app.wait_for("role:tab[Accounts]").unwrap();
+    app.press("role:tab[Accounts]").unwrap();
+    app.wait_for(EXTERNAL_SETTINGS).unwrap();
+    app.press(EXTERNAL_SETTINGS).unwrap();
+    app.wait_for(EXTERNAL_SWITCH).unwrap();
+    assert!(!app.screen().matches(DOMAINS).unwrap());
+    app.press(EXTERNAL_SWITCH).unwrap();
+    app.wait_for(DOMAINS).unwrap();
+    app.type_text(DOMAINS, "example.org, *.example.org")
+        .unwrap();
+    app.press(SAVE_SETTINGS).unwrap();
+    app.wait_for("text:/^Check each domain/").unwrap();
+    app.clear(DOMAINS).unwrap();
+    app.type_text(DOMAINS, "Example.ORG; partner.org, example.org")
+        .unwrap();
+    app.press(SAVE_SETTINGS).unwrap();
+    app.wait_for_gone(DOMAINS, GONE).unwrap();
+    app.wait_for("On · Internal domains · 2").unwrap();
+}
+
+#[test]
+fn external_addresses_are_checked_on_send_and_schedule_without_disclosing_bcc() {
+    let (dir, _) = seeded();
+    configure_domains(dir.path());
+    let mut app = start(dir.path());
+    app.type_text(SUBJECT, "Handoff").unwrap();
+    app.type_text(TO, "Internal <grace@example.org>, Lou <lou@partner.org>,")
+        .unwrap();
+    app.press("role:button[Cc]").unwrap();
+    app.type_text("label:Cc", "Office <billing@sales.example.org>,")
+        .unwrap();
+    app.press("role:button[Bcc]").unwrap();
+    app.type_text("label:Bcc", "quiet@gmial.com").unwrap();
+    app.wait_for("External · Office").unwrap();
+    app.wait_for("text:/^2 outside your organization/").unwrap();
+    app.answer_dialogs_myself();
+    for schedule in [false, true] {
+        let before = app.screen().dialogs().len();
+        if schedule {
+            app.press(SEND_LATER).unwrap();
+            app.wait_for("id:schedule-next-week").unwrap();
+            app.press("id:schedule-next-week").unwrap();
+            app.press("role:button[Schedule]").unwrap();
+        } else {
+            app.press(SEND).unwrap();
+        }
+        app.wait_until("external recipient review", GONE, |s| {
+            s.dialogs().len() > before
+        })
+        .unwrap();
+        let review = app.pending_dialog().unwrap();
+        let text = review.message.as_deref().unwrap();
+        for part in [
+            "To or Cc · 1",
+            "Bcc · 1",
+            "sales.example.org",
+            "A Bcc address may be misspelled",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        for secret in ["quiet", "gmial.com", "lou@", "partner.org"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert_eq!(queued(dir.path()), 0);
+        let answer = if schedule {
+            "Schedule anyway"
+        } else {
+            "Cancel"
+        };
+        app.answer_dialog(DialogAnswer::Press(answer.to_owned()))
+            .unwrap();
+        if !schedule {
+            app.wait_until("editable after cancellation", GONE, |s| {
+                s.enabled(SEND) == Ok(true)
+            })
+            .unwrap();
+            assert_eq!(app.screen().input_text(SUBJECT).unwrap(), Some("Handoff"));
+        }
+    }
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let entries = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(entries.first().unwrap().item.scheduled.is_some());
+}
+
+#[test]
+fn external_review_tracks_the_selected_sender_and_only_the_current_mailbox() {
+    let (dir, _) = seeded();
+    configure_domains(dir.path());
+    add_account(
+        dir.path(),
+        "other@example.org",
+        &ServerSettings::Gmail(GmailSettings::default()),
+    );
+    let mut app = start(dir.path());
+    app.type_text(SUBJECT, "Offsite").unwrap();
+    app.type_text(TO, "person@external.org,").unwrap();
+    let count = "text:/^1 outside your organization/";
+    app.wait_for(count).unwrap();
+    for address in ["other@example.org", ADA] {
+        app.press("label:Choose sending account").unwrap();
+        app.press(&format!("role:menuitemradio[{address}]"))
+            .unwrap();
+        if address == ADA {
+            app.wait_for(count).unwrap();
+        } else {
+            app.wait_for_gone(count, GONE).unwrap();
+        }
+    }
+    assert_eq!(queued(dir.path()), 0);
+}
+
+#[test]
+fn phone_can_inspect_and_remove_the_saved_external_recipient_reminder() {
+    let (dir, _) = seeded();
+    configure_domains(dir.path());
+    let mut cfg = config(dir.path());
+    cfg.viewport = Size::new(px(360.0), px(640.0));
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("label:Search mail").unwrap();
+    app.press("role:tab[Settings]").unwrap();
+    app.wait_for("role:button[Accounts]").unwrap();
+    app.press("role:button[Accounts]").unwrap();
+    app.wait_for(EXTERNAL_SETTINGS).unwrap();
+    app.press(EXTERNAL_SETTINGS).unwrap();
+    app.wait_for(DOMAINS).unwrap();
+    assert_eq!(
+        app.screen().input_text(DOMAINS).unwrap(),
+        Some("example.org, partner.org")
+    );
+    app.press(EXTERNAL_SWITCH).unwrap();
+    app.wait_for("text:/^Turning this off/").unwrap();
+    app.press(SAVE_SETTINGS).unwrap();
+    app.wait_for_gone(SAVE_SETTINGS, GONE).unwrap();
+    drop(app);
+    let mut app = start(dir.path());
+    app.type_text(TO, "person@outside.org,").unwrap();
+    app.type_text(SUBJECT, "No reminder").unwrap();
+    app.answer_dialogs_myself();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    assert_eq!(queued(dir.path()), 1);
 }
 
 /// The text of everything the outbox would send.
@@ -450,6 +610,57 @@ fn open_merge_table(app: &mut Headless) {
     app.press(TEMPLATE).unwrap();
     app.press(NEXT).unwrap();
     app.wait_for(PASTE).unwrap();
+}
+
+#[test]
+fn external_merge_confirms_only_external_rows_and_returns_to_the_same_batch_on_cancel() {
+    let (dir, _) = seeded();
+    configure_domains(dir.path());
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    open_merge_table(&mut app);
+    app.type_text(
+        PASTE,
+        "Email,Name,Shift\njoe@client.org,Joe,day\ngrace@example.org,Grace,night",
+    )
+    .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Shift for Joe").unwrap();
+    app.wait_for("External · Joe <joe@client.org>").unwrap();
+    app.press(NEXT).unwrap();
+    app.wait_for("text:/^Messages going outside your organization · 1/")
+        .unwrap();
+    app.answer_dialogs_myself();
+    let send = "role:button[Send 2]";
+    for confirmed in [false, true] {
+        let before = app.screen().dialogs().len();
+        app.press(send).unwrap();
+        app.wait_until("check outgoing merge destinations", GONE, |s| {
+            s.dialogs().len() > before
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        let text = dialog.message.as_deref().unwrap();
+        assert!(
+            text.contains("organization · 1") && text.contains("client.org"),
+            "{text}"
+        );
+        assert!(!text.contains("example.org") && !text.contains("joe@"));
+        assert_eq!(queued(dir.path()), 0);
+        let choice = if confirmed { "Send anyway" } else { "Cancel" };
+        app.answer_dialog(DialogAnswer::Press(choice.to_owned()))
+            .unwrap();
+        if !confirmed {
+            app.wait_until("the same batch can be reviewed again", GONE, |s| {
+                s.enabled(send) == Ok(true)
+            })
+            .unwrap();
+        }
+    }
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 2. Canceled: 0.")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 2);
 }
 
 #[test]
@@ -773,6 +984,75 @@ fn leave_and_return(app: &mut Headless) {
     app.wait_for_gone(SEND_LATER, GONE).unwrap();
     app.press("role:tab[Crew note]").unwrap();
     app.wait_for(SEND_LATER).unwrap();
+}
+
+#[test]
+fn a_mail_merge_waits_for_confirmation_before_retrying_from_a_new_address() {
+    const RETRY: &str = "role:button[Retry messages not queued]";
+    let (dir, account) = seeded();
+    add_template(dir.path(), Vec::new());
+    let mut app = start(dir.path());
+    // The fixture has no login. Its alert would cover the dialog footer.
+    app.wait_for("Couldn’t sync mail").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("Couldn’t sync mail", GONE).unwrap();
+    app.type_text(SUBJECT, "Crew note").unwrap();
+    open_merge_table(&mut app);
+    app.type_text(PASTE, "Email,Name,Shift\ngrace@example.org,Grace,day")
+        .unwrap();
+    app.press(NEXT).unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.wait_for("Shift for Grace").unwrap();
+    app.press(NEXT).unwrap();
+
+    let mut db = storage(dir.path());
+    let sender = db.identities(Some(account)).unwrap().first().unwrap().id;
+    db.update_identity(
+        sender,
+        &IdentityFields {
+            name: "Ada".to_owned(),
+            address: EmailAddress::parse("work@example.org").unwrap(),
+            reply_to: None,
+            signature: String::new(),
+            signature_html: None,
+            is_default: true,
+            signature_position: SignaturePosition::Below,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    drop(db);
+    app.press("role:button[Send 1]").unwrap();
+    app.wait_for("text:/^The sending address has changed/")
+        .unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    app.press("role:button[Done]").unwrap();
+    leave_and_return(&mut app);
+    app.press("role:button[Choose sending account]").unwrap();
+    let work = "role:menuitemradio[work@example.org]";
+    app.wait_for(work).unwrap();
+    app.press(work).unwrap();
+    app.press(MERGE).unwrap();
+    app.wait_for(RETRY).unwrap();
+    app.on_dialog(|dialog| {
+        assert_eq!(
+            dialog.title.as_deref(),
+            Some("Retry from work@example.org?")
+        );
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    app.press(RETRY).unwrap();
+    app.wait_for(RETRY).unwrap();
+    assert_eq!(queued(dir.path()), 0);
+    app.on_dialog(|_| DialogAnswer::Press("Retry messages not queued".to_owned()));
+    app.press(RETRY).unwrap();
+    app.wait_for("label:Cancel message to grace@example.org")
+        .unwrap();
+    app.wait_for("Waiting: 0. Sent: 0. Failed: 1. Canceled: 0.")
+        .unwrap();
+    let messages = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages.first().unwrap().envelope.from, "work@example.org");
 }
 
 #[test]

@@ -55,8 +55,14 @@ pub(crate) fn locale_of(language: Language) -> Option<Locale> {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::BTreeSet,
         fs,
         path::{Path, PathBuf},
+    };
+
+    use serde::{
+        Deserializer as _,
+        de::{Error as _, MapAccess, Visitor},
     };
 
     use super::*;
@@ -139,6 +145,61 @@ mod tests {
         let english = keys(LOCALES[0].1);
         for (tag, json) in LOCALES {
             assert_eq!(keys(json), english, "locales/{tag}.json");
+        }
+    }
+
+    /// Plain map deserialization would silently take the last duplicate.
+    /// A missing argument could hide a count or address in a confirmation.
+    struct Arguments;
+
+    impl<'de> Visitor<'de> for Arguments {
+        type Value = HashMap<String, BTreeSet<String>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a flat map of unique translation keys to non-empty text")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut result = HashMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if value.trim().is_empty() || result.contains_key(&key) {
+                    return Err(M::Error::custom(format!("empty or repeated entry: {key}")));
+                }
+                let mut names = BTreeSet::new();
+                for part in value.split("%{").skip(1) {
+                    let Some((name, _)) = part.split_once('}') else {
+                        return Err(M::Error::custom(format!("unclosed argument in {key}")));
+                    };
+                    if name.is_empty()
+                        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        return Err(M::Error::custom(format!("invalid argument in {key}")));
+                    }
+                    names.insert(name.to_owned());
+                }
+                result.insert(key, names);
+            }
+            Ok(result)
+        }
+    }
+
+    #[test]
+    fn translations_name_the_same_arguments_and_have_no_empty_or_duplicate_entries() {
+        let read = |json: &str| serde_json::Deserializer::from_str(json).deserialize_map(Arguments);
+        let english = read(LOCALES[0].1).unwrap();
+        for (tag, json) in LOCALES {
+            let local = read(json).unwrap();
+            for (key, names) in &english {
+                assert_eq!(local.get(key), Some(names), "locales/{tag}.json · {key}");
+            }
+        }
+        for bad in [
+            r#"{"receipt":"", "note":"text"}"#,
+            r#"{"date":"first", "date":"second"}"#,
+            r#"{"scope":"Mailbox %{account"}"#,
+            r#"{"sent":"To %{}"}"#,
+        ] {
+            assert!(read(bad).is_err());
         }
     }
 

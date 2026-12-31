@@ -1,6 +1,6 @@
 //! What only this device knows of a message whose account switched to
 //! another mailbox, kept until the account opens the old one again and the
-//! message is stored again: its snooze, tags and reply reminder.
+//! message is stored again, including local records and one-click history.
 
 use sea_orm::entity::prelude::*;
 
@@ -35,6 +35,17 @@ pub struct Model {
     pub reminder_due: Option<i64>,
     #[sea_orm(column_type = "Integer")]
     pub reminder_fired: bool,
+    #[sea_orm(column_type = "Text")]
+    pub record: Option<String>,
+    pub unsubscribe_requested_at: Option<i64>,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub pinned: bool,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub set_aside: bool,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub muted: bool,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub screening: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

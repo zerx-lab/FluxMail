@@ -116,8 +116,9 @@ impl Driver for PopDriver {
                 self.refusal = refusal;
                 Ok(())
             }
-            // New settings end the round just as `between` does.
-            Err(Error::SyncStopped) => Ok(()),
+            // New settings end the round just as `between` does, and so does
+            // a hold on the account's downloads.
+            Err(Error::SyncStopped | Error::DownloadsHeld) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -471,6 +472,7 @@ impl Transaction<'_> {
                 mailboxes,
                 criteria,
                 limit,
+                ..
             } => Ok(Reply::Found(self.search(ctx, mailboxes, criteria, *limit)?)),
             Request::Quota => Err(unsupported("POP3 does not report account quotas")),
             // The engine refuses these before they reach POP3 (`driver::lacks`,

@@ -38,6 +38,7 @@ fluxmail-host = { path = "crates/fluxmail-host" }
 fluxmail-rtf = { path = "crates/fluxmail-rtf" }
 async-channel = "2.5"
 base64 = "0.22"
+derive_more = { version = "2.1", default-features = false, features = ["debug"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 sea-orm-sync = { version = "2.0.4", default-features = false, features = ["sync", "rusqlite", "macros", "schema-sync", "entity-registry", "sqlite-use-returning-for-3_35"] }
 serde = { version = "1", features = ["derive"] }
@@ -199,6 +200,7 @@ jiff.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 whatlang = "0.18"
 url.workspace = true
+idna.workspace = true
 psl.workspace = true
 unicode-properties.workspace = true
 sha2.workspace = true
@@ -219,7 +221,8 @@ rars.workspace = true
 image = { workspace = true, features = ["dds", "pnm", "qoi", "tga", "tiff"] }
 mail-parser.workspace = true
 log = "0.4"
-nsh-core = "0.11"
+# The app embeds SVG assets even when checked without a desktop platform crate.
+nsh-core = { version = "0.11", features = ["svg"] }
 nsh-base = "0.11"
 env_logger = "0.11"
 

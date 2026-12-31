@@ -15,7 +15,7 @@ use fluxmail_proto::{
     SenderDecision, SenderGroup, SenderGroupCursor, SenderGrouping, SenderPolicies, Sensitivity,
     ServerSettings, Tag, TagId, ThreadId, ThreadSummary, TrustedCertificate, Vacation,
 };
-use fluxmail_proto::{CorrespondenceCursor, ScopeCounts, ScopePick};
+use fluxmail_proto::{CorrespondenceCursor, MessageRecord, ScopeCounts, ScopePick};
 use fluxmail_proto::{ReplyReminder, RetentionPolicy, Template, TemplateDraft, TemplateId};
 use serde::{Deserialize, Serialize};
 
@@ -127,10 +127,12 @@ pub trait Storage: Send {
     /// mailbox, so in the same write everything stored of the old one goes:
     /// the server mailboxes with their messages and sync state, the
     /// operations queued for it, and the outbox entries `abandoned`. Local
-    /// mailboxes stay. The snoozes, reply reminders and tags of the messages
-    /// are parked under the mailbox that
+    /// mailboxes stay. Local records, one-click history, snoozes, reply
+    /// reminders and tags are parked under the mailbox that
     /// [`set_opened_mailbox`](Self::set_opened_mailbox) named last, for
-    /// [`restore_parked`](Self::restore_parked).
+    /// [`restore_parked`](Self::restore_parked). Invitation calendars,
+    /// answers, organizer proofs and alarms are parked as one unit. Without
+    /// a known mailbox they stay isolated, never assigned to the next one.
     fn switch_mailbox(
         &mut self,
         id: AccountId,
@@ -138,10 +140,16 @@ pub trait Storage: Send {
         abandoned: &[OutboxId],
     ) -> Result<Option<MailboxSwitched>, StorageError>;
 
+    /// The server, login and mailbox last recorded for this local cache,
+    /// even when the server has since selected another default.
+    fn opened_mailbox(&self, id: AccountId) -> Result<Option<String>, StorageError>;
+
     /// Notes which mailbox the account has open. `opened` names it across
     /// every server and login, also when the settings leave the choice to
-    /// the server.
-    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<(), StorageError>;
+    /// the server. Restores only this exact mailbox's parked invitations
+    /// before reading its mail. Returns whether visible calendars or their
+    /// alarms changed. Never combines an existing collection with a parked one.
+    fn set_opened_mailbox(&mut self, id: AccountId, opened: &str) -> Result<bool, StorageError>;
 
     /// Gives the account's messages back what
     /// [`switch_mailbox`](Self::switch_mailbox) parked of them: those of the
@@ -150,6 +158,20 @@ pub trait Storage: Send {
     /// snooze or reminder set meanwhile wins. Returns the messages changed,
     /// by id.
     fn restore_parked(&mut self, account: AccountId) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Reconnect the invitations of the open mailbox to the same server
+    /// messages in their original folders. Includes detached occurrences
+    /// even when their mail had no local annotations. A newer source wins.
+    /// Returns whether any meeting's message link changed.
+    fn restore_calendar_sources(&mut self, account: AccountId) -> Result<bool, StorageError>;
+
+    /// Count the account's local data without reading originals or cards.
+    /// Return the newest at-risk copy's id as well, so replacing it without
+    /// changing the count still invalidates a removal review.
+    fn account_removal_data(
+        &self,
+        account: &Account,
+    ) -> Result<(fluxmail_proto::AccountRemovalData, Option<MessageId>), StorageError>;
 
     /// Deletes the account with everything it holds, the saved searches of it
     /// among that, since its id may be given out again; `Ok(false)` when no
@@ -172,6 +194,10 @@ pub trait Storage: Send {
         id: AccountId,
         interval_secs: Option<u32>,
     ) -> Result<Option<Account>, StorageError>;
+
+    /// Record a successful full mail round. An interrupted worker must
+    /// never recreate the account or claim a newer unsuccessful sync.
+    fn record_mail_sync(&mut self, account: AccountId, at: i64) -> Result<(), StorageError>;
 
     // Mailboxes
 
@@ -284,8 +310,9 @@ pub trait Storage: Send {
     ) -> Result<Vec<MessageId>, StorageError>;
 
     /// Deletes every message of the mailbox and forgets its sync state,
-    /// keeping everything else: a JMAP or Graph delta that the server
-    /// refuses, or an emptied folder. Returns the ids deleted.
+    /// keeping everything else: an emptied folder. As with
+    /// [`delete_messages`](Self::delete_messages), nothing is kept of the
+    /// messages. Returns the ids deleted.
     fn clear_mailbox(&mut self, id: MailboxId) -> Result<Vec<MessageId>, StorageError>;
 
     /// Keeps (or, with `None`, forgets) the mailbox's delta state string
@@ -382,6 +409,13 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<fluxmail_proto::AttachmentResults, StorageError>;
 
+    /// The visible catalog group for exactly this message. Never fall back
+    /// to the first result of a general search when the group is absent.
+    fn message_files(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<fluxmail_proto::AttachmentMatch>, StorageError>;
+
     /// Message changes only. Filling a derived entry, or the caches it is made
     /// from, changes the result revision but must not start another pass.
     fn attachment_revision(&self) -> Result<u64, StorageError>;
@@ -453,7 +487,10 @@ pub trait Storage: Send {
     fn finish_attachment_send(&mut self, id: OutboxId) -> Result<bool, StorageError>;
 
     /// Metadata probes must not transfer attachment or message bytes.
-    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError>;
+    fn part_len(&self, message: MessageId, part: &PartId) -> Result<Option<u64>, StorageError>;
+    fn part_cached(&self, message: MessageId, part: &PartId) -> Result<bool, StorageError> {
+        Ok(self.part_len(message, part)?.is_some())
+    }
     fn body_len(&self, message: MessageId) -> Result<Option<u64>, StorageError>;
 
     /// Up to `limit` messages of `account` with id greater than `after`,
@@ -519,7 +556,9 @@ pub trait Storage: Send {
     ///
     /// A message that is stored already elsewhere in the account, or was
     /// dropped before, gets the marks of this device that the other one has
-    /// or had (see [`set_pinned`](Self::set_pinned)).
+    /// or had (see [`set_pinned`](Self::set_pinned)). One dropped by sync
+    /// also gets back its record and unsubscribe request (see
+    /// [`remove_synced_copies`](Self::remove_synced_copies)).
     fn insert_messages(
         &mut self,
         mailbox: MailboxId,
@@ -834,12 +873,42 @@ pub trait Storage: Send {
     /// changed again meanwhile stays dirty with what changed since.
     fn clear_dirty(&mut self, sent: &[DirtyMessage]) -> Result<(), StorageError>;
 
-    /// Deletes the messages; ids that do not exist are ignored.
+    /// Deletes the messages, with the records and unsubscribe requests kept
+    /// of them: for a deletion the person asked for. Ids that do not exist
+    /// are ignored.
     fn delete_messages(&mut self, ids: &[MessageId]) -> Result<(), StorageError>;
+
+    /// Drops copies removed by a server delta. In the same transaction,
+    /// hand local work to a surviving server label of the same account,
+    /// identified by remote ID or IMAP EMAILID. No member of `ids` can
+    /// receive it. Returns the changed survivors in ID order.
+    ///
+    /// Without such a label, the record and the unsubscribe request are kept
+    /// by opened mailbox, Message-ID, sender and date: a stored copy of the
+    /// message with all of these takes them at once, or else the first one
+    /// [inserted](Self::insert_messages). So do those of
+    /// [`reset_mailbox`](Self::reset_mailbox) and of folders
+    /// [`replace_mailboxes`](Self::replace_mailboxes) drops.
+    fn remove_synced_copies(
+        &mut self,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    /// Whether a task reminder came back with a kept record since this was
+    /// last asked: the reminder timer then has to look again.
+    fn take_restored_alarm(&mut self) -> bool;
 
     /// The account's messages whose flags or keywords have to reach the
     /// server, by mailbox then uid. Pending messages are left out.
     fn dirty_messages(&self, account: AccountId) -> Result<Vec<DirtyMessage>, StorageError>;
+
+    /// Originals with work that a cross-account copy would leave behind.
+    /// Check every label of the same server object within its own account.
+    fn keep_on_transfer(&self, ids: &[MessageId]) -> Result<Vec<MessageId>, StorageError>;
+
+    /// Accounts where one of the selected rows is still a placeholder.
+    /// A move retains its identity while a refused copy can disappear.
+    fn pending_accounts(&self, ids: &[MessageId]) -> Result<Vec<AccountId>, StorageError>;
 
     /// Where the message lives on its server, with its flags; `Ok(None)`
     /// when there is no such message.
@@ -947,6 +1016,14 @@ pub trait Storage: Send {
     /// no such message.
     fn body_state(&self, id: MessageId) -> Result<Option<BodyState>, StorageError>;
 
+    /// Original availability and MIME generation without reading the blobs.
+    /// List a selection once per existing id, newest first, or at most
+    /// `ORIGINALS_PER_FOLDER` missing, settled messages of one folder.
+    fn mail_originals(
+        &self,
+        scope: &fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, StorageError>;
+
     /// Up to `limit` messages whose raw bytes are stored but whose text or
     /// attachment names are not, lowest id first: bodies stored before they
     /// were kept, or whose text the engine could not read. The engine reads their text and keeps
@@ -992,7 +1069,17 @@ pub trait Storage: Send {
 
     /// Evicts oldest unpinned parts until their total is at most `max_bytes`.
     /// Retained parts are outside this budget. Returns the bytes freed.
-    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError>;
+    fn prune_parts(&mut self, max_bytes: u64) -> Result<u64, StorageError> {
+        self.prune_parts_for(None, max_bytes)
+    }
+
+    /// With a single account, neither the limit nor eviction includes
+    /// another account's parts, even when messages have identical content.
+    fn prune_parts_for(
+        &mut self,
+        account: Option<AccountId>,
+        max_bytes: u64,
+    ) -> Result<u64, StorageError>;
 
     // Threads
 
@@ -1060,6 +1147,16 @@ pub trait Storage: Send {
         limit: u32,
     ) -> Result<Vec<MessageSummary>, StorageError>;
 
+    /// The ids of every message that pages of [`search`](Storage::search) with
+    /// the same `scope` and `criteria` would list, in their order. The
+    /// messages themselves are not read, so listing a whole folder holds the
+    /// storage only briefly.
+    fn search_ids(
+        &self,
+        scope: SearchScope,
+        criteria: &SearchCriteria,
+    ) -> Result<Vec<MessageId>, StorageError>;
+
     /// Local, non-draft messages matching the request's exact stored header
     /// addresses, in descending (date, id) order. `limit` includes lookahead.
     /// One copy stands for each server message of an account: of the
@@ -1091,7 +1188,127 @@ pub trait Storage: Send {
         ids: &[MessageId],
     ) -> Result<Vec<(MessageId, String)>, StorageError>;
 
-    // Saved searches
+    // Local records
+
+    /// Counts local copies, text availability and account-local records
+    /// without loading bodies or contacting any servers.
+    fn local_mail_coverage(
+        &self,
+        scope: fluxmail_proto::SearchScope,
+    ) -> Result<fluxmail_proto::LocalMailCoverage, StorageError>;
+
+    /// A bounded page of local messages, without reading raw bodies.
+    fn organizer(
+        &self,
+        request: &fluxmail_proto::OrganizerQuery,
+    ) -> Result<fluxmail_proto::OrganizerPage, StorageError>;
+
+    /// Up to twenty nonempty, matching primary labels in one account.
+    fn task_labels(
+        &self,
+        account: AccountId,
+        field: fluxmail_proto::TaskLabelField,
+        text: &str,
+    ) -> Result<Vec<String>, StorageError>;
+
+    /// The earliest active alarm, including ones missed while the app was closed.
+    fn next_task_reminder(&self) -> Result<Option<(MessageId, i64)>, StorageError>;
+
+    /// None when the message disappeared. A message with no notes has an empty record.
+    fn message_record(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<fluxmail_proto::MessageRecord>, StorageError>;
+
+    /// Returns false when the message no longer exists.
+    fn set_message_record(
+        &mut self,
+        message: MessageId,
+        record: &fluxmail_proto::MessageRecord,
+    ) -> Result<bool, StorageError>;
+
+    /// Replace complete records atomically. Each tuple holds the message,
+    /// its expected record and its replacement. An empty batch, repeated
+    /// id, missing message or stale record returns false without any writes.
+    fn replace_message_records(
+        &mut self,
+        updates: &[(MessageId, MessageRecord, MessageRecord)],
+    ) -> Result<bool, StorageError>;
+
+    /// Capture the list and the open mailbox together before making a
+    /// request. Either the message or the open mailbox can change in flight.
+    fn subscription_target(
+        &self,
+        message: MessageId,
+    ) -> Result<Option<(fluxmail_proto::SubscriptionKey, String)>, StorageError>;
+
+    /// Prior request on this list of the open mailbox, including issues
+    /// that have since been deleted.
+    fn subscription_requested(
+        &self,
+        key: &fluxmail_proto::SubscriptionKey,
+    ) -> Result<bool, StorageError>;
+
+    /// Save the accepted request under its original list, without the URL.
+    /// Mark the issue too if it still belongs to that list. Never recreate
+    /// data after account deletion. Returns whether any timestamp was saved.
+    fn record_subscription_request(
+        &mut self,
+        message: MessageId,
+        key: &fluxmail_proto::SubscriptionKey,
+        opened: &str,
+        at: i64,
+    ) -> Result<bool, StorageError>;
+
+    /// Record an already accepted request from a known issue.
+    fn record_unsubscribe(&mut self, message: MessageId, at: i64) -> Result<bool, StorageError> {
+        let Some((key, opened)) = self.subscription_target(message)? else {
+            return Ok(false);
+        };
+        self.record_subscription_request(message, &key, &opened, at)
+    }
+
+    /// The supplied messages held back by a mark, pending reminder, local
+    /// work or the policy's read/star options on any label in this account.
+    /// A return from snooze at or after the exclusive age cutoff also holds.
+    fn protected_from_cleanup(
+        &self,
+        ids: &[MessageId],
+        policy: RetentionPolicy,
+        cutoff: i64,
+    ) -> Result<Vec<MessageId>, StorageError>;
+
+    /// Count suspended rows with transferable state, without reading or
+    /// returning content from another mailbox. One row per parked copy.
+    fn parked_record_count(&self, account: AccountId) -> Result<u32, StorageError>;
+
+    /// Fetch only the metadata used to transfer records. Without a filter,
+    /// return the account's records, snoozes, set-aside marks and pending
+    /// reply reminders. With a filter, include mail
+    /// without records if its own RFC Message-ID is in the supplied set.
+    fn record_sources(
+        &self,
+        account: AccountId,
+        links: Option<&[String]>,
+        limit: u32,
+    ) -> Result<Vec<RecordSource>, StorageError>;
+
+    /// Add missing fields and actions atomically. Reject the entire set on
+    /// collision. Return updated summaries for the messages whose local
+    /// state changed, without emitting updates for notes alone.
+    fn add_message_records(
+        &mut self,
+        additions: &[RecordChange],
+    ) -> Result<Vec<MessageSummary>, StorageError>;
+
+    fn attachment_cache(&self) -> Result<fluxmail_proto::AttachmentCache, StorageError> {
+        self.attachment_cache_for(None)
+    }
+
+    fn attachment_cache_for(
+        &self,
+        account: Option<AccountId>,
+    ) -> Result<fluxmail_proto::AttachmentCache, StorageError>;
 
     /// Every saved search, by name regardless of case (ASCII letters), then
     /// by id.
@@ -1349,6 +1566,22 @@ pub trait Storage: Send {
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
+    ) -> Result<OutboxEntry, StorageError> {
+        self.enqueue_outbox_work(new, copies, None, None, None)
+    }
+
+    /// Persist a reply's booking information with the bytes. An unsent
+    /// earlier choice for the same instance can be replaced, atomically,
+    /// under a fresh id. A stale cancel must never remove its successor.
+    /// A new meeting's local fingerprint is queued with the same bytes.
+    /// It cannot establish ownership until delivery has been confirmed.
+    fn enqueue_outbox_work(
+        &mut self,
+        new: NewOutbox,
+        copies: Vec<NewCopy>,
+        dispatch: Option<InvitationDispatch>,
+        supersedes: Option<OutboxId>,
+        meeting: Option<InvitationProof>,
     ) -> Result<OutboxEntry, StorageError>;
 
     /// The raw bytes of the copy `recipient` gets of the entry's message.
@@ -1680,6 +1913,23 @@ pub trait Storage: Send {
     /// account, `uid` and `instance`. `Ok(false)` when the account is gone.
     fn put_invitation(&mut self, record: &InvitationRecord) -> Result<bool, StorageError>;
 
+    /// Only a successful local submission can supply a proof. An inbound
+    /// message or an older database supplies none, even for our address.
+    fn invitation_proof(
+        &self,
+        account: AccountId,
+        uid: &str,
+        instance: &str,
+    ) -> Result<Option<InvitationProof>, StorageError>;
+
+    /// Bind the accepted meeting to the current, uncancelled version.
+    /// Changing versions or removing its account clears the proof.
+    fn confirm_invitation(
+        &mut self,
+        record: &InvitationRecord,
+        proof: InvitationProof,
+    ) -> Result<bool, StorageError>;
+
     // Calendars
 
     /// Every calendar, oldest first.
@@ -1718,17 +1968,39 @@ pub trait Storage: Send {
     /// start.
     fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>, StorageError>;
 
+    /// Adds the entire batch atomically. Every event must have a new UID
+    /// within its calendar. No invitations are sent.
+    fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError>;
+
     /// Adds an event and returns it with its new id.
     fn insert_calendar_event(
         &mut self,
         event: &CalendarEvent,
+    ) -> Result<CalendarEvent, StorageError> {
+        self.insert_calendar_event_with_reminders(event, &[])
+    }
+
+    /// Restores an event and its announced reminders atomically under its new id.
+    fn insert_calendar_event_with_reminders(
+        &mut self,
+        event: &CalendarEvent,
+        fires: &[CalendarReminderFire],
     ) -> Result<CalendarEvent, StorageError>;
 
     /// Replaces the event with the same id; `Ok(false)` when there is none.
     fn update_calendar_event(&mut self, event: &CalendarEvent) -> Result<bool, StorageError>;
 
     /// Removes the event. `Ok(false)` when there is none.
-    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError>;
+    fn delete_calendar_event(&mut self, id: CalendarEventId) -> Result<bool, StorageError> {
+        Ok(self.delete_calendar_event_with_reminders(id)?.is_some())
+    }
+
+    /// Removes an event and returns the reminders announced for it, or
+    /// None if the event was already gone.
+    fn delete_calendar_event_with_reminders(
+        &mut self,
+        id: CalendarEventId,
+    ) -> Result<Option<Vec<CalendarReminderFire>>, StorageError>;
 
     /// Whether the reminder of an occurrence has already been announced,
     /// also before a restart.
@@ -1746,7 +2018,39 @@ pub trait Storage: Send {
         occurrence: i64,
         minutes_before: u32,
         fired_at: i64,
-    ) -> Result<(), StorageError>;
+    ) -> Result<(), StorageError> {
+        self.save_calendar_reminder(
+            event,
+            CalendarReminderFire {
+                occurrence,
+                minutes_before,
+                fired_at,
+                ..CalendarReminderFire::default()
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// Records a new fire only once. With a previous delivery token, only
+    /// updates that delivery. False means another value was already there.
+    fn save_calendar_reminder(
+        &mut self,
+        event: CalendarEventId,
+        fire: CalendarReminderFire,
+        previous: Option<&str>,
+    ) -> Result<bool, StorageError>;
+
+    /// The fire a notification identified, even after restarting.
+    fn calendar_reminder_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<(CalendarEventId, CalendarReminderFire)>, StorageError>;
+
+    /// Only the reminders explicitly deferred by the person.
+    fn snoozed_calendar_reminders(
+        &self,
+    ) -> Result<Vec<(CalendarEventId, CalendarReminderFire)>, StorageError>;
 
     // Contacts
 
@@ -1778,6 +2082,13 @@ pub trait Storage: Send {
     /// Replaces the contact that has the id `contact` carries, whatever its
     /// state; `Ok(false)` when there is none.
     fn update_contact(&mut self, contact: &StoredContact) -> Result<bool, StorageError>;
+
+    /// Apply the selected roster rows in one transaction. A failure on any
+    /// row leaves every original card and the mail history unchanged.
+    fn import_contact_roster(
+        &mut self,
+        writes: Vec<crate::ContactRosterWrite>,
+    ) -> Result<(), StorageError>;
 
     /// Replaces an existing synced contact and inserts its local recovery
     /// copy in one transaction. Both records are kept or neither is changed.
@@ -1964,6 +2275,28 @@ pub struct SenderLogoRecord {
     /// When a message of the domain was last checked, seconds since the
     /// Unix epoch.
     pub checked_at: i64,
+}
+
+/// A reminder already announced for an event. Its storage id can change on undo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CalendarReminderFire {
+    pub occurrence: i64,
+    pub minutes_before: u32,
+    pub fired_at: i64,
+    /// The original recurrence id, even when this occurrence moved.
+    pub instance_start: Option<i64>,
+    /// A fresh identifier for each notification, independent of reusable row ids.
+    pub notice_token: Option<String>,
+    pub snoozed_until: Option<i64>,
+}
+
+/// Device-only fingerprint of an invitation, with no copies of the title,
+/// addresses or attendee list. The outbox and confirmed event use distinct
+/// fingerprints. Neither is exposed to clients or included in mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationProof {
+    pub identity: IdentityId,
+    pub digest: [u8; 32],
 }
 
 /// What an account remembers of one calendar event, or one instance of a
@@ -2195,6 +2528,35 @@ pub struct ThreadLinks {
     pub server_thread: Option<String>,
 }
 
+/// Minimal cross-device matching data. Never includes raw mail or its subject.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordSource {
+    pub message: MessageId,
+    pub mailbox: MailboxId,
+    pub rfc_id: Option<String>,
+    /// Used only to recognize labels on the receiving device. Neither
+    /// server identifier is exported in the record archive.
+    pub remote_id: Option<String>,
+    pub email_id: Option<String>,
+    pub sender: String,
+    pub date: i64,
+    pub draft: bool,
+    pub record: fluxmail_proto::MessageRecord,
+    pub state: fluxmail_proto::RecordState,
+    /// A local cancellation or return must not be hidden again by a restore.
+    pub returned: bool,
+    /// Includes a fired reminder and a server's existing follow-up flag.
+    pub has_follow_up: bool,
+}
+
+/// One reviewed, additive import into an existing message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordChange {
+    pub message: MessageId,
+    pub record: fluxmail_proto::MessageRecord,
+    pub state: fluxmail_proto::RecordState,
+}
+
 /// A message as listed by its server, to store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewMessage {
@@ -2369,6 +2731,9 @@ pub struct Relocated {
     /// the place of a dropped one and got its marks, and what is muted with
     /// them.
     pub marked: Vec<MessageSummary>,
+    /// Whether calendar events now name a message that stayed instead of a
+    /// dropped one.
+    pub relinked: bool,
 }
 
 /// The text of a message's body, as the engine read it.
@@ -2641,10 +3006,61 @@ pub struct Filing {
     pub to: Option<MailboxId>,
 }
 
+/// What to validate before handing an invitation reply to the server, and
+/// whose status to update after acceptance. This stays on the device. The
+/// calendar and the original message keep their last confirmed answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationDispatch {
+    pub choice: fluxmail_proto::InvitationReply,
+    pub identity: IdentityId,
+    pub attendee: Participant,
+    /// Only the reviewed occurrence. No raw message, comments or other
+    /// exceptions. A normal reply needs only the organizer and version.
+    pub request: Box<fluxmail_proto::Invitation>,
+    pub attendance_only: bool,
+    /// The invitation version known when the person chose an answer. A
+    /// single occurrence may have no separate record until the first reply.
+    pub version: Option<(u32, Option<i64>)>,
+    pub series: Option<(u32, Option<i64>)>,
+    pub previous: Option<InvitationResponse>,
+    pub participant: Option<InvitationAttendee>,
+}
+
+impl InvitationDispatch {
+    pub fn same_meeting(&self, other: &Self) -> bool {
+        self.choice.uid == other.choice.uid
+            && crate::invites::instance_key(self.choice.recurrence_id.as_ref())
+                == crate::invites::instance_key(other.choice.recurrence_id.as_ref())
+    }
+
+    /// Only an ordinary, definitely unsent reply can be superseded. In
+    /// particular the server could have taken a reply with a lost result.
+    pub fn may_replace(&self, account: AccountId, old: &OutboxEntry) -> bool {
+        old.item.account == account
+            && old.item.kind == OutboxKind::Send
+            && !old.item.accepted
+            && !old.delivered
+            && !old.reached
+            && !old.uncertain
+            && matches!(
+                old.phase,
+                OutboxPhase::Ready | OutboxPhase::LocalHold { .. }
+            )
+            && matches!(old.item.state, OutboxState::Queued | OutboxState::Failed(_))
+            && old
+                .dispatch
+                .as_ref()
+                .is_some_and(|prior| self.same_meeting(prior))
+    }
+}
+
 /// An outbox entry, without its raw bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub item: OutboxItem,
+    pub dispatch: Option<InvitationDispatch>,
+    /// Newly authored meeting awaiting proof of full submission.
+    pub meeting: Option<InvitationProof>,
     /// A durable delivery checkpoint, including a split SMTP group whose
     /// remaining recipients are still pending. Does not change retryability.
     pub delivered: bool,
@@ -2814,6 +3230,10 @@ pub enum OutboxPhase {
         until: i64,
         /// Whether the user has requested cancellation.
         cancel: bool,
+        /// Keep the local message for the writer on confirmed cancellation.
+        /// A normal cancellation simply removes it.
+        #[serde(default)]
+        return_to_editor: bool,
     },
     /// The server accepted the message and releases it at `until`, with no
     /// way to take it back (SMTP `FUTURERELEASE`, a Graph deferred send).

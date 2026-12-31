@@ -1790,6 +1790,7 @@ fn a_sync_forgets_the_mail_read_ahead_of_it_that_is_gone_by_then() {
         signals: &rig.signals,
     };
     let request = Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria: SearchCriteria {
             subject: Some("gone".to_owned()),

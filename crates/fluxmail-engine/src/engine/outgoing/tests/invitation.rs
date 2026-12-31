@@ -17,6 +17,11 @@ use crate::parse::{
 use crate::testing::{Fixture, ScriptedPgp, manual_sync, unseen};
 use crate::{Clock, InvitationRecord, Storage};
 
+mod calendar;
+mod dispatch;
+mod editable;
+mod organizer;
+
 /// A message from `from` carrying `ics` as the calendar alternative of a
 /// `multipart/alternative`, as Google and Exchange send invitations.
 fn mail(from: &str, subject: &str, id: &str, ics: &str) -> Vec<u8> {
@@ -480,6 +485,76 @@ fn a_sent_invitation_carries_the_identity_as_organizer_and_collects_the_answers_
 }
 
 #[test]
+fn a_reply_from_an_ascii_domain_updates_the_original_unicode_guest_on_a_sent_request() {
+    let inbox = Inbox::open();
+    let guest = "bob@bücher.de";
+    let wire = "bob@xn--bcher-kva.de";
+    let mut request = new_event(None, 0, InvitationMethod::Request);
+    request.attendees = vec![attendee(guest)];
+    let mut draft = invitation_draft(inbox.account, request);
+    draft.to = vec![crate::testing::person(None, guest)];
+    queue(&inbox.engine, draft);
+    until(&inbox.events, |event| {
+        matches!(event, Event::MessageSent { .. })
+    });
+    let shown = inbox.shown();
+    let [initial] = shown.as_slice() else {
+        panic!("expected one meeting")
+    };
+    assert_eq!(
+        inbox
+            .smtp
+            .0
+            .lock()
+            .unwrap()
+            .sends
+            .first()
+            .unwrap()
+            .0
+            .recipients,
+        [wire]
+    );
+    assert_eq!(initial.attendees.first().unwrap().address, guest);
+    assert_eq!(
+        initial.attendees.first().unwrap().status,
+        ParticipationStatus::NeedsAction
+    );
+    let answer_for = |attendee| {
+        let reply = answer(12, &[(attendee, "ACCEPTED")], "")
+            .replace("weekly@example.org", &initial.uid)
+            .replace(GRACE, ADA);
+        ics("REPLY", &[reply])
+    };
+    // The From address must still identify the guest that answered.
+    inbox.read(EVE, &answer_for(wire));
+    assert_eq!(inbox.standing(guest), [ParticipationStatus::NeedsAction]);
+    inbox.read(wire, &answer_for(wire));
+    let record = inbox
+        .fixture
+        .storage
+        .clone()
+        .invitation(inbox.account, &initial.uid, "")
+        .unwrap()
+        .unwrap();
+    let [listed] = record.attendees.as_slice() else {
+        panic!("the reply duplicated the guest")
+    };
+    assert_eq!(listed.participant.address, guest);
+    assert_eq!(listed.participant.status, ParticipationStatus::Accepted);
+    assert_eq!(inbox.standing(guest), [ParticipationStatus::Accepted]);
+    // Later openings of the original request get the same overlay.
+    let mut original = request_from_first_send(&inbox);
+    crate::invites::overlay(&record, &mut original);
+    assert_eq!(status_of(&original, guest), ParticipationStatus::Accepted);
+}
+
+fn request_from_first_send(inbox: &Inbox) -> Invitation {
+    let state = inbox.smtp.0.lock().unwrap();
+    let (_, raw) = state.sends.first().unwrap();
+    *parse::body(MessageId::new(0), raw).invitation.unwrap()
+}
+
+#[test]
 fn a_cancellation_taken_back_in_its_undo_window_leaves_the_event_standing() {
     let (fixture, account, smtp) = setup();
     let (engine, events) = start(&fixture, &smtp, Http::default());
@@ -632,6 +707,7 @@ fn by_assistant(ics: &str) -> String {
 /// Ada's inbox and the calendar its invitations are mirrored into.
 struct Inbox {
     fixture: Fixture,
+    smtp: super::Smtp,
     account: AccountId,
     engine: Engine,
     events: Receiver<Event>,
@@ -644,6 +720,7 @@ impl Inbox {
         let (engine, events) = start(&fixture, &smtp, Http::default());
         Self {
             fixture,
+            smtp,
             account,
             engine,
             events,
@@ -718,6 +795,9 @@ impl Inbox {
 
     fn respond(&self, message: MessageId, response: InvitationResponse) {
         respond(&self.engine, self.account, message, response, None).unwrap();
+        until(&self.events, |event| {
+            matches!(event, Event::MessageSent { .. })
+        });
     }
 
     fn record(&self) -> InvitationRecord {
@@ -1175,14 +1255,7 @@ fn an_answer_for_one_week_leaves_the_others_alone() {
         GRACE,
         &ics("REQUEST", &[event(0, 3, "20261230T09", THIRD_WEEK)]),
     );
-    respond(
-        &inbox.engine,
-        inbox.account,
-        third,
-        InvitationResponse::Accepted,
-        None,
-    )
-    .unwrap();
+    inbox.respond(third, InvitationResponse::Accepted);
     assert_eq!(inbox.standing(ADA), [NeedsAction, NeedsAction, Accepted]);
     assert_eq!(inbox.starts(), [FIRST, FIRST + WEEK, FIRST + 2 * WEEK]);
 }
@@ -1262,14 +1335,7 @@ fn a_declined_invitation_does_not_remind() {
     let inbox = Inbox::open();
     let series = ics("REQUEST", &[event(0, 1, "20261216T09", WEEKLY)]);
     let declined = inbox.deliver(GRACE, &series);
-    respond(
-        &inbox.engine,
-        inbox.account,
-        declined,
-        InvitationResponse::Declined,
-        None,
-    )
-    .unwrap();
+    inbox.respond(declined, InvitationResponse::Declined);
     let other = series
         .replace("UID:weekly", "UID:other")
         .replace("SUMMARY:Weekly", "SUMMARY:Other");
@@ -1286,6 +1352,109 @@ fn a_declined_invitation_does_not_remind() {
         })
         .collect();
     assert_eq!(reminded, ["Other"]);
+}
+
+fn with_status(event: &str, address: &str, status: &str) -> String {
+    event.replace(
+        &format!("PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:{address}"),
+        &format!("PARTSTAT={status}:mailto:{address}"),
+    )
+}
+
+fn alarms_at(inbox: &Inbox, now: i64) -> Vec<(String, String)> {
+    let mut storage = inbox.engine.shared.lock().unwrap();
+    inbox.fixture.clock.set(now);
+    check_reminders(&inbox.engine.shared, &mut storage).unwrap();
+    std::iter::from_fn(|| inbox.events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::CalendarReminder { summary, token, .. } => Some((summary, token.unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_decline_on_another_device_silences_only_the_invited_address() {
+    use fluxmail_proto::{EmailAddress, IdentityFields};
+
+    let inbox = Inbox::open();
+    inbox
+        .engine
+        .execute(Command::AddIdentity {
+            account: inbox.account,
+            fields: IdentityFields {
+                name: "Team".to_owned(),
+                address: EmailAddress::parse(BOB).unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: true,
+                signature_position: Default::default(),
+            },
+        })
+        .unwrap();
+    let both = event(1, 1, "20261216T09", "");
+    let only_ada = both.replace(BOB, EVE);
+    for (name, invited, declined) in [
+        ("Default declined", &both, BOB),
+        ("Alias declined", &both, ADA),
+        ("Only alias invited", &only_ada, ADA),
+        ("Someone else declined", &only_ada, EVE),
+    ] {
+        let request = with_status(invited, declined, "DECLINED")
+            .replace("UID:weekly", &format!("UID:{}", name.replace(' ', "-")))
+            .replace("SUMMARY:Weekly", &format!("SUMMARY:{name}"));
+        let shown = inbox.read(GRACE, &ics("REQUEST", &[request]));
+        assert_eq!(shown.state.response, None);
+        assert_eq!(status_of(&shown, declined), ParticipationStatus::Declined);
+    }
+    assert_eq!(inbox.shown().len(), 4);
+    let mut reminded: Vec<_> = alarms_at(&inbox, FIRST - 300)
+        .into_iter()
+        .map(|(summary, _)| summary)
+        .collect();
+    reminded.sort();
+    assert_eq!(reminded, ["Alias declined", "Someone else declined"]);
+}
+
+#[test]
+fn a_decline_reported_for_one_week_overrides_a_local_series_acceptance() {
+    use ParticipationStatus::{Accepted, Declined};
+
+    let inbox = Inbox::open();
+    let weekly = event(1, 1, "20261216T09", WEEKLY);
+    let exception = with_status(&event(2, 2, "20261223T09", SECOND_WEEK), ADA, "DECLINED");
+    let mail = inbox.deliver(GRACE, &ics("REQUEST", &[weekly, exception]));
+    inbox.respond(mail, InvitationResponse::Accepted);
+    assert_eq!(inbox.record().response, Some(InvitationResponse::Accepted));
+    assert_eq!(inbox.standing(ADA), [Accepted, Declined, Accepted]);
+    assert_eq!(alarms_at(&inbox, FIRST - 300).len(), 1);
+    assert!(alarms_at(&inbox, FIRST + WEEK - 300).is_empty());
+    assert_eq!(alarms_at(&inbox, FIRST + 2 * WEEK - 300).len(), 1);
+}
+
+#[test]
+fn a_later_decline_from_the_organizer_retires_a_deferred_reminder() {
+    let inbox = Inbox::open();
+    inbox.read(GRACE, &ics("REQUEST", &[event(0, 1, "20261216T09", "")]));
+    let (_, token) = alarms_at(&inbox, FIRST - 300).pop().unwrap();
+    inbox
+        .engine
+        .execute(Command::SnoozeCalendarReminder { token, minutes: 5 })
+        .unwrap();
+    let update = with_status(&event(1, 2, "20261216T09", ""), ADA, "DECLINED");
+    inbox.read(GRACE, &ics("REQUEST", &[update]));
+    assert_eq!(inbox.standing(ADA), [ParticipationStatus::Declined]);
+    assert!(alarms_at(&inbox, FIRST).is_empty());
+    assert!(
+        inbox
+            .fixture
+            .storage
+            .clone()
+            .snoozed_calendar_reminders()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -637,6 +637,7 @@ fn a_server_held_submission_keeps_its_account_until_resolved() {
                 submission: "submission-1".into(),
                 until: 10,
                 cancel: false,
+                return_to_editor: false,
             },
             schedule: None,
         })

@@ -1,14 +1,17 @@
 //! Calendars: local events, the invitation calendar of each account, and
 //! expanding and reminding what is in them.
 
+mod files;
+mod reminders;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fluxmail_proto::{
-    AccountId, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId,
-    CalendarKind, CalendarOccurrence, Event, EventOverride, EventStatus, EventTime, EventZone,
-    Invitation, InvitationMethod, InvitationResponse, KeywordHue, MessageId, Participant,
-    ParticipationStatus,
+    AccountId, CALENDAR_UNDO_SECONDS, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId,
+    CalendarId, CalendarKind, CalendarOccurrence, Event, EventOverride, EventStatus, EventTime,
+    EventZone, Invitation, InvitationMethod, InvitationResponse, KeywordHue, MessageId,
+    Participant, ParticipationStatus,
 };
 use jiff::tz::TimeZone;
 
@@ -25,6 +28,27 @@ static UID_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_NAME_CHARS: usize = 200;
 /// The longest reminder before an event that is kept: four weeks.
 const MAX_REMINDER_MINUTES: u32 = 4 * 7 * 24 * 60;
+
+/// Kept in memory only, for the most recent deletion of a local event.
+pub(crate) struct CalendarDeletion {
+    at: i64,
+    event: CalendarEvent,
+    fires: Vec<crate::CalendarReminderFire>,
+}
+
+/// Called both by the timer and by Undo, so a delayed timer or a backwards
+/// clock adjustment cannot make an expired snapshot usable.
+fn undo_deadline(storage: &mut Locked<'_>, now: i64) -> Option<i64> {
+    let slot = storage.calendar_undo();
+    let at = slot.as_ref()?.at;
+    let until = at.saturating_add(i64::from(CALENDAR_UNDO_SECONDS));
+    if (at..until).contains(&now) {
+        Some(until)
+    } else {
+        *slot = None;
+        None
+    }
+}
 
 fn invalid(message: &str) -> Error {
     Error::InvalidCalendar(message.to_owned())
@@ -119,6 +143,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Any removed calendar, including an account's, can release event ids.
+    /// Retained calendars repopulate the cache from persistent history.
+    pub(super) fn clear_calendar_reminder_cache(&self) {
+        self.shared
+            .calendar_reminders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub(super) fn delete_calendar(&self, id: CalendarId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let calendars = storage.calendars()?;
@@ -138,6 +172,11 @@ impl Engine {
             return Err(invalid("the last local calendar cannot be removed"));
         }
         storage.delete_calendar(id)?;
+        self.clear_calendar_reminder_cache();
+        // A replacement calendar can have the same numeric id.
+        storage
+            .calendar_undo()
+            .take_if(|old| old.event.calendar == id);
         storage.publish(Event::CalendarsChanged);
         storage.publish(Event::CalendarEventsChanged);
         Ok(())
@@ -164,7 +203,10 @@ impl Engine {
         validate_time(&draft.start)?;
         let end = draft.end.unwrap_or_else(|| default_end(&draft.start));
         validate_time(&end)?;
-        if end.seconds <= draft.start.seconds {
+        // A time of day may end as it starts; a whole day ends after it.
+        if end.seconds < draft.start.seconds
+            || (draft.start.all_day && end.seconds == draft.start.seconds)
+        {
             return Err(invalid("the event must end after it starts"));
         }
         if end.all_day != draft.start.all_day {
@@ -228,25 +270,70 @@ impl Engine {
             if draft.calendar != held.calendar {
                 return Err(invalid("a single instance stays in its calendar"));
             }
-            let change = EventOverride {
-                recurrence_id: instance.clone(),
-                start: Some(draft.start),
-                end: Some(end),
-                summary: Some(summary),
-                location: Some(location.unwrap_or_default()),
-                description: Some(description.unwrap_or_default()),
-                reminders: Some(reminders),
-                cancelled: false,
-                attendees: Vec::new(),
-                message: None,
-            };
-            match held
+            // Preserve the message link and any fields not explicitly
+            // edited. A field inherited from the series must follow later
+            // series edits until this occurrence actually changes it.
+            let previous = held
                 .overrides
                 .iter_mut()
-                .find(|held_change| same_instance(&held_change.recurrence_id, &instance))
+                .find(|change| same_instance(&change.recurrence_id, &instance));
+            let mut change = previous
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| unchanged(instance.clone()));
+            // Legacy clients may pass the master attendees even when
+            // moving just one meeting. Only a matching explicit replacement
+            // can change the guests, including clearing the list entirely.
+            if draft.overrides.iter().any(|item| item.replace_attendees) {
+                let [roster] = draft.overrides.as_slice() else {
+                    return Err(invalid(
+                        "a single edit can only change one participant list",
+                    ));
+                };
+                if !same_instance(&roster.recurrence_id, &instance)
+                    || !roster.invited_addresses.is_empty()
+                    || roster.inherit_answers
+                {
+                    return Err(invalid("the participant list does not match this instance"));
+                }
+                change.attendees = normalize_attendees(roster.attendees.clone());
+                change.replace_attendees = true;
+                change.inherit_answers = false;
+                change.invited_addresses.clear();
+            }
+            let duration = end.seconds.saturating_sub(draft.start.seconds);
+            let usual = held.end.seconds.saturating_sub(held.start.seconds);
+            let moved = !same_instance(change.start.as_ref().unwrap_or(&instance), &draft.start);
+            if change.start.is_some()
+                || !same_instance(&draft.start, &instance)
+                || draft.start.zone != held.start.zone
             {
-                Some(held_change) => *held_change = change,
-                None => held.overrides.push(change),
+                change.start = Some(draft.start);
+            }
+            let end_zone = change
+                .start
+                .as_ref()
+                .map_or(&held.end.zone, |start| &start.zone);
+            if change.end.is_some() || moved || duration != usual || end.zone != *end_zone {
+                change.end = Some(end);
+            }
+            if change.summary.is_some() || summary != held.summary {
+                change.summary = Some(summary);
+            }
+            if change.location.is_some() || location != held.location {
+                change.location = Some(location.unwrap_or_default());
+            }
+            if change.description.is_some() || description != held.description {
+                change.description = Some(description.unwrap_or_default());
+            }
+            if change.reminders.is_some() || reminders != held.reminders {
+                change.reminders = Some(reminders);
+            }
+            change.cancelled = false;
+            if let Some(previous) = previous {
+                *previous = change;
+            } else if change != unchanged(instance) {
+                held.overrides.push(change);
             }
             held.updated = now;
             if !storage.update_calendar_event(&held)? {
@@ -258,9 +345,26 @@ impl Engine {
             return Ok(());
         }
 
-        let (id, uid, created) = match existing {
-            Some(existing) => (Some(existing.id), existing.uid, existing.created),
-            None => (None, next_uid(&*storage, calendar.id, now)?, now),
+        if let Some(message) = draft.message
+            && existing.as_ref().and_then(|held| held.message) != Some(message)
+        {
+            crate::ops::ensure_durable(&*storage, &[message])?;
+        }
+        let (id, uid, created, status, organizer) = match existing {
+            Some(existing) => (
+                Some(existing.id),
+                existing.uid,
+                existing.created,
+                existing.status,
+                existing.organizer,
+            ),
+            None => (
+                None,
+                next_uid(&*storage, calendar.id, now)?,
+                now,
+                EventStatus::Confirmed,
+                None,
+            ),
         };
         let event = CalendarEvent {
             id: id.unwrap_or(CalendarEventId::new(0)),
@@ -274,8 +378,8 @@ impl Engine {
             recurrence: recurrence.map(str::to_owned),
             exdates: draft.exdates,
             overrides: draft.overrides,
-            status: EventStatus::Confirmed,
-            organizer: None,
+            status,
+            organizer,
             attendees,
             reminders,
             message: draft.message,
@@ -349,12 +453,77 @@ impl Engine {
                 }
             }
             None => {
-                storage.delete_calendar_event(id)?;
+                let fires = storage
+                    .delete_calendar_event_with_reminders(id)?
+                    .ok_or(Error::CalendarEventNotFound(id))?;
+                // Another event at this same time can get the vacated row id.
+                self.shared
+                    .calendar_reminders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|(event, _, _)| *event != id.get());
+                if calendar.kind == CalendarKind::Local {
+                    *storage.calendar_undo() = Some(Box::new(CalendarDeletion {
+                        at: self.shared.clock.now(),
+                        event,
+                        fires,
+                    }));
+                }
             }
         }
         storage.publish(Event::CalendarEventsChanged);
         drop(storage);
         self.shared.wake_snooze_timer();
+        Ok(())
+    }
+
+    pub(super) fn undo_calendar_deletion(
+        &self,
+        calendar: CalendarId,
+        id: CalendarEventId,
+        uid: &str,
+    ) -> Result<(), Error> {
+        let mut storage = self.shared.lock()?;
+        undo_deadline(&mut storage, self.shared.clock.now()).ok_or(Error::CalendarChanged)?;
+        let deleted = storage
+            .calendar_undo()
+            .take_if(|old| {
+                old.event.id == id && old.event.calendar == calendar && old.event.uid == uid
+            })
+            .ok_or(Error::CalendarChanged)?;
+        if !storage
+            .calendars()?
+            .iter()
+            .any(|c| c.id == calendar && c.kind == CalendarKind::Local && !c.read_only)
+            || storage.calendar_event_by_uid(calendar, uid)?.is_some()
+        {
+            return Err(Error::CalendarChanged);
+        }
+        let mut event = deleted.event;
+        // A message (or its entire account) can disappear during the Undo
+        // window. The normal permanent-delete trigger cannot see a snapshot.
+        let ids = event
+            .message
+            .into_iter()
+            .chain(event.overrides.iter().filter_map(|change| change.message))
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            let live = storage
+                .summaries(&ids)?
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<HashSet<_>>();
+            event.message = event.message.filter(|id| live.contains(id));
+            for change in &mut event.overrides {
+                change.message = change.message.filter(|id| live.contains(id));
+            }
+        }
+        // The previous row id may now belong to an unrelated event. Insert
+        // with the original UID, organizer, status and creation timestamps.
+        event.id = CalendarEventId::new(0);
+        storage.insert_calendar_event_with_reminders(&event, &deleted.fires)?;
+        storage.publish(Event::CalendarEventsChanged);
+        storage.wake_snooze();
         Ok(())
     }
 }
@@ -413,6 +582,9 @@ fn unchanged(recurrence_id: EventTime) -> EventOverride {
         reminders: None,
         cancelled: false,
         attendees: Vec::new(),
+        replace_attendees: false,
+        inherit_answers: false,
+        invited_addresses: Vec::new(),
         message: None,
     }
 }
@@ -420,15 +592,14 @@ fn unchanged(recurrence_id: EventTime) -> EventOverride {
 fn normalize_attendees(
     attendees: Vec<fluxmail_proto::Participant>,
 ) -> Vec<fluxmail_proto::Participant> {
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     let mut kept = Vec::new();
     for mut attendee in attendees {
         attendee.address = attendee.address.trim().to_owned();
         let key = attendee.address.to_ascii_lowercase();
-        if key.is_empty() || seen.contains(&key) {
+        if key.is_empty() || !seen.insert(key) {
             continue;
         }
-        seen.push(key);
         kept.push(attendee);
     }
     kept
@@ -616,7 +787,7 @@ pub(in crate::engine) fn mirror_invitation(
                 (event, true)
             }
         };
-        put_override(&mut event, instance, invitation, cancelled, message);
+        put_override(&mut event, instance, invitation, cancelled, message, None);
         if lone {
             if !cancelled {
                 event.status = invitation.status.unwrap_or(EventStatus::Confirmed);
@@ -712,20 +883,20 @@ pub(in crate::engine) fn mirror_invitation(
         let invited: HashSet<String> = event
             .attendees
             .iter()
-            .map(|person| person.address.trim().to_ascii_lowercase())
+            .map(|person| invites::address_key(&person.address))
             .collect();
         for (exception, cancelled) in exceptions {
             let Some(instance) = exception.recurrence_id.clone() else {
                 continue;
             };
-            let mut exception = exception.clone();
-            // Who has not answered for this instance alone stands as in the
-            // series, whose answer covers it.
-            exception.attendees.retain(|person| {
-                person.status != ParticipationStatus::NeedsAction
-                    || !invited.contains(&person.address.trim().to_ascii_lowercase())
-            });
-            put_override(&mut event, instance, &exception, *cancelled, message);
+            put_override(
+                &mut event,
+                instance,
+                exception,
+                *cancelled,
+                message,
+                Some(&invited),
+            );
         }
     }
     save_mirrored(storage, &event)
@@ -754,6 +925,7 @@ fn put_override(
     invitation: &Invitation,
     cancelled: bool,
     message: Option<MessageId>,
+    inherited: Option<&HashSet<String>>,
 ) {
     let held = event
         .overrides
@@ -762,6 +934,27 @@ fn put_override(
     if cancelled && let Some(change) = held {
         change.cancelled = true;
         return;
+    }
+    // Keep a bundled REQUEST's actual roles, names and RSVP flags. Only the
+    // unanswered status follows the series. A separate REQUEST can ask for
+    // a new answer and must keep its own NeedsAction.
+    let mut invited_addresses = Vec::new();
+    let mut attendees = Vec::new();
+    let mut inherit_answers = false;
+    for person in &invitation.attendees {
+        let address = invites::address_key(&person.address);
+        if person.status == ParticipationStatus::NeedsAction
+            && inherited.is_some_and(|series| series.contains(&address))
+        {
+            if invitation.method != InvitationMethod::Request {
+                continue;
+            }
+            inherit_answers = true;
+        }
+        attendees.push(person.clone());
+        if invitation.method == InvitationMethod::Request {
+            invited_addresses.push(person.address.trim().to_ascii_lowercase());
+        }
     }
     let change = EventOverride {
         recurrence_id: instance,
@@ -772,7 +965,10 @@ fn put_override(
         description: invitation.description.clone(),
         reminders: None,
         cancelled,
-        attendees: invitation.attendees.clone(),
+        attendees,
+        replace_attendees: false,
+        inherit_answers,
+        invited_addresses,
         message,
     };
     match event
@@ -873,10 +1069,7 @@ fn merge_reply(event: &mut CalendarEvent, invitation: &Invitation) -> bool {
 }
 
 fn is_person(person: &Participant, other: &Participant) -> bool {
-    person
-        .address
-        .trim()
-        .eq_ignore_ascii_case(other.address.trim())
+    invites::same_address(&person.address, &other.address)
 }
 
 fn merge_answer(attendees: &mut [Participant], answer: &Participant) -> bool {
@@ -928,35 +1121,86 @@ fn merge_instance_answer(
     }
 }
 
-/// Whether the person declined the instance of `event` that `instance` names,
-/// or the whole event without another answer for the instance.
+/// Match the address the calendar shows and the reply would be sent from.
+/// A second invited alias may have given a different answer.
+fn invited_person<'a>(
+    storage: &Locked<'_>,
+    account: AccountId,
+    attendees: &'a [Participant],
+) -> Result<Option<&'a Participant>, Error> {
+    let listed = |address: &str| {
+        attendees
+            .iter()
+            .find(|person| invites::same_address(&person.address, address))
+    };
+    let mut identities = storage.identities(Some(account))?;
+    identities.sort_by_key(|identity| !identity.is_default);
+    for identity in identities {
+        if let Some(person) = listed(identity.address.as_str()) {
+            return Ok(Some(person));
+        }
+    }
+    Ok(storage
+        .account(account)?
+        .and_then(|row| listed(row.address.as_str())))
+}
+
+/// An answer for one occurrence takes precedence over a series answer.
+/// The organizer may report an answer made on a different device even
+/// when this account has never sent a reply here.
 fn declined(
     storage: &Locked<'_>,
     account: AccountId,
     event: &CalendarEvent,
-    instance: i64,
+    occurrence: &CalendarOccurrence,
     reader: &TimeZone,
 ) -> Result<bool, Error> {
-    let own = match event
+    let change = event
         .overrides
         .iter()
-        .find(|change| recurrence::instant(&change.recurrence_id, reader) == instance)
-    {
-        Some(change) => {
-            let key = invites::instance_key(Some(&change.recurrence_id));
-            storage
-                .invitation(account, &event.uid, &key)?
-                .and_then(|record| record.response)
+        .find(|change| recurrence::instant(&change.recurrence_id, reader) == occurrence.instance);
+    if let Some(change) = change {
+        let key = invites::instance_key(Some(&change.recurrence_id));
+        if let Some(answer) = storage
+            .invitation(account, &event.uid, &key)?
+            .and_then(|record| record.response)
+        {
+            return Ok(answer == InvitationResponse::Declined);
         }
-        None => None,
+    }
+    let series = storage
+        .invitation(account, &event.uid, "")?
+        .and_then(|record| record.response);
+    let series_declined = series == Some(InvitationResponse::Declined);
+    let specific =
+        change.filter(|item| !item.attendees.is_empty() || !item.invited_addresses.is_empty());
+    if occurrence.organizer.is_none() || (series.is_some() && specific.is_none()) {
+        return Ok(series_declined);
+    }
+    // Most meetings have no declines. Avoid querying the account's
+    // identities unless a reported answer could change this decision.
+    let reported = occurrence
+        .attendees
+        .iter()
+        .any(|person| person.status == ParticipationStatus::Declined);
+    if !series_declined && !reported {
+        return Ok(false);
+    }
+    let Some(person) = invited_person(storage, account, &occurrence.attendees)? else {
+        return Ok(series_declined);
     };
-    let response = match own {
-        Some(response) => Some(response),
-        None => storage
-            .invitation(account, &event.uid, "")?
-            .and_then(|record| record.response),
-    };
-    Ok(response == Some(InvitationResponse::Declined))
+    // A different alias may have declined the series. An organizer-supplied
+    // list already resolved the series status for each included address.
+    let use_occurrence = specific.is_some_and(|change| {
+        !change.invited_addresses.is_empty()
+            || change.attendees.iter().any(|other| {
+                is_person(person, other) && other.status != ParticipationStatus::NeedsAction
+            })
+    });
+    if series.is_none() || use_occurrence {
+        return Ok(person.status == ParticipationStatus::Declined);
+    }
+    Ok(series_declined)
 }
 
 /// The instant the local day of a whole-day event's UTC midnight starts in
@@ -989,7 +1233,11 @@ pub(crate) fn check_reminders(
     let from = now.saturating_sub(2 * 86_400);
     let calendars = storage.calendars()?;
     let events = storage.calendar_events(from, window_end)?;
-    let mut next: Option<i64> = None;
+    let mut next = undo_deadline(storage, now);
+    let mut batch = reminders::Batch::new(now);
+    if let Some(at) = batch.deferred(storage, heard)? {
+        next = Some(next.map_or(at, |held| held.min(at)));
+    }
     let mut fired = shared
         .calendar_reminders
         .lock()
@@ -1007,26 +1255,13 @@ pub(crate) fn check_reminders(
         let invited = calendar
             .account
             .filter(|_| calendar.kind == CalendarKind::Invitations);
-        // A whole-day event's start names its date; its reminders fall at the
-        // start of that day where the person is, not at UTC midnight. A
-        // timed event's instants are already fixed, whatever the reader.
-        let reminder_zone = match &event.start.zone {
-            EventZone::Named(name) => TimeZone::get(name).unwrap_or(TimeZone::UTC),
-            _ => TimeZone::system(),
-        };
+        let reminder_zone = reminders::zone(&event);
         let occurrences = recurrence::expand(&event, from, window_end, &reminder_zone);
         for occurrence in occurrences {
             if occurrence.status == EventStatus::Cancelled {
                 continue;
             }
-            let (start, end) = if occurrence.all_day {
-                (
-                    local_day_start(occurrence.start, &reminder_zone),
-                    local_day_start(occurrence.end, &reminder_zone),
-                )
-            } else {
-                (occurrence.start, occurrence.end)
-            };
+            let (start, end) = reminders::times(&occurrence, &reminder_zone);
             for reminder in &occurrence.reminders {
                 let at = start.saturating_sub(i64::from(reminder.minutes_before) * 60);
                 if at > now {
@@ -1039,40 +1274,26 @@ pub(crate) fn check_reminders(
                     continue;
                 }
                 if let Some(account) = invited
-                    && declined(
-                        storage,
-                        account,
-                        &event,
-                        occurrence.instance,
-                        &reminder_zone,
-                    )?
+                    && declined(storage, account, &event, &occurrence, &reminder_zone)?
                 {
                     continue;
                 }
-                fired.insert(key);
                 if storage.calendar_reminder_fired(
                     event.id,
                     occurrence.start,
                     reminder.minutes_before,
                 )? {
+                    fired.insert(key);
                     continue;
                 }
-                storage.record_calendar_reminder(
-                    event.id,
-                    occurrence.start,
+                batch.announce(
+                    storage,
+                    &occurrence,
+                    (start, end),
                     reminder.minutes_before,
-                    now,
+                    None,
                 )?;
-                storage.publish(Event::CalendarReminder {
-                    event: event.id,
-                    calendar: event.calendar,
-                    occurrence: occurrence.start,
-                    start,
-                    all_day: occurrence.all_day,
-                    minutes_before: reminder.minutes_before,
-                    summary: occurrence.summary.clone(),
-                    location: occurrence.location.clone(),
-                });
+                fired.insert(key);
             }
         }
     }
@@ -1082,6 +1303,9 @@ pub(crate) fn check_reminders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod deferred;
+    mod deletion;
+    mod files;
     use crate::Clock;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{
@@ -1790,7 +2014,10 @@ mod tests {
                     end: None,
                     recurrence: Some("FREQ=WEEKLY;COUNT=3".to_owned()),
                     exdates: Vec::new(),
-                    overrides: Vec::new(),
+                    overrides: vec![EventOverride {
+                        message: Some(MessageId::new(77)),
+                        ..unchanged(at(start + 7 * 86_400))
+                    }],
                     reminders: vec![EventReminder { minutes_before: 10 }],
                     attendees: Vec::new(),
                     message: None,
@@ -1833,11 +2060,14 @@ mod tests {
             .find(|item| item.instance == second.instance)
             .unwrap();
         assert_eq!(moved.summary, "Only this week");
+        assert_eq!(moved.message, Some(MessageId::new(77)));
         assert_eq!(moved.location.as_deref(), Some("Room 4"));
         assert_eq!(moved.start, second.start + 3600);
         assert_eq!(moved.reminders, vec![EventReminder { minutes_before: 30 }]);
         assert_eq!(after[0].summary, "Weekly");
         assert_eq!(after[2].summary, "Weekly");
+        assert_eq!(after.first(), before.first());
+        assert_eq!(after.last(), before.last());
         let held = match engine.query(Query::CalendarEvent { id }).unwrap() {
             Response::CalendarEvent(Some(event)) => *event,
             other => panic!("{other:?}"),

@@ -70,6 +70,8 @@ struct Catalog {
     /// How long the engine takes over a page of the scan.
     scan_time: Duration,
     delay_next_page: bool,
+    delay_validation: bool,
+    replaced: Option<i64>,
     fail_results: bool,
     /// Mail arrives after this many more answers, between two pages.
     arrivals: Vec<usize>,
@@ -80,6 +82,10 @@ thread_local! {
 }
 
 impl Catalog {
+    fn generation(&self, message: i64) -> u64 {
+        1 + u64::from(self.replaced == Some(message))
+    }
+
     fn file(&self, message: i64, index: usize, name: &str) -> Attachment {
         let part = index.to_string();
         let cached = self.cached.contains(&(message, part.clone()));
@@ -148,7 +154,7 @@ impl Catalog {
                     .map(|file| file.part.clone())
                     .collect();
                 (!matched.is_empty()).then(|| AttachmentMatch {
-                    generation: 1,
+                    generation: self.generation(*id),
                     group: AttachmentGroup {
                         message: serde_json::from_value(serde_json::json!({
                             "id": id, "account": account, "mailbox": 1, "thread": id,
@@ -359,6 +365,34 @@ impl Backend for Scripted {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
         let refused = || Failure::new(FailureKind::Unavailable, "not scripted");
         match query {
+            Query::ValidateAttachments { files } => {
+                return Box::pin(async move {
+                    if CATALOG
+                        .with_borrow_mut(|catalog| std::mem::take(&mut catalog.delay_validation))
+                    {
+                        timer(DOWNLOAD).await;
+                    }
+                    Ok(Response::ValidateAttachments(CATALOG.with_borrow(
+                        |catalog| {
+                            files
+                                .iter()
+                                .map(|file| {
+                                    let message = file.message.get();
+                                    catalog.generation(message) == file.generation
+                                        && catalog.messages.iter().any(|(id, names)| {
+                                            *id == message
+                                                && file
+                                                    .part
+                                                    .0
+                                                    .parse::<usize>()
+                                                    .is_ok_and(|part| part < names.len())
+                                        })
+                                })
+                                .collect()
+                        },
+                    )))
+                });
+            }
             Query::OpenArchived { id } if OLD_MAIL.with_borrow(|old| old.slow) => {
                 return Box::pin(async move {
                     timer(DOWNLOAD).await;
@@ -642,6 +676,24 @@ fn Fixture() -> impl IntoElement {
     on_host_event("other-account", move |_| {
         nav.select_attachment_account(Some(AccountId::new(2)));
     });
+    on_host_event("replace-source", move |_| {
+        let mut account = store
+            .accounts()
+            .into_iter()
+            .find(|a| a.id == ACCOUNT)
+            .unwrap();
+        account.settings = Some(ServerSettings::Graph(fluxmail_proto::GraphSettings {
+            mailbox: Some(EmailAddress::parse("delegated@example.org").unwrap()),
+        }));
+        store.apply(Event::AccountUpdated(account));
+    });
+    on_host_event("forget-source", move |_| {
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.messages.retain(|(message, _)| *message != 1);
+            catalog.revision += 1;
+        });
+        store.apply(Event::AccountRemoved { id: ACCOUNT });
+    });
     on_host_event("shared-cache", move |_| {
         store.apply(Event::AccountAdded(Account {
             id: AccountId::new(2),
@@ -716,6 +768,26 @@ fn Fixture() -> impl IntoElement {
             catalog.revision += 1;
         });
     });
+    on_host_event("delay-validation", move |_| {
+        CATALOG.with_borrow_mut(|catalog| catalog.delay_validation = true);
+    });
+    // Same message and part numbers, different MIME generation. As when a
+    // sync notification has not reached the attachment center yet.
+    on_host_event("replace", move |id| {
+        let id = id.as_i64().unwrap();
+        CATALOG.with_borrow_mut(|catalog| {
+            catalog.replaced = Some(id);
+            catalog.cached.retain(|(message, _)| *message != id);
+            if let Some((_, names)) = catalog
+                .messages
+                .iter_mut()
+                .find(|(message, _)| *message == id)
+            {
+                *names = vec!["replacement.txt".into()];
+            }
+            catalog.revision += 1;
+        });
+    });
     on_host_event("remove", move |id| {
         let id = id.as_i64().unwrap();
         CATALOG.with_borrow_mut(|catalog| {
@@ -732,11 +804,26 @@ fn Fixture() -> impl IntoElement {
     on_host_event("online", move |_| {
         CATALOG.with_borrow_mut(|catalog| catalog.offline = false);
     });
+    on_host_event("retry-sync", move |_| store.retry_sync(ACCOUNT));
+    on_host_event("authorized", move |_| {
+        store.apply(Event::AuthorizationCompleted {
+            account: ACCOUNT,
+            provider: fluxmail_proto::OAuthProvider::Google,
+        });
+    });
+    on_host_event("other-idle", move |_| {
+        store.apply(Event::SyncStateChanged(AccountSync {
+            account: AccountId::new(2),
+            state: SyncState::Idle,
+            retry_at: None,
+        }));
+    });
     on_host_event("sync", move |outcome| {
         let failed = |kind| SyncState::Failed(Failure::new(kind, "scripted"));
         let state = match outcome.as_str().unwrap() {
             "refused" => failed(FailureKind::Unauthenticated),
             "offline" => failed(FailureKind::Unavailable),
+            "syncing" => SyncState::Syncing,
             _ => SyncState::Idle,
         };
         store.apply(Event::SyncStateChanged(AccountSync {
@@ -891,6 +978,111 @@ fn cancelling_a_batch_keeps_the_files_that_are_done() {
     // The selection is back in the place the progress had.
     app.wait_for("3 selected").unwrap();
     assert_eq!(names(output.path()), ["first.txt", "slow-second.txt"]);
+    app.wait_for("Unsaved files from the last batch · 1")
+        .unwrap();
+    app.on_open_dialog(Vec::new()).unwrap();
+    app.press("id:attachment-retry-save").unwrap();
+    app.wait_for("id:attachment-retry-save").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-retry-save").unwrap();
+    app.wait_for("Saved 1 attachment").unwrap();
+    app.wait_for_gone("id:attachment-retry-save", GONE).unwrap();
+    assert_eq!(
+        names(output.path()),
+        ["first.txt", "slow-second.txt", "third.txt"]
+    );
+    app.wait_for("3 selected").unwrap();
+}
+
+#[test]
+fn retry_skips_files_already_saved_individually_and_new_versions() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(3, &["a.txt"]), (2, &["b.txt"]), (1, &["c.txt"])]).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    send(&mut app, "offline").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for("Unsaved files from the last batch · 3")
+        .unwrap();
+    // The error queue keeps the first failure visible until dismissed.
+    app.wait_for("Attachments saved: 0 of 3.").unwrap();
+    app.press("role:button[Dismiss notification]").unwrap();
+    app.wait_for_gone("Attachments saved: 0 of 3.", GONE)
+        .unwrap();
+    send(&mut app, "online").unwrap();
+    app.on_save_dialog(Some(output.path().join("a.txt")))
+        .unwrap();
+    app.press("role:button[Save a.txt]").unwrap();
+    app.wait_for("Unsaved files from the last batch · 2")
+        .unwrap();
+    app.send_host_event("replace", 2.into()).unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-retry-save").unwrap();
+    app.wait_for("Attachments saved: 1 of 2. No longer available: 1.")
+        .unwrap();
+    app.wait_for_gone("id:attachment-retry-save", GONE).unwrap();
+    assert_eq!(names(output.path()), ["a.txt", "c.txt"]);
+}
+
+#[test]
+fn account_switch_forgets_the_previous_batch_even_if_it_finishes_late() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["other.txt"]), (1, &["slow-first.txt", "last.txt"])]).unwrap();
+    send(&mut app, "shared-cache").unwrap();
+    app.wait_for_gone(&preview("other.txt"), GONE).unwrap();
+    app.press("id:attachment-select-all").unwrap();
+    app.wait_for("2 selected").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_for(PROGRESS).unwrap();
+    app.run_for(DOWNLOAD / 3).unwrap();
+    app.press("id:attachment-save-cancel").unwrap();
+    send(&mut app, "other-account").unwrap();
+    app.wait_for(&preview("other.txt")).unwrap();
+    app.wait_for("Stopped. Attachments saved: 1 of 2.").unwrap();
+    app.wait_for_gone(PROGRESS, GONE).unwrap();
+    assert!(!app.shows("Retry unsaved files…"));
+    assert_eq!(names(output.path()), ["slow-first.txt"]);
+}
+
+#[test]
+fn stopping_during_an_approved_group_finishes_only_the_current_file() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(1, &["infected-a.txt", "infected-b.txt", "infected-c.txt"])]).unwrap();
+    app.answer_dialogs_myself();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_until("security question", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    send(&mut app, "delay-validation").unwrap();
+    app.answer_dialog(DialogAnswer::Press("Save anyway".into()))
+        .unwrap();
+    app.run_for(DOWNLOAD / 3).unwrap();
+    app.press("id:attachment-save-cancel").unwrap();
+    app.wait_for("Stopped. Attachments saved: 1 of 3.").unwrap();
+    assert_eq!(names(output.path()), ["infected-a.txt"]);
+}
+
+#[test]
+fn a_group_rechecks_each_original_after_the_security_question() {
+    let output = tempdir().unwrap();
+    let mut app = center(&[(2, &["infected-a.txt"]), (1, &["infected-b.txt"])]).unwrap();
+    app.answer_dialogs_myself();
+    app.press("id:attachment-select-all").unwrap();
+    app.on_open_dialog(vec![output.path().to_owned()]).unwrap();
+    app.press("id:attachment-save-selected").unwrap();
+    app.wait_until("security question", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.send_host_event("replace", 2.into()).unwrap();
+    app.answer_dialog(DialogAnswer::Press("Save anyway".into()))
+        .unwrap();
+    app.wait_for("Attachments saved: 1 of 2.").unwrap();
+    assert_eq!(names(output.path()), ["infected-b.txt"]);
 }
 
 #[test]
@@ -1044,6 +1236,45 @@ fn passes_over_all_pages_start_again_when_mail_arrives_between_them() {
 }
 
 #[test]
+fn an_applied_attachment_preset_and_its_open_editor_leave_with_the_source() {
+    for action in ["other-account", "forget-source", "replace-source"] {
+        let mut app = center(&[(1, &["quote.txt", "price.txt"]), (2, &["other.txt"])]).unwrap();
+        send(&mut app, "shared-cache").unwrap();
+        app.wait_for_gone(&preview("other.txt"), GONE).unwrap();
+        app.type_text("id:attachment-search", "quote from:buyer")
+            .unwrap();
+        app.wait_for_gone(&preview("price.txt"), GONE).unwrap();
+        app.press("id:attachment-presets").unwrap();
+        app.wait_for("label:Filter name").unwrap();
+        app.type_text("label:Filter name", "Private").unwrap();
+        app.press("id:attachment-preset-save").unwrap();
+        app.wait_for_gone("id:attachment-preset-save", GONE)
+            .unwrap();
+        app.clear("id:attachment-search").unwrap();
+        app.wait_for(&preview("price.txt")).unwrap();
+        app.press("id:attachment-presets").unwrap();
+        let apply = "role:button[Apply “Private”]";
+        app.wait_for(apply).unwrap();
+        app.press(apply).unwrap();
+        app.wait_for_gone(&preview("price.txt"), GONE).unwrap();
+        app.press("id:attachment-filters").unwrap();
+        app.wait_for("id:attachment-filter-reset").unwrap();
+        send(&mut app, action).unwrap();
+        app.wait_for_gone("id:attachment-filter-reset", GONE)
+            .unwrap();
+        app.wait_for(&preview(if action == "replace-source" {
+            "price.txt"
+        } else {
+            "other.txt"
+        }))
+        .unwrap();
+        app.press("id:attachment-presets").unwrap();
+        app.wait_for("id:attachment-preset-save").unwrap();
+        assert!(!app.screen().matches(apply).unwrap());
+    }
+}
+
+#[test]
 fn another_account_takes_the_rows_away_while_a_search_term_is_unfinished() {
     let mut app = center(&[(1, &["quote.txt"]), (2, &["other.txt"])]).unwrap();
     send(&mut app, "shared-cache").unwrap();
@@ -1179,9 +1410,9 @@ fn space_forgets_a_file_that_left_with_the_focus() {
         .unwrap();
     app.wait_for(&preview("b.txt")).unwrap();
     app.press_key("ctrl+f").unwrap();
-    // Tab through the toolbar and the sortable columns without using Down
-    // to set the list cursor.
-    for _ in 0..9 {
+    // Tab through the toolbar, including the saved filters button, and
+    // the sortable columns without using Down to set the list cursor.
+    for _ in 0..10 {
         app.press_key("tab").unwrap();
     }
     app.press_key("space").unwrap();
@@ -1252,6 +1483,26 @@ fn a_previewed_file_is_saved_without_a_second_download() {
     app.press("role:button[Save as…]").unwrap();
     app.wait_for("Saved copy.txt").unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), content("note.txt"));
+}
+
+#[test]
+fn a_replaced_original_cannot_overwrite_a_destination_from_the_preview_cache() {
+    let output = tempdir().unwrap();
+    let path = output.path().join("copy.txt");
+    std::fs::write(&path, b"keep me").unwrap();
+    let mut app = center(&[(1, &["note.txt"])]).unwrap();
+    app.press(&preview("note.txt")).unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Contents of note.txt").unwrap();
+    app.wait_for("id:attachment-center >> text:20 B").unwrap();
+    app.send_host_event("replace", 1.into()).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.press("role:button[Save as…]").unwrap();
+    app.wait_for(
+        "The original attachment changed or is no longer available. Refresh and select it again.",
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"keep me");
 }
 
 #[test]
@@ -1667,6 +1918,65 @@ fn an_account_that_recovers_is_scanned_without_new_mail() {
     send(&mut app, "online").unwrap();
     app.send_host_event("sync", "idle".into()).unwrap();
     app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+#[test]
+fn manual_retry_and_authorization_wait_for_the_right_accounts_successful_sync() {
+    for (failure, recovery) in [("offline", "retry-sync"), ("refused", "authorized")] {
+        let letters: &[(i64, &[&str])] = &[(2, &["other.txt"]), (1, &["mine.txt"])];
+        let mut app = center(letters).unwrap();
+        send(&mut app, "shared-cache").unwrap();
+        app.wait_for_gone(&preview("other.txt"), GONE).unwrap();
+        app.send_host_event("sync", failure.into()).unwrap();
+        send(&mut app, "offline").unwrap();
+        app.send_host_event("mail", serde_json::to_string(letters).unwrap().into())
+            .unwrap();
+        app.wait_for(UNRESOLVED).unwrap();
+        send(&mut app, "online").unwrap();
+        send(&mut app, recovery).unwrap();
+        app.send_host_event("sync", "syncing".into()).unwrap();
+        send(&mut app, "other-idle").unwrap();
+        app.run_for(Duration::from_millis(500)).unwrap();
+        assert!(app.shows(UNRESOLVED));
+        app.send_host_event("sync", "idle".into()).unwrap();
+        app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_manual_retry_does_not_clear_missing_attachment_coverage() {
+    let mut app = center(&[(1, &["mine.txt"])]).unwrap();
+    app.send_host_event("sync", "offline".into()).unwrap();
+    send(&mut app, "offline").unwrap();
+    app.press("id:attachment-refresh").unwrap();
+    app.wait_for(UNRESOLVED).unwrap();
+    send(&mut app, "online").unwrap();
+    send(&mut app, "retry-sync").unwrap();
+    app.send_host_event("sync", "syncing".into()).unwrap();
+    app.send_host_event("sync", "offline".into()).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    assert!(app.shows(UNRESOLVED));
+    send(&mut app, "retry-sync").unwrap();
+    app.send_host_event("sync", "idle".into()).unwrap();
+    app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+}
+
+#[test]
+fn a_failed_attachment_scan_between_successful_syncs_is_retried_once() {
+    let mut app = center(&[(1, &["mine.txt"])]).unwrap();
+    send(&mut app, "offline").unwrap();
+    app.press("id:attachment-refresh").unwrap();
+    app.wait_for(UNRESOLVED).unwrap();
+    send(&mut app, "online").unwrap();
+    app.send_host_event("sync", "idle".into()).unwrap();
+    app.wait_for_gone(UNRESOLVED, GONE).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    send(&mut app, "count-queries").unwrap();
+    app.send_host_event("sync", "syncing".into()).unwrap();
+    app.send_host_event("sync", "idle".into()).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    send(&mut app, "report-queries").unwrap();
+    app.wait_for("Result pages: 0, scans: 0").unwrap();
 }
 
 /// The scripted engine resolves everything once it is asked, so the note

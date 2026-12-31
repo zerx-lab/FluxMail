@@ -1,8 +1,11 @@
 //! Secondary actions for the contacts workspace.
 
 mod groups;
+mod review;
+mod roster;
 mod vcard;
 
+pub(super) use groups::{SelectedAddresses, group_from_selection, selected_addresses};
 pub(super) use vcard::{export_vcard, native_save_dialog};
 
 use fluxmail_proto::{AccountId, ContactGroup, ContactId, ContactScope, Correspondent};
@@ -10,7 +13,7 @@ use nsh_core::prelude::*;
 
 use crate::{
     i18n::tr,
-    nav::{ComposeRequest, Nav, ensure_nav},
+    nav::{Nav, ensure_nav},
     store::{Message, Store, use_store},
     ui::{self, ButtonSize, Icon, ModalPlacement, Variant},
 };
@@ -23,7 +26,9 @@ enum Tool {
     AddMember(ContactId),
     RemoveMember(ContactId, ContactId),
     WriteGroup(ContactId),
+    ReviewGroup(ContactId),
     Import,
+    Roster,
     Export(Option<ContactId>),
     Sync(Option<AccountId>),
     Forgotten,
@@ -36,12 +41,8 @@ pub(super) enum Purpose {
     Copy,
 }
 
-/// Opens a draft to `people`, or copies their addresses.
-pub(super) fn reach(store: Store, nav: Nav, purpose: Purpose, people: Vec<Correspondent>) {
-    if purpose == Purpose::Write {
-        nav.open_compose(ComposeRequest::NewToMany(people));
-        return;
-    }
+/// Copy the reviewed email addresses without creating a draft.
+pub(super) fn copy_addresses(store: Store, people: Vec<Correspondent>) {
     let text = people
         .iter()
         .map(|person| person.address.as_str())
@@ -59,15 +60,22 @@ pub(super) fn reach(store: Store, nav: Nav, purpose: Purpose, people: Vec<Corres
     });
 }
 
-/// Asks for the address of each of `ids` that has several and no default.
+/// Review ambiguous, repeated, missing or changed addresses before use.
 pub(super) fn choose_addresses(
     store: Store,
     nav: Nav,
     purpose: Purpose,
     ids: Vec<ContactId>,
+    changed: bool,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
-    groups::preview(store, nav, groups::Audience::People(ids), purpose, close)
+    groups::preview(
+        store,
+        nav,
+        groups::Audience::People { ids, changed },
+        purpose,
+        close,
+    )
 }
 
 /// The header's More menu and the dialogs opened from it.
@@ -177,9 +185,12 @@ pub(super) fn tools(
                 store.report("contacts.tools.group_failure", Message::NotFound);
             }
         }
-        Some(Tool::Export(selected)) => operation.run(
+        Some(Tool::Export(requested)) => operation.run(
             "contacts.tools.export_failure",
-            export_vcard(store, selected.into_iter().collect()),
+            export_vcard(store, requested.map(|id| vec![id]), move || {
+                operation.owner.is_live()
+                    && requested.is_none_or(|id| selected.get_untracked() == Some(id))
+            }),
             |()| {},
         ),
         Some(tool) => active.set(Some(tool)),
@@ -200,6 +211,18 @@ pub(super) fn tools(
                     "contacts.tools.write_group",
                     Tool::WriteGroup(id),
                 ))
+                .child(groups.with(|groups| {
+                    groups
+                        .iter()
+                        .any(|group| group.id == id && group.source.is_none())
+                        .then(|| {
+                            entry(
+                                Icon::Users,
+                                "contacts.team.review_menu",
+                                Tool::ReviewGroup(id),
+                            )
+                        })
+                }))
                 .child(entry(
                     Icon::FileText,
                     "contacts.tools.rename_group",
@@ -234,6 +257,11 @@ pub(super) fn tools(
         Icon::File,
         "contacts.tools.import_menu",
         Tool::Import,
+    ))
+    .child(entry(
+        Icon::Table,
+        "contacts.team.roster_menu",
+        Tool::Roster,
     ))
     .child(dynamic(move || {
         selected.get().map(|id| {
@@ -316,7 +344,9 @@ pub(super) fn tools(
                 close,
             )
             .into_element(),
+            Some(Tool::ReviewGroup(id)) => review::dialog(store, id, close).into_element(),
             Some(Tool::Import) => vcard::import(store, operation, close).into_element(),
+            Some(Tool::Roster) => roster::dialog(store, close).into_element(),
             Some(Tool::Sync(account)) => sync(store, operation, account, close).into_element(),
             Some(Tool::Forgotten) => forgotten(store, operation, close).into_element(),
             _ => view().into_element(),

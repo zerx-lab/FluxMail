@@ -6,17 +6,22 @@
 //! forwards, how the server is to deliver it) comes from the outbox entry;
 //! a saved draft keeps the last of these in a header field.
 
+pub(super) mod invitation;
+
 use std::borrow::Cow;
 
 use fluxmail_proto::{
     AccountId, AttachmentContent, Bytes, ComposeId, Correspondent, Draft, DraftSource,
-    EditableDraft, Identity, MessageId, NewAttachment, OutboxKind, Protection, QuotedBody,
-    ScheduledSend,
+    EditableDraft, EmailAddress, Identity, MessageId, NewAttachment, OutboxKind, Protection,
+    QuotedBody, ScheduledSend,
 };
 
 use super::Engine;
 use super::keys;
-use super::outgoing::{check_editable, check_replacement, html_signature, text_signature};
+use super::outgoing::{
+    check_available_draft, check_editable, check_replacement, configured, html_signature,
+    text_signature,
+};
 use crate::compose::quote::{split_html, split_text, unsigned};
 use crate::compose::{self, Delivery, HIDDEN_SUBJECT};
 use crate::{CryptoError, Error, OutboxEntry, Storage, parse};
@@ -24,6 +29,7 @@ use crate::{CryptoError, Error, OutboxEntry, Storage, parse};
 /// The message to take apart.
 struct Written {
     account: AccountId,
+    mailbox: String,
     raw: Vec<u8>,
     /// Its outbox entry; `None` for a saved draft.
     entry: Option<OutboxEntry>,
@@ -48,6 +54,7 @@ impl Engine {
     ) -> Result<EditableDraft, Error> {
         let Written {
             account,
+            mailbox,
             raw,
             entry,
             replaces,
@@ -59,16 +66,38 @@ impl Engine {
             subject,
             protection,
         } = self.opened(account, &raw)?;
-        if parse::offers_calendar(&content) {
-            return Err(Error::NotEditable("an invitation cannot be edited"));
-        }
-
+        let calendar = parse::calendar_alternative(&content).map_err(Error::NotEditable)?;
         let subject = match (subject, &entry) {
             (Some(subject), _) => subject,
             (None, Some(entry)) if head.subject == HIDDEN_SUBJECT => entry.item.subject.clone(),
             _ => head.subject,
         };
         let identity = self.writer(account, head.from.as_ref())?;
+        if calendar.is_some()
+            && (!parse::meeting_headers(&raw)
+                || head.from.as_ref().is_none_or(|from| {
+                    !compose::same_address(identity.address.as_str(), &from.address)
+                })
+                || entry.as_ref().is_some_and(|entry| {
+                    entry.reply_of.is_some()
+                        || entry.forward_of.is_some()
+                        || entry.item.invitation_reply.is_some()
+                        || !compose::same_address(identity.address.as_str(), &entry.envelope.from)
+                }))
+        {
+            return Err(invitation::REFUSED);
+        }
+        // A removed alias may leave us with only a default identity. Preserve
+        // the actual address until the writer selects its replacement. Drafts
+        // without a From header still start with the default identity.
+        let sender = head
+            .from
+            .as_ref()
+            .map(|from| from.address.as_str())
+            .or_else(|| entry.as_ref().map(|entry| entry.envelope.from.as_str()))
+            .and_then(|address| EmailAddress::parse(address).ok())
+            .filter(|address| !compose::same_address(identity.address.as_str(), address.as_str()))
+            .unwrap_or_else(|| identity.address.clone());
         let (reply_of, forward_of) =
             self.originals(account, entry.as_ref(), head.in_reply_to.first())?;
         let mut bcc = fields.bcc;
@@ -174,11 +203,13 @@ impl Engine {
             },
             _ => parse::draft_delivery(&raw).unwrap_or_default(),
         };
-        Ok(EditableDraft {
+        let mut edited = EditableDraft {
             draft: Draft {
                 compose,
                 account,
                 identity: Some(identity.id),
+                expected_sender: Some(sender.to_string()),
+                expected_mailbox: Some(mailbox),
                 to: as_written(head.to),
                 cc: as_written(head.cc),
                 bcc: as_written(bcc),
@@ -204,23 +235,46 @@ impl Engine {
             replaces,
             unsigned: bare_quote.map(|(text, html)| QuotedBody { text, html }),
             schedule,
-        })
+        };
+        if let Some(ics) = calendar {
+            let event = body.invitation.ok_or(invitation::REFUSED)?;
+            if self
+                .shared
+                .lock()?
+                .invitation(account, &event.uid, "")?
+                .is_some()
+            {
+                return Err(invitation::REFUSED);
+            }
+            invitation::restore(
+                &mut edited,
+                &identity,
+                head.message_id.as_deref(),
+                *event,
+                &ics,
+            )?;
+        }
+        Ok(edited)
     }
 
     fn written(&self, source: DraftSource) -> Result<Written, Error> {
         match source {
             DraftSource::Message(id) => {
-                let account = {
+                let (account, mailbox) = {
                     let storage = self.shared.lock()?;
                     let account = storage
                         .message_location(id)?
                         .ok_or(Error::MessageNotFound(id))?
                         .account;
-                    check_replacement(&*storage, account, Some(id))?;
-                    account
+                    check_available_draft(&*storage, account, Some(id))?;
+                    (
+                        account,
+                        configured(&*storage, account)?.mailbox_fingerprint(),
+                    )
                 };
                 Ok(Written {
                     account,
+                    mailbox,
                     raw: self.message_source(id)?.raw.0,
                     entry: None,
                     replaces: Some(id),
@@ -238,6 +292,7 @@ impl Engine {
                     .filter(|_| check_replacement(&*storage, account, entry.replaces).is_ok());
                 Ok(Written {
                     account,
+                    mailbox: configured(&*storage, account)?.mailbox_fingerprint(),
                     raw,
                     replaces,
                     entry: Some(entry),

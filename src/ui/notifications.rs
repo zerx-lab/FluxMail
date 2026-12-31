@@ -29,6 +29,38 @@ const MAX_WIDTH: Points = px(400.0);
 /// How long a finished task says so.
 const DONE_FOR: Duration = Duration::from_secs(4);
 
+/// Only offer delays which still fit. The engine checks the current end
+/// again when an item is chosen, including if the menu has stayed open.
+pub(crate) fn calendar_delay(
+    token: String,
+    end: Option<i64>,
+    close: impl Fn() + Copy + 'static,
+) -> Option<impl IntoElement> {
+    let store = use_store();
+    let now = super::now_seconds();
+    let delays = [5_u32, 10, 30].into_iter().filter(move |&minutes| {
+        now.zip(end)
+            .is_none_or(|(now, end)| now.saturating_add(i64::from(minutes) * 60) < end)
+    });
+    delays.clone().next()?;
+    let label = tr("calendar.alert.defer");
+    Some(
+        super::menu(super::menu_button(ButtonSize::Sm, label, label), true).children(delays.map(
+            move |minutes| {
+                let token = token.clone();
+                super::menu_item(
+                    None,
+                    move || nsh_core::t!("calendar.alert.delay", count = minutes),
+                    move || {
+                        close();
+                        store.defer_calendar_reminder(token.clone(), minutes);
+                    },
+                )
+            },
+        )),
+    )
+}
+
 pub(crate) fn notification_layer(
     notifications: Notifications,
     dialog: Option<u64>,
@@ -98,6 +130,45 @@ pub(crate) fn notification_layer(
                                         .text_sm()
                                         .text_color(move || theme().muted_foreground),
                                 )
+                                .child(notice.task.map(|task| {
+                                    let nav = ensure_nav();
+                                    sized_button(
+                                        Variant::Outline,
+                                        ButtonSize::Sm,
+                                        tr("calendar.open_mail"),
+                                    )
+                                    .on_press(move || {
+                                        dismiss();
+                                        nav.open_attachment_message(task.message);
+                                    })
+                                }))
+                                .child(notice.calendar.as_ref().map(|alert| {
+                                    let nav = ensure_nav();
+                                    let token = alert.token.clone();
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .pt_1()
+                                        .child(
+                                            sized_button(
+                                                Variant::Outline,
+                                                ButtonSize::Sm,
+                                                tr("calendar.alert.open"),
+                                            )
+                                            .on_press(
+                                                move || {
+                                                    nav.open_calendar_reminder(token.clone());
+                                                },
+                                            ),
+                                        )
+                                        .child(calendar_delay(
+                                            alert.token.clone(),
+                                            Some(alert.end),
+                                            || {},
+                                        ))
+                                }))
                                 .child(notice.sync_account.and_then(|account| {
                                     let store = use_store();
                                     // The settings open under a dialog,

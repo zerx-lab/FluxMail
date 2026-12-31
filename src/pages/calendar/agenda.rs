@@ -31,7 +31,13 @@ pub(super) fn agenda(planner: Planner, schedule: Memo<Option<Shown>>) -> impl In
                 .map(|day| model::add_days(first, day))
                 .map(|date| Day {
                     date,
-                    entries: schedule.lines(date).cloned().collect(),
+                    // A short overnight event normally appears only on the
+                    // day it starts. Keep it when that day is off the page.
+                    entries: if date == first {
+                        schedule.day(date).to_vec()
+                    } else {
+                        schedule.lines(date).cloned().collect()
+                    },
                 })
                 .filter(|day| !day.entries.is_empty())
                 .collect::<Vec<_>>();
@@ -104,22 +110,12 @@ fn day(planner: Planner, shown: Memo<Option<Day>>, date: Date) -> impl IntoEleme
             move |entry, _| {
                 let entry = move || entry.get();
                 let key: Key = untracked(entry).key();
-                let anchor = element_ref();
-                cleanup(move || planner.peeks.forget(anchor));
-                let look = events::look(planner, entry);
-                let text = events::text(planner, entry, Some(date));
                 view()
                     .child(when(
                         move || present.get() == Some(Some(key)),
                         move || ui::agenda_now(now),
                     ))
-                    .child(events::with_menu(
-                        planner,
-                        entry,
-                        ui::agenda_event(text, move || look.get())
-                            .element_ref(&anchor)
-                            .on_press(events::opens(planner, entry, anchor, || CardPlace::Below)),
-                    ))
+                    .child(line(planner, entry, date))
             },
         ))
         .child(when(
@@ -139,5 +135,59 @@ fn day(planner: Planner, shown: Memo<Option<Day>>, date: Date) -> impl IntoEleme
         move || model::day_title(date),
         move || planner.show(Period::Day, date),
         events,
+    )
+}
+
+pub(super) fn line(
+    planner: Planner,
+    entry: impl Fn() -> Rc<Entry> + Copy + 'static,
+    date: Date,
+) -> impl IntoElement {
+    let anchor = element_ref();
+    cleanup(move || planner.peeks.forget(anchor));
+    let look = events::look(planner, entry);
+    let text = events::text(planner, entry, Some(date));
+    let text = computed(move || {
+        let mut label = text.get();
+        let entry = entry();
+        if date <= entry.last_line() {
+            return label;
+        }
+        let time = ui::day_time(entry.event.end);
+        // A spring clock change can put a whole civil day between
+        // the two ends of an event shorter than 24 hours.
+        let end = model::date_in(entry.event.end, ui::local_zone()).unwrap_or(entry.last);
+        let until = if end == date {
+            label.name = nsh_core::t!(
+                "calendar.team.daily.continues",
+                meeting = label.name,
+                date = model::day_title(date),
+                time = &time
+            )
+            .into();
+            time
+        } else {
+            label.name = nsh_core::t!(
+                "calendar.team.daily.ends",
+                meeting = label.name,
+                date = model::day_title(end),
+                time = &time
+            )
+            .into();
+            nsh_core::t!(
+                "calendar.zone.date",
+                date = model::short_weekday(end),
+                time = time
+            )
+        };
+        label.hours = nsh_core::t!("calendar.team.daily.until", time = until).into();
+        label
+    });
+    events::with_menu(
+        planner,
+        entry,
+        ui::agenda_event(text, move || look.get())
+            .element_ref(&anchor)
+            .on_press(events::opens(planner, entry, anchor, || CardPlace::Below)),
     )
 }

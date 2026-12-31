@@ -89,6 +89,15 @@ pub struct Draft {
     pub account: AccountId,
     /// The identity it is sent as; `None` for the account's default.
     pub identity: Option<IdentityId>,
+    /// The address the writer selected. Identity IDs can survive an address
+    /// change. When supplied, a different sender must not be substituted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sender: Option<String>,
+    /// The mailbox the writer reviewed, including the delegated target
+    /// even when the same account and From address can open another one.
+    /// See [`Account::mailbox_fingerprint`](crate::Account::mailbox_fingerprint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_mailbox: Option<String>,
     pub to: Vec<crate::Correspondent>,
     pub cc: Vec<crate::Correspondent>,
     pub bcc: Vec<crate::Correspondent>,
@@ -410,7 +419,7 @@ pub struct NewAttachment {
 }
 
 /// Where an attachment's bytes come from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum AttachmentContent {
     /// The bytes themselves.
@@ -418,6 +427,7 @@ pub enum AttachmentContent {
     /// An immutable, session-local copy. The token is opaque and must not
     /// be written into MIME, a saved template or a persisted draft.
     Staged {
+        #[debug(skip)]
         token: String,
         size: u64,
         source: Option<crate::AttachmentRef>,
@@ -458,6 +468,9 @@ pub enum OutboxState {
     Queued,
     /// Being sent or stored now.
     Working,
+    /// The server confirmed cancellation. The local copy stays here for
+    /// the person to edit or discard. It must never be submitted again.
+    Returned,
     /// The last attempt failed; it waits for
     /// [`Command::RetryOutgoing`](crate::Command::RetryOutgoing) or, when
     /// the failure is temporary, the next sync.
@@ -490,6 +503,18 @@ pub struct Scheduled {
     pub cancelable: bool,
     /// A request to cancel the server-held message awaits confirmation.
     pub cancellation_requested: bool,
+}
+
+/// The local choice attached to a calendar reply. A queued choice must
+/// not be confused with an answer the organizer's server has accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationReply {
+    pub message: crate::MessageId,
+    pub uid: String,
+    pub sequence: u32,
+    /// The original instance, even for a meeting that was moved.
+    pub recurrence_id: Option<crate::EventTime>,
+    pub response: crate::InvitationResponse,
 }
 
 /// A message waiting to be sent or stored as a draft. Messages are queued
@@ -526,6 +551,8 @@ pub struct OutboxItem {
     /// them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undelivered: Vec<BlindCopy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation_reply: Option<InvitationReply>,
 }
 
 /// A `Bcc` recipient whose copy is sent apart from the message.

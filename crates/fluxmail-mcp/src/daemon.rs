@@ -190,6 +190,7 @@ impl Service {
         match self.engine.query(Query::Outbox) {
             Ok(Response::Outbox(items)) => items.iter().any(|item| match &item.state {
                 OutboxState::Queued | OutboxState::Working => true,
+                OutboxState::Returned => false,
                 OutboxState::Failed(failure) => is_retried(failure),
             }),
             Ok(_) => false,

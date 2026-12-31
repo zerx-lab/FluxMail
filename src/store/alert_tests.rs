@@ -168,6 +168,16 @@ fn AlertFixture() -> impl IntoElement {
     on_host_event("rules", move |rules| {
         prefs.set_alert_rules(serde_json::from_value(rules.clone()).unwrap());
     });
+    on_host_event("follow-ups", move |events| {
+        for event in serde_json::from_value::<Vec<Event>>(events.clone()).unwrap() {
+            store.apply(event);
+        }
+    });
+    on_host_event("startup-reminders", move |reminders| {
+        store
+            .reply_reminders
+            .set(serde_json::from_value(reminders.clone()).unwrap());
+    });
     on_host_event("new-mail", move |event| {
         let ids = |key: &str| {
             event
@@ -306,6 +316,241 @@ fn alerted(app: &mut Headless, person: &mut Person, event: serde_json::Value) ->
 
 fn rules(app: &mut Headless, rules: serde_json::Value) {
     app.send_host_event("rules", rules).unwrap();
+}
+
+fn follow_ups(app: &mut Headless, events: Vec<Event>) {
+    app.send_host_event("follow-ups", serde_json::to_value(events).unwrap())
+        .unwrap();
+    app.run_for(Duration::from_millis(20)).unwrap();
+}
+
+fn reply_due(message: MessageId, due: i64) -> Vec<Event> {
+    vec![
+        Event::ReplyRemindersChanged(vec![ReplyReminder {
+            account: ACCOUNT,
+            message,
+            due,
+            fired: true,
+        }]),
+        Event::FollowUpNeeded {
+            messages: vec![message],
+        },
+    ]
+}
+
+fn withdrawn(app: &Headless) -> Vec<String> {
+    app.screen()
+        .commands()
+        .iter()
+        .filter_map(|(_, command)| match command {
+            nsh_core::Command::Notification(NotificationCommand::Close(id)) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_reply_closes_only_its_own_system_notice_even_after_a_restart() {
+    let (mut app, mut person) = (
+        start(),
+        Person {
+            asked: 1,
+            ..WILLING
+        },
+    );
+    let message = MessageId::new(9);
+    let old = ReplyReminder {
+        message,
+        account: ACCOUNT,
+        due: 90,
+        fired: true,
+    };
+    // As during startup the store has the snapshot before its event loop,
+    // with no corresponding in-app notice or new alert.
+    app.send_host_event("startup-reminders", serde_json::to_value([old]).unwrap())
+        .unwrap();
+    assert!(system(&mut app, &mut person).is_empty());
+    follow_ups(&mut app, vec![Event::ReplyRemindersChanged(Vec::new())]);
+    assert_eq!(withdrawn(&app), ["reply:9:90"]);
+    app.clear_commands();
+
+    follow_ups(&mut app, reply_due(message, 100));
+    let shown = system(&mut app, &mut person);
+    assert_eq!(shown.first().unwrap().id, "reply:9:100");
+    let pending = Event::TaskReminder {
+        message,
+        subject: "Later".into(),
+        at: 200,
+    };
+    follow_ups(
+        &mut app,
+        vec![pending, Event::ReplyRemindersChanged(Vec::new())],
+    );
+    assert_eq!(withdrawn(&app), ["reply:9:100"]);
+    let later = system(&mut app, &mut person);
+    assert_eq!(later.first().unwrap().id, "task:9:200");
+    app.wait_for("You have an email to follow up on.").unwrap();
+    app.press("role:button[Open message]").unwrap();
+    assert_eq!(withdrawn(&app), ["task:9:200"]);
+    assert_eq!(person.asked, 1);
+}
+
+#[test]
+fn an_answer_keeps_a_task_that_joined_a_reply_notification_but_removal_closes_both() {
+    let (mut app, mut person) = (
+        start(),
+        Person {
+            asked: 1,
+            ..WILLING
+        },
+    );
+    let message = MessageId::new(9);
+    follow_ups(&mut app, reply_due(message, 100));
+    let shown = system(&mut app, &mut person);
+    assert_eq!(shown.first().unwrap().id, "reply:9:100");
+    // The task arrives after the system has already shown the reply alert.
+    follow_ups(
+        &mut app,
+        vec![
+            Event::TaskReminder {
+                message,
+                subject: "Same deadline".into(),
+                at: 100,
+            },
+            Event::ReplyRemindersChanged(Vec::new()),
+        ],
+    );
+    assert!(withdrawn(&app).is_empty());
+    assert!(system(&mut app, &mut person).is_empty());
+    app.wait_for("You have an email to follow up on.").unwrap();
+    follow_ups(
+        &mut app,
+        vec![Event::MessagesRemoved { ids: vec![message] }],
+    );
+    assert_eq!(withdrawn(&app), ["reply:9:100"]);
+    assert!(!app.shows("You have an email to follow up on."));
+    assert_eq!(person.asked, 1);
+}
+
+#[test]
+fn a_pressed_reply_notice_opens_the_message_and_withdraws_its_in_app_copy() {
+    let (mut app, mut person) = (
+        start(),
+        Person {
+            asked: 1,
+            ..WILLING
+        },
+    );
+    follow_ups(&mut app, reply_due(MessageId::new(9), 100));
+    let shown = system(&mut app, &mut person);
+    app.wait_for("Your sent message is still waiting for a reply.")
+        .unwrap();
+    report(
+        &mut app,
+        vec![(
+            NotificationEvent::PRESSED,
+            PayloadValue::Str(shown.first().unwrap().id.clone()),
+        )],
+    );
+    app.wait_for("Opening 9 in Some(MailboxId(7))").unwrap();
+    assert!(!app.shows("Your sent message is still waiting for a reply."));
+    assert_eq!(withdrawn(&app), ["reply:9:100"]);
+}
+
+#[test]
+fn a_task_and_an_unanswered_message_share_one_private_notification_at_the_same_instant() {
+    let (mut app, mut person) = (
+        start(),
+        Person {
+            asked: 1,
+            ..WILLING
+        },
+    );
+    let message = MessageId::new(9);
+    let task = |at| Event::TaskReminder {
+        message,
+        subject: "Confidential proposal".into(),
+        at,
+    };
+    let mut events = reply_due(message, 100);
+    events.push(task(100));
+    follow_ups(&mut app, events);
+    let shown = system(&mut app, &mut person);
+    assert_eq!(person.asked, 1);
+    assert_eq!(shown.len(), 1);
+    let notice = shown.first().unwrap();
+    assert!(matches!(notice.id.as_str(), "task:9:100" | "reply:9:100"));
+    for secret in ["Confidential", "Subject", "Private", "Ada", "example.org"] {
+        assert!(!notice.title.contains(secret) && !notice.body.contains(secret));
+    }
+    app.wait_for("role:button[Open message]").unwrap();
+    // The same message can have an independent alarm at a different time.
+    follow_ups(&mut app, vec![task(200)]);
+    let later = system(&mut app, &mut person);
+    assert_eq!(later.len(), 1);
+    assert_eq!(later.first().unwrap().id, "task:9:200");
+    let press = |app: &mut Headless, id: &str| {
+        report(
+            app,
+            vec![(NotificationEvent::PRESSED, PayloadValue::Str(id.into()))],
+        );
+    };
+    press(&mut app, "task:9:100:unexpected");
+    assert!(app.shows("Nothing opened"));
+    app.press_window_close("main").unwrap();
+    press(&mut app, &notice.id);
+    assert!(app.window_state("main").unwrap().unwrap().visible);
+    app.wait_for("Opening 9 in Some(MailboxId(7))").unwrap();
+    app.wait_for("role:button[Open message]").unwrap();
+    press(&mut app, "task:9:200");
+    assert!(!app.shows("role:button[Open message]"));
+    follow_ups(&mut app, reply_due(message, 100));
+    assert!(system(&mut app, &mut person).is_empty());
+    assert!(!app.shows("role:button[Open message]"));
+}
+
+#[test]
+fn a_reply_alert_respects_quiet_hours_off_and_permission_without_prompting() {
+    let (mut app, mut person) = (start(), WILLING);
+    let message = MessageId::new(9);
+    let body = "Your sent message is still waiting for a reply.";
+    follow_ups(&mut app, reply_due(message, 10));
+    assert!(system(&mut app, &mut person).is_empty());
+    assert_eq!(person.asked, 0);
+    app.wait_for(body).unwrap();
+    follow_ups(&mut app, vec![Event::ReplyRemindersChanged(Vec::new())]);
+    assert!(!app.shows(body));
+
+    person.asked = 1; // Permission already granted in system settings.
+    rules(
+        &mut app,
+        serde_json::json!({"quiet":{"enabled":true,"start":0,"end":0}}),
+    );
+    follow_ups(&mut app, reply_due(message, 20));
+    assert!(system(&mut app, &mut person).is_empty());
+    app.wait_for(body).unwrap();
+    rules(&mut app, serde_json::json!({"scope":"off"}));
+    follow_ups(&mut app, reply_due(message, 30));
+    assert!(system(&mut app, &mut person).is_empty());
+    app.wait_for(body).unwrap();
+    rules(&mut app, serde_json::json!({"scope":"important"}));
+    follow_ups(&mut app, reply_due(message, 40));
+    let shown = system(&mut app, &mut person);
+    assert_eq!(shown.len(), 1);
+    let notice = shown.first().unwrap();
+    assert_eq!(notice.title, "Reply reminder");
+    assert_eq!(notice.body, body);
+    assert_eq!(person.asked, 1);
+    app.wait_for("Subject 9").unwrap();
+
+    // A reply or cancellation during the local subject lookup, and a
+    // deleted message, must not leave a stale alert behind.
+    let mut cancelled = reply_due(message, 50);
+    cancelled.push(Event::ReplyRemindersChanged(Vec::new()));
+    follow_ups(&mut app, cancelled);
+    follow_ups(&mut app, reply_due(MessageId::new(DELETED), 60));
+    assert!(system(&mut app, &mut person).is_empty());
+    assert!(!app.shows(body));
 }
 
 #[test]

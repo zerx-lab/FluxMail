@@ -3,7 +3,8 @@
 use std::{path::PathBuf, rc::Rc};
 
 use fluxmail_proto::{
-    BackupIssue, BackupItem, BackupReason, RestoreReport, RestoredAccount, RestoredAccountOutcome,
+    ArchiveSource, BackupIssue, BackupItem, BackupReason, RestoreReport, RestoredAccount,
+    RestoredAccountOutcome,
 };
 use nsh_base::theme;
 use nsh_core::{RevealOptions, element::reveal_path, platform::Os, prelude::*};
@@ -64,6 +65,7 @@ fn progress(store: Store, job: TransferJob, subject: SharedString) -> impl IntoE
     let title = move || match job {
         TransferJob::Backup => nsh_core::t!("data.backup.running"),
         TransferJob::Restore => nsh_core::t!("data.restore.running"),
+        TransferJob::Records => nsh_core::t!("data.records.running"),
         TransferJob::Export => nsh_core::t!("data.export.running", name = subject.as_ref()),
         TransferJob::Import => nsh_core::t!("data.import.running", name = subject.as_ref()),
     };
@@ -76,6 +78,11 @@ fn progress(store: Store, job: TransferJob, subject: SharedString) -> impl IntoE
                 "data.export.progress",
                 done = done,
                 total = total,
+                size = format_file_size(now.written)
+            ))
+        } else if now.written > 0 {
+            Some(nsh_core::t!(
+                "data.export.written",
                 size = format_file_size(now.written)
             ))
         } else {
@@ -105,7 +112,11 @@ fn progress(store: Store, job: TransferJob, subject: SharedString) -> impl IntoE
                     })
                 })
                 .self_start()
-                .disabled(stopping)
+                .disabled(move || {
+                    store
+                        .transfer()
+                        .is_none_or(|now| now.stopping || now.publishing)
+                })
                 .on_press(move || store.stop_export())
             })),
     )
@@ -119,7 +130,7 @@ fn ended(store: Store, last: Rc<TransferResult>, place: Place) -> AnyElement {
             Err(_) => nsh_core::t!(last.job.failure()),
         })
     };
-    let (facts, problems) = match &last.result {
+    let (mut facts, problems) = match &last.result {
         Ok(outcome) => (facts(outcome), problems(outcome)),
         Err(message) => {
             let message = message.clone();
@@ -128,6 +139,32 @@ fn ended(store: Store, last: Rc<TransferResult>, place: Place) -> AnyElement {
         }
     };
     let outcome = last.result.as_ref().ok();
+    let retry = match outcome {
+        Some(TransferOutcome::Imported {
+            retry: Some(retry), ..
+        }) => {
+            let key = if retry.is_maildir() {
+                "data.import.retry.maildir"
+            } else {
+                "data.import.retry.files"
+            };
+            let retry = retry.clone();
+            let target = computed(move || retry.destination(store));
+            facts.push(Rc::new(move || match target.get() {
+                Some((address, Some(folder))) => nsh_core::t!(
+                    "data.import.retry.folder",
+                    folder = super::folder_label(&folder),
+                    address = address.to_string()
+                ),
+                Some((address, None)) => {
+                    nsh_core::t!("data.import.retry.account", address = address.to_string())
+                }
+                None => nsh_core::t!("data.import.retry.gone"),
+            }));
+            Some((key, target))
+        }
+        _ => None,
+    };
     let path = outcome
         .and_then(TransferOutcome::path)
         .map(|path| path.to_owned());
@@ -155,6 +192,12 @@ fn ended(store: Store, last: Rc<TransferResult>, place: Place) -> AnyElement {
                         path.filter(|_| can_save_files())
                             .map(|path| reveal_button(store, path)),
                     )
+                    .child(retry.map(|(key, target)| {
+                        let result = Rc::clone(&last);
+                        ui::button(Variant::Outline, tr(key))
+                            .disabled(move || store.transferring() || target.with(Option::is_none))
+                            .on_press(move || store.retry_import(&result))
+                    }))
                     .child(
                         ui::button(Variant::Ghost, tr("data.dismiss"))
                             .on_press(move || store.dismiss_transfer()),
@@ -219,7 +262,67 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
         TransferOutcome::BackedUp { .. } => {
             lines.push(Rc::new(|| nsh_core::t!("data.backup.keep_safe")));
         }
-        TransferOutcome::Exported { report, .. } => {
+        TransferOutcome::RecordsSaved {
+            skipped, states, ..
+        } => {
+            let skipped = *skipped;
+            let counts = *states;
+            if counts != Default::default() {
+                lines.push(Rc::new(move || super::records::state_counts(counts)));
+            }
+            lines.push(Rc::new(move || {
+                nsh_core::t!("data.records.keep_safe", skipped = skipped)
+            }));
+        }
+        TransferOutcome::RecordsImported {
+            kept,
+            unmatched,
+            expired,
+            states,
+            answered,
+            outside_sent,
+            ..
+        } => {
+            let (kept, unmatched, expired) = (*kept, *unmatched, *expired);
+            let counts = *states;
+            if counts != Default::default() {
+                lines.push(Rc::new(move || super::records::state_counts(counts)));
+            }
+            lines.push(Rc::new(move || {
+                nsh_core::t!(
+                    "data.records.skipped",
+                    kept = kept,
+                    unmatched = unmatched,
+                    expired = expired
+                )
+            }));
+            if *answered > 0 {
+                let count = *answered;
+                lines.push(Rc::new(move || {
+                    let key = if count == 1 {
+                        "data.records.state.answered_one"
+                    } else {
+                        "data.records.state.answered"
+                    };
+                    nsh_core::t!(key, count = count)
+                }));
+            }
+            if *outside_sent > 0 {
+                let count = *outside_sent;
+                lines.push(Rc::new(move || {
+                    let key = if count == 1 {
+                        "data.records.state.outside_sent_one"
+                    } else {
+                        "data.records.state.outside_sent"
+                    };
+                    nsh_core::t!(key, count = count)
+                }));
+            }
+            if unmatched > 0 {
+                lines.push(Rc::new(|| nsh_core::t!("data.records.retry")));
+            }
+        }
+        TransferOutcome::Exported { report, source, .. } => {
             let from_server = report.from_server;
             if from_server > 0 {
                 lines.push(Rc::new(move || {
@@ -240,23 +343,38 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
             }
             let unreadable = report.unreadable;
             if unreadable > 0 {
-                lines.push(Rc::new(move || {
-                    nsh_core::t!("data.export.unreadable", messages = unreadable)
-                }));
+                let key = match source {
+                    ArchiveSource::LocalOnly => "data.export.archive.missing",
+                    ArchiveSource::FetchMissing => "data.export.unreadable",
+                };
+                lines.push(Rc::new(move || nsh_core::t!(key, messages = unreadable)));
             }
         }
         TransferOutcome::Imported {
             messages,
             skipped,
+            left_out,
             unconfirmed,
             uploads,
+            local_inbox,
             failed,
+            retry,
         } => {
             let (stored, skipped, uploads) = (*messages, *skipped, *uploads);
-            let unconfirmed = *unconfirmed;
+            let (left_out, unconfirmed) = (*left_out, *unconfirmed);
+            if let Some(folder) = local_inbox.clone() {
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.import.pop3.destination", folder = folder.as_str())
+                }));
+            }
             if skipped > 0 {
                 lines.push(Rc::new(move || {
                     nsh_core::t!("data.import.skipped", messages = skipped)
+                }));
+            }
+            if left_out > 0 {
+                lines.push(Rc::new(move || {
+                    nsh_core::t!("data.import.left_out", messages = left_out)
                 }));
             }
             if unconfirmed > 0 {
@@ -273,7 +391,16 @@ fn facts(outcome: &TransferOutcome) -> Vec<Line> {
                     })
                 }));
             }
-            if stored > 0 && !failed.is_empty() {
+            if retry.as_ref().is_some_and(|retry| retry.has_checks()) {
+                lines.push(Rc::new(|| {
+                    nsh_core::t!(
+                        "data.import.resume.checked",
+                        limit = fluxmail_proto::MAX_IMPORT_CHECKS
+                    )
+                }));
+            } else if failed.iter().any(|file| file.stored > 0)
+                || (retry.is_none() && stored > 0 && !failed.is_empty())
+            {
                 lines.push(Rc::new(|| nsh_core::t!("data.import.again")));
             }
         }
@@ -327,6 +454,8 @@ fn problems(outcome: &TransferOutcome) -> Vec<Line> {
                             messages = stored,
                             reason = reason.text()
                         )
+                    } else if reason == Message::Label("data.import.not_maildir") {
+                        reason.text()
                     } else {
                         nsh_core::t!(
                             "data.import.file_failed",
@@ -348,11 +477,14 @@ fn details(outcome: &TransferOutcome) -> View {
             "data.backup.left_out",
             issues
                 .iter()
-                .map(|issue| issue_line(issue, not_backed_up(issue.reason)))
+                .map(|issue| issue_line(issue, not_backed_up(issue)))
                 .collect(),
         )),
         TransferOutcome::Restored(report) => restored(groups, report),
-        TransferOutcome::Exported { .. } | TransferOutcome::Imported { .. } => groups,
+        TransferOutcome::Exported { .. }
+        | TransferOutcome::Imported { .. }
+        | TransferOutcome::RecordsSaved { .. }
+        | TransferOutcome::RecordsImported { .. } => groups,
     }
 }
 
@@ -364,7 +496,7 @@ fn restored(groups: View, report: &RestoreReport) -> View {
     let lines = |issues: Vec<&BackupIssue>| {
         issues
             .into_iter()
-            .map(|issue| issue_line(issue, not_restored(issue.reason)))
+            .map(|issue| issue_line(issue, not_restored(issue)))
             .collect::<Vec<_>>()
     };
     let sign_ins = report
@@ -448,8 +580,14 @@ fn needs_person(reason: BackupReason) -> bool {
 }
 
 /// Why a restore left the item out, and what to do about it.
-fn not_restored(reason: BackupReason) -> &'static str {
-    match reason {
+fn not_restored(issue: &BackupIssue) -> &'static str {
+    match issue.reason {
+        BackupReason::FolderMissing if issue.item == BackupItem::Rules => {
+            "data.restore.safety.rules"
+        }
+        BackupReason::Incomplete if issue.item == BackupItem::AutomaticReply => {
+            "data.restore.safety.reply"
+        }
         BackupReason::PassphraseNeeded => "data.restore.why.passphrase",
         BackupReason::PasswordNeeded => "data.restore.why.password",
         BackupReason::SecretsUnavailable => "data.restore.why.secrets",
@@ -463,8 +601,14 @@ fn not_restored(reason: BackupReason) -> &'static str {
 }
 
 /// Why a backup lacks the item, and what to do about it.
-fn not_backed_up(reason: BackupReason) -> &'static str {
-    match reason {
+fn not_backed_up(issue: &BackupIssue) -> &'static str {
+    match issue.reason {
+        BackupReason::FolderMissing if issue.item == BackupItem::Rules => {
+            "data.backup.safety.rules"
+        }
+        BackupReason::Incomplete if issue.item == BackupItem::AutomaticReply => {
+            "data.backup.safety.reply"
+        }
         BackupReason::KeyLocked => "data.backup.why.locked",
         BackupReason::ServerManaged => "data.backup.why.server",
         BackupReason::AccountMissing => "data.backup.why.account",

@@ -5,6 +5,7 @@ mod backup;
 mod export_dialog;
 mod mail;
 mod period;
+mod records;
 mod restore;
 mod retention;
 mod status;
@@ -36,6 +37,7 @@ fn data_settings_view() -> impl IntoElement {
         .child(backup::section(store))
         .child(mail::section(store))
         .child(retention::section(store))
+        .child(records::section(store))
 }
 
 /// The system's file dialogs for one group of controls: one at a time, none

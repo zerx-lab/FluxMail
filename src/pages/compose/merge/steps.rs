@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{MAX_ROWS, Merge, Step, plan::Mapping, run::Outcome};
-use crate::pages::compose::csv;
+use crate::csv;
 
 /// How many line numbers a message lists before it stops.
 const LISTED: usize = 5;
@@ -88,9 +88,11 @@ impl Merge {
 
     fn content(self, step: Step, fill: bool) -> AnyElement {
         match step {
-            // These two scroll by themselves.
+            // These steps scroll by themselves.
             Step::Template => self.template_step(fill),
             Step::Results => self.results_step(fill),
+            Step::RetryPeople => self.retry_people_step(fill),
+            Step::Team | Step::Groups | Step::People => self.directory_step(step, fill),
             _ => scroll()
                 .when(fill, |body| body.flex_1().min_h(px(0.0)))
                 .when(!fill, |body| {
@@ -240,6 +242,7 @@ impl Merge {
                     .disabled(move || self.busy.get())
                     .on_edit(move || self.issue.set(None)),
             )
+            .child(self.directory_buttons())
             .into_element()
     }
 
@@ -250,6 +253,9 @@ impl Merge {
 
     /// Where the recipients come from, and how many rows there are (tracked).
     fn origin(self) -> String {
+        if let Some(origin) = self.directory.origin() {
+            return origin;
+        }
         let count = self
             .table
             .with(|table| table.as_ref().map_or(0, |table| table.rows.len()));
@@ -262,6 +268,7 @@ impl Merge {
     }
 
     fn columns_step(self) -> AnyElement {
+        let contacts = self.directory.active();
         let names: Vec<String> = self
             .mapping
             .with_untracked(|mapping| mapping.values.keys().cloned().collect());
@@ -271,6 +278,9 @@ impl Merge {
         view()
             .gap_4()
             .child(ui::note(move || {
+                if let Some(origin) = self.directory.origin() {
+                    return origin;
+                }
                 self.source.with(|source| match source {
                     Some(name) => {
                         nsh_core::t!(
@@ -282,20 +292,25 @@ impl Merge {
                     None => nsh_core::t!("compose.merge.columns.from_text", count = count),
                 })
             }))
+            .child(contacts.then(|| ui::note(tr("contacts.team.merge_columns"))))
             .child(
                 view()
-                    .child(self.column(
-                        nsh_core::t!("compose.merge.columns.address").into(),
-                        false,
-                        |mapping| mapping.address,
-                        |mapping, column| mapping.address = column,
-                    ))
-                    .child(self.column(
-                        nsh_core::t!("compose.merge.columns.name").into(),
-                        true,
-                        |mapping| mapping.name,
-                        |mapping, column| mapping.name = column,
-                    ))
+                    .child((!contacts).then(|| {
+                        self.column(
+                            nsh_core::t!("compose.merge.columns.address").into(),
+                            false,
+                            |mapping| mapping.address,
+                            |mapping, column| mapping.address = column,
+                        )
+                    }))
+                    .child((!contacts).then(|| {
+                        self.column(
+                            nsh_core::t!("compose.merge.columns.name").into(),
+                            true,
+                            |mapping| mapping.name,
+                            |mapping, column| mapping.name = column,
+                        )
+                    }))
                     .children(names.into_iter().map(|name| {
                         let key = name.clone();
                         self.column(
@@ -424,9 +439,20 @@ impl Merge {
             self.plan.with(|plan| {
                 plan.rows
                     .get(self.shown.get())
-                    .map(|row| match &row.to.name {
-                        Some(name) => format!("{name} <{}>", row.to.address),
-                        None => row.to.address.clone(),
+                    .map(|row| {
+                        let shown = match &row.to.name {
+                            Some(name) => format!("{name} <{}>", row.to.address),
+                            None => row.to.address.clone(),
+                        };
+                        if self
+                            .store
+                            .recipient_policy(self.sender.with(|s| s.account))
+                            .is_some_and(|policy| policy.domains.external(&row.to.address))
+                        {
+                            nsh_core::t!("office.review.badge", name = shown)
+                        } else {
+                            shown
+                        }
                     })
                     .unwrap_or_default()
             })
@@ -569,6 +595,18 @@ impl Merge {
                 )
             }))
             .child(ui::note(move || self.origin()))
+            .child(dynamic(move || {
+                let policy = self
+                    .store
+                    .recipient_policy(self.sender.with(|s| s.account))?;
+                let review = self.plan.with(|plan| {
+                    policy.review(
+                        plan.rows.iter().map(|row| row.to.address.as_str()),
+                        std::iter::empty(),
+                    )
+                })?;
+                Some(ui::note(move || super::merge_summary(&review)))
+            }))
             .children(self.warnings())
             // The merge has no protection to carry. Whoever turned it on for
             // the draft beside it must not take these to be encrypted too.
@@ -580,7 +618,7 @@ impl Merge {
             .into_element()
     }
 
-    fn draft_is_encrypted(self) -> bool {
+    pub(super) fn draft_is_encrypted(self) -> bool {
         self.protection
             .get_untracked()
             .is_some_and(|option| option.encrypt)
@@ -734,7 +772,11 @@ impl Merge {
     fn footer(self, step: Step) -> impl IntoElement {
         let back = match step {
             Step::Template | Step::Results => None,
+            Step::RetryPeople => Some(Step::Results),
             Step::Table => Some(Step::Template),
+            Step::Team | Step::Groups => Some(Step::Table),
+            Step::People => Some(self.directory.previous()),
+            Step::Columns if self.directory.active() => Some(Step::People),
             Step::Columns => Some(Step::Table),
             Step::Preview => Some(Step::Columns),
             Step::Confirm => Some(Step::Preview),
@@ -759,6 +801,11 @@ impl Merge {
                     }
                 })
                 .into_element(),
+            Step::Team | Step::Groups => {
+                when(self.busy, || ui::loading_banner("contacts.loading")).into_element()
+            }
+            Step::People => self.use_contacts_button(),
+            Step::RetryPeople => self.retry_people_button(),
             Step::Columns => next("compose.merge.preview.open")
                 .disabled(move || !self.mapping.with(Mapping::complete))
                 .on_press(move || self.prepare())

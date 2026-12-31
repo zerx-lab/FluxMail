@@ -15,6 +15,9 @@ impl Engine {
     pub(super) fn set_pinned(&self, messages: Vec<MessageId>, pinned: bool) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let ids = with_copies(&*storage, messages)?;
+        if pinned {
+            crate::ops::ensure_durable(&*storage, &ids)?;
+        }
         let rows = storage.set_pinned(&ids, pinned)?;
         announce(&storage, rows);
         Ok(())
@@ -24,6 +27,9 @@ impl Engine {
     pub(super) fn set_aside(&self, messages: Vec<MessageId>, aside: bool) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let ids = with_copies(&*storage, messages)?;
+        if aside {
+            crate::ops::ensure_durable(&*storage, &ids)?;
+        }
         let rows = storage.set_aside(&ids, aside)?;
         announce(&storage, rows);
         Ok(())

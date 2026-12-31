@@ -65,17 +65,25 @@ pub(crate) fn body_len(
     )
 }
 
-pub(crate) fn part_cached(
+pub(crate) fn part_len(
     db: &impl ConnectionTrait,
     message: MessageId,
     part: PartId,
-) -> Result<bool, StorageError> {
-    Ok(number(
-        db,
-        "SELECT 1 AS n FROM message_parts WHERE message_id = ? AND part = ?",
-        vec![message.get().into(), part.0.into()],
-    )?
-    .is_some())
+) -> Result<Option<u64>, StorageError> {
+    let length = |id: MessageId| {
+        number(
+            db,
+            "SELECT length(data) AS n FROM message_parts WHERE message_id = ? AND part = ?",
+            vec![id.get().into(), part.0.as_str().into()],
+        )
+    };
+    let direct = length(message)?;
+    if direct.is_none()
+        && let Some(owner) = attachment_usage::pinned_copy(db, message, &part)?
+    {
+        return length(owner);
+    }
+    Ok(direct)
 }
 
 pub(crate) fn pending(

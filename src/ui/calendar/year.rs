@@ -11,7 +11,7 @@ use crate::ui::{
     icon::Icon,
     layout::while_laid_out,
     motion::settle,
-    tokens::{HAIRLINE, RING_WIDTH, small_radius},
+    tokens::{HAIRLINE, RING_WIDTH, small_radius, touch_target},
 };
 
 /// The most dots under a day of the year.
@@ -22,8 +22,21 @@ const DOT: Points = px(4.0);
 /// The disc of a day's number, which fills for today.
 const NUMBER: Points = px(22.0);
 
-/// A week of small days, the dots under them included.
+/// A week of small days, the dots under them included. The phone's date
+/// picker has room for a fingertip around the same number and dots.
 const WEEK_HEIGHT: Points = px(28.0);
+
+fn week_height() -> Points {
+    if crate::ui::is_cramped() {
+        touch_target()
+    } else {
+        WEEK_HEIGHT
+    }
+}
+
+fn day_inset() -> Points {
+    (week_height() - WEEK_HEIGHT) * 0.5
+}
 
 /// The months of a year, wrapping; `on_width` hears the room they have.
 pub(crate) fn year_grid(
@@ -107,7 +120,7 @@ pub(crate) fn mini_weekday(name: impl Fn() -> String + 'static) -> impl IntoElem
 /// A week of a small month: a cell for each day; a cell left empty keeps
 /// its room.
 pub(crate) fn mini_week(days: impl IntoElement) -> View {
-    view().flex_row().h(WEEK_HEIGHT).child(days)
+    view().flex_row().h(week_height).child(days)
 }
 
 /// Room for a day of another month where a small month does not show them.
@@ -152,6 +165,7 @@ pub(crate) fn mini_mark(
         .test_id("calendar-chosen-day")
         .left(move || relative(f32::from(glide.place().unwrap_or_default()) / 7.0))
         .w(relative(1.0 / 7.0))
+        .pt(day_inset)
         .items_center()
         .child(
             view()
@@ -209,6 +223,7 @@ pub(crate) fn mini_day(
     day_target(name)
         .flex_1()
         .min_w(px(0.0))
+        .pt(day_inset)
         .items_center()
         .rounded(small_radius)
         .hover(|s| s.bg(move || theme().accent))
@@ -216,7 +231,7 @@ pub(crate) fn mini_day(
         .child(
             view()
                 .absolute()
-                .top(px(0.0))
+                .top(day_inset)
                 .left(px(0.0))
                 .right(px(0.0))
                 .h(NUMBER)
@@ -250,7 +265,7 @@ pub(crate) fn mini_day(
         .child(
             view()
                 .absolute()
-                .bottom(px(0.0))
+                .bottom(day_inset)
                 .left(px(0.0))
                 .right(px(0.0))
                 .h(DOT)

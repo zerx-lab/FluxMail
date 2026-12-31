@@ -34,6 +34,22 @@ use crate::threads::Subject;
 use crate::uids;
 use crate::views;
 
+pub(crate) fn pending_accounts(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> Result<Vec<AccountId>, StorageError> {
+    query(
+        db,
+        "SELECT DISTINCT b.account_id FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         WHERE m.id IN (SELECT value FROM json_each(?1)) AND m.pending = 1
+         ORDER BY b.account_id",
+        vec![encode(&ids)?.into()],
+    )?
+    .iter()
+    .map(|row| Ok(AccountId::new(column(row, "account_id")?)))
+    .collect()
+}
+
 /// The original header identifiers without downloading a message.
 pub(crate) fn links(
     db: &impl ConnectionTrait,
@@ -699,18 +715,19 @@ struct Numbered {
 /// threads, and the threads it links are merged into that one.
 ///
 /// `finish` runs last in the same transaction when a message was stored: an
-/// error it returns takes the messages back.
+/// error it returns takes the messages back. Also returns whether a kept
+/// task reminder came back.
 pub(crate) fn insert(
     db: &DatabaseConnection,
     mailbox: MailboxId,
     messages: Vec<NewMessage>,
     copied: &HashSet<Uid>,
     finish: impl FnOnce(&DatabaseTransaction, &mut Inserted) -> Result<(), StorageError>,
-) -> Result<Inserted, StorageError> {
+) -> Result<(Inserted, bool), StorageError> {
     use message::Column;
 
     if messages.is_empty() {
-        return Ok(Inserted::default());
+        return Ok((Inserted::default(), false));
     }
     write(db, |txn| {
         let (account, local) = mailbox::Entity::find_by_id(mailbox.get())
@@ -849,13 +866,14 @@ pub(crate) fn insert(
             }
         }
         if stored.is_empty() {
-            return Ok(Inserted::default());
+            return Ok((Inserted::default(), false));
         }
 
         index_text(txn, &stored)?;
         store_bodies(txn, &mut stored)?;
         store_links(txn, account, &stored)?;
         let back = crate::marks::inherit(txn, account, &stored, copied)?;
+        let alarm = crate::kept_records::claim_new(txn, account, &stored, copied)?;
         let batch: HashSet<i64> = stored.iter().map(|(id, _)| *id).collect();
         let mut rethreaded = BTreeSet::new();
         for (id, new) in &stored {
@@ -879,7 +897,7 @@ pub(crate) fn insert(
         let rethreaded = summaries_in_order(txn, &rethreaded)?;
         let mut inserted = Inserted { added, rethreaded };
         finish(txn, &mut inserted)?;
-        Ok(inserted)
+        Ok((inserted, alarm))
     })
 }
 
@@ -1690,15 +1708,17 @@ pub(crate) fn delete(db: &DatabaseConnection, ids: &[MessageId]) -> Result<(), S
     if ids.is_empty() {
         return Ok(());
     }
-    write(db, |txn| {
-        for chunk in ids.chunks(CHUNK) {
-            message::Entity::delete_many()
-                .filter(message::Column::Id.is_in(chunk.iter().map(|id| id.get())))
-                .exec(txn)
-                .map_err(backend)?;
-        }
-        Ok(())
-    })
+    write(db, |txn| delete_in(txn, ids))
+}
+
+pub(crate) fn delete_in(txn: &DatabaseTransaction, ids: &[MessageId]) -> Result<(), StorageError> {
+    for chunk in ids.chunks(CHUNK) {
+        message::Entity::delete_many()
+            .filter(message::Column::Id.is_in(chunk.iter().map(|id| id.get())))
+            .exec(txn)
+            .map_err(backend)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, FromQueryResult)]

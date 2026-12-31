@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use fluxmail_proto::{
     AccountId, Bytes, CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail,
-    ContactFields, ContactGroup, ContactId, ContactImport, ContactPhone, ContactPhoto,
-    ContactSource, ContactUrl, EmailAddress, Event, MailboxRole, MessageId, MessageSummary,
+    ContactFields, ContactGroup, ContactId, ContactPhone, ContactPhoto, ContactSource,
+    ContactSummary, ContactUrl, EmailAddress, Event, MailboxRole, MessageId, MessageSummary,
     ServerSettings,
 };
 use sha2::{Digest, Sha256};
@@ -25,9 +25,14 @@ use crate::{
 };
 
 mod discovery;
+mod import;
+mod merge;
 mod queries;
+mod review;
+mod roster;
 mod sync;
 
+pub(super) use merge::MergeCheck;
 pub(crate) use sync::{Claim, Claims, start_sync, sync_account};
 
 /// How many messages one history scan step reads.
@@ -44,8 +49,6 @@ const MAX_ENTRIES: usize = 64;
 const MAX_PHOTO: usize = 5 * 1024 * 1024;
 /// How long a CardDAV address may be.
 const MAX_URL: usize = 2048;
-/// The largest vCard text an import reads.
-const MAX_IMPORT: usize = 32 * 1024 * 1024;
 
 const DAY: i64 = 86_400;
 
@@ -222,6 +225,11 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let mut stored = contact_for_mutation(&*storage, id, original)?;
         let held = &stored.contact.fields;
+        // Editing another field from a client that predates departments
+        // must not erase a unit already saved on this device.
+        if fields.department.is_none() {
+            fields.department.clone_from(&held.department);
+        }
         // A name edited alone gives the person the given and family name
         // that go with it.
         if fields.name.trim() != held.name
@@ -270,20 +278,58 @@ impl Engine {
     /// of it once.
     pub(super) fn remove_contacts(&self, ids: &[ContactId]) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
+        if self.remove_batch(&mut *storage, ids.iter().copied())? {
+            storage.publish(Event::ContactsChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) fn contact_removal_review(
+        &self,
+        mut people: Vec<ContactSummary>,
+    ) -> Result<Vec<Bytes>, Error> {
+        removal_versions(&*self.shared.lock()?, &mut people)
+    }
+
+    pub(super) fn remove_contacts_checked(
+        &self,
+        mut people: Vec<ContactSummary>,
+        expected: Vec<Bytes>,
+    ) -> Result<(), Error> {
+        if expected.len() != people.len() {
+            return Err(Error::InvalidContact("missing contact versions".to_owned()));
+        }
+        // Keep the same lock until removal. A conflict on even the last
+        // card must not remove the first card or alter its memberships.
+        let mut storage = self.shared.lock()?;
+        let current = removal_versions(&*storage, &mut people)?;
+        for ((row, version), reviewed) in people.iter().zip(current).zip(expected) {
+            if version != reviewed {
+                return Err(Error::ContactChanged(row.id));
+            }
+        }
+        if self.remove_batch(&mut *storage, people.into_iter().map(|row| row.id))? {
+            storage.publish(Event::ContactsChanged);
+        }
+        Ok(())
+    }
+
+    fn remove_batch(
+        &self,
+        storage: &mut dyn Storage,
+        ids: impl IntoIterator<Item = ContactId>,
+    ) -> Result<bool, Error> {
         let mut removed = false;
-        for &id in ids {
-            let stored = match visible(&*storage, id) {
+        for id in ids {
+            let stored = match visible(storage, id) {
                 Ok(stored) => stored,
                 Err(Error::ContactNotFound(_)) => continue,
                 Err(error) => return Err(error),
             };
-            self.remove_held(&mut *storage, stored)?;
+            self.remove_held(storage, stored)?;
             removed = true;
         }
-        if removed {
-            storage.publish(Event::ContactsChanged);
-        }
-        Ok(())
+        Ok(removed)
     }
 
     fn remove_held(&self, storage: &mut dyn Storage, stored: StoredContact) -> Result<(), Error> {
@@ -302,102 +348,9 @@ impl Engine {
         // Synced contacts are hidden while awaiting removal. Keep their
         // memberships until the server accepts the deletion.
         if stored.link.is_none() {
-            leave_groups(storage, &stored.contact, self.shared.clock.now())?;
+            leave_groups(storage, &stored, self.shared.clock.now())?;
         }
         remove_stored(storage, stored)
-    }
-
-    pub(super) fn import_vcard(&self, data: Bytes) -> Result<(), Error> {
-        if data.0.len() > MAX_IMPORT {
-            return Err(Error::InvalidContact(
-                "the vCard file is too large to import".to_owned(),
-            ));
-        }
-        let cards = VCard::parse_bytes(&data.0)
-            .map_err(|error| Error::InvalidContact(error.to_string()))?;
-        let mut incoming = Vec::new();
-        for mut card in cards {
-            let fields = normalize(card.fields(), false)?;
-            let members = card.is_group().then(|| card.members());
-            if fields.name.is_empty() && (members.is_some() || fields.emails.is_empty()) {
-                continue;
-            }
-            let unnamed = card.uid().is_none();
-            if unnamed {
-                card.ensure_uid(&content_uid(&fields, members.as_deref())?);
-            }
-            incoming.push((card, fields, members, unnamed));
-        }
-        if incoming.is_empty() {
-            return Err(Error::InvalidContact(
-                "the file holds no contact".to_owned(),
-            ));
-        }
-        let mut storage = self.shared.lock()?;
-        let mut by_uid: HashMap<String, StoredContact> = storage
-            .contacts(&[])?
-            .into_iter()
-            .chain(storage.contact_groups()?)
-            // A file is a local import, never an instruction to edit a
-            // matching UID on an account's server.
-            .filter(|stored| stored.contact.source.is_none())
-            .map(|stored| (stored.contact.uid.clone(), stored))
-            .collect();
-        let mut report = ContactImport::default();
-        for (card, fields, members, unnamed) in incoming {
-            let uid = card.uid().unwrap_or_default();
-            let text = card.serialize();
-            let mut stored = match by_uid.remove(&uid) {
-                // A card without a UID of its own is found by what it says:
-                // it was imported before and has nothing new, and what
-                // differs here was edited since.
-                Some(held)
-                    if unnamed
-                        || (!held.contact.collected
-                            && held.contact.fields == fields
-                            && held.members == members
-                            && held.vcard.as_deref() == Some(text.as_str())) =>
-                {
-                    by_uid.insert(uid, held);
-                    continue;
-                }
-                Some(mut held) => {
-                    held.contact.fields = fields;
-                    held.contact.collected = false;
-                    held.vcard = Some(text);
-                    held.members = members;
-                    touched(&mut held);
-                    held
-                }
-                None => StoredContact {
-                    contact: Contact {
-                        id: ContactId::new(0),
-                        fields,
-                        uid: uid.clone(),
-                        collected: false,
-                        uses: 0,
-                        last_used: None,
-                        source: None,
-                    },
-                    link: None,
-                    vcard: Some(text),
-                    members,
-                    state: ContactState::Clean,
-                },
-            };
-            absorb_collected(&mut *storage, &mut stored)?;
-            if stored.contact.id == ContactId::new(0) {
-                stored.contact.id = storage.insert_contact(&stored)?;
-                report.added = report.added.saturating_add(1);
-            } else {
-                storage.update_contact(&stored)?;
-                report.updated = report.updated.saturating_add(1);
-            }
-            by_uid.insert(uid, stored);
-        }
-        storage.publish(Event::ContactsChanged);
-        storage.publish(Event::ContactsImported(report));
-        Ok(())
     }
 
     pub(super) fn set_card_dav(
@@ -521,17 +474,21 @@ impl Engine {
         if groups.is_empty() {
             return Ok(Vec::new());
         }
+        let groups = groups
+            .into_iter()
+            .map(|group| Ok((GroupBook::of(&*storage, &group)?, group)))
+            .collect::<Result<Vec<_>, Error>>()?;
         let people = storage.contact_candidates(false)?;
         drop(storage);
         let ids = MemberIndex::new(&people);
         let mut found: Vec<ContactGroup> = groups
             .into_iter()
-            .map(|stored| {
+            .map(|(book, stored)| {
                 let mut members: Vec<ContactId> = stored
                     .members
                     .iter()
                     .flatten()
-                    .filter_map(|key| ids.resolve(&stored.contact.source, key))
+                    .filter_map(|key| ids.resolve(&book, key, true))
                     .collect();
                 members.sort_unstable();
                 members.dedup();
@@ -541,6 +498,7 @@ impl Engine {
                     name: stored.contact.fields.name,
                     members,
                     source: stored.contact.source,
+                    book: book.key,
                 }
             })
             .collect();
@@ -559,8 +517,54 @@ impl Engine {
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
         let source = new_source(&*storage, account, true)?;
-        let keys = member_keys(&*storage, members, &source)?;
+        let book = GroupBook::new(&*storage, source.as_ref(), None)?;
+        let keys = member_keys(&*storage, members, &book, true)?;
         storage.insert_contact(&new_group(uid, name, keys, source, now))?;
+        storage.publish(Event::ContactsChanged);
+        Ok(())
+    }
+
+    /// The reviewed rows and all current UID references are checked under
+    /// the same lock as the only write. A local group may reference any
+    /// physical book, so every member UID must be unambiguous globally.
+    pub(super) fn create_contact_group_checked(
+        &self,
+        name: &str,
+        people: &[ContactSummary],
+    ) -> Result<(), Error> {
+        let name = group_name(name)?;
+        if people.is_empty() {
+            return Err(Error::InvalidContact(
+                "select at least one saved contact".into(),
+            ));
+        }
+        let uid = new_uid()?;
+        let now = self.shared.clock.now();
+        let mut storage = self.shared.lock()?;
+        let folded = name.to_lowercase();
+        if storage.contact_groups()?.iter().any(|group| {
+            group.contact.source.is_none()
+                && group.contact.fields.name.trim().to_lowercase() == folded
+        }) {
+            return Err(Error::InvalidContact(
+                "a local group already has this name".into(),
+            ));
+        }
+        let candidates = storage.contact_candidates(false)?;
+        let index = MemberIndex::new(&candidates);
+        let mut seen = HashSet::new();
+        let mut keys = Vec::with_capacity(people.len());
+        for row in people {
+            let key = vcard::member_key(&row.uid);
+            let Some([current]) = index.by_uid.get(&key).map(Vec::as_slice) else {
+                return Err(Error::ContactChanged(row.id));
+            };
+            if key.is_empty() || !seen.insert(row.id) || !current.same_recipient(row) {
+                return Err(Error::ContactChanged(row.id));
+            }
+            keys.push(key);
+        }
+        storage.insert_contact(&new_group(uid, name, keys, None, now))?;
         storage.publish(Event::ContactsChanged);
         Ok(())
     }
@@ -640,7 +644,8 @@ impl Engine {
         let mut storage = self.shared.lock()?;
         let group = visible_group(&*storage, id)?;
         let mut keys = group.members.clone().unwrap_or_default();
-        for key in member_keys(&*storage, members, &group.contact.source)? {
+        let book = GroupBook::of(&*storage, &group)?;
+        for key in member_keys(&*storage, members, &book, group.link.is_none())? {
             if !keys.contains(&key) {
                 keys.push(key);
             }
@@ -658,7 +663,8 @@ impl Engine {
         let now = self.shared.clock.now();
         let mut storage = self.shared.lock()?;
         let group = visible_group(&*storage, id)?;
-        let gone = member_keys(&*storage, members, &group.contact.source)?;
+        let book = GroupBook::of(&*storage, &group)?;
+        let gone = member_keys(&*storage, members, &book, true)?;
         let keys: Vec<String> = group
             .members
             .iter()
@@ -728,6 +734,73 @@ fn group_name(name: &str) -> Result<String, Error> {
     Ok(name.to_owned())
 }
 
+/// The physical book of a group. A newly-created group will be uploaded
+/// to the first book. Do not infer a pending target from an ambiguous label.
+struct GroupBook {
+    source: Option<ContactSource>,
+    key: Option<String>,
+}
+
+impl GroupBook {
+    fn of(storage: &dyn Storage, group: &StoredContact) -> Result<Self, Error> {
+        Self::new(
+            storage,
+            group.contact.source.as_ref(),
+            group.link.as_ref().map(|link| link.book.as_str()),
+        )
+    }
+
+    fn new(
+        storage: &dyn Storage,
+        source: Option<&ContactSource>,
+        href: Option<&str>,
+    ) -> Result<Self, Error> {
+        let mut key = crate::ContactCandidate::book_key(source, href);
+        if let (Some(source), None) = (source, href) {
+            let books = storage.address_books(source.account)?;
+            if let Some(first) = books.first()
+                && first.name == source.addressbook
+                && !books.iter().skip(1).any(|book| book.name == first.name)
+            {
+                key = crate::ContactCandidate::book_key(Some(source), Some(&first.href));
+            }
+        }
+        Ok(Self {
+            source: source.cloned(),
+            key,
+        })
+    }
+
+    fn matches(
+        &self,
+        source: Option<&ContactSource>,
+        key: Option<&str>,
+        allow_pending: bool,
+    ) -> bool {
+        let Some(owner) = &self.source else {
+            return true;
+        };
+        match key {
+            Some(key) => {
+                self.key.as_deref() == Some(key)
+                    && source.is_some_and(|source| source.account == owner.account)
+            }
+            // An existing group can already list a freshly created contact
+            // whose upload goes to that very group. Do not admit new ones.
+            None => allow_pending && source == Some(owner),
+        }
+    }
+
+    fn lists(&self, stored: &StoredContact) -> bool {
+        let source = stored.contact.source.as_ref();
+        let book = crate::ContactCandidate::book_key(
+            source,
+            stored.link.as_ref().map(|link| link.book.as_str()),
+        );
+        self.matches(source, book.as_deref(), stored.link.is_none())
+    }
+}
+
 /// A UID is meaningful within a remote book. Local groups may reference
 /// another book, but never pick a mailbox arbitrarily if the UID collides.
 struct MemberIndex<'a> {
@@ -752,12 +825,14 @@ impl<'a> MemberIndex<'a> {
         index
     }
 
-    fn resolve(&self, source: &Option<ContactSource>, key: &str) -> Option<ContactId> {
-        let mut matching = self
-            .by_uid
-            .get(key)?
-            .iter()
-            .filter(|person| source.is_none() || &person.source == source);
+    fn resolve(&self, book: &GroupBook, key: &str, allow_pending: bool) -> Option<ContactId> {
+        let mut matching = self.by_uid.get(key)?.iter().filter(|person| {
+            book.matches(
+                person.source.as_ref(),
+                person.book.as_deref(),
+                allow_pending,
+            )
+        });
         let first = matching.next()?;
         matching.next().is_none().then_some(first.id)
     }
@@ -767,7 +842,8 @@ impl<'a> MemberIndex<'a> {
 fn member_keys(
     storage: &dyn Storage,
     ids: &[ContactId],
-    source: &Option<ContactSource>,
+    book: &GroupBook,
+    allow_pending: bool,
 ) -> Result<Vec<String>, Error> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -777,7 +853,7 @@ fn member_keys(
     let mut keys: Vec<String> = Vec::with_capacity(ids.len());
     for &id in ids {
         let key = vcard::member_key(&visible(storage, id)?.contact.uid);
-        if index.resolve(source, &key) != Some(id) {
+        if index.resolve(book, &key, allow_pending) != Some(id) {
             return Err(Error::InvalidContact(
                 "save the contact in this address book and resolve any duplicate card IDs first"
                     .to_owned(),
@@ -807,18 +883,17 @@ fn write_members(
 }
 
 /// Takes the contact called `key` out of every group that lists it.
-fn leave_groups(storage: &mut dyn Storage, contact: &Contact, now: i64) -> Result<(), Error> {
-    let key = &vcard::member_key(&contact.uid);
+fn leave_groups(storage: &mut dyn Storage, stored: &StoredContact, now: i64) -> Result<(), Error> {
+    let key = &vcard::member_key(&stored.contact.uid);
     for group in storage.contact_groups()? {
-        if group.contact.source.is_some() && group.contact.source != contact.source {
-            continue;
-        }
         let kept: Option<Vec<String>> = group
             .members
             .as_ref()
             .filter(|keys| keys.iter().any(|held| held == key))
             .map(|keys| keys.iter().filter(|held| *held != key).cloned().collect());
-        if let Some(kept) = kept {
+        if let Some(kept) = kept
+            && GroupBook::of(storage, &group)?.lists(stored)
+        {
             write_members(storage, group, kept, now)?;
         }
     }
@@ -826,11 +901,11 @@ fn leave_groups(storage: &mut dyn Storage, contact: &Contact, now: i64) -> Resul
 }
 
 /// Calls the contact `old` by its new UID `new` in the groups that list it:
-/// those of the address book `source`, and those of this device, which may
-/// list a contact of any book.
+/// the remote groups of `stored`, when supplied, plus the local groups
+/// that may list a contact of any book.
 fn rename_member(
     storage: &mut dyn Storage,
-    source: &Option<ContactSource>,
+    stored: Option<&StoredContact>,
     old: &str,
     new: &str,
     now: i64,
@@ -840,8 +915,13 @@ fn rename_member(
         return Ok(());
     }
     for group in storage.contact_groups()? {
-        if group.contact.source.is_some() && group.contact.source != *source {
-            continue;
+        if group.contact.source.is_some() {
+            let Some(stored) = stored else {
+                continue;
+            };
+            if !GroupBook::of(storage, &group)?.lists(stored) {
+                continue;
+            }
         }
         let renamed: Option<Vec<String>> = group
             .members
@@ -871,13 +951,7 @@ fn adopt_uid(
     if stored.contact.uid == uid {
         return Ok(());
     }
-    rename_member(
-        storage,
-        &stored.contact.source,
-        &stored.contact.uid,
-        &uid,
-        now,
-    )?;
+    rename_member(storage, Some(stored), &stored.contact.uid, &uid, now)?;
     if stored.vcard.is_some() {
         let mut card = card_of(stored, now);
         card.set_uid(&uid);
@@ -982,9 +1056,70 @@ fn visible(storage: &dyn Storage, id: ContactId) -> Result<StoredContact, Error>
     }
 }
 
-/// Reads and compares the original under the same lock as the mutation.
 /// A UID that is the server's name for the card is no change: the first
 /// upload puts it there while the person edits, and they never see it.
+fn same_uid(stored: &StoredContact, uid: &str) -> bool {
+    stored.contact.uid == uid
+        || stored
+            .link
+            .as_ref()
+            .is_some_and(|link| link.href == stored.contact.uid)
+}
+
+/// Check the visible selection first, then bind each version to the
+/// complete editable fields. Hash one structured value per card to keep
+/// photos and notes out of the response, even for a large address book.
+fn removal_versions(
+    storage: &dyn Storage,
+    people: &mut [ContactSummary],
+) -> Result<Vec<Bytes>, Error> {
+    people.sort_unstable_by_key(|row| row.id);
+    let mut previous = None;
+    let mut versions = Vec::with_capacity(people.len());
+    for row in people {
+        if previous.replace(row.id) == Some(row.id) {
+            return Err(Error::InvalidContact(
+                "duplicate contact selection".to_owned(),
+            ));
+        }
+        let stored = match visible(storage, row.id) {
+            Ok(stored) => stored,
+            Err(Error::ContactNotFound(_)) => return Err(Error::ContactChanged(row.id)),
+            Err(error) => return Err(error),
+        };
+        let card = &stored.contact;
+        if !same_uid(&stored, &row.uid)
+            || card.source != row.source
+            || crate::ContactCandidate::book_key(
+                card.source.as_ref(),
+                stored.link.as_ref().map(|link| link.book.as_str()),
+            ) != row.book
+            || card.collected != row.collected
+            || card.fields.name != row.name
+            || card.fields.organization != row.organization
+            || card.fields.department.as_deref().unwrap_or_default() != row.department
+            || card.fields.title != row.title
+            || card.fields.emails != row.emails
+        {
+            return Err(Error::ContactChanged(row.id));
+        }
+        // Use the reviewed UID, as a single checked removal does. Usage
+        // counters can change as mail arrives while the dialog is open.
+        let data = serde_json::to_vec(&(
+            card.id,
+            &row.uid,
+            &card.source,
+            &row.book,
+            card.collected,
+            &card.fields,
+        ))
+        .map_err(|error| Error::InvalidContact(error.to_string()))?;
+        versions.push(Bytes(Sha256::digest(data).to_vec()));
+    }
+    Ok(versions)
+}
+
+/// Reads and compares the original under the same lock as the mutation.
 fn contact_for_mutation(
     storage: &dyn Storage,
     id: ContactId,
@@ -996,11 +1131,7 @@ fn contact_for_mutation(
     match visible(storage, id) {
         Ok(stored)
             if stored.contact.fields == original.fields
-                && (stored.contact.uid == original.uid
-                    || stored
-                        .link
-                        .as_ref()
-                        .is_some_and(|link| link.href == stored.contact.uid))
+                && same_uid(&stored, &original.uid)
                 && stored.contact.source == original.source
                 && stored.contact.collected == original.collected =>
         {
@@ -1258,6 +1389,11 @@ pub(super) fn normalize(fields: ContactFields, strict: bool) -> Result<ContactFi
         emails,
         phones,
         organization: text(&fields.organization, MAX_TEXT, "organization")?,
+        department: fields
+            .department
+            .as_deref()
+            .map(|unit| text(unit, MAX_TEXT, "department"))
+            .transpose()?,
         notes,
         given_name,
         family_name,
@@ -1339,6 +1475,7 @@ fn keeping(held: ContactFields, wanted: &ContactFields) -> Result<ContactFields,
             |a, b| a.number == b.number,
         ),
         organization: pick(&wanted.organization, &shown.organization, held.organization),
+        department: pick(&wanted.department, &shown.department, held.department),
         notes: pick(&wanted.notes, &shown.notes, held.notes),
         given_name: pick(&wanted.given_name, &shown.given_name, held.given_name),
         family_name: pick(&wanted.family_name, &shown.family_name, held.family_name),
@@ -1510,6 +1647,7 @@ struct Haystack {
     nickname: String,
     addresses: Vec<String>,
     organization: String,
+    department: String,
     title: String,
     categories: Vec<String>,
     phones: Vec<String>,
@@ -1526,6 +1664,11 @@ impl Haystack {
                 .map(|email| email.address.to_lowercase())
                 .collect(),
             organization: fields.organization.to_lowercase(),
+            department: fields
+                .department
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
             title: fields.title.to_lowercase(),
             categories: fields
                 .categories
@@ -1543,7 +1686,7 @@ impl Haystack {
     /// How well `term` matches: 3 when the name or an address starts with
     /// it, 2 when a word of the name or nickname or a part of an address
     /// does (an address splits at `.`, `-`, `_`, `+` and `@`), 1 when a word
-    /// of the organization, title or a category or a phone number does,
+    /// of the organization, department, title, category or phone number does,
     /// `None` when nothing does.
     fn tier(&self, term: &str) -> Option<u32> {
         let words = |text: &str| -> bool {
@@ -1567,6 +1710,7 @@ impl Haystack {
         {
             Some(2)
         } else if words(&self.organization)
+            || words(&self.department)
             || words(&self.title)
             || self.categories.iter().any(|category| words(category))
             || self.phones.iter().any(|phone| phone.starts_with(term))
@@ -1641,6 +1785,14 @@ fn holder(storage: &dyn Storage, address: &str) -> Result<Option<StoredContact>,
 /// one contact for the address, with the uses it had collected. Mail may
 /// collect the addresses of a kept contact again.
 fn absorb_collected(storage: &mut dyn Storage, stored: &mut StoredContact) -> Result<(), Error> {
+    absorb_collected_except(storage, stored, &HashSet::new())
+}
+
+fn absorb_collected_except(
+    storage: &mut dyn Storage,
+    stored: &mut StoredContact,
+    matched: &HashSet<ContactId>,
+) -> Result<(), Error> {
     let addresses: Vec<String> = stored
         .contact
         .fields
@@ -1656,6 +1808,7 @@ fn absorb_collected(storage: &mut dyn Storage, stored: &mut StoredContact) -> Re
             .filter(|other| {
                 other.contact.collected
                     && other.contact.id != stored.contact.id
+                    && !matched.contains(&other.contact.id)
                     && other
                         .contact
                         .fields

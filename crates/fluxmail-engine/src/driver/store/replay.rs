@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 use std::slice;
 
-use fluxmail_proto::{AccountId, MailboxId, MessageFlags, MessageId, SearchCriteria};
+use fluxmail_proto::{AccountId, Event, MailboxId, MessageFlags, MessageId, SearchCriteria};
 
 use super::{
     Emptying, Placement, Protected, Round, Step, announce_mailboxes, announce_removals,
@@ -12,7 +12,7 @@ use super::{
     sync::{Reset, store_items},
     throttled,
 };
-use crate::engine::moves::release_sources;
+use crate::engine::moves::{announce_handoffs, release_sources};
 use crate::ops::{self, CopyPhase, Op, Origin, Started};
 use crate::shared::Locked;
 use crate::{
@@ -728,7 +728,7 @@ impl Round<'_, '_, '_> {
             },
         }])?;
         announce_upserts(&storage, relocated.moved);
-        announce_upserts(&storage, relocated.marked);
+        announce_handoffs(&storage, relocated.marked, relocated.relinked)?;
         announce_removals(&storage, relocated.dropped);
         Ok(true)
     }
@@ -895,7 +895,7 @@ impl Round<'_, '_, '_> {
             remote_id: Some(remote),
         }])?;
         announce_upserts(&storage, relocated.moved);
-        announce_upserts(&storage, relocated.marked);
+        announce_handoffs(&storage, relocated.marked, relocated.relinked)?;
         announce_removals(&storage, relocated.dropped);
         Ok(())
     }
@@ -1249,6 +1249,9 @@ impl Round<'_, '_, '_> {
         }
         announce_upserts(&storage, restored);
         announce_upserts(&storage, original.marked);
+        if original.relinked {
+            storage.publish(Event::CalendarEventsChanged);
+        }
         announce_removals(&storage, original.dropped);
         announce_mailboxes(&storage, self.ctx.account)?;
         drop(storage);

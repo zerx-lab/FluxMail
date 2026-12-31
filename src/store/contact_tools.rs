@@ -1,8 +1,9 @@
 //! Contact group, address-book synchronization and vCard protocol operations.
 
 use fluxmail_proto::{
-    AccountId, Bytes, Command, ContactGroup, ContactId, ContactImport, ContactPageRequest,
-    ContactScope, ContactSort, ContactSummary, Query, Response, ServerSettings,
+    AccountId, Bytes, Command, ContactGroup, ContactGroupReview, ContactId, ContactImport,
+    ContactImportReview, ContactPageRequest, ContactRosterReview, ContactRosterRow, ContactScope,
+    ContactSort, ContactSummary, Query, Response, ServerSettings,
 };
 use nsh_core::prelude::SharedString;
 
@@ -11,10 +12,11 @@ use super::{Message, Store};
 /// A synced group can only refer to saved cards in its own address book.
 pub(crate) fn fits_group(person: &ContactSummary, group: &ContactGroup) -> bool {
     !person.collected
-        && group
-            .source
-            .as_ref()
-            .is_none_or(|source| person.source.as_ref() == Some(source))
+        && group.source.as_ref().is_none_or(|source| {
+            person.source.as_ref() == Some(source)
+                && group.book.is_some()
+                && person.book == group.book
+        })
 }
 
 /// Whether `person` fits `group` and is not in it yet.
@@ -23,6 +25,56 @@ pub(crate) fn can_join_group(person: &ContactSummary, group: &ContactGroup) -> b
 }
 
 impl Store {
+    pub(crate) async fn review_contact_group(
+        self,
+        id: ContactId,
+        scope: ContactScope,
+    ) -> Result<ContactGroupReview, Message> {
+        match self
+            .request(Query::ContactGroupReview { id, scope })
+            .await?
+        {
+            Response::ContactGroupReview(review) if !review.version.0.is_empty() => Ok(review),
+            _ => Err(Message::Internal(
+                "expected a group membership review".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn apply_contact_group_review(
+        self,
+        id: ContactId,
+        scope: ContactScope,
+        expected: Bytes,
+        add: Vec<ContactId>,
+        remove: Vec<ContactId>,
+    ) -> Result<(), Message> {
+        self.send(Command::ApplyContactGroupReview {
+            id,
+            scope,
+            expected,
+            add,
+            remove,
+        })
+        .await
+    }
+
+    pub(crate) async fn group_from_selection(
+        self,
+        name: String,
+        people: Vec<ContactSummary>,
+    ) -> Result<(), Message> {
+        self.send(Command::CreateContactGroupChecked { name, people })
+            .await
+            .map_err(|error| match error {
+                Message::Conflict | Message::NotFound => {
+                    Message::Label("contacts.team.group_changed")
+                }
+                Message::Invalid(_) => Message::Label("contacts.team.group_name"),
+                other => other,
+            })
+    }
+
     pub(crate) async fn create_contact_group(
         self,
         name: String,
@@ -217,11 +269,81 @@ impl Store {
             })
     }
 
-    pub(crate) async fn import_contact_vcard(self, data: Bytes) -> Result<(), Message> {
-        self.send(Command::ImportVcard { data }).await
+    pub(crate) async fn review_contact_roster(
+        self,
+        rows: Vec<ContactRosterRow>,
+    ) -> Result<ContactRosterReview, Message> {
+        let count = rows.len();
+        match self.request(Query::ContactRosterReview { rows }).await? {
+            Response::ContactRosterReview(report)
+                if report.outcomes.len() == count && !report.version.0.is_empty() =>
+            {
+                Ok(report)
+            }
+            _ => Err(Message::Internal(
+                "expected a complete roster review".into(),
+            )),
+        }
+    }
+
+    pub(crate) async fn import_contact_roster(
+        self,
+        rows: Vec<ContactRosterRow>,
+        expected: Bytes,
+        fill_empty: bool,
+    ) -> Result<(), Message> {
+        self.send(Command::ImportContactRoster {
+            rows,
+            expected,
+            fill_empty,
+        })
+        .await
+    }
+
+    pub(crate) async fn review_contact_vcard(
+        self,
+        data: Bytes,
+    ) -> Result<ContactImportReview, Message> {
+        match self.request(Query::VcardImportReview { data }).await {
+            Ok(Response::VcardImportReview(review)) => Ok(review),
+            Ok(_) => Err(Message::Internal("expected vCard import review".to_owned())),
+            Err(Message::Conflict) => Err(Message::Label("book.import.conflict")),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn import_contact_vcard(
+        self,
+        data: Bytes,
+        expected: Bytes,
+        replace_existing: bool,
+    ) -> Result<(), Message> {
+        self.send(Command::ImportVcardChecked {
+            data,
+            expected,
+            replace_existing,
+        })
+        .await
+        .map_err(|error| match error {
+            Message::Conflict => Message::Label("book.import.changed"),
+            other => other,
+        })
     }
 
     /// Says what an import did: its dialog is closed by then.
+    pub(super) fn contact_roster_imported(self, report: ContactImport) {
+        let summary = if report == ContactImport::default() {
+            nsh_core::t!("contacts.team.roster_unchanged")
+        } else {
+            nsh_core::t!(
+                "contacts.team.roster_done",
+                added = report.added,
+                updated = report.updated
+            )
+        };
+        self.notifications.done(summary);
+    }
+
     pub(super) fn contacts_imported(self, report: ContactImport) {
         self.notifications
             .done(if report == ContactImport::default() {

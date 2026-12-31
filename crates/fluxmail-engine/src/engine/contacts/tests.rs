@@ -1,3 +1,7 @@
+mod merge;
+mod review;
+mod roster;
+
 use std::ops::Deref;
 use std::sync::mpsc;
 
@@ -122,11 +126,13 @@ fn a_name_that_starts_with_the_word_ranks_before_one_that_has_it_inside() {
 fn the_organization_and_a_phone_number_match_when_nothing_else_does() {
     let mut contact = stored(1, "Ada", "ada@example.com", false, 0, None);
     contact.contact.fields.organization = "Analytical Engines".to_owned();
+    contact.contact.fields.department = Some("Advanced Research".to_owned());
     contact.contact.fields.phones = vec![ContactPhone {
         number: "+44 20 7946 0958".to_owned(),
         label: None,
     }];
     assert_eq!(order(vec![contact.clone()], "engines", 0), [1]);
+    assert_eq!(order(vec![contact.clone()], "research", 0), [1]);
     assert_eq!(order(vec![contact.clone()], "+44", 0), [1]);
     assert_eq!(order(vec![contact], "gines", 0), Vec::<i64>::new());
 }
@@ -375,6 +381,278 @@ fn contact_address_lookup_returns_all_exact_cards_including_collected() {
 }
 
 #[test]
+fn duplicate_pages_match_entire_saved_addresses_before_search_and_pagination() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let mut ada = stored(1, "Ada", "own@example.org", false, 0, None);
+    ada.contact.fields.emails.push(ContactEmail {
+        address: "  Shared@EXAMPLE.org  ".to_owned(),
+        label: Some("work".to_owned()),
+    });
+    let ada = storage.insert_contact(&ada).unwrap();
+    let bea = storage
+        .insert_contact(&stored(2, "Bea", "shared@example.org", false, 0, None))
+        .unwrap();
+    let mut repeated = stored(3, "Repeated", "solo@example.org", false, 0, None);
+    repeated.contact.fields.emails.push(ContactEmail {
+        address: "SOLO@example.org".to_owned(),
+        label: None,
+    });
+    let mut deleted = stored(4, "Deleted", "own@example.org", false, 0, None);
+    deleted.state = ContactState::Deleted;
+    for row in [
+        repeated,
+        deleted,
+        stored(5, "Collected", "own@example.org", true, 0, None),
+        stored(6, "Substring", "notshared@example.org", false, 0, None),
+        stored(7, "Tag", "shared+tag@example.org", false, 0, None),
+        stored(8, "First name only", "", false, 0, None),
+        stored(9, "Second name only", "", false, 0, None),
+    ] {
+        storage.insert_contact(&row).unwrap();
+    }
+    let request = ContactPageRequest {
+        scope: ContactScope::Duplicates,
+        limit: 1,
+        ..Default::default()
+    };
+    let first = page(&rig, request.clone());
+    assert_eq!(first.total, 2);
+    assert_eq!(first.items.first().unwrap().id, ada);
+    assert_eq!(first.duplicate_addresses, [vec!["Shared@EXAMPLE.org"]]);
+    let next = page(
+        &rig,
+        ContactPageRequest {
+            offset: 1,
+            ..request.clone()
+        },
+    );
+    assert_eq!(next.items.first().unwrap().id, bea);
+    assert_eq!(next.duplicate_addresses, [vec!["shared@example.org"]]);
+    let searched = page(
+        &rig,
+        ContactPageRequest {
+            search: "Ada".into(),
+            ..request.clone()
+        },
+    );
+    assert_eq!(searched.total, 1);
+    assert_eq!(searched.duplicate_addresses, first.duplicate_addresses);
+
+    let exact = ContactPageRequest {
+        scope: ContactScope::SharedAddress {
+            contact: ada,
+            address: "  SHARED@example.ORG ".into(),
+        },
+        ..Default::default()
+    };
+    assert_eq!(page(&rig, exact.clone()).total, 2);
+    assert!(
+        page(&rig, Default::default())
+            .duplicate_addresses
+            .is_empty()
+    );
+    assert!(storage.delete_contact(ada).unwrap());
+    assert_eq!(page(&rig, exact).total, 0);
+    assert_eq!(page(&rig, request).total, 0);
+}
+
+#[test]
+fn team_pages_distinguish_physical_books_and_filter_titles_before_paging() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let mut insert = |number,
+                      name,
+                      organization: &str,
+                      unit: &str,
+                      title: &str,
+                      source: Option<(AccountId, &str)>| {
+        let mut person = stored(number, name, "shared@example.org", false, 0, None);
+        person.contact.fields.organization = organization.to_owned();
+        person.contact.fields.department = Some(unit.to_owned());
+        person.contact.fields.title = title.to_owned();
+        if let Some((account, book)) = source {
+            person.contact.source = Some(ContactSource {
+                account,
+                addressbook: "People".to_owned(),
+            });
+            person.link = (!book.is_empty()).then(|| crate::ContactLink {
+                book: book.to_owned(),
+                href: format!("{book}{number}.vcf"),
+                etag: None,
+            });
+        }
+        storage.insert_contact(&person).unwrap()
+    };
+    let book = Some((rig.account, "/private/one/"));
+    let ada = insert(1, "Ada", "Acme", "Lab", "Sénior Scientist", book);
+    let vera = insert(2, "Vera", "Acme", "Lab", "Senior Research Scientist", book);
+    insert(3, "Senior Scientist", "Acme", "Lab", "Designer", book);
+    insert(4, "Alan", "Acme", "Field", "Senior Scientist", book);
+    insert(5, "Nancy", "Other", "Lab", "Senior Scientist", book);
+    insert(6, "Local", "Acme", "Lab", "Senior Scientist", None);
+    insert(
+        7,
+        "Elsewhere",
+        "Acme",
+        "Lab",
+        "Senior Scientist",
+        Some((rig.account, "/private/two/")),
+    );
+    insert(
+        8,
+        "Other account",
+        "Acme",
+        "Lab",
+        "Senior Scientist",
+        Some((AccountId::new(999), "/private/one/")),
+    );
+    insert(
+        9,
+        "Pending",
+        "Acme",
+        "Lab",
+        "Senior Scientist",
+        Some((rig.account, "")),
+    );
+    storage
+        .insert_contact(&stored(10, "Collected", "ada@example.org", true, 0, None))
+        .unwrap();
+    let Response::ContactTeams(teams) = rig.engine.query(Query::ContactTeams).unwrap() else {
+        panic!("missing team list")
+    };
+    assert_eq!(teams.len(), 6);
+    assert!(!serde_json::to_string(&teams).unwrap().contains("/private/"));
+    let team = teams.iter().find(|team| team.example == "Ada").unwrap();
+    assert_eq!(team.count, 3);
+    let scope = |book: &str, title: &str| ContactScope::Team {
+        book: book.to_owned(),
+        organization: Some("Acme".into()),
+        department: Some("Lab".into()),
+        title: title.to_owned(),
+    };
+    let request = ContactPageRequest {
+        scope: scope(&team.book, "  Scientist SENIOR "),
+        limit: 1,
+        ..Default::default()
+    };
+    let first = page(&rig, request.clone());
+    assert_eq!(first.total, 2);
+    assert_eq!(first.items.first().unwrap().id, ada);
+    let second = page(
+        &rig,
+        ContactPageRequest {
+            offset: 1,
+            ..request.clone()
+        },
+    );
+    assert_eq!(second.items.first().unwrap().id, vera);
+    assert_eq!(
+        page(
+            &rig,
+            ContactPageRequest {
+                search: "vera".into(),
+                ..request
+            }
+        )
+        .total,
+        1
+    );
+    assert_eq!(
+        page(
+            &rig,
+            ContactPageRequest {
+                scope: scope("unknown", ""),
+                ..Default::default()
+            }
+        )
+        .total,
+        0
+    );
+    let mut moved = state_of(&rig, ada).unwrap();
+    moved.link.as_mut().unwrap().book = "/private/two/".to_owned();
+    storage.update_contact(&moved).unwrap();
+    assert!(matches!(
+        rig.engine.query(Query::ContactRemovalReview { people: first.items }),
+        Err(Error::ContactChanged(id)) if id == ada
+    ));
+}
+
+#[test]
+fn duplicate_addresses_never_cross_accounts_or_same_named_collections() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let mut insert = |number, source: Option<(AccountId, Option<&str>)>| {
+        let mut card = stored(
+            number,
+            &format!("Name {number}"),
+            "shared@example.org",
+            false,
+            0,
+            None,
+        );
+        if let Some((account, book)) = source {
+            card.contact.source = Some(ContactSource {
+                account,
+                addressbook: "Contacts".to_owned(),
+            });
+            card.link = book.map(|book| crate::ContactLink {
+                book: book.to_owned(),
+                href: format!("{book}/{number}.vcf"),
+                etag: None,
+            });
+        }
+        storage.insert_contact(&card).unwrap()
+    };
+    let source = Some((rig.account, Some("/private/book-a/")));
+    let remote = insert(1, source);
+    let other_book = insert(2, Some((rig.account, Some("/private/book-b/"))));
+    insert(3, Some((AccountId::new(999), Some("/private/book-a/"))));
+    let local = insert(4, None);
+    insert(5, Some((rig.account, None)));
+    let duplicates = || {
+        page(
+            &rig,
+            ContactPageRequest {
+                scope: ContactScope::Duplicates,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(duplicates().total, 0);
+    let same_remote = insert(6, source);
+    let same_local = insert(7, None);
+    let all = duplicates();
+    assert_eq!(all.total, 4);
+    assert!(!serde_json::to_string(&all).unwrap().contains("/private/"));
+    let exact = |contact| {
+        page(
+            &rig,
+            ContactPageRequest {
+                scope: ContactScope::SharedAddress {
+                    contact,
+                    address: "SHARED@example.org".to_owned(),
+                },
+                ..Default::default()
+            },
+        )
+        .items
+        .into_iter()
+        .map(|row| row.id)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(exact(remote), [remote, same_remote]);
+    assert_eq!(exact(local), [local, same_local]);
+    assert!(exact(other_book).is_empty());
+}
+
+#[test]
 fn contact_account_choices_require_configured_mail_and_an_address_book() {
     let rig = rig();
     let mut storage = rig.fx.storage.clone();
@@ -570,6 +848,103 @@ fn removing_several_contacts_skips_the_gone_and_tells_once() {
     assert!(!rig.drain().contains(&Event::ContactsChanged));
 }
 
+fn removal_review(response: Response) -> Option<Vec<Bytes>> {
+    match response {
+        Response::ContactRemovalReview(versions) => Some(versions),
+        _ => None,
+    }
+}
+
+#[test]
+fn checked_bulk_removal_checks_every_card_before_mutating_memberships() {
+    let rig = rig();
+    let ada = add(&rig, "Ada", "ada@example.org");
+    let grace = add(&rig, "Grace", "grace@example.org");
+    rig.engine
+        .execute(Command::AddContactGroup {
+            name: "Team".to_owned(),
+            members: vec![ada.id, grace.id],
+            account: None,
+        })
+        .unwrap();
+    let people = page(&rig, Default::default()).items;
+    let review = || {
+        rig.engine.query(Query::ContactRemovalReview {
+            people: people.clone(),
+        })
+    };
+    let expected = removal_review(review().unwrap()).unwrap();
+    assert_eq!(expected.len(), 2);
+    let delete = || {
+        rig.engine.execute(Command::RemoveContactsChecked {
+            people: people.clone(),
+            expected: expected.clone(),
+        })
+    };
+    let mut changed = state_of(&rig, grace.id).unwrap();
+    changed.contact.fields.notes = "Added during the confirmation".to_owned();
+    rig.fx.storage.clone().update_contact(&changed).unwrap();
+    rig.drain();
+    assert!(matches!(delete(), Err(Error::ContactChanged(id)) if id == grace.id));
+    assert_eq!(named(&rig, "Ada"), ada);
+    assert_eq!(state_of(&rig, grace.id), Some(changed.clone()));
+    assert_eq!(groups(&rig).remove(0).members, [ada.id, grace.id]);
+    assert!(!rig.drain().contains(&Event::ContactsChanged));
+
+    changed.contact.fields = grace.fields;
+    changed.contact.collected = true;
+    rig.fx.storage.clone().update_contact(&changed).unwrap();
+    assert!(matches!(review(), Err(Error::ContactChanged(id)) if id == grace.id));
+    assert!(matches!(delete(), Err(Error::ContactChanged(id)) if id == grace.id));
+    rig.engine
+        .execute(Command::RemoveContact { id: grace.id })
+        .unwrap();
+    assert!(matches!(delete(), Err(Error::ContactChanged(id)) if id == grace.id));
+    assert_eq!(named(&rig, "Ada"), ada);
+}
+
+#[test]
+fn checked_bulk_removal_is_order_independent_and_ignores_usage_changes() {
+    let rig = rig();
+    let ada = add(&rig, "Ada", "ada@example.org");
+    add(&rig, "Grace", "grace@example.org");
+    let mut people = page(&rig, Default::default()).items;
+    let expected = removal_review(
+        rig.engine
+            .query(Query::ContactRemovalReview {
+                people: people.clone(),
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let mut updated = state_of(&rig, ada.id).unwrap();
+    updated.contact.uses += 1;
+    updated.contact.last_used = Some(NOW);
+    rig.fx.storage.clone().update_contact(&updated).unwrap();
+    people.reverse();
+    assert!(
+        rig.engine
+            .execute(Command::RemoveContactsChecked {
+                people: people.clone(),
+                expected: Vec::new(),
+            })
+            .is_err()
+    );
+    assert_eq!(contacts(&rig).len(), 2);
+    rig.drain();
+    rig.engine
+        .execute(Command::RemoveContactsChecked { people, expected })
+        .unwrap();
+    assert!(contacts(&rig).is_empty());
+    assert_eq!(
+        rig.drain()
+            .into_iter()
+            .filter(|event| *event == Event::ContactsChanged)
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn checked_edits_and_removals_refuse_changed_snapshots() {
     let rig = rig();
@@ -720,6 +1095,167 @@ fn import(rig: &Rig, text: &str) -> Result<(), Error> {
     })
 }
 
+fn review_import(rig: &Rig, text: &str) -> (fluxmail_proto::ContactImport, Bytes) {
+    let review = rig
+        .engine
+        .vcard_import_review(Bytes(text.as_bytes().to_vec()))
+        .unwrap();
+    (review.changes, review.version)
+}
+
+fn checked_import(
+    rig: &Rig,
+    text: &str,
+    expected: Bytes,
+    replace_existing: bool,
+) -> Result<(), Error> {
+    rig.engine.execute(Command::ImportVcardChecked {
+        data: Bytes(text.as_bytes().to_vec()),
+        expected,
+        replace_existing,
+    })
+}
+
+#[test]
+fn vcard_import_rejects_conflicting_ids_before_writing_any_card() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    let bob = card("b", "Bob", "bob@example.org");
+    let team = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Friends\r\nMEMBER:a\r\nEND:VCARD\r\n";
+    import(&rig, &format!("{ada}{team}")).unwrap();
+    let before = export(&rig, Vec::new()).unwrap();
+    rig.drain();
+    for conflict in [
+        team.replace("UID:team", "UID:a"),
+        ada.replace("UID:a", "UID:team"),
+        ada.replace("UID:a", "UID:a\r\nUID:other"),
+        bob.replace("FN:Bob", "FN:Bobby"),
+        bob.replace("X-KEEP:yes", "X-KEEP:no"),
+        team.replace("UID:team", "UID:b"),
+    ] {
+        let text = format!("{bob}{conflict}");
+        let result = rig.engine.query(Query::VcardImportReview {
+            data: Bytes(text.as_bytes().to_vec()),
+        });
+        assert!(matches!(result, Err(Error::ContactImportConflict)));
+        let error = import(&rig, &text).unwrap_err();
+        assert_eq!(Failure::from(error).kind, FailureKind::Conflict);
+        assert_eq!(export(&rig, Vec::new()).unwrap(), before);
+        assert!(
+            !rig.drain()
+                .iter()
+                .any(|event| matches!(event, Event::ContactsChanged | Event::ContactsImported(_)))
+        );
+    }
+}
+
+#[test]
+fn vcard_import_counts_equivalent_repetitions_once() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    let reordered = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nX-KEEP:yes\r\nEMAIL:ada@example.org\r\nUID:a\r\nREV:20240101T000000Z\r\nEND:VCARD\r\n";
+    let file = format!("{ada}{ada}{reordered}");
+    let (changes, version) = review_import(&rig, &file);
+    assert_eq!((changes.added, changes.updated), (1, 0));
+    assert!(contacts(&rig).is_empty());
+    checked_import(&rig, &file, version, false).unwrap();
+    assert_eq!(names(&contacts(&rig)), ["Ada"]);
+    assert_eq!(
+        review_import(&rig, &file).0,
+        fluxmail_proto::ContactImport::default()
+    );
+}
+
+#[test]
+fn checked_vcard_import_can_keep_local_cards_and_groups_then_replace_them_explicitly() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    let team = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:team\r\nKIND:group\r\nFN:Friends\r\nMEMBER:a\r\nEND:VCARD\r\n";
+    import(&rig, &format!("{ada}{team}")).unwrap();
+    let original = named(&rig, "Ada");
+    let group = groups(&rig).remove(0);
+    let file = format!(
+        "{}{}{}",
+        card("b", "Bob", "bob@example.org"),
+        ada.replace("FN:Ada", "FN:New name"),
+        team.replace("MEMBER:a", "MEMBER:b")
+    );
+    rig.drain();
+    let (changes, version) = review_import(&rig, &file);
+    assert_eq!((changes.added, changes.updated), (1, 2));
+    assert!(!rig.drain().contains(&Event::ContactsChanged));
+    checked_import(&rig, &file, version, false).unwrap();
+    assert_eq!(named(&rig, "Ada"), original);
+    assert_eq!(groups(&rig), [group]);
+    assert!(
+        rig.drain()
+            .contains(&Event::ContactsImported(fluxmail_proto::ContactImport {
+                added: 1,
+                updated: 0,
+            }))
+    );
+    let (changes, version) = review_import(&rig, &file);
+    assert_eq!((changes.added, changes.updated), (0, 2));
+    let mut updated = state_of(&rig, original.id).unwrap();
+    updated.contact.uses += 1;
+    rig.fx.storage.clone().update_contact(&updated).unwrap();
+    checked_import(&rig, &file, version, true).unwrap();
+    let replaced = named(&rig, "New name");
+    assert_eq!(replaced.id, original.id);
+    assert_eq!(replaced.uses, updated.contact.uses);
+    assert_eq!(groups(&rig).remove(0).members, [named(&rig, "Bob").id]);
+}
+
+#[test]
+fn checked_vcard_import_stops_if_the_file_or_a_matching_card_changed() {
+    let rig = rig();
+    let ada = card("a", "Ada", "ada@example.org");
+    import(&rig, &ada).unwrap();
+    let file = format!(
+        "{}{}",
+        card("b", "Bob", "bob@example.org"),
+        ada.replace("FN:Ada", "FN:New name")
+    );
+    let (_, version) = review_import(&rig, &file);
+    assert!(matches!(
+        checked_import(
+            &rig,
+            &file.replace("FN:Bob", "FN:Other"),
+            version.clone(),
+            true
+        ),
+        Err(Error::ContactImportConflict)
+    ));
+    let mut updated = state_of(&rig, named(&rig, "Ada").id).unwrap();
+    updated.contact.fields.notes = "Do not overwrite me".into();
+    rig.fx.storage.clone().update_contact(&updated).unwrap();
+    assert!(matches!(
+        checked_import(&rig, &file, version, true),
+        Err(Error::ContactImportConflict)
+    ));
+    assert_eq!(contacts(&rig), [updated.contact]);
+}
+
+#[test]
+fn vcard_import_protects_collected_targets_also_named_later_in_the_file() {
+    let rig = rig();
+    let mut storage = rig.fx.storage.clone();
+    let id = storage
+        .insert_contact(&stored(1, "Collected", "a@example.org", true, 7, Some(NOW)))
+        .unwrap();
+    let file = format!(
+        "{}{}",
+        card("new", "Shared address", "a@example.org"),
+        card("uid-1", "Saved", "b@example.org")
+    );
+    import(&rig, &file).unwrap();
+    let saved = named(&rig, "Saved");
+    assert_eq!(saved.id, id);
+    assert_eq!(saved.uses, 7);
+    assert!(!saved.collected);
+    assert_eq!(named(&rig, "Shared address").uses, 0);
+}
+
 fn exported(response: Response) -> String {
     match response {
         Response::ExportVcard(bytes) => String::from_utf8(bytes.0).unwrap(),
@@ -736,6 +1272,102 @@ fn groups(rig: &Rig) -> Vec<ContactGroup> {
         panic!("not contact groups");
     };
     groups
+}
+
+#[test]
+fn same_named_remote_books_keep_group_membership_local_to_each_collection() {
+    use fluxmail_proto::{ContactPageRequest, ContactScope};
+    const SECOND: &str = "/dav/ada/second/";
+    let rig = rig();
+    dav(&rig);
+    rig.fx.addressbook.add_book(SECOND, "Contacts");
+    for (book, person, group) in [(BOOK, "Ada", "Lab A"), (SECOND, "Bea", "Lab B")] {
+        rig.fx.addressbook.put(
+            book,
+            &format!("{book}person.vcf"),
+            &card("same", person, &format!("{person}@example.org")),
+        );
+        rig.fx.addressbook.put(
+            book,
+            &format!("{book}group.vcf"),
+            &format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:group\r\nKIND:group\r\nFN:{group}\r\nMEMBER:urn:uuid:same\r\nEND:VCARD\r\n"),
+        );
+    }
+    rig.fx.addressbook.put(
+        SECOND,
+        &format!("{SECOND}carla.vcf"),
+        &card("carla", "Carla", "carla@example.org"),
+    );
+    sync(&rig);
+    let ada = named(&rig, "Ada");
+    let bea = named(&rig, "Bea");
+    let carla = named(&rig, "Carla");
+    let group = |name| {
+        groups(&rig)
+            .into_iter()
+            .find(|row| row.name == name)
+            .unwrap()
+    };
+    let first = group("Lab A");
+    let second = group("Lab B");
+    assert_eq!(first.source, second.source);
+    assert_ne!(first.book, second.book);
+    assert!(!serde_json::to_string(&first).unwrap().contains("/dav/"));
+    assert_eq!(first.members, [ada.id]);
+    assert_eq!(second.members, [bea.id]);
+    let request = ContactPageRequest {
+        scope: ContactScope::Group(first.id),
+        ..Default::default()
+    };
+    let rows = page(&rig, request);
+    assert_eq!(rows.total, 1);
+    let member = rows.items.first().unwrap();
+    assert_eq!(member.id, ada.id);
+    assert_eq!(member.book, first.book);
+    for command in [
+        Command::AddContactGroupMembers {
+            id: first.id,
+            members: vec![carla.id],
+        },
+        Command::RemoveContactGroupMembers {
+            id: first.id,
+            members: vec![bea.id],
+        },
+        Command::AddContactGroup {
+            name: "Unsafe".into(),
+            members: vec![carla.id],
+            account: Some(rig.account),
+        },
+    ] {
+        assert!(matches!(
+            rig.engine.execute(command),
+            Err(Error::InvalidContact(_))
+        ));
+    }
+    assert_eq!(group("Lab A").members, [ada.id]);
+    // An assigned server UID must only change the groups in this book.
+    let mut current = state_of(&rig, bea.id).unwrap();
+    let mut storage = rig.fx.storage.clone();
+    adopt_uid(&mut storage, &mut current, "updated".to_owned(), NOW).unwrap();
+    storage.update_contact(&current).unwrap();
+    assert_eq!(group("Lab A").members, [ada.id]);
+    assert_eq!(group("Lab B").members, [bea.id]);
+    adopt_uid(&mut storage, &mut current, bea.uid, NOW).unwrap();
+    storage.update_contact(&current).unwrap();
+    rig.engine
+        .execute(Command::AddContactGroupMembers {
+            id: second.id,
+            members: vec![carla.id],
+        })
+        .unwrap();
+    rig.engine
+        .execute(Command::RemoveContact { id: ada.id })
+        .unwrap();
+    sync(&rig);
+    assert!(group("Lab A").members.is_empty());
+    let members = group("Lab B").members;
+    assert_eq!(members.len(), 2);
+    assert!(members.contains(&bea.id) && members.contains(&carla.id));
 }
 
 #[test]
@@ -776,6 +1408,55 @@ fn importing_the_same_uid_never_retargets_a_remote_group() {
         .unwrap();
     assert_eq!(groups(&rig).remove(0).members, [ada.id]);
     assert_eq!(named(&rig, "Ada").fields, ada.fields);
+}
+
+#[test]
+fn creating_a_local_group_uses_only_the_reviewed_unchanged_saved_contacts() {
+    let rig = rig();
+    let ada = add(&rig, "Ada", "shared@example.org");
+    let grace = add(&rig, "Grace", "shared@example.org");
+    let people = page(&rig, Default::default()).items;
+    let create = |name: &str, people| {
+        rig.engine.execute(Command::CreateContactGroupChecked {
+            name: name.to_owned(),
+            people,
+        })
+    };
+    let mut storage = rig.fx.storage.clone();
+    let mut current = state_of(&rig, grace.id).unwrap();
+    current.contact.fields.department = Some("Different team".into());
+    storage.update_contact(&current).unwrap();
+    assert!(
+        matches!(create("Lab", people.clone()), Err(Error::ContactChanged(id)) if id == grace.id)
+    );
+    current.contact.fields.department = None;
+    current.contact.uses = 9;
+    storage.update_contact(&current).unwrap();
+    let mut alias = stored(99, "Duplicate", "other@example.org", false, 0, None);
+    alias.contact.uid = ada.uid.to_uppercase();
+    let alias = storage.insert_contact(&alias).unwrap();
+    assert!(
+        matches!(create("Lab", people.clone()), Err(Error::ContactChanged(id)) if id == ada.id)
+    );
+    storage.delete_contact(alias).unwrap();
+    let mut repeated = people.clone();
+    repeated.extend(people.clone());
+    assert!(create("Lab", repeated).is_err());
+    assert!(create("Lab", Vec::new()).is_err());
+    assert!(groups(&rig).is_empty());
+    let unrelated = add(&rig, "Later", "later@example.org");
+    create("Lab", people.clone()).unwrap();
+    assert!(create(" lab ", people.clone()).is_err());
+    let group = groups(&rig).remove(0);
+    assert_eq!(group.members, [ada.id, grace.id]);
+    assert!(group.source.is_none());
+    assert!(!group.members.contains(&unrelated.id));
+    current.contact.collected = true;
+    storage.update_contact(&current).unwrap();
+    assert!(create("Unsaved", people.clone()).is_err());
+    storage.delete_contact(grace.id).unwrap();
+    assert!(create("Removed", people).is_err());
+    assert_eq!(groups(&rig).len(), 1);
 }
 
 #[test]
@@ -894,6 +1575,45 @@ fn importing_a_file_without_uids_again_adds_nothing_and_says_so() {
     import(&rig, file).unwrap();
     assert_eq!(reports(&rig), [(0, 0)]);
     assert_eq!(names(&contacts(&rig)), ["Ada", "Bob"]);
+}
+
+#[test]
+fn a_department_recognizes_the_legacy_uid_without_merging_another_unit() {
+    let rig = rig();
+    let file = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nORG:Example;Research\r\nEND:VCARD\r\n";
+    let mut old = normalize(VCard::parse_all(file).unwrap().remove(0).fields(), false).unwrap();
+    old.department = None;
+    let uid = content_uid(&old, None).unwrap();
+    import(&rig, &file.replace("FN:", &format!("UID:{uid}\r\nFN:"))).unwrap();
+    let ada = named(&rig, "Ada");
+    let fields = ContactFields {
+        title: "Lead".to_owned(),
+        department: None,
+        ..ada.fields
+    };
+    rig.engine
+        .execute(Command::UpdateContact { id: ada.id, fields })
+        .unwrap();
+    import(&rig, file).unwrap();
+    let edited = named(&rig, "Ada");
+    assert_eq!(contacts(&rig).len(), 1);
+    assert_eq!(edited.uid, uid);
+    assert_eq!(edited.fields.title, "Lead");
+    assert_eq!(edited.fields.department.as_deref(), Some("Research"));
+    for _ in 0..2 {
+        import(&rig, &file.replace("Research", "Sales")).unwrap();
+    }
+    assert_eq!(contacts(&rig).len(), 2);
+    let fields = ContactFields {
+        department: Some(String::new()),
+        ..edited.fields
+    };
+    rig.engine
+        .execute(Command::UpdateContact { id: ada.id, fields })
+        .unwrap();
+    let card = export(&rig, vec![ada.id]).unwrap();
+    assert!(card.contains("ORG:Example;\r\n"));
+    assert!(!card.contains("Research"));
 }
 
 #[test]
@@ -1196,6 +1916,8 @@ fn send_mail(rig: &Rig) {
                 compose: fluxmail_proto::ComposeId(1),
                 account: rig.account,
                 identity: None,
+                expected_sender: None,
+                expected_mailbox: None,
                 to: vec![crate::testing::person(None, "grace@example.org")],
                 cc: Vec::new(),
                 bcc: Vec::new(),

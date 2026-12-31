@@ -284,6 +284,47 @@ fn group_members_are_patched_by_key() {
 }
 
 #[test]
+fn department_changes_keep_the_full_jscontact_hierarchy_and_extra_organizations() {
+    let mut card = object(json!({ "uid": "ada", "name": { "full": "Ada" } }));
+    card.insert("organizations".into(), json!({
+        "o1": {
+            "@type": "Organization", "name": "Acme; Inc", "sortAs": "Acme",
+            "units": [{"name": "R&D; Lab", "sortAs": "RD"}, {"name": "Team, A"}, {"name": "West"}]
+        },
+        "o2": {"name": "Previous"}
+    }));
+    let text = to_vcard(&card, "x");
+    assert!(text.contains("ORG:Acme\\; Inc;R&D\\; Lab;Team\\, A;West"));
+    let mut saved = from_vcard(&text).unwrap();
+    assert_eq!(saved.fields.department.as_deref(), Some("R&D; Lab"));
+    assert_eq!(saved.subunits, ["Team, A", "West"]);
+    assert!(patch(&card, &saved, &BTreeMap::new()).is_empty());
+    let copy = read(&create(&saved, "b2", &BTreeMap::new()), "x");
+    assert_eq!(copy.subunits, saved.subunits);
+    saved.fields.department = Some("Finance".into());
+    let change = patch(&card, &saved, &BTreeMap::new());
+    assert_eq!(change.len(), 1);
+    assert_eq!(
+        change["organizations/o1"],
+        json!({
+            "@type":"Organization", "name":"Acme; Inc", "sortAs": "Acme",
+            "units":[{"name":"Finance", "sortAs":"RD"}, {"name":"Team, A"}, {"name":"West"}]
+        })
+    );
+    saved.fields.department = Some(String::new());
+    assert_eq!(
+        patch(&card, &saved, &BTreeMap::new())["organizations/o1"]["units"][0]["name"],
+        ""
+    );
+    saved.fields.department = None;
+    saved.fields.organization = "New name".into();
+    assert_eq!(
+        patch(&card, &saved, &BTreeMap::new())["organizations/o1"]["units"],
+        card["organizations"]["o1"]["units"]
+    );
+}
+
+#[test]
 fn renaming_a_group_keeps_what_its_vcard_does_not_hold() {
     let card = object(json!({
         "id": "g1", "uid": "g", "kind": "group", "name": { "full": "Team" },
@@ -306,6 +347,21 @@ fn renaming_a_group_keeps_what_its_vcard_does_not_hold() {
         Value::Object(patch),
         json!({ "name": { "@type": "Name", "full": "Crew" } })
     );
+}
+
+#[test]
+fn an_organization_can_have_only_a_department() {
+    let mut card = object(json!({ "uid": "ada", "name": { "full": "Ada" } }));
+    card.insert(
+        "organizations".into(),
+        json!({"o1": {"units": [{"name": "Field"}]}}),
+    );
+    let mut wanted = from_vcard(&to_vcard(&card, "x")).unwrap();
+    assert_eq!(wanted.fields.organization, "");
+    assert_eq!(wanted.fields.department.as_deref(), Some("Field"));
+    assert!(patch(&card, &wanted, &BTreeMap::new()).is_empty());
+    wanted.fields.department = Some(String::new());
+    assert!(patch(&card, &wanted, &BTreeMap::new())["organizations"].is_null());
 }
 
 #[test]
@@ -348,6 +404,7 @@ fn a_new_card_reads_back_as_what_it_was_made_from() {
                 label: Some("fax".into()),
             }],
             organization: "Navy".into(),
+            department: Some("Computing".into()),
             title: "Rear Admiral".into(),
             birthday: Some(ContactDate {
                 year: Some(1906),
@@ -366,6 +423,7 @@ fn a_new_card_reads_back_as_what_it_was_made_from() {
             ..ContactFields::default()
         },
         members: None,
+        subunits: Vec::new(),
         updated: 0,
     };
     let card = create(&wanted, "b1", &BTreeMap::new());
@@ -385,6 +443,7 @@ fn a_new_group_is_a_group_card() {
             ..ContactFields::default()
         },
         members: Some(vec!["aaa".into()]),
+        subunits: Vec::new(),
         updated: 0,
     };
     let uids = BTreeMap::from([("aaa".to_owned(), "urn:uuid:AAA".to_owned())]);

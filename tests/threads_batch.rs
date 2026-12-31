@@ -1212,3 +1212,348 @@ fn revisiting_unified_mail_and_search_excludes_a_removed_account() {
     wait_for_inbox(&mut app);
     assert!(!app.screen().matches("Departing survey").unwrap());
 }
+
+#[test]
+fn selected_mbox_exports_only_the_checked_copy_and_keeps_the_selection() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.press(SELECT).unwrap();
+    app.press("role:checkbox[/First survey/]").unwrap();
+    app.wait_for("text:1 selected").unwrap();
+    let path = dir.path().join("project.mbox");
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Export local originals only…]")
+        .unwrap();
+    app.wait_for("Selected messages exported (1)").unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("Results from night one."));
+    assert!(!saved.contains(SECOND) && !saved.contains("Unrelated delivery"));
+    app.wait_for("text:1 selected").unwrap();
+    app.press(SELECT_ALL).unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    app.on_save_dialog(None).unwrap();
+    let requests = app.screen().file_requests().len();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Download missing originals and export…]")
+        .unwrap();
+    app.wait_until("cancelled save", GONE, |screen| {
+        screen.file_requests().len() > requests
+    })
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+    app.wait_for("text:2 selected").unwrap();
+}
+
+#[test]
+fn selected_mbox_can_leave_out_a_missing_original_after_confirmation() {
+    let dir = tempdir().unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let owner = account(&mut db, "sales@example.org");
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox, "Inbox");
+    db.insert_messages(
+        inbox,
+        vec![
+            message(2, FIRST, "The only local copy.", false),
+            NewMessage {
+                raw: None,
+                ..message(1, SECOND, "", false)
+            },
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    let target = dir.path().join("selection.mbox");
+    app.answer_dialogs_myself();
+    app.on_save_dialog(Some(target.clone())).unwrap();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Export local originals only…]")
+        .unwrap();
+    app.wait_until("export preview", GONE, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap();
+    assert_eq!(
+        review.title.as_deref(),
+        Some("Export selected messages (2)")
+    );
+    let message = review.message.as_deref().unwrap();
+    assert!(message.contains("from 1 account."), "{message}");
+    assert!(
+        message.contains("skip 1 missing original without"),
+        "{message}"
+    );
+    assert!(!target.exists());
+    app.answer_dialog(DialogAnswer::Press("Export".to_owned()))
+        .unwrap();
+    app.wait_for("Partial export · Saved 1 · Left out 1")
+        .unwrap();
+    let saved = std::fs::read_to_string(target).unwrap();
+    assert!(saved.contains("The only local copy."));
+    assert!(!saved.contains(SECOND));
+    app.wait_for("text:2 selected").unwrap();
+    choose(&mut app, "Export selected messages");
+    app.press("role:menuitem[Download missing originals and export…]")
+        .unwrap();
+    // `dialogs` keeps the answered export preview too.
+    app.wait_until("download preview", GONE, |screen| {
+        screen.dialogs().len() == 2
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap();
+    let message = review.message.as_deref().unwrap();
+    assert!(
+        message.contains("download the remaining original."),
+        "{message}"
+    );
+}
+
+#[test]
+fn offline_reading_checks_the_exact_selection_and_never_downloads_local_copies() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Offline reading…");
+    app.wait_for("These messages and attachments are ready offline.")
+        .unwrap();
+    app.wait_for("Selected messages · 2 in 1 account").unwrap();
+    app.wait_for("Available offline · 2").unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[/Download originals/]")
+            .unwrap()
+    );
+    // The footer is the one way out on a desktop.
+    assert!(!app.screen().matches("role:button[Close]").unwrap());
+    app.press("role:button[Finish]").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
+#[test]
+fn offline_reading_previews_unknown_sizes_and_keeps_unavailable_copies_for_retry() {
+    let dir = tempdir().unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let owner = account(&mut db, "travel@example.org");
+    let inbox = folder(&mut db, owner, MailboxRole::Inbox, "Inbox");
+    db.insert_messages(
+        inbox,
+        vec![
+            message(2, FIRST, "Has a local original.", false),
+            NewMessage {
+                raw: None,
+                ..message(1, SECOND, "", false)
+            },
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Offline reading…");
+    app.wait_for("text:/Size unknown · 1/").unwrap();
+    app.press("role:switch[Use less data]").unwrap();
+    app.wait_for("text:/Larger or unknown sizes skipped · 1/")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[/Download originals/]")
+            .unwrap()
+    );
+    app.press("role:switch[Use less data]").unwrap();
+    app.press("role:button[Download originals (1)]").unwrap();
+    app.wait_for("role:button[Retry remaining (1)]").unwrap();
+    app.wait_for("text:/Download incomplete for travel@example.org/")
+        .unwrap();
+    app.press("role:button[Check again]").unwrap();
+    app.wait_for("role:button[Download originals (1)]").unwrap();
+    app.press("role:button[Finish]").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
+#[test]
+fn offline_reading_reports_each_failed_account_and_keeps_both_in_the_retry() {
+    let dir = tempdir().unwrap();
+    let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    for (address, subject) in [("travel@example.org", FIRST), ("work@example.org", SECOND)] {
+        let owner = account(&mut db, address);
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "Inbox");
+        db.insert_messages(
+            inbox,
+            vec![NewMessage {
+                raw: None,
+                ..message(1, subject, "", false)
+            }],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Offline reading…");
+    app.press("role:button[Download originals (2)]").unwrap();
+    for _ in 0..2 {
+        app.wait_for("role:button[Retry remaining (2)]").unwrap();
+        app.wait_for("text:/Download incomplete for travel@example.org/")
+            .unwrap();
+        app.wait_for("text:/Download incomplete for work@example.org/")
+            .unwrap();
+        app.press("role:button[Retry remaining (2)]").unwrap();
+    }
+    app.wait_for("role:button[Retry remaining (2)]").unwrap();
+    app.press("role:button[Finish]").unwrap();
+    app.wait_for("text:2 selected").unwrap();
+}
+
+fn project_shortcut(data: &Path) {
+    let mut app = desktop(data);
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Quick actions");
+    app.press("role:menuitem[New quick action…]").unwrap();
+    let save = "role:button[Save action]";
+    app.wait_for(save).unwrap();
+    app.type_text("label:Action name", "Project filing")
+        .unwrap();
+    app.press("role:switch[Star]").unwrap();
+    app.press("role:button[Final step]").unwrap();
+    app.press("role:menuitemradio[Move to a folder]").unwrap();
+    app.press(save).unwrap();
+    app.wait_for("Choose a destination folder first.").unwrap();
+    app.press("role:button[Choose destination…]").unwrap();
+    app.wait_for("role:option[Research]").unwrap();
+    assert!(!app.screen().matches("role:option[Trash]").unwrap());
+    app.press("role:option[Research]").unwrap();
+    app.wait_for("Research · owner@example.org").unwrap();
+    app.press(save).unwrap();
+    app.wait_for_gone(save, GONE).unwrap();
+}
+
+#[test]
+fn a_project_shortcut_moves_a_batch_to_a_saved_folder_and_undo_restores_flags() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    project_shortcut(dir.path());
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Quick actions");
+    app.press("role:menuitem[Project filing]").unwrap();
+    app.wait_for("Project filing · 2 changed").unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:First survey", GONE)
+        .unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:Second survey", GONE)
+        .unwrap();
+    app.press("role:button[Undo]").unwrap();
+    wait_for_inbox(&mut app);
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let rows = db
+        .messages(
+            fluxmail_proto::MessageScope::Role(MailboxRole::Inbox),
+            None,
+            10,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| !row.flags.flagged));
+}
+
+#[test]
+fn a_renamed_destination_and_a_replacement_with_the_old_name_block_the_entire_shortcut() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    project_shortcut(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let destination = db
+            .mailboxes(None)
+            .unwrap()
+            .into_iter()
+            .map(|held| held.mailbox)
+            .find(|row| row.path == ["Research"])
+            .unwrap();
+        db.update_mailbox(
+            destination.id,
+            &fluxmail_engine::MailboxUpdate {
+                path: Some(vec!["Former team".to_owned()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.create_local_mailbox(
+            destination.account,
+            vec!["Research".to_owned()],
+            MailboxRole::Other,
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    select_both(&mut app);
+    choose(&mut app, "Quick actions");
+    app.press("role:menuitem[Project filing]").unwrap();
+    app.wait_for("text:/The destination changed or is unavailable/")
+        .unwrap();
+    app.wait_for("text:2 selected").unwrap();
+    wait_for_inbox(&mut app);
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let rows = db
+        .messages(
+            fluxmail_proto::MessageScope::Role(MailboxRole::Inbox),
+            None,
+            10,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| !row.flags.flagged));
+}
+
+#[test]
+fn a_project_shortcut_never_partially_applies_steps_to_a_mixed_account_selection() {
+    let dir = tempdir().unwrap();
+    seed_batch(dir.path());
+    project_shortcut(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let owner = account(&mut db, "second@example.org");
+        let inbox = folder(&mut db, owner, MailboxRole::Inbox, "Inbox");
+        db.insert_messages(
+            inbox,
+            vec![message(3, "Third survey", "Separate project", true)],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    wait_for_inbox(&mut app);
+    app.wait_for("Third survey").unwrap();
+    app.press(SELECT).unwrap();
+    app.press(SELECT_ALL).unwrap();
+    app.wait_for("text:3 selected").unwrap();
+    choose(&mut app, "Quick actions");
+    app.press("role:menuitem[Project filing]").unwrap();
+    app.wait_for("text:/The selection includes mail from another account/")
+        .unwrap();
+    app.wait_for("text:3 selected").unwrap();
+    drop(app);
+    let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+    let rows = db
+        .messages(
+            fluxmail_proto::MessageScope::Role(MailboxRole::Inbox),
+            None,
+            10,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| !row.flags.flagged));
+}

@@ -5,9 +5,9 @@ use std::{collections::HashSet, rc::Rc, time::Duration};
 use async_channel::Receiver;
 use fluxmail_proto::{
     AccountId, AccountSync, Command, Correspondence, CorrespondencePage, CorrespondenceStats,
-    Event, FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageMove, MessageScope,
-    MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search, SearchCriteria,
-    SearchResult, SearchScope, SyncState, TranslationRequest, TranslationResult, UndoOutcome,
+    EmailAddress, Event, FlagChange, Mailbox, MailboxId, MessageBody, MessageId, MessageMove,
+    MessageScope, MessageSummary, OutboxItem, PartId, Query, RemoteContentRule, Response, Search,
+    SearchResult, ServerSettings, SyncState, TranslationRequest, TranslationResult, UndoOutcome,
     UndoneMove,
 };
 use nsh_core::prelude::timer;
@@ -29,25 +29,6 @@ enum UndoNews {
     Answer(Vec<UndoneMove>),
     /// The changes on their way to a server are others now.
     Queue,
-}
-
-/// The first page of a text search; the mail list asks for its own depth.
-const SEARCH_PAGE: u32 = 50;
-
-/// A search of the local mail for `term`, in one account or in all; `None`
-/// when there is nothing to look for.
-pub(crate) fn text_search(term: &str, account: Option<AccountId>) -> Option<Search> {
-    let term = term.trim();
-    (!term.is_empty()).then(|| Search {
-        scope: account.map_or(SearchScope::All, SearchScope::Account),
-        criteria: SearchCriteria {
-            text: Some(term.to_owned()),
-            ..SearchCriteria::default()
-        },
-        remote: false,
-        limit: SEARCH_PAGE,
-        cursor: None,
-    })
 }
 
 impl Store {
@@ -127,6 +108,28 @@ impl Store {
             .map_err(mail_failure)?
         {
             Response::Search(result) => Ok(result),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Query only the provider approved for this run. The worker validates
+    /// this original target even if settings change while the page waits.
+    pub(crate) async fn search_checked(
+        self,
+        search: Search,
+        address: EmailAddress,
+        settings: ServerSettings,
+    ) -> Result<SearchResult, Message> {
+        match self
+            .request(Query::SearchChecked {
+                search,
+                address,
+                settings,
+            })
+            .await
+            .map_err(mail_failure)?
+        {
+            Response::SearchChecked(result) => Ok(result),
             _ => Err(Message::MailOperation),
         }
     }
@@ -307,6 +310,36 @@ impl Store {
         });
     }
 
+    /// Metadata only. Checking a selection must work without a connection.
+    pub(crate) async fn mail_originals(
+        self,
+        scope: fluxmail_proto::OriginalScope,
+    ) -> Result<Vec<fluxmail_proto::MailOriginal>, Message> {
+        match self.request(Query::MailOriginals(scope)).await? {
+            Response::MailOriginals(files) => Ok(files),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// Fetch the exact copy reviewed for offline reading. The bytes and
+    /// local indexing stay in the engine.
+    pub(crate) async fn download_original(
+        self,
+        source: &fluxmail_proto::MailOriginal,
+    ) -> Result<u64, Message> {
+        match self
+            .request(Query::DownloadOriginal {
+                message: source.message,
+                mailbox: source.mailbox,
+                generation: source.generation,
+            })
+            .await?
+        {
+            Response::DownloadOriginal(bytes) => Ok(bytes),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
     /// Original RFC 5322 bytes, not the sanitized or translated body.
     pub(crate) async fn message_source(self, id: MessageId) -> Result<Vec<u8>, Message> {
         match self
@@ -437,10 +470,47 @@ impl Store {
         self.send(Command::Sync { account }).await
     }
 
-    /// Asks the server for older messages in one folder. The engine caps
-    /// `count` at 500 and announces any downloaded messages through events.
-    pub(crate) async fn fetch_older(self, mailbox: MailboxId, count: u32) -> Result<(), Message> {
-        self.send_mail(Command::FetchOlder { mailbox, count }).await
+    /// The folder for which this account already requested an older page.
+    pub(crate) fn reading_history(self, account: AccountId) -> Option<MailboxId> {
+        self.history_reads
+            .with(|reads| reads.get(&account).copied())
+    }
+
+    /// Reserve the worker before dispatch. The read continues if a dialog
+    /// closes or the person switches folders. Only its final answer frees it.
+    pub(crate) fn fetch_older(
+        self,
+        mailbox: MailboxId,
+        count: u32,
+        finished: impl FnOnce(Result<(), Message>) + 'static,
+    ) {
+        let Some(folder) = self.managed_folder(mailbox) else {
+            return;
+        };
+        let account = folder.account;
+        if !folder.has_older || !folder.selectable || self.reading_history(account).is_some() {
+            return;
+        }
+        self.history_reads.update(|reads| {
+            reads.insert(account, mailbox);
+        });
+        self.run_operation(async move {
+            let result = self.send_mail(Command::FetchOlder { mailbox, count }).await;
+            self.history_reads.update(|reads| {
+                reads.remove(&account);
+            });
+            finished(result);
+        });
+    }
+
+    /// A read may fail while a different account is on screen.
+    pub(crate) fn report_older_failure(self, mailbox: MailboxId, error: Message) {
+        if let Some(folder) = self.managed_folder(mailbox)
+            && let Some(address) = self.account_address(folder.account)
+        {
+            let subject = format!("{address} · {}", folder.path.join(" / "));
+            self.report_for("notifications.fetch_older", subject.into(), error);
+        }
     }
 
     pub(crate) async fn set_flags(self, id: MessageId, change: FlagChange) -> Result<(), Message> {

@@ -222,6 +222,7 @@ fn focused_item(store: Store, targets: &Targets) -> impl IntoElement {
 /// open submenu stays open; what a submenu lists follows the messages.
 pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
     let dialogs = LabelDialogs::ensure();
+    let record_targets = Rc::clone(&targets);
     let tag_targets = Rc::clone(&targets);
     let snooze_targets = Rc::clone(&targets);
     let offer_targets = Rc::clone(&targets);
@@ -247,6 +248,25 @@ pub(crate) fn menu(store: Store, targets: Targets) -> impl IntoElement {
             TriageAction::Mute,
         ))
         .child(focused_item(store, &targets))
+        .child(ui::menu_separator())
+        .child(super::workflows::menu(store, Rc::clone(&targets)))
+        .child(super::offline::selection_item(Rc::clone(&targets)))
+        .child(super::calendar::from_mail().map(|create| {
+            let single = Rc::clone(&targets);
+            let selected = Rc::clone(&targets);
+            when(
+                move || single().len() == 1,
+                move || {
+                    let selected = Rc::clone(&selected);
+                    ui::menu_item(Some(Icon::Calendar), tr("calendar.from_mail"), move || {
+                        if let [message] = selected().as_slice() {
+                            create(message.id, message.subject.clone());
+                        }
+                    })
+                },
+            )
+        }))
+        .child(super::records::actions(record_targets))
         .child(ui::menu_separator())
         .child(ui::submenu(
             Some(Icon::Tag),

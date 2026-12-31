@@ -509,3 +509,319 @@ fn moved_sent_message_keeps_only_cancel_reminder() -> Result<(), String> {
     app.press("role:menuitem[Cancel reminder]")?;
     Ok(())
 }
+
+#[test]
+fn an_icon_button_names_itself_in_a_tooltip() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    app.hover("role:button[Advanced search]").unwrap();
+    app.wait_for("text:Advanced search").unwrap();
+}
+
+#[test]
+fn advanced_search_validates_dates_reopens_and_saves_the_same_criteria() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    let advanced = "role:button[Advanced search]";
+    let run = "role:button[Run search]";
+    app.press(advanced).unwrap();
+    app.wait_for(run).unwrap();
+    app.wait_for("text:/Local copies in this scope: 3/")
+        .unwrap();
+    app.type_text("label:Subject", "Alpha").unwrap();
+    // Days are picked: nothing to type, and a reversed range is refused.
+    for (field, day) in [
+        ("label:Start date", "role:button[2027-01-15]"),
+        ("label:End date", "role:button[2027-01-14]"),
+    ] {
+        app.press(field).unwrap();
+        app.press(day).unwrap();
+        app.wait_for_gone(day, GONE).unwrap();
+    }
+    app.press(run).unwrap();
+    app.wait_for("End date can’t be earlier than start date.")
+        .unwrap();
+    app.press("role:button[Clear] >> nth=1").unwrap();
+    app.press("role:button[Clear]").unwrap();
+    app.press(run).unwrap();
+    app.wait_for("Advanced filters · on this device").unwrap();
+    expect_message(&mut app, "Alpha report").unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)
+        .unwrap();
+    app.press(advanced).unwrap();
+    app.wait_for(run).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Alpha")
+    );
+    app.type_text(
+        "label:Save as smart folder (leave blank to search once)",
+        "Alpha only",
+    )
+    .unwrap();
+    app.press("role:button[Save and search]").unwrap();
+    app.wait_for("id:pane-sidebar >> role:button[Alpha only]")
+        .unwrap();
+    app.press("role:button[Clear search]").unwrap();
+    expect_message(&mut app, "Beta report").unwrap();
+    app.press("id:pane-sidebar >> role:button[Alpha only]")
+        .unwrap();
+    expect_message(&mut app, "Alpha report").unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:Beta report", GONE)
+        .unwrap();
+}
+
+#[test]
+fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let id = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, id, "INBOX", MailboxRole::Inbox);
+        let mut filed = message(1, "Old document");
+        // Sent in November 2023, filed on January 15, 2027 (UTC).
+        filed.saved = Some(1_800_000_000);
+        db.insert_messages(inbox, vec![filed, message(2, "Other document")])
+            .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    let advanced = "role:button[Advanced search]";
+    let when = "role:button[Date filter]";
+    let date = "label:Start date";
+    app.press(advanced).unwrap();
+    app.wait_for(when).unwrap();
+    app.press(when).unwrap();
+    app.press("role:menuitemradio[Date filed in folder]")
+        .unwrap();
+    let day = "role:button[2027-01-15]";
+    for field in [date, "label:End date"] {
+        app.press(field).unwrap();
+        app.press(day).unwrap();
+        app.wait_for_gone(day, GONE).unwrap();
+    }
+    app.press("role:button[Run search]").unwrap();
+    app.wait_for("Advanced filters · on this device").unwrap();
+    expect_message(&mut app, "Old document").unwrap();
+    app.wait_for_gone("id:pane-mailbox >> text:Other document", GONE)
+        .unwrap();
+    app.press(advanced).unwrap();
+    app.wait_for("text:Date filed in folder").unwrap();
+    assert_eq!(app.screen().count("text:Jan 15"), Ok(2));
+    app.press(when).unwrap();
+    app.press("role:menuitemradio[Last 7 days]").unwrap();
+    app.wait_for_gone(date, GONE).unwrap();
+    app.type_text(
+        "label:Save as smart folder (leave blank to search once)",
+        "Weekly check",
+    )
+    .unwrap();
+    app.press("role:button[Save and search]").unwrap();
+    let row = "id:pane-sidebar >> role:button[Weekly check]";
+    app.wait_for(row).unwrap();
+    let db = SqliteStorage::open(&path).unwrap();
+    let saved = db.saved_searches().unwrap();
+    assert_eq!(
+        saved.first().unwrap().search.criteria,
+        fluxmail_proto::SearchCriteria {
+            younger_than: Some(7 * 86_400),
+            ..Default::default()
+        }
+    );
+    app.right_click(row).unwrap();
+    app.press("role:menuitem[Edit smart folder…]").unwrap();
+    app.wait_for("text:Last 7 days").unwrap();
+    assert!(!app.screen().matches(date).unwrap());
+}
+
+#[test]
+fn a_smart_folder_can_find_missing_originals_without_opening_or_downloading_the_first_hit()
+-> Result<(), String> {
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let ada = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, ada, "INBOX", MailboxRole::Inbox);
+        db.insert_messages(
+            inbox,
+            vec![
+                NewMessage {
+                    raw: None,
+                    ..message(1, "Travel confirmation")
+                },
+                message(2, "Travel itinerary"),
+            ],
+        )
+        .unwrap();
+    }
+    let mut app = desktop(dir.path());
+    expect_message(&mut app, "Travel itinerary")?;
+    let advanced = "role:button[Advanced search]";
+    let status = "role:button[Original on this device]";
+    let ready = "id:pane-mailbox >> text:Travel itinerary";
+    let missing = "id:pane-mailbox >> text:Travel confirmation";
+    app.press(advanced)?;
+    app.wait_for(status)?;
+    app.press(status)?;
+    app.press("role:menuitemradio[Needs download]")?;
+    app.type_text(
+        "label:Save as smart folder (leave blank to search once)",
+        "Before the trip",
+    )?;
+    app.press("role:button[Save and search]")?;
+    app.wait_for("Advanced filters · on this device")?;
+    app.wait_for(missing)?;
+    app.wait_for_gone(ready, GONE)?;
+    if app.screen().matches(OPTIONS)? {
+        return Err("preview opened the first missing original in a search".into());
+    }
+    app.press(advanced)?;
+    app.wait_for("text:Needs download")?;
+    app.press(status)?;
+    app.press("role:menuitemradio[Available offline]")?;
+    app.press("role:button[Run search]")?;
+    app.wait_for(ready)?;
+    app.wait_for_gone(missing, GONE)?;
+    app.press("role:button[Clear search]")?;
+    app.wait_for(missing)?;
+    app.press("id:pane-sidebar >> role:button[Before the trip]")?;
+    app.wait_for_gone(ready, GONE)?;
+    app.wait_for(missing)?;
+    if app.screen().matches(OPTIONS)? || app.shows("Couldn’t load message") {
+        return Err("smart folder attempted to fetch a missing original".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_local_search_explains_which_history_is_missing() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    {
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let who = account(&mut db, "ada@example.org", false);
+        let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+        db.insert_messages(
+            inbox,
+            vec![NewMessage {
+                uid: 1,
+                subject: "Only headers".to_owned(),
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap();
+        db.set_mailbox_has_older(inbox, true).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    app.type_text("label:Search mail", "something absent")
+        .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+    app.wait_for("text:/Folders with older mail still on the server: 1/")
+        .unwrap();
+}
+
+#[test]
+fn smart_folders_explain_missing_history_and_body_text_in_their_own_scope() {
+    use fluxmail_proto::{Search, SearchCriteria, SearchScope};
+
+    let dir = tempdir().unwrap();
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        // Both accounts have the display name Ada. Only one has indexed
+        // the requested text, the other knows it has more history.
+        let first = account(&mut db, "first@example.org", false);
+        let second = account(&mut db, "second@example.org", false);
+        let header = mailbox(&mut db, first, "INBOX", MailboxRole::Inbox);
+        let complete = mailbox(&mut db, second, "INBOX", MailboxRole::Inbox);
+        db.insert_messages(
+            header,
+            vec![NewMessage {
+                uid: 1,
+                subject: "Only a header".to_owned(),
+                ..NewMessage::default()
+            }],
+        )
+        .unwrap();
+        db.set_mailbox_has_older(header, true).unwrap();
+        let inserted = db
+            .insert_messages(complete, vec![message(2, "Orion chart")])
+            .unwrap();
+        db.set_message_text(
+            inserted.added.first().unwrap().id,
+            &fluxmail_engine::MessageText {
+                text: "Body of Orion chart.".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (name, scope) in [
+            ("First charts", SearchScope::Account(first)),
+            ("Second charts", SearchScope::Account(second)),
+            ("Both charts", SearchScope::All),
+        ] {
+            db.insert_saved_search(
+                name,
+                &Search {
+                    scope,
+                    criteria: SearchCriteria {
+                        body: Some("Orion".to_owned()),
+                        ..Default::default()
+                    },
+                    remote: false,
+                    limit: 50,
+                    cursor: None,
+                },
+            )
+            .unwrap();
+        }
+    }
+    let mut app = desktop(dir.path());
+    let first = "id:pane-sidebar >> role:button[First charts]";
+    let second = "id:pane-sidebar >> role:button[Second charts]";
+    let both = "id:pane-sidebar >> role:button[Both charts]";
+    let row = "id:pane-mailbox >> text:Orion chart";
+    app.wait_for(first).unwrap();
+    app.press(first).unwrap();
+    app.wait_for("On this device · first@example.org").unwrap();
+    app.wait_for("No matching messages").unwrap();
+    app.wait_for("text:/Local copies in this scope: 1. Bodies indexed: 0. Originals stored: 0/")
+        .unwrap();
+    app.wait_for("text:/Folders with older mail still on the server: 1/")
+        .unwrap();
+    assert!(!app.screen().matches(row).unwrap());
+    app.press(both).unwrap();
+    app.wait_for("On this device · all accounts").unwrap();
+    app.wait_for(row).unwrap();
+    app.wait_for("id:search-limits >> text:/Message bodies outside the index · 1/")
+        .unwrap();
+    app.wait_for("id:search-limits >> text:/Folders with older mail still on the server: 1/")
+        .unwrap();
+    app.press(second).unwrap();
+    app.wait_for("On this device · second@example.org").unwrap();
+    app.wait_for(row).unwrap();
+    app.wait_for_gone("id:search-limits", GONE).unwrap();
+    app.press(first).unwrap();
+    app.wait_for("On this device · first@example.org").unwrap();
+    app.wait_for_gone(row, GONE).unwrap();
+    app.wait_for("text:/Bodies indexed: 0/").unwrap();
+}
+
+#[path = "labels/organizer.rs"]
+mod organizer;
+
+#[path = "labels/claims.rs"]
+mod claims;
+
+#[path = "labels/replies.rs"]
+mod replies;
+
+#[path = "labels/steps.rs"]
+mod steps;

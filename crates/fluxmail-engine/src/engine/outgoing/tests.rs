@@ -203,7 +203,7 @@ fn start(fixture: &Fixture, smtp: &Smtp, http: Http) -> (Engine, Receiver<Event>
 fn start_with_verifier(
     fixture: &Fixture,
     smtp: &Smtp,
-    http: Http,
+    http: impl UnsubscribeHttp + 'static,
     verified: bool,
 ) -> (Engine, Receiver<Event>) {
     let mut services = fixture.services();
@@ -229,6 +229,14 @@ fn open(fixture: &Fixture, services: Services) -> (Engine, Receiver<Event>) {
         )
     });
     (engine, events)
+}
+
+/// Waits until the worker has seen to what was asked of the outbox before:
+/// it answers a request only after that. A pass over the outbox announces no
+/// `Idle` of its own.
+fn settled(engine: &Engine, account: AccountId) {
+    let nothing = crate::driver::Request::Thread { links: Vec::new() };
+    engine.shared.ask(account, nothing).unwrap();
 }
 
 fn setup() -> (Fixture, AccountId, Smtp) {
@@ -287,6 +295,8 @@ fn draft(account: AccountId) -> Draft {
         compose: ComposeId(42),
         account,
         identity: None,
+        expected_sender: None,
+        expected_mailbox: None,
         to: vec![person(None, "recipient@example.com")],
         cc: Vec::new(),
         bcc: vec![person(None, "blind@example.org")],
@@ -1017,6 +1027,57 @@ fn unsigned_one_click_falls_back_to_list_mailto() {
 }
 
 #[test]
+fn the_address_chosen_in_the_editor_must_still_match_for_every_kind_of_submission() {
+    let (fixture, account, smtp) = setup();
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    let id = identity_of(&engine, "ada@example.com");
+    let mut draft = draft(account);
+    draft.identity = Some(id);
+    draft.expected_sender = Some("ada@example.com".to_owned());
+    engine
+        .execute(Command::UpdateIdentity {
+            id,
+            fields: IdentityFields {
+                name: "Work".to_owned(),
+                address: EmailAddress::parse("work@example.org").unwrap(),
+                reply_to: None,
+                signature: String::new(),
+                signature_html: None,
+                is_default: true,
+                signature_position: fluxmail_proto::SignaturePosition::default(),
+            },
+        })
+        .unwrap();
+
+    for command in [
+        Command::SaveDraft {
+            draft: draft.clone(),
+            replaces: None,
+        },
+        Command::SendMessage {
+            draft: draft.clone(),
+            replaces: None,
+        },
+        Command::SendWithUndo {
+            draft: draft.clone(),
+            replaces: None,
+            seconds: 8,
+        },
+        Command::SendLater {
+            draft,
+            replaces: None,
+            at: fixture.clock.now() + 3600,
+            server_hold: false,
+        },
+    ] {
+        let error = engine.execute(command).unwrap_err();
+        assert!(matches!(error, Error::OutgoingInvalid(_)), "{error}");
+    }
+    assert!(outbox(&engine).is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn removing_default_alias_promotes_account_identity_and_last_one_stays() {
     let (fixture, account, smtp) = setup();
     let (engine, _) = start(&fixture, &smtp, Http::default());
@@ -1366,6 +1427,68 @@ fn jmap_account() -> (Fixture, AccountId) {
     (fixture, account)
 }
 
+#[test]
+fn a_reviewed_mailbox_switch_before_dispatch_refuses_save_send_undo_and_later() {
+    let (fx, account) = jmap_account();
+    let mut storage = fx.storage.clone();
+    let before = storage.account(account).unwrap().unwrap();
+    let mut reviewed = draft(account);
+    reviewed.expected_sender = Some(before.address.to_string());
+    reviewed.expected_mailbox = Some(before.mailbox_fingerprint());
+    let mut target = jmap_settings();
+    if let ServerSettings::Jmap(jmap) = &mut target {
+        jmap.account_id = Some("shared-finance".into());
+    }
+    // The engine already sees the new account details, while the client
+    // still has the old snapshot, including exactly the same From address.
+    storage
+        .set_account_settings(account, &target)
+        .unwrap()
+        .unwrap();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    for command in [
+        Command::SaveDraft {
+            draft: reviewed.clone(),
+            replaces: None,
+        },
+        Command::SendMessage {
+            draft: reviewed.clone(),
+            replaces: None,
+        },
+        Command::SendWithUndo {
+            draft: reviewed.clone(),
+            replaces: None,
+            seconds: 15,
+        },
+        Command::SendLater {
+            draft: reviewed.clone(),
+            replaces: None,
+            at: fx.clock.now() + 90,
+            server_hold: false,
+        },
+    ] {
+        let err = engine.execute(command).unwrap_err();
+        assert!(matches!(err, Error::OutgoingServerChanged), "{err}");
+        assert!(storage.outbox(Some(account)).unwrap().is_empty());
+    }
+    // The same draft is accepted once its actual destination is reviewed.
+    reviewed.expected_mailbox = Some(
+        storage
+            .account(account)
+            .unwrap()
+            .unwrap()
+            .mailbox_fingerprint(),
+    );
+    engine
+        .execute(Command::SendWithUndo {
+            draft: reviewed,
+            replaces: None,
+            seconds: 30,
+        })
+        .unwrap();
+    assert_eq!(storage.outbox(Some(account)).unwrap().len(), 1);
+}
+
 /// One round of the outbox against the scripted store.
 fn drain_jmap(fixture: &Fixture, account: AccountId, script: &Script) {
     let mut services = fixture.services();
@@ -1426,7 +1549,9 @@ fn a_store_that_limits_the_rate_gets_the_message_again_once_the_wait_is_over() {
                 assert!(told, "{kind:?} {retry_after:?}");
                 assert_eq!(failure.kind, FailureKind::RateLimited);
             }
-            state @ OutboxState::Working => panic!("unexpected state: {state:?}"),
+            state @ (OutboxState::Working | OutboxState::Returned) => {
+                panic!("unexpected state: {state:?}")
+            }
         }
 
         fixture.clock.set(now + waits - 1);

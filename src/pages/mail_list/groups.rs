@@ -56,7 +56,7 @@ pub(super) struct Place {
     pub(super) layout: InboxLayout,
     pub(super) compact: bool,
     /// Whether older mail is being fetched from the server.
-    pub(super) fetching: Signal<bool>,
+    pub(super) fetching: Memo<Option<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

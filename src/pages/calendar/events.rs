@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 use super::{
     Planner,
     drags::Hold,
-    editor::Scope,
+    editor::{Scope, reuse},
     layout::Bar,
     model::{self, Entry},
     moves,
@@ -59,7 +59,16 @@ fn spoken(planner: Planner, entry: &Entry) -> String {
             .calendar(event.calendar)
             .map(|calendar| calendar.name),
     );
-    if stand(planner, event) != Stand::Going {
+    if let Some(reply) = planner.pending_reply(event) {
+        if event.recurring {
+            parts.push(nsh_core::t!(if reply.reply.recurrence_id.is_some() {
+                "calendar.reply.one"
+            } else {
+                "calendar.reply.series"
+            }));
+        }
+        parts.push(crate::pages::reply_status(&reply));
+    } else if stand(planner, event) != Stand::Going {
         parts.extend(
             planner
                 .answer(event)
@@ -148,6 +157,13 @@ pub(super) fn with_menu(
         }))
 }
 
+fn reuse_item(planner: Planner, event: &Rc<CalendarOccurrence>) -> nsh_base::MenuItemElement {
+    let event = Rc::clone(event);
+    ui::menu_item(Some(Icon::Copy), tr("calendar.reuse.action"), move || {
+        reuse::open(planner, &event);
+    })
+}
+
 /// The menu of an event of the person's own.
 fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
     let deletes = |key: &'static str, glyph: Option<Icon>, scope: Scope| {
@@ -157,6 +173,8 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
         })
     };
     let edited = Rc::clone(event);
+    let linked = Rc::clone(event);
+    let (calendar, id) = (event.calendar, event.event);
     let items = view()
         .child(ui::menu_item(
             Some(Icon::Pencil),
@@ -166,6 +184,27 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
                 planner.open(Rc::clone(&edited));
             },
         ))
+        .child(reuse_item(planner, event))
+        .child(super::team::menu_item(planner, event))
+        .child(super::team::invite_item(planner, event))
+        .child(super::team::share_item(planner, event))
+        .child(event.message.map(|message| {
+            ui::menu_item(Some(Icon::MailOpen), tr("calendar.open_mail"), move || {
+                moves::open_mail(planner, message, &linked)
+            })
+        }))
+        .child(super::followup::item(planner, event))
+        .child(super::files::can_save().then(|| {
+            ui::menu_item(
+                Some(Icon::Download),
+                tr(if event.recurring {
+                    "calendar.file.series"
+                } else {
+                    "calendar.file.event"
+                }),
+                move || super::files::export(planner.store, calendar, Some(id)),
+            )
+        }))
         .child(ui::menu_separator());
     if event.recurring {
         items
@@ -184,37 +223,66 @@ fn own_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
 /// the person is asked for one, and deleting it.
 fn mail_items(planner: Planner, event: &Rc<CalendarOccurrence>) -> View {
     let store = planner.store;
+    let current = planner.calendar_guard(event.calendar);
     let deleted = Rc::clone(event);
     let delete = ui::danger_menu_item(Some(Icon::Trash), tr("calendar.delete"), move || {
-        moves::discard(planner, Rc::clone(&deleted));
+        if current() {
+            moves::discard(planner, Rc::clone(&deleted));
+        }
     });
     let Some(message) = event.message else {
-        return view().child(delete);
+        return view()
+            .child(reuse_item(planner, event))
+            .child(super::team::menu_item(planner, event))
+            .child(super::team::share_item(planner, event))
+            .child(ui::menu_separator())
+            .child(delete);
     };
     let opened = Rc::clone(event);
-    let items = view().child(ui::menu_item(
-        Some(Icon::MailOpen),
-        tr("calendar.open_mail"),
-        move || moves::open_mail(planner, message, &opened),
-    ));
+    let items = view()
+        .child(ui::menu_item(
+            Some(Icon::MailOpen),
+            tr("calendar.open_mail"),
+            move || {
+                if current() {
+                    moves::open_mail(planner, message, &opened);
+                }
+            },
+        ))
+        .child(super::followup::item(planner, event))
+        .child(reuse_item(planner, event))
+        .child(super::team::menu_item(planner, event))
+        .child(super::team::share_item(planner, event));
     let Some(given) = planner.answer(event) else {
         return items.child(ui::menu_separator()).child(delete);
     };
+    let pending = {
+        let event = Rc::clone(event);
+        computed(move || planner.pending_reply(&event))
+    };
+    let offered = Rc::clone(event);
     items
         .child(ui::menu_separator())
         .children(moves::ANSWERS.into_iter().map(move |(response, key)| {
-            let chosen = given == response.into();
-            ui::check_menu_item(
-                tr(key),
-                move || chosen,
-                move || {
-                    if !chosen {
-                        store.run_operation(async move {
-                            moves::answer(store, message, response).await;
-                        });
-                    }
-                },
-            )
+            let chosen = move || {
+                pending.with(|queued| {
+                    queued.as_ref().map_or(given == response.into(), |item| {
+                        item.reply.response == response
+                    })
+                })
+            };
+            let offered = Rc::clone(&offered);
+            ui::check_menu_item(tr(key), chosen, move || {
+                if current() && !untracked(chosen) {
+                    let occurrence = Rc::clone(&offered);
+                    store.run_operation(async move {
+                        moves::answer(planner, occurrence, response, current).await;
+                    });
+                }
+            })
+            .disabled(move || {
+                pending.with(|queued| queued.as_ref().is_some_and(|item| !item.can_replace()))
+            })
         }))
         .child(ui::menu_separator())
         .child(delete)

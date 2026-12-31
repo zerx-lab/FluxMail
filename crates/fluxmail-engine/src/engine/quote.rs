@@ -7,13 +7,14 @@
 //! sent.
 
 use fluxmail_proto::{
-    Attachment, AttachmentContent, Correspondent, Draft, Identity, MessageSummary, NewAttachment,
-    QuoteKind, QuoteRequest,
+    Attachment, AttachmentContent, Correspondent, Draft, Identity, MailboxRole, MessageSummary,
+    NewAttachment, QuoteKind, QuoteRequest, QuotedBody,
 };
 
 use super::Engine;
 use super::outgoing::{
-    addressed_identity, choose_identity, configured, html_signature, text_signature,
+    addressed_identity, choose_identity, configured, ensure_identity, html_signature,
+    text_signature,
 };
 use crate::compose::quote::{self, Original};
 use crate::compose::same_address;
@@ -21,12 +22,22 @@ use crate::sanitize::{self, Remote};
 use crate::{Error, parse};
 
 impl Engine {
-    /// A draft that answers or forwards the message as `request` asks.
-    pub(super) fn quoted_draft(&self, request: &QuoteRequest) -> Result<Draft, Error> {
+    /// A draft that answers or forwards the message as `request` asks, and
+    /// its quote without the signature when it holds one.
+    pub(super) fn quoted_draft(
+        &self,
+        request: &QuoteRequest,
+    ) -> Result<(Draft, Option<QuotedBody>), Error> {
         let message = request.message;
         let body = self.message_body(message)?;
-        let replies = matches!(request.kind, QuoteKind::Reply | QuoteKind::ReplyAll);
-        let (summary, account, identity, own, (text_signature, html_signature, position)) = {
+        let (
+            summary,
+            account,
+            identity,
+            own,
+            ambiguous,
+            (text_signature, html_signature, position),
+        ) = {
             let mut storage = self.shared.lock()?;
             let summary = storage
                 .summaries(&[message])?
@@ -34,43 +45,54 @@ impl Engine {
                 .next()
                 .ok_or(Error::MessageNotFound(message))?;
             let account = configured(&*storage, summary.account)?;
+            ensure_identity(&mut storage, &account)?;
             let identities = storage.identities(Some(account.id))?;
             let mut own: Vec<String> = identities
                 .iter()
                 .map(|identity| identity.address.as_str().to_lowercase())
                 .collect();
             own.push(account.address.as_str().to_lowercase());
-            let identity = if request.identity.is_some() {
-                choose_identity(&mut storage, &account, request.identity)?
+            // A message in Sent with an unknown author could be a copy
+            // from a retired alias or someone else's mail moved there.
+            // Neither its From nor its recipients are safe reply targets.
+            let author = writer(identities, summary.from.as_ref());
+            let ambiguous = author.is_none()
+                && summary.from.is_some()
+                && storage
+                    .mailbox(summary.mailbox)?
+                    .is_some_and(|folder| folder.mailbox.role == MailboxRole::Sent);
+            let identity = if ambiguous && request.identity.is_none() {
+                None
+            } else if request.identity.is_some() {
+                Some(choose_identity(&mut storage, &account, request.identity)?)
             } else {
-                // A follow-up to the account's own message goes out as the
-                // address that sent it.
-                let sent_as = if replies && answers_recipients(&summary, &body.reply_to, &own) {
-                    writer(identities, summary.from.as_ref())
-                } else {
-                    None
-                };
+                // Keep the writer's address on forwards as well as replies.
+                let sent_as = author.filter(|_| answers_recipients(&summary, &body.reply_to, &own));
                 let known = match sent_as {
                     Some(identity) => Some(identity),
                     None => addressed_identity(&storage, account.id, &summary)?,
                 };
-                match known {
+                Some(match known {
                     Some(identity) => identity,
                     None => choose_identity(&mut storage, &account, None)?,
-                }
+                })
             };
             let override_identity = request
                 .signature_identity
-                .filter(|id| *id != identity.id)
+                .filter(|id| identity.as_ref().is_none_or(|chosen| *id != chosen.id))
                 .map(|id| storage.identity(id)?.ok_or(Error::IdentityNotFound(id)))
                 .transpose()?;
-            let signer = override_identity.as_ref().unwrap_or(&identity);
-            let signature = (
-                text_signature(&signer.signature),
-                html_signature(&signer.signature, signer.signature_html.as_deref()),
-                signer.signature_position,
-            );
-            (summary, account, identity, own, signature)
+            let signer = override_identity.as_ref().or(identity.as_ref());
+            let signature = signer
+                .map(|signer| {
+                    (
+                        text_signature(&signer.signature),
+                        html_signature(&signer.signature, signer.signature_html.as_deref()),
+                        signer.signature_position,
+                    )
+                })
+                .unwrap_or_default();
+            (summary, account, identity, own, ambiguous, signature)
         };
 
         let style = &request.style;
@@ -93,22 +115,22 @@ impl Engine {
             )
         };
 
-        let (to, cc, subject, text, html, attachments, reply_of, forward_of) = match request.kind {
+        let (to, cc, subject, quoted, attachments, reply_of, forward_of) = match request.kind {
             QuoteKind::Reply | QuoteKind::ReplyAll => {
-                let (to, cc) = recipients(
-                    request.kind == QuoteKind::ReplyAll,
-                    &summary,
-                    &body.reply_to,
-                    &own,
-                );
+                let (to, cc) = if ambiguous {
+                    (Vec::new(), Vec::new())
+                } else {
+                    recipients(
+                        request.kind == QuoteKind::ReplyAll,
+                        &summary,
+                        &body.reply_to,
+                        &own,
+                    )
+                };
                 let attribution =
                     quote::expand(&style.attribution, &original, style.utc_offset_minutes);
                 let quoted = format!("{attribution}\n{}", quote::quote_text(text));
-                let html = quote::arrange_html(
-                    &quote::quote_html(&attribution, &html_source()),
-                    html_signature.as_deref(),
-                    position,
-                );
+                let html = quote::quote_html(&attribution, &html_source());
                 // The images the quote shows are the answer's too. One that
                 // is only marked inline is not: nothing in the answer names
                 // it, so it would go out as an attached file.
@@ -128,43 +150,28 @@ impl Engine {
                     to,
                     cc,
                     quote::reply_subject(&summary.subject),
-                    Some(quote::arrange_text(
-                        &quoted,
-                        text_signature.as_deref(),
-                        position,
-                    )),
-                    Some(html),
+                    Some((quoted, html)),
                     attachments,
                     Some(message),
                     None,
                 )
             }
-            QuoteKind::ForwardInline => {
-                let html = quote::arrange_html(
-                    &quote::forward_html(style, &original, &html_source()),
-                    html_signature.as_deref(),
-                    position,
-                );
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    quote::forward_subject(&summary.subject),
-                    Some(quote::arrange_text(
-                        &quote::forward_text(style, &original, text),
-                        text_signature.as_deref(),
-                        position,
-                    )),
-                    Some(html),
-                    carried(message, body.attachments.iter().chain(&body.calendars)),
-                    None,
-                    Some(message),
-                )
-            }
+            QuoteKind::ForwardInline => (
+                Vec::new(),
+                Vec::new(),
+                quote::forward_subject(&summary.subject),
+                Some((
+                    quote::forward_text(style, &original, text),
+                    quote::forward_html(style, &original, &html_source()),
+                )),
+                carried(message, body.attachments.iter().chain(&body.calendars)),
+                None,
+                Some(message),
+            ),
             QuoteKind::ForwardAttachment => (
                 Vec::new(),
                 Vec::new(),
                 quote::forward_subject(&summary.subject),
-                text_signature.map(|signature| format!("\n\n{signature}")),
                 None,
                 vec![NewAttachment {
                     name: quote::attachment_name(&summary.subject),
@@ -176,10 +183,41 @@ impl Engine {
                 Some(message),
             ),
         };
-        Ok(Draft {
+        // For a client that changes the sender once the original is gone.
+        let unsigned = quoted
+            .as_ref()
+            .filter(|_| text_signature.is_some() || html_signature.is_some())
+            .map(|(text, html)| QuotedBody {
+                text: quote::arrange_text(text, None, position),
+                html: quote::arrange_html(html, None, position),
+            });
+        let (text, html) = match quoted {
+            Some((text, html)) => (
+                Some(quote::arrange_text(
+                    &text,
+                    text_signature.as_deref(),
+                    position,
+                )),
+                Some(quote::arrange_html(
+                    &html,
+                    html_signature.as_deref(),
+                    position,
+                )),
+            ),
+            None => (
+                text_signature.map(|signature| format!("\n\n{signature}")),
+                None,
+            ),
+        };
+        let draft = Draft {
             compose: request.compose,
             account: account.id,
-            identity: Some(identity.id),
+            expected_mailbox: Some(account.mailbox_fingerprint()),
+            identity: identity.as_ref().map(|writer| writer.id),
+            // An unresolved author must not silently become the default.
+            expected_sender: identity
+                .map(|writer| writer.address.to_string())
+                .or_else(|| summary.from.as_ref().map(|from| from.address.clone())),
             to,
             cc,
             bcc: Vec::new(),
@@ -199,7 +237,8 @@ impl Engine {
             headers: Vec::new(),
             invitation: None,
             deliver_by: None,
-        })
+        };
+        Ok((draft, unsigned))
     }
 }
 

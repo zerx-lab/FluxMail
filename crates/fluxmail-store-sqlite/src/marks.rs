@@ -31,6 +31,12 @@ pub(crate) fn key_sql(text: &str) -> String {
 /// The condition of the index `messages_withheld`, for queries it answers.
 const WITHHELD: &str = "(set_aside = 1 OR screening <> 0)";
 
+// Delegated mailboxes can receive the same mailing under one account.
+// A mark can be claimed or cleared only in the mailbox that lost the copy.
+// IS also matches NULL for accounts that never open a delegated mailbox.
+const CURRENT: &str =
+    "opened IS (SELECT opened_mailbox FROM accounts WHERE id = kept_marks.account_id)";
+
 fn ids_of(rows: &[sea_orm::QueryResult]) -> Result<Vec<i64>, StorageError> {
     rows.iter().map(|row| column(row, "id")).collect()
 }
@@ -64,7 +70,7 @@ fn set_mark(
                 exec(
                     txn,
                     &format!(
-                        "UPDATE kept_marks SET {name} = 0 WHERE {name} <> 0 AND id IN (
+                        "UPDATE kept_marks SET {name} = 0 WHERE {name} <> 0 AND {CURRENT} AND id IN (
                              SELECT k.id FROM messages AS m
                              JOIN message_links AS l ON l.message_id = m.id AND l.kind = {}
                              JOIN kept_marks AS k ON k.account_id = l.account_id
@@ -146,12 +152,13 @@ fn unmute_kept(db: &impl ConnectionTrait, threads: &[i64]) -> Result<(), Storage
         db,
         &format!(
             "UPDATE kept_marks SET muted = 0
-             WHERE muted = 1 AND thread IN (
+             WHERE muted = 1 AND {CURRENT} AND thread IN (
                  SELECT value FROM json_each(?)
                  UNION
                  SELECT k.thread FROM messages AS m
                  JOIN message_links AS l ON l.message_id = m.id AND l.kind IN ({}, {})
                  JOIN kept_marks AS k ON k.account_id = l.account_id AND k.link = l.link
+                 JOIN accounts AS a ON a.id = k.account_id AND a.opened_mailbox IS k.opened
                  WHERE m.thread IN (SELECT value FROM json_each(?))
              )",
             message_link::OWN,
@@ -252,7 +259,7 @@ pub(crate) fn reclaim(
             let id: i64 = column(row, "id")?;
             let kept = query(
                 txn,
-                &format!("DELETE FROM kept_marks WHERE {KEPT} RETURNING {MARKS}"),
+                &format!("DELETE FROM kept_marks WHERE {KEPT} AND {CURRENT} RETURNING {MARKS}"),
                 vec![
                     column::<i64>(row, "account")?.into(),
                     column::<String>(row, "link")?.into(),
@@ -328,9 +335,9 @@ pub(crate) fn inherit(
         )?;
         let copy = copied.contains(&new.uid);
         let kept = if copy {
-            format!("SELECT {MARKS} FROM kept_marks WHERE {KEPT}")
+            format!("SELECT {MARKS} FROM kept_marks WHERE {KEPT} AND {CURRENT}")
         } else {
-            format!("DELETE FROM kept_marks WHERE {KEPT} RETURNING {MARKS}, thread")
+            format!("DELETE FROM kept_marks WHERE {KEPT} AND {CURRENT} RETURNING {MARKS}, thread")
         };
         let kept = query(db, &kept, name())?;
         if !copy {
@@ -359,8 +366,10 @@ pub(crate) fn rename_kept(
     for (&thread, &id) in back {
         exec(
             db,
-            "UPDATE kept_marks SET thread = (SELECT thread FROM messages WHERE id = ?)
-             WHERE thread = ? AND NOT EXISTS (SELECT 1 FROM messages WHERE thread = ?)",
+            &format!(
+                "UPDATE kept_marks SET thread = (SELECT thread FROM messages WHERE id = ?)
+                 WHERE thread = ? AND {CURRENT} AND NOT EXISTS (SELECT 1 FROM messages WHERE thread = ?)"
+            ),
             vec![id.into(), thread.into(), thread.into()],
         )?;
     }
@@ -412,6 +421,13 @@ pub(crate) fn rescreen(
         exec(
             txn,
             &format!("UPDATE kept_marks SET screening = ? WHERE screening = ?{of_kept}"),
+            values.clone(),
+        )?;
+        // Unlike a single-message edit, a sender decision applies on
+        // this entire device, including the mailboxes currently closed.
+        exec(
+            txn,
+            &format!("UPDATE parked_messages SET screening = ? WHERE screening = ?{of_kept}"),
             values.clone(),
         )?;
         let rows = query(

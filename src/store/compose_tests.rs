@@ -12,7 +12,7 @@ use std::{
 };
 
 use fluxmail_proto::{
-    CryptoScheme, DiscoveredCertificate, Draft, EditableDraft, EncryptionRecommendation,
+    ComposeId, CryptoScheme, DiscoveredCertificate, Draft, EditableDraft, EncryptionRecommendation,
     GmailSettings, KeyId, KeyInfo, KeyOrigin, MessageSecurity, OutboxKind, Protection,
     ScheduledSend, SendUndo, ServerSettings,
 };
@@ -133,11 +133,14 @@ struct Scripted {
     outbox: RefCell<Vec<OutboxItem>>,
     /// The drafts in the mailbox.
     drafts: RefCell<BTreeSet<i64>>,
+    fail_next_draft_lookup: Cell<bool>,
     next_draft: Cell<i64>,
     /// What the save on its way is to replace.
     replaces: Cell<Option<MessageId>>,
     /// The next message to send is not taken.
     refuses: Cell<bool>,
+    /// Subsequent reads fail while the server considers a return request.
+    returning: Cell<bool>,
     sender: Sender<Event>,
     events: Receiver<Event>,
 }
@@ -150,9 +153,11 @@ impl Scripted {
             told,
             outbox: RefCell::default(),
             drafts: RefCell::default(),
+            fail_next_draft_lookup: Cell::new(false),
             next_draft: Cell::new(7),
             replaces: Cell::new(None),
             refuses: Cell::new(case.refuses_first),
+            returning: Cell::new(false),
             sender,
             events,
         })
@@ -205,6 +210,7 @@ impl Scripted {
             scheduled: None,
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         });
         self.outbox_changed();
@@ -299,6 +305,11 @@ impl Backend for Scripted {
                 Response::MessageBody(body)
             }
             Query::MessageSummary { id }
+                if id != ORIGINAL && self.fail_next_draft_lookup.take() =>
+            {
+                return Box::pin(ready(unavailable()));
+            }
+            Query::MessageSummary { id }
                 if id == ORIGINAL || self.drafts.borrow().contains(&id.get()) =>
             {
                 let mut summary = security_tests::setup_message();
@@ -349,8 +360,8 @@ impl Backend for Scripted {
                 }])
             }
             Query::QuotedDraft { request } if self.case.forwards.is_some() => {
-                Response::QuotedDraft(
-                    serde_json::from_value(serde_json::json!({
+                Response::QuotedDraft {
+                    draft: serde_json::from_value(serde_json::json!({
                         "compose": request.compose, "account": ACCOUNT, "identity": 1,
                         "to": [{"name": null, "address": GRACE}], "cc": [], "bcc": [],
                         "subject": "Fwd: Orbit", "text": "The orbit.", "html": null,
@@ -366,12 +377,13 @@ impl Backend for Scripted {
                         "request_receipt": false, "protection": null
                     }))
                     .unwrap(),
-                )
+                    unsigned: None,
+                }
             }
             Query::Attachment { .. } => Response::Attachment(fluxmail_proto::Bytes(FILE.to_vec())),
             Query::StageAttachment { .. } => Response::StageAttachment("staged".to_owned()),
-            Query::QuotedDraft { request } => Response::QuotedDraft(
-                serde_json::from_value(serde_json::json!({
+            Query::QuotedDraft { request } => Response::QuotedDraft {
+                draft: serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
                     "to": [{"name": null, "address": GRACE}], "cc": [], "bcc": [],
                     "subject": "Re: Orbit", "text": "The secret orbit.", "html": null,
@@ -379,7 +391,8 @@ impl Backend for Scripted {
                     "request_receipt": false, "protection": null
                 }))
                 .unwrap(),
-            ),
+                unsigned: None,
+            },
             Query::Accounts => Response::Accounts(vec![Account {
                 id: ACCOUNT,
                 display_name: "Ada".to_owned(),
@@ -394,6 +407,7 @@ impl Backend for Scripted {
                 }]))
                 .unwrap(),
             ),
+            Query::Outbox if self.returning.get() => return Box::pin(ready(unavailable())),
             Query::Outbox => Response::Outbox(self.outbox.borrow().clone()),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
             Query::SyncStates => Response::SyncStates(Vec::new()),
@@ -442,13 +456,47 @@ impl Backend for Scripted {
                 });
                 Ok(())
             }
-            Command::TakeBackOutgoing { .. } => {
+            Command::TakeBackOutgoing { .. } if self.case.edits.is_some() => {
                 self.tell("take back".to_owned());
                 Ok(())
             }
             Command::EndUndoWindows => {
                 self.tell("end undo".to_owned());
                 Ok(())
+            }
+            Command::ReturnHeldOutgoing {
+                id,
+                account,
+                compose,
+            } => {
+                {
+                    let mut items = self.outbox.borrow_mut();
+                    let item = items.first_mut().unwrap();
+                    assert_eq!(
+                        (id, account, compose),
+                        (item.id, item.account, item.compose)
+                    );
+                    item.undo.as_mut().unwrap().cancellation_requested = true;
+                }
+                self.returning.set(true);
+                self.tell("requested".to_owned());
+                self.outbox_changed();
+                Ok(())
+            }
+            Command::TakeBackOutgoing { id } => {
+                if self
+                    .outbox
+                    .borrow()
+                    .iter()
+                    .any(|item| item.id == id && item.state == OutboxState::Returned)
+                {
+                    self.tell("claimed".to_owned());
+                    self.outbox.borrow_mut().clear();
+                    self.outbox_changed();
+                    Ok(())
+                } else {
+                    Err(Failure::new(FailureKind::NotFound, "claimed elsewhere"))
+                }
             }
             Command::CancelOutgoing { .. } if self.case.saving == Saving::Queued => {
                 self.tell("take back".to_owned());
@@ -548,6 +596,10 @@ fn composer(case: Case) -> impl IntoElement {
     }
     ui::appearance::apply(prefs);
 
+    let lookup = Rc::clone(&engine);
+    on_host_event("draft-unavailable", move |_| {
+        lookup.fail_next_draft_lookup.set(true)
+    });
     let landing = Rc::clone(&engine);
     on_host_event("draft-lands", move |_| {
         let saved = landing.land();
@@ -662,6 +714,164 @@ fn host_event(app: &mut Headless, name: &str) {
 }
 
 #[component]
+fn HeldReturn() -> impl IntoElement {
+    let content = composer(CASE);
+    let store = use_context::<Store>().unwrap();
+    let engine = ENGINE.with_borrow(Clone::clone).unwrap();
+    let id = OutboxId::new(11);
+    let compose = ComposeId(111);
+    let request = Rc::clone(&engine);
+    on_host_event("undo-held", move |_| {
+        request.outbox.borrow_mut().push(OutboxItem {
+            id,
+            account: ACCOUNT,
+            compose,
+            kind: OutboxKind::Send,
+            subject: "Orbit".to_owned(),
+            to: Vec::new(),
+            queued_at: 0,
+            state: OutboxState::Queued,
+            undo: Some(SendUndo {
+                until: i64::MAX,
+                on_server: true,
+                cancellation_requested: false,
+            }),
+            scheduled: None,
+            accepted: false,
+            partial: false,
+            invitation_reply: None,
+            undelivered: Vec::new(),
+        });
+        request.outbox_changed();
+        let request = Rc::clone(&request);
+        store.run_operation(async move {
+            let text = match store.undo_send(ACCOUNT, compose).await {
+                Ok(UndoSend::TakenBack) => "restore",
+                Ok(UndoSend::InOutbox) => "check outbox",
+                Err(Message::Label("compose.undo.delivered")) => "sent",
+                Err(Message::Label("compose.outbox.gone")) => "gone",
+                Err(_) => "unexpected error",
+            };
+            request.tell(text.to_owned());
+        });
+    });
+    on_host_event("return-status", move |value| {
+        let mut item = engine.outbox.borrow().first().unwrap().clone();
+        match value.as_str().unwrap() {
+            "other" => {
+                item.state = OutboxState::Returned;
+                item.undo = None;
+                engine.emit(Event::OutboxChanged(vec![
+                    OutboxItem {
+                        compose: ComposeId(222),
+                        ..item.clone()
+                    },
+                    OutboxItem {
+                        account: AccountId::new(2),
+                        ..item.clone()
+                    },
+                    OutboxItem {
+                        id: OutboxId::new(12),
+                        ..item
+                    },
+                ]));
+            }
+            "empty" => engine.emit(Event::OutboxChanged(Vec::new())),
+            "sent" => engine.emit(Event::MessageSent {
+                id,
+                account: ACCOUNT,
+            }),
+            "refused" => {
+                item.undo.as_mut().unwrap().cancellation_requested = false;
+                item.state =
+                    OutboxState::Failed(Failure::new(FailureKind::Conflict, "cannot cancel"));
+                engine.emit(Event::OutboxChanged(vec![item]));
+            }
+            "uncertain" => {
+                item.undo = None;
+                item.state =
+                    OutboxState::Failed(Failure::new(FailureKind::Unconfirmed, "not confirmed"));
+                engine.emit(Event::OutboxChanged(vec![item]));
+            }
+            status @ ("returned" | "claimed") => {
+                item.state = OutboxState::Returned;
+                item.undo = None;
+                if status == "returned" {
+                    engine.outbox.replace(vec![item.clone()]);
+                } else {
+                    engine.outbox.borrow_mut().clear();
+                }
+                engine.emit(Event::OutboxChanged(vec![item]));
+            }
+            _ => panic!("unexpected status"),
+        }
+    });
+    content
+}
+
+fn ask_for_held_send() -> Headless {
+    let mut app = start(Root::of::<HeldReturn>());
+    host_event(&mut app, "undo-held");
+    app.wait_for("Told: requested").unwrap();
+    app
+}
+
+fn return_status(app: &mut Headless, status: &str) {
+    app.send_host_event("return-status", status.into()).unwrap();
+}
+
+#[test]
+fn a_server_return_needs_the_same_message_and_an_exclusive_local_claim() {
+    let mut app = ask_for_held_send();
+    return_status(&mut app, "other");
+    app.run_for(LONG).unwrap();
+    assert!(app.shows("Told: requested"));
+    return_status(&mut app, "returned");
+    app.wait_for("Told: requested, claimed, restore").unwrap();
+    drop(app);
+
+    let mut app = ask_for_held_send();
+    return_status(&mut app, "claimed");
+    app.wait_for("Told: requested, gone").unwrap();
+}
+
+#[test]
+fn a_missing_entry_or_failed_read_does_not_undo_a_held_send() {
+    let mut app = ask_for_held_send();
+    return_status(&mut app, "empty");
+    app.run_for(LONG).unwrap();
+    assert!(app.shows("Told: requested"));
+    return_status(&mut app, "sent");
+    app.wait_for("Told: requested, sent").unwrap();
+}
+
+#[test]
+fn a_refused_or_uncertain_return_keeps_the_only_copy_in_the_outbox() {
+    for (state, title) in [
+        ("refused", "The server still holds this message"),
+        ("uncertain", "Sending not confirmed"),
+    ] {
+        let mut app = ask_for_held_send();
+        return_status(&mut app, state);
+        app.wait_for("Told: requested, check outbox").unwrap();
+        app.wait_for(title).unwrap();
+        assert!(!app.shows("Send failed"));
+    }
+}
+
+#[test]
+fn a_late_server_return_stays_in_the_outbox_and_clears_the_timeout_warning() {
+    let mut app = ask_for_held_send();
+    app.run_for(Duration::from_secs(31)).unwrap();
+    app.wait_for("Told: requested, check outbox").unwrap();
+    let pending = "Cancellation not confirmed";
+    app.wait_for(pending).unwrap();
+    return_status(&mut app, "returned");
+    app.wait_for_gone(pending, LONG).unwrap();
+    assert!(app.shows("Told: requested, check outbox"));
+}
+
+#[component]
 fn SmimeReply() -> impl IntoElement {
     composer(Case {
         scheme: CryptoScheme::Smime,
@@ -707,6 +917,7 @@ fn HeldSends() -> impl IntoElement {
             scheduled: None,
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         });
         engine.outbox_changed();
@@ -868,6 +1079,25 @@ fn DraftLands() -> impl IntoElement {
         encrypted: false,
         ..CASE
     })
+}
+
+#[test]
+fn a_failed_lookup_does_not_send_without_the_original_draft_id() {
+    let mut app = start(Root::of::<DraftLands>());
+    app.press(SAVE).unwrap();
+    app.wait_for("Told: save plain").unwrap();
+    app.wait_until("save accepted", LONG, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    host_event(&mut app, "draft-unavailable");
+    app.press(SEND).unwrap();
+    app.wait_for("Couldn’t queue the message for sending")
+        .unwrap();
+    assert!(app.shows("Told: save plain"));
+    app.press(SEND).unwrap();
+    app.wait_for("Told: save plain, send plain replacing 7")
+        .unwrap();
 }
 
 #[test]
@@ -1471,6 +1701,7 @@ fn compose_ids_keep_clear_of_those_the_outbox_holds() {
         scheduled: None,
         accepted: false,
         partial: false,
+        invitation_reply: None,
         undelivered: Vec::new(),
     };
     compose::pass_compose_ids(&[item]);

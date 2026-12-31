@@ -226,6 +226,23 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    /// A lookup list for retrying a save. The current search supplies the
+    /// file metadata. These temporary entries are never used for display.
+    pub(super) fn for_retry(files: Vec<AttachmentRef>) -> Self {
+        let mut wanted = Self::default();
+        for file in files {
+            wanted.insert(file.message, file.generation, file.part, 0, false);
+        }
+        wanted
+    }
+
+    pub(super) fn one_message(&self) -> Option<MessageId> {
+        if self.parts.len() != 1 {
+            return None;
+        }
+        self.parts.keys().next().copied()
+    }
+
     pub fn parts(&self, id: MessageId, generation: u64) -> Option<&Parts> {
         let (selected, parts) = self.parts.get(&id)?;
         (*selected == generation).then_some(parts)
@@ -383,8 +400,16 @@ impl Choices {
     }
 }
 
-/// What a result list answers: the accounts there are, and the search.
-pub(super) type Question = (Vec<AccountId>, AttachmentFilter);
+/// A delegation can change twice while a picker remains open, leaving the
+/// same account id and address but invalidating the original selection.
+pub(super) type Mailboxes = HashMap<AccountId, u64>;
+pub(super) type Question = (Mailboxes, AttachmentFilter);
+
+pub(super) fn replaced(previous: &Mailboxes, current: &Mailboxes) -> bool {
+    previous
+        .iter()
+        .any(|(id, epoch)| current.get(id) != Some(epoch))
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Display {
@@ -528,14 +553,14 @@ impl Display {
         if self.question.as_ref() == Some(&question) {
             return false;
         }
-        let reordered = self.question.as_ref().is_some_and(|(accounts, filter)| {
-            *accounts == question.0
+        let retain = self.question.as_ref().is_some_and(|(accounts, filter)| {
+            !replaced(accounts, &question.0)
                 && AttachmentFilter {
                     sort: question.1.sort,
                     ..filter.clone()
                 } == question.1
         });
-        if !reordered {
+        if !retain {
             self.choices = Choices::default();
         }
         self.question = Some(question);

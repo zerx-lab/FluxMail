@@ -744,19 +744,95 @@ fn is_calendar_part(mime_type: &str) -> bool {
     mime_type == "text/calendar" || mime_type == "application/ics"
 }
 
-/// Whether the message offers a calendar as another form of its text (iMIP,
-/// RFC 6047), and not only as a file.
-pub(crate) fn offers_calendar(raw: &[u8]) -> bool {
-    fn within(part: MessagePart<'_>) -> bool {
-        let alternatives = mime_type(&part) == "multipart/alternative";
-        part.is_multipart()
-            && part.children().any(|child| {
-                (alternatives && is_calendar_part(&mime_type(&child))) || within(child)
-            })
+/// The exact iMIP alternative of a draft. An ordinary calendar attachment
+/// (including a forwarded message's own invitation) remains a file. Never
+/// silently drop a damaged, ambiguous or unfamiliar scheduling part.
+pub(crate) fn calendar_alternative(raw: &[u8]) -> Result<Option<String>, &'static str> {
+    const INVALID: &str = "the invitation is not a single calendar request";
+    fn within(
+        part: MessagePart<'_>,
+        alternative: bool,
+        found: &mut Option<String>,
+    ) -> Result<(), &'static str> {
+        let kind = mime_type(&part);
+        if part.is_multipart() {
+            for child in part.children() {
+                within(child, kind == "multipart/alternative", found)?;
+            }
+        } else if is_calendar_part(&kind) {
+            let file = part.attachment_name().is_some()
+                || part
+                    .content_disposition()
+                    .is_some_and(|v| v.is_attachment());
+            if !alternative && file {
+                return Ok(());
+            }
+            let content_type = part.content_type().ok_or(INVALID)?;
+            if found.is_some()
+                || !alternative
+                || file
+                || kind != "text/calendar"
+                || content_type.attributes().len() != 2
+                || !content_type
+                    .attribute("method")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("REQUEST"))
+                || !content_type
+                    .attribute("charset")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("utf-8"))
+            {
+                return Err(INVALID);
+            }
+            *found = Some(String::from_utf8(part.decoded().into_owned()).map_err(|_| INVALID)?);
+        }
+        Ok(())
     }
-    PARSER
-        .parse(raw)
-        .is_some_and(|message| within(message.root().root_part()))
+    let mut found = None;
+    if let Some(message) = PARSER.parse(raw) {
+        within(message.root().root_part(), false, &mut found)?;
+    }
+    Ok(found)
+}
+
+/// Only the unambiguous envelope that our new-meeting editor writes can
+/// be reconstructed. Check the outer headers even for a protected entity.
+pub(crate) fn meeting_headers(raw: &[u8]) -> bool {
+    let Some(message) = PARSER.parse_headers(raw) else {
+        return false;
+    };
+    if message.all_from().flat_map(correspondents).count() != 1 {
+        return false;
+    }
+    let mut id = false;
+    let mut subject = false;
+    for header in message.headers().iter() {
+        let field = header.name();
+        let name = field.as_str();
+        if name.eq_ignore_ascii_case("Message-ID") {
+            if id {
+                return false;
+            }
+            id = true;
+        } else if name.eq_ignore_ascii_case("Subject") {
+            if subject {
+                return false;
+            }
+            subject = true;
+        } else if [
+            "Bcc",
+            "In-Reply-To",
+            "References",
+            "Resent-From",
+            "Resent-To",
+            "Resent-Cc",
+            "Resent-Bcc",
+        ]
+        .iter()
+        .any(|blocked| name.eq_ignore_ascii_case(blocked))
+        {
+            return false;
+        }
+    }
+    id && subject
 }
 
 /// The header fields of a message built here that came from

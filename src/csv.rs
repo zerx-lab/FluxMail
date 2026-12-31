@@ -1,22 +1,28 @@
-//! Reads the table of a mail merge: a CSV file, or cells pasted from a
-//! spreadsheet, which arrive separated by tabs.
+//! Read local CSV files and tab-separated spreadsheet selections. Keep
+//! source lines for the user to verify individual rows before importing.
+
+/// Bound both the cells we read and the rectangle produced by padding
+/// sparse rows. A wide header and many short rows can otherwise turn a
+/// small pasted table into millions of empty strings.
+pub(crate) const MAX_CELLS: usize = 512_000;
 
 /// A table whose rows all have as many cells as it has headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Table {
-    pub(super) headers: Vec<String>,
-    pub(super) rows: Vec<Record>,
+pub(crate) struct Table {
+    pub(crate) headers: Vec<String>,
+    pub(crate) rows: Vec<Record>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Record {
+pub(crate) struct Record {
     /// The line of the text it starts on, from 1.
-    pub(super) line: usize,
-    pub(super) cells: Vec<String>,
+    pub(crate) line: usize,
+    pub(crate) cells: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TableError {
+pub(crate) enum TableError {
+    TooManyCells,
     /// The bytes are not text in an encoding a table is saved in.
     Encoding,
     /// There is no header row.
@@ -31,7 +37,7 @@ pub(super) enum TableError {
 
 /// The text of a file: UTF-8, or UTF-16 with a byte order mark, which is what
 /// spreadsheets save as "Unicode text".
-pub(super) fn decode(bytes: Vec<u8>) -> Result<String, TableError> {
+pub(crate) fn decode(bytes: Vec<u8>) -> Result<String, TableError> {
     let wide = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
         let (pairs, []) = rest.as_chunks::<2>() else {
             return Err(TableError::Encoding);
@@ -49,15 +55,27 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<String, TableError> {
 
 /// Reads `text`, whose first row names the columns. Rows without any text are
 /// left out, short rows are filled up with empty cells.
-pub(super) fn parse(text: &str) -> Result<Table, TableError> {
+pub(crate) fn parse(text: &str) -> Result<Table, TableError> {
+    parse_with_limit(text, MAX_CELLS)
+}
+
+fn parse_with_limit(text: &str, limit: usize) -> Result<Table, TableError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut records = records(text, delimiter(text))?.into_iter();
+    let mut records = records(text, delimiter(text), limit)?.into_iter();
     let mut headers = records.next().ok_or(TableError::Empty)?.cells;
     while headers.last().is_some_and(|cell| cell.trim().is_empty()) {
         headers.pop();
     }
     for header in &mut headers {
         *header = header.trim().to_owned();
+    }
+    if records
+        .len()
+        .saturating_add(1)
+        .saturating_mul(headers.len())
+        > limit
+    {
+        return Err(TableError::TooManyCells);
     }
     let rows = records
         .map(|mut record| {
@@ -112,8 +130,9 @@ fn delimiter(text: &str) -> char {
 }
 
 /// The records of `text` that hold any text.
-fn records(text: &str, delimiter: char) -> Result<Vec<Record>, TableError> {
+fn records(text: &str, delimiter: char, limit: usize) -> Result<Vec<Record>, TableError> {
     let mut records = Vec::new();
+    let mut remaining = limit;
     let mut chars = text.chars().peekable();
     let mut line = 1_usize;
     while chars.peek().is_some() {
@@ -143,6 +162,10 @@ fn records(text: &str, delimiter: char) -> Result<Vec<Record>, TableError> {
                     }
                 }
                 Some(ch) if ch == delimiter => {
+                    // There must still be room for the cell after this one.
+                    if cells.len().saturating_add(1) >= remaining {
+                        return Err(TableError::TooManyCells);
+                    }
                     cells.push(std::mem::take(&mut cell));
                     fresh = true;
                 }
@@ -162,6 +185,9 @@ fn records(text: &str, delimiter: char) -> Result<Vec<Record>, TableError> {
         }
         cells.push(cell);
         if cells.iter().any(|cell| !cell.trim().is_empty()) {
+            remaining = remaining
+                .checked_sub(cells.len())
+                .ok_or(TableError::TooManyCells)?;
             records.push(Record { line: start, cells });
         }
     }
@@ -171,6 +197,20 @@ fn records(text: &str, delimiter: char) -> Result<Vec<Record>, TableError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_raw_and_padded_cells_are_bounded_before_expansion() {
+        assert_eq!(
+            parse_with_limit("a,b,c\nx\ny", 8),
+            Err(TableError::TooManyCells)
+        );
+        assert_eq!(
+            parse_with_limit("a,b,c\nx,,,,,,", 8),
+            Err(TableError::TooManyCells)
+        );
+        assert_eq!(parse_with_limit("a,b,c\nx\ny", 9).unwrap().rows.len(), 2);
+        assert!(parse_with_limit("a,b\n\"x, y\",z", 4).is_ok());
+    }
 
     fn cells(table: &Table) -> Vec<Vec<&str>> {
         table

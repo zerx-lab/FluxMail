@@ -1,6 +1,7 @@
 //! Address entry, browsing entry points and recipient deduplication for the composer.
 
 mod picker;
+mod privacy;
 
 use std::{
     borrow::Cow,
@@ -14,8 +15,8 @@ use nsh_core::{keymap::When, prelude::*};
 use crate::{
     i18n::tr,
     pages::people::{display_header, display_mailbox_address, person_card_with_trigger},
-    recipient::recipient_address,
-    store::{ComposeSender, ContactSuggestion, Store},
+    recipient::{delimiters, recipient_address, split_display_address, tokens},
+    store::{ComposeSender, ContactSuggestion, Domains, Store},
     ui::{self, ButtonSize},
 };
 
@@ -223,11 +224,21 @@ impl Recipients {
         let cc_ref = element_ref();
         let bcc_ref = element_ref();
         let hidden = signal(HashSet::<String>::new());
+        let domains = computed(move || {
+            store
+                .recipient_policy(sender.with(|s| s.account))
+                .map(|policy| policy.domains)
+                .unwrap_or_default()
+        });
         let open = session.picker;
         let busy = session.busy;
         let show_cc = session.show_cc;
         let show_bcc = session.show_bcc;
-        let edit = session.edit;
+        let moved = signal(None);
+        let edit = move || {
+            moved.set(None);
+            (session.edit)();
+        };
         let issue = session.issue;
         let landing = session.landing;
         // The pressed button goes away with its press: the keyboard goes on
@@ -271,7 +282,7 @@ impl Recipients {
                             },
                         ))
                         .child(when(
-                            move || !show_bcc.get(),
+                            move || !show_bcc.get() && !session.meeting.active(),
                             move || {
                                 ui::sized_button(
                                     ui::Variant::Ghost,
@@ -291,6 +302,7 @@ impl Recipients {
                 Autocomplete {
                     store,
                     sender,
+                    domains,
                     busy,
                     picker: open,
                     hidden,
@@ -306,13 +318,33 @@ impl Recipients {
             .child(when(show_cc, move || recipient_row(Field::Cc, cc_ref)))
             .child(when(show_bcc, move || recipient_row(Field::Bcc, bcc_ref)))
             .child(dynamic(move || {
+                // Count complete addresses still being typed as well as chips.
+                let count = domains.with(|domains| {
+                    if domains.count() == 0 {
+                        return 0;
+                    }
+                    self.everyone()
+                        .iter()
+                        .filter(|address| domains.external(address))
+                        .count()
+                });
+                (count > 0).then(|| {
+                    ui::compose_header_row(
+                        tr("office.review.label"),
+                        ui::note(move || nsh_core::t!("office.review.live", count = count)),
+                        None,
+                    )
+                })
+            }))
+            .child(privacy::action(self, session, moved))
+            .child(dynamic(move || {
                 open.get().map(|field| {
                     let anchor = match field {
                         Field::To => to_ref,
                         Field::Cc => cc_ref,
                         Field::Bcc => bcc_ref,
                     };
-                    picker::recipient_picker(store, self, field, edit, move || {
+                    picker::recipient_picker(store, sender, self, field, edit, move || {
                         open.set(None);
                         if is_desktop() {
                             anchor.focus();
@@ -325,6 +357,8 @@ impl Recipients {
 
 #[derive(Clone, Copy)]
 pub(super) struct RecipientSession<E> {
+    pub(super) quote: Signal<Option<std::rc::Rc<fluxmail_proto::Draft>>>,
+    pub(super) meeting: super::meeting::Control,
     pub(super) show_cc: Signal<bool>,
     pub(super) show_bcc: Signal<bool>,
     pub(super) busy: Signal<bool>,
@@ -334,6 +368,7 @@ pub(super) struct RecipientSession<E> {
     pub(super) landing: Stored<Option<Landing>>,
 }
 
+#[derive(Clone, PartialEq)]
 pub(super) struct RecipientLists {
     pub(super) to: Vec<Correspondent>,
     pub(super) cc: Vec<Correspondent>,
@@ -381,80 +416,13 @@ impl RecipientLists {
 /// the spelling of the address we actually send.
 fn mailbox_key(address: &str) -> Cow<'_, str> {
     let address = address.trim();
-    if address
-        .bytes()
-        .any(|byte| !byte.is_ascii() || byte.is_ascii_uppercase())
-    {
+    if !address.is_ascii() {
+        Cow::Owned(crate::recipient::mailbox_key(address).unwrap_or_else(|| address.to_lowercase()))
+    } else if address.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(address.to_lowercase())
     } else {
         Cow::Borrowed(address)
     }
-}
-
-fn delimiters(input: &str) -> impl Iterator<Item = (usize, char)> + '_ {
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut angle = false;
-    input.char_indices().filter(move |&(_, ch)| {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' && quoted {
-            escaped = true;
-        } else if ch == '"' {
-            quoted = !quoted;
-        } else if !quoted {
-            match ch {
-                '<' => angle = true,
-                '>' => angle = false,
-                ',' | ';' | '，' | '；' | '\n' | '\r' if !angle => return true,
-                _ => {}
-            }
-        }
-        false
-    })
-}
-
-fn tokens(input: &str) -> impl Iterator<Item = &str> {
-    let mut start = 0;
-    delimiters(input)
-        .chain(std::iter::once((input.len(), '\0')))
-        .filter_map(move |(end, ch)| {
-            let token = input.get(start..end).map(str::trim);
-            start = end + ch.len_utf8();
-            token.filter(|token| !token.is_empty())
-        })
-}
-
-fn split_display_address(token: &str) -> Option<(Option<&str>, &str)> {
-    let mut quoted = false;
-    let mut escaped = false;
-    for (index, ch) in token.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if quoted && ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            quoted = !quoted;
-        } else if !quoted {
-            match ch {
-                '<' => {
-                    let address = token.get(index + 1..)?.strip_suffix('>')?.trim();
-                    let name = token.get(..index)?.trim();
-                    let name = name
-                        .strip_prefix('"')
-                        .and_then(|name| name.strip_suffix('"'))
-                        .unwrap_or(name);
-                    if name.chars().any(char::is_control) {
-                        return None;
-                    }
-                    return Some(((!name.is_empty()).then_some(name), address));
-                }
-                '>' => return None,
-                _ => {}
-            }
-        }
-    }
-    (!quoted).then_some((None, token))
 }
 
 pub(super) fn parse_recipient_tokens(
@@ -488,6 +456,7 @@ pub(super) fn parse_recipient_tokens(
 struct Autocomplete<E> {
     store: Store,
     sender: Signal<ComposeSender>,
+    domains: Memo<Domains>,
     busy: Signal<bool>,
     picker: Signal<Option<Field>>,
     hidden: Signal<HashSet<String>>,
@@ -506,6 +475,7 @@ fn recipient_header_row(
     let Autocomplete {
         store,
         sender,
+        domains,
         busy,
         picker,
         hidden,
@@ -737,6 +707,14 @@ fn recipient_header_row(
                         }
                     };
                     let address = person.address.clone();
+                    let (label, detail) = if domains.with(|domains| domains.external(&address)) {
+                        (
+                            SharedString::from(nsh_core::t!("office.review.badge", name = label)),
+                            SharedString::from(nsh_core::t!("office.review.badge", name = detail)),
+                        )
+                    } else {
+                        (label, detail)
+                    };
                     let trigger = ui::composer::recipient_chip_trigger(
                         label.clone(),
                         detail.clone(),
@@ -848,6 +826,31 @@ fn recipient_header_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_blind_copy_hides_both_spellings_of_an_international_domain() {
+        for (shown, hidden) in [
+            ("Guest@bücher.de", "guest@xn--bcher-kva.de"),
+            ("Guest@xn--bcher-kva.de", "guest@bücher.de"),
+        ] {
+            let lists = RecipientLists {
+                to: parse_recipient_tokens(shown, &[], "compose.to").unwrap(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+            }
+            .with_pending(|field| {
+                let raw = match field {
+                    Field::To | Field::Cc => shown,
+                    Field::Bcc => hidden,
+                };
+                parse_recipient_tokens(raw, &[], field.label())
+            })
+            .unwrap();
+            assert!(lists.to.is_empty() && lists.cc.is_empty());
+            assert_eq!(lists.bcc.len(), 1);
+            assert_eq!(lists.bcc.first().unwrap().address, hidden);
+        }
+    }
 
     #[test]
     fn prefilled_blind_recipient_keeps_exact_spelling_and_suppresses_visible_variants() {

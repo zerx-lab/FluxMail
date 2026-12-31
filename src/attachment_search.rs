@@ -1,9 +1,41 @@
 //! Attachment search grammar. Preserve field spelling for editing and resolve
 //! inclusive bounds against the caller's calendar, never the system clock.
-use fluxmail_proto::AttachmentFilter;
+use fluxmail_proto::{AttachmentCategory as Kind, AttachmentFilter, AttachmentOrder as Sort};
 use jiff::{civil::Date, tz::TimeZone};
+use serde::{Deserialize, Serialize};
 
 use self::SearchError::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Direction {
+    #[default]
+    All,
+    Received,
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Period {
+    #[default]
+    All,
+    Today,
+    Week,
+    Month,
+}
+
+/// What a person typed and chose, before relative dates are resolved.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct Filters {
+    pub query: String,
+    pub kind: Kind,
+    pub direction: Direction,
+    pub period: Period,
+    pub sort: Sort,
+    pub recent: bool,
+}
 
 #[cfg(test)]
 mod tests;

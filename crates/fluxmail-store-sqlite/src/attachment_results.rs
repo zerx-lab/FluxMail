@@ -21,6 +21,7 @@ pub(crate) fn attachment_results(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
+    only: Option<MessageId>,
 ) -> Result<AttachmentResults, StorageError> {
     // Keep the summaries and the versioned page in the same read snapshot.
     let tx = db.begin_with_options(Default::default()).map_err(backend)?;
@@ -28,7 +29,7 @@ pub(crate) fn attachment_results(
         page,
         archived,
         values,
-    } = page_statement(filter, offset, limit)?;
+    } = page_statement(filter, offset, limit, only)?;
     let rows = query(&tx, &page, values.clone())?;
     let stats = rows
         .first()
@@ -124,6 +125,7 @@ fn page_statement(
     filter: &AttachmentFilter,
     offset: u32,
     limit: u32,
+    only: Option<MessageId>,
 ) -> Result<Statements, StorageError> {
     // Number the bindings so the same predicates can both select groups and
     // mark their matching files without duplicating the search text.
@@ -137,7 +139,11 @@ fn page_statement(
         .account
         .map(|account| format!(" AND i.account_id = {}", bind(account.get().into())))
         .unwrap_or_default();
-    let scope = format!("i.eligible = 1 AND i.pending = 0{account}");
+    let mut scope = format!("i.eligible = 1 AND i.pending = 0{account}");
+    if let Some(message) = only {
+        scope.push_str(" AND i.message_id = ");
+        scope.push_str(&bind(message.get().into()));
+    }
     let mut criteria = String::new();
     if let Some((start, end)) = filter.dates {
         criteria.push_str(&format!(
@@ -251,9 +257,8 @@ fn page_statement(
         };
         ("attachment_files f", "", rank, order)
     };
-    const CACHE: &str =
-        "LEFT JOIN message_parts c ON c.message_id = f.message_id AND c.part = f.part";
-    let cache = if needs_cache { CACHE } else { "" };
+    let page_cache = crate::attachment_usage::cache_join();
+    let cache = if needs_cache { page_cache.as_str() } else { "" };
     let take = bind(i64::from(limit).into());
     let skip = bind(i64::from(offset).into());
     // Date order without a file predicate is the hot path. SQLite can inline
@@ -264,7 +269,7 @@ fn page_statement(
     // have the size the server told.
     let old_matched = matched.replace(SIZE, "f.size");
     let old_rank = rank.replace(SIZE, "f.size");
-    let old_hits = if filter.recent || filter.local_only {
+    let old_hits = if only.is_some() || filter.recent || filter.local_only {
         String::new()
     } else if matched.is_empty() && rank.is_empty() {
         format!(
@@ -321,7 +326,7 @@ fn page_statement(
          LEFT JOIN messages m ON m.id = p.message_id
          LEFT JOIN mailboxes b ON b.id = m.mailbox_id
          LEFT JOIN attachment_files f ON f.message_id = p.message_id
-         {CACHE}
+         {page_cache}
          {history}
          LEFT JOIN attachment_pins pin ON pin.message_id = c.message_id AND pin.part = c.part
          ORDER BY {order}, f.ordinal"

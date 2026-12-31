@@ -1,11 +1,11 @@
 //! What opens at an event or a day without leaving the calendar: an event's
 //! card, the list of a day's events, and the small form of a new event.
 
-use std::rc::Rc;
+mod zone;
 
-use fluxmail_proto::{
-    CalendarOccurrence, InvitationResponse, MessageId, Participant, ParticipationStatus,
-};
+use std::{collections::HashSet, rc::Rc};
+
+use fluxmail_proto::{CalendarId, CalendarOccurrence, InvitationResponse, Participant};
 use jiff::civil::Date;
 use nsh_core::{element::ElementTarget, keymap::When as WhenKeys, prelude::*};
 
@@ -85,6 +85,23 @@ impl Peeks {
             lost: signal(false),
             title: signal(String::new()),
             calendar: signal(None),
+        }
+    }
+
+    pub(super) fn retire(self, removed: &HashSet<CalendarId>) {
+        let affected = |card: &Card| matches!(&card.0.peek, Peek::Event(entry) if removed.contains(&entry.event.calendar));
+        self.pressed.with(|card| {
+            if card.as_ref().is_some_and(affected) {
+                *card = None;
+            }
+        });
+        if self
+            .last
+            .with_untracked(|card| card.as_ref().is_some_and(affected))
+        {
+            self.lost.set(true);
+            self.open.set(None);
+            self.last.set(None);
         }
     }
 
@@ -381,6 +398,7 @@ fn save_draft(planner: Planner) {
             planner.reopen(Edit::New {
                 when,
                 title,
+                message: None,
                 calendar,
                 failed: Some(error),
             });
@@ -497,6 +515,7 @@ fn quick_form(planner: Planner) -> impl IntoElement {
                     };
                     let edit = Edit::New {
                         when,
+                        message: None,
                         title: peeks.title.get_untracked(),
                         calendar: peeks.calendar.get_untracked(),
                         failed: None,
@@ -561,7 +580,6 @@ fn event_card(
     (first, keyboard): (ElementRef, bool),
 ) -> impl IntoElement {
     let key = opened.key();
-    let message = opened.event.message;
     let own = events::movable(planner, opened);
     let opened = Rc::clone(opened);
     let entry = computed(move || {
@@ -569,7 +587,6 @@ fn event_card(
             .with(|shown| shown.as_ref().and_then(|shown| shown.0.find(key).cloned()))
             .unwrap_or_else(|| Rc::clone(&opened))
     });
-    let asked = untracked(|| planner.answer(&entry.get().event).is_some());
     let arriving = stored(keyboard);
     view()
         .flex_shrink(1.0)
@@ -587,11 +604,13 @@ fn event_card(
                 card_contents(planner, &entry, own, first).into_element()
             }))
         }))
-        .child(
-            message
-                .filter(|_| !own && asked)
-                .map(|message| answers(planner, entry, message)),
-        )
+        .child(when(
+            move || {
+                let event = &entry.get().event;
+                !own && event.message.is_some() && planner.answer(event).is_some()
+            },
+            move || answers(planner, entry),
+        ))
 }
 
 fn card_contents(
@@ -627,17 +646,30 @@ fn card_contents(
     let actions = view()
         .flex_row()
         .gap_0p5()
-        .child(occurrence.message.filter(|_| !own).map(|message| {
+        .child(occurrence.message.map(|message| {
             let occurrence = Rc::clone(&occurrence);
-            ui::card_action(Icon::MailOpen, "calendar.open_mail", None)
-                .element_ref(&first)
-                .on_press(move || moves::open_mail(planner, message, &occurrence))
+            let open = ui::card_action(Icon::MailOpen, "calendar.open_mail", None);
+            let open = if own { open } else { open.element_ref(&first) };
+            open.on_press(move || moves::open_mail(planner, message, &occurrence))
         }))
         .child(own.then(|| {
             ui::card_action(Icon::Pencil, "calendar.edit_event", Some("e"))
                 .element_ref(&first)
                 .on_press(edit)
         }))
+        .child({
+            let occurrence = Rc::clone(&occurrence);
+            let reuse = ui::card_action(Icon::Copy, "calendar.reuse.action", None);
+            let reuse = if !own && occurrence.message.is_none() {
+                reuse.element_ref(&first)
+            } else {
+                reuse
+            };
+            reuse.on_press(move || {
+                planner.peeks.close_back();
+                editor::reuse::open(planner, &occurrence);
+            })
+        })
         .child((!own).then(|| {
             let occurrence = Rc::clone(&occurrence);
             ui::card_action(Icon::Trash, "calendar.delete", Some("backspace"))
@@ -710,7 +742,7 @@ fn bind_card_keys(
 }
 
 /// What the card says about the event, line by line.
-fn facts(
+pub(super) fn facts(
     planner: Planner,
     occurrence: &Rc<CalendarOccurrence>,
     when: When,
@@ -719,13 +751,19 @@ fn facts(
     let store = planner.store;
     let id = occurrence.event;
     let recurring = occurrence.recurring;
-    // Only the event itself says how it repeats.
-    let rule = resource(
-        move || recurring.then_some(id),
-        move |id, _| async move { store.calendar_event(id).await },
+    // The full event has both the repeat rule and the zones the invitation
+    // or imported file used. A moved occurrence can use a different zone.
+    let original = resource(
+        move || (recurring || !when.all_day).then(|| (id, store.calendar_revision())),
+        move |(id, _), _| async move { store.calendar_event(id).await },
     );
+    let shown = Rc::clone(occurrence);
+    let elsewhere = dynamic(move || {
+        let event = original.get().flatten()?;
+        zone::other_clock(&event, &shown).map(ui::card_detail)
+    });
     let repeats = move || {
-        rule.get().flatten().map_or_else(
+        original.get().flatten().map_or_else(
             || nsh_core::t!("calendar.repeats"),
             |event| editor::repeat_text(&event),
         )
@@ -749,14 +787,27 @@ fn facts(
     let calendar = occurrence.calendar;
     view()
         .gap_2p5()
-        .child(ui::card_row(
-            Icon::Clock,
+        .child(
             view()
-                .child(ui::card_text(move || when.date_text()))
-                .child((!hours.is_empty()).then(|| ui::card_detail(hours))),
-        ))
+                .flex_row()
+                .items_start()
+                .gap_1()
+                .child(
+                    view().flex_1().min_w(px(0.0)).child(ui::card_row(
+                        Icon::Clock,
+                        view()
+                            .child(ui::card_text(move || when.date_text()))
+                            .child((!hours.is_empty()).then(|| ui::card_detail(hours)))
+                            .child(elsewhere),
+                    )),
+                )
+                .child(super::followup::button(planner, occurrence))
+                .child(super::team::invite_button(planner, occurrence))
+                .child(super::team::share_button(planner, occurrence)),
+        )
         .child(recurring.then(|| ui::card_row(Icon::Repeat, ui::card_text(repeats))))
         .child(place.map(|place| place_row(store, place)))
+        .child(super::team::action(planner, occurrence))
         .child((!reminders.is_empty()).then(|| ui::card_row(Icon::Bell, ui::card_text(reminders))))
         .child(occurrence.organizer.as_ref().map(|organizer| {
             ui::card_row(
@@ -881,43 +932,62 @@ fn person(participant: &Participant) -> String {
 }
 
 /// The answers an invitation takes, the one given picked.
-fn answers(planner: Planner, entry: Memo<Rc<Entry>>, message: MessageId) -> impl IntoElement {
+fn answers(planner: Planner, entry: Memo<Rc<Entry>>) -> impl IntoElement {
     let store = planner.store;
     let owner = Owner::current();
-    // The answer just sent, until the calendar has it too.
-    let sent = signal(None::<ParticipationStatus>);
-    let answered = computed(move || sent.get().or_else(|| planner.answer(&entry.get().event)));
+    // A series reply may leave this meeting's individual answer in place.
+    let answered = computed(move || planner.answer(&entry.get().event));
+    let replies = computed(move || {
+        planner
+            .pending_reply(&entry.get().event)
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    let recurring = entry.get_untracked().event.recurring;
+    let current = planner.calendar_guard(entry.get_untracked().event.calendar);
     let sending = signal(None::<InvitationResponse>);
     let respond = move |response: InvitationResponse| {
+        let occurrence = Rc::clone(&entry.get_untracked().event);
         sending.set(Some(response));
         store.run_operation(async move {
-            let went = moves::answer(store, message, response).await;
-            if !owner.is_live() {
-                return;
-            }
-            batch(|| {
+            moves::answer(planner, occurrence, response, current).await;
+            if owner.is_live() {
                 sending.set(None);
-                if went {
-                    sent.set(Some(response.into()));
-                }
-            });
+            }
         });
     };
     ui::card_footer(
         view()
             .flex_1()
-            .flex_row()
-            .gap_1p5()
-            .children(moves::ANSWERS.into_iter().map(move |(response, key)| {
-                let given = move || answered.get() == Some(response.into());
-                ui::card_answer(key, given)
-                    .busy(move || sending.get() == Some(response))
-                    .disabled(move || sending.with(Option::is_some))
-                    .on_press(move || {
-                        if !untracked(given) {
-                            respond(response);
-                        }
-                    })
-            })),
+            .min_w(px(0.0))
+            .gap_1()
+            .child(crate::pages::reply_delivery(store, replies, recurring))
+            .child(
+                view()
+                    .flex_row()
+                    .gap_1p5()
+                    .children(moves::ANSWERS.into_iter().map(move |(response, key)| {
+                        let given = move || {
+                            replies.with(|rows| {
+                                rows.first().map_or_else(
+                                    || answered.get() == Some(response.into()),
+                                    |item| item.reply.response == response,
+                                )
+                            })
+                        };
+                        ui::card_answer(key, given)
+                            .busy(move || sending.get() == Some(response))
+                            .disabled(move || {
+                                sending.with(Option::is_some)
+                                    || replies
+                                        .with(|rows| rows.iter().any(|item| !item.can_replace()))
+                            })
+                            .on_press(move || {
+                                if !untracked(given) {
+                                    respond(response);
+                                }
+                            })
+                    })),
+            ),
     )
 }

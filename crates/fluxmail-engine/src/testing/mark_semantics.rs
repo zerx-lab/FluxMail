@@ -12,7 +12,7 @@ use fluxmail_proto::{
 };
 
 use super::empty_storage;
-use super::engine::{MailboxRecord, NewMessage, Relocation, Storage, ThreadLinks, Uid};
+use super::engine::{MailboxRecord, NewMessage, Relocated, Relocation, Storage, ThreadLinks, Uid};
 
 const EVE: &str = "eve@example.org";
 
@@ -389,3 +389,21 @@ fn screening_counts_only_in_an_inbox_and_returns_with_the_message() {
     let again = insert(&mut storage, inbox, mail(9, "b", &[]));
     assert_eq!(row(&storage, again).screening, Screening::Blocked);
 }
+
+#[path = "organizer_semantics.rs"]
+mod organizer;
+
+#[path = "parked_semantics.rs"]
+mod parked;
+
+#[path = "calendar_sources.rs"]
+mod calendar_sources;
+
+#[path = "delegated_marks.rs"]
+mod delegated_marks;
+
+#[path = "removal_semantics.rs"]
+mod removal;
+
+#[path = "synced_copies.rs"]
+mod synced_copies;

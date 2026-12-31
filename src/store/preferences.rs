@@ -12,7 +12,7 @@ use fluxmail_proto::{AccountId, KeywordHue, MailboxId};
 use nsh_core::{element::os, platform::Os, prelude::*, storage::Storage};
 use serde::{Deserialize, Serialize};
 
-use super::AlertRules;
+use super::{AlertRules, Workflow};
 
 /// The storage key of the saved preferences (JSON).
 const KEY: &str = "fluxmail.preferences";
@@ -514,6 +514,7 @@ struct Saved {
     pinned_folded: bool,
     folded_groups: BTreeSet<SidebarGroup>,
     calendar: CalendarLook,
+    workflows: Vec<Workflow>,
     mail_colors: MailColors,
     sender_shades: Vec<(String, MailShade)>,
     auto_update: AutoUpdate,
@@ -554,6 +555,7 @@ pub(crate) struct Preferences {
     pinned_folded: Signal<bool>,
     folded_groups: Signal<BTreeSet<SidebarGroup>>,
     calendar: Signal<CalendarLook>,
+    workflows: Signal<Vec<Workflow>>,
     mail_colors: Signal<MailColors>,
     /// By address in lower case, the last changed at the end.
     sender_shades: Signal<Vec<(String, MailShade)>>,
@@ -607,6 +609,7 @@ impl Preferences {
             pinned_folded: signal(saved.pinned_folded),
             folded_groups: signal(saved.folded_groups),
             calendar: signal(saved.calendar),
+            workflows: signal(saved.workflows),
             mail_colors: signal(saved.mail_colors),
             sender_shades: signal(saved.sender_shades),
             auto_update: signal(saved.auto_update),
@@ -677,6 +680,14 @@ impl Preferences {
 
     pub(crate) fn set_inbox_layout(self, layout: InboxLayout) {
         self.change(self.inbox_layout, layout);
+    }
+
+    pub(crate) fn workflows(self) -> Vec<Workflow> {
+        self.workflows.get()
+    }
+
+    pub(crate) fn set_workflows(self, workflows: Vec<Workflow>) {
+        self.change(self.workflows, workflows);
     }
 
     pub(crate) fn calendar(self) -> CalendarLook {
@@ -962,6 +973,7 @@ impl Preferences {
             pinned_folded: self.pinned_folded.get_untracked(),
             folded_groups: self.folded_groups.get_untracked(),
             calendar: self.calendar.get_untracked(),
+            workflows: self.workflows.get_untracked(),
             mail_colors: self.mail_colors.get_untracked(),
             sender_shades: self.sender_shades.get_untracked(),
             auto_update: self.auto_update.get_untracked(),

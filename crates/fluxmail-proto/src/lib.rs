@@ -54,6 +54,7 @@ mod keys;
 mod mail;
 mod network;
 mod operation;
+mod organizer;
 mod protocol;
 mod reminder;
 mod retention;
@@ -69,13 +70,16 @@ mod transfer;
 mod translate;
 mod trust;
 
-pub use account::{Account, AccountId, JmapAccount, NewAccount};
+pub use account::{
+    Account, AccountId, AccountRemovalData, AccountRemovalImpact, JmapAccount, NewAccount,
+};
 pub use acl::{AclEntry, AclRights, PrincipalKind, SharingPrincipal};
 pub use address::{AddressError, EmailAddress};
 pub use attachment_catalog::{
     ATTACHMENT_CHUNK_BYTES, ArchiveProgress, ArchiveState, ArchivedId, AttachmentCategory,
-    AttachmentChange, AttachmentFilter, AttachmentKind, AttachmentMatch, AttachmentOrder,
-    AttachmentProgress, AttachmentRef, AttachmentResults, StagedProbe, attachment_kind,
+    AttachmentChange, AttachmentComparison, AttachmentFilter, AttachmentKind, AttachmentMatch,
+    AttachmentOrder, AttachmentProgress, AttachmentRef, AttachmentResults, LocalAttachmentPreview,
+    MAX_COMPARE_FILES, StagedProbe, attachment_kind,
 };
 pub use attachment_security::{
     AttachmentAction, AttachmentFinding, AttachmentLocation, AttachmentRiskLevel,
@@ -90,22 +94,26 @@ pub use auth::{
 pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation};
 pub use bytes::Bytes;
 pub use calendar::{
-    Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
-    CalendarOccurrence, EventOverride, EventReminder, EventStatus, EventTime, EventZone,
-    Invitation, InvitationMethod, InvitationResponse, InvitationState, NewInvitation, Participant,
+    CALENDAR_UNDO_SECONDS, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId,
+    CalendarId, CalendarImport, CalendarKind, CalendarOccurrence, CalendarReplyScope,
+    EventOverride, EventReminder, EventStatus, EventTime, EventZone, Invitation, InvitationMethod,
+    InvitationResponse, InvitationState, MAX_CALENDAR_BYTES, NewInvitation, Participant,
     ParticipantRole, ParticipationStatus,
 };
 pub use compose::{
     AttachmentContent, BlindCopy, BlindCopyState, ComposeId, DeliverBy, DeliverByMode, Draft,
     DraftHeader, DraftSource, DsnNotify, DsnRequest, DsnReturn, EditableDraft, Identity,
-    IdentityFields, IdentityId, NewAttachment, OutboxId, OutboxItem, OutboxKind, OutboxState,
-    Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, QuotedBody, Scheduled,
-    ScheduledSend, SendUndo, Sensitivity, SignaturePosition,
+    IdentityFields, IdentityId, InvitationReply, NewAttachment, OutboxId, OutboxItem, OutboxKind,
+    OutboxState, Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
+    QuotedBody, Scheduled, ScheduledSend, SendUndo, Sensitivity, SignaturePosition,
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
-    ContactGroup, ContactId, ContactImport, ContactPage, ContactPageRequest, ContactPhone,
-    ContactPhoto, ContactScope, ContactSort, ContactSource, ContactSummary, ContactUrl,
+    ContactGroup, ContactGroupReview, ContactId, ContactImport, ContactImportReview,
+    ContactMergeField, ContactMergeReview, ContactMergeSelection, ContactMergeSource, ContactPage,
+    ContactPageRequest, ContactPhone, ContactPhoto, ContactRosterAction, ContactRosterReview,
+    ContactRosterRow, ContactScope, ContactSort, ContactSource, ContactSummary, ContactTeam,
+    ContactUrl,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, DiscoveredCertificate,
@@ -123,12 +131,12 @@ pub use mail::{
     AbuseKind, AccountSync, Attachment, AttachmentGroup, BLOCKED_IMAGE_SRC, CodeExposure,
     Correspondent, CryptoScheme, DeliveryAction, FlagChange, FollowUp, GmailView, JunkState,
     KEYWORD_JUNK, KEYWORD_MDN_SENT, KEYWORD_NOT_JUNK, KEYWORD_PHISHING, KeywordColor, KeywordHue,
-    ListInfo, MailCategory, MailView, Mailbox, MailboxColor, MailboxId, MailboxRights, MailboxRole,
-    MessageBody, MessageFlags, MessageFormat, MessageId, MessageScope, MessageSecurity,
-    MessageSource, MessageSummary, PartId, ProtectedHeaders, ReceiptDisposition, ReceiptKind,
-    RemoteContentRule, Report, ReportKind, ReportRecipient, Signature, SignatureStatus, SyncState,
-    ThreadId, Unsubscribe, UnsubscribeHint, UnsubscribeMethod, VerificationCode,
-    reader_image_sources,
+    ListInfo, MAX_ORIGINALS, MailCategory, MailOriginal, MailView, Mailbox, MailboxColor,
+    MailboxId, MailboxRights, MailboxRole, MessageBody, MessageFlags, MessageFormat, MessageId,
+    MessageScope, MessageSecurity, MessageSource, MessageSummary, ORIGINALS_PER_FOLDER,
+    OriginalScope, PartId, ProtectedHeaders, ReceiptDisposition, ReceiptKind, RemoteContentRule,
+    Report, ReportKind, ReportRecipient, Signature, SignatureStatus, SyncState, ThreadId,
+    Unsubscribe, UnsubscribeHint, UnsubscribeMethod, VerificationCode, reader_image_sources,
 };
 pub use network::{
     AccountProxy, CertificateInfo, CertificatePin, NetworkSettings, NewProxy, NewProxyRoute,
@@ -137,6 +145,14 @@ pub use network::{
 };
 pub use operation::{
     MessageMove, OperationId, OperationKind, PendingOperation, UndoOutcome, UndoneMove,
+};
+pub use organizer::{
+    AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
+    LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
+    OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT, RecordAddition,
+    RecordArchive, RecordImport, RecordState, RecordStateCounts, SubscriptionFilter,
+    SubscriptionKey, TaskFilter, TaskLabelField, TaskStatus, TaskStep, TaskStepChange,
+    TaskStepSelection,
 };
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::ReplyReminder;
@@ -163,10 +179,11 @@ pub use submission::{HoldLimit, SubmissionCapabilities};
 pub use tag::{Tag, TagId, is_keyword_atom};
 pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
 pub use transfer::{
-    ArchiveFormat, BackupExport, BackupIssue, BackupItem, BackupReason, ExportFilter,
-    ExportProgress, ExportReport, ExportRequest, ExportSource, ImportReport, MailboxNotify,
-    NewMailSettings, RestoreReport, RestoredAccount, RestoredAccountOutcome, SettingsApplied,
-    SettingsMerge,
+    ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
+    BackupItem, BackupReason, ExportFilter, ExportProgress, ExportReport, ExportRequest,
+    ExportSource, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS,
+    MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox, RestoreReport,
+    RestoredAccount, RestoredAccountOutcome, SettingsApplied, SettingsMerge,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

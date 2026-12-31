@@ -9,7 +9,7 @@ use fluxmail_proto::SearchCriteria;
 use fluxmail_proto::{Event, MailboxId, MessageBody, MessageId, MessageSummary, PartId, QuotaRoot};
 
 use super::{archive, export, structure, sync};
-use crate::driver::{Reply, Request, StructureOf, Structures, keep_body, text_of};
+use crate::driver::{Reply, Request, SearchApproval, StructureOf, Structures, keep_body, text_of};
 use crate::engine::keys;
 use crate::shared::{Ctx, Locked};
 use crate::{
@@ -66,7 +66,8 @@ pub(super) fn answer(
             mailboxes,
             criteria,
             limit,
-        } => search(session, ctx, mailboxes, criteria, *limit).map(Reply::Found),
+            approval,
+        } => search(session, ctx, mailboxes, criteria, *limit, approval.as_ref()).map(Reply::Found),
         Request::Quota => quota_roots(session, ctx)
             .map(|roots| Reply::Quotas(roots.into_iter().flat_map(|root| root.quotas).collect())),
         Request::QuotaRoots => quota_roots(session, ctx).map(Reply::QuotaRoots),
@@ -654,7 +655,9 @@ fn search(
     mailboxes: &[MailboxId],
     criteria: &SearchCriteria,
     limit: u32,
+    approval: Option<&SearchApproval>,
 ) -> Result<Vec<MessageSummary>, Error> {
+    let confirm = || approval.map_or(Ok(()), |approval| approval.check(ctx));
     let keep = usize::try_from(limit).unwrap_or(usize::MAX);
     // Ages are dates unless the server takes them as they are (WITHIN).
     let criteria = if session.features().within {
@@ -673,6 +676,7 @@ fn search(
     let mut found: Vec<MessageSummary> = Vec::new();
     let remotes: Vec<String> = targets.iter().map(|stored| stored.remote.clone()).collect();
     let together = if remotes.len() > 1 {
+        confirm()?;
         session.search_mailboxes(&remotes, &criteria, limit)?
     } else {
         None
@@ -680,6 +684,7 @@ fn search(
     let mut searched = together.is_some();
     let mut refused = None;
     for stored in &targets {
+        confirm()?;
         let hits = match &together {
             Some(answers) => {
                 let Some(hit) = answers.iter().find(|hit| hit.remote == stored.remote) else {
@@ -704,13 +709,18 @@ fn search(
                     // over.
                     continue;
                 }
-                // The newest hits come without the server listing the
-                // others, and where it can, with their envelopes in the same
-                // round trip.
+                // SELECT just crossed the network. Check again before
+                // sending any search criteria for the selected mailbox.
+                confirm()?;
+                // A server that supports chaining returns the newest hits
+                // with their envelopes in the same round trip.
                 let chained = session.search_fetch(&criteria, limit)?;
                 let uids = match &chained {
                     Some(messages) => messages.iter().map(|message| message.uid).collect(),
-                    None => session.search_newest(&criteria, limit)?,
+                    None => {
+                        confirm()?;
+                        session.search_newest(&criteria, limit)?
+                    }
                 };
                 Hits {
                     uid_validity,
@@ -723,7 +733,15 @@ fn search(
         if stored.uid_validity != Some(hits.uid_validity) {
             continue;
         }
-        store_hits(session, ctx, stored, hits, &mut found, &mut refused)?;
+        store_hits(
+            session,
+            ctx,
+            stored,
+            hits,
+            &mut found,
+            &mut refused,
+            approval,
+        )?;
     }
     if let Some(refused) = refused
         && !searched
@@ -765,7 +783,7 @@ fn open_archived(
         chained: None,
         selected: true,
     };
-    store_hits(session, ctx, &stored, hits, &mut found, &mut None)?;
+    store_hits(session, ctx, &stored, hits, &mut found, &mut None, None)?;
     Ok(found)
 }
 
@@ -790,6 +808,7 @@ fn store_hits(
     hits: Hits,
     found: &mut Vec<MessageSummary>,
     refused: &mut Option<RemoteError>,
+    approval: Option<&SearchApproval>,
 ) -> Result<(), Error> {
     let mailbox = stored.mailbox.id;
     let Hits {
@@ -828,6 +847,9 @@ fn store_hits(
             {
                 Vec::new()
             } else {
+                if let Some(approval) = approval {
+                    approval.check(ctx)?;
+                }
                 session
                     .fetch_uids(&missing)?
                     .iter()
@@ -837,6 +859,9 @@ fn store_hits(
         }
     };
     let mut storage = ctx.lock()?;
+    if let Some(approval) = approval {
+        approval.check_in(ctx, &*storage)?;
+    }
     found.extend(storage.summaries(&known_ids)?);
     if !fetched.is_empty() {
         let uids = arrived_since(stored, &fetched);

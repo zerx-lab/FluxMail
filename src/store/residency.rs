@@ -221,6 +221,7 @@ impl Residency {
             return;
         }
         self.store.cancel_sign_ins();
+        self.store.release_held_downloads();
         if let Some(window) = self.window.with(|window| window.clone()) {
             window.hide();
             #[cfg(target_os = "macos")]
@@ -418,7 +419,7 @@ fn leaves_only_while_open(item: &OutboxItem) -> bool {
     item.kind == OutboxKind::Send
         && (!item.accepted || item.partial)
         && item.scheduled.is_none()
-        && !matches!(item.state, OutboxState::Failed(_))
+        && matches!(item.state, OutboxState::Queued | OutboxState::Working)
         && item.undo.is_none_or(|undo| !undo.on_server)
 }
 
@@ -461,6 +462,7 @@ mod tests {
             scheduled: None,
             accepted: false,
             partial: false,
+            invitation_reply: None,
             undelivered: Vec::new(),
         };
         let undoable = OutboxItem {

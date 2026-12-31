@@ -1,5 +1,11 @@
 #![cfg(test)]
 
+#[path = "compose_advanced/office.rs"]
+mod office;
+
+#[path = "compose_advanced/teams.rs"]
+mod teams;
+
 use std::{
     path::Path,
     time::{Duration, UNIX_EPOCH},
@@ -158,6 +164,14 @@ fn pick_gated_import(app: &mut Headless, dir: &Path, name: &str) {
 }
 
 fn finish_import(app: &mut Headless) {
+    // Loading begins before the file worker asks for approval.
+    app.wait_until("attachment risk question", GONE, |screen| {
+        screen
+            .dialogs()
+            .iter()
+            .any(|dialog| dialog.title.as_deref() == Some("Potentially unsafe attachment"))
+    })
+    .unwrap();
     app.answer_dialog(DialogAnswer::Press("Continue".to_owned()))
         .unwrap();
 }
@@ -165,6 +179,103 @@ fn finish_import(app: &mut Headless) {
 fn replace(app: &mut Headless, selector: &str, text: &str) {
     app.clear(selector).unwrap();
     app.type_text(selector, text).unwrap();
+}
+
+#[test]
+fn cancelling_a_mail_review_keeps_the_draft_and_resubmission_rechecks_it() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.press("Markdown").unwrap();
+    app.type_text(BODY, "Please see the attached report.")
+        .unwrap();
+    // The sender check uses a worker. Advancing the manual UI clock does
+    // not mean it has shown the review or processed its cancellation.
+    app.answer_dialogs_myself();
+    let review = |app: &mut Headless, empty_subject: bool| {
+        let before = app.screen().dialogs().len();
+        app.press(SEND).unwrap();
+        app.wait_until("a fresh send review", GONE, |screen| {
+            screen.dialogs().len() > before
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        assert_eq!(dialog.title.as_deref(), Some("Send from ada@example.org?"));
+        let message = dialog.message.as_deref().unwrap();
+        assert!(message.contains("no file is attached"));
+        assert_eq!(message.contains("The subject is empty."), empty_subject);
+        assert!(!app.screen().enabled(SEND).unwrap());
+    };
+    review(&mut app, true);
+    app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+        .unwrap();
+    app.wait_until("Send enabled after cancelling", GONE, |screen| {
+        screen.enabled(SEND).unwrap_or(false)
+    })
+    .unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    assert_eq!(
+        app.screen().input_text(BODY).unwrap(),
+        Some("Please see the attached report.")
+    );
+    app.type_text(SUBJECT, "Report").unwrap();
+    review(&mut app, false);
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    app.answer_dialog(DialogAnswer::Press("Send anyway".to_owned()))
+        .unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let outbox = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox.first().unwrap().item.subject, "Report");
+}
+
+#[test]
+fn unfilled_template_fields_are_reviewed_before_send_and_schedule_but_do_not_prevent_saving() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.type_text(TO, "grace@example.org").unwrap();
+    app.type_text(SUBJECT, "Shift for {{name}}").unwrap();
+    app.press("Markdown").unwrap();
+    app.type_text(BODY, "Please check {{ name }} and {{desk}}.")
+        .unwrap();
+    app.answer_dialogs_myself();
+    for schedule in [false, true] {
+        let before = app.screen().dialogs().len();
+        if schedule {
+            replace(&mut app, SUBJECT, "Shift for Grace");
+            replace(&mut app, BODY, "Please check {{desk}}.");
+            app.press(SEND_LATER).unwrap();
+            app.press(NEXT_WEEK).unwrap();
+            app.press("role:button[Schedule]").unwrap();
+        } else {
+            app.press(SEND).unwrap();
+        }
+        app.wait_until("unfilled template fields", GONE, |s| {
+            s.dialogs().len() > before
+        })
+        .unwrap();
+        let dialog = app.pending_dialog().unwrap();
+        let warning = dialog.message.as_deref().unwrap();
+        assert!(warning.contains("Unfilled template fields"));
+        assert_eq!(warning.matches("{{name}}").count(), usize::from(!schedule));
+        assert_eq!(warning.matches("{{desk}}").count(), 1);
+        assert!(!warning.contains("grace@example.org"));
+        assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+        app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
+            .unwrap();
+        app.wait_until("review cancelled", GONE, |s| {
+            s.enabled(SEND).unwrap_or(false)
+        })
+        .unwrap();
+    }
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    let entries = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries.first().unwrap().item.kind,
+        fluxmail_proto::OutboxKind::SaveDraft
+    );
 }
 
 #[test]
@@ -343,6 +454,7 @@ fn scheduled_delivery_obeys_outgoing_attachment_policy() {
     app.press_key("Meta+n").unwrap();
     app.wait_for(SEND_LATER).unwrap();
     app.press(TEMPLATES).unwrap();
+    app.wait_for("text:Private report").unwrap();
     app.press("text:Private report").unwrap();
     app.press("role:button[Use template…]").unwrap();
     app.wait_for_gone("Message templates", GONE).unwrap();
@@ -678,6 +790,8 @@ fn gated_send(path: &Path) -> (Headless, async_channel::Sender<()>) {
     app.press_key("Meta+n").unwrap();
     app.wait_for(SEND_LATER).unwrap();
     app.press(TEMPLATES).unwrap();
+    // The dialog lists the templates once they are read.
+    app.wait_for("text:Gated template").unwrap();
     app.press("text:Gated template").unwrap();
     app.press("role:button[Use template…]").unwrap();
     app.wait_for_gone("Message templates", GONE).unwrap();
@@ -1257,4 +1371,69 @@ fn a_turned_phone_gives_the_composer_the_layout_of_its_new_width() {
     app.wait_for("Kept").unwrap();
     app.press("role:button[Undo]").unwrap();
     app.wait_for_gone("Kept", GONE).unwrap();
+}
+
+#[test]
+fn moving_visible_recipients_to_bcc_keeps_the_envelope_without_disclosing_any_addresses() {
+    let dir = tempdir().unwrap();
+    let mut app = start(dir.path(), "UTC");
+    app.press("role:button[Bcc]").unwrap();
+    app.type_text("label:Bcc", "Private <quiet@example.org>,")
+        .unwrap();
+    app.type_text(TO, "Client <ann@example.org>,").unwrap();
+    app.press("role:button[Cc]").unwrap();
+    app.type_text(CC, "guest@example.org").unwrap();
+    app.type_text(SUBJECT, "Schedule").unwrap();
+    let move_all = "role:button[Move 2 visible recipients to Bcc]";
+    let undo = "role:button[Undo move to Bcc]";
+    app.wait_for(move_all).unwrap();
+    app.press(move_all).unwrap();
+    app.wait_for(undo).unwrap();
+    assert_eq!(app.screen().input_text(CC).unwrap(), Some(""));
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    app.press(undo).unwrap();
+    app.wait_for(move_all).unwrap();
+    app.press(move_all).unwrap();
+    app.wait_for(undo).unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let db = storage(dir.path());
+    let outbox = db.outbox(None).unwrap();
+    let entry = outbox.first().unwrap();
+    let mut recipients = entry.envelope.recipients.clone();
+    recipients.sort();
+    assert_eq!(
+        recipients,
+        ["ann@example.org", "guest@example.org", "quiet@example.org"]
+    );
+    let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+    assert!(parsed.cc().is_none() && parsed.bcc().is_none());
+    for address in &recipients {
+        assert!(!String::from_utf8_lossy(&raw).contains(address));
+    }
+}
+
+#[test]
+fn bcc_move_preserves_an_incomplete_entry_and_cannot_undo_over_later_edits_on_a_phone() {
+    let dir = tempdir().unwrap();
+    let mut app = start_phone(dir.path(), test_root());
+    open_phone_composer(&mut app);
+    let action = "id:compose-blind";
+    app.type_text(TO, "a@demo.org,b@demo.org,unfinished@")
+        .unwrap();
+    app.wait_for(action).unwrap();
+    assert!(shown_bounds(&app, action).size.height >= px(44.0));
+    app.press(action).unwrap();
+    assert_eq!(app.screen().input_text(TO).unwrap(), Some("unfinished@"));
+    assert!(!app.screen().matches("label:Bcc").unwrap());
+    app.clear(TO).unwrap();
+    app.press(action).unwrap();
+    app.wait_for("role:button[Undo move to Bcc]").unwrap();
+    app.type_text("label:Bcc", "new@example.org").unwrap();
+    app.wait_for_gone(action, GONE).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Bcc").unwrap(),
+        Some("new@example.org")
+    );
 }

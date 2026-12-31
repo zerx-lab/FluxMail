@@ -19,7 +19,7 @@ use nsh_core::{
     prelude::px,
 };
 use nsh_engine::{Clock, EngineConfig};
-use nsh_testing::Headless;
+use nsh_testing::{DialogAnswer, Headless};
 use tempfile::tempdir;
 
 const GONE: Duration = Duration::from_secs(5);
@@ -125,6 +125,72 @@ fn send_with_everything(app: &mut Headless, dir: &Path) {
 }
 
 #[test]
+fn reopening_a_draft_returns_to_the_original_editor_with_unsaved_changes() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    app.press("role:tab[Drafts]").unwrap();
+    app.wait_for("Plans").unwrap();
+    app.press("Plans").unwrap();
+    let edit = "role:button[Edit draft]";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.clear(SUBJECT).unwrap();
+    app.type_text(SUBJECT, "Revised plans").unwrap();
+    app.wait_for("role:tab[Revised plans]").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Revised plans")
+    );
+    assert!(!app.screen().matches("role:tab[Plans]").unwrap());
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let entries = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.first().unwrap().item.subject, "Revised plans");
+}
+
+#[test]
+fn editing_a_waiting_draft_save_returns_to_the_open_editor_and_keeps_its_later_text() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.type_text(TO, "grace@example.org,").unwrap();
+    app.type_text(SUBJECT, "First plan").unwrap();
+    app.press("role:button[Save draft]").unwrap();
+    app.wait_for("Draft saved").unwrap();
+    app.clear(SUBJECT).unwrap();
+    app.type_text(SUBJECT, "Newer plan").unwrap();
+    app.wait_for("role:tab[Newer plan]").unwrap();
+    app.press("role:tab[Mail] >> nth=0").unwrap();
+    app.press("role:button[Outbox]").unwrap();
+    app.wait_for("role:button[Edit]").unwrap();
+    app.press("role:button[Edit]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    assert_eq!(
+        app.screen().input_text(SUBJECT).unwrap(),
+        Some("Newer plan")
+    );
+    let waiting = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting.first().unwrap().item.kind, OutboxKind::SaveDraft);
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let queued = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(queued.len(), 1);
+    let entry = queued.first().unwrap();
+    assert_eq!(entry.item.kind, OutboxKind::Send);
+    assert_eq!(entry.item.subject, "Newer plan");
+}
+
+#[test]
 fn a_saved_draft_is_edited_and_sent_in_its_place() {
     let dir = tempdir().unwrap();
     seed(dir.path());
@@ -164,6 +230,191 @@ fn identity(address: &str, signature: &str, is_default: bool) -> IdentityFields 
         is_default,
         signature_position: SignaturePosition::Above,
     }
+}
+
+#[test]
+fn a_reopened_draft_with_a_retired_alias_keeps_its_own_from_until_the_writer_changes_it() {
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    storage(dir.path())
+        .update_identity(IdentityId::new(1), &identity("work@example.org", "", true))
+        .unwrap()
+        .unwrap();
+    let mut app = start(dir.path());
+    app.press("role:tab[Drafts]").unwrap();
+    app.wait_for("Plans").unwrap();
+    app.press("Plans").unwrap();
+    app.wait_for("role:button[Edit draft]").unwrap();
+    app.press("role:button[Edit draft]").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    let sender = "role:button[Choose sending account]";
+    app.wait_for(&format!("{sender} >> text:ada@example.org"))
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for("text:/^The selected sender is no longer available/")
+        .unwrap();
+    assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    app.press(sender).unwrap();
+    app.press("role:menuitemradio[work@example.org]").unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let entries = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(entries.len(), 1);
+    let entry = entries.first().unwrap();
+    assert_eq!(entry.envelope.from, "work@example.org");
+    assert!(entry.replaces.is_some());
+    assert!(
+        entry
+            .envelope
+            .recipients
+            .contains(&"eve@example.org".to_owned())
+    );
+}
+
+#[test]
+fn a_sent_reply_keeps_the_writers_words_until_they_choose_the_only_sender_even_on_a_phone() {
+    const CHECK: &str = "text:/^We can’t verify who sent this copy/";
+    const CHOOSE: &str = "role:button[Choose sending account]";
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        let account = seed(dir.path());
+        {
+            let mut db = storage(dir.path());
+            let sent = db
+                .insert_mailbox(
+                    account,
+                    &MailboxRecord {
+                        remote: "Sent".into(),
+                        path: vec!["Sent".into()],
+                        role: MailboxRole::Sent,
+                        subscribed: true,
+                        selectable: true,
+                        parent_remote: None,
+                    },
+                )
+                .unwrap();
+            db.insert_messages(
+                sent.mailbox.id,
+                vec![NewMessage {
+                    uid: 1,
+                    subject: "Order history".into(),
+                    date: 1_800_000_000,
+                    from: Some(person("old@example.org")),
+                    to: vec![person("customer@example.org")],
+                    cc: vec![person("team@example.org")],
+                    raw: Some(
+                        b"From: old@example.org\r\nReply-To: list@example.org\r\n\
+To: customer@example.org\r\nCc: team@example.org\r\nSubject: Order history\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\nFirst order."
+                            .to_vec(),
+                    ),
+                    ..NewMessage::default()
+                }],
+            )
+            .unwrap();
+        }
+        let mut app = if phone {
+            let mut cfg = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                clock: Clock::manual(UNIX_EPOCH + Duration::from_secs(1_893_456_000)),
+                ..EngineConfig::new(test_root())
+            };
+            cfg.data_dir = Some(dir.path().to_owned());
+            cfg.environment.os = Os::Android;
+            cfg.environment.idiom = Idiom::Phone;
+            let mut app = Headless::start(cfg).unwrap();
+            app.wait_for("label:Search mail").unwrap();
+            app.press("role:button[Mailboxes]").unwrap();
+            app
+        } else {
+            start(dir.path())
+        };
+        app.wait_for("role:tab[Sent]").unwrap();
+        app.press("role:tab[Sent]").unwrap();
+        app.wait_for("Order history").unwrap();
+        app.press("Order history").unwrap();
+        app.wait_for("First order.").unwrap();
+        if !phone {
+            app.type_text("label:Quick reply…", "Please confirm the delivery.")
+                .unwrap();
+        }
+        app.press("role:button[Reply all…]").unwrap();
+        app.wait_for(CHECK).unwrap();
+        if phone {
+            app.type_text(BODY, "Please confirm the delivery.").unwrap();
+        }
+        app.type_text(TO, "chosen@example.org,").unwrap();
+        app.press(SEND).unwrap();
+        app.wait_for(CHECK).unwrap();
+        assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+        if !phone {
+            app.press("role:button[Save draft]").unwrap();
+            assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+            app.on_dialog(|_| DialogAnswer::Press("Cancel".to_owned()));
+            app.press("role:button[Close Re: Order history]").unwrap();
+            app.wait_for(CHECK).unwrap();
+        }
+        app.press(CHOOSE).unwrap();
+        app.press("role:menuitemradio[ada@example.org]").unwrap();
+        app.wait_for_gone(CHECK, GONE).unwrap();
+        app.press(SEND).unwrap();
+        app.wait_for_gone(SUBJECT, GONE).unwrap();
+        let db = storage(dir.path());
+        let outbox = db.outbox(None).unwrap();
+        assert_eq!(outbox.len(), 1);
+        let entry = outbox.first().unwrap();
+        assert_eq!(entry.envelope.from, "ada@example.org");
+        assert_eq!(entry.envelope.recipients, ["chosen@example.org"]);
+        let raw = db.outbox_raw(entry.item.id).unwrap().unwrap();
+        let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let text = message.body_text(0).unwrap();
+        assert_eq!(text.matches("Please confirm the delivery.").count(), 1);
+        assert!(text.contains("First order."));
+    }
+}
+
+#[test]
+fn an_open_message_keeps_its_text_when_the_selected_address_changes_under_the_same_id() {
+    const MISSING: &str = "The selected sender is no longer available. Check the account and address before continuing.";
+    let dir = tempdir().unwrap();
+    seed(dir.path());
+    let mut app = start(dir.path());
+    app.press_key("Meta+n").unwrap();
+    app.wait_for(SEND_LATER).unwrap();
+    app.type_text(TO, "grace@example.org,").unwrap();
+    app.type_text(SUBJECT, "Personal note").unwrap();
+    app.type_text(BODY, "Private message.").unwrap();
+    // Another settings window updated the local identity. The ID and the
+    // account are unchanged. The displayed address is still the old one.
+    let sender = "role:button[Choose sending account]";
+    app.wait_for(&format!("{sender} >> text:ada@example.org"))
+        .unwrap();
+    storage(dir.path())
+        .update_identity(IdentityId::new(1), &identity("work@example.org", "", true))
+        .unwrap()
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_until("sender review or submission", GONE, |screen| {
+        screen.shows(MISSING) || !screen.matches(SEND_LATER).unwrap()
+    })
+    .unwrap();
+    let queued = storage(dir.path()).outbox(None).unwrap();
+    assert!(
+        queued.is_empty(),
+        "silently sent as {:?}",
+        queued.first().map(|entry| &entry.envelope.from)
+    );
+    app.wait_for(MISSING).unwrap();
+    app.wait_for("Private message.").unwrap();
+    app.press(sender).unwrap();
+    app.press("role:menuitemradio[work@example.org]").unwrap();
+    app.wait_for(&format!("{sender} >> text:work@example.org"))
+        .unwrap();
+    app.press(SEND).unwrap();
+    app.wait_for_gone(SEND_LATER, GONE).unwrap();
+    let queued = storage(dir.path()).outbox(None).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued.first().unwrap().envelope.from, "work@example.org");
 }
 
 #[test]
@@ -337,6 +588,62 @@ fn a_refused_message_is_corrected_from_the_outbox() {
     let entry = outbox.first().unwrap();
     assert_eq!(entry.item.subject, "Night shift");
     assert_eq!(entry.envelope.recipients, ["grace@example.org"]);
+}
+
+#[test]
+fn a_late_return_reopens_with_its_file_and_blind_recipient_or_can_be_deleted_explicitly() {
+    for delete in [false, true] {
+        let dir = tempdir().unwrap();
+        seed(dir.path());
+        {
+            let mut app = start(dir.path());
+            send_with_everything(&mut app, dir.path());
+        }
+        {
+            // The server gave the message back while the editor was away.
+            let mut db = storage(dir.path());
+            let id = db.outbox(None).unwrap().first().unwrap().item.id;
+            db.set_outbox_progress(id, Some(&OutboxState::Returned), Some(&OutboxPhase::Ready))
+                .unwrap();
+        }
+        let mut app = start(dir.path());
+        app.press("role:button[Outbox]").unwrap();
+        app.wait_for("Canceled · Ready to edit").unwrap();
+        assert!(!app.screen().matches("role:button[Retry]").unwrap());
+        app.answer_dialogs_myself();
+        app.press("role:button[Delete copy…]").unwrap();
+        app.wait_until("delete local copy", GONE, |screen| {
+            screen.dialogs().iter().any(|dialog| {
+                dialog.title.as_deref() == Some("Delete the local copy of “Night shift”?")
+            })
+        })
+        .unwrap();
+        assert_eq!(storage(dir.path()).outbox(None).unwrap().len(), 1);
+        let choice = if delete { "Delete copy" } else { "Cancel" };
+        app.answer_dialog(DialogAnswer::Press(choice.to_owned()))
+            .unwrap();
+        if delete {
+            app.wait_for_gone("role:button[Edit]", GONE).unwrap();
+            assert!(!app.screen().matches(SEND_LATER).unwrap());
+        } else {
+            app.wait_for("role:button[Edit]").unwrap();
+            app.press("role:button[Edit]").unwrap();
+            app.wait_for(SEND_LATER).unwrap();
+            for part in [
+                "grace@example.org",
+                "eve@example.org",
+                "Check the telescope.",
+                "notes.txt",
+            ] {
+                app.wait_for(part).unwrap();
+            }
+            assert_eq!(
+                app.screen().input_text(SUBJECT).unwrap(),
+                Some("Night shift")
+            );
+        }
+        assert!(storage(dir.path()).outbox(None).unwrap().is_empty());
+    }
 }
 
 #[test]

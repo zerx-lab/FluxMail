@@ -26,6 +26,7 @@ pub(super) struct Form {
     family_name: Signal<String>,
     nickname: Signal<String>,
     organization: Signal<String>,
+    department: Signal<String>,
     title: Signal<String>,
     notes: Signal<String>,
     birthday: Signal<String>,
@@ -56,6 +57,7 @@ impl Form {
             family_name: field(&fields.family_name),
             nickname: field(&fields.nickname),
             organization: field(&fields.organization),
+            department: field(fields.department.as_deref().unwrap_or_default()),
             title: field(&fields.title),
             notes: field(&fields.notes),
             birthday: signal(date_text(fields.birthday)),
@@ -79,7 +81,7 @@ impl Form {
     }
 
     pub(super) fn dirty(self, original: &ContactFields) -> bool {
-        let current = self.fields();
+        let current = self.fields(original);
         !same_fields(&current, original)
             || self.photo.with_untracked(|photo| photo != &original.photo)
             || self
@@ -91,7 +93,7 @@ impl Form {
     }
 
     pub(super) fn finish(self, original: &ContactFields) -> Result<ContactFields, &'static str> {
-        let mut fields = self.fields();
+        let mut fields = self.fields(original);
         validate(&mut fields, original)?;
         self.finish_details(&mut fields, original)
             .inspect_err(|_| self.extra.set(true))?;
@@ -116,13 +118,15 @@ impl Form {
         Ok(())
     }
 
-    fn fields(self) -> ContactFields {
+    fn fields(self, original: &ContactFields) -> ContactFields {
+        let unit = self.department.get_untracked();
         ContactFields {
             name: self.name.get_untracked(),
             given_name: self.given_name.get_untracked(),
             family_name: self.family_name.get_untracked(),
             nickname: self.nickname.get_untracked(),
             organization: self.organization.get_untracked(),
+            department: (original.department.is_some() || !unit.trim().is_empty()).then_some(unit),
             title: self.title.get_untracked(),
             notes: self.notes.get_untracked(),
             emails: self.emails.collect(|row| {
@@ -165,8 +169,9 @@ impl Form {
                     .gap_3()
                     .child(super::photo::picker(self.photo, locked, edited))
                     .child(field("contact_editor.name", self.name).auto_focus())
+                    .child(field("contact_editor.organization", self.organization))
                     .child(pair(
-                        field("contact_editor.organization", self.organization),
+                        field("contacts.team.department", self.department),
                         field("contact_editor.title", self.title),
                     )),
             )
@@ -505,6 +510,7 @@ fn same_fields(fields: &ContactFields, original: &ContactFields) -> bool {
         && fields.family_name == original.family_name
         && fields.nickname == original.nickname
         && fields.organization == original.organization
+        && fields.department == original.department
         && fields.title == original.title
         && fields.notes == original.notes
         && fields.emails == original.emails

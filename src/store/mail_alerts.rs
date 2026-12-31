@@ -5,6 +5,7 @@
 //! Which mail, when and what an alert says is in [`super::alert_rules`]; the
 //! island itself is in [`island`].
 
+mod follow_up;
 mod island;
 
 use std::{
@@ -236,6 +237,7 @@ pub(crate) struct MailAlerts {
     settings: Signal<Option<NewMailSettings>>,
     settings_events: Stored<u64>,
     summaries: Stored<SummaryCache>,
+    follow_ups: Stored<follow_up::FollowUps>,
     /// Oldest first, waiting for [`GATHER`] to end.
     arrivals: Stored<Vec<Arrival>>,
 }
@@ -265,6 +267,7 @@ impl MailAlerts {
             settings: signal(None),
             settings_events: stored(0),
             summaries: stored(SummaryCache::default()),
+            follow_ups: stored(follow_up::FollowUps::default()),
             arrivals: stored(Vec::new()),
         };
 
@@ -349,6 +352,7 @@ impl MailAlerts {
                 });
             }
             Event::MessagesRemoved { ids, .. } => {
+                self.forget_follow_ups(ids);
                 self.summaries.with(|cache| {
                     for id in ids {
                         cache.remove(*id);
@@ -356,6 +360,14 @@ impl MailAlerts {
                 });
                 self.forget_queued(ids);
             }
+            Event::AccountRemoved { id } => self.forget_reply_account(*id),
+            Event::ReplyRemindersChanged(reminders) => self.update_replies(reminders),
+            Event::FollowUpNeeded { messages } => self.unanswered(messages),
+            Event::TaskReminder {
+                message,
+                subject,
+                at,
+            } => self.task_due(*message, *at, subject),
             Event::NewMail {
                 messages,
                 vip,
@@ -505,7 +517,22 @@ impl MailAlerts {
 
     /// Opens the message a pressed notification was about.
     pub(super) fn open_pressed(self, notification: &str) {
-        if let Some(id) = alert_rules::noticed_message(notification) {
+        if let Some(token) = notification.strip_prefix("calendar:") {
+            self.focus_main_window();
+            // Legacy ids were calendar:<row id>:<start>. SQLite may reuse
+            // that row for a different meeting, even at the same time.
+            if token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                self.nav.open_calendar_reminder(token.to_owned());
+            } else {
+                self.store.report(
+                    "calendar.open_failed",
+                    Message::Label("calendar.alert.expired"),
+                );
+            }
+        } else if let Some((message, at)) = follow_up::pressed(notification) {
+            self.store.notifications.dismiss_follow_up(message, at);
+            self.open_message(message);
+        } else if let Some(id) = alert_rules::noticed_message(notification) {
             self.open_message(id);
         }
     }

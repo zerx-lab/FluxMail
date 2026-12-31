@@ -63,6 +63,12 @@ pub enum FailureKind {
     NotFound,
     /// It collides with existing state, such as a duplicate account.
     Conflict,
+    /// Moving to another account would discard private work associated
+    /// with an original. An explicit copy leaves that work in place.
+    TransferProtected,
+    /// The pending copy can still be refused by the server. Keep the
+    /// draft of the requested annotation and retry once it is stored.
+    CopyPending,
     /// A message was handed to a server whose answer was lost: it may have
     /// been sent. It cannot be taken back, and sending it again may deliver
     /// it twice.
@@ -110,6 +116,9 @@ pub enum FailureKind {
     MailboxInUse {
         waiting: u32,
     },
+    /// Nothing is downloaded into the account while its removal is being
+    /// confirmed (`Command::HoldDownloads`); try again afterwards.
+    DownloadsHeld,
 }
 
 impl fmt::Display for FailureKind {
@@ -118,6 +127,8 @@ impl fmt::Display for FailureKind {
             Self::InvalidInput => "invalid input",
             Self::NotFound => "not found",
             Self::Conflict => "conflict",
+            Self::TransferProtected => "original has linked work",
+            Self::CopyPending => "copy is pending",
             Self::Unconfirmed => "unconfirmed",
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
@@ -133,6 +144,7 @@ impl fmt::Display for FailureKind {
             Self::WrongAddress => "wrong address",
             Self::MailboxUnavailable => "mailbox unavailable",
             Self::MailboxInUse { .. } => "mailbox in use",
+            Self::DownloadsHeld => "downloads are paused",
         })
     }
 }

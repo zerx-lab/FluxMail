@@ -16,6 +16,10 @@ pub enum Error {
     AccountExists(EmailAddress),
     #[error("no account has id {0}")]
     AccountNotFound(AccountId),
+    #[error("the consequences of removing this account have changed")]
+    AccountRemovalChanged,
+    #[error("review the mail that could be sent or saved through the new server settings")]
+    OutgoingServerChanged,
     #[error(
         "Switching to or from the Gmail API requires a new account. Remove this account before adding it again with the same address."
     )]
@@ -135,6 +139,10 @@ pub enum Error {
     MailboxBusy(MailboxId),
     #[error("message {0} is still waiting for its server to finish an earlier change")]
     MessageBusy(MessageId),
+    #[error("moving mail to another account would discard linked work. Copy it instead")]
+    TransferProtected,
+    #[error("the server has not yet saved this copy. Wait for sync or use the original message")]
+    CopyPending,
     #[error("message {0} is no longer in the folder it moved to")]
     MessageMoved(MessageId),
     #[error("no conversation has id {0}")]
@@ -176,6 +184,8 @@ pub enum Error {
     Discovery(#[from] DiscoveryError),
     #[error("account {0} is not syncing, so its messages cannot be fetched now")]
     SyncUnavailable(AccountId),
+    #[error("downloads are paused while the removal of the account is confirmed")]
+    DownloadsHeld,
     #[error("the account's sync worker did not answer in time")]
     FetchTimedOut,
     #[error("the account stopped syncing")]
@@ -202,6 +212,10 @@ pub enum Error {
     ContactNotFound(ContactId),
     #[error("contact {0} changed or was removed")]
     ContactChanged(ContactId),
+    #[error("the sender, template or reviewed contact list changed")]
+    ContactMergeChanged,
+    #[error("conflicting vCard IDs or the reviewed address book changed")]
+    ContactImportConflict,
     #[error(
         "the server kept its contact changes; check the address book for local sync conflict copies or restored contacts"
     )]
@@ -224,6 +238,20 @@ pub enum Error {
     /// cursor no search gave, or a name that is empty or too long.
     #[error("{0}")]
     InvalidSearch(String),
+    #[error("the account or server approved for this search has changed")]
+    SearchTargetChanged,
+    #[error("{0}")]
+    InvalidRecord(String),
+    #[error("the local message record changed while it was being edited")]
+    RecordChanged,
+    #[error("sync the JMAP account once to identify its mailbox before transferring records")]
+    RecordMailboxUnknown,
+    #[error("the attachment cache changed since it was reviewed")]
+    AttachmentCacheChanged,
+    #[error("the destination calendar changed")]
+    CalendarChanged,
+    #[error("the calendar cannot safely answer one occurrence of this invitation")]
+    CalendarReplyUnsupported,
     /// A keyserver or key publication that cannot be done as given.
     #[error("{0}")]
     InvalidKeyserver(String),
@@ -289,13 +317,22 @@ impl From<Error> for Failure {
         let kind = match &error {
             Error::CopyOutcomeUnknown(_)
             | Error::AccountExists(_)
+            | Error::AccountRemovalChanged
+            | Error::OutgoingServerChanged
             | Error::GmailProtocolChange
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)
             | Error::SavedSearchExists(_)
+            | Error::SearchTargetChanged
             | Error::TagExists(_)
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)
+            | Error::ContactMergeChanged
+            | Error::ContactImportConflict
+            | Error::RecordChanged
+            | Error::RecordMailboxUnknown
+            | Error::AttachmentCacheChanged
+            | Error::CalendarChanged
             | Error::ContactSyncConflict
             | Error::MailboxExists(_) => FailureKind::Conflict,
             Error::MailboxInUse { waiting } => FailureKind::MailboxInUse {
@@ -324,6 +361,8 @@ impl From<Error> for Failure {
             | Error::OperationNotFound(_)
             | Error::ThreadNotFound(_)
             | Error::NoRoleMailbox { .. } => FailureKind::NotFound,
+            Error::TransferProtected => FailureKind::TransferProtected,
+            Error::CopyPending => FailureKind::CopyPending,
             Error::MessageBusy(_)
             | Error::MessageMoved(_)
             | Error::MailboxBusy(_)
@@ -357,6 +396,7 @@ impl From<Error> for Failure {
             | Error::InvalidQuota(_)
             | Error::InvalidDirectory(_)
             | Error::InvalidContact(_)
+            | Error::InvalidRecord(_)
             | Error::InvalidSearch(_)
             | Error::InvalidTag(_)
             | Error::InvalidKeyserver(_)
@@ -436,8 +476,11 @@ impl From<Error> for Failure {
                 crate::FileErrorKind::Denied => FailureKind::PermissionDenied,
                 crate::FileErrorKind::Io => FailureKind::Unavailable,
             },
-            Error::BackupTooNew { .. } => FailureKind::Unsupported,
+            Error::BackupTooNew { .. } | Error::CalendarReplyUnsupported => {
+                FailureKind::Unsupported
+            }
             Error::BackupPassphrase => FailureKind::WrongPassphrase,
+            Error::DownloadsHeld => FailureKind::DownloadsHeld,
         };
         let failure = Failure::new(kind, error.to_string());
         match &error {

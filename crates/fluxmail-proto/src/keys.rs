@@ -115,13 +115,14 @@ impl KeyOrigin {
 
 /// A key or certificate to import: armored or binary OpenPGP, PEM or DER
 /// X.509, or PKCS #12 with its passphrase.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyImport {
     /// The account its secret part serves; ignored for public material.
     pub account: Option<AccountId>,
     pub data: Bytes,
     /// For PKCS #12 files and passphrase-protected OpenPGP secret keys. The
     /// engine keeps the secret part unprotected in its secret store.
+    #[debug(skip)]
     pub passphrase: Option<String>,
 }
 
@@ -158,7 +159,7 @@ pub enum OpenPgpVersion {
 }
 
 /// What to generate with [`Command::GenerateKey`](crate::Command::GenerateKey).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyGeneration {
     /// The identity the key is for; `None` is the account's default one.
     #[serde(default)]
@@ -177,6 +178,7 @@ pub struct KeyGeneration {
     /// Keep the secret part protected by this passphrase: the engine
     /// needs [`Command::UnlockKey`](crate::Command::UnlockKey) to use the key.
     #[serde(default)]
+    #[debug(skip)]
     pub passphrase: Option<String>,
     /// OpenPGP only: the key format. S/MIME refuses version 6.
     #[serde(default)]
@@ -295,7 +297,7 @@ pub struct AddressVerification {
 }
 
 /// How far publishing a key has come.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum KeyPublicationState {
     /// An HKP server took the key; nothing more is expected (HKP has no way
@@ -305,6 +307,7 @@ pub enum KeyPublicationState {
     /// address is listed once its owner follows the link in the server's mail
     /// (the `Pending` ones were mailed).
     Uploaded {
+        #[debug(skip)]
         token: String,
         addresses: Vec<AddressVerification>,
     },

@@ -31,10 +31,15 @@ pub(crate) struct Imported {
     pub source_address: SharedString,
 }
 
+pub(crate) type SourceCheck =
+    Rc<dyn Fn(MessageId) -> std::pin::Pin<Box<dyn Future<Output = bool>>>>;
+
 #[derive(Clone, Copy)]
 pub(crate) struct ImportTarget {
     pub sender: Stored<ComposeSender>,
     pub existing: Stored<Vec<(MessageId, PartId)>>,
+    /// Recheck local workflow constraints before reading and committing.
+    pub check: Option<Stored<SourceCheck>>,
     pub accept: Stored<Rc<dyn Fn(Vec<Imported>) -> bool>>,
     pub close: Stored<Rc<dyn Fn()>>,
 }
@@ -81,10 +86,19 @@ impl Problem {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Origin {
     account: AccountId,
+    mailbox: u64,
     address: SharedString,
+}
+
+impl Origin {
+    fn current(&self, store: Store) -> bool {
+        // Source mail can be local-only. Sending credentials are not needed
+        // to read it, but switching this mailbox retires its old selection.
+        store.sender_epoch(self.account) == self.mailbox
+    }
 }
 
 struct Item {
@@ -109,6 +123,7 @@ pub(crate) struct Transfer {
     extensions: Extensions,
     target: Option<ImportTarget>,
     items: Stored<Vec<Item>>,
+    origins: Stored<HashMap<AccountId, Origin>>,
     senders: Stored<Vec<ComposeSender>>,
     selected: Signal<Option<ComposeSender>>,
     phase: Signal<Phase>,
@@ -123,6 +138,7 @@ impl Transfer {
             extensions: ensure_extensions(),
             target,
             items: stored(Vec::new()),
+            origins: stored(HashMap::new()),
             senders: stored(Vec::new()),
             selected: signal(None),
             phase: signal(Phase::Closed),
@@ -171,6 +187,24 @@ impl Transfer {
                 .with(|refs| seen.extend(refs.iter().cloned()));
         }
         let fallback = nsh_core::t!("mail.reader.attachment_unnamed");
+        // Resolve message owners asynchronously against this snapshot.
+        // A retry must never capture a new mailbox under an old account id.
+        self.origins.replace(
+            self.store
+                .accounts()
+                .into_iter()
+                .map(|a| {
+                    (
+                        a.id,
+                        Origin {
+                            account: a.id,
+                            mailbox: self.store.sender_epoch(a.id),
+                            address: a.address.as_str().to_owned().into(),
+                        },
+                    )
+                })
+                .collect(),
+        );
         self.items.replace(
             files
                 .into_iter()
@@ -204,6 +238,7 @@ impl Transfer {
         batch(|| {
             self.phase.set(Phase::Closed);
             self.items.replace(Vec::new());
+            self.origins.replace(HashMap::new());
             self.senders.replace(Vec::new());
             self.selected.set(None);
             self.progress.set((0, 0, SharedString::default()));
@@ -237,20 +272,6 @@ impl Transfer {
         self.senders.replace(senders);
         self.selected.set(Some(sender.clone()));
 
-        let accounts: HashMap<_, _> = self
-            .store
-            .accounts()
-            .into_iter()
-            .map(|a| {
-                (
-                    a.id,
-                    Origin {
-                        account: a.id,
-                        address: a.address.as_str().to_owned().into(),
-                    },
-                )
-            })
-            .collect();
         let mut origins = HashMap::new();
         let pending = self.items.with(|items| {
             items
@@ -261,9 +282,9 @@ impl Transfer {
         });
         for id in pending {
             let origin = match self.store.query_raw(Query::MessageSummary { id }).await {
-                Ok(Response::MessageSummary(summary)) if summary.id == id => accounts
-                    .get(&summary.account)
-                    .cloned()
+                Ok(Response::MessageSummary(summary)) if summary.id == id => self
+                    .origins
+                    .with(|accounts| accounts.get(&summary.account).cloned())
                     .ok_or(Problem::SourceChanged),
                 Err(error) => Err(Problem::request(error.kind)),
                 _ => Err(Problem::Lookup),
@@ -278,11 +299,15 @@ impl Transfer {
                 .filter(|item| matches!(item.outcome, Outcome::Pending))
             {
                 match origins.get(&item.source.message) {
-                    Some(Ok(origin)) => {
+                    Some(Ok(origin))
+                        if origin.current(self.store)
+                            && item.origin.as_ref().is_none_or(|old| old == origin) =>
+                    {
                         pending = true;
                         cross_account |= origin.account != sender.account;
                         item.origin = Some(origin.clone());
                     }
+                    Some(Ok(_)) => item.outcome = Outcome::Failed(Problem::SourceChanged),
                     Some(Err(problem)) => item.outcome = Outcome::Failed(*problem),
                     None => item.outcome = Outcome::Failed(Problem::Lookup),
                 }
@@ -300,22 +325,58 @@ impl Transfer {
 
     async fn validate(self, files: Vec<AttachmentRef>) -> Result<Vec<bool>, Problem> {
         let count = files.len();
+        let mut rejected = HashSet::new();
+        if let Some(check) = self.target.and_then(|target| target.check) {
+            let check = check.get();
+            let mut seen = HashSet::new();
+            for file in &files {
+                if seen.insert(file.message) && !check(file.message).await {
+                    rejected.insert(file.message);
+                }
+            }
+        }
+        let changed: Vec<_> = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, file)| rejected.contains(&file.message).then_some(i))
+            .collect();
         match self
             .store
             .query_raw(Query::ValidateAttachments { files })
             .await
         {
-            Ok(Response::ValidateAttachments(valid)) if valid.len() == count => Ok(valid),
+            Ok(Response::ValidateAttachments(mut valid)) if valid.len() == count => {
+                for index in changed {
+                    if let Some(allowed) = valid.get_mut(index) {
+                        *allowed = false;
+                    }
+                }
+                Ok(valid)
+            }
             _ => Err(Problem::Lookup),
         }
     }
 
-    async fn validate_one(self, source: &AttachmentRef) -> Result<(), Problem> {
-        if self.validate(vec![source.clone()]).await?.first() == Some(&true) {
-            Ok(())
-        } else {
-            Err(Problem::SourceChanged)
+    fn check_origin(self, origin: &Origin) -> Result<(), Problem> {
+        if !self.selected.with_untracked(|sender| {
+            sender
+                .as_ref()
+                .is_some_and(|s| self.store.sender_current(s))
+        }) {
+            return Err(Problem::Sender);
         }
+        if !origin.current(self.store) {
+            return Err(Problem::SourceChanged);
+        }
+        Ok(())
+    }
+
+    async fn validate_one(self, source: &AttachmentRef, origin: &Origin) -> Result<(), Problem> {
+        self.check_origin(origin)?;
+        if self.validate(vec![source.clone()]).await?.first() != Some(&true) {
+            return Err(Problem::SourceChanged);
+        }
+        self.check_origin(origin)
     }
 
     async fn fetch_one(
@@ -327,13 +388,15 @@ impl Transfer {
     ) -> Result<Outcome, Problem> {
         // IndexedAttachment also serves reader-only parts. Catalog membership
         // must be established independently on both sides of the copy.
-        self.validate_one(&source).await?;
+        self.validate_one(&source, &origin).await?;
         let bytes = self
             .store
             .fetch_for_compose(source.message, source.part.clone(), Some(source.generation))
             .await
             .map_err(Problem::request)?;
+        self.check_origin(&origin)?;
         let (verdict, bytes) = inspect(&file, bytes, Some(self.extensions)).await;
+        self.check_origin(&origin)?;
         let risk = match verdict.decision {
             PolicyDecision::Deny => return Err(Problem::Blocked),
             PolicyDecision::Confirm | PolicyDecision::Warn => true,
@@ -346,7 +409,7 @@ impl Transfer {
             .stage_attachment(bytes, Some(source.clone()))
             .await
             .map_err(|_| Problem::Stage)?;
-        self.validate_one(&source).await?;
+        self.validate_one(&source, &origin).await?;
         file.content = lease.content();
         Ok(Outcome::Ready {
             import: Box::new(Imported {
@@ -465,18 +528,24 @@ impl Transfer {
             return Err(Problem::Session);
         }
         let valid = self.validate(files).await?;
-        if valid.contains(&false) {
-            self.items.with(|items| {
-                for (item, current) in items
-                    .iter_mut()
-                    .filter(|item| matches!(item.outcome, Outcome::Ready { .. }))
-                    .zip(valid)
-                {
-                    if !current {
-                        item.outcome = Outcome::Failed(Problem::SourceChanged);
-                    }
+        if !self.store.sender_current(&sender) {
+            return Err(Problem::Sender);
+        }
+        let changed = self.items.with(|items| {
+            let mut changed = false;
+            for (item, current) in items
+                .iter_mut()
+                .filter(|item| matches!(item.outcome, Outcome::Ready { .. }))
+                .zip(valid)
+            {
+                if !current || item.origin.as_ref().is_none_or(|o| !o.current(self.store)) {
+                    item.outcome = Outcome::Failed(Problem::SourceChanged);
+                    changed = true;
                 }
-            });
+            }
+            changed
+        });
+        if changed {
             self.review();
             return Ok(());
         }

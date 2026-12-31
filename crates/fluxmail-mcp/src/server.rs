@@ -845,7 +845,16 @@ impl MailServer {
     )]
     async fn send_message(&self, Parameters(args): Parameters<SendMessage>) -> Answer {
         let reply_of = args.reply_to_message_id.map(MessageId::new);
+        // Keep the mailbox that was open before resolving the identity or
+        // reading files. A delegated account may retain the same From address.
+        let accounts = ask!(self, Query::Accounts, Accounts);
         let identity = self.sender(args.from.as_deref(), reply_of).await?;
+        let mailbox = accounts
+            .iter()
+            .find(|account| account.id == identity.account && account.settings.is_some())
+            .ok_or("the sending account changed; review it again")?
+            .mailbox_fingerprint();
+        drop(accounts);
         let attachments = if args.attachments.is_empty() {
             Vec::new()
         } else {
@@ -860,6 +869,8 @@ impl MailServer {
             compose,
             account: identity.account,
             identity: Some(identity.id),
+            expected_sender: Some(identity.address.to_string()),
+            expected_mailbox: Some(mailbox),
             to: recipients(&args.to)?,
             cc: recipients(&args.cc)?,
             bcc: recipients(&args.bcc)?,
@@ -893,9 +904,12 @@ impl MailServer {
                 match event {
                     Event::OutboxChanged(items) => {
                         if let Some(item) = items.into_iter().find(|item| item.compose == compose) {
-                            let failed = matches!(item.state, OutboxState::Failed(_));
+                            let stopped = matches!(
+                                item.state,
+                                OutboxState::Failed(_) | OutboxState::Returned
+                            );
                             entry = Some(item);
-                            if failed {
+                            if stopped {
                                 return false;
                             }
                         }
@@ -925,6 +939,7 @@ impl MailServer {
                 let (state, error) = match item.state {
                     OutboxState::Queued => ("queued", None),
                     OutboxState::Working => ("sending", None),
+                    OutboxState::Returned => ("returned", None),
                     OutboxState::Failed(failure) => (
                         if is_retried(&failure) {
                             "retrying"
@@ -1242,6 +1257,13 @@ fn outcome(sent: bool, entry: Option<OutboxItem>) -> Answer {
         return json(&partly_sent(&entry));
     }
     match entry.state {
+        OutboxState::Returned => json(&Sent {
+            status: "returned",
+            outbox_id: Some(entry.id),
+            note: Some(
+                "Sending was canceled. The local copy stays in the outbox for editing.".to_owned(),
+            ),
+        }),
         OutboxState::Failed(failure) if entry.accepted => json(&Sent {
             outbox_id: Some(entry.id),
             note: Some(format!(
@@ -1271,6 +1293,7 @@ fn outcome(sent: bool, entry: Option<OutboxItem>) -> Answer {
 /// in groups, while others are still to go.
 fn partly_sent(entry: &OutboxItem) -> Sent {
     let others = match &entry.state {
+        OutboxState::Returned => "delivery to the others was canceled".to_owned(),
         OutboxState::Failed(failure) if !is_retried(failure) => format!(
             "sending it to the others failed: {failure}. That is not tried again; ask the user \
              what to do about them"

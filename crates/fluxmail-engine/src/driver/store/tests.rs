@@ -47,6 +47,7 @@ pub(crate) enum Action {
     ),
     Backfill(&'static str, &'static str, Vec<RemoteItem>, &'static str),
     Search(&'static str, SearchCriteria, Vec<RemoteItem>),
+    DuringSearch(Box<dyn FnOnce() + Send>),
     /// A search answered with the excerpts the server marked: `(item id, excerpt)`.
     Hits(
         &'static str,
@@ -827,6 +828,11 @@ impl StoreSession for Script {
         criteria: &SearchCriteria,
         limit: u32,
     ) -> Result<SearchHits, RemoteError> {
+        if let Some(Action::DuringSearch(happens)) =
+            self.next_if(|action| matches!(action, Action::DuringSearch(_)))
+        {
+            happens();
+        }
         let Some(Action::Hits(expected_folder, expected_criteria, items, snippets)) =
             self.next_if(|action| matches!(action, Action::Hits(..)))
         else {
@@ -1672,6 +1678,65 @@ fn an_import_is_uploaded_when_the_server_refuses_to_look_for_it() {
 }
 
 #[test]
+fn an_archive_elsewhere_announces_the_surviving_label_and_its_reply_reminder() {
+    let rig = Rig::new(Placement::Direct);
+    let mut gone = delta(vec![], "done", false, false);
+    gone.removed.push("invoice".to_owned());
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 1),
+            RemoteFolder {
+                role: Some(MailboxRole::All),
+                ..folder("all", "All Mail", None, 1)
+            },
+        ]),
+        Action::Delta(
+            "in",
+            None,
+            delta(vec![item("invoice", 15)], "old", false, false),
+        ),
+        Action::Delta(
+            "all",
+            None,
+            delta(vec![item("invoice", 15)], "rest", false, false),
+        ),
+        Action::Delta("in", Some("old"), gone),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let source = rig.message(inbox, "invoice");
+    let held = rig.message(rig.mailbox("all").mailbox.id, "invoice");
+    let reminder = fluxmail_proto::ReplyReminder {
+        message: source,
+        account: rig.account,
+        due: 5000,
+        fired: false,
+    };
+    rig.shared
+        .lock()
+        .unwrap()
+        .put_reply_reminder(&reminder)
+        .unwrap();
+    let events = rig.shared.subscribe();
+    rig.run(&script, &Scope::Only(vec![inbox])).unwrap();
+    script.assert_done();
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(events.contains(&Event::MessagesRemoved { ids: vec![source] }));
+    assert!(events.contains(&Event::ReplyRemindersChanged(vec![
+        fluxmail_proto::ReplyReminder {
+            message: held,
+            ..reminder
+        }
+    ])));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::MessagesUpserted(rows)
+        if rows.iter().any(|m| m.id == held && m.follow_up.is_some_and(|f| f.due == Some(5000)))))
+    );
+}
+
+#[test]
 fn a_delta_publishes_only_final_rows_after_a_thread_merge_and_removal() {
     let rig = Rig::new(Placement::Direct);
     let named = |name: &str| RemoteItem {
@@ -1956,6 +2021,7 @@ fn checkpoint_backfill_ignores_search_and_survives_reconnect_and_history() {
             .serve(
                 &ctx,
                 &Request::Search {
+                    approval: None,
                     mailboxes: vec![inbox],
                     criteria,
                     limit: 1,
@@ -2155,6 +2221,7 @@ fn search_older_and_mime_parts_are_available_through_store_requests() {
         .serve(
             &ctx,
             &Request::Search {
+                approval: None,
                 mailboxes: vec![inbox.id],
                 criteria,
                 limit: 3,
@@ -3645,6 +3712,82 @@ fn a_message_whose_move_is_refused_returns_beside_mail_that_came_since() {
 }
 
 #[test]
+fn a_move_that_merges_copies_announces_the_events_that_follow() {
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("from", "Old", None, 1),
+            folder("to", "Other", None, 1),
+        ]),
+        Action::Delta("from", None, delta(vec![item("m", 1)], "f", false, false)),
+        Action::Delta("to", None, delta(vec![item("m", 1)], "t", false, false)),
+    ]);
+    let (rig, engine, from, to) = listed_in_full(&script);
+    let moved = rig.message(from, "m");
+    let held = rig.message(to, "m");
+    let event = {
+        let mut storage = rig.shared.lock().unwrap();
+        let calendar = storage
+            .insert_calendar(
+                "Work",
+                KeywordHue::Blue,
+                fluxmail_proto::CalendarKind::Local,
+                None,
+                true,
+            )
+            .unwrap();
+        let at = |seconds| fluxmail_proto::EventTime {
+            seconds,
+            zone: fluxmail_proto::EventZone::Utc,
+            all_day: false,
+        };
+        storage
+            .insert_calendar_event(&fluxmail_proto::CalendarEvent {
+                id: fluxmail_proto::CalendarEventId::new(0),
+                calendar: calendar.id,
+                uid: "meeting@example.org".to_owned(),
+                summary: "Review".to_owned(),
+                description: None,
+                location: None,
+                start: at(3600),
+                end: at(5400),
+                recurrence: None,
+                exdates: Vec::new(),
+                overrides: Vec::new(),
+                status: fluxmail_proto::EventStatus::Confirmed,
+                organizer: None,
+                attendees: Vec::new(),
+                reminders: Vec::new(),
+                message: Some(moved),
+                created: 1,
+                updated: 1,
+            })
+            .unwrap()
+            .id
+    };
+    let events = engine.subscribe();
+
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![moved],
+            to,
+        })
+        .unwrap();
+
+    let source = rig
+        .shared
+        .lock()
+        .unwrap()
+        .calendar_event(event)
+        .unwrap()
+        .and_then(|event| event.message);
+    assert_eq!(source, Some(held));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::CalendarEventsChanged))
+    );
+}
+
+#[test]
 fn an_unsent_move_is_undone_beside_mail_that_came_since() {
     let script = Script::new(two_folders_listed());
     let (rig, engine, from, to) = listed_in_full(&script);
@@ -5094,6 +5237,7 @@ fn a_search_hit_no_delta_tells_of_is_asked_for_until_a_listing_names_it() {
         .serve(
             &rig.ctx(),
             &Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria,
                 limit: 3,
@@ -5269,6 +5413,97 @@ fn a_flag_changed_back_during_an_upload_is_sent_once_the_message_is_there() {
 }
 
 #[test]
+fn a_checked_store_search_stops_before_the_next_folder_when_the_first_times_out() {
+    use crate::driver::{SearchApproval, SearchTarget};
+
+    let rig = Rig::new(Placement::Direct);
+    let settings = ServerSettings::Graph(GraphSettings::default());
+    rig.fixture
+        .storage
+        .clone()
+        .set_account_settings(rig.account, &settings)
+        .unwrap();
+    let approval = SearchApproval::new(Arc::new(SearchTarget {
+        account: rig.account,
+        address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+        settings,
+    }));
+    let expires = approval.expired.clone();
+    let criteria = SearchCriteria {
+        subject: Some("report".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("in", "Inbox", None, 0),
+            folder("other", "Other", None, 0),
+        ]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::Delta("other", None, delta(vec![], "o", false, false)),
+        Action::DuringSearch(Box::new(move || expires.abandon())),
+        Action::Search("in", criteria.clone(), vec![]),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let request = Request::Search {
+        approval: Some(approval),
+        mailboxes: vec![
+            rig.mailbox("in").mailbox.id,
+            rig.mailbox("other").mailbox.id,
+        ],
+        criteria,
+        limit: 10,
+    };
+    assert!(matches!(
+        rig.driver(&script).serve(&rig.ctx(), &request),
+        Err(Error::FetchTimedOut)
+    ));
+    script.assert_done();
+}
+
+#[test]
+fn checked_store_search_cannot_store_an_answer_after_the_delegated_mailbox_changes() {
+    use crate::driver::{SearchApproval, SearchTarget};
+
+    let rig = Rig::new(Placement::Direct);
+    let settings = ServerSettings::Graph(GraphSettings::default());
+    let mut storage = rig.fixture.storage.clone();
+    let account = rig.account;
+    storage.set_account_settings(account, &settings).unwrap();
+    let approval = SearchApproval::new(Arc::new(SearchTarget {
+        account,
+        address: fluxmail_proto::EmailAddress::parse("ada@example.com").unwrap(),
+        settings,
+    }));
+    let criteria = SearchCriteria {
+        subject: Some("report".to_owned()),
+        ..SearchCriteria::default()
+    };
+    let script = Script::new([
+        Action::Folders(vec![folder("in", "Inbox", None, 0)]),
+        Action::Delta("in", None, delta(vec![], "i", false, false)),
+        Action::DuringSearch(Box::new(move || {
+            let other = ServerSettings::Graph(GraphSettings {
+                mailbox: Some(fluxmail_proto::EmailAddress::parse("team@example.com").unwrap()),
+            });
+            storage.set_account_settings(account, &other).unwrap();
+        })),
+        Action::Search("in", criteria.clone(), vec![item("private", 1)]),
+    ]);
+    rig.run(&script, &FULL).unwrap();
+    let inbox = rig.mailbox("in").mailbox.id;
+    let request = Request::Search {
+        approval: Some(approval),
+        mailboxes: vec![inbox],
+        criteria,
+        limit: 10,
+    };
+    let result = rig.driver(&script).serve(&rig.ctx(), &request);
+    script.assert_done();
+    assert!(!holds(&rig, inbox, "private"));
+    assert!(matches!(result, Err(Error::SearchTargetChanged)));
+}
+
+#[test]
 fn a_throttled_search_answers_with_what_it_found() {
     let rig = Rig::new(Placement::Direct);
     let quota = || RemoteError::new(RemoteErrorKind::RateLimited, "quota");
@@ -5290,6 +5525,7 @@ fn a_throttled_search_answers_with_what_it_found() {
     rig.run(&script, &FULL).unwrap();
     let inbox = rig.mailbox("in").mailbox.id;
     let request = Request::Search {
+        approval: None,
         mailboxes: vec![inbox, rig.mailbox("other").mailbox.id],
         criteria,
         limit: 10,
@@ -5424,7 +5660,7 @@ fn jmap_event_source_requests_a_full_sync_and_shutdown_interrupts_the_wait() {
         account,
         signals: &signals,
     };
-    let mut driver = crate::driver::connect(&ctx).unwrap();
+    let mut driver = crate::driver::connect(&ctx).unwrap().live;
     let listen = driver.listener().unwrap();
     driver.hang_up();
     assert!(crate::idle::start(&shared, account, &signals, listen).is_some());
@@ -5539,7 +5775,7 @@ fn a_gmail_pubsub_account_listens_over_a_session_with_the_pubsub_grant() {
         account,
         signals: &signals,
     };
-    let mut driver = crate::driver::connect(&ctx).unwrap();
+    let mut driver = crate::driver::connect(&ctx).unwrap().live;
     let listen = driver.listener().unwrap();
     driver.hang_up();
     assert!(crate::idle::start(&shared, account, &signals, listen).is_some());
@@ -5587,7 +5823,7 @@ fn a_gmail_account_without_a_subscription_polls() {
         account,
         signals: &signals,
     };
-    let driver = crate::driver::connect(&ctx).unwrap();
+    let driver = crate::driver::connect(&ctx).unwrap().live;
     assert!(driver.listener().is_none());
     assert!(script.pubsubs().is_empty());
     assert_eq!(script.connects(), 1);
@@ -5988,6 +6224,7 @@ fn new_mail_a_search_stored_before_its_delta_is_still_news() {
     let inbox = rig.mailbox("in").mailbox.id;
     let events = rig.shared.subscribe();
     let request = Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria,
         limit: 10,
@@ -6086,6 +6323,7 @@ fn a_delta_forgets_the_mail_a_request_stored_that_it_did_not_report() {
         .unwrap();
     let inbox = rig.mailbox("in").mailbox.id;
     let request = Request::Search {
+        approval: None,
         mailboxes: vec![inbox],
         criteria,
         limit: 10,
@@ -7187,6 +7425,7 @@ fn a_servers_excerpts_follow_their_messages_and_unknown_ones_are_dropped() {
         .serve(
             &rig.ctx(),
             &Request::Search {
+                approval: None,
                 mailboxes: vec![inbox],
                 criteria,
                 limit: 10,

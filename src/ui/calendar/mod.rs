@@ -36,7 +36,7 @@ pub(crate) use month::{
     week_mark, weekday, weekday_band,
 };
 pub(crate) use toolbar::{
-    calendar_toolbar, keyed_button, keyed_icon_button, period_switcher, week_badge,
+    calendar_toolbar, keyed_button, keyed_icon_button, period_switcher, week_badge, with_keys,
 };
 pub(crate) use wheel::{Turn, turnable};
 pub(crate) use year::{

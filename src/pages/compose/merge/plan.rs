@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use fluxmail_proto::{Correspondent, MergeRow};
 
 use crate::{
-    pages::compose::csv::{Record, Table},
+    csv::{Record, Table},
     recipient::recipient_address,
 };
 
@@ -147,7 +147,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pages::compose::csv;
+    use crate::csv;
 
     #[test]
     fn rows_without_an_address_are_left_out_and_named_by_line() {

@@ -8,7 +8,88 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId, MessageId};
+use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId, MessageFormat, MessageId};
+
+mod mbox;
+
+impl MessageFormat {
+    /// Maximum size of a single original, including a member of an archive.
+    pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Recognize a mail header block before treating an arbitrary picked
+    /// file as a message. Keep folded headers, older whitespace before the
+    /// colon, non-UTF-8 values and header-only messages. Never inspect the
+    /// body as text: MIME attachments may be binary.
+    pub fn has_mail_headers(data: &[u8]) -> bool {
+        let mut recognized = false;
+        let mut previous = false;
+        for line in header_lines(data) {
+            if line.contains(&0) {
+                return false;
+            }
+            if previous
+                && line
+                    .first()
+                    .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+            {
+                continue;
+            }
+            let Some(name) = field_name(line) else {
+                return false;
+            };
+            if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
+                return false;
+            }
+            previous = true;
+            recognized |= is_mail_field(name);
+        }
+        recognized
+    }
+
+    /// Whether the header block names a mail field, whatever else it holds.
+    /// Enough for a message of an mbox file or a Maildir that holds mail: a
+    /// broken header line, which mail does carry, must not keep it out.
+    pub fn names_mail_field(data: &[u8]) -> bool {
+        header_lines(data).filter_map(field_name).any(is_mail_field)
+    }
+}
+
+/// The lines of a message before its first blank one, without their ends.
+fn header_lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    data.split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+}
+
+/// What stands before the colon of a header line.
+fn field_name(line: &[u8]) -> Option<&[u8]> {
+    let colon = line.iter().position(|byte| *byte == b':')?;
+    line.get(..colon).map(<[u8]>::trim_ascii_end)
+}
+
+fn is_mail_field(name: &[u8]) -> bool {
+    const FIELDS: &[&[u8]] = &[
+        b"From",
+        b"To",
+        b"Cc",
+        b"Bcc",
+        b"Sender",
+        b"Reply-To",
+        b"Subject",
+        b"Date",
+        b"Message-ID",
+        b"In-Reply-To",
+        b"References",
+        b"Received",
+        b"Return-Path",
+        b"Delivered-To",
+        b"Resent-From",
+        b"Resent-To",
+        b"MIME-Version",
+        b"Content-Type",
+    ];
+    FIELDS.iter().any(|field| name.eq_ignore_ascii_case(field))
+}
 
 /// The way a folder or an account is laid out as files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,6 +105,44 @@ pub enum ArchiveFormat {
     /// account is a Maildir++ tree: its inbox in the directory itself and
     /// every other folder in a Maildir named `.Parent.Child` below it.
     Maildir,
+}
+
+/// Maximum number of explicitly selected ids in a single export request.
+/// Folder and account exports have no such limit.
+pub const MAX_ARCHIVE_SELECTION: usize = 10_000;
+
+/// Which messages a folder export takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveFilter {
+    All,
+    Unread,
+    Starred,
+}
+
+/// What an archive reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ArchiveScope {
+    Account(AccountId),
+    Mailbox {
+        mailbox: MailboxId,
+        filter: ArchiveFilter,
+    },
+    /// One mbox in the requested order. Repeated ids are ignored. Folders,
+    /// threads and other copies of the same mail are never added implicitly.
+    /// Accepts one to [`MAX_ARCHIVE_SELECTION`] ids across accounts.
+    Messages(Vec<MessageId>),
+}
+
+/// How to handle original messages that are missing from the local cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveSource {
+    FetchMissing,
+    /// Never contact a server. Missing originals count as
+    /// [`ExportReport::unreadable`].
+    LocalOnly,
 }
 
 /// Where an export takes its messages from.
@@ -76,7 +195,8 @@ pub struct ExportRequest {
 /// How far a running export is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportProgress {
-    /// The [`ExportRequest::path`] of the export.
+    /// The output path supplied to the export query. For staged exports
+    /// this identifies the temporary file or directory.
     pub path: String,
     /// Messages dealt with, those left out included.
     pub done: u32,
@@ -102,36 +222,145 @@ pub struct ExportReport {
     /// Messages left out because they were deleted, here or on their server,
     /// while the export ran.
     pub skipped: u32,
-    /// Messages left out because their text could not be had: the server
-    /// refused it, or a move of the message has yet to reach the server.
+    /// Messages left out because their original was unavailable locally in
+    /// offline mode, the server refused it or a move had not reached it.
     #[serde(default)]
     pub unreadable: u32,
     /// Bytes of message text written (without the framing the format adds).
     pub bytes: u64,
 }
 
+/// Maximum number of originals checked on one explicit retry. Callers
+/// importing several files together share this budget across those files.
+pub const MAX_IMPORT_CHECKS: usize = 4096;
+
+/// A message without a Message-ID written before an import stopped. This
+/// only names a candidate. The engine checks the target and original bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportCheck {
+    /// Zero-based position in that import, counting skipped messages too.
+    pub position: u32,
+    pub mailbox: MailboxId,
+    pub message: MessageId,
+}
+
+/// The separate local destination confirmed for a POP3 Maildir++ inbox.
+/// A POP3 inbox itself is reserved for the server's downloaded messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pop3MaildirInbox {
+    pub name: String,
+    /// An explicitly chosen local folder. If absent, create a new one and
+    /// refuse a name that has since been taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox: Option<MailboxId>,
+    /// Number of messages at the root shown when the user confirmed.
+    pub messages: u32,
+}
+
+/// Exactly one source which the user asked to import or retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum MailImportSource {
+    File {
+        mailbox: MailboxId,
+        format: MessageFormat,
+        data: Bytes,
+    },
+    Maildir {
+        mailbox: MailboxId,
+        path: String,
+    },
+    MaildirTree {
+        account: AccountId,
+        path: String,
+    },
+    /// A tree with mail at its root for a POP3 account. Its other folders
+    /// keep their usual mapping and must not collide with the new inbox.
+    Pop3MaildirTree {
+        account: AccountId,
+        path: String,
+        inbox: Pop3MaildirInbox,
+    },
+}
+
+impl MailImportSource {
+    /// Decode a Maildir++ folder below the inbox. The picker and importer
+    /// must agree on every name that contributes messages to a tree.
+    pub fn maildir_folder(name: &str) -> Option<Vec<String>> {
+        fn decode(part: &str) -> Option<String> {
+            let mut bytes = part.bytes();
+            let mut out = Vec::with_capacity(part.len());
+            while let Some(byte) = bytes.next() {
+                if byte == b'%' {
+                    let hex = [bytes.next()?, bytes.next()?];
+                    if !hex.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+                } else {
+                    out.push(byte);
+                }
+            }
+            let value = String::from_utf8(out).ok()?;
+            (!value.trim().is_empty() && !value.chars().any(char::is_control)).then_some(value)
+        }
+
+        // The writer numbers paths that would collide on a case-insensitive
+        // file system. A literal percent sign inside a name is encoded as %25.
+        let mut name = name.strip_prefix('.')?;
+        if let Some((stem, number)) = name.rsplit_once("%~")
+            && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            name = stem;
+        }
+        name.split('.').map(decode).collect()
+    }
+}
+
 /// What an import of mail did
 /// ([`Event::MailImported`](crate::Event::MailImported)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
+    /// Echoed unchanged for [`Command::ImportMailTracked`](crate::Command::ImportMailTracked).
+    /// Other imports have no request identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Bytes>,
     pub account: AccountId,
     /// The folder the mail went into; `None` for a Maildir tree, which
     /// fills several.
     pub mailbox: Option<MailboxId>,
+    /// A POP3 tree's confirmed local inbox, pinned for a partial retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_inbox: Option<MailboxId>,
     /// Messages stored. They stay when the import then failed.
     pub stored: u32,
     /// Messages left out because their folder holds them, or the import
-    /// brought them before: the same Message-ID and the same content. A
-    /// message without a Message-ID is never left out.
+    /// brought them before: the same Message-ID and the same content.
+    /// Only an explicit retry can skip a message without a Message-ID,
+    /// when it still has the same original in the same folder.
     pub skipped: u32,
+    /// Files of a Maildir left out because none of their header lines is a
+    /// mail field.
+    #[serde(default)]
+    pub left_out: u32,
     /// Messages among the [`stored`](Self::stored) that may be in the folder
     /// twice now: it holds one with the same Message-ID, whose content could
     /// not be fetched from the server to compare.
     #[serde(default)]
     pub unconfirmed: u32,
+    /// On partial failure only, at most [`MAX_IMPORT_CHECKS`] local copies
+    /// from this source which a subsequent retry can check individually.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<ImportCheck>,
     /// Why the rest did not come in, when the import failed midway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+}
+
+impl ImportReport {
+    /// Length of a client-generated import request identifier.
+    pub const REQUEST_BYTES: usize = 16;
 }
 
 /// A folder's own say on whether its new mail is announced.
@@ -313,6 +542,9 @@ pub struct RestoredAccount {
 /// What [`Command::RestoreBackup`](crate::Command::RestoreBackup) did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreReport {
+    /// Echoed only for [`Command::RestoreBackupTracked`](crate::Command::RestoreBackupTracked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Bytes>,
     pub accounts: Vec<RestoredAccount>,
     /// Contacts added; those already in the address book are not repeated.
     pub contacts: u32,
@@ -329,6 +561,11 @@ pub struct RestoreReport {
     pub failure: Option<Failure>,
 }
 
+impl RestoreReport {
+    /// Length of a client-generated restore request identifier.
+    pub const REQUEST_BYTES: usize = ImportReport::REQUEST_BYTES;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +576,69 @@ mod tests {
         let json = serde_json::to_string(value).unwrap();
         let back: T = serde_json::from_str(&json).unwrap();
         assert_eq!(&back, value, "through {json}");
+    }
+
+    #[test]
+    fn maildir_folder_names_decode_escapes_and_refuse_empty_or_unreadable_parts() {
+        assert_eq!(
+            MailImportSource::maildir_folder(".Work.%E5%8F%91%E7%A5%A8%2E100%25"),
+            Some(vec!["Work".to_owned(), "发票.100%".to_owned()])
+        );
+        for bad in [
+            "cur",
+            ".A..B",
+            ".A%zz",
+            ".X%FF",
+            ".Empty.%20",
+            ".Bad%00",
+            ".Bad%+1",
+            ".100%",
+        ] {
+            assert_eq!(MailImportSource::maildir_folder(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn mail_headers_distinguish_legacy_messages_from_other_files() {
+        assert!(MessageFormat::has_mail_headers(
+            b"X-Old: value\nsUbJeCt : \xff\n folded\n\n\0binary"
+        ));
+        assert!(MessageFormat::has_mail_headers(b"From: a@example.org"));
+        assert!(MessageFormat::has_mail_headers(
+            b"Message-Id: <1@old>\r\n\r\n"
+        ));
+        for file in [
+            &b"Just some notes\n\nSubject: text"[..],
+            b"{\"subject\":\"notes\"}",
+            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            b"%PDF-1.7\nSubject: PDF\n",
+            b"Subject: \0broken\n\n",
+            b"From someone Mon Jan 1 01:02:03 2024\nSubject: mbox\n",
+        ] {
+            assert!(!MessageFormat::has_mail_headers(file));
+        }
+        // A member of an archive needs one mail field among its lines.
+        for member in [
+            &b"Subject: Hi\r\nlost its indent\r\n\r\n"[..],
+            b">From ada Mon Jan 1 01:02:03 2024\nDate : today\n",
+            b"X Bad: 1\nX-Nul: \0\nFrom: a@example.org\n\nbody",
+        ] {
+            assert!(!MessageFormat::has_mail_headers(member));
+            assert!(MessageFormat::names_mail_field(member));
+        }
+        for file in [
+            &b"Just some notes\n\nSubject: text"[..],
+            b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            b"  Subject: folded from nothing\n",
+        ] {
+            assert!(!MessageFormat::names_mail_field(file));
+        }
+        assert!(MessageFormat::is_mbox_separator(
+            b"From - Sat Dec  7 08:59:31 2024"
+        ));
+        assert!(!MessageFormat::is_mbox_separator(
+            b"From now on: send replies here"
+        ));
     }
 
     #[test]
@@ -388,15 +688,33 @@ mod tests {
                     .of(&EmailAddress::parse("ada@example.com").unwrap()),
             ],
         });
-        round_trip(&ImportReport {
+        round_trip(&MailImportSource::Pop3MaildirTree {
             account: AccountId::new(1),
-            mailbox: Some(MailboxId::new(4)),
+            path: "/tmp/ada".to_owned(),
+            inbox: Pop3MaildirInbox {
+                name: "Imported inbox".to_owned(),
+                mailbox: Some(MailboxId::new(4)),
+                messages: 23,
+            },
+        });
+        round_trip(&ImportReport {
+            request: Some(Bytes(vec![5; ImportReport::REQUEST_BYTES])),
+            account: AccountId::new(1),
+            mailbox: None,
+            local_inbox: Some(MailboxId::new(4)),
             stored: 20,
             skipped: 3,
+            left_out: 1,
             unconfirmed: 2,
+            checks: vec![ImportCheck {
+                position: 3,
+                mailbox: MailboxId::new(4),
+                message: MessageId::new(10),
+            }],
             failure: Some(Failure::new(crate::FailureKind::Unavailable, "disk")),
         });
         round_trip(&RestoreReport {
+            request: Some(Bytes(vec![7; RestoreReport::REQUEST_BYTES])),
             accounts: vec![RestoredAccount {
                 address: EmailAddress::parse("ada@example.com").unwrap(),
                 outcome: RestoredAccountOutcome::Added,
@@ -419,6 +737,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.accounts[0].outcome, RestoredAccountOutcome::Kept);
+        assert_eq!(report.request, None);
         assert!(report.issues.is_empty() && report.failure.is_none());
     }
 }

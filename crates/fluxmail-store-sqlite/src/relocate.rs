@@ -6,7 +6,7 @@
 //! since its place on the server is not known. [`relocate`] puts it where
 //! the server says, or back where it was.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use fluxmail_engine::{Relocated, Relocation, StorageError, Uid};
 use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
@@ -15,8 +15,9 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 use crate::attachment_usage;
 use crate::db::{backend, column, exec, query, write};
 use crate::entity::message;
+use crate::kept_records;
 use crate::marks;
-use crate::messages::summaries_in_order;
+use crate::messages::{delete_in, same_server_message_sql, summaries_in_order};
 use crate::uids;
 
 /// Where a message stands now.
@@ -93,16 +94,196 @@ fn holder_of_uid(
 }
 
 /// Deletes a message whose place `holder` has, and which gets its marks and
-/// the files kept of it.
+/// the files kept of it. Returns whether calendar events followed.
 fn yield_to(
     db: &impl ConnectionTrait,
     id: MessageId,
     holder: i64,
     marked: &mut BTreeSet<i64>,
-) -> Result<(), StorageError> {
+    meetings: &mut Option<HashSet<i64>>,
+) -> Result<bool, StorageError> {
+    let relinked = hand_over_local(db, id, holder, marked, meetings)?;
+    delete(db, id)?;
+    Ok(relinked)
+}
+
+fn hand_over_local(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    holder: i64,
+    marked: &mut BTreeSet<i64>,
+    meetings: &mut Option<HashSet<i64>>,
+) -> Result<bool, StorageError> {
     marks::hand_over(db, id.get(), holder, marked)?;
+    // A later label can lack the tags and snooze the person set here.
+    // Leave its own active snooze alone and never re-arm one already ended.
+    let visible = exec(
+        db,
+        "UPDATE messages AS kept SET
+             snoozed_until = coalesce(kept.snoozed_until, CASE
+                WHEN kept.returned_at IS NULL OR old.snoozed_until > kept.returned_at
+                THEN old.snoozed_until END),
+             returned_at = CASE WHEN kept.returned_at IS NULL OR old.returned_at > kept.returned_at
+                                THEN old.returned_at ELSE kept.returned_at END,
+             tags = (SELECT json_group_array(value) FROM (
+                 SELECT value FROM json_each(old.tags)
+                 UNION SELECT value FROM json_each(kept.tags) ORDER BY value))
+         FROM messages AS old WHERE old.id = ? AND kept.id = ?
+           AND ((old.snoozed_until IS NOT NULL AND kept.snoozed_until IS NULL
+                 AND (kept.returned_at IS NULL OR old.snoozed_until > kept.returned_at))
+             OR (old.returned_at IS NOT NULL
+                 AND (kept.returned_at IS NULL OR old.returned_at > kept.returned_at))
+             OR (old.tags <> '[]' AND old.tags <> kept.tags))",
+        vec![id.get().into(), holder.into()],
+    )? > 0;
+    crate::organizer::hand_over(db, id, MessageId::new(holder))?;
+    let relinked = relink_events(db, id, holder, meetings)?;
     attachment_usage::hand_over(db, id.get(), holder)?;
-    delete(db, id)
+    // Keep the earliest pending reply reminder. An already-fired one
+    // must never supersede a reminder that is still waiting.
+    let changed = exec(
+        db,
+        "INSERT INTO reply_reminders (message_id, account_id, due, fired)
+         SELECT ?, account_id, due, fired FROM reply_reminders WHERE message_id = ?
+         ON CONFLICT(message_id) DO UPDATE SET due = excluded.due, fired = excluded.fired
+         WHERE (excluded.fired, excluded.due) < (reply_reminders.fired, reply_reminders.due)",
+        vec![holder.into(), id.get().into()],
+    )? > 0;
+    if changed {
+        exec(
+            db,
+            "UPDATE messages SET follow_up_done = NULL,
+               follow_up_due = (SELECT due FROM reply_reminders WHERE message_id = ?1)
+             WHERE id = ?1",
+            vec![holder.into()],
+        )?;
+    }
+    if visible || changed {
+        marked.insert(holder);
+    }
+    Ok(relinked)
+}
+
+/// The messages calendar events name, by the series or one occurrence.
+const MEETINGS: &str = "
+    SELECT message_id FROM calendar_events WHERE message_id IS NOT NULL
+    UNION
+    SELECT json_extract(o.value, '$.message')
+    FROM calendar_events AS e, json_each(e.overrides) AS o
+    WHERE json_type(o.value, '$.message') = 'integer'";
+
+/// Points the events of local calendars and of the account's invitation
+/// calendar, the series or one occurrence, at the copy that stays. Returns
+/// whether any did.
+///
+/// Finding them by an occurrence reads the calendar, so `meetings` holds the
+/// messages events name: read once a batch, when the first copy of it merges.
+fn relink_events(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    holder: i64,
+    meetings: &mut Option<HashSet<i64>>,
+) -> Result<bool, StorageError> {
+    let meetings = match meetings {
+        Some(meetings) => meetings,
+        unread => unread.insert(
+            query(db, MEETINGS, Vec::new())?
+                .iter()
+                .map(|row| column(row, "message_id"))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    if !meetings.contains(&id.get()) {
+        return Ok(false);
+    }
+    let relinked = exec(
+        db,
+        "UPDATE calendar_events SET
+             message_id = CASE WHEN message_id = ?1 THEN ?2 ELSE message_id END,
+             overrides = (
+                 SELECT json_group_array(json(CASE
+                     WHEN json_extract(o.value, '$.message') = ?1
+                     THEN json_set(o.value, '$.message', ?2) ELSE o.value END) ORDER BY o.key)
+                 FROM json_each(overrides) AS o)
+         WHERE (message_id = ?1 OR EXISTS (
+                 SELECT 1 FROM json_each(overrides) AS o
+                 WHERE json_extract(o.value, '$.message') = ?1))
+           AND calendar_id IN (
+                 SELECT id FROM calendars
+                 WHERE parking = 0 AND (kind = 'local' OR kind = 'invitations' AND account_id = (
+                     SELECT b.account_id FROM messages AS m
+                     JOIN mailboxes AS b ON b.id = m.mailbox_id
+                     WHERE m.id = ?2)))",
+        vec![id.get().into(), holder.into()],
+    )? > 0;
+    if relinked {
+        meetings.insert(holder);
+    }
+    Ok(relinked)
+}
+
+/// Remote clients can remove one label while the same server message is
+/// still stored under others. A manual deletion never enters this path.
+/// Also returns whether a kept task reminder came back.
+pub(crate) fn remove_synced_copies(
+    db: &DatabaseConnection,
+    ids: &[MessageId],
+) -> Result<(Vec<MessageSummary>, bool), StorageError> {
+    if ids.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let same = same_server_message_sql("c", "m");
+    // Look up siblings only for messages carrying local work. The whole
+    // batch, including later delete chunks, is excluded from the outset.
+    let sql = format!(
+        "WITH gone(id) AS MATERIALIZED (SELECT value FROM json_each(?)),
+         meetings(id) AS MATERIALIZED ({MEETINGS})
+         SELECT m.id, (
+             SELECT c.id FROM messages c
+             JOIN mailboxes cb ON cb.id = c.mailbox_id
+             WHERE cb.account_id = b.account_id AND cb.local = 0 AND c.pending = 0
+                AND c.draft = m.draft AND {same}
+                AND c.id NOT IN (SELECT id FROM gone)
+             ORDER BY cb.role IN ('trash', 'junk', 'drafts'), cb.role = 'all', c.id
+             LIMIT 1
+         ) AS holder
+         FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         WHERE m.id IN (SELECT id FROM gone)
+           AND b.local = 0 AND m.pending = 0
+           AND length(coalesce(m.remote_id, m.email_id)) > 0
+           AND (m.snoozed_until IS NOT NULL OR m.returned_at IS NOT NULL OR m.tags <> '[]'
+             OR m.pinned = 1 OR m.set_aside = 1 OR m.muted = 1 OR m.screening <> 0
+             OR EXISTS (SELECT 1 FROM message_records WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM unsubscribe_requests WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM reply_reminders WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM attachment_pins WHERE message_id = m.id)
+             OR m.id IN (SELECT id FROM meetings))
+         ORDER BY m.id"
+    );
+    let gone: Vec<i64> = ids.iter().map(|id| id.get()).collect();
+    write(db, |txn| {
+        let mut changed = BTreeSet::new();
+        let mut handed = HashSet::new();
+        let mut meetings = None;
+        for row in query(txn, &sql, vec![crate::convert::encode(&gone)?.into()])? {
+            if let Some(holder) = column::<Option<i64>>(&row, "holder")? {
+                let id = MessageId::new(column(&row, "id")?);
+                hand_over_local(txn, id, holder, &mut changed, &mut meetings)?;
+                changed.insert(holder);
+                handed.insert(id);
+            }
+        }
+        // No copy is known to be the same on the server: keep what there is.
+        let orphans: Vec<MessageId> = ids
+            .iter()
+            .copied()
+            .filter(|id| !handed.contains(id))
+            .collect();
+        let kept = kept_records::keep(txn, &orphans)?;
+        delete_in(txn, ids)?;
+        let alarm = kept_records::claim_stored(txn, &kept, &mut changed)?;
+        Ok((marked_summaries(txn, changed)?, alarm))
+    })
 }
 
 /// The summaries of `marked`, by id, those deleted since left out.
@@ -132,18 +313,20 @@ pub(crate) fn move_messages(
     ids: &[MessageId],
     to: MailboxId,
     pending: bool,
-) -> Result<Relocated, StorageError> {
+) -> Result<(Relocated, bool), StorageError> {
     if ids.is_empty() {
-        return Ok(Relocated::default());
+        return Ok(Default::default());
     }
     write(db, |txn| {
         let Some(account) = account_of(txn, to)? else {
-            return Ok(Relocated::default());
+            return Ok(Default::default());
         };
         let (mut top, mut bottom) = (None, None);
         let mut moved = Vec::with_capacity(ids.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
+        let (mut meetings, mut relinked) = (None, false);
+        let mut alarm = false;
         for &id in ids {
             let Some(from) = source(txn, id)? else {
                 continue;
@@ -155,7 +338,8 @@ pub(crate) fn move_messages(
             if let Some(remote) = &from.remote_id
                 && let Some(holder) = holder_of_remote(txn, to, remote, Some(id.get()))?
             {
-                yield_to(txn, id, holder, &mut marked)?;
+                relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
+                alarm |= kept_records::claim_restored(txn, from.mailbox, holder, &mut marked)?;
                 dropped.push(id);
                 continue;
             }
@@ -169,13 +353,20 @@ pub(crate) fn move_messages(
                 "UPDATE messages SET mailbox_id = ?, uid = ?, pending = ? WHERE id = ?",
                 vec![to.get().into(), uid.into(), pending.into(), id.get().into()],
             )?;
+            alarm |= kept_records::claim_restored(txn, from.mailbox, id.get(), &mut marked)?;
             moved.push(id.get());
         }
-        Ok(Relocated {
+        // Those in `moved` are read as they are now already.
+        for id in &moved {
+            marked.remove(id);
+        }
+        let done = Relocated {
             moved: summaries_in_order(txn, &moved)?,
             dropped,
             marked: marked_summaries(txn, marked)?,
-        })
+            relinked,
+        };
+        Ok((done, alarm))
     })
 }
 
@@ -218,12 +409,12 @@ pub(crate) fn copy_messages(
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
                      priority, sensitivity, list_id, unsubscribe_hint, category, saved_at,
-                     arrived_at, muted, remote_id, email_id, pending, dirty)
+                     arrived_at, muted, remote_id, email_id, pending, dirty, body_indexed)
                  SELECT ?, ?, subject, sender, recipients, cc, date,
                      seen, flagged, answered, draft, forwarded, keywords, tags, size,
                      has_attachments, preview, focused, follow_up_due, follow_up_done, thread,
                      priority, sensitivity, list_id, unsubscribe_hint, category, saved_at,
-                     arrived_at, muted, ?, email_id, ?, 0
+                     arrived_at, muted, ?, email_id, ?, 0, body_indexed
                  FROM messages WHERE id = ?
                  RETURNING id",
                 vec![
@@ -280,14 +471,16 @@ fn copy_attachments(db: &impl ConnectionTrait, from: i64, to: i64) -> Result<(),
 pub(crate) fn relocate(
     db: &DatabaseConnection,
     moves: &[Relocation],
-) -> Result<Relocated, StorageError> {
+) -> Result<(Relocated, bool), StorageError> {
     if moves.is_empty() {
-        return Ok(Relocated::default());
+        return Ok(Default::default());
     }
     write(db, |txn| {
         let mut moved = Vec::with_capacity(moves.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
+        let (mut meetings, mut relinked) = (None, false);
+        let mut alarm = false;
         for relocation in moves {
             let id = relocation.id;
             let Some(from) = source(txn, id)? else {
@@ -326,15 +519,8 @@ pub(crate) fn relocate(
                        AND moved.saved_at > COALESCE(messages.saved_at, messages.date)",
                     vec![id.get().into(), holder.into()],
                 )?;
-                exec(
-                    txn,
-                    "UPDATE messages SET returned_at = moved.returned_at
-                     FROM (SELECT returned_at FROM messages WHERE id = ?) AS moved
-                     WHERE messages.id = ?
-                       AND moved.returned_at > COALESCE(messages.returned_at, 0)",
-                    vec![id.get().into(), holder.into()],
-                )?;
-                yield_to(txn, id, holder, &mut marked)?;
+                relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
+                alarm |= kept_records::claim_restored(txn, from.mailbox, holder, &mut marked)?;
                 dropped.push(id);
                 continue;
             }
@@ -361,12 +547,19 @@ pub(crate) fn relocate(
                     ],
                 )?;
             }
+            alarm |= kept_records::claim_restored(txn, from.mailbox, id.get(), &mut marked)?;
             moved.push(id.get());
         }
-        Ok(Relocated {
+        // Those in `moved` are read as they are now already.
+        for id in &moved {
+            marked.remove(id);
+        }
+        let done = Relocated {
             moved: summaries_in_order(txn, &moved)?,
             dropped,
             marked: marked_summaries(txn, marked)?,
-        })
+            relinked,
+        };
+        Ok((done, alarm))
     })
 }

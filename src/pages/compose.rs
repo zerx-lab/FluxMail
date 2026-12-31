@@ -2,28 +2,31 @@
 //! Markdown with live split preview, file attachments, full-row sender picker,
 //! and recipient chips with contact suggestions and address-book selection.
 
-mod csv;
 mod delivery;
 mod editing;
 mod files;
 mod key_lookup;
+mod meeting;
 mod merge;
 mod options;
+mod preflight;
 mod recipients;
 mod security;
+mod sender;
 mod templates;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
 use fluxmail_proto::{
-    AccountId, AttachmentContent, ComposeId, Correspondent, Draft, NewAttachment, Priority,
-    Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, ScheduledSend,
+    AttachmentContent, ComposeId, Correspondent, Draft, Event, NewAttachment, NewInvitation,
+    Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, QuotedBody,
+    ScheduledSend,
 };
 use nsh_core::{element::create_root, file_dialog::FileDialog, prelude::*};
 
@@ -42,7 +45,7 @@ use crate::{
     extensions::{ComposeContext, SlotId, SurfaceId, ensure_extensions},
     i18n::tr,
     mail_security::format_file_size,
-    nav::{ComposeRequest, MailTarget, Nav, ensure_nav},
+    nav::{ComposeRequest, MailTarget, Nav, ensure_nav, new_draft},
     picked_file::PickedFile,
     recipient::recipient_address,
     store::{
@@ -104,6 +107,8 @@ fn attachment_size(attachment: &NewAttachment) -> Option<u64> {
 struct Prepared {
     senders: Vec<ComposeSender>,
     quote: Option<Rc<Draft>>,
+    /// `quote` without the signature it was made with, when it holds one.
+    unsigned: Option<Rc<QuotedBody>>,
     initial_body: Option<SharedString>,
     initial_to: Vec<Correspondent>,
 }
@@ -123,6 +128,8 @@ struct ComposeSnapshot {
     show_cc: bool,
     show_bcc: bool,
     subject: String,
+    meeting: Option<NewInvitation>,
+    meeting_source: Option<meeting::Source>,
     editor_mode: EditorMode,
     md_preview: bool,
     markdown: String,
@@ -135,6 +142,7 @@ struct ComposeSnapshot {
     protection_chosen: bool,
     delivery: DeliveryChoice,
     schedule: Option<ScheduledSend>,
+    sealed: bool,
     dirty: Cell<bool>,
 }
 
@@ -695,6 +703,7 @@ impl ComposeSession {
             };
             let fields = self.active_fields.try_with(|slot| slot.clone()).flatten()?;
             prepared.quote = fields.quote.try_get()?;
+            prepared.unsigned = fields.unsigned.try_get()?;
             Some(ComposeSnapshot {
                 prepared,
                 sender: fields.sender.try_get()?,
@@ -707,6 +716,8 @@ impl ComposeSession {
                 show_cc: fields.show_cc.try_get()?,
                 show_bcc: fields.show_bcc.try_get()?,
                 subject: fields.subject.try_get()?,
+                meeting: fields.meeting.try_get()?,
+                meeting_source: fields.meeting_source.try_get()?,
                 editor_mode: self.editor_mode.try_get()?,
                 md_preview: self.md_preview.try_get()?,
                 markdown: fields.markdown.try_get()?,
@@ -719,6 +730,7 @@ impl ComposeSession {
                 protection_chosen: fields.protection_chosen.try_get()?,
                 delivery: fields.delivery.try_get()?,
                 schedule: fields.schedule.try_get()?,
+                sealed: fields.sealed.try_get()?,
                 dirty: Cell::new(self.dirty.try_get().unwrap_or(false)),
             })
         })
@@ -939,6 +951,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders: new_senders(store, place).await?,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to: Vec::new(),
             });
@@ -953,6 +966,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to: Vec::new(),
             });
@@ -962,6 +976,7 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders: new_senders(store, place).await?,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to,
             });
@@ -971,18 +986,34 @@ async fn prepare_request(
             return Ok(Prepared {
                 senders: new_senders(store, place).await?,
                 quote: None,
+                unsigned: None,
                 initial_body: None,
                 initial_to,
             });
         }
         ComposeRequest::Edit(edited) => {
             let mut senders = store.compose_senders().await?;
-            // Stable, so the others keep their order after its own.
-            senders.sort_by_key(|sender| Some(sender.identity) != edited.draft.identity);
-            store.adopt_draft(compose, edited.replaces);
+            // Opening an outbox entry may take long enough for its sender
+            // to change. Keep the original choice until the writer changes it.
+            if let (Some(identity), Some(address)) =
+                (edited.draft.identity, &edited.draft.expected_sender)
+            {
+                put_sender_first(
+                    &mut senders,
+                    ComposeSender {
+                        account: edited.draft.account,
+                        mailbox: edited.mailbox,
+                        identity,
+                        address: address.clone().into(),
+                    },
+                );
+            } else {
+                senders.sort_by_key(|sender| Some(sender.identity) != edited.draft.identity);
+            }
             return Ok(Prepared {
                 senders,
                 quote: Some(Rc::clone(&edited.draft)),
+                unsigned: None,
                 initial_body: None,
                 initial_to: Vec::new(),
             });
@@ -991,21 +1022,34 @@ async fn prepare_request(
         ComposeRequest::ReplyAll(message, body) => (message, QuoteKind::ReplyAll, body),
         ComposeRequest::Forward(message) => (message, QuoteKind::ForwardInline, None),
     };
+    let current = store.draft_read();
     let request = quote_request(store, message, kind, compose).await?;
-    let (quote, sender) = store.prepare_quote(request).await?;
-    let mut senders = store.compose_senders().await.unwrap_or_default();
-    if !senders.iter().any(|s| s.identity == sender.identity) {
-        senders.insert(0, sender.clone());
-    } else if let Some(pos) = senders.iter().position(|s| s.identity == sender.identity) {
-        let chosen = senders.remove(pos);
-        senders.insert(0, chosen);
-    }
+    let (quote, unsigned) = store.quoted_draft(request).await?;
+    current(&quote)?;
+    let (quote, senders) = if Store::quote_needs_sender(&quote) {
+        // Keep the original account first in the menu, without picking it.
+        let mut senders = store.compose_senders().await?;
+        senders.sort_by_key(|sender| sender.account != quote.account);
+        (quote, senders)
+    } else {
+        let (quote, sender) = store.resolve_quote(quote).await?;
+        let mut senders = store.compose_senders().await.unwrap_or_default();
+        put_sender_first(&mut senders, sender);
+        (quote, senders)
+    };
+    current(&quote)?;
     Ok(Prepared {
         senders,
         quote: Some(Rc::new(quote)),
+        unsigned: unsigned.map(Rc::new),
         initial_body,
         initial_to: Vec::new(),
     })
+}
+
+fn put_sender_first(senders: &mut Vec<ComposeSender>, chosen: ComposeSender) {
+    senders.retain(|sender| sender.identity != chosen.identity);
+    senders.insert(0, chosen);
 }
 
 async fn quote_request(
@@ -1106,11 +1150,14 @@ impl FileProblem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Issue {
     NoRecipient,
+    Meeting(&'static str),
     InvalidAddress(&'static str),
     /// Named in a visible field, but gets a blind copy already.
     AlreadyBlind(SharedString),
-    /// The address confirmed for the attached files is gone.
+    /// The account or selected address changed while the editor was open.
     SenderMissing,
+    MailboxChanged,
+    ChooseQuoteSender,
     /// Every file of the last pick that could not be attached, or the one
     /// that could not be sent.
     Files(Vec<FileProblem>),
@@ -1136,6 +1183,7 @@ impl Issue {
     fn text(&self) -> SharedString {
         match self {
             Self::NoRecipient => nsh_core::t!("compose.recipient_required"),
+            Self::Meeting(key) => nsh_core::t!(*key),
             Self::InvalidAddress(field) => {
                 nsh_core::t!("compose.recipient_invalid", field = nsh_core::t!(*field))
             }
@@ -1143,6 +1191,8 @@ impl Issue {
                 nsh_core::t!("compose.recipient_blind", address = address)
             }
             Self::SenderMissing => nsh_core::t!("compose.files.sender_missing"),
+            Self::MailboxChanged => nsh_core::t!("compose.mailbox.changed"),
+            Self::ChooseQuoteSender => nsh_core::t!("compose.quote.choose_sender"),
             Self::Files(problems) => problems
                 .iter()
                 .map(FileProblem::text)
@@ -1172,7 +1222,11 @@ impl Issue {
     fn about_recipients(&self) -> bool {
         matches!(
             self,
-            Self::NoRecipient | Self::InvalidAddress(_) | Self::AlreadyBlind(_)
+            Self::NoRecipient
+                | Self::MailboxChanged
+                | Self::InvalidAddress(_)
+                | Self::AlreadyBlind(_)
+                | Self::Meeting(meeting::BLIND | meeting::SELF | meeting::DUPLICATE)
         )
     }
 }
@@ -1181,6 +1235,10 @@ impl Issue {
 struct ComposeFields {
     sender: Signal<ComposeSender>,
     quote: Signal<Option<Rc<Draft>>>,
+    /// [`Prepared::unsigned`] of the latest quote.
+    unsigned: Signal<Option<Rc<QuotedBody>>>,
+    /// The quote may hold what was encrypted, and no message says so any more.
+    sealed: Signal<bool>,
     to_chips: Signal<Vec<Correspondent>>,
     to_input: Signal<String>,
     cc_chips: Signal<Vec<Correspondent>>,
@@ -1190,6 +1248,10 @@ struct ComposeFields {
     show_cc: Signal<bool>,
     show_bcc: Signal<bool>,
     subject: Signal<String>,
+    meeting: Signal<Option<NewInvitation>>,
+    // Only the original calendar handoff owns this exclusion. An editor
+    // restored after a tab switch or Undo keeps its current association.
+    meeting_source: Signal<Option<meeting::Source>>,
     rich_doc: RichDocSession,
     markdown: Signal<String>,
     attachments: Signal<Vec<AttachedFile>>,
@@ -1268,6 +1330,8 @@ impl ComposeFields {
             bcc_input: signal(String::new()),
             show_cc: signal(show_cc),
             show_bcc: signal(show_bcc),
+            meeting: signal(original.and_then(|draft| draft.invitation.clone())),
+            meeting_source: signal(None),
             subject: signal(
                 original
                     .map(|draft| draft.subject.clone())
@@ -1284,6 +1348,8 @@ impl ComposeFields {
             delivery: signal(DeliveryChoice::default()),
             schedule: signal(None),
             quote: signal(quote),
+            unsigned: signal(None),
+            sealed: signal(false),
         }
     }
 
@@ -1300,6 +1366,8 @@ impl ComposeFields {
             show_cc: signal(snap.show_cc),
             show_bcc: signal(snap.show_bcc),
             subject: signal(snap.subject.clone()),
+            meeting: signal(snap.meeting.clone()),
+            meeting_source: signal(snap.meeting_source),
             rich_doc: snap.rich_doc.clone(),
             markdown: signal(snap.markdown.clone()),
             attachments: signal(snap.attachments.clone()),
@@ -1310,6 +1378,8 @@ impl ComposeFields {
             protection_chosen: signal(snap.protection_chosen),
             delivery: signal(snap.delivery),
             schedule: signal(snap.schedule),
+            unsigned: signal(snap.prepared.unsigned.clone()),
+            sealed: signal(snap.sealed),
         }
     }
 
@@ -1335,7 +1405,10 @@ impl ComposeFields {
         quote: Option<&Draft>,
         mode: EditorMode,
         action: Action,
-    ) -> Result<Draft, Issue> {
+    ) -> Result<(Draft, preflight::Review), Issue> {
+        if quote.is_some_and(Store::quote_needs_sender) {
+            return Err(Issue::ChooseQuoteSender);
+        }
         let RecipientLists { to, cc, bcc } = self.recipients().for_draft(quote)?;
         if action.sends() && to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(Issue::NoRecipient);
@@ -1354,6 +1427,11 @@ impl ComposeFields {
         draft.cc = cc;
         draft.bcc = bcc;
         draft.subject = self.subject.get_untracked();
+        draft.invitation = self
+            .meeting
+            .get_untracked()
+            .map(|invitation| meeting::prepare(invitation, &draft, sender.address.as_str(), action))
+            .transpose()?;
         draft.priority = self.priority.get_untracked();
         draft.request_receipt = self.request_receipt.get_untracked();
         draft.protection = self.protection.get_untracked();
@@ -1363,8 +1441,13 @@ impl ComposeFields {
             .with_untracked(|files| files.iter().map(|f| f.attachment.clone()).collect());
 
         let (entered_html, entered_text) = self.entered_body(mode);
+        let review = if action.sends() {
+            preflight::Review::for_message(&draft, &entered_text, &entered_html, quote)
+        } else {
+            preflight::Review::default()
+        };
         apply_body_to_draft(&mut draft, &entered_text, &entered_html);
-        Ok(draft)
+        Ok((draft, review))
     }
 
     fn entered_body(&self, mode: EditorMode) -> (String, String) {
@@ -1453,8 +1536,24 @@ fn compose_surface(
                                         prepared.initial_body.as_ref(),
                                         &prepared.initial_to,
                                     );
+                                    fields.unsigned.set(prepared.unsigned.clone());
                                     if let ComposeRequest::Edit(edited) = &*s.request.borrow() {
                                         editing::resume(store, &fields, edited);
+                                        let draft = &edited.draft;
+                                        // What a forward saved as a draft looks like: no header
+                                        // of it names the original.
+                                        fields.sealed.set(
+                                            draft.protection.is_some_and(|option| option.encrypt)
+                                                && draft.reply_of.is_none()
+                                                && draft.forward_of.is_none()
+                                                && (draft.text.is_some() || draft.html.is_some()),
+                                        );
+                                        if let crate::nav::ReviewSource::Meeting(id, instance) =
+                                            &edited.source
+                                            && edited.draft.invitation.is_some()
+                                        {
+                                            fields.meeting_source.set(Some((*id, *instance)));
+                                        }
                                     }
                                     files::receive_handoff(&s, &fields);
                                     fields
@@ -1545,9 +1644,9 @@ fn compose_editor_body(
     };
     let busy = session.busy;
     let requoting = signal(false);
-    let catalog_open = signal(false);
+    let catalog_open = signal(None);
     let editing_busy = signal(busy.get_untracked() || requoting.get_untracked());
-    effect(move || editing_busy.set(busy.get() || requoting.get() || catalog_open.get()));
+    effect(move || editing_busy.set(busy.get() || requoting.get() || catalog_open.get().is_some()));
     let dirty = session.dirty;
     let pending = session.pending;
     let issue = session.issue;
@@ -1560,6 +1659,11 @@ fn compose_editor_body(
     let compose = session.compose;
     let quote = fields.quote;
     let cache = session.cache;
+    let senders = sender_choices(store, prepared.senders);
+    let sender = fields.sender;
+    // The selected sender belongs to the writer's snapshot. Refreshing
+    // the menu must never make a new delegated mailbox the active sender.
+    let retired = computed(move || sender.with(|from| !store.sender_current(from)));
 
     // The writer sends the attachments although they could not be checked.
     // It holds until the message is edited or gets another file.
@@ -1598,13 +1702,7 @@ fn compose_editor_body(
         quote,
         protection: fields.protection,
         chosen: fields.protection_chosen,
-        // What a forward saved as a draft looks like: no header of it names
-        // the original.
-        sealed: matches!(&*session.request.borrow(), ComposeRequest::Edit(edited)
-            if was_encrypted == Some(true)
-                && edited.draft.reply_of.is_none()
-                && edited.draft.forward_of.is_none()
-                && (edited.draft.text.is_some() || edited.draft.html.is_some())),
+        sealed: fields.sealed,
         was_encrypted,
         busy: editing_busy,
         edit: mark_dirty,
@@ -1636,12 +1734,38 @@ fn compose_editor_body(
     let picker = signal(None);
     let schedule_open = signal(false);
     let templates_open = signal(false);
+    let receipts = match &*session.request.borrow() {
+        ComposeRequest::Edit(edited) => match &edited.source {
+            crate::nav::ReviewSource::Receipts(rows) => Some((
+                edited.draft.account,
+                edited.mailbox,
+                stored(Rc::clone(rows)),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    let originals_unavailable =
+        move || receipts.is_some_and(|(id, epoch, _)| store.sender_epoch(id) != epoch);
+    let receipts = receipts.map(|(id, _, sources)| (id, sources));
+    let meeting = meeting::Control::new(
+        fields.meeting,
+        editing_busy,
+        quote.with_untracked(|quote| {
+            quote
+                .as_ref()
+                .is_none_or(|draft| draft.reply_of.is_none() && draft.forward_of.is_none())
+        }),
+        fields.meeting_source,
+    );
     let fields_for_submit = fields.clone();
     let session_for_submit = session.clone();
     // Undo needs a place that opens the composer again.
     let undo_place = cache.and_then(|cache| Some((cache.nav?, cache)));
     let submit: Rc<dyn Fn(Action)> = Rc::new(move |action: Action| {
         if busy.get_untracked()
+            || retired.get_untracked()
+            || meeting.editing()
             || requoting.get_untracked()
             || picker.get_untracked().is_some()
             || importing.get_untracked()
@@ -1649,7 +1773,7 @@ fn compose_editor_body(
             return;
         }
         let mode = editor_mode.get_untracked();
-        let mut draft = match quote.with_untracked(|quote| {
+        let (mut draft, mut review) = match quote.with_untracked(|quote| {
             fields_for_submit.build_draft(compose, quote.as_deref(), mode, action)
         }) {
             Ok(draft) => draft,
@@ -1657,6 +1781,16 @@ fn compose_editor_body(
                 issue.set(Some(err));
                 return;
             }
+        };
+        let policy = if action.sends() {
+            let Some(policy) = store.recipient_policy(draft.account) else {
+                issue.set(Some(Issue::SenderMissing));
+                return;
+            };
+            review.external = policy.review_draft(&draft);
+            Some(policy)
+        } else {
+            None
         };
         if let Some(cache) = cache
             && !cache.begin(compose.0, action)
@@ -1674,6 +1808,10 @@ fn compose_editor_body(
         } else {
             security.check(action.sends())
         };
+        let review_keys = draft
+            .protection
+            .filter(|_| !review.is_empty())
+            .map(|option| (security.snapshot(action.sends()), option));
         let protection = fields_for_submit.protection;
         let sender = fields_for_submit.sender.get_untracked();
         let leases = fields_for_submit.attachments.with_untracked(|files| {
@@ -1790,23 +1928,58 @@ fn compose_editor_body(
                     }
                 }
             }
-            if draft
-                .attachments
-                .iter()
-                .any(|file| files::source(file).is_some())
-            {
-                let senders = store.compose_senders().await;
-                if called_off.get() {
-                    return;
-                }
-                if !senders.is_ok_and(|senders| senders.contains(&sender)) {
+            let current = store.compose_senders().await;
+            if called_off.get() {
+                return;
+            }
+            match current {
+                Ok(current) if current.contains(&sender) => {}
+                Ok(current) => {
+                    senders.try_set(current);
                     stop(Issue::SenderMissing);
                     return;
                 }
+                Err(error) => {
+                    end_submission();
+                    store.report("compose.sender_check_failed", error);
+                    return;
+                }
+            }
+            if let Some((keys, option)) = review_keys {
+                wait_for(Wait::Keys);
+                let blocked = keys.blocker(option).await;
+                if called_off.get() {
+                    return;
+                }
+                if let Some(reason) = blocked {
+                    stop(Issue::Protection(reason.into()));
+                    return;
+                }
+            }
+            if !review.is_empty() {
+                if let Some(invitation) = &draft.invitation {
+                    review.conflict = meeting.conflict(store, invitation).await;
+                    if called_off.get() {
+                        return;
+                    }
+                }
+                waiting.try_set(None);
+                if !review.confirm(store, &sender, action).await {
+                    end_submission();
+                    return;
+                }
+            }
+            if past() {
+                stop(Issue::SchedulePast);
+                return;
+            }
+            if !store.sender_current(&sender) {
+                stop(Issue::MailboxChanged);
+                return;
             }
             // One still being saved would arrive after the message is gone.
             wait_for(Wait::Draft);
-            if store.withdraw_draft_saves(compose).await {
+            if store.withdraw_draft_saves(compose, &sender).await {
                 if let Some(cache) = cache {
                     cache.mark_dirty(compose.0);
                 }
@@ -1817,8 +1990,16 @@ fn compose_editor_body(
             }
             waiting.try_set(None);
 
+            if let Some(invite) = &draft.invitation
+                && let Err(problem) = meeting::check_time(invite, action)
+            {
+                stop(problem);
+                return;
+            }
             let protected = draft.protection.is_some();
-            let result = store.queue_composition(draft, submission, &sender).await;
+            let result = store
+                .queue_composition(draft, submission, &sender, policy.as_ref())
+                .await;
             drop(leases);
             batch(|| {
                 end_submission();
@@ -1888,7 +2069,9 @@ fn compose_editor_body(
         ),
         None => nsh_core::t!("compose.schedule.open"),
     };
-    let unavailable = move || editing_busy.get() || picker.get().is_some() || importing.get();
+    let unavailable =
+        move || retired.get() || editing_busy.get() || picker.get().is_some() || importing.get();
+    let letters_only = move || unavailable() || meeting.active();
 
     let attachments_sig = fields.attachments;
     let next_attachment_id = fields.next_attachment_id;
@@ -1908,15 +2091,27 @@ fn compose_editor_body(
             );
         });
     }
-    let open_catalog = move || {
-        if !untracked(unavailable) {
+    let open_catalog = move |source| {
+        if !untracked(unavailable)
+            && (source != files::Catalog::Receipts || !untracked(originals_unavailable))
+        {
             batch(|| {
                 importing.set(true);
-                catalog_open.set(true);
+                catalog_open.set(Some(source));
             });
         }
     };
-    let catalog = files::picker(catalog_open, &session, &fields, send_uninspected);
+    effect(move || {
+        if let Some(source) = catalog_open.get()
+            && (retired.get() || source == files::Catalog::Receipts && originals_unavailable())
+        {
+            batch(|| {
+                catalog_open.set(None);
+                importing.set(false);
+            });
+        }
+    });
+    let catalog = files::picker(catalog_open, &session, &fields, send_uninspected, receipts);
     let attach_files = move || {
         if busy.get_untracked() || requoting.get_untracked() || importing.get_untracked() {
             return;
@@ -2099,6 +2294,15 @@ fn compose_editor_body(
             }))
             .child(
                 ui::menu(trigger.test_id("compose-attachment-source"), false)
+                    .children(receipts.map(|_| {
+                        ui::menu_item(
+                            Some(Icon::FileText),
+                            tr("office.originals.action"),
+                            move || open_catalog(files::Catalog::Receipts),
+                        )
+                        .test_id("compose-claim-files")
+                        .disabled(move || unavailable() || originals_unavailable())
+                    }))
                     .child(
                         ui::menu_item(
                             Some(Icon::Paperclip),
@@ -2111,7 +2315,7 @@ fn compose_editor_body(
                         ui::menu_item(
                             Some(Icon::FileText),
                             tr("compose.files.center"),
-                            open_catalog,
+                            move || open_catalog(files::Catalog::All),
                         )
                         .test_id("compose-attachment-center")
                         .disabled(unavailable),
@@ -2183,6 +2387,7 @@ fn compose_editor_body(
                     .items_center()
                     .gap_2()
                     .child(extensions.render_slot_with(SlotId::ComposeToolbar, compose_ctx))
+                    .child(meeting.add_button(false))
                     .child(
                         ui::sized_icon_label_button(
                             Variant::Ghost,
@@ -2190,7 +2395,7 @@ fn compose_editor_body(
                             Icon::FileText,
                             tr("compose.templates.open"),
                         )
-                        .disabled(unavailable)
+                        .disabled(letters_only)
                         .on_press(move || templates_open.set(true)),
                     )
                     .child(
@@ -2200,7 +2405,7 @@ fn compose_editor_body(
                             Icon::Users,
                             tr("compose.merge.open"),
                         )
-                        .disabled(unavailable)
+                        .disabled(letters_only)
                         .on_press(move || merge.show()),
                     )
                     .child(ui::filter_bar(
@@ -2283,19 +2488,20 @@ fn compose_editor_body(
                     })
                     .disabled(unavailable),
                 )
+                .child(meeting.add_button(true))
                 .child(
                     ui::menu_item(
                         Some(Icon::FileText),
                         tr("compose.templates.open"),
                         move || templates_open.set(true),
                     )
-                    .disabled(unavailable),
+                    .disabled(letters_only),
                 )
                 .child(
                     ui::menu_item(Some(Icon::Users), tr("compose.merge.open"), move || {
                         merge.show();
                     })
-                    .disabled(unavailable),
+                    .disabled(letters_only),
                 )
                 .child(ui::menu_separator())
                 .child(delivery::protection_submenu(
@@ -2340,17 +2546,55 @@ fn compose_editor_body(
             .map(|unsigned| (Rc::clone(&edited.draft), unsigned)),
         _ => None,
     });
-    let sender = fields.sender;
+    let choosing_sender = computed(move || {
+        retired.get() || quote.with(|draft| draft.as_deref().is_some_and(Store::quote_needs_sender))
+    });
+    let unsigned_quote = fields.unsigned;
     let change_sender = move |next: ComposeSender| {
-        let refreshed = resigned.with(|quotes| {
+        let mut refreshed = resigned.with(|quotes| {
             quotes.as_ref().map(|(written, unsigned)| {
-                if written.identity == Some(next.identity) {
+                if written.identity == Some(next.identity)
+                    && written
+                        .expected_sender
+                        .as_deref()
+                        .is_none_or(|address| address == next.address.as_str())
+                {
                     Rc::clone(written)
                 } else {
                     Rc::clone(unsigned)
                 }
             })
         });
+        let let_go = quote.with_untracked(|current| {
+            current
+                .as_ref()
+                .is_some_and(|current| current.reply_of.or(current.forward_of).is_none())
+        });
+        // An answer that let go of its original is not quoted again: for
+        // another sender it only loses the last one's signature here.
+        if refreshed.is_none()
+            && let_go
+            && sender.with_untracked(|from| {
+                from.identity != next.identity || from.address != next.address
+            })
+            && let Some(body) = unsigned_quote.get_untracked()
+        {
+            refreshed = quote.get_untracked().map(|mut draft| {
+                let bare = Rc::make_mut(&mut draft);
+                bare.text = Some(body.text.clone());
+                bare.html = Some(body.html.clone());
+                draft
+            });
+        }
+        // Nor does another stored quote bring the links back.
+        if let Some(draft) = &mut refreshed
+            && let_go
+            && draft.reply_of.or(draft.forward_of).is_some()
+        {
+            let draft = Rc::make_mut(draft);
+            draft.reply_of = None;
+            draft.forward_of = None;
+        }
         batch(|| {
             if refreshed.is_some() {
                 quote.set(refreshed);
@@ -2359,47 +2603,120 @@ fn compose_editor_body(
             mark_dirty();
         });
     };
+    // A pick outlives the menu row that was pressed, which goes as the menu
+    // closes, and belongs to the editor.
+    let editor = Owner::current();
+    let links = sender::Links {
+        quote,
+        sealed: fields.sealed,
+        files: attachments_sig,
+        // Once the original is gone, a new answer counts as one to encrypted mail.
+        doubts: was_encrypted.unwrap_or(true),
+    };
     let select_sender = move |next: ComposeSender| {
-        if editing_busy.get_untracked() || sender.with_untracked(|current| *current == next) {
+        if editing_busy.get_untracked()
+            || !store.sender_current(&next)
+            || !choosing_sender.get_untracked() && sender.with_untracked(|current| *current == next)
+        {
             return;
         }
+        let rebind = retired.get_untracked();
         let sources = attachments_sig.with_untracked(|files| files::source_summary(files));
-        if sources.is_none() && requote.is_none() {
+        // A quote that let go of its original has nothing to be made from.
+        let linked = move |(message, _): &(fluxmail_proto::MessageId, QuoteKind)| {
+            quote.with_untracked(|draft| {
+                draft
+                    .as_ref()
+                    .is_none_or(|draft| draft.forward_of.or(draft.reply_of) == Some(*message))
+            })
+        };
+        if !rebind && sources.is_none() && requote.filter(linked).is_none() {
             change_sender(next);
             return;
         }
         let held = Held::new(requoting);
-        spawn(async move {
+        let pick = async move {
             let _held = held;
-            if let Some(sources) = sources
-                && !files::confirm_sender(store, &next, sources).await
-            {
+            let gone = if rebind {
+                let Some(gone) = sender::rebind(store, &next, links, sources.as_deref()).await
+                else {
+                    return;
+                };
+                gone
+            } else {
+                if let Some(sources) = sources
+                    && !files::confirm_sender(store, &next, sources).await
+                {
+                    return;
+                }
+                BTreeSet::new()
+            };
+            let current = || store.sender_current(&next) && (rebind || !retired.get_untracked());
+            if !current() {
                 return;
             }
+            let requote = requote
+                .filter(linked)
+                .filter(|(message, _)| !gone.contains(message));
             let Some((message, kind)) = requote else {
-                change_sender(next);
+                batch(|| {
+                    if rebind {
+                        // Saving under a new target must not replace or
+                        // discard a draft from the old mailbox.
+                        store.adopt_draft(compose, None);
+                        sender::let_go(links, &next, &gone);
+                    }
+                    change_sender(next);
+                });
                 return;
             };
             let signature = next.identity;
             let result = async {
+                let check_source = store.draft_read();
                 let mut request = quote_request(store, message, kind, compose).await?;
                 request.signature_identity = Some(signature);
-                store.quoted_draft(request).await
+                let (draft, unsigned) = store.quoted_draft(request).await?;
+                check_source(&draft)?;
+                Ok::<_, Message>((draft, unsigned))
             }
             .await;
+            if !current() {
+                return;
+            }
             match result {
-                Ok(refreshed) => batch(|| {
+                Ok((mut refreshed, unsigned)) => batch(|| {
+                    if rebind {
+                        store.adopt_draft(compose, None);
+                        sender::let_go(links, &next, &gone);
+                    }
+                    unsigned_quote.set(unsigned.map(Rc::new));
+                    // Only the signature was requested above. The choice is
+                    // explicit even when it happens to be the sole default.
+                    if Store::quote_needs_sender(&refreshed) {
+                        refreshed.identity = Some(next.identity);
+                        refreshed.expected_sender = Some(next.address.to_string());
+                    }
                     quote.set(Some(Rc::new(refreshed)));
                     sender.set(next);
                     mark_dirty();
                 }),
                 Err(error) => store.report("compose.sender_refresh_failed", error),
             }
+        };
+        editor.run(|| {
+            spawn(pick);
         });
     };
-    let senders = prepared.senders;
-    let sender_row =
-        move || sender_header_row(sender, senders.clone(), editing_busy, select_sender);
+    let sender_row = move || {
+        sender_header_row(
+            store,
+            sender,
+            senders,
+            move || choosing_sender.get(),
+            editing_busy,
+            select_sender,
+        )
+    };
 
     let recipients = fields.recipients();
     let (show_cc, show_bcc) = (fields.show_cc, fields.show_bcc);
@@ -2409,6 +2726,8 @@ fn compose_editor_body(
             store,
             sender,
             RecipientSession {
+                quote,
+                meeting,
                 show_cc,
                 show_bcc,
                 busy: editing_busy,
@@ -2822,10 +3141,18 @@ fn compose_editor_body(
             },
         )
     };
+    let visible_issue = computed(move || {
+        if retired.get() {
+            return Some(Issue::MailboxChanged);
+        }
+        issue
+            .get()
+            .or_else(|| choosing_sender.get().then_some(Issue::ChooseQuoteSender))
+    });
     let issue_row = move |recipients: bool| {
         when(
             move || {
-                issue.with(|current| {
+                visible_issue.with(|current| {
                     current
                         .as_ref()
                         .is_some_and(|issue| issue.about_recipients() == recipients)
@@ -2835,7 +3162,7 @@ fn compose_editor_body(
                 ui::compose_header_row(
                     SharedString::default(),
                     ui::inline_error(move || {
-                        issue.with(|err| err.as_ref().map(Issue::text).unwrap_or_default())
+                        visible_issue.with(|err| err.as_ref().map(Issue::text).unwrap_or_default())
                     }),
                     None,
                 )
@@ -2874,6 +3201,7 @@ fn compose_editor_body(
                     issue_row(true).into_element(),
                     security.row(false).into_element(),
                     subject_row().into_element(),
+                    meeting.row().into_element(),
                     attachment_bar().into_element(),
                     attachment_security_bar().into_element(),
                     options.notice(attached_size).into_element(),
@@ -2921,6 +3249,7 @@ fn compose_editor_body(
                             .child(recipient_rows())
                             .child(security.row(true))
                             .child(subject_row())
+                            .child(meeting.row())
                             .child(attachment_bar())
                             .child(attachment_security_bar())
                             .child(options.notice(attached_size))
@@ -2939,6 +3268,7 @@ fn compose_editor_body(
         .bg(ui::writing_surface)
         .child(layout)
         .child(schedule_dialog)
+        .child(meeting.dialog(store, mark_dirty))
         .child(template_dialog)
         .child(merge.dialog())
         .child(catalog)
@@ -2946,30 +3276,99 @@ fn compose_editor_body(
         .child(key_lookup::dialog(security))
 }
 
+/// A remounted composer may be restoring an old address. Refresh the menu
+/// after settings changes, without silently changing who the mail is from.
+fn sender_choices(store: Store, initial: Vec<ComposeSender>) -> Signal<Vec<ComposeSender>> {
+    let choices = signal(initial);
+    let revision = signal(0_u64);
+    let watch = store.subscribe_events(move |event| {
+        if matches!(
+            event,
+            Event::IdentitiesChanged { .. }
+                | Event::AccountAdded(_)
+                | Event::AccountUpdated(_)
+                | Event::AccountRemoved { .. }
+        ) {
+            revision.update(|value| *value = value.wrapping_add(1));
+        }
+    });
+    cleanup(move || store.unsubscribe_event(watch));
+    effect(move || {
+        let current = revision.get();
+        spawn(async move {
+            if let Ok(updated) = store.compose_senders().await
+                && revision.try_get() == Some(current)
+                && choices.with_untracked(|known| *known != updated)
+            {
+                choices.set(updated);
+            }
+        });
+    });
+    choices
+}
+
 /// Full-row clickable dropdown for choosing the sender account/identity.
 fn sender_header_row(
+    store: Store,
     selected: Signal<ComposeSender>,
-    senders: Vec<ComposeSender>,
+    senders: Signal<Vec<ComposeSender>>,
+    choosing: impl Fn() -> bool + Copy + 'static,
     busy: Signal<bool>,
     select: impl Fn(ComposeSender) + Copy + 'static,
 ) -> impl IntoElement {
-    let address = move || selected.with(|sender| sender.address.clone());
+    let address = move || {
+        if choosing() {
+            nsh_core::t!("compose.choose_sender").into()
+        } else {
+            selected.with(|sender| sender.address.clone())
+        }
+    };
     let trigger =
         ui::header_field_trigger(address, tr("compose.choose_sender"), move || !busy.get());
-    let control = ui::menu(trigger, false).children(senders.into_iter().map(|sender| {
-        let identity = sender.identity;
-        let addr = sender.address.clone();
-        ui::check_menu_item(
-            move || addr.to_string(),
-            move || selected.with(|current| current.identity == identity),
-            move || {
-                if !busy.get_untracked()
-                    && selected.with_untracked(|current| current.identity != identity)
+    // Only the rows follow the accounts: a menu made again would close under
+    // the writer's press.
+    let control = ui::menu(trigger, false).child(dynamic(move || {
+        let choices = senders.with(|senders| {
+            senders
+                .iter()
+                .filter(|s| store.sender_current(s))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        let mut counts = HashMap::new();
+        for choice in &choices {
+            *counts
+                .entry(choice.address.to_ascii_lowercase())
+                .or_insert(0_usize) += 1;
+        }
+        choices
+            .into_iter()
+            .map(|sender| {
+                let choice = sender.clone();
+                let address = sender.address.as_str();
+                let label = if counts
+                    .get(&address.to_ascii_lowercase())
+                    .is_some_and(|n| *n > 1)
                 {
-                    select(sender.clone());
-                }
-            },
-        )
+                    format!(
+                        "{address} · {}",
+                        store.folder_account_address(sender.account)
+                    )
+                } else {
+                    address.to_owned()
+                };
+                ui::check_menu_item(
+                    move || label.clone(),
+                    move || !choosing() && selected.with(|current| *current == choice),
+                    move || {
+                        if !busy.get_untracked() {
+                            select(sender.clone());
+                        }
+                    },
+                )
+                .into_element()
+            })
+            .collect::<Vec<_>>()
     }));
 
     ui::compose_header_row(tr("compose.from"), control, None)
@@ -3047,33 +3446,6 @@ fn quote_collapsible(quote: Signal<Option<Rc<Draft>>>, height: BodyHeight) -> im
         }))
 }
 
-fn new_draft(compose: ComposeId, account: AccountId) -> Draft {
-    Draft {
-        compose,
-        account,
-        identity: None,
-        to: Vec::new(),
-        cc: Vec::new(),
-        bcc: Vec::new(),
-        subject: String::new(),
-        text: None,
-        html: None,
-        attachments: Vec::new(),
-        reply_of: None,
-        forward_of: None,
-        request_receipt: false,
-        protection: None,
-        dsn: None,
-        require_tls: false,
-        priority: None,
-        sensitivity: None,
-        reply_to: None,
-        headers: Vec::new(),
-        invitation: None,
-        deliver_by: None,
-    }
-}
-
 fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str) {
     if entered_text.is_empty() && entered_html.is_empty() {
         return;
@@ -3104,8 +3476,9 @@ fn apply_body_to_draft(draft: &mut Draft, entered_text: &str, entered_html: &str
 #[cfg(test)]
 mod tests {
     use fluxmail_proto::{
-        Bytes, Event, Failure, FailureKind, IdentityId, MessageId, PartId, Query, Response,
-        Template, TemplateDraft, TemplateId,
+        Account, AccountId, Bytes, EmailAddress, Event, Failure, FailureKind, GmailSettings,
+        Identity, IdentityId, MessageId, PartId, Query, Response, ServerSettings, Template,
+        TemplateDraft, TemplateId,
     };
 
     use super::*;
@@ -3120,8 +3493,54 @@ mod tests {
     static TEMPLATES_FAIL: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    /// Lets one test change what its backend answers and announces. Each test
+    /// has its own, as `cargo test` runs them side by side.
+    struct Outside {
+        events: std::sync::Mutex<Option<async_channel::Sender<Event>>>,
+        /// Holds the identities back until the test drops the sender.
+        identities: std::sync::Mutex<Option<async_channel::Receiver<()>>>,
+        original_gone: std::sync::atomic::AtomicBool,
+        saved: std::sync::Mutex<Option<Draft>>,
+    }
+
+    impl Outside {
+        const fn new() -> Self {
+            Self {
+                events: std::sync::Mutex::new(None),
+                identities: std::sync::Mutex::new(None),
+                original_gone: std::sync::atomic::AtomicBool::new(false),
+                saved: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// The account now opens another mailbox.
+        fn move_account(&self) {
+            self.events
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .try_send(Event::AccountUpdated(gmail("moved@example.org")))
+                .unwrap();
+        }
+    }
+
+    static OPEN_MENU: Outside = Outside::new();
+    static MOVED_REPLY: Outside = Outside::new();
+
+    fn gmail(address: &str) -> Account {
+        Account {
+            id: AccountId::new(1),
+            display_name: "Ada".to_owned(),
+            address: EmailAddress::parse(address).unwrap(),
+            settings: Some(ServerSettings::Gmail(GmailSettings::default())),
+            sync_interval_secs: None,
+        }
+    }
+
     struct GatedQuoteBackend {
         gate: Option<async_channel::Receiver<()>>,
+        outside: Option<&'static Outside>,
         staged: std::cell::RefCell<HashMap<String, Bytes>>,
         _events_sender: async_channel::Sender<Event>,
         events_receiver: async_channel::Receiver<Event>,
@@ -3130,7 +3549,37 @@ mod tests {
     impl Backend for GatedQuoteBackend {
         fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
             match query {
-                Query::Accounts => Box::pin(async { Ok(Response::Accounts(Vec::new())) }),
+                Query::Accounts => {
+                    Box::pin(async { Ok(Response::Accounts(vec![gmail("ada@example.org")])) })
+                }
+                Query::Identities => {
+                    let gate = self
+                        .outside
+                        .and_then(|outside| outside.identities.lock().unwrap().clone());
+                    Box::pin(async move {
+                        if let Some(gate) = gate {
+                            match gate.recv().await {
+                                Ok(()) | Err(_) => {}
+                            }
+                        }
+                        let identity = |id, address: &str, signature: &str| Identity {
+                            id: IdentityId::new(id),
+                            account: AccountId::new(1),
+                            name: "Ada".to_owned(),
+                            address: EmailAddress::parse(address).unwrap(),
+                            reply_to: None,
+                            signature: signature.to_owned(),
+                            signature_html: None,
+                            is_default: id == 1,
+                            remote_id: None,
+                            signature_position: Default::default(),
+                        };
+                        Ok(Response::Identities(vec![
+                            identity(1, "ada@example.org", "Ada Lovelace"),
+                            identity(2, "alias@example.org", "Alias desk"),
+                        ]))
+                    })
+                }
                 Query::Mailboxes => Box::pin(async { Ok(Response::Mailboxes(Vec::new())) }),
                 Query::SyncStates => Box::pin(async { Ok(Response::SyncStates(Vec::new())) }),
                 Query::Outbox => Box::pin(async { Ok(Response::Outbox(Vec::new())) }),
@@ -3197,11 +3646,24 @@ mod tests {
                     }]))
                 }),
                 Query::MessageSummary { id } => {
+                    if self.outside.is_some_and(|outside| {
+                        outside
+                            .original_gone
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        return Box::pin(async {
+                            Err(Failure::new(FailureKind::NotFound, "gone"))
+                        });
+                    }
                     let mut summary = crate::store::security_tests::setup_message();
                     summary.id = id;
                     Box::pin(async move { Ok(Response::MessageSummary(summary)) })
                 }
-                Query::QuotedDraft { .. } => {
+                Query::QuotedDraft { request } => {
+                    if self.outside.is_some() {
+                        let quote = signed_quote(request.message);
+                        return Box::pin(async move { Ok(quote) });
+                    }
                     let gate = self.gate.clone();
                     Box::pin(async move {
                         if let Some(gate) = gate {
@@ -3209,10 +3671,10 @@ mod tests {
                                 Ok(()) | Err(_) => {}
                             }
                         }
-                        Ok(Response::QuotedDraft(new_draft(
-                            ComposeId(1),
-                            AccountId::new(1),
-                        )))
+                        Ok(Response::QuotedDraft {
+                            draft: new_draft(ComposeId(1), AccountId::new(1)),
+                            unsigned: None,
+                        })
                     })
                 }
                 _ => Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "not in test")) }),
@@ -3220,8 +3682,16 @@ mod tests {
         }
 
         fn send(&self, command: fluxmail_proto::Command) -> BoxFuture<Result<(), Failure>> {
-            if let fluxmail_proto::Command::ReleaseStagedAttachment { token } = command {
-                self.staged.borrow_mut().remove(&token);
+            match command {
+                fluxmail_proto::Command::ReleaseStagedAttachment { token } => {
+                    self.staged.borrow_mut().remove(&token);
+                }
+                fluxmail_proto::Command::SaveDraft { draft, .. } => {
+                    if let Some(outside) = self.outside {
+                        *outside.saved.lock().unwrap() = Some(draft);
+                    }
+                }
+                _ => {}
             }
             Box::pin(async { Ok(()) })
         }
@@ -3236,15 +3706,20 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        open_backend(gate)
+        open_backend(gate, None)
     }
 
     fn open_backend(
         gate: Option<async_channel::Receiver<()>>,
+        outside: Option<&'static Outside>,
     ) -> BoxFuture<Result<SharedBackend, Failure>> {
         let (events_sender, events_receiver) = async_channel::unbounded();
+        if let Some(outside) = outside {
+            *outside.events.lock().unwrap() = Some(events_sender.clone());
+        }
         let backend = GatedQuoteBackend {
             gate,
+            outside,
             staged: std::cell::RefCell::default(),
             _events_sender: events_sender,
             events_receiver,
@@ -3256,11 +3731,13 @@ mod tests {
         let account = AccountId::new(1);
         let ada = ComposeSender {
             account,
+            mailbox: 0,
             identity: IdentityId::new(1),
             address: SharedString::from("ada@example.org"),
         };
         let alias = ComposeSender {
             account,
+            mailbox: 0,
             identity: IdentityId::new(2),
             address: SharedString::from("alias@example.org"),
         };
@@ -3268,6 +3745,7 @@ mod tests {
             prepared: Prepared {
                 senders: vec![ada.clone(), alias],
                 quote: None,
+                unsigned: None,
                 initial_body: Some(SharedString::from("Here is the reply.")),
                 initial_to: vec![Correspondent {
                     address: "grace@example.org".to_owned(),
@@ -3284,6 +3762,8 @@ mod tests {
             show_cc: false,
             show_bcc: false,
             subject: "Re: Observation request".to_owned(),
+            meeting: None,
+            meeting_source: None,
             editor_mode: EditorMode::RichText,
             md_preview: false,
             markdown: String::new(),
@@ -3296,31 +3776,95 @@ mod tests {
             protection_chosen: false,
             delivery: DeliveryChoice::default(),
             schedule: None,
+            sealed: false,
             dirty: Cell::new(true),
         }
     }
 
     #[component]
     fn RequoteProbe() -> impl IntoElement {
-        compose_probe(open_gated_backend)
+        compose_probe(open_gated_backend, Some(requote_snapshot()))
     }
 
     #[component]
     fn TemplatesProbe() -> impl IntoElement {
-        compose_probe(|| open_backend(None))
+        compose_probe(|| open_backend(None, None), Some(requote_snapshot()))
     }
 
-    fn compose_probe(open: fn() -> BoxFuture<Result<SharedBackend, Failure>>) -> impl IntoElement {
+    #[component]
+    fn OpenMenuProbe() -> impl IntoElement {
+        compose_probe(
+            || open_backend(None, Some(&OPEN_MENU)),
+            Some(requote_snapshot()),
+        )
+    }
+
+    /// A reply prepared from the backend's quote, as the composer opens one.
+    #[component]
+    fn MovedReplyProbe() -> impl IntoElement {
+        compose_probe(|| open_backend(None, Some(&MOVED_REPLY)), None)
+    }
+
+    /// The reply quote a signed identity gets: a file read from the original
+    /// and one that needs nothing stored.
+    fn signed_quote(original: MessageId) -> Response {
+        let file = |name: &str, content| NewAttachment {
+            name: name.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            content_id: None,
+            content,
+        };
+        let part = AttachmentContent::Part {
+            message: original,
+            part: PartId("2".to_owned()),
+        };
+        Response::QuotedDraft {
+            draft: Draft {
+                identity: Some(IdentityId::new(1)),
+                expected_sender: Some("ada@example.org".to_owned()),
+                to: vec![Correspondent {
+                    name: None,
+                    address: "grace@example.org".to_owned(),
+                }],
+                text: Some("\n\n-- \nAda Lovelace\n\n> The roof is open.".to_owned()),
+                html: Some(
+                    "<p><br></p><div>-- <br>Ada Lovelace</div>\
+                     <blockquote type=\"cite\">The roof is open.</blockquote>"
+                        .to_owned(),
+                ),
+                attachments: vec![
+                    file("original.txt", part),
+                    file("own.txt", AttachmentContent::Bytes(Bytes(vec![1, 2, 3]))),
+                ],
+                reply_of: Some(original),
+                ..new_draft(ComposeId(1), AccountId::new(1))
+            },
+            unsigned: Some(QuotedBody {
+                text: "\n\n> The roof is open.".to_owned(),
+                html: "<p><br></p><blockquote type=\"cite\">The roof is open.</blockquote>"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    fn compose_probe(
+        open: fn() -> BoxFuture<Result<SharedBackend, Failure>>,
+        snapshot: Option<ComposeSnapshot>,
+    ) -> impl IntoElement {
         let store = Store::start(open);
         provide_context(store);
         provide_context(Extensions::new());
         let cache = ComposeTabCache::new(None, false);
         cache.open(1);
-        cache.save(1, Rc::new(requote_snapshot()));
+        if let Some(snapshot) = snapshot {
+            cache.save(1, Rc::new(snapshot));
+        }
         let shown = signal(true);
         view()
             .child(when(
-                move || shown.get(),
+                // As in the workbench, mount a restored editor only after
+                // its account snapshot is available to the From menu.
+                move || shown.get() && matches!(store.load(), crate::store::Load::Ready),
                 move || {
                     let session = ComposeSession::start(
                         store,
@@ -3360,7 +3904,9 @@ mod tests {
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("label:Choose sending account").unwrap();
         app.press("label:Choose sending account").unwrap();
-        app.press("alias@example.org").unwrap();
+        app.wait_for("role:menuitemradio[alias@example.org]")
+            .unwrap();
+        app.press("role:menuitemradio[alias@example.org]").unwrap();
         assert!(
             !app.screen().enabled("role:button[Send]").unwrap(),
             "Send must wait while the sender requote is running"
@@ -3375,6 +3921,104 @@ mod tests {
         );
         app.type_text("label:Message", " Edited").unwrap();
         drop(gate_sender);
+    }
+
+    const CHOOSE: &str = "label:Choose sending account";
+    const ADA: &str = "role:menuitemradio[ada@example.org]";
+    const MOVED: &str = "text:/The sending mailbox changed/";
+
+    #[test]
+    fn the_from_menu_stays_open_while_the_senders_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(Root::of::<OpenMenuProbe>()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for(CHOOSE).unwrap();
+        let (answer, gate) = async_channel::bounded::<()>(1);
+        *OPEN_MENU.identities.lock().unwrap() = Some(gate);
+        OPEN_MENU.move_account();
+        app.wait_for(MOVED).unwrap();
+        app.press(CHOOSE).unwrap();
+        drop(answer);
+        app.wait_for(ADA).unwrap();
+    }
+
+    #[test]
+    fn a_reply_whose_original_left_with_its_mailbox_can_still_be_moved_and_saved() {
+        const ALIAS: &str = "role:menuitemradio[alias@example.org]";
+        const PLAIN: &str = "role:button[Save without encryption]";
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            nsh_engine::EngineConfig::new(crate::configure_root(Root::of::<MovedReplyProbe>()));
+        config.data_dir = Some(dir.path().to_owned());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("text:/original\\.txt/").unwrap();
+        MOVED_REPLY
+            .original_gone
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        MOVED_REPLY.move_account();
+        app.wait_for(MOVED).unwrap();
+        app.answer_dialogs_myself();
+        app.press(CHOOSE).unwrap();
+        app.wait_for(ADA).unwrap();
+        app.press(ADA).unwrap();
+        app.wait_until("review the mailbox", Duration::from_secs(5), |screen| {
+            !screen.dialogs().is_empty()
+        })
+        .unwrap();
+        let detail = app.pending_dialog().unwrap().message.clone().unwrap();
+        assert!(detail.contains("sent as a new message"), "{detail}");
+        assert!(detail.contains("original.txt"), "{detail}");
+        assert!(detail.contains("attachments (1)"), "{detail}");
+        app.answer_dialog(nsh_testing::DialogAnswer::Press(
+            "Use this mailbox".to_owned(),
+        ))
+        .unwrap();
+        app.wait_for_gone(MOVED, Duration::from_secs(5)).unwrap();
+
+        // The quote may hold what was encrypted, also for the next editor.
+        app.press("role:button[Switch tab]").unwrap();
+        app.press("role:button[Back]").unwrap();
+        app.wait_for("role:button[More message actions]").unwrap();
+        let save = |app: &mut nsh_testing::Headless| {
+            app.press("role:button[More message actions]").unwrap();
+            app.press("role:menuitem[Save draft]").unwrap();
+            app.wait_for("text:/would be stored unencrypted/").unwrap();
+            assert!(MOVED_REPLY.saved.lock().unwrap().is_none());
+            app.press(PLAIN).unwrap();
+            app.wait_until("save the draft", Duration::from_secs(5), |_| {
+                MOVED_REPLY.saved.lock().unwrap().is_some()
+            })
+            .unwrap();
+            MOVED_REPLY.saved.lock().unwrap().take().unwrap()
+        };
+
+        // The same identity keeps its signature where it was put.
+        let saved = save(&mut app);
+        assert_eq!((saved.reply_of, saved.forward_of), (None, None));
+        assert_eq!(saved.identity, Some(IdentityId::new(1)));
+        let names: Vec<_> = saved.attachments.iter().map(|file| &file.name).collect();
+        assert_eq!(names, ["own.txt"]);
+        let text = saved.text.unwrap();
+        let signature = text.find("Ada Lovelace").unwrap();
+        assert!(
+            signature < text.find("The roof is open.").unwrap(),
+            "{text}"
+        );
+
+        app.press(CHOOSE).unwrap();
+        app.wait_for(ALIAS).unwrap();
+        app.press(ALIAS).unwrap();
+        let saved = save(&mut app);
+        assert_eq!((saved.reply_of, saved.forward_of), (None, None));
+        assert_eq!(saved.identity, Some(IdentityId::new(2)));
+        assert_eq!(saved.expected_sender.as_deref(), Some("alias@example.org"));
+        // The engine signs for the new identity; the old signature is gone.
+        for body in [saved.text.unwrap(), saved.html.unwrap()] {
+            assert!(body.contains("The roof is open."), "{body}");
+            assert!(!body.contains("Ada Lovelace"), "{body}");
+        }
     }
 
     #[test]
@@ -3418,7 +4062,7 @@ mod tests {
 
     #[component]
     fn ForwardSnapshotProbe() -> impl IntoElement {
-        let store = Store::start(|| open_backend(None));
+        let store = Store::start(|| open_backend(None, None));
         let extensions = Extensions::new();
         let finished = signal(false);
         effect(move || {

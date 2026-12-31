@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use fluxmail_engine::{
-    CopyState, DsnNotify, DsnRequest, DsnReturn, Envelope, Filing, HiddenCopy, NewCopy, NewOutbox,
-    OutboxEntry, OutboxPhase, Schedule, StorageError, StoredPart, accepted, partial, undelivered,
+    CopyState, DsnNotify, DsnRequest, DsnReturn, Envelope, Filing, HiddenCopy, InvitationDispatch,
+    NewCopy, NewOutbox, OutboxEntry, OutboxPhase, Schedule, StorageError, StoredPart, accepted,
+    partial, undelivered,
 };
 use fluxmail_proto::{
     AccountId, ComposeId, DeliverBy, MessageId, OutboxId, OutboxItem, OutboxState, Priority,
@@ -23,6 +24,10 @@ use crate::entity::{account, outbox, outbox_copy};
 /// The envelope and engine-only checkpoints, kept together in one JSON value.
 #[derive(Serialize, Deserialize)]
 struct EnvelopeRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<InvitationDispatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meeting: Option<fluxmail_engine::InvitationProof>,
     from: String,
     recipients: Vec<String>,
     dsn: Option<DsnRow>,
@@ -85,8 +90,12 @@ fn envelope_text(
     receipt_for: Option<MessageId>,
     phase: OutboxPhase,
     schedule: Option<Schedule>,
+    dispatch: Option<InvitationDispatch>,
+    meeting: Option<fluxmail_engine::InvitationProof>,
 ) -> Result<String, StorageError> {
     encode(&EnvelopeRow {
+        dispatch,
+        meeting,
         from: envelope.from,
         recipients: envelope.recipients,
         require_tls: envelope.require_tls,
@@ -211,11 +220,14 @@ impl Row {
                     accepted: accepted(kind, &envelope.phase, &copies, envelope.reached),
                     partial: partial(&envelope.phase, envelope.reached),
                     undelivered: undelivered(&copies, &state),
+                    invitation_reply: envelope.dispatch.as_ref().map(|reply| reply.choice.clone()),
                     state,
                     undo,
                     scheduled,
                 }
             },
+            dispatch: envelope.dispatch.take(),
+            meeting: envelope.meeting,
             receipt_for: envelope.receipt_for,
             schedule: envelope.schedule,
             filing: envelope.filing,
@@ -287,6 +299,9 @@ pub(crate) fn enqueue(
     db: &DatabaseConnection,
     new: NewOutbox,
     copies: Vec<NewCopy>,
+    dispatch: Option<InvitationDispatch>,
+    supersedes: Option<OutboxId>,
+    meeting: Option<fluxmail_engine::InvitationProof>,
 ) -> Result<OutboxEntry, StorageError> {
     write(db, |txn| {
         let known = account::Entity::find_by_id(new.account.get())
@@ -295,7 +310,25 @@ pub(crate) fn enqueue(
         if known.is_none() {
             return Err(StorageError::backend(Refused("no such account")));
         }
-        let envelope = envelope_text(new.envelope, new.receipt_for, new.phase, new.schedule)?;
+        if let Some(id) = supersedes
+            && !get(txn, id)?.is_some_and(|prior| {
+                dispatch
+                    .as_ref()
+                    .is_some_and(|reply| reply.may_replace(new.account, &prior))
+            })
+        {
+            return Err(StorageError::backend(Refused(
+                "the previous reply is not replaceable",
+            )));
+        }
+        let envelope = envelope_text(
+            new.envelope,
+            new.receipt_for,
+            new.phase,
+            new.schedule,
+            dispatch,
+            meeting,
+        )?;
         let row = outbox::ActiveModel {
             compose: Set(compose_to_db(new.compose)),
             account_id: Set(new.account.get()),
@@ -314,6 +347,13 @@ pub(crate) fn enqueue(
         }
         .insert(txn)
         .map_err(backend)?;
+        if let Some(id) = supersedes
+            && !delete(txn, id)?
+        {
+            return Err(StorageError::backend(Refused(
+                "the previous reply disappeared",
+            )));
+        }
         let mut hidden = Vec::with_capacity(copies.len());
         for copy in copies {
             outbox_copy::Entity::insert(outbox_copy::ActiveModel {
