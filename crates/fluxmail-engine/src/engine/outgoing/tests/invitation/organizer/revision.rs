@@ -387,3 +387,67 @@ fn all_day_revisions_require_midnight_dates_and_keep_the_exclusive_end() {
     assert_eq!(wire.sequence, 1);
     assert!(organizer(&inbox.engine, inbox.account, event.event, at(1).seconds).is_some());
 }
+
+#[test]
+fn acceptance_interrupted_between_the_invitation_and_its_calendar_repairs_only_that_version() {
+    for (action, changed_elsewhere) in [
+        (move_to(FIRST + HOUR), false),
+        (Change::Cancel, false),
+        (move_to(FIRST + HOUR), true),
+        (Change::Cancel, true),
+    ] {
+        let inbox = Inbox::open();
+        let event = meeting(&inbox);
+        let account = inbox.account;
+        let accepted = review(&inbox.engine, account, &event).unwrap();
+        let cancel = matches!(action, Change::Cancel);
+        inbox
+            .smtp
+            .0
+            .lock()
+            .unwrap()
+            .send_errors
+            .push_back(RemoteErrorKind::InvalidInput);
+        change(&inbox.engine, &accepted, action).unwrap();
+        settled(&inbox.engine, account);
+        let id = outbox(&inbox.engine).first().unwrap().id;
+        drop(inbox.engine);
+        let mut db = inbox.fixture.storage.clone();
+        let sent = parse::invitation(&db.outbox_raw(id).unwrap().unwrap()).unwrap();
+        let prior = db.invitation(account, &event.uid, "").unwrap().unwrap();
+        let accepted = crate::invites::track(
+            account,
+            Some(&prior),
+            None,
+            &sent,
+            &crate::invites::Mailed::by(ADA),
+        )
+        .unwrap();
+        db.set_outbox_progress(
+            id,
+            Some(&OutboxState::Working),
+            Some(&OutboxPhase::Submitted),
+        )
+        .unwrap();
+        db.put_invitation(&accepted).unwrap();
+        let mut before = db.calendar_event(event.event).unwrap().unwrap();
+        if changed_elsewhere {
+            before.location = Some("A different room".to_owned());
+            db.update_calendar_event(&before).unwrap();
+        }
+        let (engine, _events) = start(&inbox.fixture, &inbox.smtp, Http::default());
+        settled(&engine, account);
+        let after = db.calendar_event(event.event).unwrap().unwrap();
+        assert_eq!(inbox.smtp.0.lock().unwrap().sends.len(), 2);
+        assert!(outbox(&engine).is_empty());
+        if changed_elsewhere {
+            assert_eq!(before, after);
+        } else if cancel {
+            assert_eq!(after.status, EventStatus::Cancelled);
+        } else {
+            assert_eq!(after.start.seconds, FIRST + HOUR);
+            assert_eq!(after.location.as_deref(), Some("Room 8"));
+            assert!(organizer(&engine, account, event.event, FIRST + HOUR).is_some());
+        }
+    }
+}

@@ -578,6 +578,13 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
         organizer::revision::abandon(&mut storage, entry)?;
         return Ok(());
     }
+    let recovery = match &submitted {
+        Some(proof) => organizer::revision::recovery(&storage, ctx.account, &invitation, proof)?,
+        None => organizer::revision::Recovery::Record,
+    };
+    if matches!(recovery, organizer::revision::Recovery::Skip) {
+        return Ok(());
+    }
     let record = remember(
         &mut storage,
         ctx.account,
@@ -587,6 +594,17 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
         now,
     )?;
     if let (Some(record), Some(proof)) = (record, submitted) {
+        if matches!(recovery, organizer::revision::Recovery::Repair) {
+            mirror_invitation(
+                &mut storage,
+                ctx.account,
+                None,
+                &invitation,
+                &[],
+                &record,
+                now,
+            )?;
+        }
         organizer::confirm(&mut storage, &record, proof)?;
     }
     Ok(())

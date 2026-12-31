@@ -142,6 +142,7 @@
   "calendar.pattern.day": "Day of the week",
   "calendar.pattern.first_error": "Choose at least one weekday and include the first event date.",
   "calendar.pattern.align": "Start on %{date}",
+  "calendar.pattern.zone": "Weekdays and the end date use %{zone}. The preview shows local times.",
   "calendar.pattern.until": "End date",
   "calendar.pattern.no_date": "No end date",
   "calendar.pattern.until_error": "Choose the first meeting date or a later date.",

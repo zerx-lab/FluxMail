@@ -2398,6 +2398,10 @@ pub struct InvitationRevision {
     pub event: fluxmail_proto::CalendarEventId,
     pub instance: i64,
     pub version: [u8; 32],
+    /// The previous DTSTAMP lets an accepted change recognize the exact
+    /// old calendar event even after the invitation row has advanced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_stamp: Option<i64>,
     pub start: i64,
     pub cancel: bool,
 }

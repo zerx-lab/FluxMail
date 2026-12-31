@@ -47,7 +47,7 @@ enum DraftCheck<'a> {
         contacts: Option<&'a mut super::contacts::MergeCheck>,
     },
     Reply(&'a fluxmail_proto::ReplyActivity),
-    Revision(&'a fluxmail_proto::CalendarMeetingReview),
+    Revision(&'a fluxmail_proto::CalendarMeetingReview, i64),
 }
 
 enum Cancellation {
@@ -881,7 +881,7 @@ impl Engine {
         // Only a new, authored request or an engine-generated successor
         // can establish who organized a meeting. A user-supplied UID cannot.
         let revision = match &check {
-            Some(DraftCheck::Revision(review)) => Some(*review),
+            Some(DraftCheck::Revision(review, stamp)) => Some((*review, *stamp)),
             _ => None,
         };
         let meeting = if sending
@@ -973,7 +973,7 @@ impl Engine {
                     }) => {
                         contacts.check(storage)?;
                     }
-                    Some(DraftCheck::Revision(expected)) => {
+                    Some(DraftCheck::Revision(expected, _)) => {
                         if meeting.is_none() {
                             return Err(Error::CalendarChanged);
                         }

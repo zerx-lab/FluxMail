@@ -191,7 +191,7 @@ pub(in crate::engine::outgoing) fn queued(
     identity: IdentityId,
     prepared: &invites::Prepared,
     origin: Option<[u8; 32]>,
-    revision: Option<&fluxmail_proto::CalendarMeetingReview>,
+    revision: Option<(&fluxmail_proto::CalendarMeetingReview, i64)>,
 ) -> Option<InvitationProof> {
     // Use the normalized spelling the calendar reader will see.
     let request = parse::ical::read(prepared.ics.as_bytes(), None)?;
@@ -200,13 +200,14 @@ pub(in crate::engine::outgoing) fn queued(
     }
     let cancel = request.method == InvitationMethod::Cancel;
     let revision = match revision {
-        Some(expected)
+        Some((expected, stamp))
             if expected.sequence.checked_add(1)? == request.sequence && origin.is_some() =>
         {
             Some(crate::InvitationRevision {
                 event: expected.event,
                 instance: expected.instance,
                 version: expected.version,
+                prior_stamp: Some(stamp),
                 start: request.start.as_ref()?.seconds,
                 cancel,
             })
