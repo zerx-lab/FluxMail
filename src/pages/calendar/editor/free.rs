@@ -301,7 +301,13 @@ fn choices<T: Copy + PartialEq + 'static>(
             )
         })
         .collect();
-    choice_field(label, move || text(selected.get()), locked, items)
+    choice_field(
+        element_ref(),
+        label,
+        move || text(selected.get()),
+        locked,
+        items,
+    )
 }
 
 pub(super) fn finder(

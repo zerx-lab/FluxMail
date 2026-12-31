@@ -73,6 +73,7 @@ fn add(rows: &mut Vec<EventReminder>, input: &str, unit: Unit) -> Result<(), &'s
 pub(super) struct Panel {
     pub(super) open: Signal<bool>,
     saved: Signal<Rc<Vec<EventReminder>>>,
+    trigger: ElementRef,
 }
 
 impl Panel {
@@ -80,7 +81,13 @@ impl Panel {
         Self {
             open: signal(false),
             saved,
+            trigger: element_ref(),
         }
+    }
+
+    pub(super) fn close(self) {
+        self.open.set(false);
+        self.trigger.focus();
     }
 
     pub(super) fn field(
@@ -140,6 +147,7 @@ impl Panel {
         view()
             .gap_1()
             .child(choice_field(
+                self.trigger,
                 "calendar.field.reminder",
                 move || nsh_core::t!(selected.get().unwrap_or("calendar.reminder.custom")),
                 locked,
@@ -174,7 +182,7 @@ impl Panel {
         let unit = signal(Unit::Minutes);
         let issue = signal(None::<&'static str>);
         let empty = move || amount.with(|s| s.trim().is_empty());
-        let close = move || self.open.set(false);
+        let close = move || self.close();
         let insert = move || {
             let mut next = rows.get_untracked();
             match add(&mut next, &amount.get_untracked(), unit.get_untracked()) {

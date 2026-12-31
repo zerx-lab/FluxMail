@@ -1586,6 +1586,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 let one = apply_scope.clone();
                 let all = apply_scope.clone();
                 choice_field(
+                    element_ref(),
                     "calendar.field.edit_scope",
                     move || {
                         if scope.get() == Scope::Occurrence {
@@ -1772,7 +1773,7 @@ fn framed(
             if roster.open.get_untracked() {
                 roster.close();
             } else if alarms.open.get_untracked() {
-                alarms.open.set(false);
+                alarms.close();
             } else {
                 dismiss();
             }
@@ -1830,7 +1831,13 @@ fn select<T: Copy + PartialEq + 'static>(
             move || value.set(option),
         )
     });
-    choice_field(label, move || shown.get(), disabled, items.collect())
+    choice_field(
+        element_ref(),
+        label,
+        move || shown.get(),
+        disabled,
+        items.collect(),
+    )
 }
 
 pub(super) fn calendar_select(
@@ -1859,10 +1866,17 @@ pub(super) fn calendar_select(
             move || value.set(Some(id)),
         )
     });
-    choice_field("calendar.field.calendar", shown, disabled, items.collect())
+    choice_field(
+        element_ref(),
+        "calendar.field.calendar",
+        shown,
+        disabled,
+        items.collect(),
+    )
 }
 
 fn choice_field(
+    trigger: ElementRef,
     label: &'static str,
     shown: impl Fn() -> String + Copy + 'static,
     disabled: impl Fn() -> bool + Copy + 'static,
@@ -1875,13 +1889,16 @@ fn choice_field(
         .gap_3()
         .child(ui::caption(tr(label)))
         .child(
-            ui::trailing_menu(ui::menu_button(ButtonSize::Md, shown, move || {
-                nsh_core::t!(
-                    "calendar.field_value",
-                    field = nsh_core::t!(label),
-                    value = shown()
-                )
-            }))
+            ui::trailing_menu(
+                ui::menu_button(ButtonSize::Md, shown, move || {
+                    nsh_core::t!(
+                        "calendar.field_value",
+                        field = nsh_core::t!(label),
+                        value = shown()
+                    )
+                })
+                .element_ref(&trigger),
+            )
             .children(items.into_iter().map(move |item| item.disabled(disabled))),
         )
 }

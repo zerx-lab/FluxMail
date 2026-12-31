@@ -5062,6 +5062,32 @@ fn a_phone_can_cancel_and_apply_individual_reminder_edits() {
 }
 
 #[test]
+fn closing_the_reminder_list_returns_the_keyboard_to_its_field() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.wait_for(NEW).unwrap();
+    app.press(NEW).unwrap();
+    let field = "role:button[Reminder: 10 minutes before]";
+    let manage = "role:menuitem[Manage reminders…]";
+    let add = "role:button[Add reminder]";
+    app.wait_for(field).unwrap();
+    for leave in ["Cancel", "Escape"] {
+        app.press(field).unwrap();
+        app.wait_for(manage).unwrap();
+        app.run_for(Duration::from_millis(300)).unwrap();
+        app.press(manage).unwrap();
+        app.wait_for(add).unwrap();
+        if leave == "Escape" {
+            app.press_key("escape").unwrap();
+        } else {
+            app.press("role:button[Cancel]").unwrap();
+        }
+        app.wait_for_gone(add, TIMEOUT).unwrap();
+        assert!(focused(&app, field), "after {leave}");
+    }
+}
+
+#[test]
 fn find_a_time_leaves_room_before_and_after_invitations_but_only_saves_meeting_time() {
     for phone in [false, true] {
         let dir = tempdir().unwrap();
