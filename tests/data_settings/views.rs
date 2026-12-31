@@ -123,6 +123,49 @@ fn views_keep_relative_dates_and_recheck_same_name_replacements_after_restart() 
 }
 
 #[test]
+fn attachment_replacement_distinguishes_the_recent_switch_from_literal_search_words() {
+    for (original, replacement) in [("Recent", ""), ("Orbit · Recent", "Orbit")] {
+        let dir = tempdir().unwrap();
+        seed(dir.path());
+        let mut old = archive("Orbit");
+        old["tasks"] = json!([]);
+        old["attachments"][0]["filters"]["query"] = json!(original);
+        let mut new = old.clone();
+        new["attachments"][0]["filters"]["query"] = json!(replacement);
+        new["attachments"][0]["filters"]["recent"] = json!(true);
+
+        let mut app = on_desktop(dir.path());
+        app.wait_for(PASTE).unwrap();
+        app.scroll(PASTE, px(5000.0)).unwrap();
+        paste(&mut app, &old);
+        app.wait_for(FILTER).unwrap();
+        apply(&mut app);
+        paste(&mut app, &new);
+        app.wait_for("Selected 0 of 1").unwrap();
+        app.on_dialog(move |prompt| {
+            let detail = prompt.message.as_deref().unwrap();
+            let (before, after) = detail
+                .strip_prefix("On this device\n")
+                .unwrap()
+                .split_once("\n\nFrom the transfer\n")
+                .unwrap();
+            assert_ne!(before, after);
+            assert!(before.starts_with(&format!("Search · {original}\n")));
+            let search = if replacement.is_empty() {
+                String::new()
+            } else {
+                format!("Search · {replacement}\n")
+            };
+            assert!(after.starts_with(&format!("{search}Recent · ")));
+            DialogAnswer::Press("Select replacement".into())
+        });
+        app.press(FILTER).unwrap();
+        app.wait_for("Selected 1 of 1").unwrap();
+        apply(&mut app);
+    }
+}
+
+#[test]
 fn view_replacement_shows_invisible_characters_on_both_sides_and_keeps_the_raw_filters() {
     let (dir, files) = (tempdir().unwrap(), tempdir().unwrap());
     seed(dir.path());
