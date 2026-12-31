@@ -480,6 +480,56 @@ impl Store {
         self.send(Command::DeleteCalendar { id }).await
     }
 
+    pub(crate) async fn calendar_schedule_names(
+        self,
+        calendar: CalendarId,
+    ) -> Result<Vec<String>, Message> {
+        match self
+            .request(Query::CalendarScheduleNames { calendar })
+            .await?
+        {
+            Response::CalendarScheduleNames(names) => Ok(names),
+            _ => Err(Message::Internal("expected schedule names".to_owned())),
+        }
+    }
+
+    pub(crate) async fn calendar_schedule(
+        self,
+        calendar: CalendarId,
+        source: fluxmail_proto::ScheduleSource,
+        data: Bytes,
+    ) -> Result<fluxmail_proto::CalendarSchedule, Message> {
+        match self
+            .request(Query::CalendarSchedule {
+                calendar,
+                source,
+                data,
+            })
+            .await?
+        {
+            Response::CalendarSchedule(plan) => Ok(plan),
+            _ => Err(Message::Internal("expected schedule preview".to_owned())),
+        }
+    }
+
+    pub(crate) async fn apply_calendar_schedule(
+        self,
+        calendar: CalendarId,
+        source: fluxmail_proto::ScheduleSource,
+        data: Bytes,
+        revision: String,
+        selected: Vec<String>,
+    ) -> Result<(), Message> {
+        self.send(Command::ApplyCalendarSchedule {
+            calendar,
+            source,
+            data,
+            revision,
+            selected,
+        })
+        .await
+    }
+
     pub(crate) async fn calendar_import_preview(
         self,
         calendar: CalendarId,

@@ -4209,6 +4209,119 @@ fn the_calendar_comes_back_as_it_was_left() {
     assert!(!has(&cfg_app, "id:calendar-day-2030-01-05"));
 }
 
+fn roster_file(path: &Path, items: &[(&str, &str)]) {
+    let events=items.iter().map(|(uid,day)| format!("BEGIN:VEVENT\r\nUID:{uid}@office\r\nSUMMARY:Shift {uid}\r\nDTSTART:203001{day}T090000Z\r\nDTEND:203001{day}T110000Z\r\nEND:VEVENT")).collect::<Vec<_>>().join("\r\n");
+    std::fs::write(
+        path,
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}\r\nEND:VCALENDAR\r\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reimporting_one_schedule_rechecks_the_preview_and_applies_only_a_chosen_shift() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source.ics");
+    roster_file(&path, &[("A", "02"), ("B", "05"), ("C", "07")]);
+    let mut app = open(dir.path());
+    let import = |app: &mut Headless, path: &Path| {
+        app.on_open_dialog(vec![path.to_owned()]).unwrap();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    import(&mut app, &path);
+    app.wait_until("review schedule", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+        .unwrap();
+    app.wait_for("Imported 3 events").unwrap();
+    let find = |title: &str| {
+        stored(dir.path())
+            .into_iter()
+            .find(|event| event.summary == title)
+            .unwrap()
+    };
+    let mut a = find("Shift A");
+    let b = find("Shift B");
+    let c = find("Shift C");
+    roster_file(&path, &[("A", "03"), ("B", "06")]);
+    let other = dir.path().join("other.ics");
+    roster_file(&other, &[("A", "03"), ("B", "06")]);
+    import(&mut app, &other);
+    app.wait_for("No events added. 2 already present, 0 invalid or unsupported.")
+        .unwrap();
+    import(&mut app, &path);
+    app.wait_for("text:/^2 changed/").unwrap();
+    app.wait_for("text:/Wednesday, Jan 2, 2030/").unwrap();
+    app.wait_for("text:/Thursday, Jan 3, 2030/").unwrap();
+    assert!(!app.screen().enabled("role:button[Apply (0)]").unwrap());
+    press_option(&mut app, "role:switch[Apply this change]");
+    a.reminders = vec![EventReminder { minutes_before: 45 }];
+    database(dir.path()).update_calendar_event(&a).unwrap();
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("text:/^Nothing was saved/").unwrap();
+    assert_eq!(find("Shift A"), a);
+    app.press("role:button[Cancel]").unwrap();
+    import(&mut app, &path);
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Next schedule item]");
+    app.wait_for("text:/^ID · B@office/").unwrap();
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let moved = find("Shift A");
+    assert_eq!(moved.id, a.id);
+    assert_eq!(moved.start.seconds, a.start.seconds + DAY);
+    assert_eq!(moved.reminders, a.reminders);
+    assert_eq!(find("Shift B"), b);
+    assert_eq!(find("Shift C"), c);
+}
+
+#[test]
+fn a_phone_uses_a_named_schedule_for_renamed_downloads() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.idiom = Idiom::Phone;
+    cfg.environment.os = Os::Android;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    for (name, day, action) in [
+        ("week.ics", "02", "Add this event"),
+        ("new-name.ics", "03", "Apply this change"),
+    ] {
+        let path = dir.path().join(name);
+        roster_file(&path, &[("D", day)]);
+        app.on_open_dialog(vec![path]).unwrap();
+        press_option(&mut app, "role:button[Actions for Personal]");
+        app.press("Import or update a schedule…").unwrap();
+        app.wait_for("label:Schedule name").unwrap();
+        if day == "02" {
+            app.type_text("label:Schedule name", "Duty roster").unwrap();
+        } else {
+            press_option(&mut app, "role:button[Choose an existing schedule]");
+            app.press("role:menuitemradio[Duty roster]").unwrap();
+        }
+        press_option(&mut app, "role:button[Choose file]");
+        press_option(&mut app, &format!("role:switch[{action}]"));
+        press_option(&mut app, "role:button[Apply (1)]");
+        app.wait_for_gone("role:button[Apply (1)]", TIMEOUT)
+            .unwrap();
+    }
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events.first().unwrap().start.seconds,
+        at(2 * 24 + 9).seconds
+    );
+}
+
 #[test]
 fn calendar_file_preview_can_be_cancelled_and_a_second_import_keeps_the_original() {
     let dir = tempdir().unwrap();

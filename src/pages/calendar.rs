@@ -117,6 +117,8 @@ pub(crate) struct Planner {
     reminder: Signal<Option<Rc<reminder::Reminder>>>,
     meeting_mail: Signal<Option<team::Request>>,
     calendar_editor: Signal<Option<Rc<EditCalendar>>>,
+    schedule: Signal<Option<Rc<files::schedule::Session>>>,
+    import_notice: Signal<Option<u64>>,
     searching: Signal<bool>,
     /// New events a save refused while a dialog was open: their forms open
     /// as it closes.
@@ -179,6 +181,8 @@ pub(crate) fn provide_planner() -> Planner {
             reminder: signal(None),
             meeting_mail: signal(None),
             calendar_editor: signal(None),
+            schedule: signal(None),
+            import_notice: signal(None),
             searching: signal(false),
             refused: stored(Vec::new()),
             opening: signal(0),
@@ -253,6 +257,7 @@ impl Planner {
             || self.editor.with(Option::is_some)
             || self.meeting_mail.with(Option::is_some)
             || self.calendar_editor.with(Option::is_some)
+            || self.schedule.with(Option::is_some)
     }
 
     fn find(self) {
@@ -709,7 +714,7 @@ pub(crate) fn open_calendar(nav: Nav, then: impl FnOnce(Planner) + 'static) {
 
 /// The dialogs of the calendar, held by the workbench so another tab coming
 /// to the front never drops a draft.
-pub(crate) fn calendar_dialogs() -> [AnyElement; 6] {
+pub(crate) fn calendar_dialogs() -> [AnyElement; 7] {
     let planner = provide_planner();
     effect(move || planner.reopen_refused());
     [
@@ -717,13 +722,18 @@ pub(crate) fn calendar_dialogs() -> [AnyElement; 6] {
         team::overlay(planner).into_element(),
         editor::overlay(planner).into_element(),
         manage::overlay(planner).into_element(),
+        files::schedule::overlay(planner).into_element(),
         when(
             move || planner.searching.get(),
             move || search::dialog(planner),
         )
         .into_element(),
         when(
-            move || planner.browsing.get() && planner.calendar_editor.with(Option::is_none),
+            move || {
+                planner.browsing.get()
+                    && planner.calendar_editor.with(Option::is_none)
+                    && planner.schedule.with(Option::is_none)
+            },
             move || mobile::browse(planner),
         )
         .into_element(),
