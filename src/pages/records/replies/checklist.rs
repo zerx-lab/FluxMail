@@ -221,6 +221,7 @@ impl Picker {
                 subject: sent.subject.clone(),
                 kind: Kind::Task,
                 checklist: Some(prepared),
+                source: None,
             }));
         });
     }

@@ -8,6 +8,7 @@ mod related;
 mod replies;
 mod steps;
 pub(super) mod team;
+mod templates;
 
 use std::rc::Rc;
 
@@ -55,6 +56,7 @@ struct Request {
     subject: String,
     kind: Kind,
     checklist: Option<Rc<replies::Prepared>>,
+    source: Option<Rc<templates::Source>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -135,6 +137,7 @@ impl Records {
             subject: message.subject.clone(),
             kind,
             checklist: None,
+            source: templates::Source::of(self.store, message),
         }));
     }
 }
@@ -564,6 +567,8 @@ fn form(
         Kind::Expense => record.expense.is_some(),
     };
     let subject = request.subject;
+    let source = request.source.clone();
+    let applied = signal(false);
     let fields = Fields::new(kind, &record);
     let checklist = request.checklist;
     let from_replies = checklist.is_some();
@@ -587,6 +592,7 @@ fn form(
             return;
         }
         let before = record.clone();
+        let source = source.clone();
         let checklist = checklist.clone();
         let updated = match fields.record(draft.get_untracked(), kind, remove) {
             Ok(value) => value,
@@ -630,6 +636,19 @@ fn form(
             if busy.try_get() != Some(true) || !state.matches_mailbox() {
                 return;
             }
+            if !remove
+                && applied.get_untracked()
+                && let Some(source) = source
+            {
+                if let Err(problem) = source.verify(store).await {
+                    busy.try_set(false);
+                    error.try_set(Some(problem));
+                    return;
+                }
+                if busy.try_get() != Some(true) || !state.matches_mailbox() {
+                    return;
+                }
+            }
             if !remove && let Some(review) = checklist {
                 if let Err(problem) = review.verify(store).await {
                     busy.try_set(false);
@@ -661,7 +680,7 @@ fn form(
     fn status_row(control: impl IntoElement) -> ui::Setting {
         ui::setting(tr("organizer.status")).field(control)
     }
-    let (options, related_dialog, steps_dialog) = match kind {
+    let (options, related_dialog, steps_dialog, template_dialog) = match kind {
         Kind::Task => {
             let labels = ui::form()
                 .row(status_row(status(
@@ -713,6 +732,8 @@ fn form(
                     },
                 )
                 .footer(tr("organizer.task.hint"));
+            let (templates, template_dialog) =
+                templates::review(state, request.source, fields, busy, applied);
             let options = view()
                 .gap_3()
                 .child(labels)
@@ -740,8 +761,14 @@ fn form(
                     Some(ui::note(label).into_element())
                 }))
                 .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
-                .child(work);
-            (options, Some(related_dialog), Some(steps_dialog))
+                .child(work)
+                .child(templates);
+            (
+                options,
+                Some(related_dialog),
+                Some(steps_dialog),
+                template_dialog,
+            )
         }
         Kind::Expense => {
             let receipt = ui::form()
@@ -783,7 +810,7 @@ fn form(
                 .child(receipt)
                 .child(matches::review(store, request.account, id, fields, busy))
                 .child(money);
-            (options, None, None)
+            (options, None, None, None)
         }
     };
     view()
@@ -859,6 +886,7 @@ fn form(
         ))
         .child(related_dialog)
         .child(steps_dialog)
+        .child(template_dialog)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Local mail review and private records. Pages are invalidated by mail events.
 
+pub(crate) mod templates;
 pub(crate) mod views;
 
 use super::{Message, Store};

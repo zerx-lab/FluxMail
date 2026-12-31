@@ -6,6 +6,8 @@ use fluxmail_proto::{MailTask, MessageId, MessageRecord, TaskStatus, TaskStep};
 mod filter;
 #[path = "steps/sheet.rs"]
 mod sheet;
+#[path = "steps/templates.rs"]
+mod templates;
 
 const MANAGE: &str = "id:record-actions";
 const ADD: &str = "role:button[Add action]";
