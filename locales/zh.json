@@ -221,7 +221,7 @@
   "attachments.versions.blocked": "需要先核对附件安全性，请分别预览文件。",
   "attachments.versions.large": "无法完整比较。请使用每份不超过 2,048 段、正文不超过 512 KiB 的较小文件。",
   "attachments.versions.local": "请先将两份文件保存到本机。此次操作没有下载文件。",
-  "attachments.versions.incomplete": "无法完整比较文字。请选择纯文本或不含扫描件、图形和待处理修订的 DOCX。",
+  "attachments.versions.incomplete": "无法完整比较文字。请使用纯文本或不含扫描件、图形、待处理修订、动态域、特殊符号及脚注尾注的 DOCX。",
   "attachments.versions.before": "原版 · %{name}",
   "attachments.versions.after": "新版 · %{name}",
   "attachments.versions.original": "打开原信",
