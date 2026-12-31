@@ -2731,6 +2731,9 @@ pub struct Relocated {
     /// the place of a dropped one and got its marks, and what is muted with
     /// them.
     pub marked: Vec<MessageSummary>,
+    /// Whether calendar events now name a message that stayed instead of a
+    /// dropped one.
+    pub relinked: bool,
 }
 
 /// The text of a message's body, as the engine read it.

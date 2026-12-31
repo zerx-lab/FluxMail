@@ -94,15 +94,17 @@ fn holder_of_uid(
 }
 
 /// Deletes a message whose place `holder` has, and which gets its marks and
-/// the files kept of it.
+/// the files kept of it. Returns whether calendar events followed.
 fn yield_to(
     db: &impl ConnectionTrait,
     id: MessageId,
     holder: i64,
     marked: &mut BTreeSet<i64>,
-) -> Result<(), StorageError> {
-    hand_over_local(db, id, holder, marked)?;
-    delete(db, id)
+    meetings: &mut Option<HashSet<i64>>,
+) -> Result<bool, StorageError> {
+    let relinked = hand_over_local(db, id, holder, marked, meetings)?;
+    delete(db, id)?;
+    Ok(relinked)
 }
 
 fn hand_over_local(
@@ -110,7 +112,8 @@ fn hand_over_local(
     id: MessageId,
     holder: i64,
     marked: &mut BTreeSet<i64>,
-) -> Result<(), StorageError> {
+    meetings: &mut Option<HashSet<i64>>,
+) -> Result<bool, StorageError> {
     marks::hand_over(db, id.get(), holder, marked)?;
     // A later label can lack the tags and snooze the person set here.
     // Leave its own active snooze alone and never re-arm one already ended.
@@ -134,7 +137,7 @@ fn hand_over_local(
         vec![id.get().into(), holder.into()],
     )? > 0;
     crate::organizer::hand_over(db, id, MessageId::new(holder))?;
-    relink_events(db, id, holder)?;
+    let relinked = relink_events(db, id, holder, meetings)?;
     attachment_usage::hand_over(db, id.get(), holder)?;
     // Keep the earliest pending reply reminder. An already-fired one
     // must never supersede a reminder that is still waiting.
@@ -158,17 +161,42 @@ fn hand_over_local(
     if visible || changed {
         marked.insert(holder);
     }
-    Ok(())
+    Ok(relinked)
 }
 
+/// The messages calendar events name, by the series or one occurrence.
+const MEETINGS: &str = "
+    SELECT message_id FROM calendar_events WHERE message_id IS NOT NULL
+    UNION
+    SELECT json_extract(o.value, '$.message')
+    FROM calendar_events AS e, json_each(e.overrides) AS o
+    WHERE json_type(o.value, '$.message') = 'integer'";
+
 /// Points the events of local calendars and of the account's invitation
-/// calendar, the series or one occurrence, at the copy that stays.
+/// calendar, the series or one occurrence, at the copy that stays. Returns
+/// whether any did.
+///
+/// Finding them by an occurrence reads the calendar, so `meetings` holds the
+/// messages events name: read once a batch, when the first copy of it merges.
 fn relink_events(
     db: &impl ConnectionTrait,
     id: MessageId,
     holder: i64,
-) -> Result<(), StorageError> {
-    exec(
+    meetings: &mut Option<HashSet<i64>>,
+) -> Result<bool, StorageError> {
+    let meetings = match meetings {
+        Some(meetings) => meetings,
+        unread => unread.insert(
+            query(db, MEETINGS, Vec::new())?
+                .iter()
+                .map(|row| column(row, "message_id"))
+                .collect::<Result<_, _>>()?,
+        ),
+    };
+    if !meetings.contains(&id.get()) {
+        return Ok(false);
+    }
+    let relinked = exec(
         db,
         "UPDATE calendar_events SET
              message_id = CASE WHEN message_id = ?1 THEN ?2 ELSE message_id END,
@@ -187,8 +215,11 @@ fn relink_events(
                      JOIN mailboxes AS b ON b.id = m.mailbox_id
                      WHERE m.id = ?2)))",
         vec![id.get().into(), holder.into()],
-    )?;
-    Ok(())
+    )? > 0;
+    if relinked {
+        meetings.insert(holder);
+    }
+    Ok(relinked)
 }
 
 /// Remote clients can remove one label while the same server message is
@@ -206,12 +237,7 @@ pub(crate) fn remove_synced_copies(
     // batch, including later delete chunks, is excluded from the outset.
     let sql = format!(
         "WITH gone(id) AS MATERIALIZED (SELECT value FROM json_each(?)),
-         meetings(id) AS MATERIALIZED (
-             SELECT message_id FROM calendar_events WHERE message_id IS NOT NULL
-             UNION
-             SELECT json_extract(o.value, '$.message')
-             FROM calendar_events AS e, json_each(e.overrides) AS o
-             WHERE json_type(o.value, '$.message') = 'integer')
+         meetings(id) AS MATERIALIZED ({MEETINGS})
          SELECT m.id, (
              SELECT c.id FROM messages c
              JOIN mailboxes cb ON cb.id = c.mailbox_id
@@ -238,10 +264,11 @@ pub(crate) fn remove_synced_copies(
     write(db, |txn| {
         let mut changed = BTreeSet::new();
         let mut handed = HashSet::new();
+        let mut meetings = None;
         for row in query(txn, &sql, vec![crate::convert::encode(&gone)?.into()])? {
             if let Some(holder) = column::<Option<i64>>(&row, "holder")? {
                 let id = MessageId::new(column(&row, "id")?);
-                hand_over_local(txn, id, holder, &mut changed)?;
+                hand_over_local(txn, id, holder, &mut changed, &mut meetings)?;
                 changed.insert(holder);
                 handed.insert(id);
             }
@@ -298,6 +325,7 @@ pub(crate) fn move_messages(
         let mut moved = Vec::with_capacity(ids.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
+        let (mut meetings, mut relinked) = (None, false);
         for &id in ids {
             let Some(from) = source(txn, id)? else {
                 continue;
@@ -309,7 +337,7 @@ pub(crate) fn move_messages(
             if let Some(remote) = &from.remote_id
                 && let Some(holder) = holder_of_remote(txn, to, remote, Some(id.get()))?
             {
-                yield_to(txn, id, holder, &mut marked)?;
+                relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
                 dropped.push(id);
                 continue;
             }
@@ -329,6 +357,7 @@ pub(crate) fn move_messages(
             moved: summaries_in_order(txn, &moved)?,
             dropped,
             marked: marked_summaries(txn, marked)?,
+            relinked,
         })
     })
 }
@@ -442,6 +471,7 @@ pub(crate) fn relocate(
         let mut moved = Vec::with_capacity(moves.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
+        let (mut meetings, mut relinked) = (None, false);
         for relocation in moves {
             let id = relocation.id;
             let Some(from) = source(txn, id)? else {
@@ -480,7 +510,7 @@ pub(crate) fn relocate(
                        AND moved.saved_at > COALESCE(messages.saved_at, messages.date)",
                     vec![id.get().into(), holder.into()],
                 )?;
-                yield_to(txn, id, holder, &mut marked)?;
+                relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
                 dropped.push(id);
                 continue;
             }
@@ -513,6 +543,7 @@ pub(crate) fn relocate(
             moved: summaries_in_order(txn, &moved)?,
             dropped,
             marked: marked_summaries(txn, marked)?,
+            relinked,
         })
     })
 }

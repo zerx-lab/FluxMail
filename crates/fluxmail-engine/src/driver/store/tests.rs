@@ -3712,6 +3712,82 @@ fn a_message_whose_move_is_refused_returns_beside_mail_that_came_since() {
 }
 
 #[test]
+fn a_move_that_merges_copies_announces_the_events_that_follow() {
+    let script = Script::new([
+        Action::Folders(vec![
+            folder("from", "Old", None, 1),
+            folder("to", "Other", None, 1),
+        ]),
+        Action::Delta("from", None, delta(vec![item("m", 1)], "f", false, false)),
+        Action::Delta("to", None, delta(vec![item("m", 1)], "t", false, false)),
+    ]);
+    let (rig, engine, from, to) = listed_in_full(&script);
+    let moved = rig.message(from, "m");
+    let held = rig.message(to, "m");
+    let event = {
+        let mut storage = rig.shared.lock().unwrap();
+        let calendar = storage
+            .insert_calendar(
+                "Work",
+                KeywordHue::Blue,
+                fluxmail_proto::CalendarKind::Local,
+                None,
+                true,
+            )
+            .unwrap();
+        let at = |seconds| fluxmail_proto::EventTime {
+            seconds,
+            zone: fluxmail_proto::EventZone::Utc,
+            all_day: false,
+        };
+        storage
+            .insert_calendar_event(&fluxmail_proto::CalendarEvent {
+                id: fluxmail_proto::CalendarEventId::new(0),
+                calendar: calendar.id,
+                uid: "meeting@example.org".to_owned(),
+                summary: "Review".to_owned(),
+                description: None,
+                location: None,
+                start: at(3600),
+                end: at(5400),
+                recurrence: None,
+                exdates: Vec::new(),
+                overrides: Vec::new(),
+                status: fluxmail_proto::EventStatus::Confirmed,
+                organizer: None,
+                attendees: Vec::new(),
+                reminders: Vec::new(),
+                message: Some(moved),
+                created: 1,
+                updated: 1,
+            })
+            .unwrap()
+            .id
+    };
+    let events = engine.subscribe();
+
+    engine
+        .execute(Command::MoveMessages {
+            messages: vec![moved],
+            to,
+        })
+        .unwrap();
+
+    let source = rig
+        .shared
+        .lock()
+        .unwrap()
+        .calendar_event(event)
+        .unwrap()
+        .and_then(|event| event.message);
+    assert_eq!(source, Some(held));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, Event::CalendarEventsChanged))
+    );
+}
+
+#[test]
 fn an_unsent_move_is_undone_beside_mail_that_came_since() {
     let script = Script::new(two_folders_listed());
     let (rig, engine, from, to) = listed_in_full(&script);

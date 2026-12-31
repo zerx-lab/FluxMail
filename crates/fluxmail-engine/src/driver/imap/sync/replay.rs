@@ -1421,7 +1421,7 @@ impl Round<'_> {
             if !relocated.moved.is_empty() {
                 storage.publish(Event::MessagesUpserted(relocated.moved));
             }
-            announce_handoffs(storage, relocated.marked)?;
+            announce_handoffs(storage, relocated.marked, relocated.relinked)?;
             if !relocated.dropped.is_empty() {
                 storage.publish(Event::MessagesRemoved {
                     ids: relocated.dropped,
@@ -1600,7 +1600,7 @@ impl Round<'_> {
         if !upserted.is_empty() {
             storage.publish(Event::MessagesUpserted(upserted));
         }
-        announce_handoffs(storage, relocated.marked)?;
+        announce_handoffs(storage, relocated.marked, relocated.relinked)?;
         if !relocated.dropped.is_empty() {
             storage.publish(Event::MessagesRemoved {
                 ids: relocated.dropped,

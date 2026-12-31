@@ -45,19 +45,23 @@ pub(crate) fn remove_synced(
     storage.publish(Event::MessagesRemoved { ids });
     let changed = kept.iter().map(|m| m.id).collect();
     if !kept.is_empty() {
-        announce_handoffs(storage, kept)?;
-        storage.publish(Event::CalendarEventsChanged);
+        announce_handoffs(storage, kept, true)?;
         storage.wake_snooze();
     }
     Ok(changed)
 }
 
 /// A reply reminder can change its owning message when the original
-/// merges into a label that was already stored.
+/// merges into a label that was already stored, and `relinked` says that
+/// calendar events now name that one.
 pub(crate) fn announce_handoffs(
     storage: &Locked<'_>,
     rows: Vec<MessageSummary>,
+    relinked: bool,
 ) -> Result<(), Error> {
+    if relinked {
+        storage.publish(Event::CalendarEventsChanged);
+    }
     let follow_up = rows.iter().any(|m| m.follow_up.is_some());
     super::marks::announce(storage, rows);
     if follow_up {
@@ -726,7 +730,7 @@ fn cancel_moves(
     if !moved.is_empty() {
         storage.publish(Event::MessagesUpserted(moved));
     }
-    announce_handoffs(storage, relocated.marked)?;
+    announce_handoffs(storage, relocated.marked, relocated.relinked)?;
     if !relocated.dropped.is_empty() {
         storage.publish(Event::MessagesRemoved {
             ids: relocated.dropped,
@@ -918,7 +922,7 @@ fn relocate(
     if !upserted.is_empty() {
         storage.publish(Event::MessagesUpserted(upserted));
     }
-    announce_handoffs(storage, relocated.marked)?;
+    announce_handoffs(storage, relocated.marked, relocated.relinked)?;
     if !relocated.dropped.is_empty() {
         storage.publish(Event::MessagesRemoved {
             ids: relocated.dropped,

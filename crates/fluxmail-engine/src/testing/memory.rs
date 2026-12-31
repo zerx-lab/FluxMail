@@ -776,13 +776,15 @@ impl StorageData {
 
     /// Points the events of local calendars and of the account's invitation
     /// calendar, the series or one occurrence, at the copy that stays.
-    fn relink_events(&mut self, id: MessageId, holder: MessageId) {
+    /// Returns whether any did.
+    fn relink_events(&mut self, id: MessageId, holder: MessageId) -> bool {
         let Some(account) = self
             .location(holder)
             .map(|(message, _)| message.summary.account)
         else {
-            return;
+            return false;
         };
+        let mut relinked = false;
         for event in &mut self.calendar_events {
             if !self.calendars.iter().any(|calendar| {
                 calendar.id == event.calendar
@@ -795,9 +797,11 @@ impl StorageData {
             {
                 if *link == Some(id) {
                     *link = Some(holder);
+                    relinked = true;
                 }
             }
         }
+        relinked
     }
 
     /// Deletes the messages one by one. The marks of one are kept unless
@@ -908,9 +912,15 @@ impl StorageData {
     }
 
     /// Deletes a message whose place `holder` has, and which gets its marks.
-    fn yield_to(&mut self, id: MessageId, holder: MessageId, marked: &mut BTreeSet<MessageId>) {
-        self.hand_over_local(id, holder, marked);
+    fn yield_to(
+        &mut self,
+        id: MessageId,
+        holder: MessageId,
+        marked: &mut BTreeSet<MessageId>,
+    ) -> bool {
+        let relinked = self.hand_over_local(id, holder, marked);
         self.drop_messages(&[id]);
+        relinked
     }
 
     fn hand_over_local(
@@ -918,7 +928,7 @@ impl StorageData {
         id: MessageId,
         holder: MessageId,
         marked: &mut BTreeSet<MessageId>,
-    ) {
+    ) -> bool {
         let marks = self.location(id).map(|(message, _)| message.marks());
         if let Some(marks) = marks
             && self.add_marks(holder, marks)
@@ -958,9 +968,9 @@ impl StorageData {
             }
         }
         self.hand_over_files(id, holder);
-        self.relink_events(id, holder);
+        let relinked = self.relink_events(id, holder);
         let Some(source) = self.reminders.iter().find(|r| r.message == id).copied() else {
-            return;
+            return relinked;
         };
         let reminder = ReplyReminder {
             message: holder,
@@ -968,7 +978,7 @@ impl StorageData {
         };
         if let Some(current) = self.reminders.iter_mut().find(|r| r.message == holder) {
             if (current.fired, current.due) <= (source.fired, source.due) {
-                return;
+                return relinked;
             }
             *current = reminder;
         } else {
@@ -981,6 +991,7 @@ impl StorageData {
             });
             marked.insert(holder);
         }
+        relinked
     }
 
     /// The summaries of those of `ids` that are stored.
@@ -3831,7 +3842,7 @@ impl Storage for MemoryStorage {
             if let Some(remote) = &remote
                 && let Some(holder) = data.holder_of_remote(to, remote, id)
             {
-                data.yield_to(id, holder, &mut marked);
+                done.relinked |= data.yield_to(id, holder, &mut marked);
                 done.dropped.push(id);
                 continue;
             }
@@ -3972,7 +3983,7 @@ impl Storage for MemoryStorage {
                 match holder {
                     Some(holder) => {
                         data.arrived(holder, id);
-                        data.yield_to(id, holder, &mut marked);
+                        done.relinked |= data.yield_to(id, holder, &mut marked);
                     }
                     None => data.drop_messages(&[id]),
                 }

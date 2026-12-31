@@ -530,6 +530,6 @@ fn keep_labeled_messages(
     if !relocated.moved.is_empty() {
         storage.publish(Event::MessagesUpserted(relocated.moved));
     }
-    super::moves::announce_handoffs(storage, relocated.marked)?;
+    super::moves::announce_handoffs(storage, relocated.marked, relocated.relinked)?;
     Ok(relocated.dropped)
 }

@@ -178,7 +178,7 @@ fn invitations_follow_the_copy_that_stays_when_their_mail_is_dropped() {
     let main_copy = insert(&mut db, all, item(1, "master"));
     let separate_copy = insert(&mut db, all, item(2, "update"));
     db.remove_synced_copies(&[separate]).unwrap();
-    db.move_messages(&[main], all, false).unwrap();
+    assert!(db.move_messages(&[main], all, false).unwrap().relinked);
     expected.message = Some(main_copy);
     expected.overrides[0].message = Some(main_copy);
     expected.overrides[1].message = Some(separate_copy);
