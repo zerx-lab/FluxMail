@@ -6,6 +6,9 @@
 #[path = "data_settings/preview.rs"]
 mod preview;
 
+#[path = "data_settings/views.rs"]
+mod views;
+
 use std::{
     fs,
     path::{Path, PathBuf},

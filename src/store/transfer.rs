@@ -702,6 +702,14 @@ impl Store {
         );
     }
 
+    pub(crate) async fn open_views(
+        self,
+        path: PathBuf,
+    ) -> Result<super::view_transfer::Review, Message> {
+        let data = PickedFile::new(path).read(files::read_views).await??;
+        super::view_transfer::Review::import(self, &data).await
+    }
+
     pub(crate) async fn open_record_archive(
         self,
         path: PathBuf,

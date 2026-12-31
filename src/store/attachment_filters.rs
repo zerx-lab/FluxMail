@@ -46,12 +46,12 @@ impl Book {
             .unwrap_or_default()
     }
 
-    fn save(&self) -> Result<(), &'static str> {
+    pub(super) fn save(&self) -> Result<(), &'static str> {
         let json = serde_json::to_string(self).map_err(|_| "attachment_preset.failed")?;
         Storage::set_item(KEY, json).map_err(|_| "attachment_preset.failed")
     }
 
-    fn apply(
+    pub(super) fn apply(
         &mut self,
         scope: &Scope,
         name: String,

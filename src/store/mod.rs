@@ -17,6 +17,7 @@ pub(crate) mod attachment_filters;
 mod attachment_leases;
 pub(crate) mod attachment_retention;
 pub(crate) mod claims;
+pub(crate) mod view_transfer;
 pub(crate) use attachment_leases::{RetentionLease, StagedFile};
 mod attachments;
 #[cfg(test)]
