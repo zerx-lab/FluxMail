@@ -319,17 +319,20 @@ fn roster(people: &[Participant]) -> String {
 }
 
 fn field_value(field: &'static str, value: &str) -> String {
-    let value = if value.is_empty() {
-        nsh_core::t!("calendar.schedule.cleared")
-    } else {
-        // Only the preview supplies line breaks between fields. Show any
-        // in the file as codes and distinguish those from literal markers.
-        review_text(value)
-    };
+    // An explicitly blank override clears the series value. A note can
+    // itself say "Cleared", so keep that action outside the value slot.
+    if value.is_empty() {
+        return nsh_core::t!(
+            "calendar.schedule.field_cleared",
+            field = nsh_core::t!(field)
+        );
+    }
+    // Only the preview supplies line breaks between fields. Show any
+    // in the file as codes and distinguish those from literal markers.
     nsh_core::t!(
         "calendar.field_value",
         field = nsh_core::t!(field),
-        value = value
+        value = review_text(value)
     )
 }
 

@@ -7916,6 +7916,44 @@ fn reissued_shift_escapes_only_in_preview_and_saves_the_exact_description() {
 }
 
 #[test]
+fn reissued_shift_distinguishes_clearing_one_occurrence_from_a_literal_value() {
+    let dir = tempdir().unwrap();
+    let fields = |room: &str, notes: &str| {
+        format!(
+            "RRULE:FREQ=WEEKLY;COUNT=3\r\nLOCATION:Main hall\r\nDESCRIPTION:Sign in\r\n\
+             END:VEVENT\r\nBEGIN:VEVENT\r\nUID:desk@office\r\nRECURRENCE-ID:20300109T090000Z\r\n\
+             LOCATION:{room}\r\nDESCRIPTION:{notes}"
+        )
+    };
+    let mut app = review_shift_fields(dir.path(), &fields("", "Cleared"), &fields("Cleared", ""));
+    let before = stored(dir.path()).pop().unwrap();
+    let prior = before.overrides.first().unwrap();
+    assert_eq!(prior.location.as_deref(), Some(""));
+    assert_eq!(prior.description.as_deref(), Some("Cleared"));
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file · ").unwrap();
+    assert!(
+        old.contains("Location cleared\nDescription: Cleared"),
+        "{shown}"
+    );
+    assert!(
+        incoming.contains("Location: Cleared\nDescription cleared"),
+        "{shown}"
+    );
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.location, before.location);
+    assert_eq!(after.description, before.description);
+    let occurrence = after.overrides.first().unwrap();
+    assert_eq!(occurrence.location.as_deref(), Some("Cleared"));
+    assert_eq!(occurrence.description.as_deref(), Some(""));
+}
+
+#[test]
 fn reissued_weekly_shifts_distinguish_the_time_zone_even_when_the_first_offsets_match() {
     let file = |zone: &str, suffix: &str| {
         format!(
