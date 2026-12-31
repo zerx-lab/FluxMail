@@ -42,6 +42,10 @@ pub(crate) struct Endpoint {
 pub(crate) struct Hello {
     pub(crate) version: String,
     pub(crate) token: String,
+    /// Older readers stop at an unknown event, even in the same package
+    /// version. They omit this field and only understand full snapshots.
+    #[serde(default)]
+    pub(crate) outbox_deltas: bool,
 }
 
 /// The answer to a [`Hello`]. A caller that got none was not heard, and may
@@ -270,6 +274,7 @@ fn greet(endpoint: &Endpoint) -> io::Result<(Greeting, Connection)> {
         &Hello {
             version: VERSION.to_owned(),
             token: endpoint.token.clone(),
+            outbox_deltas: true,
         },
     )?;
     let mut reader = BufReader::new(stream);

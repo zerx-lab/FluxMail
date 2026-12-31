@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -2470,6 +2472,31 @@ impl Event {
             Self::OutboxChanged(items) => items,
             Self::OutboxUpserted(item) => std::slice::from_ref(item.as_ref()),
             _ => &[],
+        }
+    }
+
+    /// Apply a snapshot or an individual change to the queue initially read
+    /// with [`Query::Outbox`]. Other events leave the queue alone. In delivery
+    /// order the usual removal is from the front, without moving other rows.
+    pub fn apply_outbox(self, items: &mut VecDeque<OutboxItem>) {
+        match self {
+            Self::OutboxChanged(snapshot) => *items = snapshot.into(),
+            Self::OutboxUpserted(item) => {
+                let item = *item;
+                let key = (item.queued_at, item.id);
+                let at = items.partition_point(|row| (row.queued_at, row.id) < key);
+                if let Some(row) = items.get_mut(at).filter(|row| row.id == item.id) {
+                    *row = item;
+                } else {
+                    items.insert(at, item);
+                }
+            }
+            Self::OutboxRemoved { id } => {
+                if let Some(at) = items.iter().position(|row| row.id == id) {
+                    items.remove(at);
+                }
+            }
+            _ => {}
         }
     }
 

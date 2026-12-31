@@ -364,29 +364,6 @@ pub(crate) fn try_use_store() -> Option<Store> {
     use_context::<Store>().or_else(crate::bridge::active_store)
 }
 
-// Queue order is fixed at insertion. Draining in order normally removes the
-// front, without moving the remaining entries or copying their recipients.
-fn patch_outbox(items: &mut VecDeque<OutboxItem>, event: Event) {
-    match event {
-        Event::OutboxUpserted(item) => {
-            let item = *item;
-            let key = (item.queued_at, item.id);
-            let at = items.partition_point(|row| (row.queued_at, row.id) < key);
-            if let Some(row) = items.get_mut(at).filter(|row| row.id == item.id) {
-                *row = item;
-            } else {
-                items.insert(at, item);
-            }
-        }
-        Event::OutboxRemoved { id } => {
-            if let Some(at) = items.iter().position(|row| row.id == id) {
-                items.remove(at);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl Store {
     /// A store that opens its backend with `open` on the engine thread's
     /// executor and keeps following it until the current owner ends.
@@ -1185,7 +1162,7 @@ impl Store {
             self.notifications.clear_outbox(|other| other == id);
         }
         self.observe_outbox(event.outbox_items());
-        self.outbox.update(|items| patch_outbox(items, event));
+        self.outbox.update(|items| event.apply_outbox(items));
     }
 
     /// TSX subscribers still expect whole snapshots. Listeners see the queue
@@ -1198,7 +1175,7 @@ impl Store {
             return None;
         }
         let mut items = self.outbox.get_untracked();
-        patch_outbox(&mut items, event.clone());
+        event.clone().apply_outbox(&mut items);
         Some(Event::OutboxChanged(items.into()))
     }
 

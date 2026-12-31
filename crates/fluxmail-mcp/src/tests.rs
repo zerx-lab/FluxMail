@@ -1145,6 +1145,102 @@ fn sessions_share_one_engine() {
 }
 
 #[test]
+fn old_and_new_callers_follow_the_same_outbox_through_cancellation_and_delivery() {
+    use fluxmail_proto::{Event, OutboxState};
+
+    run(async {
+        let rig = Rig::start().with_account("ada@example.org");
+        let session = rig.session(false, false).await;
+        for subject in ["keep", "cancel"] {
+            let mail = json!({"to": ["nobody@example.org"], "subject": subject, "text": "Hi"});
+            session.call("send_message", mail).await.unwrap_err();
+        }
+        let Response::Outbox(queued) = rig.client().query(Query::Outbox).unwrap() else {
+            panic!("no outbox");
+        };
+        let [keep, cancel] = queued.as_slice() else {
+            panic!("expected both refused messages");
+        };
+
+        // Before individual events the greeting carried just a version and token.
+        let path = rig.data.path().join("endpoint.json");
+        let endpoint: ipc::Endpoint = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let mut stream =
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
+        stream
+            .set_read_timeout(Some(ipc::GREETING_TIMEOUT))
+            .unwrap();
+        let hello = json!({"version": ipc::VERSION, "token": endpoint.token});
+        ipc::write_line(&mut stream, &hello).unwrap();
+        let mut old = std::io::BufReader::new(stream);
+        assert!(matches!(
+            ipc::read_line(&mut old).unwrap(),
+            ipc::Greeting::Ready
+        ));
+        ipc::write_line(old.get_mut(), &ipc::Call::Events).unwrap();
+        assert!(matches!(
+            ipc::read_line(&mut old).unwrap(),
+            ipc::Reply::Done
+        ));
+        let mut new = rig.client().events().unwrap();
+
+        // The very first event is a removal. The older reader still needs
+        // the other entry that was already there when it subscribed.
+        rig.client()
+            .execute(Command::CancelOutgoing { id: cancel.id })
+            .unwrap();
+        let mail = json!({"to": ["alan@example.org"], "subject": "deliver", "text": "Hi"});
+        assert_eq!(session.json("send_message", mail).await["status"], "sent");
+
+        let relevant = |event: &Event| {
+            matches!(
+                event,
+                Event::OutboxChanged(_)
+                    | Event::OutboxUpserted(_)
+                    | Event::OutboxRemoved { .. }
+                    | Event::OutgoingCanceled { .. }
+                    | Event::MessageSent { .. }
+            )
+        };
+        let mut snapshots =
+            std::iter::from_fn(|| Some(ipc::read_line(&mut old).unwrap())).filter(relevant);
+        let mut queue = std::collections::VecDeque::from(queued.clone());
+        let mut working = false;
+        let mut removed = Vec::new();
+        loop {
+            let event = new.next().await.unwrap();
+            if !relevant(&event) {
+                continue;
+            }
+            let previous = snapshots.next().unwrap();
+            match &event {
+                Event::OutboxUpserted(item) => {
+                    working |= item.subject == "deliver" && item.state == OutboxState::Working;
+                }
+                Event::OutboxRemoved { id } => removed.push(*id),
+                Event::OutboxChanged(_) => {}
+                _ => {
+                    assert_eq!(previous, event);
+                    if let Event::MessageSent { id, .. } = event {
+                        assert_eq!(removed, [cancel.id, id]);
+                        break;
+                    }
+                    continue;
+                }
+            }
+            event.apply_outbox(&mut queue);
+            assert_eq!(
+                previous,
+                Event::OutboxChanged(queue.iter().cloned().collect())
+            );
+        }
+        assert!(working);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.front(), Some(keep));
+    });
+}
+
+#[test]
 fn a_caller_without_the_token_is_not_answered() {
     let rig = Rig::start();
     let path = rig.data.path().join("endpoint.json");

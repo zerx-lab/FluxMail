@@ -755,6 +755,8 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
 
     let late = rig.engine.subscribe();
     let queued = outbox(&rig);
+    let (seeded, snapshot) = rig.engine.subscribe_with_outbox().unwrap();
+    assert_eq!(snapshot, queued);
     assert_eq!(queued.len(), ROWS);
     assert_eq!(
         first.try_recv().unwrap(),
@@ -776,7 +778,7 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
         assert_eq!(envelope.recipients, [format!("reader{at}@example.org")]);
     }
 
-    for events in [first, late] {
+    for events in [first, late, seeded] {
         let mut changes = std::iter::from_fn(|| events.try_recv().ok()).filter(|event| {
             matches!(
                 event,
