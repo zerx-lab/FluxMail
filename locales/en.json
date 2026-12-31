@@ -928,6 +928,7 @@
   "finance.month.clear": "Clear selection",
   "finance.invoice.index": "Invoice %{index}/%{count}",
   "finance.invoice.count": "%{count} invoices",
+  "finance.invoice.filtered": "Showing %{shown} of %{total} invoices",
   "finance.invoice.prev": "Previous invoice",
   "finance.invoice.next": "Next invoice",
   "finance.invoice.add": "Add invoice",

@@ -1026,7 +1026,10 @@ fn rows(state: Center) -> impl IntoElement {
                     .map(|(label, _)| label)
                     .or_else(|| {
                         row.get().map(|item| {
-                            let text = model::detail(state.section.get(), &item, state.grouped());
+                            let text = state.answered.with(|snapshot| {
+                                let view = snapshot.as_ref().map(|(query, _)| &query.view);
+                                model::detail(state.section.get(), &item, state.grouped(), view)
+                            });
                             if state.section.get() == Section::Tasks
                                 && model::overdue(&item, state.now.get())
                             {

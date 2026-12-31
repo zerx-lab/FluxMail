@@ -670,3 +670,60 @@ fn unlinked_originals_of_other_invoices_stay_out_of_a_monthly_claim() {
     assert!(!app.screen().matches(CHOOSE).unwrap());
     assert!(!app.screen().enabled(ADD).unwrap());
 }
+
+#[test]
+fn an_invoice_status_filter_keeps_sibling_numbers_and_originals_out_of_the_mail_row() {
+    let dir = tempdir().unwrap();
+    let hotel = originals(dir.path());
+    let mut data = db(dir.path());
+    let mut record = data.message_record(hotel).unwrap().unwrap();
+    let invoice = |number: &str, status, name: &str| Expense {
+        status,
+        hundredths: Some(4800),
+        currency: "EUR".to_owned(),
+        number: number.into(),
+        originals: vec![fluxmail_proto::ExpenseFile {
+            name: name.into(),
+            source: None,
+        }],
+        ..Default::default()
+    };
+    record.expense.as_mut().unwrap().additional = vec![
+        invoice("SENT-47", ExpenseStatus::Submitted, "bill-47.pdf"),
+        invoice("SKIP-91", ExpenseStatus::Ignored, "personal-91.pdf"),
+    ];
+    data.set_message_record(hotel, &record).unwrap();
+    drop(data);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    let visible = |app: &Headless, term: &str| {
+        app.screen()
+            .matches(&format!("id:organizer-rows >> text:/{term}/"))
+            .unwrap()
+    };
+    app.wait_for("id:organizer-rows >> text:/Showing 2 of 3 invoices/")
+        .unwrap();
+    assert!(visible(&app, "SENT-47") && visible(&app, "TX-12"));
+    assert!(!visible(&app, "SKIP-91") && !visible(&app, "personal-91"));
+    for (filter, shown, file, hidden, other) in [
+        ("Submitted", "SENT-47", "bill-47", "SKIP-91", "personal-91"),
+        ("Ignored", "SKIP-91", "personal-91", "SENT-47", "bill-47"),
+    ] {
+        app.press("role:button[Filter messages]").unwrap();
+        app.press(&format!("role:menuitemradio[{filter}]")).unwrap();
+        app.wait_for(&format!(
+            "id:organizer-rows >> text:/Showing 1 of 3 invoices .* {shown}/"
+        ))
+        .unwrap();
+        assert!(visible(&app, file));
+        for unwanted in ["TX-12", "USD 22.50", "receipt.txt", hidden, other] {
+            assert!(!visible(&app, unwanted), "{filter} included {unwanted}");
+        }
+    }
+    assert_eq!(
+        db(dir.path()).message_record(hotel).unwrap().unwrap(),
+        record
+    );
+}

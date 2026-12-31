@@ -291,7 +291,12 @@ pub(super) fn size(bytes: u64, unknown: u32) -> String {
     }
 }
 
-pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> String {
+pub(super) fn detail(
+    section: Section,
+    row: &OrganizerItem,
+    grouped: bool,
+    filter: Option<&OrganizerView>,
+) -> String {
     let m = &row.message;
     let mut parts = Vec::new();
     let others = match section {
@@ -382,48 +387,52 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
         }
         Section::Expenses => {
             if let Some(e) = &row.record.expense {
-                if !e.additional.is_empty() {
+                let all = OrganizerView::Expenses(ExpenseFilter::All);
+                let lines = if e.additional.is_empty() {
+                    vec![(e, row.expense_matches)]
+                } else {
+                    super::invoices::matching(row, filter.unwrap_or(&all)).collect()
+                };
+                let count = e.additional.len() + 1;
+                if lines.len() != count {
                     parts.push(nsh_core::t!(
-                        "finance.invoice.count",
-                        count = e.additional.len() + 1
+                        "finance.invoice.filtered",
+                        shown = lines.len(),
+                        total = count
                     ));
+                } else if count > 1 {
+                    parts.push(nsh_core::t!("finance.invoice.count", count = count));
                 }
-                let matches = row
-                    .additional_matches
-                    .iter()
-                    .copied()
-                    .fold(row.expense_matches, u32::max);
+                let matches = lines.iter().map(|(_, n)| *n).max().unwrap_or_default();
                 if matches == 1 {
                     parts.push(nsh_core::t!("organizer.matches.row_one"));
                 } else if matches > 1 {
                     parts.push(nsh_core::t!("organizer.matches.row", count = matches));
                 }
-                if e.additional.is_empty() {
-                    parts.push(nsh_core::t!(records::expense_label(e.status)));
-                    if let Some(amount) = e.hundredths {
-                        parts.push(format!("{} {}", e.currency, records::amount_text(amount)));
-                    }
-                    parts.push(e.number.clone());
-                    parts.push(e.note.clone());
-                } else {
-                    for invoice in e.lines() {
+                for (line, _) in lines {
+                    parts.push(nsh_core::t!(records::expense_label(line.status)));
+                    if let Some(amount) = line.hundredths {
                         parts.push(format!(
-                            "{} · {} · {} {}",
-                            invoice.number,
-                            nsh_core::t!(records::expense_label(invoice.status)),
-                            invoice.currency,
-                            invoice
-                                .hundredths
-                                .map(records::amount_text)
-                                .unwrap_or_default()
+                            "{} {}",
+                            line.currency,
+                            records::amount_text(amount)
                         ));
+                    }
+                    parts.push(line.number.clone());
+                    if count == 1 {
+                        parts.push(line.note.clone());
+                    }
+                    // A catalog filename is only a suggestion. For an explicit
+                    // link or a multi-invoice message, show just that line's files.
+                    if let Some(names) = super::invoices::originals(line) {
+                        parts.push(names);
+                    } else if count == 1 {
+                        parts.extend(row.file.clone());
                     }
                 }
             } else {
                 parts.push(nsh_core::t!("organizer.review"));
-            }
-            if let Some(file) = &row.file {
-                parts.push(file.clone());
+                parts.extend(row.file.clone());
             }
         }
     }
