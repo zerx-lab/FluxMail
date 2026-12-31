@@ -3,6 +3,7 @@
 //! reads nor changes; only the sender is shared.
 
 mod directory;
+mod individual;
 mod plan;
 mod run;
 mod steps;
@@ -65,6 +66,7 @@ pub(super) struct Merge {
     mapping: Signal<Mapping>,
     plan: Signal<Rc<Plan>>,
     shown: Signal<usize>,
+    skip_missing: Signal<bool>,
     run: Signal<Option<Run>>,
     busy: Signal<bool>,
     issue: Signal<Option<SharedString>>,
@@ -97,6 +99,7 @@ impl Merge {
             mapping: signal(Mapping::default()),
             plan: signal(Rc::new(Plan::default())),
             shown: signal(0),
+            skip_missing: signal(false),
             run: signal(None),
             busy: signal(false),
             issue: signal(None),
@@ -315,6 +318,9 @@ impl Merge {
     }
 
     fn prepare(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
         let Some(table) = self.table.get_untracked() else {
             return;
         };
@@ -327,7 +333,16 @@ impl Merge {
             ));
             return;
         }
+        if !plan.files.targets.is_empty() {
+            self.choose_individual(plan);
+            return;
+        }
+        self.preview_plan(plan);
+    }
+
+    fn preview_plan(self, plan: Plan) {
         batch(|| {
+            self.skip_missing.set(false);
             self.plan.set(Rc::new(plan));
             self.shown.set(0);
             self.go(Step::Preview);
@@ -335,7 +350,10 @@ impl Merge {
     }
 
     fn send(self) {
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked()
+            || self.plan.with_untracked(|plan| plan.files.skipped())
+                && !self.skip_missing.get_untracked()
+        {
             return;
         }
         let Some(template) = self
@@ -440,6 +458,11 @@ impl Merge {
             .as_ref()
             .map(|template| template.draft.attachments.clone())
             .unwrap_or_default();
+        files.extend(
+            self.attempt_rows(&run)
+                .into_iter()
+                .filter_map(|index| run.file(index).cloned().map(|file| file.into_attachment())),
+        );
         if files.is_empty() {
             self.check_recipients(run, checked);
             return;
@@ -559,7 +582,7 @@ impl Merge {
         });
     }
 
-    fn hand_over(self, mut run: Run, checked: Option<Template>, policy: RecipientPolicy) {
+    fn queue_checked(self, mut run: Run, checked: Option<Template>, policy: RecipientPolicy) {
         let rows = self.attempt_rows(&run);
         if rows.is_empty() {
             self.issue

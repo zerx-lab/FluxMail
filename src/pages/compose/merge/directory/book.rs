@@ -227,6 +227,7 @@ impl Book {
             Mapping {
                 name: Some(0),
                 address: Some(1),
+                attachment: None,
                 values,
             },
             ids,
