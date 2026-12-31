@@ -504,3 +504,87 @@ fn reviewing_a_month_on_a_phone_keeps_claims_private_and_leaves_the_list_unchang
     app.wait_for(HOTEL).unwrap();
     assert!(db(dir.path()).outbox(None).unwrap().is_empty());
 }
+
+const RECORD_HOTEL: &str = "id:organizer-rows >> text:Private hotel";
+const SAVE_RECORD: &str = "role:button[Save record]";
+
+#[test]
+fn independent_invoices_are_staged_with_their_own_original_until_save() {
+    let dir = tempdir().unwrap();
+    let hotel = originals(dir.path());
+    let before = db(dir.path()).message_record(hotel).unwrap().unwrap();
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for(RECORD_HOTEL).unwrap();
+    app.press(RECORD_HOTEL).unwrap();
+    app.wait_for(SAVE_RECORD).unwrap();
+    app.press("role:button[Add invoice]").unwrap();
+    app.wait_for("Invoice 2/2").unwrap();
+    app.type_text("label:Receipt number", "=tx-12").unwrap();
+    app.wait_for("text:/Another invoice in this email/")
+        .unwrap();
+    app.clear("label:Receipt number").unwrap();
+    app.type_text("label:Receipt number", "HOTEL-2").unwrap();
+    app.type_text("label:Amount", "129.90").unwrap();
+    app.type_text("label:Currency (e.g. USD)", "USD").unwrap();
+    app.press("role:button[Link originals]").unwrap();
+    let choose = "label:Link file 1, receipt.txt";
+    app.wait_for(choose).unwrap();
+    app.press(choose).unwrap();
+    app.press("role:button[Use selection]").unwrap();
+    app.wait_for("1 linked · receipt.txt").unwrap();
+    app.press("role:button[Previous invoice]").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Receipt number").unwrap(),
+        Some("=TX-12")
+    );
+    assert!(!app.shows("1 linked · receipt.txt"));
+    app.press("role:button[Next invoice]").unwrap();
+    app.wait_for("1 linked · receipt.txt").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Amount").unwrap(),
+        Some("129.90")
+    );
+    assert_eq!(
+        db(dir.path()).message_record(hotel).unwrap().unwrap(),
+        before
+    );
+    app.press(SAVE_RECORD).unwrap();
+    app.wait_for_gone(SAVE_RECORD, GONE).unwrap();
+    let saved = db(dir.path()).message_record(hotel).unwrap().unwrap();
+    assert_eq!(saved.task, before.task);
+    let invoice = saved.expense.as_ref().unwrap();
+    assert_eq!(invoice.standalone(), before.expense.unwrap());
+    let linked = invoice.line(1).unwrap();
+    assert_eq!(linked.hundredths, Some(12990));
+    assert_eq!(linked.number, "HOTEL-2");
+    assert_eq!(
+        linked
+            .originals
+            .first()
+            .unwrap()
+            .source
+            .as_ref()
+            .unwrap()
+            .message,
+        hotel
+    );
+    app.wait_for(RECORD_HOTEL).unwrap();
+    app.press(RECORD_HOTEL).unwrap();
+    app.wait_for(SAVE_RECORD).unwrap();
+    app.press("role:button[Remove this invoice from the draft]")
+        .unwrap();
+    app.wait_for("Invoice 1/1").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Receipt number").unwrap(),
+        Some("HOTEL-2")
+    );
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone(SAVE_RECORD, GONE).unwrap();
+    assert_eq!(
+        db(dir.path()).message_record(hotel).unwrap().unwrap(),
+        saved
+    );
+}

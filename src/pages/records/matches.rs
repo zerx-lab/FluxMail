@@ -49,6 +49,7 @@ fn lookup(
     number: String,
     busy: Signal<bool>,
 ) -> impl IntoElement {
+    let selected_number = stored(number.clone());
     let expanded = signal(false);
     let cursors = signal(Vec::new());
     let reader = resource(
@@ -166,7 +167,7 @@ fn lookup(
                                 }
                                 reader.with(|page| {
                                     page.and_then(|page| page.items.first())
-                                        .map(details)
+                                        .map(|row| details(row, &selected_number.get()))
                                         .unwrap_or_default()
                                 })
                             }))
@@ -177,8 +178,12 @@ fn lookup(
     })
 }
 
-fn details(row: &OrganizerItem) -> String {
-    let Some(receipt) = &row.record.expense else {
+fn details(row: &OrganizerItem, number: &str) -> String {
+    let Some(receipt) = row.record.expense.as_ref().and_then(|bundle| {
+        bundle.lines().find(|line| {
+            line.status != ExpenseStatus::Ignored && Expense::number_key(&line.number) == number
+        })
+    }) else {
         return String::new();
     };
     let mut parts = vec![nsh_core::t!(expense_label(receipt.status))];
