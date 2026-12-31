@@ -3,6 +3,7 @@
 
 pub(super) mod attachments;
 pub(super) mod calendar;
+mod claims;
 pub(super) mod reading;
 mod sender;
 
@@ -49,6 +50,7 @@ pub(super) fn fixture(store: Store) {
     attachments::fixture(store);
     calendar::fixture(store);
     reading::fixture(store);
+    claims::fixture(store);
     on_host_event("check-sender", move |_| {
         store.run_operation(async move {
             check_sender(store).await;
@@ -295,6 +297,7 @@ fn delegated_receipt_claims_and_native_status_confirmations_expire_on_switch() {
         currency: "EUR".to_owned(),
         hundredths: Some(1234),
         note: String::new(),
+        ..Expense::default()
     });
     db.set_message_record(MESSAGE, &row).unwrap();
     app.press("role:button[Receipts]").unwrap();

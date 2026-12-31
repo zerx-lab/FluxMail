@@ -72,7 +72,7 @@ pub(crate) enum ReviewSource {
     MergeFollowUp(fluxmail_proto::OutboxId),
     /// Exclude the original occurrence from conflict warnings.
     Meeting(MeetingSource),
-    Receipts(Rc<[ReceiptSource]>),
+    Receipts(Rc<[ReceiptSource]>, Option<crate::store::claims::Tracking>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -80,6 +80,7 @@ pub(crate) struct ReceiptSource {
     pub(crate) message: MessageId,
     pub(crate) date: i64,
     pub(crate) receipt: fluxmail_proto::Expense,
+    pub(crate) invoice_count: usize,
     pub(crate) notes_included: bool,
 }
 
@@ -1558,6 +1559,7 @@ impl Nav {
         text: String,
         files: Vec<NewAttachment>,
         sources: Rc<[ReceiptSource]>,
+        batch: Option<crate::store::claims::Tracking>,
     ) {
         let draft = Draft {
             subject,
@@ -1569,7 +1571,7 @@ impl Nav {
             None,
             text,
             sender.mailbox,
-            ReviewSource::Receipts(sources),
+            ReviewSource::Receipts(sources, batch),
         );
     }
 

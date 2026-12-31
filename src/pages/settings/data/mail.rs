@@ -1,5 +1,6 @@
 //! Export and import of a folder's or a whole account's mail.
 
+mod preview;
 #[cfg(test)]
 mod tests;
 
@@ -722,6 +723,8 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
             Ok(())
         });
     };
+    let (preview, dialog) =
+        preview::controls(store, picker, target, move || maildrop.get() || !folder());
     let form = ui::form()
         .row_when(move || maildrop.get(), || ui::note(tr("data.import.pop3.inbox_hint")))
         .row_when(move || can_save_files() && target.with(|selected| {
@@ -742,6 +745,7 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
                     .on_press(import_files),
             ),
     );
+    let form = form.row(preview);
     // A phone hands over a copy of the whole folder, which can fill its
     // storage.
     let form = if can_save_files() {
@@ -757,7 +761,9 @@ fn import_form(store: Store, picker: Picker, target: Memo<Option<Target>>) -> im
     } else {
         form
     };
-    ui::form_section(tr("data.import.title"), form)
+    view()
+        .child(ui::form_section(tr("data.import.title"), form))
+        .child(dialog)
 }
 
 async fn pick_folder(

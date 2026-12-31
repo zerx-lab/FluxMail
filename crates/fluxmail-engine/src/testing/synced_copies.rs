@@ -32,6 +32,7 @@ fn receipt(number: &str) -> Expense {
         note: String::new(),
         hundredths: Some(1950),
         currency: "CNY".to_owned(),
+        ..Expense::default()
     }
 }
 

@@ -79,6 +79,7 @@ fn page(id: i64, more: bool) -> OrganizerPage {
                 ..Default::default()
             },
             expense_matches: 0,
+            additional_matches: Vec::new(),
             reminder: None,
             unsubscribe_requested_at: None,
             count: 1,

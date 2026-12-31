@@ -4,6 +4,7 @@
 mod archives;
 mod images;
 mod office;
+pub(crate) mod paragraphs;
 
 use std::{
     borrow::Cow,
@@ -3961,6 +3962,49 @@ mod tests {
     fn labels(tag: &str) -> PreviewLabels {
         let translations = crate::i18n::translations();
         PreviewLabels::read(|key| translations.translate(tag, key, &[]))
+    }
+
+    #[test]
+    fn comparing_document_paragraphs_keeps_repeated_clauses_and_rejects_scans() {
+        use super::paragraphs::{compare, read};
+        let text = make_att(
+            "contract.txt",
+            "text/plain",
+            0,
+            AttachmentLocation::LocalMessage,
+        );
+        let doc = make_att(
+            "offer.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            0,
+            AttachmentLocation::LocalMessage,
+        );
+        let word = |body: &str| {
+            zipped(&[(
+                "word/document.xml",
+                &format!("<document><body>{body}</body></document>"),
+            )])
+        };
+        let previous = read(
+            &text,
+            "Tax included\r\n\r\nPay in 30 days\nTax included".as_bytes(),
+        )
+        .unwrap();
+        let current = read(&doc, &word("<p><t>Tax included</t></p><p><t>Pay in </t><t>60 days</t></p><p><t>Tax included</t></p>")).unwrap();
+        let changes = compare(&previous, &current);
+        let detail = changes
+            .iter()
+            .map(|c| (c.added, c.number, c.text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            detail,
+            [(false, 2, "Pay in 30 days"), (true, 2, "Pay in 60 days")]
+        );
+        assert!(compare(&previous, &previous).is_empty());
+        assert!(read(&doc, &word("<p><t>Label</t><drawing/></p>")).is_err());
+        assert!(read(&doc, &word("<p><ins><t>Pending revision</t></ins></p>")).is_err());
+        assert!(read(&text, "a\n".repeat(2049).as_bytes()).is_err());
+        assert!(read(&text, b"\0\x01\x02").is_err());
     }
 
     fn zipped(files: &[(&str, &str)]) -> Vec<u8> {

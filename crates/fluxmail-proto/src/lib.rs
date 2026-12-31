@@ -152,12 +152,12 @@ pub use operation::{
     MessageMove, OperationId, OperationKind, PendingOperation, UndoOutcome, UndoneMove,
 };
 pub use organizer::{
-    AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
-    LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
-    OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT, RecordAddition,
-    RecordArchive, RecordImport, RecordState, RecordStateCounts, SubscriptionFilter,
-    SubscriptionKey, TaskActivity, TaskFilter, TaskLabelField, TaskStatus, TaskStep,
-    TaskStepChange, TaskStepSelection,
+    AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFile, ExpenseFilter,
+    ExpenseStatus, LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem,
+    OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT,
+    RecordAddition, RecordArchive, RecordImport, RecordState, RecordStateCounts,
+    SubscriptionFilter, SubscriptionKey, TaskActivity, TaskFilter, TaskLabelField, TaskStatus,
+    TaskStep, TaskStepChange, TaskStepSelection,
 };
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::{ReplyAudience, ReplyEvidence, ReplyRecipient, ReplyReminder};
@@ -192,9 +192,10 @@ pub use template::{
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
     BackupItem, BackupReason, ExportFilter, ExportProgress, ExportReport, ExportRequest,
-    ExportSource, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS,
-    MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox, RestoreReport,
-    RestoredAccount, RestoredAccountOutcome, SettingsApplied, SettingsMerge,
+    ExportSource, ImportCheck, ImportDestination, ImportReport, MAX_ARCHIVE_SELECTION,
+    MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox,
+    RestoreReport, RestoredAccount, RestoredAccountOutcome, ReviewedMail, SettingsApplied,
+    SettingsMerge, TransferDelegate, TransferMailbox,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

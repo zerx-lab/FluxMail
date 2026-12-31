@@ -608,6 +608,9 @@ impl Engine {
                 .map(Response::TaskLabels),
             Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
             Query::ReviewRegister(id) => self.review_register(id).map(Response::ReviewRegister),
+            Query::TransferMailbox(account) => self
+                .transfer_mailbox(account)
+                .map(Response::TransferMailbox),
             Query::RecordArchive(account) => {
                 self.record_archive(account).map(Response::RecordArchive)
             }

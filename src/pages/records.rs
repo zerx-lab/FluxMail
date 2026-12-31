@@ -3,6 +3,7 @@
 
 mod copies;
 mod intake;
+mod invoices;
 mod matches;
 mod related;
 mod replies;
@@ -351,7 +352,7 @@ pub(super) fn amount_text(hundredths: u64) -> String {
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
 
-fn amount(text: &str) -> Result<Option<u64>, Message> {
+pub(super) fn amount(text: &str) -> Result<Option<u64>, Message> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -424,6 +425,8 @@ struct Fields {
     due: Signal<Option<i64>>,
     alarm: Signal<Option<i64>>,
     expense: Signal<ExpenseStatus>,
+    invoice: Signal<usize>,
+    originals: Signal<Vec<fluxmail_proto::ExpenseFile>>,
     number: Signal<String>,
     amount: Signal<String>,
     currency: Signal<String>,
@@ -440,6 +443,8 @@ impl Fields {
             due: signal(None),
             alarm: signal(None),
             expense: signal(ExpenseStatus::Pending),
+            invoice: signal(0),
+            originals: signal(Vec::new()),
             number: signal(String::new()),
             amount: signal(String::new()),
             currency: signal(String::new()),
@@ -464,12 +469,7 @@ impl Fields {
             }
             Kind::Expense => {
                 if let Some(expense) = &base.expense {
-                    self.expense.set(expense.status);
-                    self.number.set(expense.number.clone());
-                    self.amount
-                        .set(expense.hundredths.map(amount_text).unwrap_or_default());
-                    self.currency.set(expense.currency.clone());
-                    self.note.set(expense.note.clone());
+                    self.load_invoice(0, expense);
                 }
             }
         }
@@ -539,13 +539,29 @@ impl Fields {
                 if number.chars().count() > 128 {
                     return Err(Message::Label("organizer.expense.number_limit"));
                 }
-                record.expense = Some(Expense {
+                let invoice = Expense {
                     status: self.expense.get_untracked(),
                     number,
                     hundredths,
                     currency,
                     note,
-                });
+                    originals: self.originals.get_untracked(),
+                    additional: Vec::new(),
+                };
+                let index = self.invoice.get_untracked();
+                let bundle = record.expense.get_or_insert_default();
+                if index == 0 {
+                    *bundle = Expense {
+                        additional: std::mem::take(&mut bundle.additional),
+                        ..invoice
+                    };
+                } else {
+                    let line = bundle
+                        .additional
+                        .get_mut(index - 1)
+                        .ok_or(Message::Conflict)?;
+                    *line = invoice;
+                }
             }
         }
         Ok(record)
@@ -581,7 +597,14 @@ fn form(
     // Keep the original CAS snapshot separate from edits, including any
     // alternatives the user has removed or promoted in this dialog.
     let draft = signal(record.clone());
-    let remove_label = if others > 0 {
+    let multiple = kind == Kind::Expense
+        && record
+            .expense
+            .as_ref()
+            .is_some_and(|e| !e.additional.is_empty());
+    let remove_label = if multiple {
+        "finance.invoice.remove_all"
+    } else if others > 0 {
         "organizer.copies.remove_all"
     } else {
         "organizer.remove"
@@ -605,7 +628,12 @@ fn form(
         error.set(None);
         store.run_operation(async move {
             if remove {
-                let (title, detail) = if others > 0 {
+                let (title, detail) = if multiple {
+                    (
+                        nsh_core::t!("finance.invoice.remove_all"),
+                        "finance.invoice.delete",
+                    )
+                } else if others > 0 {
                     copies::removal(kind, others + 1)
                 } else {
                     (
@@ -766,7 +794,7 @@ fn form(
             (
                 options,
                 Some(related_dialog),
-                Some(steps_dialog),
+                Some(steps_dialog.into_element()),
                 template_dialog,
             )
         }
@@ -805,12 +833,15 @@ fn form(
                         .inline()
                         .disabled(locked),
                 );
+            let (index, picker) =
+                invoices::controls(state, request.account, id, fields, draft, busy, error);
             let options = view()
                 .gap_3()
+                .child(index)
                 .child(receipt)
                 .child(matches::review(store, request.account, id, fields, busy))
                 .child(money);
-            (options, None, None, None)
+            (options, None, Some(picker.into_element()), None)
         }
     };
     view()

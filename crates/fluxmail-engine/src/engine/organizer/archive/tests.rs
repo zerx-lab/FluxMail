@@ -47,6 +47,7 @@ fn record(reminder: i64) -> MessageRecord {
             currency: "CNY".to_owned(),
             number: "R12".to_owned(),
             note: "Travel".to_owned(),
+            ..Expense::default()
         }),
         ..Default::default()
     }
@@ -282,6 +283,7 @@ fn record_parts_include_repeated_headers_in_the_combined_transfer_limit() {
             task_labels: template.task_labels,
             task_steps: template.task_steps,
             task_details: template.task_details,
+            invoices: template.invoices,
         });
     }
     // The original file fits comfortably even though the sum of the parts
@@ -1147,4 +1149,129 @@ fn expired_imports_and_mail_outside_sent_never_raise_a_new_alarm() {
             .remind_at,
         None
     );
+}
+
+#[test]
+fn independent_invoices_survive_transfer_without_local_original_ids() {
+    use fluxmail_proto::{AttachmentRef, ExpenseFile, PartId};
+    let fx = Fixture::new();
+    let account = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let inbox = db.seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "trip@vendor", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let mut row = record(5000);
+    let src = AttachmentRef {
+        message: id,
+        generation: 77,
+        part: PartId("opaque-private-part".to_owned()),
+    };
+    row.expense.as_mut().unwrap().additional.push(Expense {
+        number: "HOTEL-02".to_owned(),
+        originals: vec![ExpenseFile {
+            name: "hotel.pdf".to_owned(),
+            source: Some(src.clone()),
+        }],
+        ..Expense::default()
+    });
+    assert!(matches!(
+        engine.set_message_record(id, &MessageRecord::default(), &row),
+        Err(Error::RecordChanged)
+    ));
+    db.set_message_record(id, &row).unwrap();
+    let data = engine.record_archive(account).unwrap().data;
+    assert!(
+        !std::str::from_utf8(&data)
+            .unwrap()
+            .contains("opaque-private-part")
+    );
+    let mut archive = Archive::parse(&data).unwrap();
+    let entry = archive.entries.first_mut().unwrap();
+    assert!(entry.invoices);
+    let ticket = entry
+        .record
+        .expense
+        .as_mut()
+        .unwrap()
+        .additional
+        .first_mut()
+        .unwrap();
+    assert_eq!(ticket.number, "HOTEL-02");
+    let file = ticket.originals.first_mut().unwrap();
+    assert_eq!(file.name, "hotel.pdf");
+    assert!(file.source.is_none());
+    file.source = Some(src);
+    assert!(Archive::parse(&archive.encode(0).unwrap().data).is_err());
+    let bundle = row.expense.as_mut().unwrap();
+    bundle
+        .additional
+        .first_mut()
+        .unwrap()
+        .additional
+        .push(Expense::default());
+    assert!(validate(&row).is_err());
+    row.expense.as_mut().unwrap().additional = vec![Expense::default(); Expense::MAX_LINES];
+    assert!(validate(&row).is_err());
+}
+
+#[test]
+fn transfer_mailbox_uses_only_local_resolved_targets_and_never_exports_login_settings() {
+    let fx = Fixture::new();
+    let who = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let target = || {
+        let Response::TransferMailbox(actual) = engine.query(Query::TransferMailbox(who)).unwrap()
+        else {
+            panic!("expected a transfer identity")
+        };
+        actual
+    };
+    let ordinary = target();
+    assert_eq!(ordinary.address.as_str(), ADDRESS);
+    assert!(ordinary.delegate.is_none());
+    let settings = fluxmail_proto::JmapSettings {
+        session_url: "https://private-host.example.org/jmap".to_owned(),
+        username: "private-login".to_owned(),
+        auth: fluxmail_proto::Auth::Password,
+        account_id: None,
+    };
+    db.set_account_settings(who, &ServerSettings::Jmap(settings.clone()))
+        .unwrap();
+    assert!(matches!(
+        engine.query(Query::TransferMailbox(who)),
+        Err(Error::RecordMailboxUnknown)
+    ));
+    let name = |id| crate::driver::jmap::mailbox_name(&settings, id);
+    db.set_opened_mailbox(who, &name("TEAM")).unwrap();
+    let team = target();
+    let json = serde_json::to_string(&team).unwrap();
+    assert!(json.contains("TEAM") && !json.contains("private-"));
+    db.set_opened_mailbox(who, &name("team")).unwrap();
+    assert!(!team.same_as(&target()));
+    assert!(!target().same_as(&ordinary));
+    db.set_account_settings(
+        who,
+        &ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+            account_id: Some("TEAM".to_owned()),
+            ..settings
+        }),
+    )
+    .unwrap();
+    assert!(target().same_as(&team));
+    let graph = |address| {
+        ServerSettings::Graph(fluxmail_proto::GraphSettings {
+            mailbox: Some(EmailAddress::parse(address).unwrap()),
+        })
+    };
+    db.set_account_settings(who, &graph("team@example.org"))
+        .unwrap();
+    let team = target();
+    assert!(!ordinary.same_as(&team));
+    db.set_account_settings(who, &graph("Team@example.org"))
+        .unwrap();
+    assert!(team.same_as(&target()));
+    db.set_account_settings(who, &graph("finance@example.org"))
+        .unwrap();
+    assert!(!team.same_as(&target()));
 }

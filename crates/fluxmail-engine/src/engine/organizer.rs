@@ -234,6 +234,23 @@ impl Engine {
         if current != *expected {
             return Err(Error::RecordChanged);
         }
+        // A reference can be left behind by a move or become stale after
+        // saving. Preserve existing links, but do not bind any new link
+        // unless it is still an indexed attachment of this very message.
+        let held = |row: &MessageRecord| -> std::collections::HashSet<_> {
+            row.expense
+                .iter()
+                .chain(&row.other_expenses)
+                .flat_map(|bundle| bundle.lines())
+                .flat_map(|invoice| &invoice.originals)
+                .filter_map(|file| file.source.clone())
+                .collect()
+        };
+        for source in held(record).difference(&held(&current)) {
+            if source.message != id || !storage.attachment_member(source)? {
+                return Err(Error::RecordChanged);
+            }
+        }
         if record != &MessageRecord::default() {
             crate::ops::ensure_durable(&*storage, &[id])?;
         }
@@ -401,22 +418,47 @@ fn validate(record: &MessageRecord) -> Result<(), Error> {
             ));
         }
     }
-    for expense in record.expense.iter().chain(&record.other_expenses) {
-        if !valid_text(&expense.note, 2048) || !valid_text(&expense.number, 128) {
-            return Err(Error::InvalidRecord(
-                "invalid expense reference or note".to_owned(),
-            ));
-        }
-        if (expense.hundredths.is_some() || !expense.currency.is_empty())
-            && (expense.currency.len() != 3
-                || !expense.currency.bytes().all(|ch| ch.is_ascii_uppercase()))
+    for bundle in record.expense.iter().chain(&record.other_expenses) {
+        if bundle.additional.len() >= fluxmail_proto::Expense::MAX_LINES
+            || bundle
+                .additional
+                .iter()
+                .any(|line| !line.additional.is_empty())
         {
-            return Err(Error::InvalidRecord(
-                "expected a three-letter currency".to_owned(),
-            ));
+            return Err(Error::InvalidRecord("invalid invoice count".to_owned()));
         }
-        if expense.hundredths.is_some_and(|n| n > 99_999_999_999_999) {
-            return Err(Error::InvalidRecord("amount is too large".to_owned()));
+        for expense in bundle.lines() {
+            let mut links = std::collections::HashSet::new();
+            if expense.originals.len() > fluxmail_proto::Expense::MAX_ORIGINALS
+                || expense.originals.iter().any(|file| {
+                    file.name.trim().is_empty()
+                        || file.name.chars().count() > 512
+                        || file.name.chars().any(char::is_control)
+                        || file.source.as_ref().is_some_and(|source| {
+                            source.part.0.is_empty()
+                                || source.part.0.len() > 1024
+                                || !links.insert(source)
+                        })
+                })
+            {
+                return Err(Error::InvalidRecord("invalid invoice originals".to_owned()));
+            }
+            if !valid_text(&expense.note, 2048) || !valid_text(&expense.number, 128) {
+                return Err(Error::InvalidRecord(
+                    "invalid expense reference or note".to_owned(),
+                ));
+            }
+            if (expense.hundredths.is_some() || !expense.currency.is_empty())
+                && (expense.currency.len() != 3
+                    || !expense.currency.bytes().all(|ch| ch.is_ascii_uppercase()))
+            {
+                return Err(Error::InvalidRecord(
+                    "expected a three-letter currency".to_owned(),
+                ));
+            }
+            if expense.hundredths.is_some_and(|n| n > 99_999_999_999_999) {
+                return Err(Error::InvalidRecord("amount is too large".to_owned()));
+            }
         }
     }
     Ok(())
@@ -699,6 +741,7 @@ mod tests {
                 currency: "EUR".to_owned(),
                 number: "P1".to_owned(),
                 note: "Travel".to_owned(),
+                ..Expense::default()
             }),
             ..Default::default()
         };
@@ -1260,6 +1303,7 @@ mod tests {
                     currency: currency.to_owned(),
                     number: number.to_owned(),
                     note: String::new(),
+                    ..Expense::default()
                 }),
                 ..Default::default()
             };

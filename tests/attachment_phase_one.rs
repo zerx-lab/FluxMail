@@ -1181,3 +1181,58 @@ fn a_phone_confirms_replacing_and_removing_a_saved_attachment_filter() {
     app.wait_for(PRESET_SAVE).unwrap();
     assert!(!app.screen().matches(APPLY_REPORTS).unwrap());
 }
+
+#[test]
+fn comparing_document_versions_swaps_the_baseline_and_keeps_selection_on_phone() {
+    for phone in [false, true] {
+        let dir = tempdir().unwrap();
+        seed(
+            dir.path(),
+            "ada@example.org",
+            false,
+            &[
+                ("first.txt", "Terms\nPay in 30 days\nEnd"),
+                ("second.txt", "Terms\nPay in 60 days\nEnd"),
+            ],
+        );
+        let mut app = start(dir.path(), phone);
+        if phone {
+            click(&mut app, "role:tab[Attachments]");
+            app.wait_for("second.txt").unwrap();
+            click(&mut app, "id:attachment-select-mode");
+            click(&mut app, FIRST);
+            click(&mut app, "id:attachment-select-file >> nth=1");
+            app.wait_for("2 selected").unwrap();
+            app.set_viewport(Size::new(px(360.0), px(640.0))).unwrap();
+        } else {
+            click(&mut app, CENTER);
+            app.wait_for("second.txt").unwrap();
+            click(&mut app, "id:attachment-select-all");
+        }
+        click(&mut app, "role:button[Organize selected files]");
+        click(&mut app, "role:menuitem[Compare document versions]");
+        app.wait_for("Added 1 · Removed 1").unwrap();
+        app.wait_for("Removed · Paragraph 2").unwrap();
+        app.wait_for("Added · Paragraph 2").unwrap();
+        app.wait_for("Pay in 30 days").unwrap();
+        app.wait_for("Pay in 60 days").unwrap();
+        let earlier = app.shows("Earlier · first.txt");
+        click(&mut app, "role:button[Swap versions]");
+        app.wait_for(if earlier {
+            "Later · first.txt"
+        } else {
+            "Earlier · first.txt"
+        })
+        .unwrap();
+        assert!(!app.shows("Private message body."));
+        if phone {
+            app.back().unwrap();
+            app.wait_for_gone("id:attachment-version-changes", GONE)
+                .unwrap();
+            app.wait_for("2 selected").unwrap();
+        } else {
+            click(&mut app, "role:button[/^Earlier · .*Open source message/]");
+            app.wait_for("Private message body.").unwrap();
+        }
+    }
+}

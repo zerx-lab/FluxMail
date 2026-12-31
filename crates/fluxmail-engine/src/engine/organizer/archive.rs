@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fluxmail_proto::{
     AccountId, Bytes, EmailAddress, Event, MailboxId, MailboxRole, MessageRecord,
     RECORD_ARCHIVE_LIMIT, RecordAddition, RecordArchive, RecordImport, RecordState,
-    RecordStateCounts, ReplyReminder, ServerSettings,
+    RecordStateCounts, ReplyReminder, ServerSettings, TransferDelegate, TransferMailbox,
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,10 @@ struct Entry {
     /// Refuse a downgrade that silently drops deadlines, activity or reviews.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_details: bool,
+    /// Prevent readers predating independent invoices from silently
+    /// discarding additional lines or the names of their originals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    invoices: bool,
     record: MessageRecord,
     /// Old readers reject unknown entry fields rather than silently
     /// dropping actions. A notes-only archive keeps its original format.
@@ -172,6 +176,17 @@ impl Archive {
                 return Err(invalid());
             }
             validate(&entry.record)?;
+            if entry
+                .record
+                .expense
+                .iter()
+                .chain(&entry.record.other_expenses)
+                .flat_map(|bundle| bundle.lines())
+                .flat_map(|line| &line.originals)
+                .any(|file| file.source.is_some())
+            {
+                return Err(invalid());
+            }
         }
         Ok(file)
     }
@@ -245,6 +260,26 @@ impl Archive {
 }
 
 impl Engine {
+    pub(in crate::engine) fn transfer_mailbox(
+        &self,
+        account: AccountId,
+    ) -> Result<TransferMailbox, Error> {
+        let storage = self.shared.lock()?;
+        let who = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?;
+        let delegate = match who.settings.as_ref() {
+            Some(ServerSettings::Graph(settings)) => {
+                settings.mailbox.clone().map(TransferDelegate::Graph)
+            }
+            _ => mailbox(&*storage, &who)?.map(TransferDelegate::Jmap),
+        };
+        Ok(TransferMailbox {
+            address: who.address,
+            delegate,
+        })
+    }
+
     pub(in crate::engine) fn record_archive(
         &self,
         account: AccountId,
@@ -295,7 +330,7 @@ impl Engine {
         let total = count(sources.len())?;
         let copies = by_key(&candidates, &folders);
         let mut entries = Vec::new();
-        for source in sources {
+        for mut source in sources {
             let (Some(key), Some(folder)) = (Key::of(&source), folders.get(&source.mailbox)) else {
                 continue;
             };
@@ -311,7 +346,26 @@ impl Engine {
                 continue;
             }
             validate(&source.record)?;
+            let mut invoices = false;
+            for bundle in source
+                .record
+                .expense
+                .iter_mut()
+                .chain(&mut source.record.other_expenses)
+            {
+                invoices |= !bundle.additional.is_empty() || !bundle.originals.is_empty();
+                for file in bundle.originals.iter_mut().chain(
+                    bundle
+                        .additional
+                        .iter_mut()
+                        .flat_map(|invoice| &mut invoice.originals),
+                ) {
+                    // Attachment IDs and MIME generations are device-local.
+                    file.source = None;
+                }
+            }
             entries.push(Entry {
+                invoices,
                 key,
                 folder: folder.path.clone(),
                 require_folder: group.distinct_objects,

@@ -33,6 +33,7 @@ pub(super) fn warning(rows: &[OrganizerItem]) -> Option<String> {
 pub(super) fn sources(
     rows: &[OrganizerItem],
     notes_included: bool,
+    counts: &std::collections::HashMap<fluxmail_proto::MessageId, usize>,
 ) -> std::rc::Rc<[crate::nav::ReceiptSource]> {
     rows.iter()
         .filter_map(|row| {
@@ -42,6 +43,7 @@ pub(super) fn sources(
             }
             Some(crate::nav::ReceiptSource {
                 message: row.message.id,
+                invoice_count: counts.get(&row.message.id).copied().unwrap_or(1),
                 date: row.message.date,
                 receipt,
                 notes_included,

@@ -80,6 +80,22 @@ fn details(kind: Kind, record: &MessageRecord, index: usize) -> Option<String> {
                 ));
             }
             lines.push(expense.note.clone());
+            if !expense.additional.is_empty() {
+                lines.push(nsh_core::t!(
+                    "finance.invoice.count",
+                    count = expense.additional.len() + 1
+                ));
+                for extra in &expense.additional {
+                    lines.push(format!(
+                        "{} · {} · {} {} · {}",
+                        extra.number,
+                        nsh_core::t!(expense_label(extra.status)),
+                        extra.currency,
+                        extra.hundredths.map(amount_text).unwrap_or_default(),
+                        extra.note
+                    ));
+                }
+            }
         }
     }
     lines.retain(|line| !line.is_empty());

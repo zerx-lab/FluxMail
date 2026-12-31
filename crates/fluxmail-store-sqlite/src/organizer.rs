@@ -642,10 +642,15 @@ fn expense_filter(
             if filter == ExpenseFilter::Unreviewed {
                 suggestion
             } else {
-                format!("({EXPENSE} IN ('pending','submitted','reimbursed') OR {suggestion})")
+                format!(
+                    "({EXPENSE} IN ('pending','submitted','reimbursed') OR
+                    EXISTS(SELECT 1 FROM json_each(r.record,'$.expense.additional')
+                    WHERE json_extract(value, '$.status') IN ('pending','submitted','reimbursed'))
+                    OR {suggestion})"
+                )
             }
         }
-        ExpenseFilter::Duplicates => "refs.others > 0".to_owned(),
+        ExpenseFilter::Duplicates => "refs.highest > 0".to_owned(),
         ExpenseFilter::SameNumber { except } => {
             if request.account.is_none() {
                 return "0".to_owned();
@@ -654,7 +659,8 @@ fn expense_filter(
                 Value::from(Expense::number_key(&request.text)),
                 except.get().into(),
             ]);
-            "refs.number = ? AND m.id <> ?".to_owned()
+            "EXISTS (SELECT 1 FROM json_each(refs.numbers) WHERE value = ?) AND m.id <> ?"
+                .to_owned()
         }
         ExpenseFilter::Status(status) => {
             let status = match status {
@@ -663,7 +669,8 @@ fn expense_filter(
                 ExpenseStatus::Reimbursed => "reimbursed",
                 ExpenseStatus::Ignored => "ignored",
             };
-            format!("{EXPENSE} = '{status}'")
+            format!("({EXPENSE} = '{status}' OR EXISTS(SELECT 1 FROM json_each(r.record, '$.expense.additional')
+                WHERE json_extract(value, '$.status') = '{status}'))")
         }
     }
 }
@@ -686,7 +693,7 @@ fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'stat
     } else {
         ""
     };
-    let mut number = "lower(json_extract(source.record,'$.expense.number'))".to_owned();
+    let mut number = "lower(json_extract(invoice,'$.number'))".to_owned();
     for ch in Expense::NUMBER_SPACING.chars() {
         number = format!("replace({number},char({}),'')", u32::from(ch));
     }
@@ -694,25 +701,44 @@ fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'stat
         request.view,
         OrganizerView::Expenses(ExpenseFilter::Status(ExpenseStatus::Ignored))
     ) {
-        ""
+        "1"
     } else {
-        "AND active"
+        "active"
     };
+    // Compute counts per invoice across the whole account, then collapse
+    // by message before applying the mail cursor. Never fan out mail rows
+    // or include historical versions. Preserve zeroes and invoice order.
     let sql = format!(
         "{join} (
-            WITH receipts AS MATERIALIZED (
-                SELECT source.message_id, owner.account_id, {number} AS number,
-                       json_extract(source.record,'$.expense.status')
-                           IN ('pending','submitted','reimbursed') AS active
+            WITH sources AS MATERIALIZED (
+                SELECT source.message_id, owner.account_id, json_extract(source.record,'$.expense') AS main
                 FROM message_records source
                 CROSS JOIN messages msg ON msg.id = source.message_id
                 JOIN mailboxes owner ON owner.id = msg.mailbox_id
                 WHERE msg.draft = 0 AND owner.role NOT IN ('junk','trash','drafts')
-                  AND json_extract(source.record,'$.expense.number') IS NOT NULL
-                  {scope}
+                  AND json_extract(source.record,'$.expense') IS NOT NULL {scope}
+            ), invoices AS (
+                SELECT message_id, account_id, 0 AS position, main AS invoice FROM sources
+                UNION ALL
+                SELECT message_id, account_id, extra.key + 1, extra.value
+                FROM sources CROSS JOIN json_each(main, '$.additional') extra
+            ), receipts AS MATERIALIZED (
+                SELECT message_id, account_id, position, {number} AS number,
+                       json_extract(invoice,'$.status') IN ('pending','submitted','reimbursed') AS active
+                FROM invoices
+            ), counted AS (
+                SELECT message_id, position, number, active,
+                    CASE WHEN number <> '' AND {eligible}
+                    THEN sum(active) OVER (PARTITION BY account_id, number) - active
+                    ELSE 0 END AS others
+                FROM receipts
             )
-            SELECT message_id, number, sum(active) OVER (PARTITION BY account_id, number) - active AS others
-            FROM receipts WHERE number <> '' {eligible}
+            SELECT message_id,
+                max(CASE WHEN position = 0 THEN others ELSE 0 END) AS others,
+                max(others) AS highest,
+                json_group_array(number) FILTER (WHERE active AND number <> '') AS numbers,
+                json_group_array(others ORDER BY position) FILTER (WHERE position > 0) AS additional
+            FROM counted GROUP BY message_id
         ) refs ON refs.message_id = m.id"
     );
     ("coalesce(refs.others,0)", sql)
@@ -866,7 +892,11 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             OrganizerView::Expenses(_) => {
                 " OR instr(lower(json_extract(r.record, '$.expense.note')),needle)
                 OR instr(lower(json_extract(r.record, '$.expense.number')),needle)
-                OR instr(lower(json_extract(r.record, '$.expense.currency')),needle)"
+                OR instr(lower(json_extract(r.record, '$.expense.currency')),needle)
+                OR EXISTS(SELECT 1 FROM json_each(r.record, '$.expense.additional')
+                     WHERE instr(lower(json_extract(value,'$.number')),needle)
+                        OR instr(lower(json_extract(value,'$.note')),needle)
+                        OR instr(lower(json_extract(value,'$.currency')),needle))"
             }
             _ => "",
         };
@@ -1004,8 +1034,13 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
         ""
     };
     let (matches, numbers) = receipt_numbers(request, &mut values);
+    let additional = if numbers.is_empty() {
+        "NULL"
+    } else {
+        "refs.additional"
+    };
     let sql = format!(
-        "SELECT m.id, {sort} AS ranking, {fields}, {matches} AS expense_matches
+        "SELECT m.id, {sort} AS ranking, {fields}, {matches} AS expense_matches, {additional} AS additional_matches
          FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
          LEFT JOIN message_records r ON r.message_id = m.id
          LEFT JOIN reply_reminders rem ON rem.message_id = m.id
@@ -1141,6 +1176,8 @@ pub(crate) fn page(
             unsubscribe_requested_at: column(row, "requested_at")?,
             record: read_record(row)?,
             expense_matches: column(row, "expense_matches")?,
+            additional_matches: column::<Option<String>>(row, "additional_matches")?
+                .map_or_else(|| Ok(Vec::new()), |text| decode(&text))?,
             count: column(row, "volume")?,
             unread: column(row, "unread")?,
             bytes: size(row, "bytes")?,

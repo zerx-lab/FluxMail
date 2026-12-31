@@ -41,7 +41,7 @@ impl Month {
         )
     }
 
-    fn label(self) -> String {
+    pub(super) fn label(self) -> String {
         self.first
             .strftime(&nsh_core::t!("calendar.format.month_year"))
             .to_string()
@@ -115,6 +115,8 @@ pub(super) fn period(state: Center) -> impl IntoElement {
         // Wide enough for every month, so the chevrons stay put.
         .child(view().min_w(px(128.0)).child(menu))
         .child(step(1, Icon::ChevronRight, "organizer.later_month"))
+        .child(super::monthly::button(state, current))
+        .child(super::history::button(state))
 }
 
 #[derive(Default)]
@@ -128,6 +130,20 @@ pub(super) struct Review {
 impl Review {
     pub(super) fn of(rows: &[OrganizerItem]) -> Self {
         Self::for_status(rows, None)
+    }
+
+    pub(super) fn totals<'a>(rows: impl Iterator<Item = &'a OrganizerItem>) -> String {
+        Self::summarize(
+            None,
+            rows.map(|row| {
+                (
+                    row.message.account,
+                    row.record.expense.as_ref(),
+                    row.expense_matches,
+                )
+            }),
+        )
+        .amounts()
     }
 
     fn for_status(rows: &[OrganizerItem], status: Option<ExpenseStatus>) -> Self {
@@ -156,7 +172,7 @@ impl Review {
                 continue;
             };
             if let Some(amount) = expense.hundredths {
-                // Each of at most PAGE records holds at most 14 decimal digits.
+                // Each of at most 10,000 reviewed records holds at most 14 decimal digits.
                 *review.totals.entry(expense.currency.clone()).or_default() += amount;
             } else {
                 review.missing += 1;
@@ -231,7 +247,9 @@ impl Review {
 
 pub(super) fn summary(state: Center) -> impl IntoElement {
     let lines = computed(move || {
-        let review = Review::of(&state.selected());
+        let selected = state.selected();
+        let invoices = super::invoices::rows(&selected, &state.query().view);
+        let review = Review::of(&invoices);
         if ui::is_compact() && review.warning().is_some() {
             (review.amounts(), review.numbers())
         } else {
@@ -270,6 +288,12 @@ pub(super) fn status_menu(
                 }
                 let rows = untracked(|| state.selected());
                 if rows.is_empty() {
+                    return;
+                }
+                if super::invoices::multiple(&rows) {
+                    state
+                        .issue
+                        .set(Some(Message::Label("finance.invoice.single_status")));
                     return;
                 }
                 state.start();
@@ -323,6 +347,7 @@ async fn change(
                 hundredths: None,
                 currency: String::new(),
                 note: String::new(),
+                ..Expense::default()
             })
             .status = status;
         match state
@@ -364,6 +389,7 @@ mod tests {
             currency: currency.to_owned(),
             number: number.to_owned(),
             note: String::new(),
+            ..Expense::default()
         };
         let rows = [
             expense("USD", "AB-01", Some(22)),
@@ -394,6 +420,7 @@ mod tests {
             currency: "USD".to_owned(),
             hundredths: Some(100),
             note: String::new(),
+            ..Expense::default()
         };
         let ignored = Expense {
             status: ExpenseStatus::Ignored,
@@ -424,6 +451,7 @@ mod tests {
             currency: "USD".to_owned(),
             hundredths: Some(100),
             note: String::new(),
+            ..Expense::default()
         };
         let rows = [
             (first, Some(&ignored), 2),

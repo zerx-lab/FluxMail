@@ -298,6 +298,7 @@ fn parked_reviews_keep_new_edits_active_and_previous_checklists_and_receipts_onc
         hundredths: Some(4800),
         currency: "USD".into(),
         note: "Room".into(),
+        ..Expense::default()
     });
     db.set_message_record(old, &parked).unwrap();
 
@@ -352,6 +353,7 @@ fn parked_reviews_fill_missing_fields_but_never_revive_work_removed_after_restor
             hundredths: None,
             currency: String::new(),
             note: String::new(),
+            ..Expense::default()
         }),
         ..Default::default()
     };

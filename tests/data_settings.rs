@@ -3,6 +3,9 @@
 //! Backups, export, import and automatic cleanup through the settings and the
 //! folder menu, with the real engine, SQLite and files on disk.
 
+#[path = "data_settings/preview.rs"]
+mod preview;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -1791,6 +1794,7 @@ fn seed_record(dir: &Path, source: bool) -> fluxmail_proto::MessageId {
             currency: "CNY".to_owned(),
             number: "INV-123".to_owned(),
             note: "Train".to_owned(),
+            ..Expense::default()
         }),
         ..Default::default()
     };
