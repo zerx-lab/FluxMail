@@ -435,6 +435,39 @@ impl Store {
         }
     }
 
+    pub(crate) async fn calendar_meeting_review(
+        self,
+        account: AccountId,
+        event: CalendarEventId,
+        instance: i64,
+    ) -> Result<Option<fluxmail_proto::CalendarMeetingReview>, Message> {
+        match self
+            .request(Query::CalendarMeetingReview {
+                account,
+                event,
+                instance,
+            })
+            .await?
+        {
+            Response::CalendarMeetingReview(review) => Ok(review),
+            _ => Err(Message::Internal(
+                "expected an organizer meeting review".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn revise_calendar_meeting(
+        self,
+        expected: fluxmail_proto::CalendarMeetingReview,
+        change: fluxmail_proto::CalendarMeetingChange,
+    ) -> Result<(), Message> {
+        self.send(Command::ReviseCalendarMeeting {
+            expected: Box::new(expected),
+            change,
+        })
+        .await
+    }
+
     /// Ordinary email remains available when a backend has no proof.
     /// An unsupported query or failed lookup never grants organizer actions.
     pub(crate) async fn calendar_organizer(

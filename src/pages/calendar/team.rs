@@ -1,10 +1,11 @@
-//! Mail and new meeting drafts based on one occurrence. The composer owns
-//! the draft once open. Nothing here submits mail or changes an invitation.
+//! Mail and new meeting drafts based on one occurrence. Only the dedicated
+//! organizer review can submit a change to a verified invitation.
 
 mod checkin;
 mod options;
 mod people;
 mod proposal;
+pub(super) mod revision;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +40,10 @@ pub(super) enum Request {
     Meeting {
         event: Rc<CalendarOccurrence>,
         purpose: Purpose,
+    },
+    Revision {
+        event: Rc<CalendarOccurrence>,
+        review: fluxmail_proto::CalendarMeetingReview,
     },
     Options,
 }
@@ -159,6 +164,9 @@ pub(super) fn overlay(planner: Planner) -> impl IntoElement {
         let request = planner.meeting_mail.get()?;
         Some(untracked(|| match request {
             Request::Meeting { event, purpose } => dialog(planner, event, purpose).into_element(),
+            Request::Revision { event, review } => {
+                revision::dialog(planner, event, review).into_element()
+            }
             Request::Options => options::dialog(planner).into_element(),
         }))
     })

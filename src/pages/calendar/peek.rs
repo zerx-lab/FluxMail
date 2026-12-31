@@ -811,6 +811,7 @@ pub(super) fn facts(
         .child(recurring.then(|| ui::card_row(Icon::Repeat, ui::card_text(repeats))))
         .child(place.map(|place| place_row(store, place)))
         .child(super::team::action(planner, occurrence))
+        .child(super::team::revision::action(planner, occurrence))
         .child((!reminders.is_empty()).then(|| ui::card_row(Icon::Bell, ui::card_text(reminders))))
         .child(occurrence.organizer.as_ref().map(|organizer| {
             ui::card_row(
