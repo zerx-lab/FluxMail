@@ -281,7 +281,7 @@ fn Probe() -> impl IntoElement {
     on_host_event("pictures", move |_| pictures.set(true));
     on_host_event("broken", move |_| broken.set(true));
     on_host_event("prefetch", move |_| {
-        store.prefetch_bodies(vec![(LARGE, 9 * 1024 * 1024), (SECOND, 1024)]);
+        store.prefetch_bodies(vec![(MESSAGE, 0), (LARGE, 9 * 1024 * 1024), (SECOND, 1024)]);
     });
     on_host_event("open large", move |_| {
         spawn(async move {
@@ -451,7 +451,7 @@ fn a_failed_picture_lookup_keeps_mail_available_without_contacting_the_site() {
 }
 
 #[test]
-fn only_small_neighbors_are_prefetched_but_a_large_message_can_still_be_read() {
+fn only_known_small_neighbors_are_prefetched_but_a_large_message_can_still_be_read() {
     let mut app = start(None);
     engine(&mut app, "answers");
     tell(&mut app, "prefetch");

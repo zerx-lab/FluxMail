@@ -273,13 +273,14 @@ impl Store {
         rx.recv().await.map_err(|_| Message::NotFound)?
     }
 
-    /// Warm small local messages one at a time. Large originals wait for a click.
+    /// Only warm known small messages. Some providers report zero when the
+    /// size is missing, even for an original larger than the entire cache.
     pub(crate) fn prefetch_bodies(self, targets: Vec<(MessageId, u32)>) {
         let revision = self.remote_rules_revision.get_untracked();
         let start_worker = self.body_cache.with(|cache| {
             cache.prefetch_queue.clear();
             for (id, size) in targets {
-                if size <= PREFETCH_MAX_BYTES
+                if (1..=PREFETCH_MAX_BYTES).contains(&size)
                     && cache.get(id, revision).is_none()
                     && !cache.prefetch_queue.contains(&id)
                 {
