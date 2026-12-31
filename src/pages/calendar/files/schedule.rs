@@ -6,6 +6,7 @@ mod instances;
 use super::super::{Planner, model, moves, peek};
 use crate::{
     i18n::tr,
+    mail_security::review_text,
     store::Message,
     ui::{self, ButtonSize, Icon, Variant},
 };
@@ -294,11 +295,7 @@ fn range(start: &EventTime, end: &EventTime) -> String {
 }
 
 fn person(who: &Participant) -> String {
-    // A name in a file cannot introduce a new line of confirmation text.
-    peek::person(who)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    review_text(&peek::person(who))
 }
 
 fn roster(people: &[Participant]) -> String {
@@ -322,20 +319,25 @@ fn roster(people: &[Participant]) -> String {
 }
 
 fn field_value(field: &'static str, value: &str) -> String {
-    let value = if value.is_empty() {
-        nsh_core::t!("calendar.schedule.cleared")
-    } else {
-        value.to_owned()
-    };
+    // An explicitly blank override clears the series value. A note can
+    // itself say "Cleared", so keep that action outside the value slot.
+    if value.is_empty() {
+        return nsh_core::t!(
+            "calendar.schedule.field_cleared",
+            field = nsh_core::t!(field)
+        );
+    }
+    // Only the preview supplies line breaks between fields. Show any
+    // in the file as codes and distinguish those from literal markers.
     nsh_core::t!(
         "calendar.field_value",
         field = nsh_core::t!(field),
-        value = value
+        value = review_text(value)
     )
 }
 
 fn describe(event: &CalendarEvent, show_status: bool) -> String {
-    let mut lines = vec![event.summary.clone(), range(&event.start, &event.end)];
+    let mut lines = vec![review_text(&event.summary), range(&event.start, &event.end)];
     if show_status {
         let status = match event.status {
             EventStatus::Tentative => "mail.reader.invitation.tentative",

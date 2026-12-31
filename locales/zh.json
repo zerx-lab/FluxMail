@@ -647,6 +647,7 @@
   "calendar.schedule.instance": "%{date} 的单次调整",
   "calendar.schedule.regular": "沿用重复日程安排",
   "calendar.schedule.cleared": "已清空",
+  "calendar.schedule.field_cleared": "已清空%{field}",
   "calendar.schedule.busy": "忙碌",
   "calendar.schedule.old_shift": "本机原安排 · %{details}",
   "calendar.schedule.new_shift": "文件中的安排 · %{details}",

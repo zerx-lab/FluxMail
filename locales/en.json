@@ -647,6 +647,7 @@
   "calendar.schedule.instance": "Exception for %{date}",
   "calendar.schedule.regular": "Follows the series",
   "calendar.schedule.cleared": "Cleared",
+  "calendar.schedule.field_cleared": "%{field} cleared",
   "calendar.schedule.busy": "Busy",
   "calendar.schedule.old_shift": "On this device · %{details}",
   "calendar.schedule.new_shift": "In the file · %{details}",
