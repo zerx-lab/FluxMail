@@ -2680,6 +2680,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
                 project: "Venue".to_owned(),
                 person: "Hana".to_owned(),
                 steps: vec![],
+                ..Default::default()
             },
             MailTask {
                 remind_at: Some(2_000_000_000),

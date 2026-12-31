@@ -517,6 +517,7 @@ impl Fields {
                     project: team::read(self.project)?,
                     person: team::read(self.person)?,
                     steps: self.steps.get_untracked(),
+                    ..record.task.clone().unwrap_or_default()
                 };
                 if status == TaskStatus::Done && task.has_open_steps() {
                     return Err(Message::Label("office.action.unfinished"));

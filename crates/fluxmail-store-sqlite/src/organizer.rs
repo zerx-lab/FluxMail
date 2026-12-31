@@ -573,10 +573,13 @@ fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
             format!("{TASK} IN ('open','waiting') AND {DUE} > ?")
         }
         TaskFilter::Week { start, end } => {
-            values.extend([start, end, start, end].map(Value::from));
+            values.extend([start, end, start, end, start, end].map(Value::from));
             format!(
                 "json_extract(r.record,'$.task.status') IS NOT NULL
-                 AND ((m.date >= ? AND m.date < ?) OR ({DUE} >= ? AND {DUE} < ?))"
+                 AND ((m.date >= ? AND m.date < ?) OR ({DUE} >= ? AND {DUE} < ?)
+                   OR EXISTS (SELECT 1 FROM json_each(r.record,'$.task.activity') AS event
+                              WHERE json_extract(event.value,'$.at') >= ?
+                                AND json_extract(event.value,'$.at') < ?))"
             )
         }
         TaskFilter::Undated => format!("{TASK} IN ('open','waiting') AND {DUE} IS NULL"),

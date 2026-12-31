@@ -141,6 +141,26 @@ impl Edit {
             && self.effective == model::task(row)
     }
 
+    /// Only the engine knows the exact second of a status change. An undo
+    /// must name that version, not a newer edit that happens to look similar.
+    async fn receipt(mut self, store: crate::store::Store) -> Self {
+        if let Some(task) = self.after.task.as_mut()
+            && (task.status == TaskStatus::Done)
+                != self
+                    .before
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| t.status == TaskStatus::Done)
+            && let Ok(saved) = store.message_record(self.id).await
+            && let Some(event) = saved.task.as_ref().and_then(|t| t.activity.last())
+        {
+            // Never adopt unrelated changes. The engine's normal optimistic
+            // check will refuse undo if the rest of the record changed.
+            task.track_completion(self.before.task.as_ref(), event.at);
+        }
+        self
+    }
+
     fn restore(&self, now: i64) -> (MessageRecord, bool) {
         let mut record = self.before.clone();
         // An unchanged alarm may be due but still waiting for the reminder
@@ -354,7 +374,7 @@ pub(super) async fn save(state: Center, edits: Vec<Edit>) -> Result<bool, Messag
             .save_record(edit.id, edit.before.clone(), edit.after.clone())
             .await
         {
-            Ok(()) => saved.push(edit),
+            Ok(()) => saved.push(edit.receipt(state.store).await),
             Err(Message::Conflict | Message::NotFound) => {}
             Err(error) => problem = Some(error),
         }

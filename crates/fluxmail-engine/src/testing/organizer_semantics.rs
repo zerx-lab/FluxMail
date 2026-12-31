@@ -1013,6 +1013,63 @@ fn project_week_counts_each_message_once_before_paging_and_never_guesses_complet
 }
 
 #[test]
+fn project_week_includes_real_completions_and_reopenings_outside_message_and_due_dates_once() {
+    use fluxmail_proto::TaskActivity;
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let mut add = |uid, times: &[(i64, bool)]| {
+        let mut message = mail(uid, "Prior month", &[]);
+        message.date = 100;
+        let id = insert(&mut db, inbox, message);
+        db.set_message_record(
+            id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    project: "Review".into(),
+                    due: Some(3000),
+                    activity: times
+                        .iter()
+                        .map(|&(at, done)| TaskActivity { at, done })
+                        .collect(),
+                    ..task(if times.last().is_some_and(|(_, done)| !done) {
+                        TaskStatus::Open
+                    } else {
+                        TaskStatus::Done
+                    })
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        id
+    };
+    let complete = add(1, &[(1000, true)]);
+    let reopened = add(2, &[(200, true), (1600, false)]);
+    let twice = add(3, &[(1001, true), (1999, false)]);
+    add(4, &[(2000, true)]);
+    add(5, &[]);
+    let mut request = query(OrganizerView::TeamTasks {
+        filter: TaskFilter::Week {
+            start: 1000,
+            end: 2000,
+        },
+        project: Some("Review".into()),
+        person: None,
+    });
+    request.account = Some(who);
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 3);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|row| row.message.id)
+            .collect::<Vec<_>>(),
+        [twice, reopened, complete]
+    );
+}
+
+#[test]
 fn selected_tasks_include_untracked_mail_and_existing_versions_in_one_account_before_paging() {
     let mut db = empty_storage();
     let who = account(&mut db);

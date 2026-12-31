@@ -156,6 +156,14 @@ impl TaskStepSelection {
     }
 }
 
+/// A locally observed change of completion. Existing work with no recorded
+/// event has an unknown completion date, never the message date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaskActivity {
+    pub at: i64,
+    pub done: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MailTask {
     pub status: TaskStatus,
@@ -173,10 +181,36 @@ pub struct MailTask {
     pub note: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<TaskStep>,
+    /// In write order. Only the engine stamps transitions on ordinary edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<TaskActivity>,
 }
 
 impl MailTask {
     pub const MAX_STEPS: usize = 50;
+    pub const MAX_ACTIVITY: usize = 256;
+
+    /// Keep a bounded journal, including repeated reopenings during one
+    /// week. Time stamps can go backwards after changing the device clock.
+    pub fn track_completion(&mut self, previous: Option<&Self>, now: i64) {
+        self.activity.clear();
+        if let Some(previous) = previous {
+            self.activity.clone_from(&previous.activity);
+        }
+        let done = self.status == TaskStatus::Done;
+        if done != previous.is_some_and(|old| old.status == TaskStatus::Done) {
+            if self.activity.len() >= Self::MAX_ACTIVITY {
+                self.activity.remove(0);
+            }
+            self.activity.push(TaskActivity { at: now, done });
+        }
+    }
+
+    pub fn active_during(&self, start: i64, end: i64) -> bool {
+        self.activity
+            .iter()
+            .any(|event| (start..end).contains(&event.at))
+    }
 
     /// The storage index tracks a single next wake-up per message. Removing
     /// the first alarm must leave later ones available for the next pass.
@@ -440,9 +474,9 @@ pub enum TaskFilter {
     /// Open or waiting, due strictly after the supplied second.
     DueAfter(i64),
     /// Project report only. Match a primary task in any current status
-    /// whose message date or effective deadline is in [start, end). These
-    /// are local week boundaries expressed in Unix seconds, not completion
-    /// timestamps. Requires a TeamTasks view, one account and a named project.
+    /// whose message, effective deadline, completion or reopening falls
+    /// in [start, end). Local week boundaries expressed in Unix seconds.
+    /// Requires a TeamTasks view, one account and a named project.
     Week {
         start: i64,
         end: i64,

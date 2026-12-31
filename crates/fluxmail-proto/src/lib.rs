@@ -151,8 +151,8 @@ pub use organizer::{
     LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
     OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT, RecordAddition,
     RecordArchive, RecordImport, RecordState, RecordStateCounts, SubscriptionFilter,
-    SubscriptionKey, TaskFilter, TaskLabelField, TaskStatus, TaskStep, TaskStepChange,
-    TaskStepSelection,
+    SubscriptionKey, TaskActivity, TaskFilter, TaskLabelField, TaskStatus, TaskStep,
+    TaskStepChange, TaskStepSelection,
 };
 pub use protocol::{Command, Event, Query, Response};
 pub use reminder::ReplyReminder;
