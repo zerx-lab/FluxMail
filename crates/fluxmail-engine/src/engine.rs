@@ -369,6 +369,24 @@ impl Engine {
                 .contact_group_review(id, &scope)
                 .map(Response::ContactGroupReview),
             Query::Calendars => self.calendars().map(Response::Calendars),
+            Query::CalendarRepeatPreview {
+                pattern,
+                from,
+                zone,
+            } => {
+                calendar::preview::times(*pattern, from, &zone).map(Response::CalendarRepeatPreview)
+            }
+            Query::CalendarHolds => self.calendar_holds().map(Response::CalendarHolds),
+            Query::CalendarScheduleNames { calendar } => self
+                .calendar_schedule_names(calendar)
+                .map(Response::CalendarScheduleNames),
+            Query::CalendarSchedule {
+                calendar,
+                source,
+                data,
+            } => self
+                .calendar_schedule(calendar, source, &data.0, None)
+                .map(Response::CalendarSchedule),
             Query::CalendarImportPreview { calendar, data } => self
                 .calendar_import(calendar, &data.0, None)
                 .map(Response::CalendarImportPreview),
@@ -382,6 +400,13 @@ impl Engine {
             } => self
                 .calendar_share(&occurrence, zone.as_deref(), include_location)
                 .map(Response::CalendarShare),
+            Query::CalendarMeetingReview {
+                account,
+                event,
+                instance,
+            } => self
+                .calendar_meeting_review(account, event, instance)
+                .map(Response::CalendarMeetingReview),
             Query::CalendarOrganizer {
                 account,
                 event,
@@ -762,6 +787,15 @@ impl Engine {
                 enabled,
             } => self.save_calendar(id, name, color, enabled),
             Command::DeleteCalendar { id } => self.delete_calendar(id),
+            Command::ApplyCalendarSchedule {
+                calendar,
+                source,
+                data,
+                revision,
+                selected,
+            } => self
+                .calendar_schedule(calendar, source, &data.0, Some((revision, selected)))
+                .map(|_| ()),
             Command::ImportCalendar {
                 calendar,
                 data,
@@ -769,6 +803,18 @@ impl Engine {
             } => self
                 .calendar_import(calendar, &data.0, Some(expected))
                 .map(drop),
+            Command::ReviseCalendarMeeting { expected, change } => {
+                self.revise_calendar_meeting(&expected, change)
+            }
+            Command::HoldCalendarTimes { hold, zone } => self.hold_calendar_times(*hold, &zone),
+            Command::ChooseCalendarTime {
+                expected,
+                start,
+                zone,
+            } => self.decide_calendar_hold(*expected, Some((start, zone))),
+            Command::ReleaseCalendarTimes { expected } => {
+                self.decide_calendar_hold(*expected, None)
+            }
             Command::SaveCalendarEvent { draft } => self.save_calendar_event(draft),
             Command::RespondToCalendarInvitation {
                 occurrence,

@@ -121,7 +121,7 @@ pub use storage::{
     StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, partial,
     undelivered,
 };
-pub use storage::{InvitationProof, NewMerge};
+pub use storage::{InvitationProof, InvitationRevision, NewMerge};
 pub use store_remote::{
     ArchivePage, BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem,
     RemoteReceipt, SearchHits, ServerIdentity, ServerRule, StoreConnector, StoreFeatures,

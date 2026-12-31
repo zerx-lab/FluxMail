@@ -6,7 +6,7 @@ use fluxmail_proto::{
     Draft, MailboxRole, MessageId, OutboxKind, ReplyActivity, ReplyTiming, SentReply,
 };
 
-use super::{DraftContext, Engine, Hold, Schedule, announce_queued, invalid};
+use super::{DraftCheck, Engine, Hold, Schedule, announce_queued, invalid};
 use crate::{Error, Storage};
 
 pub(super) fn read(storage: &dyn Storage, original: MessageId) -> Result<ReplyActivity, Error> {
@@ -114,11 +114,8 @@ impl Engine {
             replaces,
             OutboxKind::Send,
             hold,
-            DraftContext {
-                header: None,
-                activity: Some(reviewed),
-            },
             None,
+            Some(DraftCheck::Reply(reviewed)),
         )?;
         announce_queued(&self.shared, account)
     }

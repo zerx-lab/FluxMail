@@ -24,6 +24,8 @@ fn meeting(cal: &Calendar, summary: &str) -> CalendarEvent {
         all_day: false,
     };
     CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: cal.id,
         uid: "event-1@example.org".into(),
@@ -112,6 +114,8 @@ fn parked_invitation_ids_answers_proofs_and_reminders_follow_the_actual_mailbox(
     let proof = engine::InvitationProof {
         identity: IdentityId::new(2),
         digest: [9; 32],
+        origin: None,
+        revision: None,
     };
     assert!(db.confirm_invitation(&record, proof).unwrap());
     assert!(

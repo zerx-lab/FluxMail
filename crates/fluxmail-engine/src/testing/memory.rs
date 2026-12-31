@@ -109,6 +109,8 @@ struct StorageData {
     invitations: HashMap<(AccountId, String, String), InvitationRecord>,
     invitation_proofs: HashMap<(AccountId, String, String), crate::InvitationProof>,
     calendars: Vec<Calendar>,
+    calendar_holds: Vec<fluxmail_proto::CalendarHold>,
+    last_hold: i64,
     calendar_events: Vec<CalendarEvent>,
     calendar_sources: calendar_sources::Links,
     calendar_reminder_fires: HashMap<(CalendarEventId, i64, u32), crate::CalendarReminderFire>,
@@ -1808,6 +1810,7 @@ impl Storage for MemoryStorage {
         let before = data.accounts.len();
         data.accounts.retain(|account| account.id != id);
         data.merges.retain(|row| row.account != id);
+        data.calendar_holds.retain(|hold| hold.account != id);
         data.prefer_encrypt.remove(&id);
         data.contact_scans.remove(&id);
         data.answered_receipts.retain(|(owner, ..)| *owner != id);
@@ -5922,6 +5925,7 @@ impl Storage for MemoryStorage {
             return Ok(false);
         };
         data.identities.retain(|identity| identity.id != id);
+        data.calendar_holds.retain(|hold| hold.identity != id);
         data.dkim_setups.retain(|setup| setup.identity != id);
         if gone.is_default
             && let Some(next) = data
@@ -6982,6 +6986,22 @@ impl Storage for MemoryStorage {
             .copied())
     }
 
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .invitation_proofs
+            .remove(&(account, uid.to_owned(), String::new()))
+            .is_some()
+        {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
     fn confirm_invitation(
         &mut self,
         record: &InvitationRecord,
@@ -6993,6 +7013,55 @@ impl Storage for MemoryStorage {
             return Ok(false);
         }
         data.invitation_proofs.insert(key, proof);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_holds
+            .iter()
+            .filter(|hold| hold.expires > now)
+            .cloned()
+            .collect())
+    }
+
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if let Some(next) = next
+            && (next.expires <= now || next.id != expected.map_or(0, |hold| hold.id))
+        {
+            return Ok(false);
+        }
+        match (expected, next) {
+            (None, Some(next)) => {
+                let mut saved = next.clone();
+                data.last_hold += 1;
+                saved.id = data.last_hold;
+                data.calendar_holds.push(saved);
+            }
+            (Some(expected), replacement) if expected.expires > now => {
+                let Some(current) = data
+                    .calendar_holds
+                    .iter_mut()
+                    .find(|hold| *hold == expected)
+                else {
+                    return Ok(false);
+                };
+                if let Some(replacement) = replacement {
+                    *current = replacement.clone();
+                } else {
+                    data.calendar_holds.retain(|hold| hold != expected);
+                }
+            }
+            _ => return Ok(false),
+        }
+        data.calendar_holds.retain(|hold| hold.expires > now);
         data.writes += 1;
         Ok(true)
     }
@@ -7093,6 +7162,54 @@ impl Storage for MemoryStorage {
             .collect();
         events.sort_by_key(|event| event.start.seconds);
         Ok(events)
+    }
+
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let mut seen = HashSet::new();
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let current: std::collections::HashMap<_, _> = data
+            .calendar_events
+            .iter()
+            .map(|event| ((event.calendar, event.uid.as_str()), event))
+            .collect();
+        for change in changes {
+            let next = &change.incoming;
+            data.require_active_calendar(next.calendar)?;
+            let key = (next.calendar, next.uid.as_str());
+            if !seen.insert(key)
+                || current.get(&key).copied() != change.previous.as_deref()
+                || change
+                    .previous
+                    .as_ref()
+                    .is_some_and(|old| old.id != next.id)
+            {
+                return Ok(false);
+            }
+        }
+        let mut fresh = data.highest_calendar_event();
+        let replacements: HashMap<_, _> = changes
+            .iter()
+            .filter_map(|change| Some((change.previous.as_ref()?.id, &*change.incoming)))
+            .collect();
+        for old in &mut data.calendar_events {
+            if let Some(next) = replacements.get(&old.id) {
+                old.clone_from(next);
+            }
+        }
+        for change in changes.iter().filter(|change| change.previous.is_none()) {
+            let mut next = (*change.incoming).clone();
+            fresh += 1;
+            next.id = CalendarEventId::new(fresh);
+            data.calendar_events.push(next);
+        }
+        data.writes += 1;
+        Ok(true)
     }
 
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {

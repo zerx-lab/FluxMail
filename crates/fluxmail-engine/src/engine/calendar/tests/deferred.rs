@@ -5,6 +5,7 @@ fn meeting(engine: &Engine, now: i64, alarms: &[u32]) -> CalendarEvent {
     engine
         .execute(Command::SaveCalendarEvent {
             draft: CalendarEventDraft {
+                transparent: None,
                 id: None,
                 recurrence_id: None,
                 calendar: local_calendar(engine),

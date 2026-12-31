@@ -102,6 +102,8 @@ fn at(hour: i64) -> EventTime {
 /// An event of `calendar` that takes an hour, `hour` hours after New Year.
 fn hour_long(calendar: CalendarId, summary: &str, hour: i64) -> CalendarEvent {
     CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar,
         uid: format!("{summary}@example.org"),
@@ -398,6 +400,51 @@ fn find_a_time_uses_real_gaps_between_overnight_events_and_invitations() {
 }
 
 #[test]
+fn an_event_marked_free_stays_on_the_calendar_but_leaves_its_hour_open() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    app.press("role:switch[Show as free]").unwrap();
+    save(&mut app);
+    app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for("Free").unwrap();
+    app.press("role:button[Edit event]").unwrap();
+    let toggle = "role:switch[Show as free]";
+    app.wait_for(toggle).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(toggle).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    save(&mut app);
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Planning").unwrap();
+    app.press("role:button[Find a time]").unwrap();
+    let time = "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 10:00 AM]";
+    app.wait_for(time).unwrap();
+    app.press(time).unwrap();
+    save(&mut app);
+    drop(app);
+    let rows = stored(dir.path());
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|event| event.start.seconds == at(9).seconds)
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e.summary == "Review" && e.transparent && !e.reminders.is_empty())
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e.summary == "Planning" && !e.transparent)
+    );
+}
+
+#[test]
 fn find_a_time_on_a_phone_handles_all_day_blocks_and_rapid_week_changes() {
     let dir = tempdir().unwrap();
     let mut db = database(dir.path());
@@ -465,6 +512,7 @@ fn find_a_time_ignores_only_the_edited_instance_and_honours_moved_and_skipped_da
     let local = personal(&mut db);
     db.insert_calendar_event(&CalendarEvent {
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(24 + 9),
             start: Some(at(24 + 10)),
             end: Some(at(24 + 12)),
@@ -1105,6 +1153,7 @@ fn reuse_event_copies_the_overnight_exception_and_its_reminders_without_the_seri
             description: Some("Base description".to_owned()),
             location: Some("Office".to_owned()),
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(23)),
                 end: Some(at(25)),
@@ -2205,6 +2254,7 @@ fn weekly_standup(dir: &Path) {
 fn moved_to_a_room(week: i64) -> EventOverride {
     let usual = week * 7 * 24 + 9;
     EventOverride {
+        transparent: None,
         recurrence_id: at(usual),
         start: Some(at(usual + 1)),
         end: Some(at(usual + 2)),
@@ -2620,6 +2670,7 @@ fn event_zone_in_the_card_follows_a_moved_occurrence_and_names_both_dates() {
         start: new_york(4),
         end: new_york(5),
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: new_york(28),
             start: Some(EventTime {
                 zone: EventZone::Named("Asia/Tokyo".to_owned()),
@@ -2699,6 +2750,7 @@ fn a_series_dragged_to_whole_days_takes_its_changed_ones_along() {
     let week = 7 * 24;
     db.insert_calendar_event(&CalendarEvent {
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(week + 9),
             start: Some(at(week + 9)),
             end: Some(at(week + 10)),
@@ -2943,6 +2995,7 @@ fn whole_days_of_one_event_give_all_of_them_their_own_hours() {
         let own = personal(&mut db);
         db.insert_calendar_event(&CalendarEvent {
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(week + usual),
                 start: Some(at(week + moved)),
                 end: Some(at(week + moved + 1)),
@@ -3483,6 +3536,7 @@ fn open_moved_support_meeting(dir: &Path) -> (Headless, CalendarEvent) {
                 person("series-only@example.org", ParticipationStatus::Accepted),
             ],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(15)),
                 end: Some(at(17)),
@@ -4065,6 +4119,7 @@ fn an_invitation_says_whether_the_person_goes() {
         organizer: Some(person("ada@example.org", ParticipationStatus::Accepted)),
         attendees: vec![person("bo@example.org", ParticipationStatus::Accepted)],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(11),
             start: None,
             end: None,
@@ -4152,6 +4207,119 @@ fn the_calendar_comes_back_as_it_was_left() {
     let mut cfg_app = open_titled(dir.path(), "Dec 30, 2029 – Jan 5, 2030");
     cfg_app.wait_for("Week 1").unwrap();
     assert!(!has(&cfg_app, "id:calendar-day-2030-01-05"));
+}
+
+fn roster_file(path: &Path, items: &[(&str, &str)]) {
+    let events=items.iter().map(|(uid,day)| format!("BEGIN:VEVENT\r\nUID:{uid}@office\r\nSUMMARY:Shift {uid}\r\nDTSTART:203001{day}T090000Z\r\nDTEND:203001{day}T110000Z\r\nEND:VEVENT")).collect::<Vec<_>>().join("\r\n");
+    std::fs::write(
+        path,
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}\r\nEND:VCALENDAR\r\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reimporting_one_schedule_rechecks_the_preview_and_applies_only_a_chosen_shift() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source.ics");
+    roster_file(&path, &[("A", "02"), ("B", "05"), ("C", "07")]);
+    let mut app = open(dir.path());
+    let import = |app: &mut Headless, path: &Path| {
+        app.on_open_dialog(vec![path.to_owned()]).unwrap();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    import(&mut app, &path);
+    app.wait_until("review schedule", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+        .unwrap();
+    app.wait_for("Imported 3 events").unwrap();
+    let find = |title: &str| {
+        stored(dir.path())
+            .into_iter()
+            .find(|event| event.summary == title)
+            .unwrap()
+    };
+    let mut a = find("Shift A");
+    let b = find("Shift B");
+    let c = find("Shift C");
+    roster_file(&path, &[("A", "03"), ("B", "06")]);
+    let other = dir.path().join("other.ics");
+    roster_file(&other, &[("A", "03"), ("B", "06")]);
+    import(&mut app, &other);
+    app.wait_for("No events added. 2 already present, 0 invalid or unsupported.")
+        .unwrap();
+    import(&mut app, &path);
+    app.wait_for("text:/^2 changed/").unwrap();
+    app.wait_for("text:/Wednesday, Jan 2, 2030/").unwrap();
+    app.wait_for("text:/Thursday, Jan 3, 2030/").unwrap();
+    assert!(!app.screen().enabled("role:button[Apply (0)]").unwrap());
+    press_option(&mut app, "role:switch[Apply this change]");
+    a.reminders = vec![EventReminder { minutes_before: 45 }];
+    database(dir.path()).update_calendar_event(&a).unwrap();
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("text:/^Nothing was saved/").unwrap();
+    assert_eq!(find("Shift A"), a);
+    app.press("role:button[Cancel]").unwrap();
+    import(&mut app, &path);
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Next schedule item]");
+    app.wait_for("text:/^ID · B@office/").unwrap();
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let moved = find("Shift A");
+    assert_eq!(moved.id, a.id);
+    assert_eq!(moved.start.seconds, a.start.seconds + DAY);
+    assert_eq!(moved.reminders, a.reminders);
+    assert_eq!(find("Shift B"), b);
+    assert_eq!(find("Shift C"), c);
+}
+
+#[test]
+fn a_phone_uses_a_named_schedule_for_renamed_downloads() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.idiom = Idiom::Phone;
+    cfg.environment.os = Os::Android;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    for (name, day, action) in [
+        ("week.ics", "02", "Add this event"),
+        ("new-name.ics", "03", "Apply this change"),
+    ] {
+        let path = dir.path().join(name);
+        roster_file(&path, &[("D", day)]);
+        app.on_open_dialog(vec![path]).unwrap();
+        press_option(&mut app, "role:button[Actions for Personal]");
+        app.press("Import or update a schedule…").unwrap();
+        app.wait_for("label:Schedule name").unwrap();
+        if day == "02" {
+            app.type_text("label:Schedule name", "Duty roster").unwrap();
+        } else {
+            press_option(&mut app, "role:button[Choose an existing schedule]");
+            app.press("role:menuitemradio[Duty roster]").unwrap();
+        }
+        press_option(&mut app, "role:button[Choose file]");
+        press_option(&mut app, &format!("role:switch[{action}]"));
+        press_option(&mut app, "role:button[Apply (1)]");
+        app.wait_for_gone("role:button[Apply (1)]", TIMEOUT)
+            .unwrap();
+    }
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events.first().unwrap().start.seconds,
+        at(2 * 24 + 9).seconds
+    );
 }
 
 #[test]
@@ -4425,6 +4593,91 @@ fn biweekly_meetings_validate_the_count_and_keep_it_through_a_series_edit() {
 }
 
 #[test]
+fn selected_weekdays_preview_and_keep_the_last_day_through_a_series_edit() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.type_text("label:Title", "Support round").unwrap();
+    app.press("role:button[Repeat: Does not repeat]").unwrap();
+    app.press("Selected weekdays").unwrap();
+    for day in ["Monday", "Wednesday", "Friday", "Tuesday"] {
+        press_option(&mut app, &format!("role:switch[{day}]"));
+    }
+    press_option(&mut app, "role:button[Start on Wednesday, Jan 2, 2030]");
+    press_option(&mut app, "label:End date");
+    app.press("role:button[2030-01-11]").unwrap();
+    app.wait_for("text:/^Friday, Jan 11, 2030, 9:00 AM/")
+        .unwrap();
+    save(&mut app);
+    let row = "role:button[/^9:00 AM – 10:00 AM, Support round, Personal, /]";
+    app.wait_until("all five dates including the end date", TIMEOUT, |screen| {
+        screen.count(row).is_ok_and(|count| count == 5)
+    })
+    .unwrap();
+    edit(&mut app, &format!("{row} >> nth=1"));
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("role:button[Repeat: Selected weekdays]")
+        .unwrap();
+    app.wait_for("text:/^Friday, Jan 11, 2030, 9:00 AM/")
+        .unwrap();
+    app.type_text("label:Location", "Studio").unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Support round")
+        .unwrap();
+    assert_eq!(event.start.seconds, NEW_YEAR + DAY + 9 * HOUR);
+    assert_eq!(
+        event.recurrence.as_deref(),
+        Some("FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20300111T235959Z")
+    );
+}
+
+#[test]
+fn a_phone_can_preview_and_save_a_last_friday_meeting() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    personal(&mut db);
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(NEW).unwrap();
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Monthly wrap-up").unwrap();
+    press_option(&mut app, "role:button[Repeat: Does not repeat]");
+    app.press("Monthly by weekday").unwrap();
+    press_option(&mut app, "role:button[In the month: First]");
+    app.press("Last").unwrap();
+    press_option(&mut app, "role:button[Day of the week: Tuesday]");
+    app.press("Friday").unwrap();
+    press_option(&mut app, "role:button[Start on Friday, Jan 25, 2030]");
+    app.wait_for("text:/^Friday, Feb 22, 2030, 9:00 AM/")
+        .unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Monthly wrap-up")
+        .unwrap();
+    assert_eq!(event.start.seconds, NEW_YEAR + 24 * DAY + 9 * HOUR);
+    assert_eq!(event.recurrence.as_deref(), Some("FREQ=MONTHLY;BYDAY=-1FR"));
+}
+
+#[test]
 fn weekday_meeting_skips_the_weekend_and_counts_the_first_day() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
@@ -4612,6 +4865,7 @@ fn editing_a_moved_meetings_roster_never_replaces_the_series_list() {
     db.insert_calendar_event(&CalendarEvent {
         attendees: vec![ada.clone()],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(24 + 9),
             start: Some(at(24 + 11)),
             end: None,
@@ -4725,6 +4979,7 @@ fn a_new_invitation_reviews_a_moved_local_meeting_without_sending_or_changing_th
             organizer: Some(person("chair@example.org", ParticipationStatus::Accepted)),
             attendees: vec![person("master@example.org", ParticipationStatus::Accepted)],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(15)),
                 end: Some(at(17)),
@@ -5264,6 +5519,7 @@ fn unverified_check_in_claim(dir: &Path) -> CalendarEvent {
         organizer: Some(person("support@example.org", ParticipationStatus::Accepted)),
         attendees: vec![attendee("series-only@example.org")],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(9),
             start: Some(at(14)),
             end: Some(at(15)),
@@ -6184,6 +6440,145 @@ fn save_times(mut app: Headless, dir: &Path, phone: bool, from: &str) -> String 
     assert!(!String::from_utf8_lossy(&raw).contains("text/calendar"));
     let message = mail_parser::MessageParser::default().parse(&raw).unwrap();
     message.body_text(0).unwrap().into_owned()
+}
+
+fn reserve_two_options(dir: &Path) -> CalendarId {
+    let calendar = offer_calendar(dir, false);
+    let mut app = offering_times(config(dir, 1200.0, 800.0, "UTC"), true);
+    press_option(
+        &mut app,
+        "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(
+        &mut app,
+        "role:button[Use Wednesday, Jan 2, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    press_option(&mut app, "role:switch[Hold these times on this device]");
+    app.type_text("label:Private label", "Private review ID")
+        .unwrap();
+    press_option(&mut app, "role:button[Hold and draft]");
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Meeting time options")
+    );
+    assert!(!app.screen().texts().join(" ").contains("Private review ID"));
+    drop(app);
+    let db = database(dir);
+    let held = db.calendar_holds(NEW_YEAR).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held.first().unwrap().slots.len(), 2);
+    assert!(db.outbox(None).unwrap().is_empty());
+    assert!(
+        db.calendar_events(NEW_YEAR, NEW_YEAR + 7 * DAY)
+            .unwrap()
+            .is_empty()
+    );
+    calendar
+}
+
+#[test]
+fn private_time_holds_reopen_on_phone_and_keep_only_the_reviewed_unsent_meeting() {
+    let dir = tempdir().unwrap();
+    reserve_two_options(dir.path());
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), true);
+    app.wait_for("role:button[Use Tuesday, Jan 1, 2030, 9:30 AM – 10:00 AM]")
+        .unwrap();
+    press_option(&mut app, "role:button[Reserved times (1)]");
+    app.wait_for("text:/^Private review ID/").unwrap();
+    press_option(&mut app, "role:button[/^Review time Wednesday,/]");
+    press_option(&mut app, "role:button[Choose and draft invitation]");
+    app.wait_for("role:button[Edit meeting]").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Meeting invitation")
+    );
+    app.press("role:button[Edit meeting]").unwrap();
+    app.wait_for("text:/^No other overlaps on your visible calendars/")
+        .unwrap();
+    drop(app);
+    let db = database(dir.path());
+    let kept = db
+        .calendar_holds(NEW_YEAR)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(kept.slots.len(), 1);
+    assert_eq!(kept.slots.first().unwrap().start, NEW_YEAR + DAY + 9 * HOUR);
+    assert!(db.outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_new_overlap_keeps_every_option_until_the_user_releases_them() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), false);
+    press_option(&mut app, "role:button[Reserved times (1)]");
+    press_option(&mut app, "role:button[/^Review time Tuesday,/]");
+    let original = database(dir.path())
+        .insert_calendar_event(&hour_long(calendar, "New booking", 9))
+        .unwrap();
+    press_option(&mut app, "role:button[Choose and draft invitation]");
+    app.wait_for("text:/^Couldn’t reserve this time/").unwrap();
+    assert!(!has(&app, "label:Subject"));
+    assert_eq!(
+        database(dir.path())
+            .calendar_holds(NEW_YEAR)
+            .unwrap()
+            .first()
+            .unwrap()
+            .slots
+            .len(),
+        2
+    );
+    press_option(&mut app, "role:button[Release reservation…]");
+    press_option(&mut app, "role:button[Release times]");
+    app.wait_for_gone("role:button[Reserved times (1)]", TIMEOUT)
+        .unwrap();
+    app.wait_for("role:button[Use Wednesday, Jan 2, 2030, 9:00 AM – 9:30 AM]")
+        .unwrap();
+    drop(app);
+    assert!(
+        database(dir.path())
+            .calendar_holds(NEW_YEAR)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(stored(dir.path()), [original]);
+}
+
+#[test]
+fn two_offices_on_a_phone_share_both_local_times_but_no_calendar_details() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "Asia/Shanghai"), true);
+    press_option(&mut app, "role:switch[Compare working hours]");
+    app.clear("label:Other time zone").unwrap();
+    app.type_text("label:Other time zone", "Nowhere/Zone")
+        .unwrap();
+    app.wait_for("text:/^Enter a different time zone/").unwrap();
+    assert!(!has(&app, "role:button[/^Use Tuesday/]"));
+    app.clear("label:Other time zone").unwrap();
+    app.type_text("label:Other time zone", "Europe/London")
+        .unwrap();
+    press_option(
+        &mut app,
+        "role:button[/^Use Tuesday, Jan 1, 2030, 5:00 PM.*Europe.London.*9:00 AM/]",
+    );
+    press_option(
+        &mut app,
+        "role:button[/^Use Wednesday, Jan 2, 2030, 5:00 PM.*Europe.London.*9:00 AM/]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    let text = save_times(app, dir.path(), true, "ada@example.org");
+    assert_eq!(text.matches("Asia/Shanghai").count(), 2);
+    assert_eq!(text.matches("Europe/London").count(), 2);
+    assert!(text.contains("5:00 PM") && text.contains("UTC+08:00"));
+    assert!(text.contains("9:00 AM") && text.contains("UTC+00:00"));
+    assert!(text.contains("haven’t checked your calendar"));
+    assert!(stored(dir.path()).is_empty());
 }
 
 #[test]

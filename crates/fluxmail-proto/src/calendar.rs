@@ -15,6 +15,81 @@ id!(
     CalendarEventId
 );
 
+/// Time fields only, so a recurrence preview never sends notes, contacts
+/// or an unfinished title to the backend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarPattern {
+    pub start: EventTime,
+    pub end: EventTime,
+    pub rule: String,
+    pub exdates: Vec<EventTime>,
+    pub exceptions: Vec<PatternException>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternException {
+    pub instance: EventTime,
+    pub start: Option<EventTime>,
+    pub end: Option<EventTime>,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarPreviewTime {
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+}
+
+/// A proposed meeting with private buffers. All values are UTC seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSlot {
+    pub start: i64,
+    pub end: i64,
+    pub before: u16,
+    pub after: u16,
+}
+
+impl CalendarSlot {
+    pub fn span(self) -> (i64, i64) {
+        (
+            self.start.saturating_sub(i64::from(self.before)),
+            self.end.saturating_add(i64::from(self.after)),
+        )
+    }
+
+    pub fn overlaps(self, from: i64, to: i64) -> bool {
+        let (start, end) = self.span();
+        start < to && end > from
+    }
+}
+
+/// Local availability reservation. Two to five alternatives become one
+/// protected time when the writer decides. None of this is an event or a
+/// message, so exports, alarms and outgoing draft bodies never include it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarHold {
+    /// Zero on creation. An immutable database key on reads.
+    pub id: i64,
+    pub account: AccountId,
+    pub identity: crate::IdentityId,
+    pub sender: crate::EmailAddress,
+    pub mailbox: String,
+    pub label: String,
+    pub expires: i64,
+    pub slots: Vec<CalendarSlot>,
+}
+
+impl core::fmt::Debug for CalendarHold {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CalendarHold")
+            .field("id", &self.id)
+            .field("account", &self.account)
+            .field("slots", &self.slots.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What an iTIP message asks of its recipient (the `METHOD` of the
 /// iCalendar object, RFC 5546 section 1.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -175,6 +250,10 @@ pub struct InvitationState {
 /// part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
+    /// The explicit iCalendar TRANSP property. Omission on an exception
+    /// inherits the series and an omitted edit keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
     pub method: InvitationMethod,
     /// The event's identity (`UID`), the same in every message about it.
     pub uid: String,
@@ -259,6 +338,10 @@ pub struct EventReminder {
 /// instance it replaces (`RECURRENCE-ID`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventOverride {
+    /// The explicit iCalendar TRANSP property. Omission on an exception
+    /// inherits the series and an omitted edit keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
     pub recurrence_id: EventTime,
     #[serde(default)]
     pub start: Option<EventTime>,
@@ -302,6 +385,13 @@ pub struct EventOverride {
 /// An event as a calendar holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
+    /// Local provenance for explicitly reviewed schedule updates. Never
+    /// serialized into iCalendar files or copied to an invitation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<ScheduleOrigin>,
+    /// Show the event and deliver its reminders without reserving the time.
+    #[serde(default)]
+    pub transparent: bool,
     pub id: CalendarEventId,
     pub calendar: CalendarId,
     /// The iCalendar `UID`, the same across edits and in invitations.
@@ -340,6 +430,10 @@ pub struct CalendarEvent {
 /// makes a new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEventDraft {
+    /// The explicit iCalendar TRANSP property. Omission on an exception
+    /// inherits the series and an omitted edit keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
     #[serde(default)]
     pub id: Option<CalendarEventId>,
     /// The start of the instance an edit changes instead of the event; the
@@ -376,6 +470,9 @@ pub struct CalendarEventDraft {
 /// One instance of an event in a time range, recurring ones expanded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarOccurrence {
+    /// Show the event and deliver its reminders without reserving the time.
+    #[serde(default)]
+    pub transparent: bool,
     pub event: CalendarEventId,
     pub calendar: CalendarId,
     pub uid: String,
@@ -404,6 +501,51 @@ pub struct CalendarOccurrence {
     /// The reminders this occurrence uses.
     #[serde(default)]
     pub reminders: Vec<EventReminder>,
+}
+
+impl CalendarOccurrence {
+    /// Used by both the calendar planner and the invitation composer.
+    pub fn blocks_time(&self, answer: Option<ParticipationStatus>) -> bool {
+        !self.transparent
+            && self.status != EventStatus::Cancelled
+            && answer != Some(ParticipationStatus::Declined)
+    }
+}
+
+/// An organizer's view of one accepted, single meeting. The version binds
+/// the review to that exact meeting and sending mailbox. It is not authority:
+/// the engine reconstructs the actual sender, recipients and UID itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarMeetingReview {
+    pub account: AccountId,
+    pub event: CalendarEventId,
+    pub instance: i64,
+    pub identity: crate::IdentityId,
+    pub sequence: u32,
+    pub version: [u8; 32],
+    pub state: CalendarMeetingState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalendarMeetingState {
+    Ready,
+    /// A change to this version is still in the outbox.
+    Pending,
+    /// Some or all recipients may already have the change.
+    Unconfirmed,
+}
+
+/// Only the time and place are editable. Times are UTC seconds for a
+/// timed meeting, or midnight civil dates (exclusive end) for all-day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CalendarMeetingChange {
+    Update {
+        start: i64,
+        end: i64,
+        location: Option<String>,
+    },
+    Cancel,
 }
 
 /// An invitation or a cancellation a draft sends as the organizer, from the
@@ -453,6 +595,56 @@ pub struct CalendarImport {
     /// The alarms of the added series that FluxMail cannot keep as reminders.
     #[serde(default)]
     pub alarms_skipped: u32,
+}
+
+/// A named rota can arrive as a newly named download each week. A desktop
+/// picker also permits an exact path match without retaining the plain path.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScheduleSource {
+    Named(String),
+    FileDigest(String),
+}
+
+impl core::fmt::Debug for ScheduleSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Named(_) => "Named",
+            Self::FileDigest(_) => "FileDigest",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleOrigin {
+    pub source: ScheduleSource,
+    /// Fingerprint of the last imported contents, excluding local alarms.
+    pub signature: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleChange {
+    pub previous: Option<Box<CalendarEvent>>,
+    pub incoming: Box<CalendarEvent>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSchedule {
+    pub report: CalendarImport,
+    /// Locally edited events and incompatible personal exceptions.
+    pub protected: u32,
+    pub entries: Vec<ScheduleChange>,
+    /// Covers the exact input and the versions reviewed in the destination.
+    pub revision: String,
+}
+
+impl core::fmt::Debug for CalendarSchedule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CalendarSchedule")
+            .field("report", &self.report)
+            .field("protected", &self.protected)
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Keep the in-process iCalendar preview and transfer bounded.

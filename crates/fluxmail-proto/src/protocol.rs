@@ -619,6 +619,24 @@ pub enum Query {
     /// Every calendar: the local ones and each account's invitation calendar,
     /// oldest first.
     Calendars,
+    /// Current local options for the active mailbox of each account.
+    CalendarHolds,
+    /// Up to five upcoming occurrences with the same rules and exceptions
+    /// as the saved calendar. Does not create an event or arm reminders.
+    CalendarRepeatPreview {
+        pattern: Box<crate::CalendarPattern>,
+        from: i64,
+        zone: String,
+    },
+    /// Review a reusable schedule without changing its local copy.
+    CalendarSchedule {
+        calendar: CalendarId,
+        source: crate::ScheduleSource,
+        data: Bytes,
+    },
+    CalendarScheduleNames {
+        calendar: CalendarId,
+    },
     /// Read an iCalendar file without changing a calendar or sending invitations.
     CalendarImportPreview {
         calendar: CalendarId,
@@ -637,6 +655,13 @@ pub enum Query {
         zone: Option<String>,
         #[serde(default)]
         include_location: bool,
+    },
+    /// Formal changes are available only for a verified single meeting in
+    /// the same mailbox and with the same identity and participant list.
+    CalendarMeetingReview {
+        account: AccountId,
+        event: CalendarEventId,
+        instance: i64,
     },
     /// The identity of a locally authored, fully accepted meeting, if its
     /// version, time and guests still match. No addresses or mail needed.
@@ -1004,9 +1029,14 @@ pub enum Response {
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
     Calendars(Vec<Calendar>),
+    CalendarHolds(Vec<crate::CalendarHold>),
     CalendarImportPreview(crate::CalendarImport),
+    CalendarRepeatPreview(Vec<crate::CalendarPreviewTime>),
+    CalendarSchedule(crate::CalendarSchedule),
+    CalendarScheduleNames(Vec<String>),
     CalendarExport(Bytes),
     CalendarShare(Bytes),
+    CalendarMeetingReview(Option<crate::CalendarMeetingReview>),
     CalendarOrganizer(Option<IdentityId>),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
@@ -1978,6 +2008,36 @@ pub enum Command {
     /// invitation calendars stay; refusing the rest.
     DeleteCalendar {
         id: CalendarId,
+    },
+    /// Queue one reviewed REQUEST or CANCEL. The calendar changes only
+    /// once submission to all recipients is confirmed.
+    ReviseCalendarMeeting {
+        expected: Box<crate::CalendarMeetingReview>,
+        #[debug(skip)]
+        change: crate::CalendarMeetingChange,
+    },
+    /// Reserve alternatives locally, without sending or adding calendar events.
+    HoldCalendarTimes {
+        hold: Box<crate::CalendarHold>,
+        zone: String,
+    },
+    /// Retain just the selected opening after a fresh availability check.
+    ChooseCalendarTime {
+        expected: Box<crate::CalendarHold>,
+        start: i64,
+        zone: String,
+    },
+    ReleaseCalendarTimes {
+        expected: Box<crate::CalendarHold>,
+    },
+    /// Commit only reviewed UIDs from this file. Missing events stay put.
+    ApplyCalendarSchedule {
+        calendar: CalendarId,
+        source: crate::ScheduleSource,
+        data: Bytes,
+        revision: String,
+        #[debug(skip)]
+        selected: Vec<String>,
     },
     /// Adds new UIDs to a writable local calendar in one transaction.
     /// A changed preview refuses the write. Existing events are never replaced.
@@ -3860,6 +3920,7 @@ mod tests {
                 references: vec!["m0@example.org".to_owned()],
             })),
             invitation: Some(Box::new(crate::Invitation {
+                transparent: None,
                 method: crate::InvitationMethod::Request,
                 uid: "event-1@example.com".to_owned(),
                 sequence: 2,
@@ -5701,6 +5762,42 @@ mod tests {
     }
 
     #[test]
+    fn local_calendar_holds_round_trip_without_logging_private_labels() {
+        let hold = crate::CalendarHold {
+            id: 1,
+            account: AccountId::new(7),
+            identity: IdentityId::new(3),
+            sender: crate::EmailAddress::parse("ada@example.org").unwrap(),
+            mailbox: "fingerprint".to_owned(),
+            label: "Private topic".to_owned(),
+            expires: 1234,
+            slots: vec![crate::CalendarSlot {
+                start: 1000,
+                end: 1600,
+                before: 300,
+                after: 0,
+            }],
+        };
+        round_trip(&Query::CalendarHolds);
+        round_trip(&Response::CalendarHolds(vec![hold.clone()]));
+        let command = Command::HoldCalendarTimes {
+            hold: Box::new(hold.clone()),
+            zone: "Europe/London".to_owned(),
+        };
+        round_trip(&command);
+        let log = format!("{command:?}");
+        assert!(!log.contains("Private topic") && !log.contains("ada@example.org"));
+        round_trip(&Command::ChooseCalendarTime {
+            expected: Box::new(hold.clone()),
+            start: 1000,
+            zone: "UTC".to_owned(),
+        });
+        round_trip(&Command::ReleaseCalendarTimes {
+            expected: Box::new(hold),
+        });
+    }
+
+    #[test]
     fn calendar_queries_commands_and_events_round_trip() {
         use crate::{
             Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
@@ -5722,6 +5819,8 @@ mod tests {
             read_only: false,
         };
         let event = CalendarEvent {
+            schedule: None,
+            transparent: false,
             id: CalendarEventId::new(9),
             calendar: calendar.id,
             uid: "fluxmail-1@fluxmail".to_owned(),
@@ -5736,6 +5835,7 @@ mod tests {
             recurrence: Some("FREQ=WEEKLY;BYDAY=MO,TU".to_owned()),
             exdates: vec![time.clone()],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: time.clone(),
                 start: None,
                 end: None,
@@ -5784,12 +5884,49 @@ mod tests {
         });
         round_trip(&Response::CalendarOrganizer(None));
         round_trip(&Response::CalendarOrganizer(Some(IdentityId::new(5))));
+        let meeting = crate::CalendarMeetingReview {
+            account: AccountId::new(2),
+            event: event.id,
+            instance: time.seconds,
+            identity: IdentityId::new(5),
+            sequence: 2,
+            version: [1; 32],
+            state: crate::CalendarMeetingState::Ready,
+        };
+        round_trip(&Query::CalendarMeetingReview {
+            account: meeting.account,
+            event: meeting.event,
+            instance: meeting.instance,
+        });
+        round_trip(&Response::CalendarMeetingReview(Some(meeting.clone())));
+        for change in [
+            crate::CalendarMeetingChange::Update {
+                start: time.seconds,
+                end: time.seconds + 3600,
+                location: Some("Meeting room".to_owned()),
+            },
+            crate::CalendarMeetingChange::Cancel,
+        ] {
+            let command = Command::ReviseCalendarMeeting {
+                expected: Box::new(meeting.clone()),
+                change,
+            };
+            assert!(!format!("{command:?}").contains("Meeting room"));
+            round_trip(&command);
+        }
+        assert!(
+            serde_json::from_str::<crate::CalendarMeetingChange>(
+                r#"{"Update":{"start":0,"end":1,"attendees":["unreviewed@example.org"]}}"#
+            )
+            .is_err()
+        );
         round_trip(&Query::CalendarReminder {
             token: "notice".to_owned(),
         });
         round_trip(&Response::CalendarReminder(None));
         round_trip(&Response::Calendars(vec![calendar.clone()]));
         let occurrence = CalendarOccurrence {
+            transparent: false,
             event: event.id,
             calendar: calendar.id,
             uid: event.uid.clone(),
@@ -5831,8 +5968,53 @@ mod tests {
                 response: InvitationResponse::Tentative,
             });
         }
+        round_trip(&Query::CalendarRepeatPreview {
+            pattern: Box::new(crate::CalendarPattern {
+                start: event.start.clone(),
+                end: event.end.clone(),
+                rule: "FREQ=MONTHLY;BYDAY=-1FR".to_owned(),
+                exdates: vec![],
+                exceptions: vec![crate::PatternException {
+                    instance: event.start.clone(),
+                    start: None,
+                    end: None,
+                    cancelled: true,
+                }],
+            }),
+            zone: "Europe/London".to_owned(),
+            from: event.start.seconds,
+        });
+        round_trip(&Response::CalendarRepeatPreview(vec![
+            crate::CalendarPreviewTime {
+                start: event.start.seconds,
+                end: event.end.seconds,
+                all_day: false,
+            },
+        ]));
+        let source = crate::ScheduleSource::Named("Team rota".to_owned());
+        let data = Bytes(b"BEGIN:VCALENDAR".to_vec());
+        round_trip(&Query::CalendarSchedule {
+            calendar: calendar.id,
+            source: source.clone(),
+            data: data.clone(),
+        });
+        round_trip(&Response::CalendarSchedule(crate::CalendarSchedule {
+            entries: vec![crate::ScheduleChange {
+                previous: None,
+                incoming: Box::new(event.clone()),
+            }],
+            ..Default::default()
+        }));
+        round_trip(&Command::ApplyCalendarSchedule {
+            calendar: calendar.id,
+            source,
+            data,
+            revision: "revision".into(),
+            selected: vec![event.uid.clone()],
+        });
         round_trip(&Response::CalendarEvent(Some(Box::new(event.clone()))));
         let draft = CalendarEventDraft {
+            transparent: None,
             id: Some(event.id),
             recurrence_id: None,
             calendar: calendar.id,

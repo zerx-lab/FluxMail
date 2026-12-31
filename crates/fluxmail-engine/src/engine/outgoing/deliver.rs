@@ -153,8 +153,13 @@ fn is_due(entry: &OutboxEntry, now: i64) -> bool {
 
 /// Only a fresh submission needs a current sender. Never lose track of a
 /// server hold, a partial delivery or a filing by treating it as unsent.
-pub(super) fn verify_submission(storage: &Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+pub(super) fn verify_submission(
+    storage: &Locked<'_>,
+    entry: &OutboxEntry,
+    now: i64,
+) -> Result<(), Error> {
     dispatch::verify(storage, entry)?;
+    organizer::revision::verify_submission(storage, entry, now)?;
     if entry.item.kind != OutboxKind::Send
         || super::made_by_engine(entry)
         || entry.item.accepted
@@ -217,7 +222,7 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     // Never let a stale sender or invitation block other mail. An uncertain
     // delivery keeps its original checkpoint and must be reconciled first.
     if !answer_lost(&entry)
-        && let Err(error) = verify_submission(&storage, &entry)
+        && let Err(error) = verify_submission(&storage, &entry, now)
     {
         if !matches!(error, Error::CalendarChanged | Error::OutgoingInvalid(_)) {
             return Err(error);
@@ -594,7 +599,7 @@ fn send_copy(
         if state == CopyState::Submitting && only_copies(entry) && !entry.item.accepted {
             // A preceding blind copy may already have gone out.
             let current = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-            verify_submission(&storage, &current)?;
+            verify_submission(&storage, &current, ctx.shared.clock.now())?;
         }
         let current = storage.set_outbox_copy(id, recipient, &state)?;
         // A Bcc-only send has no main submission. Record its first actual
@@ -788,7 +793,7 @@ fn start_hold(
         } else {
             hold_submitting(until)
         };
-        verify_submission(&storage, entry)?;
+        verify_submission(&storage, entry, ctx.shared.clock.now())?;
         checkpoint(&mut storage, id, &phase)?;
         (raw, seconds)
     };
@@ -2429,7 +2434,7 @@ fn set_phase(ctx: &Ctx<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Err
 
 fn submitting_entry(ctx: &Ctx<'_>, entry: &OutboxEntry, phase: &OutboxPhase) -> Result<(), Error> {
     let mut storage = ctx.lock()?;
-    verify_submission(&storage, entry)?;
+    verify_submission(&storage, entry, ctx.shared.clock.now())?;
     checkpoint(&mut storage, entry.item.id, phase)
 }
 

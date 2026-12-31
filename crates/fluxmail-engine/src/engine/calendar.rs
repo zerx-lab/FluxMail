@@ -2,6 +2,8 @@
 //! expanding and reminding what is in them.
 
 mod files;
+mod holds;
+pub(super) mod preview;
 mod reminders;
 
 use std::collections::HashSet;
@@ -326,6 +328,9 @@ impl Engine {
             if change.description.is_some() || description != held.description {
                 change.description = Some(description.unwrap_or_default());
             }
+            if let Some(free) = draft.transparent {
+                change.transparent = (free != held.transparent).then_some(free);
+            }
             if change.reminders.is_some() || reminders != held.reminders {
                 change.reminders = Some(reminders);
             }
@@ -350,6 +355,13 @@ impl Engine {
         {
             crate::ops::ensure_durable(&*storage, &[message])?;
         }
+        let schedule = existing
+            .as_ref()
+            .filter(|event| event.calendar == draft.calendar)
+            .and_then(|event| event.schedule.clone());
+        let transparent = draft
+            .transparent
+            .unwrap_or_else(|| existing.as_ref().is_some_and(|saved| saved.transparent));
         let (id, uid, created, status, organizer) = match existing {
             Some(existing) => (
                 Some(existing.id),
@@ -367,6 +379,8 @@ impl Engine {
             ),
         };
         let event = CalendarEvent {
+            transparent,
+            schedule,
             id: id.unwrap_or(CalendarEventId::new(0)),
             calendar: draft.calendar,
             uid,
@@ -573,6 +587,7 @@ fn implied_end(start: &EventTime) -> EventTime {
 /// The override of one instance that changes nothing yet.
 fn unchanged(recurrence_id: EventTime) -> EventOverride {
     EventOverride {
+        transparent: None,
         recurrence_id,
         start: None,
         end: None,
@@ -759,6 +774,8 @@ pub(in crate::engine) fn mirror_invitation(
             None => {
                 let start = invitation.start.clone().unwrap_or_else(|| instance.clone());
                 let event = CalendarEvent {
+                    schedule: None,
+                    transparent: false,
                     id: CalendarEventId::new(0),
                     calendar: calendar.id,
                     uid: invitation.uid.clone(),
@@ -839,6 +856,8 @@ pub(in crate::engine) fn mirror_invitation(
         .or_else(|| held.as_ref().map(|event| event.summary.clone()))
         .unwrap_or_else(|| "(no title)".to_owned());
     let mut event = held.unwrap_or_else(|| CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,
         uid: invitation.uid.clone(),
@@ -859,6 +878,7 @@ pub(in crate::engine) fn mirror_invitation(
         updated: now,
     });
     event.summary = summary;
+    event.transparent = invitation.transparent.unwrap_or_default();
     event.description = invitation.description.clone();
     event.location = invitation.location.clone();
     event.start = start;
@@ -957,6 +977,7 @@ fn put_override(
         }
     }
     let change = EventOverride {
+        transparent: invitation.transparent,
         recurrence_id: instance,
         start: invitation.start.clone(),
         end: invitation.end.clone(),
@@ -1306,6 +1327,7 @@ mod tests {
     mod deferred;
     mod deletion;
     mod files;
+    mod holds;
     use crate::Clock;
     use crate::testing::{Fixture, manual_sync};
     use fluxmail_proto::{
@@ -1360,6 +1382,7 @@ mod tests {
         engine
             .execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: None,
                     recurrence_id: None,
                     calendar,
@@ -1418,6 +1441,7 @@ mod tests {
         let calendar = local_calendar(&engine);
         let draft =
             |summary: &str, start: i64, end: Option<i64>, rule: Option<&str>| CalendarEventDraft {
+                transparent: None,
                 id: None,
                 recurrence_id: None,
                 calendar,
@@ -1472,6 +1496,7 @@ mod tests {
         engine
             .execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: None,
                     recurrence_id: None,
                     calendar,
@@ -1546,6 +1571,7 @@ mod tests {
         engine
             .execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: None,
                     recurrence_id: None,
                     calendar: local_calendar(&engine),
@@ -1593,6 +1619,7 @@ mod tests {
                 ("one-day", date.clone(), Some(date)),
             ] {
                 let invitation = Invitation {
+                    transparent: None,
                     method: InvitationMethod::Request,
                     uid: uid.to_owned(),
                     sent_by: None,
@@ -1665,6 +1692,7 @@ mod tests {
             let mut storage = engine.shared.lock().unwrap();
             let calendar = ensure_invitation_calendar(&mut storage, AccountId::new(1)).unwrap();
             let invitation = Invitation {
+                transparent: None,
                 method: InvitationMethod::Request,
                 uid: "invite-1@example.org".to_owned(),
                 sent_by: None,
@@ -1741,6 +1769,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let cancelled = Invitation {
+            transparent: None,
             method: InvitationMethod::Cancel,
             uid: "invite-1@example.org".to_owned(),
             sent_by: None,
@@ -1798,6 +1827,7 @@ mod tests {
         engine
             .execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: None,
                     recurrence_id: None,
                     calendar,
@@ -1845,6 +1875,7 @@ mod tests {
         let (fx, engine) = engine();
         let invitation =
             |method: InvitationMethod, start: Option<EventTime>, attendees| Invitation {
+                transparent: None,
                 method,
                 uid: "reply-1@example.org".to_owned(),
                 sent_by: None,
@@ -2004,6 +2035,7 @@ mod tests {
         engine
             .execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: None,
                     recurrence_id: None,
                     calendar,
@@ -2036,6 +2068,7 @@ mod tests {
         engine
             .execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: Some(id),
                     recurrence_id: Some(instance),
                     calendar,
@@ -2079,6 +2112,7 @@ mod tests {
     fn an_instance_before_its_master_is_kept_and_folded_in() {
         let (fx, engine) = engine();
         let instance = Invitation {
+            transparent: None,
             method: InvitationMethod::Request,
             uid: "order@example.org".to_owned(),
             sent_by: None,
@@ -2180,6 +2214,7 @@ mod tests {
             let mut storage = engine.shared.lock().unwrap();
             let calendar = ensure_invitation_calendar(&mut storage, AccountId::new(1)).unwrap();
             let invitation = Invitation {
+                transparent: None,
                 method: InvitationMethod::Request,
                 uid: "exdate@example.org".to_owned(),
                 sent_by: None,
@@ -2240,6 +2275,7 @@ mod tests {
         engine
             .execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: None,
                     recurrence_id: None,
                     calendar,

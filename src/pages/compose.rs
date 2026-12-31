@@ -1552,11 +1552,11 @@ fn compose_surface(
                                                 && draft.forward_of.is_none()
                                                 && (draft.text.is_some() || draft.html.is_some()),
                                         );
-                                        if let crate::nav::ReviewSource::Meeting(id, instance) =
+                                        if let crate::nav::ReviewSource::Meeting(source) =
                                             &edited.source
                                             && edited.draft.invitation.is_some()
                                         {
-                                            fields.meeting_source.set(Some((*id, *instance)));
+                                            fields.meeting_source.set(Some(*source));
                                         }
                                     }
                                     files::receive_handoff(&s, &fields);

@@ -2193,6 +2193,16 @@ impl Storage for SqliteStorage {
             .run(move |db| invitations::proof(db, account, &uid, &instance))
     }
 
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError> {
+        let uid = uid.to_owned();
+        self.worker
+            .run(move |db| invitations::forget_proof(db, account, &uid))
+    }
+
     fn confirm_invitation(
         &mut self,
         record: &InvitationRecord,
@@ -2201,6 +2211,23 @@ impl Storage for SqliteStorage {
         let record = record.clone();
         self.worker
             .run(move |db| invitations::confirm(db, &record, proof))
+    }
+
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError> {
+        self.worker.run(move |db| calendar::calendar_holds(db, now))
+    }
+
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError> {
+        let expected = expected.cloned();
+        let next = next.cloned();
+        self.worker.run(move |db| {
+            calendar::change_calendar_hold(db, now, expected.as_ref(), next.as_ref())
+        })
     }
 
     fn calendars(&self) -> Result<Vec<Calendar>, StorageError> {
@@ -2247,6 +2274,15 @@ impl Storage for SqliteStorage {
     fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>, StorageError> {
         self.worker
             .run(move |db| calendar::calendar_events(db, from, to))
+    }
+
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError> {
+        let changes = changes.to_vec();
+        self.worker
+            .run(move |db| calendar::apply_schedule(db, &changes))
     }
 
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {

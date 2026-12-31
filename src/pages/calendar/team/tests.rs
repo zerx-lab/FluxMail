@@ -17,6 +17,7 @@ fn person(address: &str) -> Participant {
 
 fn meeting() -> CalendarOccurrence {
     CalendarOccurrence {
+        transparent: false,
         event: CalendarEventId::new(1),
         calendar: CalendarId::new(1),
         uid: "series".into(),

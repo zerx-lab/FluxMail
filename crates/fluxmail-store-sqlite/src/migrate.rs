@@ -740,6 +740,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX merge_delivery_report ON merge_deliveries (account_id, mailbox, message_id);",
     "ALTER TABLE reply_reminders ADD COLUMN required_replies TEXT;
      ALTER TABLE parked_messages ADD COLUMN required_replies TEXT;",
+    "ALTER TABLE calendar_events ADD COLUMN transparent INTEGER NOT NULL DEFAULT 0;",
+    "CREATE TABLE calendar_holds (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        identity_id INTEGER NOT NULL REFERENCES identities (id) ON DELETE CASCADE,
+        expires INTEGER NOT NULL,
+        data TEXT NOT NULL
+    ) STRICT;",
+    "ALTER TABLE calendar_events ADD COLUMN schedule TEXT;",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

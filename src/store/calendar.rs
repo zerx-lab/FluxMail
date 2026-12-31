@@ -351,6 +351,65 @@ impl Store {
         }
     }
 
+    pub(crate) async fn calendar_repeat_preview(
+        self,
+        pattern: fluxmail_proto::CalendarPattern,
+        from: i64,
+        zone: String,
+    ) -> Result<Vec<fluxmail_proto::CalendarPreviewTime>, Message> {
+        match self
+            .request(Query::CalendarRepeatPreview {
+                pattern: Box::new(pattern),
+                from,
+                zone,
+            })
+            .await?
+        {
+            Response::CalendarRepeatPreview(times) => Ok(times),
+            _ => Err(Message::Internal(
+                "expected calendar repeat preview".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn calendar_holds(self) -> Result<Vec<fluxmail_proto::CalendarHold>, Message> {
+        match self.request(Query::CalendarHolds).await? {
+            Response::CalendarHolds(holds) => Ok(holds),
+            _ => Err(Message::Internal(
+                "expected calendar reservations".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn hold_calendar_times(
+        self,
+        hold: fluxmail_proto::CalendarHold,
+        zone: String,
+    ) -> Result<(), Message> {
+        self.send(Command::HoldCalendarTimes {
+            hold: Box::new(hold),
+            zone,
+        })
+        .await
+    }
+
+    pub(crate) async fn decide_calendar_hold(
+        self,
+        expected: fluxmail_proto::CalendarHold,
+        choice: Option<(i64, String)>,
+    ) -> Result<(), Message> {
+        let expected = Box::new(expected);
+        let command = match choice {
+            Some((start, zone)) => Command::ChooseCalendarTime {
+                expected,
+                start,
+                zone,
+            },
+            None => Command::ReleaseCalendarTimes { expected },
+        };
+        self.send(command).await
+    }
+
     pub(crate) async fn calendar_events(
         self,
         from: i64,
@@ -440,6 +499,56 @@ impl Store {
 
     pub(crate) async fn delete_calendar(self, id: CalendarId) -> Result<(), Message> {
         self.send(Command::DeleteCalendar { id }).await
+    }
+
+    pub(crate) async fn calendar_schedule_names(
+        self,
+        calendar: CalendarId,
+    ) -> Result<Vec<String>, Message> {
+        match self
+            .request(Query::CalendarScheduleNames { calendar })
+            .await?
+        {
+            Response::CalendarScheduleNames(names) => Ok(names),
+            _ => Err(Message::Internal("expected schedule names".to_owned())),
+        }
+    }
+
+    pub(crate) async fn calendar_schedule(
+        self,
+        calendar: CalendarId,
+        source: fluxmail_proto::ScheduleSource,
+        data: Bytes,
+    ) -> Result<fluxmail_proto::CalendarSchedule, Message> {
+        match self
+            .request(Query::CalendarSchedule {
+                calendar,
+                source,
+                data,
+            })
+            .await?
+        {
+            Response::CalendarSchedule(plan) => Ok(plan),
+            _ => Err(Message::Internal("expected schedule preview".to_owned())),
+        }
+    }
+
+    pub(crate) async fn apply_calendar_schedule(
+        self,
+        calendar: CalendarId,
+        source: fluxmail_proto::ScheduleSource,
+        data: Bytes,
+        revision: String,
+        selected: Vec<String>,
+    ) -> Result<(), Message> {
+        self.send(Command::ApplyCalendarSchedule {
+            calendar,
+            source,
+            data,
+            revision,
+            selected,
+        })
+        .await
     }
 
     pub(crate) async fn calendar_import_preview(

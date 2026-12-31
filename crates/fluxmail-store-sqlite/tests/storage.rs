@@ -8163,6 +8163,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
         identity: identity.id,
         attendee: record.attendees.first().unwrap().participant.clone(),
         request: Box::new(fluxmail_proto::Invitation {
+            transparent: None,
             method: fluxmail_proto::InvitationMethod::Request,
             uid: record.uid.clone(),
             sequence: record.sequence,
@@ -8265,6 +8266,25 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
     let proof = engine::InvitationProof {
         identity: identity.id,
         digest: [7; 32],
+        origin: None,
+        revision: None,
+    };
+    let legacy = serde_json::to_string(&proof).unwrap();
+    assert!(!legacy.contains("origin") && !legacy.contains("revision"));
+    assert_eq!(
+        serde_json::from_str::<engine::InvitationProof>(&legacy).unwrap(),
+        proof
+    );
+    let proof = engine::InvitationProof {
+        origin: Some([3; 32]),
+        revision: Some(engine::InvitationRevision {
+            event: fluxmail_proto::CalendarEventId::new(4),
+            instance: 90,
+            version: [2; 32],
+            start: 100,
+            cancel: true,
+        }),
+        ..proof
     };
     let event = invitation_record(ada.id, "");
     let theirs = invitation_record(bob.id, "");
@@ -8293,6 +8313,7 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
         None
     );
     let confirmed = engine::InvitationProof {
+        revision: None,
         digest: [8; 32],
         ..proof
     };
@@ -8314,6 +8335,18 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
         storage.invitation_proof(bob.id, &theirs.uid, "").unwrap(),
         None
     );
+
+    storage.forget_invitation_proof(bob.id, &event.uid).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        Some(confirmed)
+    );
+    storage.forget_invitation_proof(ada.id, &event.uid).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        None
+    );
+    assert!(storage.confirm_invitation(&event, confirmed).unwrap());
 
     let mut updated = event.clone();
     updated.attendees.first_mut().unwrap().participant.status = ParticipationStatus::Accepted;
@@ -12910,6 +12943,58 @@ fn a_domain_is_what_follows_the_last_at_sign() {
 }
 
 #[test]
+fn calendar_holds_persist_compare_and_release_without_calendar_rows() {
+    use fluxmail_proto::{CalendarHold, CalendarSlot};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("holds.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let (account, identity) = db
+        .insert_account_with_identity(&new_account("Ada", "ada@example.org"))
+        .unwrap();
+    let hold = CalendarHold {
+        id: 0,
+        account: account.id,
+        identity: identity.id,
+        sender: identity.address,
+        mailbox: account.mailbox_fingerprint(),
+        label: "On-site review".into(),
+        expires: 1500,
+        slots: vec![
+            CalendarSlot {
+                start: 1300,
+                end: 1700,
+                before: 300,
+                after: 0,
+            },
+            CalendarSlot {
+                start: 1800,
+                end: 2000,
+                before: 0,
+                after: 0,
+            },
+        ],
+    };
+    assert!(db.change_calendar_hold(300, None, Some(&hold)).unwrap());
+    drop(db);
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let old = db.calendar_holds(1000).unwrap().into_iter().next().unwrap();
+    assert_eq!(old.slots, hold.slots);
+    assert!(old.id > 0);
+    let mut kept = old.clone();
+    kept.slots.truncate(1);
+    assert!(
+        db.change_calendar_hold(1000, Some(&old), Some(&kept))
+            .unwrap()
+    );
+    assert!(!db.change_calendar_hold(1000, Some(&old), None).unwrap());
+    assert_eq!(db.calendar_holds(1499).unwrap(), vec![kept]);
+    assert!(db.calendar_holds(1500).unwrap().is_empty());
+    assert!(db.calendar_events(0, 3000).unwrap().is_empty());
+    db.delete_account(account.id).unwrap();
+    assert!(db.calendar_holds(500).unwrap().is_empty());
+}
+
+#[test]
 fn calendars_and_events_persist_range_filtered_events_and_overrides() {
     use fluxmail_proto::{
         CalendarEvent, CalendarEventId, CalendarKind, EventOverride, EventReminder, EventStatus,
@@ -12946,6 +13031,8 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         all_day: false,
     };
     let event = CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,
         uid: "uid-1@example.org".to_owned(),
@@ -12957,6 +13044,7 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         recurrence: Some("FREQ=DAILY;COUNT=3".to_owned()),
         exdates: vec![at(1_000)],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(86_400 + 1_000),
             start: Some(at(86_400 + 2_000)),
             end: None,
@@ -13018,6 +13106,40 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         ..event.clone()
     };
     let far = storage.insert_calendar_event(&far).unwrap();
+    // Comparing a whole schedule precedes either an insert or update. The
+    // last row has changed since review and none of the three may be applied.
+    let mut changed = inserted.clone();
+    changed.summary = "Reissued".to_owned();
+    let mut stale = far.clone();
+    stale.updated += 1;
+    let changes = [
+        fluxmail_proto::ScheduleChange {
+            previous: None,
+            incoming: Box::new(CalendarEvent {
+                uid: "extra".into(),
+                ..event.clone()
+            }),
+        },
+        fluxmail_proto::ScheduleChange {
+            previous: Some(Box::new(inserted.clone())),
+            incoming: Box::new(changed),
+        },
+        fluxmail_proto::ScheduleChange {
+            previous: Some(Box::new(stale)),
+            incoming: Box::new(far.clone()),
+        },
+    ];
+    assert!(!storage.apply_calendar_schedule(&changes).unwrap());
+    assert!(
+        storage
+            .calendar_event_by_uid(calendar.id, "extra")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage.calendar_event(inserted.id).unwrap().as_ref(),
+        Some(&inserted)
+    );
     let near: Vec<CalendarEventId> = storage
         .calendar_events(0, 10_000)
         .unwrap()
@@ -13331,6 +13453,8 @@ fn an_account_deletion_takes_its_calendars_along_or_not_at_all() {
             .unwrap();
         storage
             .insert_calendar_event(&CalendarEvent {
+                schedule: None,
+                transparent: false,
                 id: CalendarEventId::new(0),
                 calendar: calendar.id,
                 uid: "meet@example.org".to_owned(),

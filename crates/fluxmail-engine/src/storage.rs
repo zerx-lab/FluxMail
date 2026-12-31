@@ -1977,7 +1977,28 @@ pub trait Storage: Send {
         proof: InvitationProof,
     ) -> Result<bool, StorageError>;
 
+    /// Retire organizer actions if a change may have reached some guests
+    /// but an abandoned submission can no longer be reconciled.
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError>;
+
     // Calendars
+
+    /// Unexpired local holds, oldest first. The engine additionally scopes
+    /// these to the active mailbox and identity under its storage lock.
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError>;
+
+    /// Insert a new hold (id zero), or compare and shrink/release an
+    /// existing one. A stale or expired reservation must never be replaced.
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError>;
 
     /// Every calendar, oldest first.
     fn calendars(&self) -> Result<Vec<Calendar>, StorageError>;
@@ -2018,6 +2039,13 @@ pub trait Storage: Send {
     /// Adds the entire batch atomically. Every event must have a new UID
     /// within its calendar. No invitations are sent.
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError>;
+
+    /// Compare all reviewed originals and insert or update every selected
+    /// schedule item atomically, retaining existing event ids and alarm history.
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError>;
 
     /// Adds an event and returns it with its new id.
     fn insert_calendar_event(
@@ -2356,6 +2384,22 @@ pub struct CalendarReminderFire {
 pub struct InvitationProof {
     pub identity: IdentityId,
     pub digest: [u8; 32],
+    /// Only a known original mailbox can submit formal revisions. Neither
+    /// legacy metadata nor a protected message to be sent in clear qualifies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[u8; 32]>,
+    /// Only present in the outgoing queue, never on a confirmed version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<InvitationRevision>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationRevision {
+    pub event: fluxmail_proto::CalendarEventId,
+    pub instance: i64,
+    pub version: [u8; 32],
+    pub start: i64,
+    pub cancel: bool,
 }
 
 /// What an account remembers of one calendar event, or one instance of a

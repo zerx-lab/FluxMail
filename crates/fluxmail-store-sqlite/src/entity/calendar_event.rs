@@ -42,6 +42,10 @@ pub struct Model {
     pub message_id: Option<i64>,
     pub created: i64,
     pub updated: i64,
+    #[sea_orm(column_type = "Integer", default_value = 0)]
+    pub transparent: bool,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub schedule: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

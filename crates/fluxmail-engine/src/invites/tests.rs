@@ -237,6 +237,7 @@ fn a_cancellation_names_the_event_and_says_so_in_words() {
 
 fn request(sequence: u32, stamp: i64, attendees: &[Participant]) -> Invitation {
     Invitation {
+        transparent: None,
         method: InvitationMethod::Request,
         uid: "e1@example.org".to_owned(),
         sequence,

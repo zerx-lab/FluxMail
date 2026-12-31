@@ -11,6 +11,85 @@ use sea_orm::{ConnectionTrait, DatabaseConnection};
 use crate::convert::{decode, encode, tag_color_from_text, tag_color_text};
 use crate::db::{column, exec, query, write};
 
+use fluxmail_proto::CalendarHold;
+
+fn hold_row(row: &sea_orm::QueryResult) -> Result<CalendarHold, StorageError> {
+    let mut held: CalendarHold = decode(&column::<String>(row, "data")?)?;
+    held.id = column(row, "id")?;
+    Ok(held)
+}
+
+pub(crate) fn calendar_holds(
+    db: &impl ConnectionTrait,
+    now: i64,
+) -> Result<Vec<CalendarHold>, StorageError> {
+    query(
+        db,
+        "SELECT id, data FROM calendar_holds WHERE expires > ? ORDER BY id",
+        vec![now.into()],
+    )?
+    .iter()
+    .map(hold_row)
+    .collect()
+}
+
+pub(crate) fn change_calendar_hold(
+    db: &DatabaseConnection,
+    now: i64,
+    expected: Option<&CalendarHold>,
+    next: Option<&CalendarHold>,
+) -> Result<bool, StorageError> {
+    if let Some(next) = next
+        && (next.expires <= now || next.id != expected.map_or(0, |hold| hold.id))
+    {
+        return Ok(false);
+    }
+    write(db, |tx| {
+        match (expected, next) {
+            (None, Some(next)) => {
+                exec(
+                    tx,
+                    "INSERT INTO calendar_holds (account_id, identity_id, expires, data)
+                    VALUES (?, ?, ?, ?)",
+                    vec![
+                        next.account.get().into(),
+                        next.identity.get().into(),
+                        next.expires.into(),
+                        encode(next)?.into(),
+                    ],
+                )?;
+            }
+            (Some(expected), replacement) => {
+                let found = query(
+                    tx,
+                    "SELECT id, data FROM calendar_holds WHERE id = ? AND expires > ?",
+                    vec![expected.id.into(), now.into()],
+                )?;
+                if found.first().map(hold_row).transpose()?.as_ref() != Some(expected) {
+                    return Ok(false);
+                }
+                if let Some(next) = replacement {
+                    exec(tx, "UPDATE calendar_holds SET account_id = ?, identity_id = ?, expires = ?, data = ?
+                        WHERE id = ?", vec![next.account.get().into(), next.identity.get().into(), next.expires.into(), encode(next)?.into(), next.id.into()])?;
+                } else {
+                    exec(
+                        tx,
+                        "DELETE FROM calendar_holds WHERE id = ?",
+                        vec![expected.id.into()],
+                    )?;
+                }
+            }
+            _ => return Ok(false),
+        }
+        exec(
+            tx,
+            "DELETE FROM calendar_holds WHERE expires <= ?",
+            vec![now.into()],
+        )?;
+        Ok(true)
+    })
+}
+
 fn kind_text(kind: CalendarKind) -> &'static str {
     match kind {
         CalendarKind::Local => "local",
@@ -75,6 +154,11 @@ fn event_row(row: &sea_orm::QueryResult) -> Result<CalendarEvent, StorageError> 
     let reminders: String = column(row, "reminders")?;
     let message: Option<i64> = column(row, "message_id")?;
     Ok(CalendarEvent {
+        schedule: column::<Option<String>>(row, "schedule")?
+            .as_deref()
+            .map(decode)
+            .transpose()?,
+        transparent: column::<i64>(row, "transparent")? != 0,
         id: CalendarEventId::new(column(row, "id")?),
         calendar: CalendarId::new(column(row, "calendar_id")?),
         uid: column(row, "uid")?,
@@ -98,7 +182,7 @@ fn event_row(row: &sea_orm::QueryResult) -> Result<CalendarEvent, StorageError> 
 
 const EVENT_COLUMNS: &str = "id, calendar_id, uid, summary, description, location, start_json, \
      end_json, recurrence, exdates, overrides, status, organizer, attendees, reminders, \
-     message_id, created, updated";
+     message_id, created, updated, transparent, schedule";
 
 pub(crate) fn calendars(db: &impl ConnectionTrait) -> Result<Vec<Calendar>, StorageError> {
     query(
@@ -276,13 +360,15 @@ fn event_values(event: &CalendarEvent) -> Result<Vec<Value>, StorageError> {
         Value::BigInt(event.message.map(MessageId::get)),
         event.created.into(),
         event.updated.into(),
+        i64::from(event.transparent).into(),
+        event.schedule.as_ref().map(encode).transpose()?.into(),
     ])
 }
 
 const INSERT_EVENT: &str = "INSERT INTO calendar_events (calendar_id, uid, summary, description, location, \
              start_json, end_json, start_seconds, end_seconds, recurrence, exdates, overrides, \
-             status, organizer, attendees, reminders, message_id, created, updated) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+             status, organizer, attendees, reminders, message_id, created, updated, transparent, schedule) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 fn active_calendar(db: &impl ConnectionTrait, id: CalendarId) -> Result<bool, StorageError> {
     Ok(!query(
@@ -346,23 +432,64 @@ pub(crate) fn update_calendar_event(
     db: &DatabaseConnection,
     event: &CalendarEvent,
 ) -> Result<bool, StorageError> {
+    write(db, |txn| update_event(txn, event))
+}
+
+fn update_event(txn: &impl ConnectionTrait, event: &CalendarEvent) -> Result<bool, StorageError> {
     let mut values = event_values(event)?;
     values.push(event.id.get().into());
-    write(db, |txn| {
-        if !active_calendar(txn, event.calendar)? {
-            return Ok(false);
-        }
-        let changed = exec(
-            txn,
-            &format!(
-                "UPDATE calendar_events SET calendar_id = ?, uid = ?, summary = ?, description = ?, \
+    if !active_calendar(txn, event.calendar)? {
+        return Ok(false);
+    }
+    let changed = exec(
+        txn,
+        &format!(
+            "UPDATE calendar_events SET calendar_id = ?, uid = ?, summary = ?, description = ?, \
              location = ?, start_json = ?, end_json = ?, start_seconds = ?, end_seconds = ?, \
              recurrence = ?, exdates = ?, overrides = ?, status = ?, organizer = ?, \
-             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ? WHERE id = ? AND {ACTIVE_EVENT}"
-            ),
-            values.clone(),
-        )?;
-        Ok(changed > 0)
+             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ?, transparent = ?, schedule = ? WHERE id = ? AND {ACTIVE_EVENT}"
+        ),
+        values,
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn apply_schedule(
+    db: &DatabaseConnection,
+    changes: &[fluxmail_proto::ScheduleChange],
+) -> Result<bool, StorageError> {
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    write(db, |tx| {
+        let mut seen = std::collections::HashSet::new();
+        for change in changes {
+            let next = &change.incoming;
+            require_calendar(tx, next.calendar)?;
+            if !seen.insert((next.calendar, next.uid.as_str()))
+                || calendar_event_by_uid(tx, next.calendar, &next.uid)?.as_ref()
+                    != change.previous.as_deref()
+                || change
+                    .previous
+                    .as_ref()
+                    .is_some_and(|old| old.id != next.id)
+            {
+                return Ok(false);
+            }
+        }
+        for change in changes {
+            let next = &change.incoming;
+            if change.previous.is_some() {
+                if !update_event(tx, next)? {
+                    return Err(StorageError::backend(std::io::Error::other(
+                        "calendar event disappeared",
+                    )));
+                }
+            } else {
+                exec(tx, INSERT_EVENT, event_values(next)?)?;
+            }
+        }
+        Ok(true)
     })
 }
 

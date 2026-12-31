@@ -101,7 +101,17 @@ pub(super) fn sidebar(planner: Planner) -> impl IntoElement {
                                 .child(ui::menu_item(
                                     Some(Icon::Plus),
                                     tr("calendar.file.import"),
-                                    move || super::files::import(store, calendar.get_untracked()),
+                                    move || super::files::import(planner, calendar.get_untracked()),
+                                ))
+                                .child(ui::menu_item(
+                                    None,
+                                    tr("calendar.schedule.open"),
+                                    move || {
+                                        super::files::schedule::named(
+                                            planner,
+                                            calendar.get_untracked(),
+                                        )
+                                    },
                                 ))
                                 .child(super::files::can_save().then(|| {
                                     ui::menu_item(

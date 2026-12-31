@@ -26,6 +26,7 @@ pub(in crate::pages::calendar) fn open(planner: Planner, event: &CalendarOccurre
         title: event.summary.clone(),
         location: event.location.clone().unwrap_or_default(),
         description: event.description.clone().unwrap_or_default(),
+        transparent: event.transparent,
         reminders: event.reminders.clone(),
     });
 }

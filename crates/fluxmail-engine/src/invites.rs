@@ -468,6 +468,7 @@ pub(crate) fn prepare(
         text.insert_str(0, "Cancelled: ");
     }
     let invitation = Invitation {
+        transparent: None,
         method: new.method,
         uid: uid.clone(),
         sequence: new.sequence,
