@@ -36,6 +36,8 @@ pub struct Model {
     #[sea_orm(column_type = "Integer")]
     pub reminder_fired: bool,
     #[sea_orm(column_type = "Text")]
+    pub required_replies: Option<String>,
+    #[sea_orm(column_type = "Text")]
     pub record: Option<String>,
     pub unsubscribe_requested_at: Option<i64>,
     #[sea_orm(column_type = "Integer", default_value = 0)]

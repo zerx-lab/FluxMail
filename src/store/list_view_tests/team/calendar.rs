@@ -59,6 +59,7 @@ fn calendars() -> Vec<Calendar> {
 
 fn meeting(id: i64, summary: &str, start: i64) -> CalendarOccurrence {
     let mut event = CalendarOccurrence {
+        transparent: false,
         event: CalendarEventId::new(id),
         calendar: CalendarId::new(id),
         uid: "weekly".into(),
@@ -106,6 +107,8 @@ fn series() -> fluxmail_proto::CalendarEvent {
     let first = if RESTORED.get() { REFRESHED } else { ALPHA };
     let row = meeting(1, first, START.get());
     CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: row.event,
         calendar: row.calendar,
         uid: row.uid,
@@ -164,6 +167,7 @@ pub(in crate::store::list_view_tests) fn response(
             }
             Response::Calendars(calendars())
         }
+        Query::CalendarHolds => Response::CalendarHolds(Vec::new()),
         Query::CalendarEvents { .. } if HELD_RANGE.get() => {
             return Some(Box::pin(std::future::pending()));
         }

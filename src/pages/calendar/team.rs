@@ -1,10 +1,11 @@
-//! Mail and new meeting drafts based on one occurrence. The composer owns
-//! the draft once open. Nothing here submits mail or changes an invitation.
+//! Mail and new meeting drafts based on one occurrence. Only the dedicated
+//! organizer review can submit a change to a verified invitation.
 
 mod checkin;
 mod options;
 mod people;
 mod proposal;
+pub(super) mod revision;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +40,10 @@ pub(super) enum Request {
     Meeting {
         event: Rc<CalendarOccurrence>,
         purpose: Purpose,
+    },
+    Revision {
+        event: Rc<CalendarOccurrence>,
+        review: fluxmail_proto::CalendarMeetingReview,
     },
     Options,
 }
@@ -159,6 +164,9 @@ pub(super) fn overlay(planner: Planner) -> impl IntoElement {
         let request = planner.meeting_mail.get()?;
         Some(untracked(|| match request {
             Request::Meeting { event, purpose } => dialog(planner, event, purpose).into_element(),
+            Request::Revision { event, review } => {
+                revision::dialog(planner, event, review).into_element()
+            }
             Request::Options => options::dialog(planner).into_element(),
         }))
     })
@@ -173,6 +181,27 @@ fn clean(raw: &str) -> String {
 }
 
 /// Use the displayed occurrence, never its series start or recurrence ID.
+fn option_time(slot: &super::editor::free::Slot) -> Option<String> {
+    let local = meeting_time(slot.when)?;
+    let Some(other) = slot.other_time() else {
+        return Some(local);
+    };
+    Some(nsh_core::t!(
+        "calendar.offices.both",
+        zone = model::zone_label(&ui::local_zone(), slot.when.start),
+        local = local,
+        other = other
+    ))
+}
+
+fn time_note(text: String, compared: bool) -> String {
+    if compared {
+        format!("{text}\n\n{}", nsh_core::t!("calendar.offices.disclosure"))
+    } else {
+        text
+    }
+}
+
 /// A whole day stays on its civil date. A clock change names both offsets.
 fn meeting_time(when: When) -> Option<String> {
     if when.all_day {
@@ -297,7 +326,7 @@ async fn review(store: Store, event: &CalendarOccurrence, invite: bool) -> Resul
         None => people::suggested_sender(&senders, calendar.account, &roster.people),
     };
     let labels = sender_labels(&senders, &accounts);
-    let zone = ui::local_zone().iana_name().map(str::to_owned);
+    let zone = ui::calendar_zone(&ui::local_zone());
     let current = store
         .calendar_events(event.start, event.start.saturating_add(1), zone)
         .await?;
@@ -733,7 +762,7 @@ fn form(
                 }
                 let mut files = Vec::new();
                 if share {
-                    let zone = ui::local_zone().iana_name().map(str::to_owned);
+                    let zone = ui::calendar_zone(&ui::local_zone());
                     let bytes = store
                         .calendar_share((*event).clone(), zone, include_location)
                         .await?;
@@ -765,7 +794,7 @@ fn form(
                             from,
                             subject,
                             invitation,
-                            (event.event, event.instance),
+                            crate::nav::MeetingSource::Event(event.event, event.instance),
                         );
                     } else {
                         let to = snapshot

@@ -1,7 +1,10 @@
 //! Look only at the writer's visible calendars. Do not disclose titles or
 //! notes of an overlapping event in the confirmation or the outgoing message.
 
-use fluxmail_proto::{CalendarEventId, CalendarOccurrence, EventTime, ParticipationStatus};
+use std::time::Duration;
+
+use crate::nav::MeetingSource;
+use fluxmail_proto::{CalendarOccurrence, EventTime};
 use jiff::tz::TimeZone;
 use nsh_core::prelude::*;
 
@@ -39,13 +42,13 @@ struct Window {
     interval: Interval,
     zone: TimeZone,
     revision: u64,
-    source: Option<(CalendarEventId, i64)>,
+    source: Option<MeetingSource>,
 }
 
 impl Window {
     fn new(
         store: Store,
-        source: Option<(CalendarEventId, i64)>,
+        source: Option<MeetingSource>,
         start: &EventTime,
         end: &EventTime,
     ) -> Option<Self> {
@@ -61,7 +64,7 @@ impl Window {
     fn overlaps(&self, event: &CalendarOccurrence) -> bool {
         // Only the actual occurrence that opened this composer is the
         // same appointment. Another instance of that series still matters.
-        self.source != Some((event.event, event.instance))
+        self.source != Some(MeetingSource::Event(event.event, event.instance))
             && Interval::new(event.start, event.end, event.all_day, &self.zone)
                 .is_some_and(|other| self.interval.touches(other))
     }
@@ -75,7 +78,7 @@ impl Window {
             .calendar_events(
                 self.interval.start.saturating_sub(DAY),
                 self.interval.end.saturating_add(DAY),
-                self.zone.iana_name().map(str::to_owned),
+                ui::calendar_zone(&self.zone),
             )
             .await?;
         let addresses = if rows
@@ -86,20 +89,34 @@ impl Window {
         } else {
             Vec::new()
         };
-        let count = rows
+        let mut count = rows
             .iter()
             .filter(|event| {
                 self.overlaps(event)
-                    && calendar_answer(event, &calendars, &addresses)
-                        != Some(ParticipationStatus::Declined)
+                    && event.blocks_time(calendar_answer(event, &calendars, &addresses))
             })
             .count();
+        let holds = store.calendar_holds().await?;
+        let now = ui::now_seconds().ok_or(Message::Label("office.meeting.unchecked"))?;
+        let mut next_expiry: Option<i64> = None;
+        for hold in holds {
+            if hold.expires > now
+                && self.source != Some(MeetingSource::Hold(hold.id))
+                && hold
+                    .slots
+                    .iter()
+                    .any(|slot| slot.overlaps(self.interval.start, self.interval.end))
+            {
+                count += 1;
+                next_expiry = Some(next_expiry.map_or(hold.expires, |at| at.min(hold.expires)));
+            }
+        }
         Ok(if self.revision != store.calendar_revision() {
             Check::Unknown
         } else if count == 0 {
             Check::Clear
         } else {
-            Check::Overlap(count)
+            Check::Overlap { count, next_expiry }
         })
     }
 }
@@ -109,7 +126,10 @@ enum Check {
     Hidden,
     Unknown,
     Clear,
-    Overlap(usize),
+    Overlap {
+        count: usize,
+        next_expiry: Option<i64>,
+    },
 }
 
 impl Check {
@@ -118,14 +138,14 @@ impl Check {
             Self::Hidden => nsh_core::t!("office.meeting.hidden"),
             Self::Unknown => nsh_core::t!("office.meeting.unchecked"),
             Self::Clear => nsh_core::t!("office.meeting.checked"),
-            Self::Overlap(count) => nsh_core::t!("office.meeting.busy", count = count),
+            Self::Overlap { count, .. } => nsh_core::t!("office.meeting.busy", count = count),
         }
     }
 }
 
 pub(super) fn notice(
     store: Store,
-    source: Option<(CalendarEventId, i64)>,
+    source: Option<MeetingSource>,
     start: Signal<Option<i64>>,
     end: Signal<Option<i64>>,
     all_day: Signal<bool>,
@@ -156,8 +176,23 @@ pub(super) fn notice(
             }
             answer
         };
+        // Expiry does not publish a calendar edit. Only arm a timer for
+        // holds that actually affect this window. Its owner goes away on
+        // a time change, a new result or dismissal of the meeting editor.
+        if let Check::Overlap {
+            next_expiry: Some(at),
+            ..
+        } = check
+            && let Some(now) = ui::now(TimeZone::UTC)
+        {
+            let millis = at
+                .saturating_mul(1000)
+                .saturating_sub(now.timestamp().as_millisecond());
+            let delay = Duration::from_millis(u64::try_from(millis).unwrap_or_default());
+            set_timeout(delay, move || found.refetch());
+        }
         Some(match check {
-            Check::Overlap(_) => ui::caution(move || check.text()).into_element(),
+            Check::Overlap { .. } => ui::caution(move || check.text()).into_element(),
             _ => ui::note(move || check.text()).into_element(),
         })
     })
@@ -167,12 +202,12 @@ pub(super) fn notice(
 /// review, even if the details panel has never been opened on this device.
 pub(super) async fn warning(
     store: Store,
-    source: Option<(CalendarEventId, i64)>,
+    source: Option<MeetingSource>,
     invitation: &fluxmail_proto::NewInvitation,
 ) -> Option<String> {
     let window = Window::new(store, source, &invitation.start, invitation.end.as_ref()?)?;
     match window.lookup(store).await.unwrap_or(Check::Unknown) {
-        check @ (Check::Overlap(_) | Check::Unknown) => Some(check.text()),
+        check @ (Check::Overlap { .. } | Check::Unknown) => Some(check.text()),
         Check::Clear | Check::Hidden => None,
     }
 }

@@ -6,6 +6,8 @@ use fluxmail_proto::{IdentityFields, MessageId, OutboxKind, SignaturePosition};
 
 #[path = "replies/checklist.rs"]
 mod checklist;
+#[path = "replies/register.rs"]
+mod register;
 
 const OPEN: &str = "role:menuitem[Review replies by person…]";
 const PANEL: &str = "id:recipient-replies";
@@ -147,6 +149,52 @@ fn open_review(app: &mut Headless, phone: bool) {
     app.wait_for(OPEN).unwrap();
     app.press(OPEN).unwrap();
     app.wait_for(PANEL).unwrap();
+}
+
+#[test]
+fn required_recipient_picker_excludes_cc_bcc_and_self_and_reopens_with_only_those_waiting() {
+    const REQUIRED: &str = "role:button[Wait for…]";
+    const KIM: &str = "id:reply-audience >> label:Wait for kim@example.org";
+    const LIN: &str = "id:reply-audience >> label:Wait for lin@example.org";
+    const SAVE: &str = "role:button[Save reminder]";
+    let dir = tempdir().unwrap();
+    let (_, id) = fixture_with(dir.path(), true, |_| {});
+    let mut app = desktop(dir.path());
+    review(&mut app, false);
+    app.press(REQUIRED).unwrap();
+    app.wait_for(KIM).unwrap();
+    app.wait_for(LIN).unwrap();
+    for omitted in [
+        "jules@example.org",
+        "blind@example.org",
+        "ada@example.org",
+        ALIAS,
+    ] {
+        assert!(
+            !app.screen()
+                .matches(&format!("id:reply-audience >> label:Wait for {omitted}"))
+                .unwrap()
+        );
+    }
+    assert!(!app.screen().enabled(SAVE).unwrap());
+    app.press(KIM).unwrap();
+    app.wait_for("Selected 1 of 100 · still needed 1").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for_gone("id:reply-audience", GONE).unwrap();
+    assert_eq!(
+        db(dir.path()).required_replies(id).unwrap(),
+        ["kim@example.org"]
+    );
+    app.press(REQUIRED).unwrap();
+    app.wait_for(KIM).unwrap();
+    assert!(!app.screen().matches(LIN).unwrap());
+    app.press("role:radio[Anyone]").unwrap();
+    app.press(SAVE).unwrap();
+    app.wait_for_gone("id:reply-audience", GONE).unwrap();
+    let store = db(dir.path());
+    assert!(store.required_replies(id).unwrap().is_empty());
+    assert_eq!(store.reply_reminders().unwrap().len(), 1);
+    assert!(store.outbox(None).unwrap().is_empty());
 }
 
 #[test]

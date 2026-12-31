@@ -29,6 +29,10 @@ const NAME_HEADERS: [&str; 5] = ["name", "full name", "姓名", "名字", "称�
 pub(super) struct Mapping {
     pub(super) address: Option<usize>,
     pub(super) name: Option<usize>,
+    pub(super) attachment: Option<usize>,
+    // Other explicitly designated attachment columns remain private if
+    // the writer switches columns or turns individual attachments off.
+    pub(super) personal_columns: BTreeSet<usize>,
     /// Every placeholder of the template, `None` until it has a column.
     pub(super) values: BTreeMap<String, Option<usize>>,
 }
@@ -52,6 +56,13 @@ impl Mapping {
                 .get(at)
                 .is_some_and(|cell| recipient_address(cell).is_some())
         };
+        let personal_columns: BTreeSet<_> = named(&[
+            "attachment filename",
+            "personal attachment",
+            "附件文件名",
+            "逐人附件",
+        ])
+        .collect();
         let mut mapping = Self {
             // "Address" may well be a street and "收件人" a name: of the
             // columns named like one, the one with addresses in it.
@@ -63,6 +74,8 @@ impl Mapping {
                     (0..headers.len()).find(|at| holds_address(row, *at))
                 }),
             name: named(&NAME_HEADERS).next(),
+            attachment: personal_columns.first().copied(),
+            personal_columns,
             values: BTreeMap::new(),
         };
         mapping.fit(table, placeholders);
@@ -90,12 +103,18 @@ impl Mapping {
     pub(super) fn complete(&self) -> bool {
         self.address.is_some() && self.values.values().all(Option::is_some)
     }
+
+    pub(super) fn choose_attachment(&mut self, column: Option<usize>) {
+        self.personal_columns.extend(column);
+        self.attachment = column;
+    }
 }
 
 /// The messages a table makes, and what is worth knowing before they go.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Plan {
     pub(super) rows: Vec<MergeRow>,
+    pub(super) files: super::individual::Review,
     /// The lines left out because their address is none.
     pub(super) unusable: Vec<usize>,
     /// The lines whose address an earlier line has already.
@@ -115,6 +134,11 @@ impl Plan {
                     .map(|cell| cell.trim())
                     .unwrap_or_default()
             };
+            // Hold an assignment even if its recipient is malformed. Dropping
+            // that row must not make its file uniquely belong to someone else.
+            for &column in &mapping.personal_columns {
+                plan.files.claim(record.line, cell(Some(column)));
+            }
             let Some(address) = recipient_address(cell(mapping.address)) else {
                 plan.unusable.push(record.line);
                 continue;
@@ -132,7 +156,13 @@ impl Plan {
                 plan.blank.push(record.line);
             }
             let name = cell(mapping.name);
+            if mapping.attachment.is_some() {
+                plan.files
+                    .targets
+                    .push((record.line, cell(mapping.attachment).to_owned()));
+            }
             plan.rows.push(MergeRow {
+                personal_file: None,
                 to: Correspondent {
                     name: (!name.is_empty()).then(|| name.to_owned()),
                     address,

@@ -24,6 +24,10 @@ pub enum Error {
         "Switching to or from the Gmail API requires a new account. Remove this account before adding it again with the same address."
     )]
     GmailProtocolChange,
+    #[error(
+        "this account still holds mail or changes for another mailbox, so its Microsoft delegate cannot be changed in place"
+    )]
+    GraphMailboxInUse,
     #[error("the JMAP account has a submission awaiting a server outcome")]
     PendingSubmission,
     #[error("{waiting} unsent messages or changes still wait for the mailbox the account opens")]
@@ -85,6 +89,8 @@ pub enum Error {
     NotEditable(&'static str),
     #[error("the outbox entry {0} is being sent, so it cannot be edited")]
     OutboxBusy(OutboxId),
+    #[error("another reply appeared or changed after review")]
+    ReplyActivityChanged,
     #[error("the outbox entry {0} may already have been sent, so it cannot be taken back")]
     OutboxUnconfirmed(OutboxId),
     #[error("{0}")]
@@ -259,6 +265,8 @@ pub enum Error {
     TemplateNotFound(TemplateId),
     #[error("a template named {0:?} exists already")]
     TemplateExists(String),
+    #[error("the reviewed mail merge template changed")]
+    MergeTemplateChanged,
     /// A template or a mail merge that cannot be kept or run as given.
     #[error("{0}")]
     InvalidTemplate(String),
@@ -320,6 +328,7 @@ impl From<Error> for Failure {
             | Error::AccountRemovalChanged
             | Error::OutgoingServerChanged
             | Error::GmailProtocolChange
+            | Error::GraphMailboxInUse
             | Error::PendingSubmission
             | Error::OperationNotFailed(_)
             | Error::SavedSearchExists(_)
@@ -328,6 +337,7 @@ impl From<Error> for Failure {
             | Error::TemplateExists(_)
             | Error::ContactChanged(_)
             | Error::ContactMergeChanged
+            | Error::MergeTemplateChanged
             | Error::ContactImportConflict
             | Error::RecordChanged
             | Error::RecordMailboxUnknown
@@ -366,6 +376,7 @@ impl From<Error> for Failure {
             Error::MessageBusy(_)
             | Error::MessageMoved(_)
             | Error::MailboxBusy(_)
+            | Error::ReplyActivityChanged
             | Error::OutboxBusy(_) => FailureKind::Conflict,
             Error::NotEditable(_) => FailureKind::InvalidInput,
             Error::OutboxUnconfirmed(_) => FailureKind::Unconfirmed,

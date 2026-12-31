@@ -2,7 +2,9 @@
 
 mod clipboard;
 
-use fluxmail_proto::{AccountId, Bytes, RecordArchive, RecordImport, RecordStateCounts};
+use fluxmail_proto::{
+    AccountId, Bytes, RecordArchive, RecordImport, RecordStateCounts, TransferDelegate,
+};
 use nsh_core::{file_dialog::FileFilter, prelude::*};
 
 use super::Picker;
@@ -140,8 +142,20 @@ pub(super) fn state_counts(counts: RecordStateCounts) -> String {
     )
 }
 
+fn destination(delegate: Option<&TransferDelegate>) -> Option<String> {
+    Some(match delegate? {
+        TransferDelegate::Graph(address) => {
+            nsh_core::t!("compose.mailbox.shared", address = address.as_str())
+        }
+        TransferDelegate::Jmap(raw) => {
+            let id = crate::mail_security::clean_invisible_text(raw).replace(char::is_control, " ");
+            nsh_core::t!("compose.mailbox.jmap", id = id)
+        }
+    })
+}
+
 fn export_text(archive: &RecordArchive) -> String {
-    let mut lines = Vec::new();
+    let mut lines = Vec::from_iter(destination(archive.delegate.as_ref()));
     if archive.states != RecordStateCounts::default() {
         lines.push(state_counts(archive.states));
     }
@@ -154,6 +168,15 @@ fn export_text(archive: &RecordArchive) -> String {
         skipped = archive.skipped
     ));
     lines.join("\n")
+}
+
+pub(super) fn unavailable_recipients(count: u32) -> String {
+    let key = if count == 1 {
+        "data.records.state.unverified_one"
+    } else {
+        "data.records.state.unverified"
+    };
+    nsh_core::t!(key, count = count)
 }
 
 fn preview_text(plan: &RecordImport) -> String {
@@ -169,8 +192,9 @@ fn preview_text(plan: &RecordImport) -> String {
         unmatched = plan.unmatched,
         expired = plan.expired_reminders
     );
-    let mut lines = vec![review];
-    let counts = RecordStateCounts::of(plan.additions.iter().map(|a| a.state));
+    let mut lines = Vec::from_iter(destination(plan.delegate.as_ref()));
+    lines.push(review);
+    let counts = RecordStateCounts::of(plan.additions.iter().map(|a| a.state.clone()));
     if counts != RecordStateCounts::default() {
         lines.push(state_counts(counts));
     }
@@ -190,6 +214,9 @@ fn preview_text(plan: &RecordImport) -> String {
             "data.records.state.outside_sent"
         };
         lines.push(nsh_core::t!(key, count = plan.outside_sent));
+    }
+    if plan.unverified_recipients > 0 {
+        lines.push(unavailable_recipients(plan.unverified_recipients));
     }
     lines.join("\n")
 }
@@ -220,10 +247,12 @@ async fn paste(store: Store) -> Result<(), Message> {
 
 async fn review(store: Store, data: Bytes, plan: RecordImport) -> Result<(), Message> {
     if plan.account.is_none() {
-        return Err(Message::Invalid(nsh_core::t!(
+        let mut lines = Vec::from_iter(destination(plan.delegate.as_ref()));
+        lines.push(nsh_core::t!(
             "data.records.no_account",
             address = plan.address.to_string()
-        )));
+        ));
+        return Err(Message::Invalid(lines.join("\n")));
     }
     if plan.additions.is_empty()
         || ui::confirm_text(

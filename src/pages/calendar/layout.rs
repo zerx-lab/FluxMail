@@ -250,6 +250,7 @@ mod tests {
     /// its first at an hour.
     fn entry(id: i64, first: i8, last: i8, hour: Option<i64>) -> Rc<Entry> {
         let event = CalendarOccurrence {
+            transparent: false,
             event: CalendarEventId::new(id),
             calendar: CalendarId::new(1),
             uid: id.to_string(),

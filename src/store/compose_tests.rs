@@ -3,6 +3,8 @@
 //! that each of them can take its time or fail; what it was told stands on the
 //! screen, in order.
 
+mod replies;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
@@ -33,6 +35,7 @@ use crate::{
 
 const ACCOUNT: AccountId = AccountId::new(1);
 const ORIGINAL: MessageId = MessageId::new(42);
+const OTHER_ORIGINAL: MessageId = MessageId::new(43);
 const ADA: &str = "ada@example.org";
 const GRACE: &str = "grace@example.org";
 const FINGERPRINT: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
@@ -129,6 +132,7 @@ const CASE: Case = Case {
 
 struct Scripted {
     case: Case,
+    replies: replies::History,
     told: Signal<Vec<String>>,
     outbox: RefCell<Vec<OutboxItem>>,
     /// The drafts in the mailbox.
@@ -150,6 +154,7 @@ impl Scripted {
         let (sender, events) = async_channel::unbounded();
         Rc::new(Self {
             case,
+            replies: replies::History::default(),
             told,
             outbox: RefCell::default(),
             drafts: RefCell::default(),
@@ -182,6 +187,8 @@ impl Scripted {
         let mut drafts = self.drafts.borrow_mut();
         if let Some(old) = self.replaces.take() {
             drafts.remove(&old.get());
+            // The worker publishes the removal before it names the replacement.
+            self.emit(Event::MessagesRemoved { ids: vec![old] });
         }
         drafts.insert(id);
         Event::DraftSaved {
@@ -210,6 +217,7 @@ impl Scripted {
             scheduled: None,
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         });
@@ -305,19 +313,21 @@ impl Backend for Scripted {
                 Response::MessageBody(body)
             }
             Query::MessageSummary { id }
-                if id != ORIGINAL && self.fail_next_draft_lookup.take() =>
+                if !matches!(id, ORIGINAL | OTHER_ORIGINAL)
+                    && self.fail_next_draft_lookup.take() =>
             {
                 return Box::pin(ready(unavailable()));
             }
             Query::MessageSummary { id }
-                if id == ORIGINAL || self.drafts.borrow().contains(&id.get()) =>
+                if matches!(id, ORIGINAL | OTHER_ORIGINAL)
+                    || self.drafts.borrow().contains(&id.get()) =>
             {
                 let mut summary = security_tests::setup_message();
                 summary.id = id;
-                summary.flags.draft = id != ORIGINAL;
+                summary.flags.draft = !matches!(id, ORIGINAL | OTHER_ORIGINAL);
                 Response::MessageSummary(summary)
             }
-            Query::EditableDraft { compose, .. } => {
+            Query::EditableDraft { compose, source } => {
                 let Some(waiting) = self.case.edits else {
                     return Box::pin(ready(unavailable()));
                 };
@@ -341,7 +351,10 @@ impl Backend for Scripted {
                     draft,
                     text: "Hello".to_owned(),
                     html: None,
-                    replaces: None,
+                    replaces: match source {
+                        fluxmail_proto::DraftSource::Message(id) => Some(id),
+                        fluxmail_proto::DraftSource::Outbox(_) => None,
+                    },
                     unsigned: None,
                     schedule: waiting.at.map(|at| ScheduledSend {
                         at,
@@ -407,6 +420,7 @@ impl Backend for Scripted {
                 }]))
                 .unwrap(),
             ),
+            Query::ReplyActivity { source } => return self.reply_history(source),
             Query::Outbox if self.returning.get() => return Box::pin(ready(unavailable())),
             Query::Outbox => Response::Outbox(self.outbox.borrow().clone()),
             Query::Mailboxes => Response::Mailboxes(Vec::new()),
@@ -425,6 +439,41 @@ impl Backend for Scripted {
     }
 
     fn send(&self, command: Command) -> BoxFuture<Result<(), Failure>> {
+        if let Command::SendReviewedReply {
+            draft,
+            replaces,
+            timing,
+            reviewed,
+        } = command
+        {
+            assert_eq!(
+                draft
+                    .reply_of
+                    .map(fluxmail_proto::ReplySource::Original)
+                    .or_else(|| replaces.map(fluxmail_proto::ReplySource::SavedDraft)),
+                Some(reviewed.source)
+            );
+            if let fluxmail_proto::ReplySource::SavedDraft(id) = reviewed.source {
+                assert!(self.drafts.borrow().contains(&id.get()));
+                self.tell(format!("reviewed {id}"));
+            }
+            assert_eq!(reviewed.account, ACCOUNT);
+            assert!(reviewed.queued.is_empty() && reviewed.sent.is_empty());
+            return self.send(match timing {
+                fluxmail_proto::ReplyTiming::Now => Command::SendMessage { draft, replaces },
+                fluxmail_proto::ReplyTiming::WithUndo { seconds } => Command::SendWithUndo {
+                    draft,
+                    replaces,
+                    seconds,
+                },
+                fluxmail_proto::ReplyTiming::Later { at, server_hold } => Command::SendLater {
+                    draft,
+                    replaces,
+                    at,
+                    server_hold,
+                },
+            });
+        }
         let result = match command {
             Command::SaveDraft { draft, .. }
                 if self.case.refuses_sealed
@@ -440,6 +489,12 @@ impl Backend for Scripted {
             Command::SendMessage { .. } if self.refuses.take() => unavailable(),
             Command::SendMessage { draft, replaces } => {
                 self.tell(draft_told("send", &draft, replaces));
+                Ok(())
+            }
+            Command::SendWithUndo {
+                draft, replaces, ..
+            } => {
+                self.tell(draft_told("hold", &draft, replaces));
                 Ok(())
             }
             Command::SendLater {
@@ -541,6 +596,10 @@ thread_local! {
 }
 
 fn composer(case: Case) -> impl IntoElement {
+    composer_in(case, false)
+}
+
+fn composer_in(case: Case, workbench: bool) -> impl IntoElement {
     let told = signal(Vec::new());
     let engine = Scripted::new(case, told);
     ENGINE.set(Some(Rc::clone(&engine)));
@@ -618,6 +677,19 @@ fn composer(case: Case) -> impl IntoElement {
     });
 
     let open = signal(true);
+    if workbench {
+        ui::provide_today();
+        pages::ensure_compose_cache(nav);
+        pages::provide_book();
+        pages::provide_label_dialogs();
+        pages::provide_export_dialog();
+        nav.open_compose(ComposeRequest::Reply(ORIGINAL, None));
+        on_host_event("another-draft", move |value| match value.as_str() {
+            Some("new") => nav.open_compose(ComposeRequest::New),
+            Some("reply") => nav.open_compose(ComposeRequest::Reply(OTHER_ORIGINAL, None)),
+            _ => panic!("unexpected draft"),
+        });
+    }
     if case.edits.is_some() {
         let asked = stored(false);
         effect(move || {
@@ -652,15 +724,25 @@ fn composer(case: Case) -> impl IntoElement {
                     told => format!("Told: {}", told.join(", ")),
                 })
             }))
-            .child(when(
-                move || open.get() && store.load() == Load::Ready && request().is_some(),
-                move || match untracked(request) {
-                    Some(request) => {
-                        pages::compose_standalone(request, move || open.set(false)).into_element()
-                    }
-                    None => view().into_element(),
-                },
-            ))
+            .child(if workbench {
+                when(
+                    move || store.load() == Load::Ready,
+                    pages::workbench_surface,
+                )
+                .into_element()
+            } else {
+                when(
+                    move || open.get() && store.load() == Load::Ready && request().is_some(),
+                    move || match untracked(request) {
+                        Some(request) => {
+                            pages::compose_standalone(request, move || open.set(false))
+                                .into_element()
+                        }
+                        None => view().into_element(),
+                    },
+                )
+                .into_element()
+            })
             .child(ui::notification_layer(store.notifications(), None))
     };
     if is_desktop() {
@@ -739,6 +821,7 @@ fn HeldReturn() -> impl IntoElement {
             scheduled: None,
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         });
@@ -917,6 +1000,7 @@ fn HeldSends() -> impl IntoElement {
             scheduled: None,
             accepted: false,
             partial: false,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: Vec::new(),
         });
@@ -1701,6 +1785,7 @@ fn compose_ids_keep_clear_of_those_the_outbox_holds() {
         scheduled: None,
         accepted: false,
         partial: false,
+        meeting_notice: None,
         invitation_reply: None,
         undelivered: Vec::new(),
     };

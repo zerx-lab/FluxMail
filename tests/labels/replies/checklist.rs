@@ -36,6 +36,7 @@ fn current() -> MessageRecord {
                 title: "Send minutes".into(),
                 person: "Office".into(),
                 done: true,
+                ..Default::default()
             }],
             ..Default::default()
         }),
@@ -45,6 +46,7 @@ fn current() -> MessageRecord {
             currency: "USD".into(),
             number: "Q4".into(),
             note: "Venue".into(),
+            ..Expense::default()
         }),
         ..Default::default()
     }
@@ -114,6 +116,7 @@ fn staging_reviewers_preserves_private_work_and_a_reply_never_completes_an_actio
                 title: "Review Q4".into(),
                 person: email.into(),
                 done: false,
+                ..Default::default()
             }),
         );
     let db = db(dir.path());
@@ -331,6 +334,7 @@ fn phone_reviewers_keep_their_addresses_across_scrolling_search_and_hiding_cc() 
             title: "Confirm the review".into(),
             person: "reviewer80@example.org".into(),
             done: false,
+            ..Default::default()
         }]
     );
 }

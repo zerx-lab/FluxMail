@@ -1,4 +1,4 @@
-//! A week reports a union of two dates, never an inferred completion date.
+//! A week includes mail, deadlines and explicitly recorded status changes.
 //! Only a complete, stable traversal may become an output snapshot.
 
 use std::collections::HashSet;
@@ -62,6 +62,52 @@ impl Week {
             range.contains(&row.message.date),
             model::task(row).1.is_some_and(|due| range.contains(&due)),
         )
+    }
+
+    fn activity(&self, row: &OrganizerItem) -> Activity {
+        let mut result = Activity::default();
+        let Some(task) = &row.record.task else {
+            return result;
+        };
+        result.unknown = task.status == fluxmail_proto::TaskStatus::Done
+            && !task.activity.iter().any(|event| event.done);
+        for event in &task.activity {
+            if !(self.start..self.end).contains(&event.at) {
+                continue;
+            }
+            if let Ok(at) = jiff::Timestamp::from_second(event.at) {
+                let text = at
+                    .to_zoned_datetime(self.zone.clone())
+                    .strftime("%Y-%m-%d %H:%M %:z")
+                    .to_string();
+                if event.done {
+                    result.completed.push(text);
+                } else {
+                    result.reopened.push(text);
+                }
+            }
+        }
+        result
+    }
+}
+
+#[derive(Default, PartialEq, Debug)]
+struct Activity {
+    completed: Vec<String>,
+    reopened: Vec<String>,
+    unknown: bool,
+}
+
+impl Activity {
+    fn columns(&self) -> [String; 2] {
+        [
+            if self.unknown {
+                nsh_core::t!("office.week.unknown")
+            } else {
+                self.completed.join(" · ")
+            },
+            self.reopened.join(" · "),
+        ]
     }
 }
 
@@ -147,12 +193,27 @@ impl Report {
     pub(super) fn preview(&self, rows: &[OrganizerItem], include: handoff::Include) -> Preview {
         let mut mail = 0;
         let mut due = 0;
-        for row in rows {
+        let mut completed = 0;
+        let mut reopened = 0;
+        let (status, mut items) = handoff::checklist(rows, include);
+        for (row, item) in rows.iter().zip(&mut items) {
             let (dated, deadline) = self.week.dates(row);
             mail += usize::from(dated);
             due += usize::from(deadline);
+            let activity = self.week.activity(row);
+            completed += usize::from(!activity.completed.is_empty());
+            reopened += usize::from(!activity.reopened.is_empty());
+            let [done, reopened_at] = activity.columns();
+            for (key, times) in [
+                ("office.week.completed", done),
+                ("office.week.reopened", reopened_at),
+            ] {
+                if !times.is_empty() {
+                    item.push_str("\n    ");
+                    item.push_str(&nsh_core::t!(key, times = times));
+                }
+            }
         }
-        let (status, items) = handoff::checklist(rows, include);
         let mut header = vec![self.subject()];
         if let Some(name) = &self.person {
             header.push(nsh_core::t!(
@@ -167,6 +228,11 @@ impl Report {
             due = due
         ));
         header.push(status);
+        header.push(nsh_core::t!(
+            "office.week.count",
+            completed = completed,
+            reopened = reopened
+        ));
         header.push(nsh_core::t!("organizer.team.progress_status"));
         Preview {
             header: header.join("\n"),
@@ -199,6 +265,7 @@ impl Report {
         if include.actions {
             columns.extend(steps::COLUMNS);
         }
+        columns.extend(["office.week.done_column", "office.week.reopen_column"]);
         writer
             .write_record(columns.into_iter().map(|key| nsh_core::t!(key)))
             .map_err(failed)?;
@@ -209,6 +276,9 @@ impl Report {
                 (true, true) => "organizer.team.progress_both",
                 (true, false) => "organizer.csv.date",
                 (false, true) => "organizer.team.progress_csv_due",
+                (false, false) if task.active_during(self.week.start, self.week.end) => {
+                    "office.week.change"
+                }
                 (false, false) => return Err(CHANGED),
             };
             let mut fields = vec![
@@ -227,6 +297,7 @@ impl Report {
             if include.actions {
                 fields.extend(steps::fields(Some(task)));
             }
+            fields.extend(self.week.activity(row).columns());
             writer
                 .write_record(fields.into_iter().map(export::cell))
                 .map_err(failed)?;
@@ -342,7 +413,8 @@ impl Pages {
                     .person
                     .as_ref()
                     .is_some_and(|name| !task.person.eq_ignore_ascii_case(name))
-                || report.week.dates(&row) == (false, false)
+                || (report.week.dates(&row) == (false, false)
+                    && !task.active_during(report.week.start, report.week.end))
                 || !self.ids.insert(row.message.id)
                 || self.items.last().is_some_and(|last| {
                     (row.message.date, row.message.id) >= (last.message.date, last.message.id)

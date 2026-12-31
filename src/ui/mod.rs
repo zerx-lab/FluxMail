@@ -143,9 +143,10 @@ pub(crate) use composer::{
     recipient_suggestions_popover, rich_text_editor, writing_surface,
 };
 pub(crate) use date::{
-    brief_range, brief_time, clock_change_times, clock_time, day_time, full_date, local_zone,
-    message_date, minute_of_day, now, now_seconds, relative_day, reminder_due, short_message_date,
-    snooze_later_today, snooze_next_week, snooze_tomorrow_morning, system_zone, wall_time,
+    brief_range, brief_time, calendar_zone, clock_change_times, clock_time, day_time, full_date,
+    local_zone, message_date, minute_of_day, now, now_seconds, precise_wall_time, relative_day,
+    reminder_due, short_message_date, snooze_later_today, snooze_next_week,
+    snooze_tomorrow_morning, system_zone, wall_time,
 };
 pub(crate) use date_time::date_time_field;
 pub(crate) use dialog::{
@@ -202,7 +203,7 @@ pub(crate) use swipe::{SwipeLook, SwipePlace, SwipeState, SwipeTone};
 pub(crate) use switch::{color_switch_row, named_switch_row, switch_row};
 pub(crate) use tabs::{FilterTab, TabItem, TabsVariant, filter_bar, tab_item, tab_list};
 pub(crate) use tag_color::{TagChip, hue_color, hue_swatches, swatches, tag_glyph};
-pub(crate) use today::{date_group, list_date, provide_today};
+pub(crate) use today::{date_group, list_date, local_today, provide_today};
 pub(crate) use tokens::{
     DIALOG_WIDTH, FORM_DIALOG_WIDTH, GUTTER, HAIRLINE, PANE_HEADER_HEIGHT, RING_WIDTH, TAB_BLEED,
     TITLE_BAR_HEIGHT,

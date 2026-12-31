@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "organizer/action_items.rs"]
 mod action_items;
+#[path = "organizer/inherited.rs"]
+mod inherited;
 #[path = "organizer/step_filters.rs"]
 mod step_filters;
 
@@ -702,6 +704,7 @@ fn removing_an_account_names_only_its_private_records_and_cancel_preserves_them(
             currency: "USD".to_owned(),
             number: "X123".to_owned(),
             note: String::new(),
+            ..Expense::default()
         }),
         ..Default::default()
     };
@@ -778,6 +781,7 @@ fn seed_receipt(dir: &Path) {
                     currency: "USD".to_owned(),
                     number: "TX-12".to_owned(),
                     note: "Trip".to_owned(),
+                    ..Expense::default()
                 }),
                 ..Default::default()
             },
@@ -957,6 +961,104 @@ fn save_daily_view(app: &mut Headless) {
     app.type_text(VIEW_NAME, "Daily").unwrap();
     app.submit(VIEW_NAME).unwrap();
     app.wait_for(VIEW_DAILY).unwrap();
+}
+
+#[test]
+fn replacing_a_follow_up_view_keeps_literal_project_text_separate_from_a_contact() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.wait_for(APPLY_FILTER).unwrap();
+    app.type_text("label:Project", "Orbit · Owner or contact · Robin")
+        .unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for_gone(APPLY_FILTER, GONE).unwrap();
+    save_daily_view(&mut app);
+    app.press(VIEW_DAILY).unwrap();
+    app.wait_for_gone(VIEW_DAILY, GONE).unwrap();
+    app.press(TEAM_FILTER).unwrap();
+    app.wait_for(APPLY_FILTER).unwrap();
+    app.clear("label:Project").unwrap();
+    app.type_text("label:Project", "Orbit").unwrap();
+    app.type_text("label:Owner or contact", "Robin").unwrap();
+    app.press(APPLY_FILTER).unwrap();
+    app.wait_for_gone(APPLY_FILTER, GONE).unwrap();
+    app.press(VIEWS).unwrap();
+    app.wait_for(VIEW_SAVE_CURRENT).unwrap();
+    app.press(VIEW_SAVE_CURRENT).unwrap();
+    app.wait_for(VIEW_NAME).unwrap();
+    app.type_text(VIEW_NAME, "Daily").unwrap();
+    app.on_dialog(|prompt| {
+        let (before, after) = prompt
+            .message
+            .as_deref()
+            .unwrap()
+            .strip_prefix("Saved · ")
+            .unwrap()
+            .split_once("\nNew · ")
+            .unwrap();
+        assert_ne!(before.trim_end(), after);
+        assert!(before.contains("\nProject · Orbit · Owner or contact · Robin"));
+        assert!(after.contains("\nProject · Orbit\nOwner or contact · Robin"));
+        DialogAnswer::Press("Cancel".into())
+    });
+    app.submit(VIEW_NAME).unwrap();
+    app.wait_until("keep the original view", GONE, |s| {
+        s.enabled(VIEW_NAME) == Ok(true)
+    })
+    .unwrap();
+    assert_eq!(app.screen().input_text(VIEW_NAME).unwrap(), Some("Daily"));
+}
+
+#[test]
+fn saved_follow_up_views_distinguish_the_exact_name_and_restore_unescaped_search_terms() {
+    let dir = tempdir().unwrap();
+    seed_project(dir.path());
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    let name = "Da\u{200B}ily";
+    let term = "rece\u{200B}ipt";
+    let open = "label:Open view Da[U+200B]ily";
+    let save = |app: &mut Headless| {
+        app.press(VIEWS).unwrap();
+        app.wait_for(VIEW_SAVE_CURRENT).unwrap();
+        app.press(VIEW_SAVE_CURRENT).unwrap();
+        app.wait_for(VIEW_NAME).unwrap();
+        app.type_text(VIEW_NAME, name).unwrap();
+        app.submit(VIEW_NAME).unwrap();
+    };
+    app.type_text(ORGANIZER_TERM, term).unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for_gone(HOTEL, GONE).unwrap();
+    save(&mut app);
+    app.wait_for(open).unwrap();
+    app.wait_for(r"id:task-views >> text:/Search · rece\[U\+200B\]ipt/")
+        .unwrap();
+    app.press(open).unwrap();
+    app.wait_for_gone(open, GONE).unwrap();
+    assert_eq!(app.screen().input_text(ORGANIZER_TERM).unwrap(), Some(term));
+    app.clear(ORGANIZER_TERM).unwrap();
+    app.type_text(ORGANIZER_TERM, "receipt").unwrap();
+    app.submit(ORGANIZER_TERM).unwrap();
+    app.wait_for(HOTEL).unwrap();
+    app.on_dialog(|prompt| {
+        assert!(prompt.title.as_deref().unwrap().contains("Da[U+200B]ily"));
+        let message = prompt.message.as_deref().unwrap();
+        assert!(message.contains("rece[U+200B]ipt") && message.contains("Search · receipt"));
+        DialogAnswer::Press("Cancel".to_owned())
+    });
+    save(&mut app);
+    app.wait_until("leave comparison", GONE, |s| {
+        s.enabled(VIEW_NAME) == Ok(true)
+    })
+    .unwrap();
+    assert_eq!(app.screen().input_text(VIEW_NAME).unwrap(), Some(name));
 }
 
 #[test]
@@ -1158,8 +1260,10 @@ fn phone_saved_views_review_same_name_replacement_rename_and_confirm_deletion() 
     app.wait_until("replace?", GONE, |s| s.dialogs().len() == 1)
         .unwrap();
     let detail = app.pending_dialog().unwrap().message.clone().unwrap();
-    assert!(detail.contains("Saved · Open and waiting"));
-    assert!(detail.contains("New · Open and waiting · Search · Train"));
+    assert_eq!(
+        detail,
+        "Saved · Open and waiting\n\nNew · Open and waiting\nSearch · Train"
+    );
     app.answer_dialog(DialogAnswer::Press("Cancel".to_owned()))
         .unwrap();
     app.wait_for(VIEW_SAVE).unwrap();
@@ -1619,6 +1723,45 @@ fn choose_week(app: &mut Headless) {
 }
 
 #[test]
+fn project_week_counts_local_status_changes_even_when_mail_and_due_dates_are_outside_the_week() {
+    let dir = tempdir().unwrap();
+    let id = seed_busy_week(dir.path());
+    {
+        let mut db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();
+        let mut record = db.message_record(id).unwrap().unwrap();
+        let task = record.task.as_mut().unwrap();
+        task.due = Some(1_900_000_000);
+        task.status = fluxmail_proto::TaskStatus::Open;
+        task.activity = vec![
+            fluxmail_proto::TaskActivity {
+                at: 1_800_000_000,
+                done: true,
+            },
+            fluxmail_proto::TaskActivity {
+                at: 1_800_003_600,
+                done: false,
+            },
+        ];
+        db.set_message_record(id, &record).unwrap();
+    }
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    choose_week(&mut app);
+    app.wait_for("id:weekly-review >> text:/Completed in range · 1.*Reopened in range · 1/")
+        .unwrap();
+    let file = dir.path().join("changes.csv");
+    app.on_save_dialog(Some(file.clone())).unwrap();
+    app.press(REVIEW_CSV).unwrap();
+    app.wait_for("Project follow-ups exported · 52").unwrap();
+    let mut csv = csv::Reader::from_path(file).unwrap();
+    let row = csv.records().last().unwrap().unwrap();
+    assert_eq!(row.get(6), Some("Recorded status change"));
+    assert_eq!(row.get(8), Some("2027-01-15 08:00 +00:00"));
+    assert_eq!(row.get(9), Some("2027-01-15 09:00 +00:00"));
+}
+
+#[test]
 fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status() {
     let dir = tempdir().unwrap();
     seed_busy_week(dir.path());
@@ -1633,7 +1776,7 @@ fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status
     app.wait_for_gone(ROWS, GONE).unwrap();
     choose_week(&mut app);
     app.wait_for("id:weekly-review >> text:/Local follow-ups · 52.*Mail dated in range · 51.*Due in range · 1/").unwrap();
-    app.wait_for("id:weekly-review >> text:/Actual completion dates are not recorded/")
+    app.wait_for("id:weekly-review >> text:/Missing completion dates are unknown/")
         .unwrap();
     let path = dir.path().join("weekly.csv");
     app.on_save_dialog(Some(path.clone())).unwrap();
@@ -1659,7 +1802,9 @@ fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status
     let mut csv = csv::Reader::from_reader(text.as_bytes());
     let headers = csv.headers().unwrap();
     assert_eq!(headers.get(7), Some("Current status"));
-    assert_eq!(headers.len(), 8);
+    assert_eq!(headers.len(), 10);
+    assert_eq!(headers.get(8), Some("Completed in range"));
+    assert_eq!(headers.get(9), Some("Reopened in range"));
     let rows = csv.records().collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(rows.len(), 52);
     let last = rows.last().unwrap();
@@ -1670,6 +1815,8 @@ fn weekly_project_csv_covers_every_matching_page_and_separates_dates_from_status
     assert_eq!(last.get(5), Some("2027-01-15"));
     assert_eq!(last.get(6), Some("Due date"));
     assert_eq!(last.get(7), Some("Completed"));
+    assert_eq!(last.get(8), Some("Unknown"));
+    assert_eq!(last.get(9), Some(""));
 }
 
 #[test]
@@ -1756,7 +1903,7 @@ fn weekly_project_drafts_use_the_reviewed_alias_and_leave_to_cc_and_bcc_empty() 
         "Review on Friday.",
         "Waiting on sam@example.org",
         "Hotel receipt",
-        "Actual completion dates are not recorded.",
+        "Missing completion dates are unknown.",
     ] {
         assert!(text.contains(expected), "missing {expected} in {text}");
     }
@@ -2680,6 +2827,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
                 project: "Venue".to_owned(),
                 person: "Hana".to_owned(),
                 steps: vec![],
+                ..Default::default()
             },
             MailTask {
                 remind_at: Some(2_000_000_000),
@@ -2694,6 +2842,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
             currency: "USD".to_owned(),
             number: "TX-1".to_owned(),
             note: "Hotel".to_owned(),
+            ..Expense::default()
         }),
         other_expenses: vec![Expense {
             status: ExpenseStatus::Submitted,
@@ -2701,6 +2850,7 @@ fn seed_versions(dir: &Path) -> (fluxmail_proto::MessageId, fluxmail_proto::Mess
             currency: "CNY".to_owned(),
             number: "TX-2".to_owned(),
             note: "Lunch".to_owned(),
+            ..Expense::default()
         }],
     };
     db.set_message_record(id, &record).unwrap();
@@ -2770,6 +2920,74 @@ fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() {
     primary.remind_at = None;
     assert_eq!(db.message_record(id).unwrap(), Some(expected));
     assert_eq!(db.next_task_reminder().unwrap(), None);
+}
+
+#[test]
+fn switching_twice_after_discarding_the_original_keeps_each_versions_private_history() {
+    use fluxmail_proto::{ReviewDecision, ReviewPerson, ReviewVersion, TaskActivity};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let (id, mut expected) = seed_versions(dir.path());
+    for (task, (name, at)) in expected
+        .task
+        .iter_mut()
+        .chain(&mut expected.other_tasks)
+        .zip([("Original", 100), ("Venue", 200), ("Travel", 300)])
+    {
+        task.note = "Conference".into();
+        task.activity = vec![TaskActivity { at, done: false }];
+        task.reviews = vec![ReviewVersion {
+            name: name.into(),
+            started_at: at,
+            people: vec![ReviewPerson {
+                address: "jo@example.org".into(),
+                decision: ReviewDecision::Pending,
+                evidence: None,
+                recorded_at: None,
+            }],
+        }];
+    }
+    SqliteStorage::open(&path)
+        .unwrap()
+        .set_message_record(id, &expected)
+        .unwrap();
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    review_versions(&mut app).unwrap();
+    app.wait_for("text:/Latest · Venue/").unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Draft to discard").unwrap();
+    app.press(USE_VERSION).unwrap();
+    app.wait_for("text:/Latest · Original/").unwrap();
+    app.wait_for("text:/Draft to discard/").unwrap();
+    app.press(REMOVE_VERSION).unwrap();
+    app.wait_for("text:/Latest · Travel/").unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Updated venue").unwrap();
+    app.press(USE_VERSION).unwrap();
+    app.wait_for("text:/Latest · Venue/").unwrap();
+    app.wait_for("text:/Updated venue/").unwrap();
+    app.clear("label:Note").unwrap();
+    app.type_text("label:Note", "Updated itinerary").unwrap();
+    assert_eq!(
+        SqliteStorage::open(&path)
+            .unwrap()
+            .message_record(id)
+            .unwrap()
+            .as_ref(),
+        Some(&expected)
+    );
+    save(&mut app).unwrap();
+    drop(app);
+    expected.task = expected.other_tasks.pop();
+    expected.task.as_mut().unwrap().note = "Updated itinerary".into();
+    let venue = expected.other_tasks.first_mut().unwrap();
+    venue.note = "Updated venue".into();
+    venue.remind_at = None;
+    let db = SqliteStorage::open(&path).unwrap();
+    assert_eq!(db.message_record(id).unwrap(), Some(expected));
+    assert_eq!(db.next_task_reminder().unwrap(), Some((id, 2_000_000_000)));
 }
 
 #[test]
@@ -2976,6 +3194,54 @@ fn reschedule_preserves_versions_and_rejects_a_stale_picker() {
 }
 
 #[test]
+fn reopening_a_server_completion_and_undoing_it_restores_the_implicit_flag() {
+    use fluxmail_proto::{FollowUp, MessageRecord, TaskStatus};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fluxmail.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let who = account(&mut db, "ada@example.org", false);
+    let inbox = mailbox(&mut db, who, "INBOX", MailboxRole::Inbox);
+    let id = db
+        .insert_messages(inbox, vec![message(1, "Completed contract")])
+        .unwrap()
+        .added
+        .remove(0)
+        .id;
+    let flag = FollowUp {
+        due: None,
+        completed: Some(1000),
+    };
+    db.set_follow_ups(&[(id, Some(flag))]).unwrap();
+    drop(db);
+
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.wait_for("role:button[Filter messages]").unwrap();
+    app.press("role:button[Filter messages]").unwrap();
+    app.press("role:menuitemradio[Completed]").unwrap();
+    let select = "id:organizer-rows >> label:Select Completed contract";
+    app.wait_for(select).unwrap();
+    app.press(select).unwrap();
+    app.press("role:button[Reopen]").unwrap();
+    let undo = "role:button[Undo changes (1)]";
+    app.wait_for(undo).unwrap();
+    let db = SqliteStorage::open(&path).unwrap();
+    let task = db.message_record(id).unwrap().unwrap().task.unwrap();
+    assert_eq!(task.status, TaskStatus::Open);
+    assert!(matches!(task.activity.as_slice(), [event] if !event.done && event.at > 1000));
+
+    app.press(undo).unwrap();
+    app.wait_for(select).unwrap();
+    assert_eq!(
+        db.message_record(id).unwrap(),
+        Some(MessageRecord::default())
+    );
+    assert_eq!(db.summaries(&[id]).unwrap().remove(0).follow_up, Some(flag));
+}
+
+#[test]
 fn clearing_local_dates_skips_server_flags_without_a_local_task() {
     use fluxmail_proto::{FollowUp, MailTask, MessageRecord, TaskStatus};
     let dir = tempdir().unwrap();
@@ -3044,6 +3310,15 @@ fn clearing_local_dates_skips_server_flags_without_a_local_task() {
     );
 }
 
+fn verify_undo_history(record: &mut fluxmail_proto::MessageRecord) {
+    let events = std::mem::take(&mut record.task.as_mut().unwrap().activity);
+    let [completed, reopened] = events.as_slice() else {
+        panic!("expected a completion and reopening");
+    };
+    assert!(completed.done && !reopened.done);
+    assert!(completed.at > 0 && completed.at <= reopened.at);
+}
+
 #[test]
 fn undo_completion_from_an_empty_page_preserves_reminders() {
     let dir = tempdir().unwrap();
@@ -3058,11 +3333,18 @@ fn undo_completion_from_an_empty_page_preserves_reminders() {
     app.press("role:button[Mark complete]").unwrap();
     app.wait_for_gone(ROWS, GONE).unwrap();
     assert!(db.next_task_reminder().unwrap().is_none());
+    // The last row disappears on the engine event. The batch still has
+    // to read the exact recorded transition before it can offer undo.
+    app.wait_for("role:button[Undo changes (2)]").unwrap();
     app.press("role:button[Undo changes (2)]").unwrap();
     app.wait_for("Follow-ups restored · 2.").unwrap();
     app.wait_for("id:organizer-rows >> text:Train receipt")
         .unwrap();
-    assert_eq!(waiting_tasks(&db), before);
+    let mut restored = waiting_tasks(&db);
+    for row in &mut restored {
+        verify_undo_history(&mut row.record);
+    }
+    assert_eq!(restored, before);
 }
 
 #[test]
@@ -3659,4 +3941,132 @@ fn a_phone_can_review_manual_lists_without_sending_a_request() {
             .unwrap()
     );
     assert!(app.screen().dialogs().is_empty());
+}
+
+fn same_number_invoices(dir: &Path, with_another_mail: bool) {
+    use fluxmail_proto::ExpenseStatus;
+    seed_receipt(dir);
+    {
+        let mut db = SqliteStorage::open(&dir.join("fluxmail.sqlite")).unwrap();
+        let mut train = waiting_tasks(&db)
+            .into_iter()
+            .find(|row| row.message.subject == "Train receipt")
+            .unwrap();
+        let receipt = train.record.expense.as_mut().unwrap();
+        let mut paid = receipt.standalone();
+        paid.hundredths = Some(20000);
+        paid.number = "tX-\u{3000}12".to_owned();
+        paid.note = "Already paid".to_owned();
+        paid.status = ExpenseStatus::Reimbursed;
+        let mut ignored = receipt.standalone();
+        ignored.note = "Ignored duplicate".to_owned();
+        ignored.status = ExpenseStatus::Ignored;
+        let mut unrelated = receipt.standalone();
+        unrelated.number = "TX-123".to_owned();
+        unrelated.note = "Other bill".to_owned();
+        receipt.additional = vec![unrelated, paid, ignored];
+        db.set_message_record(train.message.id, &train.record)
+            .unwrap();
+        if with_another_mail {
+            let mut letter = message(3, "Bus receipt");
+            letter.date = 1_600_000_000;
+            let id = db
+                .insert_messages(train.message.mailbox, vec![letter])
+                .unwrap()
+                .added
+                .first()
+                .unwrap()
+                .id;
+            db.set_message_record(
+                id,
+                &fluxmail_proto::MessageRecord {
+                    expense: train
+                        .record
+                        .expense
+                        .as_ref()
+                        .map(fluxmail_proto::Expense::standalone),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn review_probe_all_invoice_lines_with_same_number_are_discoverable() {
+    let dir = tempdir().unwrap();
+    same_number_invoices(dir.path(), false);
+    let mut app = desktop(dir.path());
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    app.wait_for("id:organizer-rows >> text:/Same number on 2 others/")
+        .unwrap();
+    app.press("id:organizer-rows >> text:Hotel receipt")
+        .unwrap();
+    app.wait_for(SAVE).unwrap();
+    let two = "role:button[Review matching receipts (2)]";
+    app.wait_for(two).unwrap();
+    app.press(two).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")
+        .unwrap();
+    app.wait_for("id:matching-receipts >> text:/To submit · USD 22.50/")
+        .unwrap();
+    let paid = "id:matching-receipts >> text:/Already paid/";
+    let next = "role:button[Next matching receipt]";
+    app.press(next).unwrap();
+    app.wait_for(paid).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Reimbursed · USD 200.00/")
+        .unwrap();
+    assert!(!app.screen().enabled(next).unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:matching-receipts >> text:/Ignored duplicate/")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .matches("id:matching-receipts >> text:/Other bill/")
+            .unwrap()
+    );
+}
+
+#[test]
+fn phone_matching_invoices_page_within_a_mail_and_back_across_messages() {
+    let dir = tempdir().unwrap();
+    same_number_invoices(dir.path(), true);
+    let mut config = EngineConfig::new(nsh_app_fluxmail::test_root());
+    config.viewport = Size::new(px(360.0), px(640.0));
+    config.environment.os = Os::Android;
+    config.environment.idiom = Idiom::Phone;
+    config.data_dir = Some(dir.path().to_owned());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for(OPEN).unwrap();
+    app.press(OPEN).unwrap();
+    app.press("role:button[Receipts]").unwrap();
+    let hotel = "id:organizer-rows >> text:Hotel receipt";
+    app.wait_for(hotel).unwrap();
+    app.press(hotel).unwrap();
+    let review = "role:button[Review matching receipts (3)]";
+    app.wait_for(review).unwrap();
+    app.press(review).unwrap();
+    let next = "role:button[Next matching receipt]";
+    let prev = "role:button[Previous matching receipt]";
+    let paid = "id:matching-receipts >> text:/Already paid/";
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")
+        .unwrap();
+    app.press(next).unwrap();
+    app.wait_for(paid).unwrap();
+    app.press(next).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Bus receipt/")
+        .unwrap();
+    assert!(!app.screen().enabled(next).unwrap());
+    app.press(prev).unwrap();
+    app.wait_for(paid).unwrap();
+    app.press(prev).unwrap();
+    app.wait_for("id:matching-receipts >> text:/Train receipt/")
+        .unwrap();
+    assert!(!app.screen().matches(paid).unwrap());
+    assert!(!app.screen().enabled(prev).unwrap());
 }

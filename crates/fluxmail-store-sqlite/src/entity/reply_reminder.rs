@@ -14,6 +14,9 @@ pub struct Model {
     /// The time came and nobody had answered.
     #[sea_orm(column_type = "Integer", default_value = 0)]
     pub fired: bool,
+    /// JSON of explicitly required recipients, absent for any-reply mode.
+    #[sea_orm(column_type = "Text")]
+    pub required_replies: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

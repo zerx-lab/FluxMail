@@ -46,6 +46,10 @@ impl Engine {
             ..Default::default()
         };
         match source {
+            MailImportSource::Reviewed {
+                destination,
+                messages,
+            } => self.import_reviewed(destination, messages, tally),
             MailImportSource::File {
                 mailbox,
                 format,

@@ -41,6 +41,7 @@ impl Choice {
 struct Listing {
     choices: Vec<Choice>,
     missing: usize,
+    unbound: bool,
 }
 
 async fn current(store: Store, source: &ReceiptSource, account: AccountId) -> bool {
@@ -52,7 +53,7 @@ async fn current(store: Store, source: &ReceiptSource, account: AccountId) -> bo
     {
         return false;
     }
-    let Some(mut receipt) = store
+    let Some(bundle) = store
         .message_record(id)
         .await
         .ok()
@@ -60,10 +61,23 @@ async fn current(store: Store, source: &ReceiptSource, account: AccountId) -> bo
     else {
         return false;
     };
-    if !source.notes_included {
-        receipt.note.clear();
+    if source.invoice_count != 1 + bundle.additional.len() {
+        return false;
     }
-    receipt.status == ExpenseStatus::Pending && receipt == source.receipt
+    let mut matches = bundle.lines().filter(|line| {
+        let mut receipt = line.standalone();
+        if !source.notes_included {
+            receipt.note.clear();
+        }
+        // A new claim is for pending expenses only. On an explicit
+        // supplement the user may already have recorded the submission.
+        // Do not relax any identity, amount or original-file check.
+        if source.supplement && receipt.status == ExpenseStatus::Submitted {
+            receipt.status = ExpenseStatus::Pending;
+        }
+        receipt.status == ExpenseStatus::Pending && receipt == source.receipt
+    });
+    matches.next().is_some() && matches.next().is_none()
 }
 
 async fn load(
@@ -75,9 +89,15 @@ async fn load(
         return Err(Message::Label("office.originals.account"));
     }
     let mut listing = Listing::default();
+    let mut seen = HashSet::new();
     for (receipt, source) in sources.get().iter().enumerate() {
         if !current(store, source, account).await {
             return Err(CHANGED);
+        }
+        let links = &source.receipt.originals;
+        if source.invoice_count > 1 && links.is_empty() {
+            listing.unbound = true;
+            continue;
         }
         let message = source.message;
         let Response::LocalMessageFiles(group) = store
@@ -95,9 +115,21 @@ async fn load(
         if summary.id != message || summary.account != account || summary.date != source.date {
             return Err(CHANGED);
         }
-        let before = listing.choices.len();
+        let mut found = 0;
         for (index, file) in group.group.attachments.into_iter().enumerate() {
             if file.inline || !group.matched.contains(&file.part) {
+                continue;
+            }
+            let key = AttachmentRef {
+                message,
+                generation: group.generation,
+                part: file.part.clone(),
+            };
+            if !links.is_empty() && !links.iter().any(|link| link.source.as_ref() == Some(&key)) {
+                continue;
+            }
+            found += 1;
+            if !seen.insert(key.clone()) {
                 continue;
             }
             let attached = target.existing.with(|existing| {
@@ -108,16 +140,14 @@ async fn load(
             listing.choices.push(Choice {
                 receipt,
                 index,
-                source: AttachmentRef {
-                    message,
-                    generation: group.generation,
-                    part: file.part.clone(),
-                },
+                source: key,
                 file,
                 attached,
             });
         }
-        if listing.choices.len() == before {
+        if found < links.len() {
+            listing.unbound = true;
+        } else if found == 0 {
             listing.missing += 1;
         }
     }
@@ -219,10 +249,14 @@ pub(super) fn picker(mut target: ImportTarget, sources: Sources) -> impl IntoEle
     let check: SourceCheck = Rc::new(move |id| {
         let rows = receipts.get();
         Box::pin(async move {
-            let Some(row) = rows.iter().find(|row| row.message == id) else {
-                return false;
-            };
-            current(store, row, account).await
+            let mut present = false;
+            for row in rows.iter().filter(|row| row.message == id) {
+                if !current(store, row, account).await {
+                    return false;
+                }
+                present = true;
+            }
+            present
         })
     });
     target.check = Some(stored(check));
@@ -273,14 +307,23 @@ pub(super) fn picker(mut target: ImportTarget, sources: Sources) -> impl IntoEle
             }
             let rows = listing.get()?;
             if rows.choices.is_empty() {
-                return Some(ui::note(tr("office.originals.empty")).into_element());
+                return Some(
+                    ui::note(tr(if rows.unbound {
+                        "finance.invoice.no_binding"
+                    } else {
+                        "office.originals.empty"
+                    }))
+                    .into_element(),
+                );
             }
             let missing = rows.missing;
+            let unbound = rows.unbound;
             let rows = stored(rows);
             Some(
                 view()
                     .flex_1()
                     .min_h(px(0.0))
+                    .child(unbound.then(|| ui::caution(tr("finance.invoice.no_binding"))))
                     .child((missing > 0).then(|| {
                         ui::note(move || nsh_core::t!("office.originals.unknown", count = missing))
                     }))

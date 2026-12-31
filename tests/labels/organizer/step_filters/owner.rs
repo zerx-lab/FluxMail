@@ -30,6 +30,7 @@ fn seed_owners(data: &Path, multiple_accounts: bool) -> SqliteStorage {
                 title: "Review budget".into(),
                 person: "Ben only".into(),
                 done: false,
+                ..Default::default()
             });
         }
         db.set_message_record(row.message.id, &row.record).unwrap();

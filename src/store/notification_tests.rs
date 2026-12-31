@@ -36,6 +36,9 @@ thread_local! {
     /// Identities sign, and a switch can take the answered message away.
     static SIGNED_MAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ORIGINAL_GONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ALREADY_REPLIED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+    static OLDER_SENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SENT_ELSEWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn delivery(id: i64) -> MessageSummary {
@@ -262,6 +265,28 @@ impl Backend for ScriptedBackend {
                 }]))
                 .unwrap(),
             ),
+            Query::ReplyActivity { source } => {
+                Response::ReplyActivity(fluxmail_proto::ReplyActivity {
+                    source,
+                    parent: None,
+                    account: ACCOUNT,
+                    comparable: !OLDER_SENT.get(),
+                    history_gap: OLDER_SENT
+                        .get()
+                        .then_some(fluxmail_proto::ReplyHistoryGap::OlderMessages),
+                    sent_elsewhere: SENT_ELSEWHERE
+                        .get()
+                        .then(|| OutboxId::new(9))
+                        .into_iter()
+                        .collect(),
+                    sent: Vec::new(),
+                    queued: ALREADY_REPLIED
+                        .get()
+                        .then(|| OutboxId::new(5))
+                        .into_iter()
+                        .collect(),
+                })
+            }
             Query::QuotedDraft { request } => {
                 let mut draft: fluxmail_proto::Draft = serde_json::from_value(serde_json::json!({
                     "compose": request.compose, "account": ACCOUNT, "identity": 1,
@@ -346,7 +371,18 @@ impl Backend for ScriptedBackend {
                 Err(Failure::new(FailureKind::Unavailable, "flag update failed"))
             });
         }
-        if let Command::SendWithUndo { draft, .. } = command {
+        if let Command::SendReviewedReply {
+            draft,
+            reviewed,
+            timing: fluxmail_proto::ReplyTiming::WithUndo { .. },
+            ..
+        } = command
+        {
+            assert!(reviewed.sent.is_empty() && reviewed.queued.is_empty());
+            assert_eq!(
+                draft.reply_of.map(fluxmail_proto::ReplySource::Original),
+                Some(reviewed.source)
+            );
             self.sender
                 .try_send(Event::OutboxChanged(vec![OutboxItem {
                     id: OutboxId::new(1),
@@ -361,6 +397,7 @@ impl Backend for ScriptedBackend {
                     scheduled: None,
                     accepted: false,
                     partial: false,
+                    meeting_notice: None,
                     invitation_reply: None,
                     undelivered: Vec::new(),
                 }]))
@@ -438,6 +475,7 @@ fn failed_send(reason: &str) -> OutboxItem {
         scheduled: None,
         accepted: false,
         partial: false,
+        meeting_notice: None,
         invitation_reply: None,
         undelivered: Vec::new(),
     }
@@ -655,6 +693,9 @@ fn fixture_content(store: Store, alerts: MailAlerts) -> impl IntoElement {
     on_host_event("refuse-cancel", move |_| REFUSE_CANCEL.set(true));
     on_host_event("encrypted-mail", move |_| ENCRYPTED_MAIL.set(true));
     on_host_event("signed-replies", move |_| SIGNED_MAIL.set(true));
+    on_host_event("already-replied", move |_| ALREADY_REPLIED.set(true));
+    on_host_event("older-sent", move |_| OLDER_SENT.set(true));
+    on_host_event("sent-elsewhere", move |_| SENT_ELSEWHERE.set(true));
     on_host_event("switch-mailbox", move |_| {
         ORIGINAL_GONE.set(true);
         store.apply(Event::AccountUpdated(Account {
@@ -998,6 +1039,7 @@ fn expect_no_input(app: &Headless) -> Result<(), String> {
 /// A quick reply whose Undo was just pressed.
 fn undone_reply(refused: bool) -> Result<Headless, String> {
     let mut app = typed_reply()?;
+    app.press("Finish sync")?;
     if refused {
         app.send_host_event("refuse-cancel", nsh_core::JsonValue::Null)?;
     }
@@ -1017,6 +1059,7 @@ fn an_external_quick_reply_moves_the_actual_recipient_and_unsent_text_to_the_com
     config.data_dir = Some(directory.path().to_owned());
     let mut app = Headless::start(config).unwrap();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.send_host_event("review-external-replies", nsh_core::JsonValue::Null)?;
     app.press("Incoming mail")?;
     app.wait_for(REPLY)?;
@@ -1047,6 +1090,7 @@ fn a_quick_reply_moved_to_the_composer_loses_its_signature_with_its_sender() -> 
     config.data_dir = Some(directory.path().to_owned());
     let mut app = Headless::start(config).unwrap();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.send_host_event("review-external-replies", nsh_core::JsonValue::Null)?;
     app.send_host_event("signed-replies", nsh_core::JsonValue::Null)?;
     app.press("Incoming mail")?;
@@ -1241,9 +1285,76 @@ fn an_alert_without_a_sender_says_so() -> Result<(), String> {
 }
 
 #[test]
+fn a_quick_reply_during_sync_keeps_the_text_and_marks_other_replies_unknown() -> Result<(), String>
+{
+    let mut app = typed_reply()?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("role:button[Save draft]")?;
+    app.wait_for("text:/Other replies are unknown/")?;
+    if app.screen().matches("id:dynamic-island-undo")? {
+        return Err("A reply was queued before the Sent folder finished syncing".into());
+    }
+    match app.screen().input_text("label:Message")?.map(str::trim_end) {
+        Some("Unsent reply") => Ok(()),
+        text => Err(format!("unexpected reply draft {text:?}")),
+    }
+}
+
+#[test]
+fn a_quick_reply_with_another_outgoing_answer_stays_in_the_composer() -> Result<(), String> {
+    quick_reply_held("already-replied", "text:/Sent 0 · Outbox 1/")
+}
+
+#[test]
+fn a_quick_reply_after_a_cross_account_delivery_stays_in_the_composer() -> Result<(), String> {
+    quick_reply_held(
+        "sent-elsewhere",
+        "text:/Sent via other accounts 1 · Outbox 0/",
+    )
+}
+
+fn quick_reply_held(event: &'static str, summary: &str) -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
+    app.send_host_event(event, nsh_core::JsonValue::Null)?;
+    app.press("Incoming mail")?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("role:button[Save draft]")?;
+    app.wait_for(summary)?;
+    if app.screen().matches("id:dynamic-island-undo")? {
+        return Err("A second reply was queued from the notification".into());
+    }
+    match app.screen().input_text("label:Message")?.map(str::trim_end) {
+        Some("Unsent reply") => Ok(()),
+        text => Err(format!("unexpected reply draft {text:?}")),
+    }
+}
+
+#[test]
+fn a_quick_reply_preserves_the_text_when_idle_but_sent_history_is_partial() -> Result<(), String> {
+    let mut app = start();
+    app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
+    app.send_host_event("older-sent", nsh_core::JsonValue::Null)?;
+    app.press("Incoming mail")?;
+    app.press("id:dynamic-island-send")?;
+    app.wait_for("role:button[Save draft]")?;
+    app.wait_for("text:/Older messages in Sent/")?;
+    if app.screen().matches("id:dynamic-island-undo")? {
+        return Err("A reply was queued despite missing Sent history".into());
+    }
+    match app.screen().input_text("label:Message")?.map(str::trim_end) {
+        Some("Unsent reply") => Ok(()),
+        text => Err(format!("unexpected reply draft {text:?}")),
+    }
+}
+
+#[test]
 fn a_quick_reply_quotes_the_date_in_local_time() -> Result<(), String> {
     let mut app = start_in("Asia/Shanghai");
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.press("Incoming mail")?;
     app.press("id:dynamic-island-send")?;
     app.wait_for("id:dynamic-island-undo")?;
@@ -1256,6 +1367,7 @@ fn a_quick_reply_quotes_the_date_in_local_time() -> Result<(), String> {
 fn a_quick_reply_to_encrypted_mail_goes_on_in_the_composer() -> Result<(), String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.send_host_event("encrypted-mail", nsh_core::JsonValue::Null)?;
     // Its alert comes with the reply typed.
     app.press("Incoming mail")?;
@@ -1273,6 +1385,7 @@ fn a_quick_reply_to_encrypted_mail_goes_on_in_the_composer() -> Result<(), Strin
 fn released_reply() -> Result<Headless, String> {
     let mut app = start();
     app.wait_for("Checking the mail server…")?;
+    app.press("Finish sync")?;
     app.press("Incoming mail")?;
     app.wait_for("First message")?;
     app.press("id:dynamic-island-send")?;

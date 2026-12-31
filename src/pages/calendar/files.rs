@@ -1,5 +1,8 @@
 //! Exchange local calendars and series without sending meeting updates.
 
+pub(super) mod schedule;
+
+use super::Planner;
 use crate::{
     picked_file::PickedFile,
     store::{Message, Store, write_private},
@@ -7,6 +10,7 @@ use crate::{
 };
 use fluxmail_proto::{Bytes, Calendar, CalendarEventId, CalendarId, MAX_CALENDAR_BYTES};
 use nsh_core::{element::blocking, file_dialog::FileFilter, platform::Os, prelude::*};
+use sha2::{Digest, Sha256};
 use std::io::Read;
 
 pub(super) fn can_save() -> bool {
@@ -30,15 +34,33 @@ fn read_file(reader: impl Read) -> Result<Bytes, Message> {
     Ok(Bytes(data))
 }
 
-pub(super) fn import(store: Store, calendar: Calendar) {
+// A second review can open before the last success toast has faded. It
+// would cover the footer on a phone. Never dismiss another task's notice.
+fn result(planner: Planner, text: String) {
+    let notices = planner.store.notifications();
+    notices.done(text);
+    let id = untracked(|| notices.finished(notices.top_dialog()).map(|(id, _)| id));
+    planner.import_notice.set(id);
+}
+
+fn next_import(planner: Planner) {
+    if let Some(id) = planner.import_notice.get_untracked() {
+        planner.store.notifications().dismiss_done(id);
+        planner.import_notice.set(None);
+    }
+}
+
+pub(super) fn import(planner: Planner, calendar: Calendar) {
+    next_import(planner);
+    let store = planner.store;
     store.run_operation(async move {
-        if let Err(error) = load(store, calendar).await {
+        if let Err(error) = load(planner, calendar).await {
             store.report("calendar.file.import_failed", error);
         }
     });
 }
 
-async fn load(store: Store, calendar: Calendar) -> Result<(), Message> {
+async fn pick() -> Result<Option<(String, Bytes, fluxmail_proto::ScheduleSource)>, Message> {
     let selected = file_dialog()
         .title(nsh_core::t!("calendar.file.import"))
         .filter(filter())
@@ -46,8 +68,16 @@ async fn load(store: Store, calendar: Calendar) -> Result<(), Message> {
         .await
         .map_err(Message::Unavailable)?;
     let Some(path) = selected else {
-        return Ok(());
+        return Ok(None);
     };
+    // Path identity stays local. A mobile picker supplies a temporary
+    // copy, so that route needs the explicitly named schedule instead.
+    let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     let data = PickedFile::new(path)
         .read(|path| {
             let file =
@@ -55,15 +85,47 @@ async fn load(store: Store, calendar: Calendar) -> Result<(), Message> {
             read_file(file)
         })
         .await??;
-    let report = store
-        .calendar_import_preview(calendar.id, data.clone())
-        .await?;
+    Ok(Some((
+        name,
+        data,
+        fluxmail_proto::ScheduleSource::FileDigest(key),
+    )))
+}
+
+async fn load(planner: Planner, calendar: Calendar) -> Result<(), Message> {
+    let store = planner.store;
+    let Some((name, data, source)) = pick().await? else {
+        return Ok(());
+    };
+    let preview = if can_save() {
+        let plan = store
+            .calendar_schedule(calendar.id, source.clone(), data.clone())
+            .await?;
+        if plan.protected > 0 || plan.entries.iter().any(|row| row.previous.is_some()) {
+            schedule::open(planner, calendar, source, name, data, plan);
+            return Ok(());
+        }
+        Some(plan)
+    } else {
+        None
+    };
+    let report = match &preview {
+        Some(plan) => plan.report,
+        None => {
+            store
+                .calendar_import_preview(calendar.id, data.clone())
+                .await?
+        }
+    };
     if report.add == 0 {
-        store.notifications().done(nsh_core::t!(
-            "calendar.file.no_changes",
-            duplicates = report.duplicates,
-            skipped = report.skipped
-        ));
+        result(
+            planner,
+            nsh_core::t!(
+                "calendar.file.no_changes",
+                duplicates = report.duplicates,
+                skipped = report.skipped
+            ),
+        );
         return Ok(());
     }
     let mut detail = nsh_core::t!(
@@ -86,12 +148,26 @@ async fn load(store: Store, calendar: Calendar) -> Result<(), Message> {
     )
     .await?
     {
-        store.import_calendar(calendar.id, data, report).await?;
-        store.notifications().done(if report.add == 1 {
-            nsh_core::t!("calendar.file.imported_one")
+        if let Some(plan) = preview {
+            let selected = plan
+                .entries
+                .into_iter()
+                .map(|change| change.incoming.uid)
+                .collect();
+            store
+                .apply_calendar_schedule(calendar.id, source, data, plan.revision, selected)
+                .await?;
         } else {
-            nsh_core::t!("calendar.file.imported", count = report.add)
-        });
+            store.import_calendar(calendar.id, data, report).await?;
+        }
+        result(
+            planner,
+            if report.add == 1 {
+                nsh_core::t!("calendar.file.imported_one")
+            } else {
+                nsh_core::t!("calendar.file.imported", count = report.add)
+            },
+        );
     }
     Ok(())
 }

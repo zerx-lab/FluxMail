@@ -109,6 +109,236 @@ fn sync_events(rig: &Rig) -> Vec<Event> {
 }
 
 #[test]
+fn named_replies_ignore_cc_automatic_and_ambiguous_answers_and_keep_only_the_people_still_waiting()
+{
+    named_replies(None);
+}
+
+#[test]
+fn review_probe_named_archive_confirmation() {
+    for folder in [MailboxRole::Sent, MailboxRole::Archive, MailboxRole::Other] {
+        named_replies(Some(folder));
+    }
+}
+
+/// With a destination, file the original before all the replies arrive.
+/// Otherwise let the reminder fire once before receiving the last answer.
+fn named_replies(destination: Option<MailboxRole>) {
+    use crate::{
+        Engine, NewMessage, Storage, ThreadLinks,
+        testing::{Fixture, manual_sync},
+    };
+    use fluxmail_proto::{Correspondent, ReplyEvidence};
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account("ada@example.org").id;
+    let sent = fx.storage.seed_mailbox(who, "Sent", MailboxRole::Sent, 1);
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let address = |name: &str| Correspondent {
+        address: format!("{name}@example.org"),
+        name: None,
+    };
+    let mut db = fx.storage.clone();
+    let request = NewMessage {
+        uid: 1,
+        date: 900,
+        from: Some(address("ada")),
+        to: vec![
+            address("bob"),
+            address("alice"),
+            address("ada"),
+            address("BOB"),
+        ],
+        cc: vec![address("cc")],
+        bcc: vec![address("secret")],
+        links: ThreadLinks {
+            message_id: Some("sent@example.org".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let id = db.insert_messages(sent, vec![request]).unwrap().added[0].id;
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let audience = || engine.reply_audience(id).unwrap();
+    let data = audience();
+    assert_eq!(data.recipients.len(), 2);
+    let set = |required| {
+        engine.execute(Command::SetReplyAudience {
+            expected: Box::new(data.clone()),
+            due: 1200,
+            required,
+        })
+    };
+    for excluded in ["cc", "secret", "ada", "unrelated"] {
+        assert!(set(vec![address(excluded).address]).is_err());
+    }
+    let required = vec![address("bob").address, address("alice").address];
+    set(required.clone()).unwrap();
+    assert!(matches!(set(vec![]), Err(Error::RecordChanged)));
+    if let Some(role) = destination.filter(|role| *role != MailboxRole::Sent) {
+        let folder = fx.storage.seed_mailbox(who, "Filed", role, 1);
+        db.move_messages(&[id], folder, false).unwrap();
+        assert!(matches!(
+            set(required.clone()),
+            Err(Error::InvalidReminder(_))
+        ));
+        assert!(audience().recipients.is_empty());
+    }
+    assert_eq!(db.required_replies(id).unwrap(), required);
+    let mut add = |uid, from: &str, more: &str| {
+        let mail = NewMessage {
+            uid,
+            date: 1100,
+            from: Some(address(from)),
+            links: ThreadLinks {
+                message_id: Some(format!("{uid}@example.org")),
+                in_reply_to: vec!["sent@example.org".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let id = db.insert_messages(inbox, vec![mail]).unwrap().added[0].id;
+        let raw = format!(
+            "From: {from}@example.org\r\nMessage-ID: <{uid}@example.org>\r\nIn-Reply-To: <sent@example.org>\r\n{more}\r\nThanks."
+        );
+        db.set_message_body(id, raw.into_bytes(), String::new())
+            .unwrap();
+        id
+    };
+    add(1, "cc", "");
+    let bob = add(2, "bob", "");
+    add(3, "alice", "Auto-Submitted: auto-replied\r\n");
+    let sibling = add(
+        4,
+        "alice",
+        "References: <sent@example.org> <3@example.org>\r\n",
+    );
+    if let Some(folder) = destination {
+        let reminder = engine.reply_reminders().unwrap().remove(0);
+        assert!(!super::replied(&fx.storage, &reminder, &mut Default::default()).unwrap());
+        add(5, "alice", "");
+        let mut storage = engine.shared.lock().unwrap();
+        let events = engine.subscribe();
+        fx.clock.set(1300);
+        super::check(&engine.shared, &mut storage).unwrap();
+        assert_eq!(
+            needed(&std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>()),
+            Vec::<MessageId>::new(),
+            "Everyone replied but a reminder still fired (folder={folder:?})"
+        );
+        assert!(storage.reply_reminders().unwrap().is_empty());
+        assert!(storage.required_replies(id).unwrap().is_empty());
+        return;
+    }
+    let waiting = audience();
+    assert_eq!(waiting.required, required);
+    assert_eq!(waiting.recipients[0].evidence, ReplyEvidence::Answered(bob));
+    assert_eq!(
+        waiting.recipients[1].evidence,
+        ReplyEvidence::Check(sibling)
+    );
+    {
+        let mut storage = engine.shared.lock().unwrap();
+        let events = engine.subscribe();
+        fx.clock.set(1300);
+        super::check(&engine.shared, &mut storage).unwrap();
+        assert_eq!(
+            needed(&std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>()),
+            [id]
+        );
+        assert_eq!(storage.required_replies(id).unwrap(), required);
+    }
+    let alice = add(5, "alice", "");
+    assert_eq!(
+        audience().recipients[1].evidence,
+        ReplyEvidence::Answered(alice)
+    );
+    engine.set_reply_reminder(id, 1500).unwrap();
+    assert_eq!(audience().required, required);
+    let mut storage = engine.shared.lock().unwrap();
+    fx.clock.set(1600);
+    super::check(&engine.shared, &mut storage).unwrap();
+    assert!(storage.reply_reminders().unwrap().is_empty());
+    assert!(storage.required_replies(id).unwrap().is_empty());
+}
+
+#[test]
+fn named_replies_and_review_proofs_distinguish_labels_from_reused_message_ids() {
+    use crate::testing::{Fixture, manual_sync, person};
+    use crate::{Engine, NewMessage, Storage, ThreadLinks};
+    use fluxmail_proto::ReplyEvidence;
+
+    for remote in [true, false] {
+        let fx = Fixture::new();
+        let account = fx.account("ada@example.org").id;
+        let folder = |name: &str, role| fx.storage.seed_mailbox(account, name, role, 1);
+        let sent = folder("Sent", MailboxRole::Sent);
+        let inbox = folder("INBOX", MailboxRole::Inbox);
+        let all = folder("All", MailboxRole::All);
+        let archive = folder("Archive", MailboxRole::Archive);
+        let mut db = fx.storage.clone();
+        let send = |key: &str| NewMessage {
+            uid: 1,
+            date: 100,
+            remote_id: remote.then(|| key.into()),
+            email_id: (!remote).then(|| key.into()),
+            from: Some(person(None, "ada@example.org")),
+            to: vec![person(None, "jo@example.org")],
+            links: ThreadLinks {
+                message_id: Some("request@example.org".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let original = db
+            .insert_messages(sent, vec![send("original")])
+            .unwrap()
+            .added
+            .first()
+            .unwrap()
+            .id;
+        db.insert_messages(all, vec![send("original")]).unwrap();
+        let letter = |key: &str| {
+            NewMessage {
+            uid: 2, date: 200,
+            remote_id: remote.then(|| key.into()),
+            email_id: (!remote).then(|| key.into()),
+            from: Some(person(None, "jo@example.org")),
+            links: ThreadLinks {
+                message_id: Some("answer@example.org".into()),
+                in_reply_to: vec!["request@example.org".into()],
+                ..Default::default()
+            },
+            raw: Some(b"From: jo@example.org\r\nMessage-ID: <answer@example.org>\r\nIn-Reply-To: <request@example.org>\r\n\r\nApproved".to_vec()),
+            ..Default::default()
+        }
+        };
+        db.insert_messages(inbox, vec![letter("answer")]).unwrap();
+        db.insert_messages(all, vec![letter("answer")]).unwrap();
+        let engine = Engine::new(fx.services(), manual_sync(50));
+        let status = || {
+            engine
+                .reply_audience(original)
+                .unwrap()
+                .recipients
+                .remove(0)
+                .evidence
+        };
+        let sources = || engine.review_register(original).unwrap().sources;
+        assert!(matches!(status(), ReplyEvidence::Answered(_)));
+        assert_eq!(sources().len(), 1);
+        // Another server object with an identical header and body is
+        // still a separate possible proof, never choose one arbitrarily.
+        db.insert_messages(archive, vec![letter("unrelated")])
+            .unwrap();
+        assert!(sources().is_empty());
+        db.insert_messages(archive, vec![send("collision")])
+            .unwrap();
+        assert!(matches!(status(), ReplyEvidence::Check(_)));
+    }
+}
+
+#[test]
 fn a_reply_reminder_missed_while_closed_waits_for_a_listener_and_fires_once() {
     use crate::Engine;
     use crate::testing::{Fixture, manual_sync};

@@ -390,7 +390,7 @@ impl Engine {
     }
 }
 
-fn with_message_id(
+pub(super) fn with_message_id(
     storage: &dyn Storage,
     account: AccountId,
     id: &str,

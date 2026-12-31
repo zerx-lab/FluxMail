@@ -6,10 +6,10 @@
 //! since its place on the server is not known. [`relocate`] puts it where
 //! the server says, or back where it was.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fluxmail_engine::{Relocated, Relocation, StorageError, Uid};
-use fluxmail_proto::{MailboxId, MessageId, MessageSummary};
+use fluxmail_proto::{MailboxId, MessageId, MessageSummary, OutboxId};
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 
 use crate::attachment_usage;
@@ -93,6 +93,14 @@ fn holder_of_uid(
     rows.first().map(|row| column(row, "id")).transpose()
 }
 
+/// Look up references only when two rows really merge. Both indexes are
+/// scoped to one transaction and follow any further moves within it.
+#[derive(Default)]
+struct Links {
+    meetings: Option<HashSet<i64>>,
+    replies: Option<HashMap<i64, Vec<i64>>>,
+}
+
 /// Deletes a message whose place `holder` has, and which gets its marks and
 /// the files kept of it. Returns whether calendar events followed.
 fn yield_to(
@@ -100,9 +108,9 @@ fn yield_to(
     id: MessageId,
     holder: i64,
     marked: &mut BTreeSet<i64>,
-    meetings: &mut Option<HashSet<i64>>,
+    links: &mut Links,
 ) -> Result<bool, StorageError> {
-    let relinked = hand_over_local(db, id, holder, marked, meetings)?;
+    let relinked = hand_over_local(db, id, holder, marked, links)?;
     delete(db, id)?;
     Ok(relinked)
 }
@@ -112,7 +120,7 @@ fn hand_over_local(
     id: MessageId,
     holder: i64,
     marked: &mut BTreeSet<i64>,
-    meetings: &mut Option<HashSet<i64>>,
+    links: &mut Links,
 ) -> Result<bool, StorageError> {
     marks::hand_over(db, id.get(), holder, marked)?;
     // A later label can lack the tags and snooze the person set here.
@@ -137,15 +145,16 @@ fn hand_over_local(
         vec![id.get().into(), holder.into()],
     )? > 0;
     crate::organizer::hand_over(db, id, MessageId::new(holder))?;
-    let relinked = relink_events(db, id, holder, meetings)?;
+    relink_replies(db, id, holder, links)?;
+    let relinked = relink_events(db, id, holder, &mut links.meetings)?;
     attachment_usage::hand_over(db, id.get(), holder)?;
     // Keep the earliest pending reply reminder. An already-fired one
     // must never supersede a reminder that is still waiting.
     let changed = exec(
         db,
-        "INSERT INTO reply_reminders (message_id, account_id, due, fired)
-         SELECT ?, account_id, due, fired FROM reply_reminders WHERE message_id = ?
-         ON CONFLICT(message_id) DO UPDATE SET due = excluded.due, fired = excluded.fired
+        "INSERT INTO reply_reminders (message_id, account_id, due, fired, required_replies)
+         SELECT ?, account_id, due, fired, required_replies FROM reply_reminders WHERE message_id = ?
+         ON CONFLICT(message_id) DO UPDATE SET due = excluded.due, fired = excluded.fired, required_replies = excluded.required_replies
          WHERE (excluded.fired, excluded.due) < (reply_reminders.fired, reply_reminders.due)",
         vec![holder.into(), id.get().into()],
     )? > 0;
@@ -162,6 +171,69 @@ fn hand_over_local(
         marked.insert(holder);
     }
     Ok(relinked)
+}
+
+/// A UID collision during reconciliation cannot by itself identify the
+/// message that was answered. Verify both rows while they still exist.
+fn relink_replies(
+    db: &impl ConnectionTrait,
+    id: MessageId,
+    holder: i64,
+    links: &mut Links,
+) -> Result<(), StorageError> {
+    let queued = match &mut links.replies {
+        Some(index) => index,
+        unread => {
+            let mut index = HashMap::<i64, Vec<i64>>::new();
+            for row in query(
+                db,
+                "SELECT id, reply_of FROM outbox WHERE reply_of IS NOT NULL",
+                vec![],
+            )? {
+                index
+                    .entry(column(&row, "reply_of")?)
+                    .or_default()
+                    .push(column(&row, "id")?);
+            }
+            unread.insert(index)
+        }
+    };
+    let same = same_server_message_sql("m", "c");
+    let sql = format!(
+        "SELECT 1 FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
+         JOIN messages c ON c.id = ?2 JOIN mailboxes cb ON cb.id = c.mailbox_id
+         WHERE m.id = ?1 AND b.account_id = cb.account_id AND b.local = 0 AND cb.local = 0
+           AND m.draft = c.draft AND length(coalesce(m.remote_id, m.email_id)) > 0 AND {same}
+           AND (?3 OR EXISTS (SELECT 1 FROM reply_deliveries WHERE message_id = ?1))"
+    );
+    let pending = queued.remove(&id.get()).unwrap_or_default();
+    if query(
+        db,
+        &sql,
+        vec![id.get().into(), holder.into(), (!pending.is_empty()).into()],
+    )?
+    .is_empty()
+    {
+        return Ok(());
+    }
+    exec(
+        db,
+        "UPDATE reply_deliveries SET message_id = ? WHERE message_id = ?",
+        vec![holder.into(), id.get().into()],
+    )?;
+    for outgoing in pending {
+        if crate::outbox::direct_reply(db, OutboxId::new(outgoing))?
+            .is_some_and(|(original, _)| original == id)
+        {
+            exec(
+                db,
+                "UPDATE outbox SET reply_of = ? WHERE id = ? AND reply_of = ?",
+                vec![holder.into(), outgoing.into(), id.get().into()],
+            )?;
+            queued.entry(holder).or_default().push(outgoing);
+        }
+    }
+    Ok(())
 }
 
 /// The messages calendar events name, by the series or one occurrence.
@@ -256,6 +328,8 @@ pub(crate) fn remove_synced_copies(
              OR EXISTS (SELECT 1 FROM message_records WHERE message_id = m.id)
              OR EXISTS (SELECT 1 FROM unsubscribe_requests WHERE message_id = m.id)
              OR EXISTS (SELECT 1 FROM reply_reminders WHERE message_id = m.id)
+             OR EXISTS (SELECT 1 FROM reply_deliveries WHERE message_id = m.id)
+             OR m.id IN (SELECT reply_of FROM outbox WHERE reply_of IS NOT NULL)
              OR EXISTS (SELECT 1 FROM attachment_pins WHERE message_id = m.id)
              OR m.id IN (SELECT id FROM meetings))
          ORDER BY m.id"
@@ -264,11 +338,11 @@ pub(crate) fn remove_synced_copies(
     write(db, |txn| {
         let mut changed = BTreeSet::new();
         let mut handed = HashSet::new();
-        let mut meetings = None;
+        let mut links = Links::default();
         for row in query(txn, &sql, vec![crate::convert::encode(&gone)?.into()])? {
             if let Some(holder) = column::<Option<i64>>(&row, "holder")? {
                 let id = MessageId::new(column(&row, "id")?);
-                hand_over_local(txn, id, holder, &mut changed, &mut meetings)?;
+                hand_over_local(txn, id, holder, &mut changed, &mut links)?;
                 changed.insert(holder);
                 handed.insert(id);
             }
@@ -325,7 +399,7 @@ pub(crate) fn move_messages(
         let mut moved = Vec::with_capacity(ids.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
-        let (mut meetings, mut relinked) = (None, false);
+        let (mut links, mut relinked) = (Links::default(), false);
         let mut alarm = false;
         for &id in ids {
             let Some(from) = source(txn, id)? else {
@@ -338,7 +412,7 @@ pub(crate) fn move_messages(
             if let Some(remote) = &from.remote_id
                 && let Some(holder) = holder_of_remote(txn, to, remote, Some(id.get()))?
             {
-                relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
+                relinked |= yield_to(txn, id, holder, &mut marked, &mut links)?;
                 alarm |= kept_records::claim_restored(txn, from.mailbox, holder, &mut marked)?;
                 dropped.push(id);
                 continue;
@@ -479,7 +553,7 @@ pub(crate) fn relocate(
         let mut moved = Vec::with_capacity(moves.len());
         let mut dropped = Vec::new();
         let mut marked = BTreeSet::new();
-        let (mut meetings, mut relinked) = (None, false);
+        let (mut links, mut relinked) = (Links::default(), false);
         let mut alarm = false;
         for relocation in moves {
             let id = relocation.id;
@@ -519,7 +593,7 @@ pub(crate) fn relocate(
                        AND moved.saved_at > COALESCE(messages.saved_at, messages.date)",
                     vec![id.get().into(), holder.into()],
                 )?;
-                relinked |= yield_to(txn, id, holder, &mut marked, &mut meetings)?;
+                relinked |= yield_to(txn, id, holder, &mut marked, &mut links)?;
                 alarm |= kept_records::claim_restored(txn, from.mailbox, holder, &mut marked)?;
                 dropped.push(id);
                 continue;

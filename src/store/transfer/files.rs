@@ -322,6 +322,14 @@ fn read(path: &Path, limit: u64, too_large: &'static str) -> Result<Vec<u8>, Mes
     }
 }
 
+pub(super) fn read_views(path: &Path) -> Result<Vec<u8>, Message> {
+    if !fs::symlink_metadata(path).map_err(failed)?.is_file() {
+        return Err(Message::Label("data.not_a_file"));
+    }
+    let limit = u64::try_from(crate::store::view_transfer::MAX_BYTES).unwrap_or(u64::MAX);
+    read(path, limit, "data.views.invalid")
+}
+
 pub(super) fn read_records(path: &Path) -> Result<Bytes, Message> {
     read(
         path,
@@ -386,16 +394,26 @@ pub(super) fn read_mail(path: &Path) -> Result<MailFile, Message> {
     })
 }
 
-fn mail_bytes(data: &[u8]) -> &[u8] {
+pub(super) fn mail_bytes(data: &[u8]) -> &[u8] {
     data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)
 }
 
 /// Check every boundary before handing the file over to the engine.
 fn count_mbox(data: &[u8]) -> Result<u32, Message> {
+    walk_mbox(data, |_| Ok(()))
+}
+
+/// Byte offsets of real envelope lines, using exactly the same boundary
+/// rules for the ordinary import and selective review.
+pub(super) fn walk_mbox(
+    data: &[u8],
+    mut start: impl FnMut(usize) -> Result<(), Message>,
+) -> Result<u32, Message> {
     let mut messages = 0_u32;
     let mut after_blank = true;
     let mut rest = data;
     for line in data.split_inclusive(|byte| *byte == b'\n') {
+        let offset = data.len() - rest.len();
         rest = rest.get(line.len()..).unwrap_or_default();
         let line = line.strip_suffix(b"\n").unwrap_or(line);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -405,6 +423,7 @@ fn count_mbox(data: &[u8]) -> Result<u32, Message> {
             && MessageFormat::is_mbox_separator(line)
             && MessageFormat::starts_mbox_message(rest)
         {
+            start(offset)?;
             messages = messages.saturating_add(1);
         } else if messages == 0 && !line.is_empty() {
             return Err(Message::Label("data.import.not_mbox"));

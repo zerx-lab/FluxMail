@@ -84,6 +84,24 @@ pub(in crate::pages) struct Run {
 }
 
 impl Run {
+    /// One mailbox in a group. The page presents this reviewed endpoint
+    /// before making the first request and never persists it.
+    pub(super) fn group_server(store: Store, mut query: Search) -> Result<Self, &'static str> {
+        if query.criteria.local_only() {
+            return Err("search.server.filters");
+        }
+        if query.criteria == SearchCriteria::default() {
+            return Err("search.server.criteria");
+        }
+        let target = Target::read(store, query.scope)?;
+        query.remote = true;
+        query.cursor = None;
+        Ok(Self {
+            query,
+            target: Some(target),
+        })
+    }
+
     pub(in crate::pages) fn local(mut query: Search) -> Self {
         query.remote = false;
         Self {

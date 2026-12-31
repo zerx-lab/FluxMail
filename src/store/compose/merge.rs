@@ -130,7 +130,15 @@ impl Store {
                     }
                     other => other,
                 }),
-            None => self.send(Command::SendMerge { request, receipt }).await,
+            None => self
+                .send(Command::SendMerge { request, receipt })
+                .await
+                .map_err(|error| match error {
+                    Message::Conflict | Message::NotFound => {
+                        Message::Label("office.review.merge_changed")
+                    }
+                    other => other,
+                }),
         };
         // Even a refusal can have committed a prefix. Wait on the same
         // ordered stream that applied its OutboxChanged and terminal events.

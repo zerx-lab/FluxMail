@@ -102,8 +102,8 @@ pub(crate) struct Planner {
     today: Signal<Date>,
     /// The present minute of the day.
     minute: Signal<u16>,
-    /// The present, to the minute.
-    now: Memo<i64>,
+    /// Actual time sampled each minute, shared by previews, holds and mail tasks.
+    now: Signal<Option<i64>>,
     calendars: Signal<Rc<Vec<Calendar>>>,
     mailboxes: Memo<CalendarScope>,
     /// The addresses each account is invited by, in the order the engine
@@ -117,6 +117,8 @@ pub(crate) struct Planner {
     reminder: Signal<Option<Rc<reminder::Reminder>>>,
     meeting_mail: Signal<Option<team::Request>>,
     calendar_editor: Signal<Option<Rc<EditCalendar>>>,
+    schedule: Signal<Option<Rc<files::schedule::Session>>>,
+    import_notice: Signal<Option<u64>>,
     searching: Signal<bool>,
     /// New events a save refused while a dialog was open: their forms open
     /// as it closes.
@@ -169,7 +171,7 @@ pub(crate) fn provide_planner() -> Planner {
             anchor: signal(today.get_untracked()),
             today,
             minute,
-            now: computed(move || model::at_minute(today.get(), minute.get()).unwrap_or_default()),
+            now: signal(ui::now_seconds()),
             calendars: signal(Rc::new(Vec::new())),
             mailboxes: computed(move || store.calendar_scope()),
             addresses: signal(Rc::new(Vec::new())),
@@ -179,6 +181,8 @@ pub(crate) fn provide_planner() -> Planner {
             reminder: signal(None),
             meeting_mail: signal(None),
             calendar_editor: signal(None),
+            schedule: signal(None),
+            import_notice: signal(None),
             searching: signal(false),
             refused: stored(Vec::new()),
             opening: signal(0),
@@ -253,6 +257,7 @@ impl Planner {
             || self.editor.with(Option::is_some)
             || self.meeting_mail.with(Option::is_some)
             || self.calendar_editor.with(Option::is_some)
+            || self.schedule.with(Option::is_some)
     }
 
     fn find(self) {
@@ -364,14 +369,18 @@ impl Planner {
         if self.minute.get_untracked() != minute {
             self.minute.set(minute);
         }
-        if self.daily.open.get_untracked() {
-            self.daily.tick();
+        // The same date and wall minute can occur twice when clocks go
+        // back. A timer or wake at the second one must advance deadlines.
+        let next = ui::now_seconds();
+        let absolute_minute = |instant: i64| instant.div_euclid(60);
+        if next.map(absolute_minute) != self.now.get_untracked().map(absolute_minute) {
+            self.now.set(next);
         }
     }
 
     /// The present, to the minute (tracked).
     fn now(self) -> i64 {
-        self.now.get()
+        self.now.get().unwrap_or_default()
     }
 
     /// Whether an event at `when` is over (tracked).
@@ -709,7 +718,7 @@ pub(crate) fn open_calendar(nav: Nav, then: impl FnOnce(Planner) + 'static) {
 
 /// The dialogs of the calendar, held by the workbench so another tab coming
 /// to the front never drops a draft.
-pub(crate) fn calendar_dialogs() -> [AnyElement; 6] {
+pub(crate) fn calendar_dialogs() -> [AnyElement; 7] {
     let planner = provide_planner();
     effect(move || planner.reopen_refused());
     [
@@ -717,13 +726,18 @@ pub(crate) fn calendar_dialogs() -> [AnyElement; 6] {
         team::overlay(planner).into_element(),
         editor::overlay(planner).into_element(),
         manage::overlay(planner).into_element(),
+        files::schedule::overlay(planner).into_element(),
         when(
             move || planner.searching.get(),
             move || search::dialog(planner),
         )
         .into_element(),
         when(
-            move || planner.browsing.get() && planner.calendar_editor.with(Option::is_none),
+            move || {
+                planner.browsing.get()
+                    && planner.calendar_editor.with(Option::is_none)
+                    && planner.schedule.with(Option::is_none)
+            },
             move || mobile::browse(planner),
         )
         .into_element(),
@@ -737,10 +751,8 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     planner.tick();
     set_interval(Duration::from_secs(30), move || planner.tick());
     effect(move || {
-        if planner.daily.open.get() {
-            let _awake = (lifecycle(), wake_count(), ui::local_zone());
-            untracked(|| planner.tick());
-        }
+        let _awake = (lifecycle(), wake_count(), ui::local_zone());
+        untracked(|| planner.tick());
     });
     // A card and a drag belong to what is on screen, which goes with the
     // tab, be it closed or behind another.
@@ -802,7 +814,7 @@ pub(crate) fn calendar_surface() -> impl IntoElement {
     let events = resource(
         move || {
             ready().then(|| {
-                let zone = ui::local_zone().iana_name().map(str::to_owned);
+                let zone = ui::calendar_zone(&ui::local_zone());
                 (range.get(), zone, store.calendar_revision())
             })
         },

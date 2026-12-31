@@ -146,6 +146,37 @@ fn affected(
     Ok(ids)
 }
 
+fn graph_delegate(settings: &ServerSettings) -> Option<&str> {
+    match settings {
+        ServerSettings::Graph(graph) => graph.mailbox.as_ref().map(|mailbox| mailbox.as_str()),
+        _ => None,
+    }
+}
+
+/// A queue review can authorize a new delivery endpoint. It cannot
+/// reassign previously downloaded folders to a different delegate. Graph
+/// has no JMAP-style cache switch or parking of the previous mailbox.
+fn graph_cache_in_use(
+    storage: &dyn Storage,
+    account: &Account,
+    next: &ServerSettings,
+) -> Result<bool, Error> {
+    let Some(previous) = account.settings.as_ref() else {
+        return Ok(false);
+    };
+    match (graph_delegate(previous), graph_delegate(next)) {
+        (None, None) => return Ok(false),
+        (Some(old), Some(new)) if crate::compose::same_address(old, new) => return Ok(false),
+        _ => {}
+    }
+    Ok(storage
+        .mailboxes(Some(account.id))?
+        .iter()
+        .any(|folder| !folder.local)
+        || crate::ops::waiting(storage, account.id)? > 0
+        || !storage.dirty_messages(account.id)?.is_empty())
+}
+
 pub(super) fn check(
     storage: &dyn Storage,
     account: &Account,
@@ -160,6 +191,9 @@ pub(super) fn check(
     };
     if current != expected {
         return Err(Error::OutgoingServerChanged);
+    }
+    if graph_cache_in_use(storage, account, settings)? {
+        return Err(Error::GraphMailboxInUse);
     }
     Ok(())
 }

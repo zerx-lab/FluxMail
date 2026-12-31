@@ -60,11 +60,42 @@ pub(crate) fn parse(text: &str) -> Result<Table, TableError> {
 }
 
 fn parse_with_limit(text: &str, limit: usize) -> Result<Table, TableError> {
+    parse_table(text, limit, true)
+}
+
+/// Column mapping can use the first row as data. Its trailing empty cells
+/// still count, and even a single row is useful. The caller must check
+/// Table::has_unheaded_data if the user designates it as a header instead.
+pub(crate) fn parse_for_mapping(text: &str) -> Result<Table, TableError> {
+    parse_table(text, MAX_CELLS, false)
+}
+
+fn named_width(headers: &[String]) -> usize {
+    headers
+        .iter()
+        .rposition(|h| !h.trim().is_empty())
+        .map_or(0, |last| last + 1)
+}
+
+impl Table {
+    pub(crate) fn has_unheaded_data(&self) -> bool {
+        let width = named_width(&self.headers);
+        width < self.headers.len()
+            && self.rows.iter().any(|row| {
+                row.cells
+                    .iter()
+                    .skip(width)
+                    .any(|cell| !cell.trim().is_empty())
+            })
+    }
+}
+
+fn parse_table(text: &str, limit: usize, require_header: bool) -> Result<Table, TableError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records = records(text, delimiter(text), limit)?.into_iter();
     let mut headers = records.next().ok_or(TableError::Empty)?.cells;
-    while headers.last().is_some_and(|cell| cell.trim().is_empty()) {
-        headers.pop();
+    if require_header {
+        headers.truncate(named_width(&headers));
     }
     for header in &mut headers {
         *header = header.trim().to_owned();
@@ -87,7 +118,7 @@ fn parse_with_limit(text: &str, limit: usize) -> Result<Table, TableError> {
             Ok(record)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if rows.is_empty() {
+    if require_header && rows.is_empty() {
         return Err(TableError::NoRows);
     }
     Ok(Table { headers, rows })
@@ -210,6 +241,23 @@ mod tests {
         );
         assert_eq!(parse_with_limit("a,b,c\nx\ny", 9).unwrap().rows.len(), 2);
         assert!(parse_with_limit("a,b\n\"x, y\",z", 4).is_ok());
+    }
+
+    #[test]
+    fn explicit_mapping_preserves_width_without_relaxing_named_imports_or_cell_limits() {
+        let text = "Title,Owner,\nCheck,Bob,2030-01-07";
+        assert_eq!(parse(text), Err(TableError::ExtraCells(2)));
+        assert!(parse_for_mapping(text).unwrap().has_unheaded_data());
+        assert_eq!(parse_for_mapping("Check,Bob,").unwrap().headers.len(), 3);
+        assert_eq!(parse("Check,Bob,"), Err(TableError::NoRows));
+        assert_eq!(
+            parse_table("a,b,\nx\ny", 8, false),
+            Err(TableError::TooManyCells)
+        );
+        assert_eq!(
+            parse_for_mapping("a,b,\nx,y,z,extra"),
+            Err(TableError::ExtraCells(2))
+        );
     }
 
     fn cells(table: &Table) -> Vec<Vec<&str>> {

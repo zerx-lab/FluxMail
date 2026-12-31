@@ -58,6 +58,7 @@ mod organizer;
 mod protocol;
 mod reminder;
 mod retention;
+mod review;
 mod rules;
 mod screening;
 mod search;
@@ -95,17 +96,21 @@ pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation
 pub use bytes::Bytes;
 pub use calendar::{
     CALENDAR_UNDO_SECONDS, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId,
-    CalendarId, CalendarImport, CalendarKind, CalendarOccurrence, CalendarReplyScope,
-    EventOverride, EventReminder, EventStatus, EventTime, EventZone, Invitation, InvitationMethod,
+    CalendarHold, CalendarId, CalendarImport, CalendarKind, CalendarMeetingChange,
+    CalendarMeetingReview, CalendarMeetingState, CalendarOccurrence, CalendarPattern,
+    CalendarPreviewTime, CalendarReplyScope, CalendarSchedule, CalendarSlot, EventOverride,
+    EventReminder, EventStatus, EventTime, EventZone, Invitation, InvitationMethod,
     InvitationResponse, InvitationState, MAX_CALENDAR_BYTES, NewInvitation, Participant,
-    ParticipantRole, ParticipationStatus,
+    ParticipantRole, ParticipationStatus, PatternException, ScheduleChange, ScheduleOrigin,
+    ScheduleSource,
 };
 pub use compose::{
     AttachmentContent, BlindCopy, BlindCopyState, ComposeId, DeliverBy, DeliverByMode, Draft,
     DraftHeader, DraftSource, DsnNotify, DsnRequest, DsnReturn, EditableDraft, Identity,
-    IdentityFields, IdentityId, InvitationReply, NewAttachment, OutboxId, OutboxItem, OutboxKind,
-    OutboxState, Priority, Protection, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle,
-    QuotedBody, Scheduled, ScheduledSend, SendUndo, Sensitivity, SignaturePosition,
+    IdentityFields, IdentityId, InvitationReply, MeetingNotice, NewAttachment, OutboxId,
+    OutboxItem, OutboxKind, OutboxState, Priority, Protection, QuoteKind, QuoteLabels,
+    QuoteRequest, QuoteStyle, QuotedBody, ReplyActivity, ReplyHistoryGap, ReplySource, ReplyTiming,
+    Scheduled, ScheduledSend, SendUndo, Sensitivity, SentReply, SignaturePosition,
 };
 pub use contacts::{
     CardDavSettings, Contact, ContactAddress, ContactDate, ContactEmail, ContactFields,
@@ -113,7 +118,7 @@ pub use contacts::{
     ContactMergeField, ContactMergeReview, ContactMergeSelection, ContactMergeSource, ContactPage,
     ContactPageRequest, ContactPhone, ContactPhoto, ContactRosterAction, ContactRosterReview,
     ContactRosterRow, ContactScope, ContactSort, ContactSource, ContactSummary, ContactTeam,
-    ContactUrl,
+    ContactUrl, ContactWorkChange,
 };
 pub use directory::{
     Directory, DirectoryEntry, DirectoryId, DirectoryLogin, DirectorySearch, DiscoveredCertificate,
@@ -147,16 +152,19 @@ pub use operation::{
     MessageMove, OperationId, OperationKind, PendingOperation, UndoOutcome, UndoneMove,
 };
 pub use organizer::{
-    AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFilter, ExpenseStatus,
-    LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem, OrganizerPage,
-    OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT, RecordAddition,
-    RecordArchive, RecordImport, RecordState, RecordStateCounts, SubscriptionFilter,
-    SubscriptionKey, TaskFilter, TaskLabelField, TaskStatus, TaskStep, TaskStepChange,
-    TaskStepSelection,
+    AttachmentCache, CleanupCriteria, CleanupFilter, Expense, ExpenseFile, ExpenseFilter,
+    ExpenseStatus, LocalMailCoverage, MailTask, MessageRecord, OrganizerCursor, OrganizerItem,
+    OrganizerPage, OrganizerQuery, OrganizerView, RECEIPT_TERMS, RECORD_ARCHIVE_LIMIT,
+    RecordAddition, RecordArchive, RecordImport, RecordState, RecordStateCounts,
+    SubscriptionFilter, SubscriptionKey, TaskActivity, TaskFilter, TaskLabelField, TaskStatus,
+    TaskStep, TaskStepChange, TaskStepSelection,
 };
 pub use protocol::{Command, Event, Query, Response};
-pub use reminder::ReplyReminder;
+pub use reminder::{ReplyAudience, ReplyEvidence, ReplyRecipient, ReplyReminder};
 pub use retention::{RetentionAction, RetentionPolicy};
+pub use review::{
+    ReviewDecision, ReviewEdit, ReviewKey, ReviewMail, ReviewPerson, ReviewRegister, ReviewVersion,
+};
 pub use rules::{
     MatchKind, Rule, RuleAction, RuleCondition, RuleHost, RuleSet, TextMatch, Vacation,
 };
@@ -177,13 +185,17 @@ pub use settings::{
 };
 pub use submission::{HoldLimit, SubmissionCapabilities};
 pub use tag::{Tag, TagId, is_keyword_atom};
-pub use template::{MergeRequest, MergeRow, Template, TemplateDraft, TemplateId, TemplateRequest};
+pub use template::{
+    MergeDelivery, MergeFile, MergeHistory, MergeRequest, MergeRow, MergeStatus, Template,
+    TemplateDraft, TemplateId, TemplateRequest,
+};
 pub use transfer::{
     ArchiveFilter, ArchiveFormat, ArchiveScope, ArchiveSource, BackupExport, BackupIssue,
     BackupItem, BackupReason, ExportFilter, ExportProgress, ExportReport, ExportRequest,
-    ExportSource, ImportCheck, ImportReport, MAX_ARCHIVE_SELECTION, MAX_IMPORT_CHECKS,
-    MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox, RestoreReport,
-    RestoredAccount, RestoredAccountOutcome, SettingsApplied, SettingsMerge,
+    ExportSource, ImportCheck, ImportDestination, ImportReport, MAX_ARCHIVE_SELECTION,
+    MAX_IMPORT_CHECKS, MailImportSource, MailboxNotify, NewMailSettings, Pop3MaildirInbox,
+    RestoreReport, RestoredAccount, RestoredAccountOutcome, ReviewedMail, SettingsApplied,
+    SettingsMerge, TransferDelegate, TransferMailbox,
 };
 pub use translate::{TranslationProvider, TranslationRequest, TranslationResult};
 pub use trust::{SmimeTrust, TrustedCertificate};

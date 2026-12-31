@@ -291,11 +291,13 @@ impl Store {
         rows: Vec<ContactRosterRow>,
         expected: Bytes,
         fill_empty: bool,
+        replace_rows: Vec<usize>,
     ) -> Result<(), Message> {
         self.send(Command::ImportContactRoster {
             rows,
             expected,
             fill_empty,
+            replace_rows,
         })
         .await
     }

@@ -76,6 +76,99 @@ fn object_exists(path: &Path, name: &str) -> bool {
         > 0
 }
 
+fn kept_records_release() -> &'static [&'static str] {
+    let kept = MIGRATIONS
+        .iter()
+        .position(|&step| step == KEPT_RECORDS_STEP)
+        .unwrap();
+    MIGRATIONS.split_at(kept + 1).0
+}
+
+#[test]
+fn office_upgrade_preserves_pending_and_parked_reminders_in_the_release_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("office.sqlite");
+    {
+        let mut db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        prepare(&mut db, kept_records_release(), Some(&path)).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO accounts (id, display_name, address, opened_mailbox)
+                   VALUES (1, 'Ada', 'ada@example.org', 'shared');
+               INSERT INTO mailboxes (id, account_id, remote, path, role)
+                   VALUES (1, 1, 'Sent', '["Sent"]', 'sent');
+               INSERT INTO messages (id, mailbox_id, uid, subject, recipients, date, seen,
+                                     flagged, answered, draft, size)
+                   VALUES (1, 1, 1, 'Review', '[]', 10, 1, 0, 0, 0, 42);
+               INSERT INTO reply_reminders (message_id, account_id, due, fired)
+                   VALUES (1, 1, 7000, 0);
+               INSERT INTO parked_messages
+                   (account_id, opened, folder, remote_id, sender, date, tags, reminder_due, reminder_fired)
+                   VALUES (1, 'other', 'Sent', 'old', 'ada@example.org', 2, '[]', 3000, 1);"#,
+        )
+        .unwrap();
+    }
+    // No debug schema sync. The second open exercises the already upgraded file.
+    for _ in 0..2 {
+        let db = SqliteStorage::open_with(&path, SchemaMode::Migrate).unwrap();
+        let pending = db.reply_reminders().unwrap();
+        assert_eq!(pending.len(), 1);
+        let reminder = pending.first().unwrap();
+        assert_eq!(reminder.due, 7000);
+        assert!(!reminder.fired);
+        assert!(db.required_replies(reminder.message).unwrap().is_empty());
+        drop(db);
+        let sql = Connection::open(&path).unwrap();
+        let parked: (i64, bool, Option<String>) = sql
+            .query_row(
+                "SELECT reminder_due, reminder_fired, required_replies
+             FROM parked_messages WHERE opened = 'other'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(parked, (3000, true, None));
+        assert_eq!(sql.query_row(
+            "SELECT (SELECT count(*) FROM calendar_holds) + (SELECT count(*) FROM merge_deliveries)",
+            [], |row| row.get::<_,i64>(0)
+        ).unwrap(), 0);
+    }
+}
+
+#[test]
+fn calendars_from_the_kept_records_release_stay_opaque_on_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calendar.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    prepare(&mut db, kept_records_release(), Some(&path)).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('calendar_events') WHERE name = 'transparent'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    db.execute(
+        "INSERT INTO calendar_events (
+        calendar_id, uid, summary, start_json, end_json, start_seconds, end_seconds,
+        exdates, overrides, status, organizer, attendees, reminders, created, updated
+    ) VALUES (1, 'legacy', 'Birthday', '{}', '{}', 0, 3600, '[]', '[]', 'confirmed',
+        'null', '[]', '[]', 0, 0)",
+        [],
+    )
+    .unwrap();
+    prepare(&mut db, MIGRATIONS, Some(&path)).unwrap();
+    let row: (String, bool) = db
+        .query_row(
+            "SELECT summary, transparent FROM calendar_events WHERE uid = 'legacy'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(row, ("Birthday".to_owned(), false));
+}
+
 /// Fails the build of anyone who edits an entity and forgets the migration
 /// step that makes the same change: the entities are what the code reads
 /// and writes, the steps are what ships.

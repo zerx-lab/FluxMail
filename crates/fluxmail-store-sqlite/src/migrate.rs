@@ -728,6 +728,34 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     DELEGATED_MARKS_STEP,
     CALENDAR_SOURCE_LINKS_STEP,
     KEPT_RECORDS_STEP,
+    "CREATE TABLE merge_deliveries (
+        id INTEGER PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        mailbox TEXT NOT NULL,
+        batch INTEGER NOT NULL,
+        message_id TEXT NOT NULL,
+        delivery TEXT NOT NULL
+    );
+    CREATE INDEX merge_delivery_batch ON merge_deliveries (account_id, mailbox, batch, id);
+    CREATE INDEX merge_delivery_report ON merge_deliveries (account_id, mailbox, message_id);",
+    "ALTER TABLE reply_reminders ADD COLUMN required_replies TEXT;
+     ALTER TABLE parked_messages ADD COLUMN required_replies TEXT;",
+    "ALTER TABLE calendar_events ADD COLUMN transparent INTEGER NOT NULL DEFAULT 0;",
+    "CREATE TABLE calendar_holds (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+        identity_id INTEGER NOT NULL REFERENCES identities (id) ON DELETE CASCADE,
+        expires INTEGER NOT NULL,
+        data TEXT NOT NULL
+    ) STRICT;",
+    "ALTER TABLE calendar_events ADD COLUMN schedule TEXT;",
+    "CREATE TABLE reply_deliveries (
+        id INTEGER PRIMARY KEY,
+        message_id INTEGER NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+        account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX reply_delivery_message ON reply_deliveries (message_id, id);
+    CREATE INDEX reply_delivery_sender ON reply_deliveries (account_id);",
 ];
 
 /// What is kept of the messages sync drops before their new copy is stored

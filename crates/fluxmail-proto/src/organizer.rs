@@ -46,7 +46,7 @@ pub enum TaskLabelField {
     StepOwner,
 }
 
-/// One action in a local follow-up, sharing its due date and reminder.
+/// One action in a local follow-up. Its deadline and alarm are independent.
 /// The person is a private label, not an address or an assignment.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskStep {
@@ -55,6 +55,10 @@ pub struct TaskStep {
     pub person: String,
     #[serde(default)]
     pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<i64>,
 }
 
 impl TaskStep {
@@ -86,6 +90,14 @@ impl TaskStep {
         !self.title.is_empty()
             && valid_line(&self.title, Self::MAX_TITLE)
             && MailTask::valid_label(&self.person)
+            && self
+                .due
+                .is_none_or(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
+            && self.remind_at.is_none_or(|at| {
+                !self.done
+                    && (-62_135_596_800..=253_402_300_799).contains(&at)
+                    && self.due.is_none_or(|end| at <= end)
+            })
     }
 }
 
@@ -134,11 +146,22 @@ impl TaskStepSelection {
             previous = Some(index);
             match change {
                 TaskStepChange::Assign(name) => action.person.clone_from(name),
-                TaskStepChange::Complete => action.done = true,
+                TaskStepChange::Complete => {
+                    action.done = true;
+                    action.remind_at = None;
+                }
             }
         }
         Some(task)
     }
+}
+
+/// A locally observed change of completion. Existing work with no recorded
+/// event has an unknown completion date, never the message date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaskActivity {
+    pub at: i64,
+    pub done: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -158,10 +181,61 @@ pub struct MailTask {
     pub note: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<TaskStep>,
+    /// In write order. Only the engine stamps transitions on ordinary edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity: Vec<TaskActivity>,
+    /// Local decisions are edited only through the version review command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<crate::ReviewVersion>,
 }
 
 impl MailTask {
     pub const MAX_STEPS: usize = 50;
+    pub const MAX_ACTIVITY: usize = 256;
+
+    /// Keep a bounded journal, including repeated reopenings during one
+    /// week. Time stamps can go backwards after changing the device clock.
+    pub fn track_completion(&mut self, previous: Option<&Self>, now: i64) {
+        self.activity.clear();
+        if let Some(previous) = previous {
+            self.activity.clone_from(&previous.activity);
+        }
+        let done = self.status == TaskStatus::Done;
+        if done != previous.is_some_and(|old| old.status == TaskStatus::Done) {
+            if self.activity.len() >= Self::MAX_ACTIVITY {
+                self.activity.remove(0);
+            }
+            self.activity.push(TaskActivity { at: now, done });
+        }
+    }
+
+    pub fn active_during(&self, start: i64, end: i64) -> bool {
+        self.activity
+            .iter()
+            .any(|event| (start..end).contains(&event.at))
+    }
+
+    /// The storage index tracks a single next wake-up per message. Removing
+    /// the first alarm must leave later ones available for the next pass.
+    pub fn next_alarm(&self) -> Option<i64> {
+        self.remind_at
+            .into_iter()
+            .chain(self.steps.iter().filter_map(|step| step.remind_at))
+            .min()
+    }
+
+    pub fn clear_alarms_through(&mut self, until: i64) -> u32 {
+        let mut removed = 0;
+        for alarm in std::iter::once(&mut self.remind_at)
+            .chain(self.steps.iter_mut().map(|step| &mut step.remind_at))
+        {
+            if alarm.is_some_and(|at| at <= until) {
+                *alarm = None;
+                removed += 1;
+            }
+        }
+        removed
+    }
 
     pub fn has_open_steps(&self) -> bool {
         self.steps.iter().any(|step| !step.done)
@@ -186,16 +260,26 @@ fn valid_line(text: &str, limit: usize) -> bool {
         })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpenseStatus {
+    #[default]
     Pending,
     Submitted,
     Reimbursed,
     Ignored,
 }
 
+/// A private, explicit association. Names survive device transfer, but a
+/// local MIME reference must be reselected on the destination device.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExpenseFile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::AttachmentRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Expense {
     pub status: ExpenseStatus,
     /// Decimal amount in hundredths. No currency conversion or floating point.
@@ -204,9 +288,44 @@ pub struct Expense {
     pub currency: String,
     pub number: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub originals: Vec<ExpenseFile>,
+    /// Independent invoices in the same mail. Stored as one versioned
+    /// value with the first invoice. Child entries cannot nest further.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional: Vec<Expense>,
 }
 
 impl Expense {
+    pub const MAX_LINES: usize = 50;
+    pub const MAX_ORIGINALS: usize = 20;
+
+    pub fn lines(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(&self.additional)
+    }
+
+    pub fn line(&self, index: usize) -> Option<&Self> {
+        if index == 0 {
+            Some(self)
+        } else {
+            self.additional.get(index - 1)
+        }
+    }
+
+    /// A copy suitable for a one-invoice report. Never include the other
+    /// invoices, their private notes or their original-file references.
+    pub fn standalone(&self) -> Self {
+        Self {
+            status: self.status,
+            hundredths: self.hundredths,
+            currency: self.currency.clone(),
+            number: self.number.clone(),
+            note: self.note.clone(),
+            originals: self.originals.clone(),
+            additional: Vec::new(),
+        }
+    }
+
     /// Unicode White_Space, also used by SQL for numbers copied from PDFs.
     pub const NUMBER_SPACING: &str = concat!(
         "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}",
@@ -229,7 +348,8 @@ pub struct MessageRecord {
     pub task: Option<MailTask>,
     pub expense: Option<Expense>,
     /// Different work saved on another label of the same server message.
-    /// Only the primary task rings and only the primary expense is counted.
+    /// Only the primary task rings. Only the current expense and its
+    /// independent invoice lines are counted, never older versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_tasks: Vec<MailTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -301,7 +421,7 @@ pub const RECORD_ARCHIVE_LIMIT: u32 = 8 * 1024 * 1024;
 
 /// Local actions that can exist without a task or a receipt. Only a
 /// pending reply reminder can be carried to another device.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RecordState {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -310,6 +430,9 @@ pub struct RecordState {
     pub snoozed_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_due: Option<i64>,
+    /// A nonempty list requires a verified answer from each visible To recipient.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
 }
 
 impl RecordState {
@@ -349,6 +472,9 @@ pub struct RecordArchive {
     /// Binds the review to the open mailbox. Never added to the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox: Option<String>,
+    /// Show the actual delegated destination separately from the login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<crate::TransferDelegate>,
     #[serde(default)]
     pub states: RecordStateCounts,
 }
@@ -369,6 +495,8 @@ pub struct RecordAddition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordImport {
     pub address: EmailAddress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<crate::TransferDelegate>,
     pub account: Option<AccountId>,
     pub additions: Vec<RecordAddition>,
     /// Individual records or actions already present locally.
@@ -381,6 +509,10 @@ pub struct RecordImport {
     /// A reply reminder requires a matching message in Sent.
     #[serde(default)]
     pub outside_sent: u32,
+    /// The destination cannot confirm the entire set of required people.
+    /// Never turn these into reminders which any reply could dismiss.
+    #[serde(default)]
+    pub unverified_recipients: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,9 +535,9 @@ pub enum TaskFilter {
     /// Open or waiting, due strictly after the supplied second.
     DueAfter(i64),
     /// Project report only. Match a primary task in any current status
-    /// whose message date or effective deadline is in [start, end). These
-    /// are local week boundaries expressed in Unix seconds, not completion
-    /// timestamps. Requires a TeamTasks view, one account and a named project.
+    /// whose message, effective deadline, completion or reopening falls
+    /// in [start, end). Local week boundaries expressed in Unix seconds.
+    /// Requires a TeamTasks view, one account and a named project.
     Week {
         start: i64,
         end: i64,
@@ -586,6 +718,16 @@ pub struct OrganizerQuery {
 }
 
 impl OrganizerQuery {
+    /// Maximum mail rows or individual invoices in a monthly report.
+    pub const MAX_MONTH_ITEMS: usize = 10_000;
+
+    /// Apply the same limit to a live search, a saved view and a device
+    /// transfer. Surrounding whitespace is not part of the search.
+    pub fn valid_text(value: &str) -> bool {
+        let term = value.trim();
+        term.chars().count() <= 512 && !term.contains('\0')
+    }
+
     /// A missing owner or account must never widen a step lookup to all
     /// open steps. Direct storage queries apply the same restriction.
     pub fn step_owner_is_scoped(&self) -> bool {
@@ -637,6 +779,10 @@ pub struct OrganizerItem {
     /// in this account, including other months, statuses and pages.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub expense_matches: u32,
+    /// Same count as above for each independent additional invoice,
+    /// in its original order, including zeros for unnumbered invoices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_matches: Vec<u32>,
     pub reminder: Option<ReplyReminder>,
     /// Last successful one-click POST for this list (or this individual
     /// message in the detail view). The list may still send more mail.
@@ -650,6 +796,45 @@ pub struct OrganizerItem {
     pub file: Option<String>,
 }
 
+impl OrganizerItem {
+    /// A message explicitly opened on its own may have a private task even
+    /// when it is excluded from every organizer list and batch selection.
+    pub fn hidden_task_source(
+        message: MessageSummary,
+        role: crate::MailboxRole,
+        record: MessageRecord,
+        reminder: Option<ReplyReminder>,
+    ) -> Option<Self> {
+        use crate::MailboxRole;
+        if !message.flags.draft
+            && !matches!(
+                role,
+                MailboxRole::Drafts | MailboxRole::Trash | MailboxRole::Junk
+            )
+        {
+            return None;
+        }
+        if record.task.is_some()
+            || reminder.is_some_and(|r| r.message != message.id || r.account != message.account)
+        {
+            return None;
+        }
+        Some(Self {
+            count: 1,
+            unread: u32::from(!message.flags.seen),
+            bytes: u64::from(message.size),
+            unknown_sizes: u32::from(message.size == 0),
+            message,
+            record,
+            reminder,
+            expense_matches: 0,
+            additional_matches: Vec::new(),
+            unsubscribe_requested_at: None,
+            file: None,
+        })
+    }
+}
+
 fn is_zero(value: &u32) -> bool {
     *value == 0
 }
@@ -658,9 +843,19 @@ fn is_zero(value: &u32) -> bool {
 pub struct OrganizerPage {
     pub items: Vec<OrganizerItem>,
     pub next: Option<OrganizerCursor>,
+    /// Equal, nonempty tokens across pages of a dated expense report
+    /// identify the same claim inputs (mail ID, date, subject, sender,
+    /// local record and duplicate counts). Other mail can still change.
+    /// Absent on backends that cannot prove this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expense_snapshot: Option<String>,
     /// Across all pages. A subscription counts as one row.
     pub rows: u32,
     pub messages: u32,
+    /// Active invoice lines across all matching messages for SameNumber.
+    /// The message cursor and row count remain independent of this total.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub matching_receipts: u32,
     pub bytes: u64,
     pub unknown_sizes: u32,
 }
@@ -716,6 +911,7 @@ mod tests {
             title: "Review".into(),
             person: "\u{200b}".into(),
             done: false,
+            ..Default::default()
         };
         assert!(old.is_valid());
     }
@@ -838,11 +1034,13 @@ mod tests {
             title: "定稿".into(),
             person: "Chen".into(),
             done: true,
+            ..Default::default()
         };
         let second = TaskStep {
             title: "分发".into(),
             person: "Kai".into(),
             done: false,
+            ..Default::default()
         };
         let mut task = MailTask {
             steps: vec![first, second],
@@ -888,6 +1086,7 @@ mod tests {
                 currency: "CNY".into(),
                 number: label.into(),
                 note: String::new(),
+                ..Expense::default()
             }),
             ..MessageRecord::default()
         };

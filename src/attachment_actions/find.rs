@@ -25,30 +25,15 @@ pub(crate) enum TextMatch {
 }
 
 impl AttachmentActions {
-    pub(crate) async fn find_local_text(
+    async fn checked_text_source(
         self,
         source: AttachmentRef,
         attachment: Attachment,
-        term: &str,
-        remaining: &mut u64,
-    ) -> Result<TextMatch, Message> {
-        if *remaining == 0 || attachment.size > LocalAttachmentPreview::MAX_BYTES {
-            return Ok(TextMatch::Limit);
-        }
-        if source.part != attachment.part || source.part.0.starts_with("secure:") {
-            return Ok(TextMatch::Protected);
-        }
-        let read = self
-            .store
-            .local_attachment_preview(source.clone(), *remaining)
-            .await?;
-        *remaining = remaining.saturating_sub(read.inspected);
-        let Some(bytes) = read.data else {
-            return Ok(TextMatch::NotLocal);
-        };
+        bytes: fluxmail_proto::Bytes,
+    ) -> Result<Result<AttachmentData, TextMatch>, Message> {
         if !u64::try_from(bytes.0.len()).is_ok_and(|size| size <= LocalAttachmentPreview::MAX_BYTES)
         {
-            return Ok(TextMatch::Limit);
+            return Ok(Err(TextMatch::Limit));
         }
         let data = AttachmentData::from_part(
             source.message,
@@ -71,8 +56,36 @@ impl AttachmentActions {
             evaluate_action(&report, AttachmentAction::Preview),
             PolicyDecision::Allow
         ) {
+            return Ok(Err(TextMatch::Protected));
+        }
+        Ok(Ok(data))
+    }
+
+    pub(crate) async fn find_local_text(
+        self,
+        source: AttachmentRef,
+        attachment: Attachment,
+        term: &str,
+        remaining: &mut u64,
+    ) -> Result<TextMatch, Message> {
+        if *remaining == 0 || attachment.size > LocalAttachmentPreview::MAX_BYTES {
+            return Ok(TextMatch::Limit);
+        }
+        if source.part != attachment.part || source.part.0.starts_with("secure:") {
             return Ok(TextMatch::Protected);
         }
+        let read = self
+            .store
+            .local_attachment_preview(source.clone(), *remaining)
+            .await?;
+        *remaining = remaining.saturating_sub(read.inspected);
+        let Some(bytes) = read.data else {
+            return Ok(TextMatch::NotLocal);
+        };
+        let data = match self.checked_text_source(source, attachment, bytes).await? {
+            Ok(data) => data,
+            Err(reason) => return Ok(reason),
+        };
         let term = term.to_owned();
         let result = blocking(move || {
             let format = classify_format(&data.attachment, sniff_magic_mime(&data.bytes));
@@ -102,6 +115,51 @@ impl AttachmentActions {
         .await
         .map_err(|e| Message::Internal(e.to_string()))?;
         Ok(result)
+    }
+
+    async fn paragraph_source(
+        self,
+        source: AttachmentRef,
+        attachment: Attachment,
+        remaining: &mut u64,
+    ) -> Result<Result<AttachmentData, TextMatch>, Message> {
+        if *remaining == 0 || attachment.size > LocalAttachmentPreview::MAX_BYTES {
+            return Ok(Err(TextMatch::Limit));
+        }
+        if source.part != attachment.part || source.part.0.starts_with("secure:") {
+            return Ok(Err(TextMatch::Protected));
+        }
+        let read = self
+            .store
+            .local_attachment_preview(source.clone(), *remaining)
+            .await?;
+        *remaining = remaining.saturating_sub(read.inspected);
+        let Some(bytes) = read.data else {
+            return Ok(Err(TextMatch::NotLocal));
+        };
+        self.checked_text_source(source, attachment, bytes).await
+    }
+
+    pub(crate) async fn local_paragraphs(
+        self,
+        source: AttachmentRef,
+        attachment: Attachment,
+        remaining: &mut u64,
+    ) -> Result<Vec<String>, Message> {
+        let data = self
+            .paragraph_source(source, attachment, remaining)
+            .await?
+            .map_err(|reason| {
+                Message::Label(match reason {
+                    TextMatch::Protected => "attachments.versions.blocked",
+                    TextMatch::Limit => "attachments.versions.large",
+                    _ => "attachments.versions.local",
+                })
+            })?;
+        blocking(move || crate::attachment_preview::paragraphs::read(&data.attachment, &data.bytes))
+            .await
+            .map_err(|e| Message::Internal(e.to_string()))?
+            .map_err(Message::Label)
     }
 }
 

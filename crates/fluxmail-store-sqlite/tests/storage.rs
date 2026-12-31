@@ -2157,6 +2157,36 @@ fn gmail_classifications_match_exact_all_mail_keywords_or_the_star_flag() {
 }
 
 /// A message with the headers that link it to others.
+#[test]
+fn direct_reply_candidates_obey_account_and_exact_parent_even_for_shared_threads() {
+    let mut db = SqliteStorage::open_in_memory().unwrap();
+    let (one, _) = account_with_inbox(&mut db, "one@org.test", 0);
+    let (two, _) = account_with_inbox(&mut db, "two@org.test", 0);
+    for account in [one, two] {
+        let sent = upsert(&mut db, account, &record("Sent", MailboxRole::Sent))
+            .mailbox
+            .id;
+        let rows = db
+            .insert_messages(
+                sent,
+                vec![
+                    linked("direct@x", 100, &["ticket@x"], &["ticket@x"]),
+                    linked("branch@x", 200, &["other@x"], &["ticket@x", "other@x"]),
+                    linked("unrelated@x", 300, &[], &[]),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            db.direct_replies(account, "ticket@x").unwrap(),
+            [rows.added[0].id]
+        );
+        assert_eq!(
+            db.direct_replies(account, "other@x").unwrap(),
+            [rows.added[1].id]
+        );
+    }
+}
+
 fn linked(message_id: &str, date: i64, in_reply_to: &[&str], references: &[&str]) -> NewMessage {
     NewMessage {
         uid: u32::try_from(date).unwrap(),
@@ -3112,6 +3142,7 @@ fn private_records_and_one_click_requests_return_only_with_their_own_mailbox() {
             note: "Station".to_owned(),
             currency: "CNY".to_owned(),
             hundredths: Some(400),
+            ..Expense::default()
         }),
         ..Default::default()
     };
@@ -5603,6 +5634,154 @@ fn queued(account: AccountId, compose: u64, subject: &str, queued_at: i64) -> Ne
 }
 
 #[test]
+fn merge_history_is_atomic_scoped_and_keeps_reports_separate_from_manual_confirmation() {
+    use fluxmail_proto::MergeStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("merge.sqlite");
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    let (account, ids) = account_with_inbox(&mut storage, "ada@example.com", 2);
+    let mailbox = storage
+        .account(account)
+        .unwrap()
+        .unwrap()
+        .mailbox_fingerprint();
+    let entry = |first, message_id: &str| {
+        Some(engine::NewMerge {
+            first,
+            mailbox: mailbox.clone(),
+            sender: "ada@example.com".into(),
+            identity: IdentityId::new(1),
+            message_id: message_id.into(),
+        })
+    };
+    let mut invalid = queued(account, 1, "Bad", 100);
+    invalid.to.clear();
+    assert!(
+        storage
+            .enqueue_recorded(
+                invalid,
+                vec![],
+                None,
+                None,
+                None,
+                entry(None, "invalid@local")
+            )
+            .is_err()
+    );
+    assert!(storage.outbox(None).unwrap().is_empty());
+    let enqueue = |storage: &mut SqliteStorage, first, message_id| {
+        storage
+            .enqueue_recorded(
+                queued(account, 1, "Training", 100),
+                vec![],
+                None,
+                None,
+                None,
+                entry(first, message_id),
+            )
+            .unwrap()
+            .item
+            .id
+    };
+    let first = enqueue(&mut storage, None, "one@example.com");
+    let second = enqueue(&mut storage, Some(first), "two@example.com");
+    let last = enqueue(&mut storage, None, "three@example.com");
+    storage.finish_outbox(first, MergeStatus::Sent).unwrap();
+    storage.delete_outbox(second).unwrap();
+    storage.finish_outbox(last, MergeStatus::Canceled).unwrap();
+    assert!(
+        !storage
+            .confirm_merge(account, "another mailbox", first, None, Some(123))
+            .unwrap()
+    );
+    assert!(
+        storage
+            .confirm_merge(account, &mailbox, first, None, Some(123))
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .confirm_merge(account, &mailbox, first, None, Some(124))
+            .unwrap()
+    );
+    let mdn = |recipient: &str| {
+        format!(
+            concat!(
+                "Content-Type: multipart/report; boundary=x\r\n\r\n--x\r\n",
+                "Content-Type: message/disposition-notification\r\n\r\n",
+                "Original-Message-ID: <two@example.com>\r\nFinal-Recipient: rfc822; {}\r\n",
+                "Disposition: manual-action/MDN-sent-manually; displayed\r\n\r\n--x--\r\n",
+            ),
+            recipient
+        )
+        .into_bytes()
+    };
+    storage
+        .set_message_body(ids[0], mdn("elsewhere@example.org"), String::new())
+        .unwrap();
+    assert!(
+        !storage
+            .merge_history(account, &mailbox, Some(last))
+            .unwrap()
+            .unwrap()
+            .rows[1]
+            .receipt
+    );
+    storage
+        .set_message_body(ids[1], mdn("bob@example.org"), String::new())
+        .unwrap();
+    let mut bounce = message(3, 145);
+    bounce.raw=Some(concat!(
+        "Content-Type: multipart/report; boundary=x\r\n\r\n--x\r\n",
+        "Content-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; mx.example\r\n\r\n",
+        "Final-Recipient: rfc822; bob@example.org\r\nAction: failed\r\nStatus: 5.1.1\r\n\r\n",
+        "--x\r\nContent-Type: text/rfc822-headers\r\n\r\nMessage-ID: <one@example.com>\r\n\r\n--x--\r\n"
+    ).as_bytes().to_vec());
+    let inbox = storage
+        .mailboxes(Some(account))
+        .unwrap()
+        .first()
+        .unwrap()
+        .mailbox
+        .id;
+    storage.insert_messages(inbox, vec![bounce]).unwrap();
+    drop(storage);
+    let mut storage = SqliteStorage::open(&path).unwrap();
+    assert!(
+        storage
+            .merge_history(account, "other", None)
+            .unwrap()
+            .is_none()
+    );
+    let newest = storage
+        .merge_history(account, &mailbox, None)
+        .unwrap()
+        .unwrap();
+    assert!(newest.has_older);
+    assert_eq!(newest.rows[0].status, MergeStatus::Canceled);
+    let prior = storage
+        .merge_history(account, &mailbox, Some(newest.batch))
+        .unwrap()
+        .unwrap();
+    assert!(!prior.has_older);
+    assert_eq!(prior.batch, first);
+    assert_eq!(prior.rows.len(), 2);
+    assert_eq!(prior.rows[0].status, MergeStatus::Sent);
+    assert_eq!(prior.rows[0].confirmed_at, Some(123));
+    assert!(prior.rows[0].bounced && !prior.rows[0].receipt);
+    assert_eq!(prior.rows[1].status, MergeStatus::Unknown);
+    assert_eq!(prior.rows[1].confirmed_at, None);
+    assert!(prior.rows[1].receipt && !prior.rows[1].bounced);
+    storage.delete_account(account).unwrap();
+    assert!(
+        storage
+            .merge_history(account, &mailbox, None)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn the_outbox_keeps_everything_needed_to_send_or_save_in_order() {
     let mut storage = SqliteStorage::open_in_memory().unwrap();
     let ada = storage
@@ -7985,6 +8164,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
         identity: identity.id,
         attendee: record.attendees.first().unwrap().participant.clone(),
         request: Box::new(fluxmail_proto::Invitation {
+            transparent: None,
             method: fluxmail_proto::InvitationMethod::Request,
             uid: record.uid.clone(),
             sequence: record.sequence,
@@ -8087,6 +8267,26 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
     let proof = engine::InvitationProof {
         identity: identity.id,
         digest: [7; 32],
+        origin: None,
+        revision: None,
+    };
+    let legacy = serde_json::to_string(&proof).unwrap();
+    assert!(!legacy.contains("origin") && !legacy.contains("revision"));
+    assert_eq!(
+        serde_json::from_str::<engine::InvitationProof>(&legacy).unwrap(),
+        proof
+    );
+    let proof = engine::InvitationProof {
+        origin: Some([3; 32]),
+        revision: Some(engine::InvitationRevision {
+            event: fluxmail_proto::CalendarEventId::new(4),
+            instance: 90,
+            version: [2; 32],
+            prior_stamp: Some(80),
+            start: 100,
+            cancel: true,
+        }),
+        ..proof
     };
     let event = invitation_record(ada.id, "");
     let theirs = invitation_record(bob.id, "");
@@ -8106,15 +8306,18 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
         .unwrap();
     drop(storage);
     let mut storage = SqliteStorage::open(&path).unwrap();
+    let reopened = storage.outbox_entry(mail.item.id).unwrap().unwrap();
+    assert_eq!(reopened.meeting, Some(proof));
     assert_eq!(
-        storage.outbox_entry(mail.item.id).unwrap().unwrap().meeting,
-        Some(proof)
+        reopened.item.meeting_notice,
+        Some(fluxmail_proto::MeetingNotice::Cancel)
     );
     assert_eq!(
         storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
         None
     );
     let confirmed = engine::InvitationProof {
+        revision: None,
         digest: [8; 32],
         ..proof
     };
@@ -8136,6 +8339,18 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
         storage.invitation_proof(bob.id, &theirs.uid, "").unwrap(),
         None
     );
+
+    storage.forget_invitation_proof(bob.id, &event.uid).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        Some(confirmed)
+    );
+    storage.forget_invitation_proof(ada.id, &event.uid).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        None
+    );
+    assert!(storage.confirm_invitation(&event, confirmed).unwrap());
 
     let mut updated = event.clone();
     updated.attendees.first_mut().unwrap().participant.status = ParticipationStatus::Accepted;
@@ -8707,6 +8922,7 @@ fn contact_roster_rolls_back_an_insert_on_late_failure_then_retries_without_losi
             rows: rows.to_vec(),
             expected: first.version.clone(),
             fill_empty: true,
+            replace_rows: Vec::new(),
         })
     };
     let failure = Connection::open(&path).unwrap();
@@ -12731,6 +12947,58 @@ fn a_domain_is_what_follows_the_last_at_sign() {
 }
 
 #[test]
+fn calendar_holds_persist_compare_and_release_without_calendar_rows() {
+    use fluxmail_proto::{CalendarHold, CalendarSlot};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("holds.sqlite");
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let (account, identity) = db
+        .insert_account_with_identity(&new_account("Ada", "ada@example.org"))
+        .unwrap();
+    let hold = CalendarHold {
+        id: 0,
+        account: account.id,
+        identity: identity.id,
+        sender: identity.address,
+        mailbox: account.mailbox_fingerprint(),
+        label: "On-site review".into(),
+        expires: 1500,
+        slots: vec![
+            CalendarSlot {
+                start: 1300,
+                end: 1700,
+                before: 300,
+                after: 0,
+            },
+            CalendarSlot {
+                start: 1800,
+                end: 2000,
+                before: 0,
+                after: 0,
+            },
+        ],
+    };
+    assert!(db.change_calendar_hold(300, None, Some(&hold)).unwrap());
+    drop(db);
+    let mut db = SqliteStorage::open(&path).unwrap();
+    let old = db.calendar_holds(1000).unwrap().into_iter().next().unwrap();
+    assert_eq!(old.slots, hold.slots);
+    assert!(old.id > 0);
+    let mut kept = old.clone();
+    kept.slots.truncate(1);
+    assert!(
+        db.change_calendar_hold(1000, Some(&old), Some(&kept))
+            .unwrap()
+    );
+    assert!(!db.change_calendar_hold(1000, Some(&old), None).unwrap());
+    assert_eq!(db.calendar_holds(1499).unwrap(), vec![kept]);
+    assert!(db.calendar_holds(1500).unwrap().is_empty());
+    assert!(db.calendar_events(0, 3000).unwrap().is_empty());
+    db.delete_account(account.id).unwrap();
+    assert!(db.calendar_holds(500).unwrap().is_empty());
+}
+
+#[test]
 fn calendars_and_events_persist_range_filtered_events_and_overrides() {
     use fluxmail_proto::{
         CalendarEvent, CalendarEventId, CalendarKind, EventOverride, EventReminder, EventStatus,
@@ -12767,6 +13035,8 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         all_day: false,
     };
     let event = CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,
         uid: "uid-1@example.org".to_owned(),
@@ -12778,6 +13048,7 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         recurrence: Some("FREQ=DAILY;COUNT=3".to_owned()),
         exdates: vec![at(1_000)],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(86_400 + 1_000),
             start: Some(at(86_400 + 2_000)),
             end: None,
@@ -12839,6 +13110,40 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         ..event.clone()
     };
     let far = storage.insert_calendar_event(&far).unwrap();
+    // Comparing a whole schedule precedes either an insert or update. The
+    // last row has changed since review and none of the three may be applied.
+    let mut changed = inserted.clone();
+    changed.summary = "Reissued".to_owned();
+    let mut stale = far.clone();
+    stale.updated += 1;
+    let changes = [
+        fluxmail_proto::ScheduleChange {
+            previous: None,
+            incoming: Box::new(CalendarEvent {
+                uid: "extra".into(),
+                ..event.clone()
+            }),
+        },
+        fluxmail_proto::ScheduleChange {
+            previous: Some(Box::new(inserted.clone())),
+            incoming: Box::new(changed),
+        },
+        fluxmail_proto::ScheduleChange {
+            previous: Some(Box::new(stale)),
+            incoming: Box::new(far.clone()),
+        },
+    ];
+    assert!(!storage.apply_calendar_schedule(&changes).unwrap());
+    assert!(
+        storage
+            .calendar_event_by_uid(calendar.id, "extra")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        storage.calendar_event(inserted.id).unwrap().as_ref(),
+        Some(&inserted)
+    );
     let near: Vec<CalendarEventId> = storage
         .calendar_events(0, 10_000)
         .unwrap()
@@ -13152,6 +13457,8 @@ fn an_account_deletion_takes_its_calendars_along_or_not_at_all() {
             .unwrap();
         storage
             .insert_calendar_event(&CalendarEvent {
+                schedule: None,
+                transparent: false,
                 id: CalendarEventId::new(0),
                 calendar: calendar.id,
                 uid: "meet@example.org".to_owned(),

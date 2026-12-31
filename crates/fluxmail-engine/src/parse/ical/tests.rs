@@ -668,6 +668,8 @@ RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=6\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     };
     let from = start.seconds;
     let event = fluxmail_proto::CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: fluxmail_proto::CalendarEventId::new(1),
         calendar: fluxmail_proto::CalendarId::new(1),
         uid: invitation.uid,
@@ -884,6 +886,8 @@ fn exported_at(name: &str, walls: &[i64]) -> String {
         .map(|&seconds| {
             let at = |seconds| instant(seconds, EventZone::Named(name.to_owned()));
             CalendarEvent {
+                schedule: None,
+                transparent: false,
                 id: CalendarEventId::new(1),
                 calendar: CalendarId::new(1),
                 uid: format!("{seconds}@example.org"),

@@ -228,6 +228,7 @@ impl Book {
                 name: Some(0),
                 address: Some(1),
                 values,
+                ..Mapping::default()
             },
             ids,
         ))

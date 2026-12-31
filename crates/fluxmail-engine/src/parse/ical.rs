@@ -1323,6 +1323,9 @@ fn read_event(event: &Component, method: InvitationMethod, zones: &Zones) -> Opt
         );
     }
     Some(Invitation {
+        transparent: event
+            .line("TRANSP")
+            .map(|line| line.value.trim().eq_ignore_ascii_case("TRANSPARENT")),
         method,
         uid,
         sequence: event

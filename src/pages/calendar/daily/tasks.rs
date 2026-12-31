@@ -405,7 +405,7 @@ impl Tasks {
                     .ok_or("calendar.team.daily.no_date")?,
             }))
         });
-        let now = planner.daily.now;
+        let now = planner.now;
         let day = Pager::new();
         let late = Pager::new();
         let due = day.rows(store, scope, now, Group::Day);

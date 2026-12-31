@@ -63,6 +63,14 @@ impl MemoryStorage {
     }
 }
 
+struct MergeRecord {
+    account: AccountId,
+    mailbox: String,
+    batch: OutboxId,
+    message_id: String,
+    delivery: fluxmail_proto::MergeDelivery,
+}
+
 #[derive(Default)]
 struct StorageData {
     accounts: Vec<Account>,
@@ -75,6 +83,8 @@ struct StorageData {
     identities: Vec<Identity>,
     dkim_setups: Vec<DkimSetup>,
     outbox: Vec<OutboxRow>,
+    merges: Vec<MergeRecord>,
+    sent_elsewhere: HashMap<MessageId, Vec<(AccountId, OutboxId)>>,
     keys: Vec<HeldKey>,
     peers: Vec<AutocryptPeer>,
     /// The accounts whose `Autocrypt` header says `prefer-encrypt=mutual`.
@@ -100,6 +110,8 @@ struct StorageData {
     invitations: HashMap<(AccountId, String, String), InvitationRecord>,
     invitation_proofs: HashMap<(AccountId, String, String), crate::InvitationProof>,
     calendars: Vec<Calendar>,
+    calendar_holds: Vec<fluxmail_proto::CalendarHold>,
+    last_hold: i64,
     calendar_events: Vec<CalendarEvent>,
     calendar_sources: calendar_sources::Links,
     calendar_reminder_fires: HashMap<(CalendarEventId, i64, u32), crate::CalendarReminderFire>,
@@ -226,6 +238,7 @@ impl KeptMarks {
 
 /// What is kept of a message of a mailbox its account switched away from.
 struct Parked {
+    required_replies: Vec<String>,
     account: AccountId,
     /// The mailbox it was in, and its folder there.
     opened: String,
@@ -332,6 +345,7 @@ impl StorageData {
                     continue;
                 }
                 self.parked.push(Parked {
+                    required_replies: message.required_replies.clone(),
                     account: id,
                     opened: opened.clone(),
                     folder: mailbox.remote.clone(),
@@ -358,6 +372,7 @@ impl StorageData {
 }
 
 struct StoredMessage {
+    required_replies: Vec<String>,
     record: fluxmail_proto::MessageRecord,
     unsubscribe_requested_at: Option<i64>,
     summary: MessageSummary,
@@ -659,6 +674,22 @@ impl StorageData {
             .find(|mailbox| mailbox.mailbox.id == id)
     }
 
+    fn merge_notice(&mut self, account: AccountId, report: &fluxmail_proto::Report) {
+        let Some(owner) = self.accounts.iter().find(|owner| owner.id == account) else {
+            return;
+        };
+        let Some(mailbox) =
+            crate::mailbox_evidence_key(owner, self.opened.get(&account).map(String::as_str))
+        else {
+            return;
+        };
+        for row in &mut self.merges {
+            if row.account == account && row.mailbox == mailbox {
+                crate::NewMerge::apply_report(&mut row.delivery, &row.message_id, report);
+            }
+        }
+    }
+
     fn account_exists(&self, id: AccountId) -> bool {
         self.accounts.iter().any(|account| account.id == id)
     }
@@ -809,6 +840,7 @@ impl StorageData {
     fn drop_messages(&mut self, ids: &[MessageId]) {
         let before = self.messages.len();
         for &id in ids {
+            self.sent_elsewhere.remove(&id);
             let Some(at) = self
                 .messages
                 .iter()
@@ -929,6 +961,29 @@ impl StorageData {
         holder: MessageId,
         marked: &mut BTreeSet<MessageId>,
     ) -> bool {
+        // A taken UID alone can transfer marks, but cannot prove which
+        // message someone answered. Require the same actual server object.
+        if let Some((old, from)) = self.location(id)
+            && let Some((kept, to)) = self.location(holder)
+            && !from.local
+            && !to.local
+            && old.summary.flags.draft == kept.summary.flags.draft
+            && old
+                .remote_id
+                .as_ref()
+                .or(old.email_id.as_ref())
+                .is_some_and(|key| !key.is_empty())
+            && same_server_message(old, kept)
+        {
+            if let Some(sent) = self.sent_elsewhere.remove(&id) {
+                self.sent_elsewhere.entry(holder).or_default().extend(sent);
+            }
+            for row in &mut self.outbox {
+                if row.entry.reply_source() == Some(fluxmail_proto::ReplySource::Original(id)) {
+                    row.entry.reply_of = Some(holder);
+                }
+            }
+        }
         let marks = self.location(id).map(|(message, _)| message.marks());
         if let Some(marks) = marks
             && self.add_marks(holder, marks)
@@ -984,7 +1039,12 @@ impl StorageData {
         } else {
             self.reminders.push(reminder);
         }
+        let required = self
+            .location(id)
+            .map(|(row, _)| row.required_replies.clone())
+            .unwrap_or_default();
         if let Some(message) = self.message_mut(holder) {
+            message.required_replies = required;
             message.summary.follow_up = Some(fluxmail_proto::FollowUp {
                 due: Some(reminder.due),
                 completed: None,
@@ -1778,6 +1838,12 @@ impl Storage for MemoryStorage {
         data.last_sync.remove(&id);
         let before = data.accounts.len();
         data.accounts.retain(|account| account.id != id);
+        data.merges.retain(|row| row.account != id);
+        data.sent_elsewhere.retain(|_, sent| {
+            sent.retain(|(sender, _)| *sender != id);
+            !sent.is_empty()
+        });
+        data.calendar_holds.retain(|hold| hold.account != id);
         data.prefer_encrypt.remove(&id);
         data.contact_scans.remove(&id);
         data.answered_receipts.retain(|(owner, ..)| *owner != id);
@@ -2722,6 +2788,9 @@ impl Storage for MemoryStorage {
             if held {
                 continue;
             }
+            if let Some(report) = new.raw.as_deref().and_then(crate::NewMerge::report) {
+                data.merge_notice(account, &report);
+            }
             let uid = if new.pending {
                 data.placeholder_uid(mailbox)?
             } else if numbered {
@@ -2765,6 +2834,7 @@ impl Storage for MemoryStorage {
             };
             let generation = data.catalog.changed();
             data.messages.push(StoredMessage {
+                required_replies: Vec::new(),
                 record: Default::default(),
                 unsubscribe_requested_at: None,
                 generation,
@@ -3675,6 +3745,8 @@ impl Storage for MemoryStorage {
                         .flat_map(|event| &event.overrides)
                         .any(|change| change.message == Some(id))
                     && source.unsubscribe_requested_at.is_none()
+                    && !data.sent_elsewhere.contains_key(&id)
+                    && !data.outbox.iter().any(|row| row.entry.reply_of == Some(id))
                     && !data.reminders.iter().any(|r| r.message == id))
             {
                 continue;
@@ -3796,6 +3868,22 @@ impl Storage for MemoryStorage {
             .map(|(message, _)| message.links.clone()))
     }
 
+    fn direct_replies(
+        &self,
+        account: AccountId,
+        original: &str,
+    ) -> Result<Vec<MessageId>, StorageError> {
+        Ok(locked(&self.0)
+            .messages
+            .iter()
+            .filter(|message| {
+                message.summary.account == account
+                    && message.links.in_reply_to.iter().any(|id| id == original)
+            })
+            .map(|message| message.summary.id)
+            .collect())
+    }
+
     fn messages_by_message_id(
         &self,
         mailbox: MailboxId,
@@ -3903,6 +3991,7 @@ impl Storage for MemoryStorage {
                 data.ascending_uid(to)?
             };
             let mut copy = StoredMessage {
+                required_replies: Vec::new(),
                 record: Default::default(),
                 unsubscribe_requested_at: None,
                 summary: source.summary.clone(),
@@ -4063,6 +4152,7 @@ impl Storage for MemoryStorage {
         raw: Vec<u8>,
         preview: String,
     ) -> Result<Option<MessageSummary>, StorageError> {
+        let notice = crate::NewMerge::report(&raw);
         let mut data = locked(&self.0);
         let Some((message, clock)) = data.message_and_clock(id) else {
             return Ok(None);
@@ -4079,6 +4169,9 @@ impl Storage for MemoryStorage {
         }
         message.summary.preview = Some(preview);
         let summary = message.summary.clone();
+        if let Some(report) = notice {
+            data.merge_notice(summary.account, &report);
+        }
         if replacing {
             data.forget_usage(id);
         }
@@ -4774,7 +4867,7 @@ impl Storage for MemoryStorage {
         Ok(locked(&self.0)
             .messages
             .iter()
-            .filter_map(|row| Some((row.summary.id, row.record.task.as_ref()?.remind_at?)))
+            .filter_map(|row| Some((row.summary.id, row.record.task.as_ref()?.next_alarm()?)))
             .min_by_key(|(id, at)| (*at, *id)))
     }
 
@@ -4941,6 +5034,11 @@ impl Storage for MemoryStorage {
             .map(|item| (item.message, item))
             .collect();
         let state = |row: &StoredMessage| fluxmail_proto::RecordState {
+            required: if reminders.get(&row.summary.id).is_some_and(|r| !r.fired) {
+                row.required_replies.clone()
+            } else {
+                vec![]
+            },
             set_aside: row.summary.set_aside,
             snoozed_until: row.summary.snoozed_until,
             reply_due: reminders
@@ -4994,7 +5092,7 @@ impl Storage for MemoryStorage {
         let mut pending = Vec::new();
         for change in additions {
             let id = change.message;
-            let state = change.state;
+            let state = &change.state;
             let (row, folder) = data.location(id).ok_or(StorageError::Duplicate)?;
             let mut summary = row.summary.clone();
             if staged.contains_key(&id)
@@ -5032,10 +5130,20 @@ impl Storage for MemoryStorage {
             if !state.is_empty() {
                 changed.push(summary.clone());
             }
-            staged.insert(id, (combined, summary));
+            staged.insert(
+                id,
+                (
+                    combined,
+                    summary,
+                    state.reply_due.map(|_| state.required.clone()),
+                ),
+            );
         }
         for row in &mut data.messages {
-            if let Some((record, summary)) = staged.remove(&row.summary.id) {
+            if let Some((record, summary, required)) = staged.remove(&row.summary.id) {
+                if let Some(required) = required {
+                    row.required_replies = required;
+                }
                 row.record = record;
                 row.summary = summary;
             }
@@ -5562,6 +5670,7 @@ impl Storage for MemoryStorage {
                     due: Some(reminder.due),
                     completed: None,
                 });
+                message.required_replies = parked.required_replies;
                 data.reminders.push(ReplyReminder {
                     message: summary.id,
                     ..reminder
@@ -5851,6 +5960,7 @@ impl Storage for MemoryStorage {
             return Ok(false);
         };
         data.identities.retain(|identity| identity.id != id);
+        data.calendar_holds.retain(|hold| hold.identity != id);
         data.dkim_setups.retain(|setup| setup.identity != id);
         if gone.is_default
             && let Some(next) = data
@@ -5922,13 +6032,14 @@ impl Storage for MemoryStorage {
         Ok(deleted)
     }
 
-    fn enqueue_outbox_work(
+    fn enqueue_recorded(
         &mut self,
         new: NewOutbox,
         copies: Vec<NewCopy>,
         dispatch: Option<crate::InvitationDispatch>,
         supersedes: Option<OutboxId>,
         meeting: Option<crate::InvitationProof>,
+        merge: Option<crate::NewMerge>,
     ) -> Result<OutboxEntry, StorageError> {
         let mut data = locked(&self.0);
         #[cfg(test)]
@@ -5978,6 +6089,7 @@ impl Storage for MemoryStorage {
                 accepted: accepted(new.kind, &new.phase, &copies, false),
                 partial: false,
                 undelivered: undelivered(&copies, &OutboxState::Queued),
+                meeting_notice: meeting.and_then(crate::InvitationProof::notice),
                 invitation_reply: dispatch.as_ref().map(|reply| reply.choice.clone()),
             },
             dispatch,
@@ -5995,6 +6107,18 @@ impl Storage for MemoryStorage {
             uncertain: false,
             reached: false,
         };
+        if let Some(merge) = merge {
+            let delivery = merge
+                .delivery(&entry.item)
+                .ok_or_else(|| failure("invalid merge recipient"))?;
+            data.merges.push(MergeRecord {
+                account: entry.item.account,
+                batch: merge.first.unwrap_or(entry.item.id),
+                mailbox: merge.mailbox,
+                message_id: merge.message_id,
+                delivery,
+            });
+        }
         data.outbox.push(OutboxRow {
             entry: entry.clone(),
             raw: new.raw,
@@ -6173,12 +6297,93 @@ impl Storage for MemoryStorage {
         Ok(())
     }
 
-    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+    fn merge_history(
+        &self,
+        account: AccountId,
+        mailbox: &str,
+        before: Option<OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, StorageError> {
+        let data = locked(&self.0);
+        let rows = data.merges.iter().filter(|row| {
+            row.account == account
+                && row.mailbox == mailbox
+                && before.is_none_or(|id| row.batch < id)
+        });
+        let Some(batch) = rows.clone().map(|row| row.batch).max() else {
+            return Ok(None);
+        };
+        let has_older = rows.clone().any(|row| row.batch < batch);
+        let rows = rows
+            .filter(|row| row.batch == batch)
+            .map(|row| row.delivery.clone())
+            .collect();
+        Ok(Some(fluxmail_proto::MergeHistory {
+            batch,
+            rows,
+            has_older,
+        }))
+    }
+
+    fn confirm_merge(
+        &mut self,
+        account: AccountId,
+        mailbox: &str,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed_at: Option<i64>,
+    ) -> Result<bool, StorageError> {
         let mut data = locked(&self.0);
+        let Some(row) = data.merges.iter_mut().find(|row| {
+            row.account == account
+                && row.mailbox == mailbox
+                && row.delivery.id == id
+                && row.delivery.confirmed_at == previous
+        }) else {
+            return Ok(false);
+        };
+        row.delivery.confirmed_at = confirmed_at;
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn sent_elsewhere(&self, original: MessageId) -> Result<Vec<OutboxId>, StorageError> {
+        let data = locked(&self.0);
+        let mut ids: Vec<_> = data
+            .sent_elsewhere
+            .get(&original)
+            .into_iter()
+            .flatten()
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    fn finish_outbox(
+        &mut self,
+        id: OutboxId,
+        status: fluxmail_proto::MergeStatus,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if status == fluxmail_proto::MergeStatus::Sent
+            && let Some(row) = data.outbox.iter().find(|row| row.entry.item.id == id)
+            && let Some(fluxmail_proto::ReplySource::Original(original)) = row.entry.reply_source()
+            && let Some((message, _)) = data.location(original)
+            && message.summary.account != row.entry.item.account
+        {
+            let sender = row.entry.item.account;
+            data.sent_elsewhere
+                .entry(original)
+                .or_default()
+                .push((sender, id));
+        }
         let before = data.outbox.len();
         data.outbox.retain(|row| row.entry.item.id != id);
         let deleted = data.outbox.len() != before;
         if deleted {
+            if let Some(row) = data.merges.iter_mut().find(|row| row.delivery.id == id) {
+                row.delivery.status = status;
+            }
             data.writes += 1;
         }
         Ok(deleted)
@@ -6842,6 +7047,22 @@ impl Storage for MemoryStorage {
             .copied())
     }
 
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .invitation_proofs
+            .remove(&(account, uid.to_owned(), String::new()))
+            .is_some()
+        {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
     fn confirm_invitation(
         &mut self,
         record: &InvitationRecord,
@@ -6853,6 +7074,55 @@ impl Storage for MemoryStorage {
             return Ok(false);
         }
         data.invitation_proofs.insert(key, proof);
+        data.writes += 1;
+        Ok(true)
+    }
+
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError> {
+        Ok(locked(&self.0)
+            .calendar_holds
+            .iter()
+            .filter(|hold| hold.expires > now)
+            .cloned()
+            .collect())
+    }
+
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        if let Some(next) = next
+            && (next.expires <= now || next.id != expected.map_or(0, |hold| hold.id))
+        {
+            return Ok(false);
+        }
+        match (expected, next) {
+            (None, Some(next)) => {
+                let mut saved = next.clone();
+                data.last_hold += 1;
+                saved.id = data.last_hold;
+                data.calendar_holds.push(saved);
+            }
+            (Some(expected), replacement) if expected.expires > now => {
+                let Some(current) = data
+                    .calendar_holds
+                    .iter_mut()
+                    .find(|hold| *hold == expected)
+                else {
+                    return Ok(false);
+                };
+                if let Some(replacement) = replacement {
+                    *current = replacement.clone();
+                } else {
+                    data.calendar_holds.retain(|hold| hold != expected);
+                }
+            }
+            _ => return Ok(false),
+        }
+        data.calendar_holds.retain(|hold| hold.expires > now);
         data.writes += 1;
         Ok(true)
     }
@@ -6953,6 +7223,54 @@ impl Storage for MemoryStorage {
             .collect();
         events.sort_by_key(|event| event.start.seconds);
         Ok(events)
+    }
+
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError> {
+        let mut data = locked(&self.0);
+        let mut seen = HashSet::new();
+        if changes.is_empty() {
+            return Ok(false);
+        }
+        let current: std::collections::HashMap<_, _> = data
+            .calendar_events
+            .iter()
+            .map(|event| ((event.calendar, event.uid.as_str()), event))
+            .collect();
+        for change in changes {
+            let next = &change.incoming;
+            data.require_active_calendar(next.calendar)?;
+            let key = (next.calendar, next.uid.as_str());
+            if !seen.insert(key)
+                || current.get(&key).copied() != change.previous.as_deref()
+                || change
+                    .previous
+                    .as_ref()
+                    .is_some_and(|old| old.id != next.id)
+            {
+                return Ok(false);
+            }
+        }
+        let mut fresh = data.highest_calendar_event();
+        let replacements: HashMap<_, _> = changes
+            .iter()
+            .filter_map(|change| Some((change.previous.as_ref()?.id, &*change.incoming)))
+            .collect();
+        for old in &mut data.calendar_events {
+            if let Some(next) = replacements.get(&old.id) {
+                old.clone_from(next);
+            }
+        }
+        for change in changes.iter().filter(|change| change.previous.is_none()) {
+            let mut next = (*change.incoming).clone();
+            fresh += 1;
+            next.id = CalendarEventId::new(fresh);
+            data.calendar_events.push(next);
+        }
+        data.writes += 1;
+        Ok(true)
     }
 
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError> {
@@ -7472,10 +7790,26 @@ impl Storage for MemoryStorage {
         Ok(found)
     }
 
-    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError> {
+    fn required_replies(&self, message: MessageId) -> Result<Vec<String>, StorageError> {
+        Ok(locked(&self.0)
+            .location(message)
+            .map(|(row, _)| row.required_replies.clone())
+            .unwrap_or_default())
+    }
+
+    fn put_reply_reminder_for(
+        &mut self,
+        reminder: &ReplyReminder,
+        required: Option<&[String]>,
+    ) -> Result<(), StorageError> {
         let mut data = locked(&self.0);
         if data.location(reminder.message).is_none() {
             return Err(StorageError::backend(io::Error::other("no such message")));
+        }
+        if let Some(required) = required
+            && let Some(row) = data.message_mut(reminder.message)
+        {
+            row.required_replies = required.to_vec();
         }
         match data
             .reminders
@@ -7516,6 +7850,9 @@ impl Storage for MemoryStorage {
         data.reminders.retain(|held| held.message != message);
         let removed = data.reminders.len() != before;
         if removed {
+            if let Some(row) = data.message_mut(message) {
+                row.required_replies.clear();
+            }
             data.writes += 1;
         }
         Ok(removed)

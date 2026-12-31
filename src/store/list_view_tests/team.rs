@@ -3,8 +3,10 @@
 
 pub(super) mod attachments;
 pub(super) mod calendar;
+mod claims;
 pub(super) mod reading;
 mod sender;
+mod views;
 
 use std::sync::atomic::AtomicBool;
 
@@ -49,6 +51,8 @@ pub(super) fn fixture(store: Store) {
     attachments::fixture(store);
     calendar::fixture(store);
     reading::fixture(store);
+    claims::fixture(store);
+    views::fixture(store);
     on_host_event("check-sender", move |_| {
         store.run_operation(async move {
             check_sender(store).await;
@@ -65,7 +69,8 @@ pub(super) fn fixture(store: Store) {
     });
 }
 
-pub(super) fn before_page() {
+pub(super) fn before_page(query: &fluxmail_proto::OrganizerQuery) {
+    claims::before_page(query);
     if let Some(store) = SWITCH.take() {
         store.apply(Event::AccountUpdated(mailbox("second", "Ada")));
     }
@@ -295,6 +300,7 @@ fn delegated_receipt_claims_and_native_status_confirmations_expire_on_switch() {
         currency: "EUR".to_owned(),
         hundredths: Some(1234),
         note: String::new(),
+        ..Expense::default()
     });
     db.set_message_record(MESSAGE, &row).unwrap();
     app.press("role:button[Receipts]").unwrap();
@@ -505,7 +511,7 @@ async fn check_sender(store: Store) {
         let draft = crate::nav::new_draft(next_compose_id(), sender.account);
         assert!(matches!(
             store
-                .queue_composition(draft, how, &sender, Some(&policy))
+                .queue_composition(draft, how, &sender, Some(&policy), None)
                 .await,
             Err(Message::Label("compose.mailbox.changed"))
         ));

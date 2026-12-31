@@ -402,6 +402,12 @@ mod calendar_sources;
 #[path = "delegated_marks.rs"]
 mod delegated_marks;
 
+#[path = "merge_notices.rs"]
+mod merge_notices;
+
+#[path = "reply_deliveries.rs"]
+mod reply_deliveries;
+
 #[path = "removal_semantics.rs"]
 mod removal;
 

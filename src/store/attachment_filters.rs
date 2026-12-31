@@ -40,18 +40,26 @@ pub(crate) struct Preset {
 pub(super) struct Book(Vec<(Scope, Preset)>);
 
 impl Book {
+    pub(super) fn presets(&self, scope: &Scope) -> Vec<Preset> {
+        self.0
+            .iter()
+            .filter(|(owner, _)| owner == scope)
+            .map(|(_, preset)| preset.clone())
+            .collect()
+    }
+
     pub(super) fn load() -> Self {
         Storage::get_item(KEY)
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self) -> Result<(), &'static str> {
+    pub(super) fn save(&self) -> Result<(), &'static str> {
         let json = serde_json::to_string(self).map_err(|_| "attachment_preset.failed")?;
         Storage::set_item(KEY, json).map_err(|_| "attachment_preset.failed")
     }
 
-    fn apply(
+    pub(super) fn apply(
         &mut self,
         scope: &Scope,
         name: String,
@@ -79,21 +87,29 @@ impl Book {
 }
 
 impl Store {
+    fn filter_available(self, scope: &Scope) -> bool {
+        match scope {
+            Scope::All => self.accounts.with(|accounts| scope.present(accounts)),
+            Scope::Account(_) => self
+                .office_accounts
+                .with(|accounts| scope.present(accounts)),
+        }
+    }
+
     pub(crate) fn attachment_filter_scope(self, account: Option<AccountId>) -> Option<Scope> {
-        self.accounts.with(|accounts| match account {
-            Some(id) => accounts.iter().find(|a| a.id == id).map(Scope::mailbox),
-            None => (!accounts.is_empty()).then_some(Scope::All),
-        })
+        match account {
+            Some(id) => self
+                .office_accounts
+                .with(|accounts| accounts.iter().find(|a| a.id == id).map(Scope::mailbox)),
+            None => self.filter_available(&Scope::All).then_some(Scope::All),
+        }
     }
 
     pub(crate) fn attachment_filters(self, scope: &Scope) -> Vec<Preset> {
-        self.attachment_filters.with(|book| {
-            book.0
-                .iter()
-                .filter(|(owner, _)| owner == scope)
-                .map(|(_, preset)| preset.clone())
-                .collect()
-        })
+        if !self.filter_available(scope) {
+            return Vec::new();
+        }
+        self.attachment_filters.with(|book| book.presets(scope))
     }
 
     pub(crate) fn change_attachment_filter(
@@ -103,10 +119,7 @@ impl Store {
         expected: Option<&Filters>,
         new: Option<Filters>,
     ) -> Result<(), &'static str> {
-        if !self
-            .accounts
-            .with_untracked(|accounts| scope.present(accounts))
-        {
+        if !nsh_core::prelude::untracked(|| self.filter_available(scope)) {
             return Err("attachment_preset.changed");
         }
         let mut next = self.attachment_filters.get_untracked();
@@ -122,7 +135,10 @@ impl Store {
         let mut next = self.attachment_filters.get_untracked();
         let before = next.0.len();
         self.accounts.with_untracked(|accounts| {
-            next.0.retain(|(scope, _)| scope.present(accounts));
+            next.0.retain(|(scope, _)| match scope {
+                Scope::All => !accounts.is_empty(),
+                Scope::Account(key) => key.owner_present(accounts),
+            });
         });
         if next.0.len() != before {
             if let Err(key) = next.save() {

@@ -325,6 +325,9 @@ impl Engine {
                 .correspondence_stats(people)
                 .map(Response::CorrespondenceStats),
             Query::MessageSummary { id } => self.message_summary(id).map(Response::MessageSummary),
+            Query::ReplyActivity { source } => {
+                self.reply_activity(source).map(Response::ReplyActivity)
+            }
             Query::JunkFilter { account } => self.junk_filter(account).map(Response::JunkFilter),
             Query::SyncStates => {
                 let storage = self.shared.lock()?;
@@ -366,6 +369,24 @@ impl Engine {
                 .contact_group_review(id, &scope)
                 .map(Response::ContactGroupReview),
             Query::Calendars => self.calendars().map(Response::Calendars),
+            Query::CalendarRepeatPreview {
+                pattern,
+                from,
+                zone,
+            } => {
+                calendar::preview::times(*pattern, from, &zone).map(Response::CalendarRepeatPreview)
+            }
+            Query::CalendarHolds => self.calendar_holds().map(Response::CalendarHolds),
+            Query::CalendarScheduleNames { calendar } => self
+                .calendar_schedule_names(calendar)
+                .map(Response::CalendarScheduleNames),
+            Query::CalendarSchedule {
+                calendar,
+                source,
+                data,
+            } => self
+                .calendar_schedule(calendar, source, &data.0, None)
+                .map(Response::CalendarSchedule),
             Query::CalendarImportPreview { calendar, data } => self
                 .calendar_import(calendar, &data.0, None)
                 .map(Response::CalendarImportPreview),
@@ -379,6 +400,13 @@ impl Engine {
             } => self
                 .calendar_share(&occurrence, zone.as_deref(), include_location)
                 .map(Response::CalendarShare),
+            Query::CalendarMeetingReview {
+                account,
+                event,
+                instance,
+            } => self
+                .calendar_meeting_review(account, event, instance)
+                .map(Response::CalendarMeetingReview),
             Query::CalendarOrganizer {
                 account,
                 event,
@@ -502,6 +530,9 @@ impl Engine {
             Query::SavedSearches => self.saved_searches().map(Response::SavedSearches),
             Query::Tags => self.tags().map(Response::Tags),
             Query::Templates => self.templates().map(Response::Templates),
+            Query::MergeHistory { account, before } => self
+                .merge_history(account, before)
+                .map(Response::MergeHistory),
             Query::ContactMergeReview { source } => self
                 .contact_merge_review(&source)
                 .map(Response::ContactMergeReview),
@@ -509,6 +540,7 @@ impl Engine {
                 self.template_draft(&request).map(Response::TemplateDraft)
             }
             Query::ReplyReminders => self.reply_reminders().map(Response::ReplyReminders),
+            Query::ReplyAudience(id) => self.reply_audience(id).map(Response::ReplyAudience),
             Query::RetentionPreview(policy) => {
                 let (count, more) = self.retention_preview(policy)?;
                 Ok(Response::RetentionPreview { count, more })
@@ -575,6 +607,10 @@ impl Engine {
                 .task_labels(account, field, &text)
                 .map(Response::TaskLabels),
             Query::MessageRecord(id) => self.message_record(id).map(Response::MessageRecord),
+            Query::ReviewRegister(id) => self.review_register(id).map(Response::ReviewRegister),
+            Query::TransferMailbox(account) => self
+                .transfer_mailbox(account)
+                .map(Response::TransferMailbox),
             Query::RecordArchive(account) => {
                 self.record_archive(account).map(Response::RecordArchive)
             }
@@ -716,7 +752,8 @@ impl Engine {
                 rows,
                 expected,
                 fill_empty,
-            } => self.import_contact_roster(rows, expected, fill_empty),
+                replace_rows,
+            } => self.import_contact_roster(rows, expected, fill_empty, replace_rows),
             Command::AddContactGroup {
                 name,
                 members,
@@ -753,6 +790,15 @@ impl Engine {
                 enabled,
             } => self.save_calendar(id, name, color, enabled),
             Command::DeleteCalendar { id } => self.delete_calendar(id),
+            Command::ApplyCalendarSchedule {
+                calendar,
+                source,
+                data,
+                revision,
+                selected,
+            } => self
+                .calendar_schedule(calendar, source, &data.0, Some((revision, selected)))
+                .map(|_| ()),
             Command::ImportCalendar {
                 calendar,
                 data,
@@ -760,6 +806,18 @@ impl Engine {
             } => self
                 .calendar_import(calendar, &data.0, Some(expected))
                 .map(drop),
+            Command::ReviseCalendarMeeting { expected, change } => {
+                self.revise_calendar_meeting(&expected, change)
+            }
+            Command::HoldCalendarTimes { hold, zone } => self.hold_calendar_times(*hold, &zone),
+            Command::ChooseCalendarTime {
+                expected,
+                start,
+                zone,
+            } => self.decide_calendar_hold(*expected, Some((start, zone))),
+            Command::ReleaseCalendarTimes { expected } => {
+                self.decide_calendar_hold(*expected, None)
+            }
             Command::SaveCalendarEvent { draft } => self.save_calendar_event(draft),
             Command::RespondToCalendarInvitation {
                 occurrence,
@@ -817,12 +875,25 @@ impl Engine {
             } => self.set_quota(account, root, limits),
             Command::SetJunkFilter { account, enabled } => self.set_junk_filter(account, enabled),
             Command::Snooze { messages, until } => self.snooze(messages, until),
+            Command::SaveMailReview { expected, change } => {
+                self.save_mail_review(&expected, change)
+            }
             Command::SetMessageRecord {
                 message,
                 expected,
                 record,
             } => self.set_message_record(message, &expected, &record),
-            Command::SetSelectedTask { expected, task } => self.set_selected_task(&expected, task),
+            Command::SaveTaskVersions {
+                message,
+                expected,
+                record,
+                origins,
+            } => self.save_task_versions(message, &expected, &record, &origins),
+            Command::SetSelectedTask {
+                expected,
+                task,
+                hidden_folder,
+            } => self.set_selected_task(&expected, task, hidden_folder),
             Command::ChangeTaskSteps {
                 account,
                 selections,
@@ -863,6 +934,12 @@ impl Engine {
             Command::UpdateIdentity { id, fields } => self.update_identity(id, fields),
             Command::RemoveIdentity { id } => self.remove_identity(id),
             Command::SendMessage { draft, replaces } => self.send_message(draft, replaces),
+            Command::SendReviewedReply {
+                draft,
+                replaces,
+                timing,
+                reviewed,
+            } => self.send_reviewed_reply(draft, replaces, timing, &reviewed),
             Command::SendWithUndo {
                 draft,
                 replaces,
@@ -940,6 +1017,12 @@ impl Engine {
             Command::AddTemplate { name, draft } => self.add_template(&name, draft),
             Command::UpdateTemplate { id, name, draft } => self.update_template(id, &name, draft),
             Command::RemoveTemplate { id } => self.remove_template(id),
+            Command::ConfirmMergeDelivery {
+                account,
+                id,
+                previous,
+                confirmed,
+            } => self.confirm_merge(account, id, previous, confirmed),
             Command::SendMerge { request, receipt } => self.send_merge(request, None, receipt),
             Command::SendContactMerge {
                 request,
@@ -947,6 +1030,11 @@ impl Engine {
                 receipt,
             } => self.send_merge(request, Some(*selection), receipt),
             Command::SetReplyReminder { message, due } => self.set_reply_reminder(message, due),
+            Command::SetReplyAudience {
+                expected,
+                due,
+                required,
+            } => self.set_reply_audience(expected.message, due, Some((&expected, &required))),
             Command::CancelReplyReminder { message } => self.cancel_reply_reminder(message),
             Command::SetRetention { policy } => self.set_retention(policy),
             Command::RemoveRetention { mailbox } => self.remove_retention(mailbox),

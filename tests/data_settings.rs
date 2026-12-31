@@ -3,6 +3,12 @@
 //! Backups, export, import and automatic cleanup through the settings and the
 //! folder menu, with the real engine, SQLite and files on disk.
 
+#[path = "data_settings/preview.rs"]
+mod preview;
+
+#[path = "data_settings/views.rs"]
+mod views;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -1791,6 +1797,7 @@ fn seed_record(dir: &Path, source: bool) -> fluxmail_proto::MessageId {
             currency: "CNY".to_owned(),
             number: "INV-123".to_owned(),
             note: "Train".to_owned(),
+            ..Expense::default()
         }),
         ..Default::default()
     };
@@ -1935,6 +1942,116 @@ fn an_all_parked_record_export_does_not_say_the_account_has_no_records() {
         .unwrap();
     assert!(app.screen().file_requests().is_empty());
     assert!(app.screen().dialogs().is_empty());
+}
+
+#[test]
+fn an_unverifiable_recipient_skips_only_the_reminder_in_the_preview_and_final_result() {
+    use fluxmail_proto::{MailTask, MessageRecord, ReplyReminder};
+    const SKIPPED: &str =
+        "Skipped 1 reply reminder because this device couldn’t verify all required recipients.";
+    let source = tempdir().unwrap();
+    let target = tempdir().unwrap();
+    let output = tempdir().unwrap();
+    let path = output.path().join("handoff.json");
+    let mail = |dir: &Path, old: bool| {
+        let inbox = seed(dir).inbox;
+        let mut db = storage(dir);
+        let owner = db.mailbox(inbox).unwrap().unwrap().mailbox.account;
+        let sent = db
+            .create_local_mailbox(owner, vec!["Sent".into()], MailboxRole::Sent)
+            .unwrap()
+            .mailbox
+            .id;
+        let address = |value: &str| Correspondent {
+            name: None,
+            address: value.into(),
+        };
+        let sent_id = db
+            .insert_messages(
+                sent,
+                vec![NewMessage {
+                    from: Some(address(ADA)),
+                    to: vec![address(GRACE)],
+                    links: ThreadLinks {
+                        message_id: Some("work@example.org".into()),
+                        ..ThreadLinks::default()
+                    },
+                    ..message("Review our estimate", true)
+                }],
+            )
+            .unwrap()
+            .added
+            .first()
+            .unwrap()
+            .id;
+        if old {
+            db.set_message_record(
+                sent_id,
+                &MessageRecord {
+                    task: Some(MailTask {
+                        note: "Check the estimate".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.put_reply_reminder_for(
+                &ReplyReminder {
+                    message: sent_id,
+                    account: owner,
+                    due: 4_000_000_000,
+                    fired: false,
+                },
+                Some(&[GRACE.to_owned()]),
+            )
+            .unwrap();
+        } else {
+            account(&mut db, GRACE);
+        }
+        sent_id
+    };
+    mail(source.path(), true);
+    let id = mail(target.path(), false);
+    let mut app = open(source.path());
+    app.wait_for(SAVE_RECORDS).unwrap();
+    app.on_save_dialog(Some(path.clone())).unwrap();
+    app.answer_dialogs_myself();
+    app.press(SAVE_RECORDS).unwrap();
+    app.press("role:menuitem[ada@example.org]").unwrap();
+    app.wait_until("requested record export", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Choose location".to_owned()))
+        .unwrap();
+    wait_for(&mut app, "Records exported · Messages included 1");
+    drop(app);
+    let mut app = open(target.path());
+    app.on_open_dialog(vec![path.clone()]).unwrap();
+    app.answer_dialogs_myself();
+    app.press(LOAD_RECORDS).unwrap();
+    app.wait_until("partial import review", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    assert!(review.contains("New follow-ups · 1") && review.contains(SKIPPED));
+    assert!(!review.contains(GRACE));
+    app.answer_dialog(DialogAnswer::Press("Add records".to_owned()))
+        .unwrap();
+    wait_for(&mut app, SKIPPED);
+    app.on_open_dialog(vec![path]).unwrap();
+    app.press(LOAD_RECORDS).unwrap();
+    wait_for(&mut app, "No records to add");
+    wait_for(&mut app, SKIPPED);
+    drop(app);
+    let db = storage(target.path());
+    assert_eq!(
+        db.message_record(id).unwrap().unwrap().task.unwrap().note,
+        "Check the estimate"
+    );
+    assert!(db.reply_reminders().unwrap().is_empty());
 }
 
 #[test]
@@ -2479,4 +2596,56 @@ fn record_file_picker_refuses_settings_backups_and_oversized_files() {
             .expense
             .is_none()
     );
+}
+
+#[test]
+fn pasted_shared_records_show_the_delegate_and_recheck_it_after_confirmation() {
+    let dir = tempdir().unwrap();
+    let id = seed_record(dir.path(), false);
+    let mut app = open(dir.path());
+    app.answer_dialogs_myself();
+    let mut db = storage(dir.path());
+    let account = db.message_location(id).unwrap().unwrap().account;
+    let mut target = |address| {
+        db.set_account_settings(
+            account,
+            &ServerSettings::Graph(fluxmail_proto::GraphSettings {
+                mailbox: Some(EmailAddress::parse(address).unwrap()),
+            }),
+        )
+        .unwrap();
+    };
+    // The view still has the original login. Use the actual target read from
+    // storage for both the review and the final import.
+    target("travel-team@example.org");
+    let body = serde_json::json!({
+        "fluxmail_records": 1, "address": ADA, "graph_mailbox": "travel-team@example.org",
+        "entries": [{
+            "key": {"rfc_id":"ticket-321@example.org","sender":"travel@example.org","date":1700000000},
+            "folder": ["Receipts"],
+            "record": {"task":null,"expense":{"status":"submitted","hundredths":10025,
+                "currency":"CNY","number":"INV-123","note":"Train"}}
+        }]
+    });
+    app.set_clipboard(Some(body.to_string()));
+    app.press(PASTE_RECORDS).unwrap();
+    app.wait_until("preview shared records", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    let review = app.pending_dialog().unwrap();
+    assert!(review.title.as_deref().unwrap().contains(ADA));
+    assert!(
+        review
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("travel-team@example.org")
+    );
+    target("another-team@example.org");
+    app.answer_dialog(DialogAnswer::Press("Add records".into()))
+        .unwrap();
+    app.wait_for("text:/Mail or records changed after preview/")
+        .unwrap();
+    assert!(db.message_record(id).unwrap().unwrap().expense.is_none());
 }

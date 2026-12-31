@@ -172,8 +172,11 @@ fn rank(row: &OrganizerItem, view: &OrganizerView) -> Option<i64> {
         TaskFilter::DueAfter(at) => (active && due? > at).then(|| order(due)),
         TaskFilter::Week { start, end } => {
             let range = start..end;
-            (task.is_some()
-                && (range.contains(&m.date) || due.is_some_and(|at| range.contains(&at))))
+            task.is_some_and(|task| {
+                range.contains(&m.date)
+                    || due.is_some_and(|at| range.contains(&at))
+                    || task.active_during(start, end)
+            })
             .then_some(m.date)
         }
         TaskFilter::Undated => (active && due.is_none()).then_some(m.date),
@@ -262,24 +265,28 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
     if exact && (request.account.is_none() || term.is_empty()) {
         return OrganizerPage::default();
     }
-    let number = |row: &StoredMessage, include_ignored: bool| {
-        row.record
-            .expense
-            .as_ref()
-            .filter(|value| include_ignored || value.status != ExpenseStatus::Ignored)
-            .map(|value| Expense::number_key(&value.number))
-            .filter(|key| !key.is_empty())
+    let number = |line: &Expense| {
+        let key = Expense::number_key(&line.number);
+        (!key.is_empty()).then_some(key)
     };
     let mut counts = HashMap::new();
     if matches!(request.view, OrganizerView::Expenses(_)) {
         for row in data.messages.iter().filter(|row| eligible(row)) {
             if request.account.is_none_or(|id| row.summary.account == id)
-                && let Some(key) = number(row, false)
+                && let Some(bundle) = &row.record.expense
             {
-                *counts.entry((row.summary.account, key)).or_insert(0_u32) += 1;
+                for line in bundle
+                    .lines()
+                    .filter(|line| line.status != ExpenseStatus::Ignored)
+                {
+                    if let Some(key) = number(line) {
+                        *counts.entry((row.summary.account, key)).or_insert(0_u32) += 1;
+                    }
+                }
             }
         }
     }
+    let mut matching_receipts = 0;
     for stored in data.messages.iter().filter(|m| eligible(m)) {
         let m = &stored.summary;
         if selected
@@ -313,24 +320,24 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
                 .filter_map(|f| f.name.as_deref())
         };
         let contains = |text: &str| text.to_ascii_lowercase().contains(&term);
-        let matches_record =
-            || match &request.view {
-                OrganizerView::Tasks(_)
-                | OrganizerView::TeamTasks { .. }
-                | OrganizerView::StepTasks { .. }
-                | OrganizerView::SelectedTasks(_) => stored.record.task.as_ref().is_some_and(|t| {
-                    contains(&t.note)
-                        || contains(&t.project)
-                        || contains(&t.person)
-                        || t.steps
-                            .iter()
-                            .any(|step| contains(&step.title) || contains(&step.person))
-                }),
-                OrganizerView::Expenses(_) => stored.record.expense.as_ref().is_some_and(|e| {
-                    contains(&e.note) || contains(&e.number) || contains(&e.currency)
-                }),
-                _ => false,
-            };
+        let matches_record = || match &request.view {
+            OrganizerView::Tasks(_)
+            | OrganizerView::TeamTasks { .. }
+            | OrganizerView::StepTasks { .. }
+            | OrganizerView::SelectedTasks(_) => stored.record.task.as_ref().is_some_and(|t| {
+                contains(&t.note)
+                    || contains(&t.project)
+                    || contains(&t.person)
+                    || t.steps
+                        .iter()
+                        .any(|step| contains(&step.title) || contains(&step.person))
+            }),
+            OrganizerView::Expenses(_) => stored.record.expense.as_ref().is_some_and(|e| {
+                e.lines()
+                    .any(|e| contains(&e.note) || contains(&e.number) || contains(&e.currency))
+            }),
+            _ => false,
+        };
         if !(exact
             || term.is_empty()
             || sender.contains(&term)
@@ -350,6 +357,7 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             message: m.clone(),
             record: stored.record.clone(),
             expense_matches: 0,
+            additional_matches: Vec::new(),
             reminder: data.reminders.iter().find(|r| r.message == m.id).cloned(),
             unsubscribe_requested_at: None,
             count: 1,
@@ -419,27 +427,53 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             OrganizerView::Expenses(filter) => {
                 row.file = receipt_name(stored).map(ToOwned::to_owned);
                 let ignored = *filter == ExpenseFilter::Status(ExpenseStatus::Ignored);
-                let key = number(stored, ignored);
-                if let Some(key) = &key {
-                    row.expense_matches = counts
-                        .get(&(m.account, key.clone()))
-                        .copied()
-                        .unwrap_or_default()
-                        .saturating_sub(u32::from(!ignored));
+                let bundle = row.record.expense.as_ref();
+                if let Some(bundle) = bundle {
+                    let duplicates = |line: &Expense| {
+                        let active = line.status != ExpenseStatus::Ignored;
+                        if !(active || ignored) {
+                            return 0;
+                        }
+                        number(line)
+                            .and_then(|key| counts.get(&(m.account, key)))
+                            .copied()
+                            .unwrap_or_default()
+                            .saturating_sub(u32::from(active))
+                    };
+                    let mut counts = bundle.lines().map(duplicates);
+                    row.expense_matches = counts.next().unwrap_or_default();
+                    row.additional_matches = counts.collect();
                 }
-                let status = row.record.expense.as_ref().map(|e| e.status);
                 let candidate = candidate(stored)
                     && data
                         .listed_matching_copy(stored, |other| eligible(other) && candidate(other))
                     && !siblings().any(|other| eligible(other) && other.record.expense.is_some());
                 let matches = match filter {
-                    ExpenseFilter::All => status.map_or(candidate, |s| s != ExpenseStatus::Ignored),
-                    ExpenseFilter::Unreviewed => status.is_none() && candidate,
-                    ExpenseFilter::Duplicates => row.expense_matches > 0,
-                    ExpenseFilter::SameNumber { except } => {
-                        m.id != *except && key.as_ref() == Some(&term)
+                    ExpenseFilter::All => bundle.map_or(candidate, |e| {
+                        e.lines().any(|line| line.status != ExpenseStatus::Ignored)
+                    }),
+                    ExpenseFilter::Unreviewed => bundle.is_none() && candidate,
+                    ExpenseFilter::Duplicates => {
+                        row.expense_matches > 0 || row.additional_matches.iter().any(|v| *v > 0)
                     }
-                    ExpenseFilter::Status(wanted) => status == Some(*wanted),
+                    ExpenseFilter::SameNumber { except } => {
+                        if m.id == *except {
+                            continue;
+                        }
+                        let matched = bundle
+                            .into_iter()
+                            .flat_map(Expense::lines)
+                            .filter(|line| {
+                                line.status != ExpenseStatus::Ignored
+                                    && number(line).as_ref() == Some(&term)
+                            })
+                            .count();
+                        matching_receipts += u32::try_from(matched).unwrap();
+                        matched > 0
+                    }
+                    ExpenseFilter::Status(wanted) => {
+                        bundle.is_some_and(|e| e.lines().any(|line| line.status == *wanted))
+                    }
                 };
                 if !matches {
                     continue;
@@ -504,7 +538,10 @@ pub(super) fn page(data: &StorageData, request: &OrganizerQuery) -> OrganizerPag
             .map(|row| ((row.message.date, row.message.id), row)),
     );
     rows.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
-    let mut page = OrganizerPage::default();
+    let mut page = OrganizerPage {
+        matching_receipts,
+        ..OrganizerPage::default()
+    };
     let mut more = false;
     for (key, row) in rows {
         page.rows += 1;

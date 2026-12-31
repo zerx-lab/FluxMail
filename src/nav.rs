@@ -58,14 +58,21 @@ fn authored_draft(sender: &ComposeSender) -> Draft {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeetingSource {
+    Event(fluxmail_proto::CalendarEventId, i64),
+    Hold(i64),
+}
+
 /// Local provenance never travels in the draft, saved MIME or outbox.
 #[derive(PartialEq, Eq)]
 pub(crate) enum ReviewSource {
     Letter,
     FollowUp(MessageId),
+    MergeFollowUp(fluxmail_proto::OutboxId),
     /// Exclude the original occurrence from conflict warnings.
-    Meeting(fluxmail_proto::CalendarEventId, i64),
-    Receipts(Rc<[ReceiptSource]>),
+    Meeting(MeetingSource),
+    Receipts(Rc<[ReceiptSource]>, Option<crate::store::claims::Tracking>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -73,7 +80,10 @@ pub(crate) struct ReceiptSource {
     pub(crate) message: MessageId,
     pub(crate) date: i64,
     pub(crate) receipt: fluxmail_proto::Expense,
+    pub(crate) invoice_count: usize,
     pub(crate) notes_included: bool,
+    /// A returned invoice may already be marked submitted on the source.
+    pub(crate) supplement: bool,
 }
 
 /// A message to resume in the full editor, including a local handoff.
@@ -1475,9 +1485,43 @@ impl Nav {
         subject: String,
         text: String,
     ) {
+        self.open_follow_up(
+            ReviewSource::FollowUp(message),
+            sender,
+            address,
+            subject,
+            text,
+        );
+    }
+
+    pub(crate) fn open_merge_follow_up(
+        self,
+        id: fluxmail_proto::OutboxId,
+        sender: ComposeSender,
+        address: String,
+        subject: String,
+        text: String,
+    ) {
+        self.open_follow_up(
+            ReviewSource::MergeFollowUp(id),
+            sender,
+            address,
+            subject,
+            text,
+        );
+    }
+
+    fn open_follow_up(
+        self,
+        source: ReviewSource,
+        sender: ComposeSender,
+        address: String,
+        subject: String,
+        text: String,
+    ) {
         let same = |request: &ComposeRequest| {
             matches!(request, ComposeRequest::Edit(edit)
-                if edit.source == ReviewSource::FollowUp(message)
+                if edit.source == source
                     && edit.draft.account == sender.account
                     && edit.mailbox == sender.mailbox
                     && edit.draft.identity == Some(sender.identity)
@@ -1506,13 +1550,7 @@ impl Nav {
             }],
             ..authored_draft(&sender)
         };
-        self.open_review(
-            draft,
-            None,
-            text,
-            sender.mailbox,
-            ReviewSource::FollowUp(message),
-        );
+        self.open_review(draft, None, text, sender.mailbox, source);
     }
 
     /// No addresses or original files are inferred from a claim.
@@ -1523,6 +1561,7 @@ impl Nav {
         text: String,
         files: Vec<NewAttachment>,
         sources: Rc<[ReceiptSource]>,
+        batch: Option<crate::store::claims::Tracking>,
     ) {
         let draft = Draft {
             subject,
@@ -1534,7 +1573,7 @@ impl Nav {
             None,
             text,
             sender.mailbox,
-            ReviewSource::Receipts(sources),
+            ReviewSource::Receipts(sources, batch),
         );
     }
 
@@ -1562,7 +1601,7 @@ impl Nav {
         sender: ComposeSender,
         subject: String,
         mut invitation: fluxmail_proto::NewInvitation,
-        source: (fluxmail_proto::CalendarEventId, i64),
+        source: MeetingSource,
     ) {
         let mut draft = authored_draft(&sender);
         for person in &invitation.attendees {
@@ -1588,7 +1627,7 @@ impl Nav {
             None,
             String::new(),
             sender.mailbox,
-            ReviewSource::Meeting(source.0, source.1),
+            ReviewSource::Meeting(source),
         );
     }
 

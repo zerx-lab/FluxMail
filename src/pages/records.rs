@@ -3,17 +3,20 @@
 
 mod copies;
 mod intake;
+mod invoices;
 mod matches;
 mod related;
 mod replies;
 mod steps;
 pub(super) mod team;
+mod templates;
 
 use std::rc::Rc;
 
 use fluxmail_proto::{
-    AccountId, Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary,
-    OrganizerCursor, OrganizerPage, TaskLabelField, TaskStatus, TaskStep,
+    AccountId, Expense, ExpenseStatus, MailTask, MailboxId, MailboxRole, MessageId, MessageRecord,
+    MessageSummary, OrganizerCursor, OrganizerItem, OrganizerPage, OrganizerQuery, TaskLabelField,
+    TaskStatus, TaskStep,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -51,10 +54,12 @@ impl Kind {
 #[derive(Clone, PartialEq)]
 struct Request {
     message: MessageId,
+    mailbox: MailboxId,
     account: AccountId,
     subject: String,
     kind: Kind,
     checklist: Option<Rc<replies::Prepared>>,
+    source: Option<Rc<templates::Source>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -131,10 +136,12 @@ impl Records {
     pub(super) fn open(self, kind: Kind, message: &MessageSummary) {
         self.show(Editor::Single(Request {
             message: message.id,
+            mailbox: message.mailbox,
             account: message.account,
             subject: message.subject.clone(),
             kind,
             checklist: None,
+            source: templates::Source::of(self.store, message),
         }));
     }
 }
@@ -186,6 +193,68 @@ pub(super) fn actions(targets: Targets) -> impl IntoElement {
     })
 }
 
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    record: MessageRecord,
+    inherited: Option<Rc<InitialTask>>,
+}
+
+#[derive(PartialEq)]
+struct InitialTask {
+    row: OrganizerItem,
+    hidden_folder: Option<MailboxRole>,
+}
+
+/// A single-message editor may come from the reader, an attachment, a
+/// meeting, the organizer or a replies checklist. Keep the private record
+/// as read, and separately freeze any inherited task shown in the form.
+async fn snapshot(
+    store: Store,
+    kind: Kind,
+    account: AccountId,
+    mailbox: MailboxId,
+    id: MessageId,
+) -> Result<Snapshot, Message> {
+    let record = store.message_record(id).await?;
+    if kind != Kind::Task || record.task.is_some() {
+        return Ok(Snapshot {
+            record,
+            inherited: None,
+        });
+    }
+    let query = OrganizerQuery::selected_tasks(account, vec![id]);
+    let mut page = store.organizer_page(query).await?;
+    let (row, hidden_folder) = if let Some(row) = page.items.pop() {
+        (row, None)
+    } else {
+        // The organizer deliberately omits drafts, spam and trash. An
+        // explicitly opened message there still supports private notes.
+        let message = store.message_summary(id).await?;
+        let role = store
+            .managed_folder(mailbox)
+            .filter(|folder| folder.account == account)
+            .ok_or(Message::Conflict)?
+            .role;
+        let reminder = store.reply_audience(id).await?.reminder;
+        let row = OrganizerItem::hidden_task_source(message, role, record.clone(), reminder)
+            .ok_or(Message::Conflict)?;
+        (row, Some(role))
+    };
+    if row.message.id != id
+        || row.message.account != account
+        || row.message.mailbox != mailbox
+        || row.record != record
+        || !page.items.is_empty()
+        || page.next.is_some()
+    {
+        return Err(Message::Conflict);
+    }
+    Ok(Snapshot {
+        record,
+        inherited: Some(Rc::new(InitialTask { row, hidden_folder })),
+    })
+}
+
 pub(crate) fn record_dialog() -> impl IntoElement {
     let store = use_store();
     let state = Records::ensure();
@@ -203,13 +272,14 @@ pub(crate) fn record_dialog() -> impl IntoElement {
                 Editor::Single(request) => request,
             };
             let id = request.message;
+            let (kind, account, mailbox) = (request.kind, request.account, request.mailbox);
             let loaded = signal(None);
             // Retry goes away with the error it sits under, so the load
             // cannot belong to it.
             let reload = move || {
                 loaded.set(None);
                 store.run_operation(async move {
-                    loaded.try_set(Some(store.message_record(id).await));
+                    loaded.try_set(Some(snapshot(store, kind, account, mailbox, id).await));
                 });
             };
             reload();
@@ -225,9 +295,9 @@ pub(crate) fn record_dialog() -> impl IntoElement {
             let shows_form = move || {
                 busy.get()
                     || loaded.with(|loaded| {
-                        matches!(loaded, Some(Ok(record)) if !checklist
+                        matches!(loaded, Some(Ok(snapshot)) if !checklist
                             .as_ref()
-                            .is_some_and(|checklist| checklist.before != *record))
+                            .is_some_and(|checklist| checklist.before != snapshot.record))
                     })
             };
             let content = view()
@@ -249,18 +319,18 @@ pub(crate) fn record_dialog() -> impl IntoElement {
                                 ui::button(Variant::Outline, tr("common.retry")).on_press(reload),
                             )
                             .into_element(),
-                        Some(Ok(record))
+                        Some(Ok(snapshot))
                             if request
                                 .checklist
                                 .as_ref()
-                                .is_some_and(|checklist| checklist.before != record) =>
+                                .is_some_and(|checklist| checklist.before != snapshot.record) =>
                         {
                             ui::dialog_body()
                                 .child(ui::inline_error(tr("organizer.conflict")))
                                 .into_element()
                         }
-                        Some(Ok(record)) => untracked(|| {
-                            form(state, request.clone(), record, busy, close).into_element()
+                        Some(Ok(snapshot)) => untracked(|| {
+                            form(state, request.clone(), snapshot, busy, close).into_element()
                         }),
                     })
                 }));
@@ -348,7 +418,7 @@ pub(super) fn amount_text(hundredths: u64) -> String {
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
 
-fn amount(text: &str) -> Result<Option<u64>, Message> {
+pub(super) fn amount(text: &str) -> Result<Option<u64>, Message> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -415,12 +485,17 @@ fn due_date(picked: Option<i64>, original: Option<i64>) -> Result<Option<i64>, M
 #[derive(Clone, Copy)]
 struct Fields {
     task: Signal<TaskStatus>,
+    /// Original task positions, starting with the current primary. Swaps
+    /// and removals change this order, editing the form never resets it.
+    origins: Signal<Vec<usize>>,
     project: Signal<String>,
     person: Signal<String>,
     steps: Signal<Vec<TaskStep>>,
     due: Signal<Option<i64>>,
     alarm: Signal<Option<i64>>,
     expense: Signal<ExpenseStatus>,
+    invoice: Signal<usize>,
+    originals: Signal<Vec<fluxmail_proto::ExpenseFile>>,
     number: Signal<String>,
     amount: Signal<String>,
     currency: Signal<String>,
@@ -431,12 +506,15 @@ impl Fields {
     fn new(kind: Kind, base: &MessageRecord) -> Self {
         let fields = Self {
             task: signal(TaskStatus::Open),
+            origins: signal((0..=base.other_tasks.len()).collect()),
             project: signal(String::new()),
             person: signal(String::new()),
             steps: signal(Vec::new()),
             due: signal(None),
             alarm: signal(None),
             expense: signal(ExpenseStatus::Pending),
+            invoice: signal(0),
+            originals: signal(Vec::new()),
             number: signal(String::new()),
             amount: signal(String::new()),
             currency: signal(String::new()),
@@ -461,12 +539,7 @@ impl Fields {
             }
             Kind::Expense => {
                 if let Some(expense) = &base.expense {
-                    self.expense.set(expense.status);
-                    self.number.set(expense.number.clone());
-                    self.amount
-                        .set(expense.hundredths.map(amount_text).unwrap_or_default());
-                    self.currency.set(expense.currency.clone());
-                    self.note.set(expense.note.clone());
+                    self.load_invoice(0, expense);
                 }
             }
         }
@@ -517,6 +590,7 @@ impl Fields {
                     project: team::read(self.project)?,
                     person: team::read(self.person)?,
                     steps: self.steps.get_untracked(),
+                    ..record.task.clone().unwrap_or_default()
                 };
                 if status == TaskStatus::Done && task.has_open_steps() {
                     return Err(Message::Label("office.action.unfinished"));
@@ -535,13 +609,29 @@ impl Fields {
                 if number.chars().count() > 128 {
                     return Err(Message::Label("organizer.expense.number_limit"));
                 }
-                record.expense = Some(Expense {
+                let invoice = Expense {
                     status: self.expense.get_untracked(),
                     number,
                     hundredths,
                     currency,
                     note,
-                });
+                    originals: self.originals.get_untracked(),
+                    additional: Vec::new(),
+                };
+                let index = self.invoice.get_untracked();
+                let bundle = record.expense.get_or_insert_default();
+                if index == 0 {
+                    *bundle = Expense {
+                        additional: std::mem::take(&mut bundle.additional),
+                        ..invoice
+                    };
+                } else {
+                    let line = bundle
+                        .additional
+                        .get_mut(index - 1)
+                        .ok_or(Message::Conflict)?;
+                    *line = invoice;
+                }
             }
         }
         Ok(record)
@@ -551,19 +641,33 @@ impl Fields {
 fn form(
     state: Records,
     request: Request,
-    record: MessageRecord,
+    snapshot: Snapshot,
     busy: Signal<bool>,
     close: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
     let store = state.store;
     let kind = request.kind;
     let id = request.message;
+    let Snapshot { record, inherited } = snapshot;
     let old = match kind {
         Kind::Task => record.task.is_some(),
         Kind::Expense => record.expense.is_some(),
     };
     let subject = request.subject;
-    let fields = Fields::new(kind, &record);
+    let source = request.source.clone();
+    let applied = signal(false);
+    // Seed only the editable copy. Its due date is the original instant,
+    // so editing a label does not round a server deadline to end of day.
+    let mut initial = record.clone();
+    if let Some(source) = &inherited {
+        let (status, due) = team::effective(&source.row);
+        initial.task = Some(MailTask {
+            status,
+            due,
+            ..MailTask::default()
+        });
+    }
+    let fields = Fields::new(kind, &initial);
     let checklist = request.checklist;
     let from_replies = checklist.is_some();
     if let Some(review) = &checklist {
@@ -574,8 +678,15 @@ fn form(
     let others = copies::count(kind, &record);
     // Keep the original CAS snapshot separate from edits, including any
     // alternatives the user has removed or promoted in this dialog.
-    let draft = signal(record.clone());
-    let remove_label = if others > 0 {
+    let draft = signal(initial);
+    let multiple = kind == Kind::Expense
+        && record
+            .expense
+            .as_ref()
+            .is_some_and(|e| !e.additional.is_empty());
+    let remove_label = if multiple {
+        "finance.invoice.remove_all"
+    } else if others > 0 {
         "organizer.copies.remove_all"
     } else {
         "organizer.remove"
@@ -586,6 +697,8 @@ fn form(
             return;
         }
         let before = record.clone();
+        let inherited = inherited.clone();
+        let source = source.clone();
         let checklist = checklist.clone();
         let updated = match fields.record(draft.get_untracked(), kind, remove) {
             Ok(value) => value,
@@ -598,13 +711,29 @@ fn form(
         error.set(None);
         store.run_operation(async move {
             if remove {
-                let (title, detail) = if others > 0 {
+                let (title, detail) = if multiple {
+                    (
+                        nsh_core::t!("finance.invoice.remove_all"),
+                        "finance.invoice.delete",
+                    )
+                } else if others > 0 {
                     copies::removal(kind, others + 1)
                 } else {
                     (
                         nsh_core::t!("organizer.remove.title"),
                         "organizer.remove.detail",
                     )
+                };
+                let has_reviews = kind == Kind::Task
+                    && before
+                        .task
+                        .iter()
+                        .chain(&before.other_tasks)
+                        .any(|task| !task.reviews.is_empty());
+                let detail = if has_reviews {
+                    "office.decision.remove"
+                } else {
+                    detail
                 };
                 match ui::confirm_destructive(title, detail, remove_label).await {
                     Ok(true) => {}
@@ -618,6 +747,19 @@ fn form(
             if busy.try_get() != Some(true) || !state.matches_mailbox() {
                 return;
             }
+            if !remove
+                && applied.get_untracked()
+                && let Some(source) = source
+            {
+                if let Err(problem) = source.verify(store).await {
+                    busy.try_set(false);
+                    error.try_set(Some(problem));
+                    return;
+                }
+                if busy.try_get() != Some(true) || !state.matches_mailbox() {
+                    return;
+                }
+            }
             if !remove && let Some(review) = checklist {
                 if let Err(problem) = review.verify(store).await {
                     busy.try_set(false);
@@ -628,7 +770,17 @@ fn form(
                     return;
                 }
             }
-            let result = store.save_record(id, before, updated).await;
+            let result = if let Some(source) = inherited {
+                store
+                    .set_task_source(source.row.clone(), updated.task, source.hidden_folder)
+                    .await
+            } else if kind == Kind::Task && !remove && others > 0 {
+                store
+                    .save_task_versions(id, before, updated, fields.origins.get_untracked())
+                    .await
+            } else {
+                store.save_record(id, before, updated).await
+            };
             if busy.try_get().is_none() {
                 return;
             }
@@ -649,7 +801,7 @@ fn form(
     fn status_row(control: impl IntoElement) -> ui::Setting {
         ui::setting(tr("organizer.status")).field(control)
     }
-    let (options, related_dialog, steps_dialog) = match kind {
+    let (options, related_dialog, steps_dialog, template_dialog) = match kind {
         Kind::Task => {
             let labels = ui::form()
                 .row(status_row(status(
@@ -676,7 +828,7 @@ fn form(
                 related::review(store, request.account, id, fields, busy, labels);
             let labels = labels.footer(tr("organizer.team.local"));
             let (steps_row, steps_dialog) =
-                steps::review(store, request.account, fields.steps, busy, error);
+                steps::review(store, request.account, id, fields.steps, busy, error);
             let work = ui::form()
                 .row(steps_row)
                 .row(
@@ -701,12 +853,31 @@ fn form(
                     },
                 )
                 .footer(tr("organizer.task.hint"));
+            let (templates, template_dialog) =
+                templates::review(state, request.source, fields, busy, applied);
             let options = view()
                 .gap_3()
                 .child(labels)
+                .child(dynamic(move || {
+                    let count =
+                        draft.with(|record| record.task.as_ref().map(|task| task.reviews.len()))?;
+                    (count > 0)
+                        .then(|| ui::note(nsh_core::t!("office.decision.saved", count = count)))
+                }))
+                .child(dynamic(move || {
+                    let label =
+                        draft.with(|record| record.task.as_ref().and_then(copies::activity))?;
+                    Some(ui::note(label).into_element())
+                }))
                 .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
-                .child(work);
-            (options, Some(related_dialog), Some(steps_dialog))
+                .child(work)
+                .child(templates);
+            (
+                options,
+                Some(related_dialog),
+                Some(steps_dialog.into_element()),
+                template_dialog,
+            )
         }
         Kind::Expense => {
             let receipt = ui::form()
@@ -743,12 +914,15 @@ fn form(
                         .inline()
                         .disabled(locked),
                 );
+            let (index, picker) =
+                invoices::controls(state, request.account, id, fields, draft, busy, error);
             let options = view()
                 .gap_3()
+                .child(index)
                 .child(receipt)
                 .child(matches::review(store, request.account, id, fields, busy))
                 .child(money);
-            (options, None, None)
+            (options, None, Some(picker.into_element()), None)
         }
     };
     view()
@@ -824,6 +998,7 @@ fn form(
         ))
         .child(related_dialog)
         .child(steps_dialog)
+        .child(template_dialog)
 }
 
 #[cfg(test)]

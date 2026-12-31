@@ -33,6 +33,15 @@ impl Center {
     /// A save picker or confirmation can outlive the selection it was
     /// opened from. Never silently export or change a replacement row.
     pub(super) async fn current(self, kind: Kind, rows: &[OrganizerItem]) -> Result<bool, Message> {
+        self.current_with(kind, rows, model::same_record).await
+    }
+
+    pub(super) async fn current_with(
+        self,
+        kind: Kind,
+        rows: &[OrganizerItem],
+        matches: fn(&OrganizerItem, &OrganizerItem) -> bool,
+    ) -> Result<bool, Message> {
         if self.stopped() {
             return Ok(false);
         }
@@ -43,12 +52,10 @@ impl Center {
         if self.stopped() {
             return Ok(false);
         }
-        if !rows.iter().all(|shown| {
-            latest
-                .items
-                .iter()
-                .any(|row| model::same_record(shown, row))
-        }) {
+        if !rows
+            .iter()
+            .all(|shown| latest.items.iter().any(|row| matches(shown, row)))
+        {
             self.refresh();
             return Err(Message::Label(match kind {
                 Kind::Expense => "organizer.matches.changed",

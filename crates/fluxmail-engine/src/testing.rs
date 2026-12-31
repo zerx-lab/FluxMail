@@ -3629,6 +3629,33 @@ impl Fixture {
     }
 }
 
+/// Reconfigure a login and, optionally, complete the first JMAP session
+/// which establishes the actual mailbox behind its default setting.
+pub(crate) fn open_jmap_mailbox(
+    storage: &mut impl Storage,
+    id: AccountId,
+    selected: Option<&str>,
+    opened: Option<&str>,
+) -> Account {
+    let settings = fluxmail_proto::JmapSettings {
+        session_url: "https://mail.example.org/jmap".to_owned(),
+        username: "ada".to_owned(),
+        auth: Auth::Token,
+        account_id: selected.map(str::to_owned),
+    };
+    let account = storage
+        .switch_mailbox(id, &ServerSettings::Jmap(settings.clone()), &[])
+        .unwrap()
+        .unwrap()
+        .account;
+    if let Some(opened) = opened {
+        storage
+            .set_opened_mailbox(id, &crate::driver::jmap::mailbox_name(&settings, opened))
+            .unwrap();
+    }
+    account
+}
+
 /// Options for tests that trigger syncs by hand: no scheduled one comes
 /// within a test's life.
 pub(crate) fn manual_sync(sync_window: u32) -> EngineOptions {

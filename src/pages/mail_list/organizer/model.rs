@@ -263,6 +263,21 @@ pub(super) fn same_record(reviewed: &OrganizerItem, latest: &OrganizerItem) -> b
     reviewed == &checked
 }
 
+/// A claim contains the selected receipt and its mail date. Background
+/// indexing can also discover the first matching file while the draft
+/// preview is open. The claim does not include that suggested filename
+/// (CSV exports do). The picker separately verifies the original bytes.
+pub(super) fn same_claim(reviewed: &OrganizerItem, latest: &OrganizerItem) -> bool {
+    reviewed.message.id == latest.message.id
+        && reviewed.message.account == latest.message.account
+        && reviewed.message.date == latest.message.date
+        && reviewed.message.subject == latest.message.subject
+        && reviewed.message.from == latest.message.from
+        && reviewed.record == latest.record
+        && reviewed.expense_matches == latest.expense_matches
+        && reviewed.additional_matches == latest.additional_matches
+}
+
 pub(super) fn overdue(row: &OrganizerItem, now: i64) -> bool {
     let (status, due) = task(row);
     status != TaskStatus::Done && due.is_some_and(|at| at <= now)
@@ -276,7 +291,12 @@ pub(super) fn size(bytes: u64, unknown: u32) -> String {
     }
 }
 
-pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> String {
+pub(super) fn detail(
+    section: Section,
+    row: &OrganizerItem,
+    grouped: bool,
+    filter: Option<&OrganizerView>,
+) -> String {
     let m = &row.message;
     let mut parts = Vec::new();
     let others = match section {
@@ -367,25 +387,52 @@ pub(super) fn detail(section: Section, row: &OrganizerItem, grouped: bool) -> St
         }
         Section::Expenses => {
             if let Some(e) = &row.record.expense {
-                if row.expense_matches == 1 {
-                    parts.push(nsh_core::t!("organizer.matches.row_one"));
-                } else if row.expense_matches > 1 {
+                let all = OrganizerView::Expenses(ExpenseFilter::All);
+                let lines = if e.additional.is_empty() {
+                    vec![(e, row.expense_matches)]
+                } else {
+                    super::invoices::matching(row, filter.unwrap_or(&all)).collect()
+                };
+                let count = e.additional.len() + 1;
+                if lines.len() != count {
                     parts.push(nsh_core::t!(
-                        "organizer.matches.row",
-                        count = row.expense_matches
+                        "finance.invoice.filtered",
+                        shown = lines.len(),
+                        total = count
                     ));
+                } else if count > 1 {
+                    parts.push(nsh_core::t!("finance.invoice.count", count = count));
                 }
-                parts.push(nsh_core::t!(records::expense_label(e.status)));
-                if let Some(amount) = e.hundredths {
-                    parts.push(format!("{} {}", e.currency, records::amount_text(amount)));
+                let matches = lines.iter().map(|(_, n)| *n).max().unwrap_or_default();
+                if matches == 1 {
+                    parts.push(nsh_core::t!("organizer.matches.row_one"));
+                } else if matches > 1 {
+                    parts.push(nsh_core::t!("organizer.matches.row", count = matches));
                 }
-                parts.push(e.number.clone());
-                parts.push(e.note.clone());
+                for (line, _) in lines {
+                    parts.push(nsh_core::t!(records::expense_label(line.status)));
+                    if let Some(amount) = line.hundredths {
+                        parts.push(format!(
+                            "{} {}",
+                            line.currency,
+                            records::amount_text(amount)
+                        ));
+                    }
+                    parts.push(line.number.clone());
+                    if count == 1 {
+                        parts.push(line.note.clone());
+                    }
+                    // A catalog filename is only a suggestion. For an explicit
+                    // link or a multi-invoice message, show just that line's files.
+                    if let Some(names) = super::invoices::originals(line) {
+                        parts.push(names);
+                    } else if count == 1 {
+                        parts.extend(row.file.clone());
+                    }
+                }
             } else {
                 parts.push(nsh_core::t!("organizer.review"));
-            }
-            if let Some(file) = &row.file {
-                parts.push(file.clone());
+                parts.extend(row.file.clone());
             }
         }
     }

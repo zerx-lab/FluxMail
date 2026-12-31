@@ -4,6 +4,10 @@ use fluxmail_proto::{MailTask, MessageId, MessageRecord, TaskStatus, TaskStep};
 
 #[path = "steps/filter.rs"]
 mod filter;
+#[path = "steps/sheet.rs"]
+mod sheet;
+#[path = "steps/templates.rs"]
+mod templates;
 
 const MANAGE: &str = "id:record-actions";
 const ADD: &str = "role:button[Add action]";
@@ -30,6 +34,7 @@ fn action(title: &str, done: bool) -> TaskStep {
         title: title.to_owned(),
         person: String::new(),
         done,
+        ..Default::default()
     }
 }
 
@@ -81,6 +86,35 @@ fn add(app: &mut Headless, title: &str) {
     app.type_text(TITLE, title).unwrap();
     press(app, KEEP);
     app.wait_for(APPLY).unwrap();
+}
+
+#[test]
+fn one_completed_action_clears_only_its_own_alarm_and_preserves_both_deadlines() {
+    let dir = tempdir().unwrap();
+    let mut first = action("Confirm dates", false);
+    first.due = Some(1_900_005_000);
+    first.remind_at = Some(1_900_002_000);
+    let mut last = action("Review contract", false);
+    last.due = Some(1_900_100_000);
+    last.remind_at = Some(1_900_050_000);
+    let id = setup(dir.path(), vec![first.clone(), last.clone()]);
+    let mut app = desktop(dir.path());
+    app.wait_for(INBOX).unwrap();
+    edit_task(&mut app);
+    press(&mut app, CHANGE);
+    app.wait_for("Action deadline").unwrap();
+    app.wait_for("Action reminder").unwrap();
+    press(&mut app, KEEP);
+    press(&mut app, CHECK);
+    press(&mut app, APPLY);
+    press(&mut app, SAVE);
+    app.wait_for_gone(SAVE, GONE).unwrap();
+    drop(app);
+    let task = stored(dir.path(), id);
+    first.done = true;
+    first.remind_at = None;
+    assert_eq!(task.steps, [first, last]);
+    assert_eq!(task.remind_at, Some(1_900_000_000));
 }
 
 #[test]

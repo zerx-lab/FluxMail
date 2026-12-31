@@ -1050,6 +1050,9 @@ fn apply_override(item: &mut CalendarOccurrence, change: &EventOverride) {
     if let Some(description) = &change.description {
         item.description = (!description.is_empty()).then(|| description.clone());
     }
+    if let Some(transparent) = change.transparent {
+        item.transparent = transparent;
+    }
     if let Some(reminders) = &change.reminders {
         item.reminders.clone_from(reminders);
     }
@@ -1121,6 +1124,7 @@ fn occurrence(
     recurring: bool,
 ) -> CalendarOccurrence {
     CalendarOccurrence {
+        transparent: event.transparent,
         event: event.id,
         calendar: event.calendar,
         uid: event.uid.clone(),
@@ -1150,6 +1154,8 @@ mod tests {
 
     fn event(start: EventTime, end: EventTime, rule: Option<&str>) -> CalendarEvent {
         CalendarEvent {
+            schedule: None,
+            transparent: false,
             id: CalendarEventId::new(1),
             calendar: CalendarId::new(1),
             uid: "uid".to_owned(),
@@ -1290,6 +1296,7 @@ mod tests {
         assert!(starts(&removed).is_empty());
 
         base.overrides.push(EventOverride {
+            transparent: None,
             recurrence_id: utc(start),
             start: Some(utc(moved)),
             end: None,
@@ -1348,6 +1355,7 @@ mod tests {
         let mut event = event(utc(start), utc(start + 3600), Some("FREQ=DAILY;COUNT=4"));
         event.exdates.push(utc(start + 86_400));
         event.overrides.push(EventOverride {
+            transparent: None,
             recurrence_id: utc(start + 2 * 86_400),
             start: Some(utc(start + 2 * 86_400 + 7200)),
             end: Some(utc(start + 2 * 86_400 + 10_800)),
@@ -1363,6 +1371,7 @@ mod tests {
             message: None,
         });
         event.overrides.push(EventOverride {
+            transparent: None,
             recurrence_id: utc(start + 3 * 86_400),
             start: None,
             end: None,
@@ -1658,6 +1667,7 @@ mod tests {
         let start = stamp("2026-02-02T09:00:00Z");
         let mut event = event(utc(start), utc(start + 3600), Some("FREQ=WEEKLY;COUNT=2"));
         event.overrides.push(EventOverride {
+            transparent: None,
             recurrence_id: utc(start + 7 * 86_400),
             start: Some(utc(start + 7 * 86_400 + 3600)),
             end: Some(utc(start + 7 * 86_400 + 7200)),
@@ -1685,6 +1695,7 @@ mod tests {
         let start = stamp("2026-02-02T09:00:00Z");
         let mut event = event(utc(start), utc(start + 3600), Some("FREQ=DAILY;COUNT=100"));
         event.overrides.push(EventOverride {
+            transparent: None,
             recurrence_id: utc(start + 50 * 86_400),
             start: Some(utc(start + 86_400 + 12 * 3600)),
             end: Some(utc(start + 86_400 + 13 * 3600)),
@@ -1765,6 +1776,7 @@ mod tests {
         event.exdates = (0..5_000).map(day).collect();
         event.overrides = (5_000..9_000)
             .map(|n| EventOverride {
+                transparent: None,
                 recurrence_id: day(n),
                 start: Some(utc(start + 9_000 * 86_400 + n)),
                 end: None,
@@ -1868,6 +1880,7 @@ mod tests {
         event.overrides = [("0001-01-03T09:00:00Z", 1), ("2100-01-01T09:00:00Z", 2)]
             .into_iter()
             .map(|(original, day)| EventOverride {
+                transparent: None,
                 recurrence_id: utc(stamp(original)),
                 start: Some(utc(from + day * 86_400)),
                 end: Some(utc(from + day * 86_400 + 60)),
@@ -1962,6 +1975,7 @@ mod tests {
                         all_day: item.all_day,
                     };
                     Some(EventOverride {
+                        transparent: None,
                         recurrence_id: EventTime {
                             seconds: item.instance,
                             ..start.clone()

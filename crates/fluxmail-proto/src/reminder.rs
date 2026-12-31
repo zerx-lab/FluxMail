@@ -21,3 +21,35 @@ pub struct ReplyReminder {
     /// follow-up.
     pub fired: bool,
 }
+
+/// Local evidence for a single visible addressee. A possible automated
+/// response, missing headers or another branch still needs a person to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyEvidence {
+    Waiting,
+    Check(MessageId),
+    Answered(MessageId),
+}
+
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyRecipient {
+    #[debug(skip)]
+    pub address: String,
+    pub evidence: ReplyEvidence,
+}
+
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyAudience {
+    pub message: MessageId,
+    pub account: AccountId,
+    pub reminder: Option<ReplyReminder>,
+    /// Empty means the ordinary "anyone replies" mode.
+    #[debug(skip)]
+    pub required: Vec<String>,
+    pub recipients: Vec<ReplyRecipient>,
+}
+
+impl ReplyAudience {
+    pub const LIMIT: usize = 100;
+}

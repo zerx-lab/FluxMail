@@ -31,7 +31,7 @@ pub(super) fn cell(value: String) -> String {
 
 // Keep the offset for reminders crossing a time-zone or daylight-saving
 // boundary when the spreadsheet is opened on a different device.
-fn date_time(at: Option<i64>) -> String {
+pub(super) fn date_time(at: Option<i64>) -> String {
     at.and_then(|v| jiff::Timestamp::from_second(v).ok())
         .map(|stamp| {
             stamp
@@ -101,7 +101,17 @@ fn table(store: Store, kind: Kind, rows: &[OrganizerItem]) -> Result<Vec<u8>, Me
                 let data = row.record.expense.as_ref();
                 let status = data.map_or("organizer.review", |e| records::expense_label(e.status));
                 [
-                    row.file.clone().unwrap_or_default(),
+                    data.filter(|invoice| !invoice.originals.is_empty())
+                        .map(|invoice| {
+                            invoice
+                                .originals
+                                .iter()
+                                .map(|file| file.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        })
+                        .or_else(|| row.file.clone())
+                        .unwrap_or_default(),
                     data.map(|e| e.number.clone()).unwrap_or_default(),
                     data.map(|e| e.currency.clone()).unwrap_or_default(),
                     data.and_then(|e| e.hundredths)
@@ -183,6 +193,12 @@ pub(super) async fn selected(
     rows: &[OrganizerItem],
 ) -> Result<bool, Message> {
     let store = state.store;
+    // Export each matching invoice separately. Validate the original,
+    // unsplit mail rows again after the picker or copy confirmation.
+    let checked = rows;
+    let expanded = (kind == Kind::Expense)
+        .then(|| super::invoices::rows(rows, &untracked(|| state.query().view)));
+    let rows = expanded.as_deref().unwrap_or(rows);
     let review = (kind == Kind::Expense).then(|| receipts::Review::of(rows));
     let actions = kind == Kind::Task && steps::present(rows);
     // A filter for one person's actions narrows the set of messages, not
@@ -226,7 +242,7 @@ pub(super) async fn selected(
             )
         };
         if !ui::confirm_text(title, detail, "organizer.copy_confirm").await?
-            || !state.current(kind, rows).await?
+            || !state.current(kind, checked).await?
         {
             return Ok(false);
         }
@@ -279,7 +295,7 @@ pub(super) async fn selected(
     let Some(path) = path else {
         return Ok(false);
     };
-    if !state.current(kind, rows).await? {
+    if !state.current(kind, checked).await? {
         return Ok(false);
     }
     let data = table(store, kind, rows)?;

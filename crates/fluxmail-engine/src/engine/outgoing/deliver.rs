@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use fluxmail_proto::{
     Account, EmailAddress, Event, Failure, FailureKind, MailboxId, MailboxRole, MessageFlags,
-    MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ServerSettings,
+    MessageId, OutboxId, OutboxKind, OutboxState, ReceiptKind, ReplySource, ServerSettings,
 };
 
 use super::invitation::{dispatch, organizer, remember_sent_invitation};
@@ -153,8 +153,13 @@ fn is_due(entry: &OutboxEntry, now: i64) -> bool {
 
 /// Only a fresh submission needs a current sender. Never lose track of a
 /// server hold, a partial delivery or a filing by treating it as unsent.
-pub(super) fn verify_submission(storage: &Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
+pub(super) fn verify_submission(
+    storage: &Locked<'_>,
+    entry: &OutboxEntry,
+    now: i64,
+) -> Result<(), Error> {
     dispatch::verify(storage, entry)?;
+    organizer::revision::verify_submission(storage, entry, now)?;
     if entry.item.kind != OutboxKind::Send
         || super::made_by_engine(entry)
         || entry.item.accepted
@@ -217,7 +222,7 @@ fn claim(ctx: &Ctx<'_>, id: OutboxId) -> Result<Option<Delivery>, Error> {
     // Never let a stale sender or invitation block other mail. An uncertain
     // delivery keeps its original checkpoint and must be reconciled first.
     if !answer_lost(&entry)
-        && let Err(error) = verify_submission(&storage, &entry)
+        && let Err(error) = verify_submission(&storage, &entry, now)
     {
         if !matches!(error, Error::CalendarChanged | Error::OutgoingInvalid(_)) {
             return Err(error);
@@ -594,7 +599,7 @@ fn send_copy(
         if state == CopyState::Submitting && only_copies(entry) && !entry.item.accepted {
             // A preceding blind copy may already have gone out.
             let current = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-            verify_submission(&storage, &current)?;
+            verify_submission(&storage, &current, ctx.shared.clock.now())?;
         }
         let current = storage.set_outbox_copy(id, recipient, &state)?;
         // A Bcc-only send has no main submission. Record its first actual
@@ -699,8 +704,34 @@ fn complete(
     {
         ctx.shared.request_mailbox(ctx.account, sent.mailbox.id);
     }
-    for original in [entry.reply_of, entry.forward_of].into_iter().flatten() {
-        if let Some(location) = storage.message_location(original)?
+    let mut reply_of = entry.reply_of;
+    for (original, answer) in [(entry.reply_of, true), (entry.forward_of, false)] {
+        let Some(original) = original else { continue };
+        let mut location = storage.message_location(original)?;
+        if location.is_none()
+            && answer
+            && entry.reply_source() == Some(ReplySource::Original(original))
+        {
+            // A label may have disappeared while filing the Sent copy.
+            // Only its replacement on this same queued reply is evidence.
+            // Read metadata alone, and only if the original is gone.
+            reply_of = storage.outbox_entry(entry.item.id)?.and_then(|current| {
+                if current.item.id == entry.item.id
+                    && current.item.account == entry.item.account
+                    && current.item.compose == entry.item.compose
+                    && let Some(ReplySource::Original(held)) = current.reply_source()
+                    && held != original
+                {
+                    Some(held)
+                } else {
+                    None
+                }
+            });
+            if let Some(held) = reply_of {
+                location = storage.message_location(held)?;
+            }
+        }
+        if let Some(location) = location
             && location.account != ctx.account
         {
             ctx.shared
@@ -710,7 +741,14 @@ fn complete(
     if entry.item.kind == OutboxKind::Send {
         file_forwarded(ctx, &mut storage, entry)?;
     }
-    finish(&mut storage, account, entry, saved, ctx.shared.clock.now())
+    finish(
+        &mut storage,
+        account,
+        entry,
+        reply_of,
+        saved,
+        ctx.shared.clock.now(),
+    )
 }
 
 /// Whether the account's server holds a message and gives it back: JMAP, in
@@ -788,7 +826,7 @@ fn start_hold(
         } else {
             hold_submitting(until)
         };
-        verify_submission(&storage, entry)?;
+        verify_submission(&storage, entry, ctx.shared.clock.now())?;
         checkpoint(&mut storage, id, &phase)?;
         (raw, seconds)
     };
@@ -2429,7 +2467,7 @@ fn set_phase(ctx: &Ctx<'_>, id: OutboxId, phase: &OutboxPhase) -> Result<(), Err
 
 fn submitting_entry(ctx: &Ctx<'_>, entry: &OutboxEntry, phase: &OutboxPhase) -> Result<(), Error> {
     let mut storage = ctx.lock()?;
-    verify_submission(&storage, entry)?;
+    verify_submission(&storage, entry, ctx.shared.clock.now())?;
     checkpoint(&mut storage, entry.item.id, phase)
 }
 
@@ -2467,7 +2505,7 @@ fn mark_submitted(
         finish_attachment_send(&mut storage, entry.item.id);
     }
     mark_receipt(&mut storage, entry)?;
-    mark_originals(&mut storage, entry)?;
+    mark_originals(&mut storage, current.reply_of, entry.forward_of)?;
     file_forwarded(ctx, &mut storage, entry)?;
     if entry.reply_of.is_some() || entry.forward_of.is_some() || entry.receipt_for.is_some() {
         ctx.shared
@@ -2774,6 +2812,7 @@ fn finish(
     storage: &mut Locked<'_>,
     account: &Account,
     entry: &OutboxEntry,
+    reply_of: Option<MessageId>,
     saved: Option<MessageId>,
     now: i64,
 ) -> Result<(), Error> {
@@ -2811,7 +2850,7 @@ fn finish(
     let event = match entry.item.kind {
         OutboxKind::Send => {
             mark_receipt(storage, entry)?;
-            mark_originals(storage, entry)?;
+            mark_originals(storage, reply_of, entry.forward_of)?;
             collect_contacts(storage, entry, now);
             Event::MessageSent {
                 id,
@@ -2824,8 +2863,7 @@ fn finish(
             message: saved.ok_or_else(|| protocol("the draft was not cached"))?,
         },
     };
-    storage.delete_outbox(id)?;
-    announce_outbox(storage)?;
+    super::remove_entry(storage, entry, super::Removal::Sent)?;
     storage.publish(event);
     Ok(())
 }
@@ -2886,8 +2924,12 @@ fn file_forwarded(
     Ok(())
 }
 
-fn mark_originals(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Error> {
-    for (id, answer) in [(entry.reply_of, true), (entry.forward_of, false)] {
+fn mark_originals(
+    storage: &mut Locked<'_>,
+    reply_of: Option<MessageId>,
+    forward_of: Option<MessageId>,
+) -> Result<(), Error> {
+    for (id, answer) in [(reply_of, true), (forward_of, false)] {
         let Some(id) = id else { continue };
         let Some(location) = storage.message_location(id)? else {
             continue;

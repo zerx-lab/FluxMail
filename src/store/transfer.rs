@@ -9,6 +9,7 @@
 mod export_tests;
 mod files;
 mod pop3;
+pub(crate) mod preview;
 mod retry;
 
 use std::{
@@ -115,6 +116,7 @@ pub(crate) enum TransferOutcome {
         states: RecordStateCounts,
         answered: u32,
         outside_sent: u32,
+        unverified_recipients: u32,
     },
     Exported {
         path: PathBuf,
@@ -701,6 +703,14 @@ impl Store {
         );
     }
 
+    pub(crate) async fn open_views(
+        self,
+        path: PathBuf,
+    ) -> Result<super::view_transfer::Review, Message> {
+        let data = PickedFile::new(path).read(files::read_views).await??;
+        super::view_transfer::Review::import(self, &data).await
+    }
+
     pub(crate) async fn open_record_archive(
         self,
         path: PathBuf,
@@ -757,9 +767,12 @@ impl Store {
                     kept: expected.kept,
                     unmatched: expected.unmatched,
                     expired: expected.expired_reminders,
-                    states: RecordStateCounts::of(expected.additions.iter().map(|a| a.state)),
+                    states: RecordStateCounts::of(
+                        expected.additions.iter().map(|a| a.state.clone()),
+                    ),
                     answered: expected.answered,
                     outside_sent: expected.outside_sent,
+                    unverified_recipients: expected.unverified_recipients,
                 };
                 if !expected.additions.is_empty() {
                     self.send(Command::ImportRecords { data, expected })

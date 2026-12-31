@@ -90,6 +90,37 @@ pub(crate) fn links(
     Ok(Some(links))
 }
 
+/// The small indexed set can include indirect References. The ordered
+/// headers disambiguate those from a direct reply without reading bodies.
+pub(crate) fn direct_replies(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    original: &str,
+) -> Result<Vec<MessageId>, StorageError> {
+    let candidates = query(
+        db,
+        "SELECT refs.message_id AS id, headers.link AS fields
+         FROM message_links AS refs JOIN message_links AS headers
+         ON headers.message_id=refs.message_id AND headers.kind=?
+         WHERE refs.account_id=? AND refs.link=? AND refs.kind=?",
+        vec![
+            message_link::ORDERED_HEADERS.into(),
+            account.get().into(),
+            original.to_owned().into(),
+            message_link::REFERENCED.into(),
+        ],
+    )?;
+    let mut matches = Vec::new();
+    for candidate in candidates {
+        let fields: String = column(&candidate, "fields")?;
+        let (parents, _): (Vec<String>, Vec<String>) = decode(&fields)?;
+        if parents.iter().any(|parent| parent == original) {
+            matches.push(MessageId::new(column(&candidate, "id")?));
+        }
+    }
+    Ok(matches)
+}
+
 /// Asks which messages of a mailbox have one of `n` Message-IDs: bound to
 /// the mailbox, the ids, then the mailbox again. `message_links_by_link`
 /// finds the few messages with such an id; the folder's others are not read.
@@ -870,6 +901,15 @@ pub(crate) fn insert(
         }
 
         index_text(txn, &stored)?;
+        for (_, new) in &stored {
+            if let Some(report) = new
+                .raw
+                .as_deref()
+                .and_then(fluxmail_engine::NewMerge::report)
+            {
+                crate::merge::notice(txn, fluxmail_proto::AccountId::new(account), &report)?;
+            }
+        }
         store_bodies(txn, &mut stored)?;
         store_links(txn, account, &stored)?;
         let back = crate::marks::inherit(txn, account, &stored, copied)?;

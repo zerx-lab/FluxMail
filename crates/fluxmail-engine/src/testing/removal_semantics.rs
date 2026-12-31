@@ -93,6 +93,7 @@ fn removal_includes_parked_reminders_and_each_preserved_record_version_once() {
         hundredths: None,
         currency: "USD".into(),
         status: ExpenseStatus::Pending,
+        ..Expense::default()
     };
     db.set_message_record(
         held,
@@ -210,6 +211,8 @@ fn meeting(db: &mut impl Storage, kind: CalendarKind, owner: Option<AccountId>) 
         .insert_calendar("Meetings", KeywordHue::Blue, kind, owner, false)
         .unwrap();
     db.insert_calendar_event(&CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,
         uid: "team".into(),

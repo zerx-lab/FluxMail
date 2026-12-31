@@ -3,13 +3,17 @@
 //! reads nor changes; only the sender is shared.
 
 mod directory;
+mod history;
+mod individual;
 mod plan;
 mod run;
 mod steps;
 
 use std::{collections::BTreeSet, path::Path, rc::Rc};
 
-use fluxmail_proto::{ComposeId, Event, MergeRequest, OutboxId, Protection, Template};
+use fluxmail_proto::{
+    Bytes, ComposeId, Event, MergeRequest, OutboxId, Protection, Template, TemplateId,
+};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -33,6 +37,8 @@ const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Step {
     Template,
+    History,
+    Delivery,
     Table,
     Team,
     Groups,
@@ -55,6 +61,7 @@ pub(super) struct Merge {
     protection: Signal<Option<Protection>>,
     open: Signal<bool>,
     step: Signal<Step>,
+    history: history::History,
     templates: Signal<Option<Vec<Template>>>,
     template: Signal<Option<Template>>,
     pasted: Signal<String>,
@@ -63,8 +70,12 @@ pub(super) struct Merge {
     table: Signal<Option<Rc<Table>>>,
     directory: directory::Directory,
     mapping: Signal<Mapping>,
+    // Both a corrected table and a switch to a directory replace Mapping.
+    // Personal files stay private until this merge is actually restarted.
+    private_copies: Signal<individual::PrivateCopies>,
     plan: Signal<Rc<Plan>>,
     shown: Signal<usize>,
+    skip_missing: Signal<bool>,
     run: Signal<Option<Run>>,
     busy: Signal<bool>,
     issue: Signal<Option<SharedString>>,
@@ -88,6 +99,7 @@ impl Merge {
             protection: signal(protection),
             open: signal(false),
             step: signal(Step::Template),
+            history: history::History::new(),
             templates: signal(None),
             template: signal(None),
             pasted: signal(String::new()),
@@ -95,8 +107,10 @@ impl Merge {
             table: signal(None),
             directory: directory::Directory::new(),
             mapping: signal(Mapping::default()),
+            private_copies: signal(individual::PrivateCopies::default()),
             plan: signal(Rc::new(Plan::default())),
             shown: signal(0),
+            skip_missing: signal(false),
             run: signal(None),
             busy: signal(false),
             issue: signal(None),
@@ -157,6 +171,9 @@ impl Merge {
             self.step.set(Step::Template);
             self.run.set(None);
             self.directory.reset();
+            self.mapping.set(Mapping::default());
+            self.private_copies
+                .set(individual::PrivateCopies::default());
             self.plan.set(Rc::new(Plan::default()));
             self.table.set(None);
             self.source.set(None);
@@ -188,7 +205,11 @@ impl Merge {
         });
         batch(|| {
             self.templates.set(Some(templates));
-            if stale && !self.busy.get_untracked() && !self.has_results() {
+            if stale
+                && !self.busy.get_untracked()
+                && !self.has_results()
+                && !matches!(self.step.get_untracked(), Step::History | Step::Delivery)
+            {
                 self.template.set(None);
                 self.step.set(Step::Template);
             }
@@ -208,6 +229,10 @@ impl Merge {
 
     fn close(self) {
         if !self.busy.get_untracked() {
+            if matches!(self.step.get_untracked(), Step::History | Step::Delivery) {
+                self.go(self.history.back.get_untracked());
+                self.history.clear();
+            }
             self.open.set(false);
         }
     }
@@ -245,7 +270,15 @@ impl Merge {
         };
         batch(|| {
             self.directory.reset();
-            self.mapping.set(Mapping::guess(&table, self.names()));
+            if self
+                .table
+                .with_untracked(|previous| previous.as_deref() == Some(&table))
+            {
+                let names = self.names();
+                self.mapping.update(|mapping| mapping.fit(&table, names));
+            } else {
+                self.mapping.set(Mapping::guess(&table, self.names()));
+            }
             self.table.set(Some(Rc::new(table)));
             // The file takes the place of what was pasted.
             if source.is_some() {
@@ -315,33 +348,73 @@ impl Merge {
     }
 
     fn prepare(self) {
+        if self.busy.get_untracked() {
+            return;
+        }
         let Some(table) = self.table.get_untracked() else {
             return;
         };
         let plan = self
             .mapping
             .with_untracked(|mapping| Plan::new(&table, mapping));
+        self.private_copies
+            .update(|private| private.remember_names(&plan.files));
         if plan.rows.is_empty() {
             self.issue.set(Some(
                 nsh_core::t!("compose.merge.columns.no_address").into(),
             ));
             return;
         }
+        if let Some(line) = self.template.with_untracked(|template| {
+            let shared = &template.as_ref()?.draft.attachments;
+            self.private_copies
+                .with_untracked(|private| private.shared_conflict(shared))
+        }) {
+            self.shared_attachment_warning(line);
+            return;
+        }
+        if !plan.files.targets.is_empty() {
+            self.choose_individual(plan);
+            return;
+        }
+        // Deselecting a column must not turn an unchecked personal file
+        // into an attachment we send to everyone.
+        if let Some(line) = self.template.with_untracked(|template| {
+            let shared = &template.as_ref()?.draft.attachments;
+            self.private_copies
+                .with_untracked(|private| private.unchecked(shared))
+        }) {
+            self.unchecked_attachment_warning(line);
+            return;
+        }
+        self.preview_plan(plan);
+    }
+
+    fn preview_plan(self, plan: Plan) {
         batch(|| {
+            self.skip_missing.set(false);
             self.plan.set(Rc::new(plan));
             self.shown.set(0);
             self.go(Step::Preview);
         });
     }
 
+    fn reviewed_template(self) -> Option<(TemplateId, Bytes)> {
+        self.template.with_untracked(|template| {
+            template
+                .as_ref()
+                .map(|template| (template.id, template.draft.merge_text_fingerprint()))
+        })
+    }
+
     fn send(self) {
-        if self.busy.get_untracked() {
+        if self.busy.get_untracked()
+            || self.plan.with_untracked(|plan| plan.files.skipped())
+                && !self.skip_missing.get_untracked()
+        {
             return;
         }
-        let Some(template) = self
-            .template
-            .with_untracked(|template| template.as_ref().map(|template| template.id))
-        else {
+        let Some((template, reviewed)) = self.reviewed_template() else {
             return;
         };
         let sender = self.sender.get_untracked();
@@ -353,6 +426,7 @@ impl Merge {
         self.review_before_files(Run::new(
             MergeRequest {
                 template,
+                expected_template: Some(reviewed),
                 checked_attachments: Vec::new(),
                 account: sender.account,
                 identity: Some(sender.identity),
@@ -383,6 +457,39 @@ impl Merge {
             self.review_retry();
             return;
         }
+        // Reopening the dialog starts a background template read. A fast
+        // click on Retry must never rely on the previous editor's snapshot.
+        self.busy.set(true);
+        self.spawn(async move {
+            let result = self.store.templates().await;
+            self.busy.set(false);
+            match result {
+                Ok(templates) => {
+                    self.accept(templates);
+                    if self.stored_template().is_none()
+                        || self.stored_template() != self.template.get_untracked()
+                    {
+                        let message = if self
+                            .stored_template()
+                            .is_some_and(|template| !run.fills(&placeholders(&template.draft)))
+                        {
+                            nsh_core::t!("compose.merge.template.changed")
+                        } else {
+                            nsh_core::t!("office.review.merge_changed")
+                        };
+                        self.issue.set(Some(message.into()));
+                        return;
+                    }
+                    if let Some(latest) = self.run.get_untracked() {
+                        self.retry_with_sender(latest);
+                    }
+                }
+                Err(error) => self.issue.set(Some(error.text().into())),
+            }
+        });
+    }
+
+    fn retry_with_sender(self, run: Run) {
         let sender = self.sender.get_untracked();
         if run.uses_sender(&sender) {
             self.check_files(run);
@@ -428,18 +535,28 @@ impl Merge {
     /// checked them when they were attached or saved.
     fn check_files(self, run: Run) {
         let checked = self.stored_template();
-        if self.step.get_untracked() == Step::RetryPeople
-            && (checked.is_none() || checked != self.template.get_untracked())
+        if checked.is_none()
+            || self
+                .template
+                .with_untracked(|selected| *selected != checked)
         {
-            self.issue.set(Some(
-                nsh_core::t!("contacts.team.merge_retry_template").into(),
-            ));
+            let message = if self.step.get_untracked() == Step::RetryPeople {
+                nsh_core::t!("contacts.team.merge_retry_template")
+            } else {
+                nsh_core::t!("office.review.merge_changed")
+            };
+            self.issue.set(Some(message.into()));
             return;
         }
         let mut files = checked
             .as_ref()
             .map(|template| template.draft.attachments.clone())
             .unwrap_or_default();
+        files.extend(
+            self.attempt_rows(&run)
+                .into_iter()
+                .filter_map(|index| run.file(index).cloned().map(|file| file.into_attachment())),
+        );
         if files.is_empty() {
             self.check_recipients(run, checked);
             return;
@@ -559,7 +676,7 @@ impl Merge {
         });
     }
 
-    fn hand_over(self, mut run: Run, checked: Option<Template>, policy: RecipientPolicy) {
+    fn queue_checked(self, mut run: Run, checked: Option<Template>, policy: RecipientPolicy) {
         let rows = self.attempt_rows(&run);
         if rows.is_empty() {
             self.issue

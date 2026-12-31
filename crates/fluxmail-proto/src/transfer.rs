@@ -12,6 +12,38 @@ use crate::{AccountId, Bytes, EmailAddress, Failure, MailboxId, MessageFormat, M
 
 mod mbox;
 
+/// The portable identity of a mailbox. Never transfer account row ids,
+/// session URLs, usernames or credentials to identify a saved view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferMailbox {
+    pub address: EmailAddress,
+    pub delegate: Option<TransferDelegate>,
+}
+
+/// A JMAP default can name different mailboxes on different devices.
+/// Keep the actual resolved id, including for an implicit default.
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDelegate {
+    Jmap(#[debug(skip)] String),
+    Graph(EmailAddress),
+}
+
+impl TransferMailbox {
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.address
+            .as_str()
+            .eq_ignore_ascii_case(other.address.as_str())
+            && match (&self.delegate, &other.delegate) {
+                (Some(TransferDelegate::Graph(a)), Some(TransferDelegate::Graph(b))) => {
+                    a.as_str().eq_ignore_ascii_case(b.as_str())
+                }
+                (left, right) => left == right,
+            }
+    }
+}
+
 impl MessageFormat {
     /// Maximum size of a single original, including a member of an archive.
     pub const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
@@ -257,10 +289,41 @@ pub struct Pop3MaildirInbox {
     pub messages: u32,
 }
 
+/// An explicit review is valid for this mailbox and upload policy only.
+/// Counts and unread state may change while the file picker is open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportDestination {
+    pub account: AccountId,
+    /// This also pins the resolved target of an implicit JMAP default.
+    pub target: TransferMailbox,
+    pub mailbox: MailboxId,
+    pub fingerprint: String,
+    pub path: Vec<String>,
+    pub role: crate::MailboxRole,
+    pub uploads: bool,
+}
+
+/// Exactly one selected message. A member of an mbox includes its original
+/// envelope and status headers, preserving flags and mboxrd escaping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewedMail {
+    pub format: MessageFormat,
+    pub data: Bytes,
+}
+
+impl ReviewedMail {
+    pub const MAX_MESSAGES: usize = 100_000;
+    pub const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+}
+
 /// Exactly one source which the user asked to import or retry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum MailImportSource {
+    Reviewed {
+        destination: ImportDestination,
+        messages: Vec<ReviewedMail>,
+    },
     File {
         mailbox: MailboxId,
         format: MessageFormat,

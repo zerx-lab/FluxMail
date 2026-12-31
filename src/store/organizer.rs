@@ -1,5 +1,6 @@
 //! Local mail review and private records. Pages are invalidated by mail events.
 
+pub(crate) mod templates;
 pub(crate) mod views;
 
 use super::{Message, Store};
@@ -10,6 +11,28 @@ use fluxmail_proto::{
 };
 
 impl Store {
+    pub(crate) async fn review_register(
+        self,
+        message: MessageId,
+    ) -> Result<fluxmail_proto::ReviewRegister, Message> {
+        match self.request(Query::ReviewRegister(message)).await? {
+            Response::ReviewRegister(view) if view.message == message => Ok(view),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn save_mail_review(
+        self,
+        expected: fluxmail_proto::ReviewRegister,
+        change: fluxmail_proto::ReviewEdit,
+    ) -> Result<(), Message> {
+        self.send(Command::SaveMailReview {
+            expected: Box::new(expected),
+            change,
+        })
+        .await
+    }
+
     pub(crate) async fn local_mail_coverage(
         self,
         scope: SearchScope,
@@ -90,14 +113,45 @@ impl Store {
         .await
     }
 
+    pub(crate) async fn save_task_versions(
+        self,
+        message: MessageId,
+        expected: MessageRecord,
+        record: MessageRecord,
+        origins: Vec<usize>,
+    ) -> Result<(), Message> {
+        let origins = origins
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Message::Conflict)?;
+        self.send(Command::SaveTaskVersions {
+            message,
+            expected: Box::new(expected),
+            record: Box::new(record),
+            origins,
+        })
+        .await
+    }
+
     pub(crate) async fn set_selected_task(
         self,
         expected: OrganizerItem,
         task: Option<MailTask>,
     ) -> Result<(), Message> {
+        self.set_task_source(expected, task, None).await
+    }
+
+    pub(crate) async fn set_task_source(
+        self,
+        expected: OrganizerItem,
+        task: Option<MailTask>,
+        hidden_folder: Option<fluxmail_proto::MailboxRole>,
+    ) -> Result<(), Message> {
         self.send(Command::SetSelectedTask {
             expected: Box::new(expected),
             task,
+            hidden_folder,
         })
         .await
     }

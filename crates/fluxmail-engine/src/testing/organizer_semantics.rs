@@ -46,6 +46,7 @@ fn expense(status: ExpenseStatus) -> Expense {
         currency: "CNY".to_owned(),
         number: "AB-002".to_owned(),
         note: "Train".to_owned(),
+        ..Expense::default()
     }
 }
 
@@ -483,6 +484,7 @@ fn organizer_searches_action_items_on_the_current_follow_up_before_paging() {
             title: title.into(),
             person: person.into(),
             done: true,
+            ..Default::default()
         }],
         ..task(TaskStatus::Open)
     };
@@ -557,6 +559,7 @@ fn organizer_step_filters_use_only_unfinished_items_on_active_primary_tasks() {
         title: "Prepare figures".into(),
         person: person.into(),
         done,
+        ..Default::default()
     };
     let mut save = |uid, status, due, person: &str, steps| {
         let id = insert(&mut db, inbox, mail(uid, "Review", &[]));
@@ -639,6 +642,7 @@ fn organizer_step_filters_apply_team_labels_and_search_before_counting_and_pagin
                         title: title.into(),
                         person: owner.into(),
                         done: false,
+                        ..Default::default()
                     })
                     .into(),
                 ..task(TaskStatus::Open)
@@ -690,6 +694,7 @@ fn organizer_step_owner_matches_the_same_unfinished_action_before_counting_and_p
         title: title.into(),
         person: person.into(),
         done,
+        ..Default::default()
     };
     let work = |steps| MailTask {
         project: "Launch".into(),
@@ -842,6 +847,7 @@ fn organizer_step_owner_suggestions_keep_current_labels_in_mail_and_action_order
         title: "Minutes".into(),
         person: person.into(),
         done: true,
+        ..Default::default()
     };
     let mut save = |folder, uid, date, owners: &[&str]| {
         let mut letter = mail(uid, "Review", &[]);
@@ -1005,6 +1011,63 @@ fn project_week_counts_each_message_once_before_paging_and_never_guesses_complet
         request.view = invalid;
         assert_eq!(db.organizer(&request).unwrap(), OrganizerPage::default());
     }
+}
+
+#[test]
+fn project_week_includes_real_completions_and_reopenings_outside_message_and_due_dates_once() {
+    use fluxmail_proto::TaskActivity;
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let mut add = |uid, times: &[(i64, bool)]| {
+        let mut message = mail(uid, "Prior month", &[]);
+        message.date = 100;
+        let id = insert(&mut db, inbox, message);
+        db.set_message_record(
+            id,
+            &MessageRecord {
+                task: Some(MailTask {
+                    project: "Review".into(),
+                    due: Some(3000),
+                    activity: times
+                        .iter()
+                        .map(|&(at, done)| TaskActivity { at, done })
+                        .collect(),
+                    ..task(if times.last().is_some_and(|(_, done)| !done) {
+                        TaskStatus::Open
+                    } else {
+                        TaskStatus::Done
+                    })
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        id
+    };
+    let complete = add(1, &[(1000, true)]);
+    let reopened = add(2, &[(200, true), (1600, false)]);
+    let twice = add(3, &[(1001, true), (1999, false)]);
+    add(4, &[(2000, true)]);
+    add(5, &[]);
+    let mut request = query(OrganizerView::TeamTasks {
+        filter: TaskFilter::Week {
+            start: 1000,
+            end: 2000,
+        },
+        project: Some("Review".into()),
+        person: None,
+    });
+    request.account = Some(who);
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 3);
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|row| row.message.id)
+            .collect::<Vec<_>>(),
+        [twice, reopened, complete]
+    );
 }
 
 #[test]
@@ -2161,4 +2224,107 @@ fn per_account_attachment_cache_counts_and_evicts_only_its_own_unpinned_parts() 
     assert!(db.retain_attachment(&pinned, None).unwrap());
     assert_eq!(db.prune_parts_for(Some(owner), 0).unwrap(), 4);
     assert_eq!(amounts(&db, None), (13, 0));
+}
+
+#[test]
+fn organizer_counts_each_invoice_but_pages_and_filters_each_mail_once() {
+    let mut db = empty_storage();
+    let who = account(&mut db);
+    let inbox = folder(&mut db, who, MailboxRole::Inbox);
+    let trip = insert(&mut db, inbox, mail(1, "Trip", &[]));
+    let old = insert(&mut db, inbox, mail(2, "Old", &[]));
+    let ticket = |n: &str, status| Expense {
+        number: n.to_owned(),
+        ..expense(status)
+    };
+    db.set_message_record(
+        trip,
+        &MessageRecord {
+            expense: Some(Expense {
+                additional: vec![
+                    ticket(" HOTEL-123 ", ExpenseStatus::Submitted),
+                    ticket(" ", ExpenseStatus::Pending),
+                    ticket("hotel-123", ExpenseStatus::Pending),
+                ],
+                ..ticket("hotel-123", ExpenseStatus::Ignored)
+            }),
+            other_expenses: vec![ticket("HOTEL-123", ExpenseStatus::Submitted)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.set_message_record(
+        old,
+        &MessageRecord {
+            expense: Some(ticket("hotel-123", ExpenseStatus::Reimbursed)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut request = query(OrganizerView::Expenses(ExpenseFilter::All));
+    request.account = Some(who);
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 2);
+    let trip_row = page
+        .items
+        .iter()
+        .find(|row| row.message.id == trip)
+        .unwrap();
+    assert_eq!(trip_row.expense_matches, 0);
+    assert_eq!(trip_row.additional_matches, [2, 0, 2]);
+    assert_eq!(
+        page.items
+            .iter()
+            .find(|row| row.message.id == old)
+            .unwrap()
+            .expense_matches,
+        2
+    );
+    request.text = "hotel-123".to_owned();
+    for filter in [
+        ExpenseFilter::Status(ExpenseStatus::Submitted),
+        ExpenseFilter::SameNumber { except: old },
+    ] {
+        request.view = OrganizerView::Expenses(filter);
+        let page = db.organizer(&request).unwrap();
+        assert_eq!(page.rows, 1);
+        assert_eq!(
+            page.matching_receipts,
+            if matches!(filter, ExpenseFilter::SameNumber { .. }) {
+                2
+            } else {
+                0
+            }
+        );
+        assert_eq!(page.items.first().unwrap().message.id, trip);
+    }
+    request.limit = 1;
+    request.view = OrganizerView::Expenses(ExpenseFilter::SameNumber {
+        except: MessageId::new(999),
+    });
+    let matches = db.organizer(&request).unwrap();
+    assert_eq!(
+        (matches.rows, matches.messages, matches.matching_receipts),
+        (2, 2, 3)
+    );
+    request.after = Some(matches.next.unwrap());
+    let second = db.organizer(&request).unwrap();
+    assert_eq!(
+        (second.rows, second.messages, second.matching_receipts),
+        (2, 2, 3)
+    );
+    assert!(second.next.is_none());
+    request.after = None;
+    request.text.clear();
+    request.view = OrganizerView::Expenses(ExpenseFilter::Duplicates);
+    request.limit = 1;
+    let page = db.organizer(&request).unwrap();
+    assert_eq!(page.rows, 2);
+    request.after = page.next;
+    let next = db.organizer(&request).unwrap();
+    assert!(next.next.is_none());
+    assert_ne!(
+        page.items.first().unwrap().message.id,
+        next.items.first().unwrap().message.id
+    );
 }

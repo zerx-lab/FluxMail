@@ -134,6 +134,20 @@ pub(crate) fn proof(
         .transpose()
 }
 
+pub(crate) fn forget_proof(
+    db: &impl ConnectionTrait,
+    account: AccountId,
+    uid: &str,
+) -> Result<(), StorageError> {
+    exec(
+        db,
+        "UPDATE invitations SET organizer_proof = NULL
+         WHERE account_id = ? AND parking = 0 AND uid = ? AND instance = ''",
+        vec![account.get().into(), uid.into()],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn confirm(
     db: &DatabaseConnection,
     record: &InvitationRecord,

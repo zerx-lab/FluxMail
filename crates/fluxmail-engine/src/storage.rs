@@ -917,6 +917,14 @@ pub trait Storage: Send {
     /// The stored RFC 5322 identifiers for a reply, without fetching its body.
     fn message_links(&self, id: MessageId) -> Result<Option<ThreadLinks>, StorageError>;
 
+    /// Direct In-Reply-To links within this account, including sent copies
+    /// assigned to a different thread by the server.
+    fn direct_replies(
+        &self,
+        account: AccountId,
+        original: &str,
+    ) -> Result<Vec<MessageId>, StorageError>;
+
     /// The messages in `mailbox` that have one of `ids`, Message-IDs in the
     /// form [`ThreadLinks::message_id`] keeps, by that id. Those still
     /// waiting for their server are included.
@@ -1582,7 +1590,36 @@ pub trait Storage: Send {
         dispatch: Option<InvitationDispatch>,
         supersedes: Option<OutboxId>,
         meeting: Option<InvitationProof>,
+    ) -> Result<OutboxEntry, StorageError> {
+        self.enqueue_recorded(new, copies, dispatch, supersedes, meeting, None)
+    }
+
+    /// Insert both the outgoing entry and its optional merge record, or neither.
+    fn enqueue_recorded(
+        &mut self,
+        new: NewOutbox,
+        copies: Vec<NewCopy>,
+        dispatch: Option<InvitationDispatch>,
+        supersedes: Option<OutboxId>,
+        meeting: Option<InvitationProof>,
+        merge: Option<NewMerge>,
     ) -> Result<OutboxEntry, StorageError>;
+
+    fn merge_history(
+        &self,
+        account: AccountId,
+        mailbox: &str,
+        before: Option<OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, StorageError>;
+
+    fn confirm_merge(
+        &mut self,
+        account: AccountId,
+        mailbox: &str,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed_at: Option<i64>,
+    ) -> Result<bool, StorageError>;
 
     /// The raw bytes of the copy `recipient` gets of the entry's message.
     fn outbox_copy_raw(
@@ -1655,7 +1692,23 @@ pub trait Storage: Send {
     fn set_outbox_uncertain(&mut self, id: OutboxId) -> Result<(), StorageError>;
 
     /// Removes the entry; `Ok(false)` when there is none with `id`.
-    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError>;
+    fn delete_outbox(&mut self, id: OutboxId) -> Result<bool, StorageError> {
+        self.finish_outbox(id, fluxmail_proto::MergeStatus::Unknown)
+    }
+
+    /// Accepted direct replies sent via another account on this device.
+    /// Use the original local message id only. Oldest outbox id first.
+    fn sent_elsewhere(&self, original: MessageId) -> Result<Vec<OutboxId>, StorageError>;
+
+    /// Only the caller with evidence of acceptance or cancellation supplies
+    /// a final status. A disappearing entry is never proof of delivery.
+    /// Keep the original id of a cross-account reply atomically with
+    /// removing the queue row, only on confirmed acceptance.
+    fn finish_outbox(
+        &mut self,
+        id: OutboxId,
+        status: fluxmail_proto::MergeStatus,
+    ) -> Result<bool, StorageError>;
 
     // Keys
 
@@ -1930,7 +1983,28 @@ pub trait Storage: Send {
         proof: InvitationProof,
     ) -> Result<bool, StorageError>;
 
+    /// Retire organizer actions if a change may have reached some guests
+    /// but an abandoned submission can no longer be reconciled.
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError>;
+
     // Calendars
+
+    /// Unexpired local holds, oldest first. The engine additionally scopes
+    /// these to the active mailbox and identity under its storage lock.
+    fn calendar_holds(&self, now: i64) -> Result<Vec<fluxmail_proto::CalendarHold>, StorageError>;
+
+    /// Insert a new hold (id zero), or compare and shrink/release an
+    /// existing one. A stale or expired reservation must never be replaced.
+    fn change_calendar_hold(
+        &mut self,
+        now: i64,
+        expected: Option<&fluxmail_proto::CalendarHold>,
+        next: Option<&fluxmail_proto::CalendarHold>,
+    ) -> Result<bool, StorageError>;
 
     /// Every calendar, oldest first.
     fn calendars(&self) -> Result<Vec<Calendar>, StorageError>;
@@ -1971,6 +2045,13 @@ pub trait Storage: Send {
     /// Adds the entire batch atomically. Every event must have a new UID
     /// within its calendar. No invitations are sent.
     fn import_calendar_events(&mut self, events: &[CalendarEvent]) -> Result<(), StorageError>;
+
+    /// Compare all reviewed originals and insert or update every selected
+    /// schedule item atomically, retaining existing event ids and alarm history.
+    fn apply_calendar_schedule(
+        &mut self,
+        changes: &[fluxmail_proto::ScheduleChange],
+    ) -> Result<bool, StorageError>;
 
     /// Adds an event and returns it with its new id.
     fn insert_calendar_event(
@@ -2185,7 +2266,19 @@ pub trait Storage: Send {
 
     /// Keeps the reminder, replacing the message's earlier one. The message
     /// must exist.
-    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError>;
+    fn put_reply_reminder(&mut self, reminder: &ReplyReminder) -> Result<(), StorageError> {
+        self.put_reply_reminder_for(reminder, None)
+    }
+
+    /// None preserves a previous selection (rescheduling or firing). Some
+    /// replaces it atomically, with an empty slice restoring any-reply mode.
+    fn put_reply_reminder_for(
+        &mut self,
+        reminder: &ReplyReminder,
+        required: Option<&[String]>,
+    ) -> Result<(), StorageError>;
+
+    fn required_replies(&self, message: MessageId) -> Result<Vec<String>, StorageError>;
 
     /// Deletes the message's reminder; `false` when it had none.
     fn delete_reply_reminder(&mut self, message: MessageId) -> Result<bool, StorageError>;
@@ -2297,6 +2390,41 @@ pub struct CalendarReminderFire {
 pub struct InvitationProof {
     pub identity: IdentityId,
     pub digest: [u8; 32],
+    /// Only a known original mailbox can submit formal revisions. Neither
+    /// legacy metadata nor a protected message to be sent in clear qualifies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[u8; 32]>,
+    /// Only present in the outgoing queue, never on a confirmed version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<InvitationRevision>,
+}
+
+impl InvitationProof {
+    /// The outbox only needs to distinguish changes from original invitations.
+    pub fn notice(self) -> Option<fluxmail_proto::MeetingNotice> {
+        use fluxmail_proto::MeetingNotice;
+
+        self.revision.map(|change| {
+            if change.cancel {
+                MeetingNotice::Cancel
+            } else {
+                MeetingNotice::Update
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationRevision {
+    pub event: fluxmail_proto::CalendarEventId,
+    pub instance: i64,
+    pub version: [u8; 32],
+    /// The previous DTSTAMP lets an accepted change recognize the exact
+    /// old calendar event even after the invitation row has advanced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_stamp: Option<i64>,
+    pub start: i64,
+    pub cancel: bool,
 }
 
 /// What an account remembers of one calendar event, or one instance of a
@@ -2955,6 +3083,83 @@ pub struct QueuedOp {
     pub discarded: bool,
 }
 
+/// Minimal local metadata for the merge journal. The engine generates the
+/// Message-ID and binds the mailbox at the same lock as outbox insertion.
+pub struct NewMerge {
+    pub first: Option<OutboxId>,
+    pub identity: IdentityId,
+    pub sender: String,
+    pub message_id: String,
+    pub mailbox: String,
+}
+
+impl NewMerge {
+    /// Do not parse ordinary mail or large attachments to update a journal.
+    /// Only cache explicit, locally available multipart reports.
+    pub fn report(raw: &[u8]) -> Option<fluxmail_proto::Report> {
+        let marker = b"multipart/report";
+        if raw.len() > 4 * 1024 * 1024
+            || !raw
+                .split(|byte| *byte == b'\n')
+                .take_while(|line| !line.is_empty() && *line != b"\r")
+                .any(|line| {
+                    line.windows(marker.len())
+                        .any(|part| part.eq_ignore_ascii_case(marker))
+                })
+        {
+            return None;
+        }
+        crate::parse::report(raw)
+    }
+
+    pub fn apply_report(
+        row: &mut fluxmail_proto::MergeDelivery,
+        message_id: &str,
+        report: &fluxmail_proto::Report,
+    ) -> bool {
+        if report.original_message_id.as_deref() != Some(message_id) {
+            return false;
+        }
+        let old = (row.bounced, row.receipt);
+        for recipient in &report.recipients {
+            let address = recipient
+                .original_recipient
+                .as_deref()
+                .unwrap_or(&recipient.address);
+            if !crate::compose::same_address(address, &row.recipient.address) {
+                continue;
+            }
+            match report.kind {
+                fluxmail_proto::ReportKind::Delivery => {
+                    row.bounced |= recipient.action == Some(fluxmail_proto::DeliveryAction::Failed)
+                }
+                fluxmail_proto::ReportKind::Receipt => {
+                    row.receipt |= recipient.disposition.is_some()
+                }
+            }
+        }
+        old != (row.bounced, row.receipt)
+    }
+
+    pub fn delivery(&self, item: &OutboxItem) -> Option<fluxmail_proto::MergeDelivery> {
+        let [recipient] = item.to.as_slice() else {
+            return None;
+        };
+        Some(fluxmail_proto::MergeDelivery {
+            id: item.id,
+            identity: self.identity,
+            sender: self.sender.clone(),
+            recipient: recipient.clone(),
+            subject: item.subject.clone(),
+            queued_at: item.queued_at,
+            status: fluxmail_proto::MergeStatus::Unknown,
+            bounced: false,
+            receipt: false,
+            confirmed_at: None,
+        })
+    }
+}
+
 /// A message to put in the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewOutbox {
@@ -3088,6 +3293,25 @@ pub struct OutboxEntry {
     /// envelope names only the others
     /// ([`set_outbox_recipients`](Storage::set_outbox_recipients)).
     pub reached: bool,
+}
+
+impl OutboxEntry {
+    /// A restored answer may have only a saved draft's In-Reply-To.
+    /// Only an explicit original can be matched across accounts.
+    pub fn reply_source(&self) -> Option<fluxmail_proto::ReplySource> {
+        use fluxmail_proto::ReplySource;
+        if self.item.kind == OutboxKind::Send
+            && self.item.state != OutboxState::Returned
+            && self.receipt_for.is_none()
+            && self.dispatch.is_none()
+        {
+            self.reply_of
+                .map(ReplySource::Original)
+                .or_else(|| self.replaces.map(ReplySource::SavedDraft))
+        } else {
+            None
+        }
+    }
 }
 
 /// The text one recipient gets instead of the entry's message, to queue with

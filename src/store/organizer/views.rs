@@ -1,7 +1,7 @@
 //! Only explicitly saved, account-local follow-up filters live here.
 //! No message ids, results, notes, page cursors or resolved deadlines.
 
-use fluxmail_proto::{AccountId, MailTask};
+use fluxmail_proto::{AccountId, MailTask, OrganizerQuery};
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 
@@ -9,8 +9,9 @@ pub(crate) use crate::store::mailbox_scope::MailboxKey;
 use crate::store::{Message, Store};
 
 const KEY: &str = "fluxmail.task_views";
-const LIMIT: usize = 20;
+pub(in crate::store) const LIMIT: usize = 20;
 pub(crate) const CHANGED: &str = "organizer.team.views_changed";
+pub(crate) const INVALID_SEARCH: &str = "organizer.team.views_invalid_search";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,11 +46,17 @@ pub(crate) struct Preset {
 }
 
 impl Preset {
+    // Keep old criteria accessible for inspection and deletion. Structural
+    // validation also runs during pruning and must not drop these records.
+    pub(crate) fn searchable(&self) -> bool {
+        OrganizerQuery::valid_text(&self.filters.text)
+    }
+
     pub(crate) fn named(&self, name: &str) -> bool {
         self.name.to_lowercase() == name.trim().to_lowercase()
     }
 
-    fn valid(&self) -> bool {
+    pub(in crate::store) fn valid(&self) -> bool {
         !self.name.is_empty()
             && MailTask::valid_label(&self.name)
             && self
@@ -74,20 +81,28 @@ impl Preset {
 pub(in crate::store) struct Book(Vec<(MailboxKey, Preset)>);
 
 impl Book {
+    pub(in crate::store) fn presets(&self, scope: &MailboxKey) -> Vec<Preset> {
+        self.0
+            .iter()
+            .filter(|(owner, preset)| owner == scope && preset.valid())
+            .map(|(_, preset)| preset.clone())
+            .collect()
+    }
+
     pub(in crate::store) fn load() -> Self {
         Storage::get_item(KEY)
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default()
     }
 
-    fn save(&self) -> Result<(), &'static str> {
+    pub(in crate::store) fn save(&self) -> Result<(), &'static str> {
         let json = serde_json::to_string(self).map_err(|_| "organizer.team.views_failed")?;
         Storage::set_item(KEY, json).map_err(|_| "organizer.team.views_failed")
     }
 
     /// Check the complete prior version, including the criteria the person
     /// reviewed. Renaming onto another view must never evict that view.
-    fn change(
+    pub(in crate::store) fn change(
         &mut self,
         scope: &MailboxKey,
         old: Option<&Preset>,
@@ -104,6 +119,9 @@ impl Book {
         if let Some(next) = &new {
             if !next.valid() {
                 return Err("organizer.team.views_invalid");
+            }
+            if !next.searchable() {
+                return Err(INVALID_SEARCH);
             }
             if self.0.iter().enumerate().any(|(i, (owner, view))| {
                 owner == scope && Some(i) != index && view.named(&next.name)
@@ -127,21 +145,18 @@ impl Book {
 
 impl Store {
     pub(crate) fn task_scope(self, id: AccountId) -> Option<MailboxKey> {
-        self.accounts
+        self.office_accounts
             .with(|accounts| accounts.iter().find(|a| a.id == id).map(MailboxKey::of))
     }
 
     pub(crate) fn task_views(self, scope: &MailboxKey) -> Vec<Preset> {
-        if !self.accounts.with(|accounts| scope.present(accounts)) {
+        if !self
+            .office_accounts
+            .with(|accounts| scope.present(accounts))
+        {
             return Vec::new();
         }
-        self.task_views.with(|book| {
-            book.0
-                .iter()
-                .filter(|(owner, preset)| owner == scope && preset.valid())
-                .map(|(_, preset)| preset.clone())
-                .collect()
-        })
+        self.task_views.with(|book| book.presets(scope))
     }
 
     pub(crate) fn change_task_view(
@@ -151,7 +166,7 @@ impl Store {
         next: Option<Preset>,
     ) -> Result<(), &'static str> {
         if !self
-            .accounts
+            .office_accounts
             .with_untracked(|accounts| scope.present(accounts))
         {
             return Err(CHANGED);
@@ -167,8 +182,10 @@ impl Store {
         let mut book = self.task_views.get_untracked();
         let before = book.0.len();
         self.accounts.with_untracked(|accounts| {
+            // Switching delegates only hides a view. Removing the account
+            // forgets every view that belongs to it, even a hidden one.
             book.0
-                .retain(|(scope, preset)| scope.present(accounts) && preset.valid());
+                .retain(|(scope, preset)| scope.owner_present(accounts) && preset.valid());
         });
         if book.0.len() != before {
             if let Err(key) = book.save() {
@@ -278,6 +295,29 @@ mod tests {
             );
         }
         assert!(book.0 == vec![(scope, saved)]);
+    }
+
+    #[test]
+    fn saved_task_search_uses_the_engine_limit_without_erasing_older_views() {
+        let scope = MailboxKey::of(&account("operations"));
+        let mut book = Book::default();
+        let mut good = preset("This week", Period::Active);
+        good.filters.text = format!("  {} ", "签".repeat(512));
+        book.change(&scope, None, Some(good.clone())).unwrap();
+        let mut bad = good.clone();
+        for term in ["签".repeat(513), "client\0secret".into()] {
+            bad.filters.text = term;
+            assert_eq!(
+                book.change(&scope, Some(&good), Some(bad.clone())),
+                Err(INVALID_SEARCH)
+            );
+            assert!(book.presets(&scope) == vec![good.clone()]);
+        }
+
+        let mut legacy = Book(vec![(scope.clone(), bad.clone())]);
+        assert!(legacy.presets(&scope) == vec![bad.clone()]);
+        legacy.change(&scope, Some(&bad), None).unwrap();
+        assert!(legacy.presets(&scope).is_empty());
     }
 
     #[test]

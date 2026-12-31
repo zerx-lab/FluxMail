@@ -220,6 +220,9 @@ impl Row {
                     accepted: accepted(kind, &envelope.phase, &copies, envelope.reached),
                     partial: partial(&envelope.phase, envelope.reached),
                     undelivered: undelivered(&copies, &state),
+                    meeting_notice: envelope
+                        .meeting
+                        .and_then(fluxmail_engine::InvitationProof::notice),
                     invitation_reply: envelope.dispatch.as_ref().map(|reply| reply.choice.clone()),
                     state,
                     undo,
@@ -302,6 +305,7 @@ pub(crate) fn enqueue(
     dispatch: Option<InvitationDispatch>,
     supersedes: Option<OutboxId>,
     meeting: Option<fluxmail_engine::InvitationProof>,
+    merge: Option<fluxmail_engine::NewMerge>,
 ) -> Result<OutboxEntry, StorageError> {
     write(db, |txn| {
         let known = account::Entity::find_by_id(new.account.get())
@@ -370,7 +374,7 @@ pub(crate) fn enqueue(
                 state: CopyState::Waiting,
             });
         }
-        Row {
+        let entry = Row {
             id: row.id,
             compose: row.compose,
             account_id: row.account_id,
@@ -385,7 +389,11 @@ pub(crate) fn enqueue(
             state: row.state,
             attempts: row.attempts,
         }
-        .into_entry(hidden)
+        .into_entry(hidden)?;
+        if let Some(merge) = merge {
+            crate::merge::insert(txn, merge, &entry.item)?;
+        }
+        Ok(entry)
     })
 }
 
@@ -638,6 +646,69 @@ pub(crate) fn set_uncertain(db: &DatabaseConnection, id: OutboxId) -> Result<(),
             .map_err(backend)?;
         Ok(())
     })
+}
+
+/// A person replying to an explicit local original. Keep this test the
+/// same for moving the source and for recording a completed submission.
+pub(crate) fn direct_reply(
+    db: &impl ConnectionTrait,
+    id: OutboxId,
+) -> Result<Option<(MessageId, AccountId)>, StorageError> {
+    // Most outgoing entries are not replies. Do not load their envelopes,
+    // hidden copies or raw MIME as part of bookkeeping.
+    let Some(row) = select()
+        .filter(outbox::Column::Id.eq(id.get()))
+        .filter(outbox::Column::ReplyOf.is_not_null())
+        .into_model::<Row>()
+        .one(db)
+        .map_err(backend)?
+    else {
+        return Ok(None);
+    };
+    let entry = row.into_entry(Vec::new())?;
+    Ok(match entry.reply_source() {
+        Some(fluxmail_proto::ReplySource::Original(original)) => {
+            Some((original, entry.item.account))
+        }
+        _ => None,
+    })
+}
+
+/// Only the real local original and the submitting account can establish
+/// this link. Run in the transaction that removes the accepted queue row.
+pub(crate) fn remember_direct_reply(
+    db: &impl ConnectionTrait,
+    id: OutboxId,
+) -> Result<(), StorageError> {
+    use crate::entity::reply_delivery::{ActiveModel, Entity};
+    if let Some((original, sender)) = direct_reply(db, id)?
+        && let Some(owner) = crate::messages::location(db, original)?
+        && owner.account != sender
+    {
+        Entity::insert(ActiveModel {
+            id: Set(id.get()),
+            message_id: Set(original.get()),
+            account_id: Set(sender.get()),
+        })
+        .exec(db)
+        .map_err(backend)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sent_elsewhere(
+    db: &DatabaseConnection,
+    original: MessageId,
+) -> Result<Vec<OutboxId>, StorageError> {
+    use crate::entity::reply_delivery::{Column, Entity};
+    Ok(Entity::find()
+        .filter(Column::MessageId.eq(original.get()))
+        .order_by_asc(Column::Id)
+        .all(db)
+        .map_err(backend)?
+        .into_iter()
+        .map(|row| OutboxId::new(row.id))
+        .collect())
 }
 
 pub(crate) fn delete(db: &impl ConnectionTrait, id: OutboxId) -> Result<bool, StorageError> {

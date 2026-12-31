@@ -9,8 +9,9 @@ mod records;
 mod restore;
 mod retention;
 mod status;
+mod views;
 
-use fluxmail_proto::{Mailbox, MailboxId};
+use fluxmail_proto::{Mailbox, MailboxId, TransferDelegate, TransferMailbox};
 use nsh_core::prelude::*;
 
 use crate::{
@@ -23,6 +24,20 @@ use crate::{
 
 pub(crate) use export_dialog::{export_dialog, export_item, provide_export_dialog};
 pub(in crate::pages) use mail::folder_transfer;
+
+/// Report the actual selected mailbox, including an implicit JMAP default.
+fn portable_mailbox(value: &TransferMailbox) -> String {
+    let mut label = value.address.to_string();
+    if let Some(delegate) = &value.delegate {
+        let target = match delegate {
+            TransferDelegate::Jmap(id) => id.clone(),
+            TransferDelegate::Graph(mail) => mail.to_string(),
+        };
+        label.push_str(" · ");
+        label.push_str(&target);
+    }
+    crate::mail_security::clean_invisible_text(&label).replace(char::is_control, " ")
+}
 
 /// Standalone hot-swappable data settings surface.
 pub(super) fn data_settings_surface() -> impl IntoElement {
@@ -38,6 +53,7 @@ fn data_settings_view() -> impl IntoElement {
         .child(mail::section(store))
         .child(retention::section(store))
         .child(records::section(store))
+        .child(views::section(store))
 }
 
 /// The system's file dialogs for one group of controls: one at a time, none

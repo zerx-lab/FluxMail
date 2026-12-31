@@ -1,8 +1,10 @@
 //! Review a sent group message without treating a first reply as an answer
 //! from every recipient. No recipient is ever selected for bulk follow-up.
 
+mod audience;
 mod checklist;
 mod model;
+mod register;
 
 use std::rc::Rc;
 
@@ -334,6 +336,8 @@ pub(super) fn dialog(
     );
     let close = move || state.current.set(None);
     let choosing = signal(None::<Rc<Review>>);
+    let tracking = signal(false);
+    let register = signal(false);
     let checklist = when(
         move || {
             loaded
@@ -410,7 +414,37 @@ pub(super) fn dialog(
                     .flex_wrap()
                     .gap_2()
                     .child(refresh)
+                    .child(
+                        ui::sized_button(
+                            Variant::Outline,
+                            ButtonSize::Sm,
+                            tr("office.decision.open"),
+                        )
+                        .disabled(move || {
+                            panel.busy.get() || loaded.loading() || loaded.error().is_some()
+                        })
+                        .on_press(move || register.set(true)),
+                    )
+                    .child(
+                        ui::sized_button(
+                            Variant::Outline,
+                            ButtonSize::Sm,
+                            tr("office.reply_by.open"),
+                        )
+                        .disabled(move || {
+                            panel.busy.get() || loaded.loading() || loaded.error().is_some()
+                        })
+                        .on_press(move || tracking.set(true)),
+                    )
                     .child(checklist),
+            ))
+            .child(when(
+                move || register.get(),
+                move || register::dialog(panel, move || register.set(false)),
+            ))
+            .child(when(
+                move || tracking.get(),
+                move || audience::dialog(panel, move || tracking.set(false)),
             ))
             .child(dynamic(move || {
                 let review = choosing.get()?;

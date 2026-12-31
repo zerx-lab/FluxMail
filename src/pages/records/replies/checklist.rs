@@ -119,6 +119,7 @@ fn actions(
             title: title.to_owned(),
             person: person.address.clone(),
             done: false,
+            ..Default::default()
         };
         if !step.is_valid() {
             return Err(nsh_core::t!(
@@ -216,10 +217,12 @@ impl Picker {
             }
             panel.state.show(Editor::Single(Request {
                 message: sent.id,
+                mailbox: sent.mailbox,
                 account: sent.account,
                 subject: sent.subject.clone(),
                 kind: Kind::Task,
                 checklist: Some(prepared),
+                source: None,
             }));
         });
     }

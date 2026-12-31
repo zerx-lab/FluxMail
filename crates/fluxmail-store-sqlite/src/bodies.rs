@@ -50,6 +50,7 @@ pub(crate) fn set_body(
         if updated.rows_affected == 0 {
             return Ok(None);
         }
+        let notice = fluxmail_engine::NewMerge::report(&raw);
         message_body::Entity::insert(message_body::ActiveModel {
             message_id: Set(id.get()),
             raw: Set(raw),
@@ -61,7 +62,11 @@ pub(crate) fn set_body(
         )
         .exec_without_returning(txn)
         .map_err(backend)?;
-        summary(txn, id)
+        let message = summary(txn, id)?;
+        if let (Some(report), Some(message)) = (notice, &message) {
+            crate::merge::notice(txn, message.account, &report)?;
+        }
+        Ok(message)
     })
 }
 

@@ -244,6 +244,7 @@ fn a_draft_from_a_template_fills_the_subject_and_both_bodies() {
         .query(Query::TemplateDraft {
             request: TemplateRequest {
                 template,
+                expected_template: Some(greeting().merge_text_fingerprint()),
                 account: rig.account,
                 compose: ComposeId(7),
                 identity: None,
@@ -274,6 +275,7 @@ fn a_draft_from_a_template_fills_the_subject_and_both_bodies() {
         .query(Query::TemplateDraft {
             request: TemplateRequest {
                 template: TemplateId::new(99),
+                expected_template: None,
                 account: rig.account,
                 compose: ComposeId(1),
                 identity: None,
@@ -318,6 +320,7 @@ fn the_identity_of_a_template_serves_only_its_own_account() {
     let template = templates(&rig)[0].id;
     let request = |account, identity| TemplateRequest {
         template,
+        expected_template: None,
         account,
         compose: ComposeId(1),
         identity,
@@ -366,6 +369,7 @@ fn outbox(rig: &Rig) -> Vec<OutboxItem> {
 fn row(address: &str, pairs: &[(&str, &str)]) -> MergeRow {
     MergeRow {
         to: person(address),
+        personal_file: None,
         values: values(pairs),
     }
 }
@@ -416,6 +420,7 @@ fn a_changed_template_cannot_queue_unchecked_files_for_any_row() {
         receipt: None,
         request: MergeRequest {
             template: approved.id,
+            expected_template: None,
             checked_attachments: approved.draft.attachments,
             account: rig.account,
             identity: None,
@@ -439,6 +444,7 @@ fn merge_receipt_preflight_refusal_is_empty_and_malformed_tokens_cannot_send() {
     let template = templates(&rig)[0].id;
     let mut request = MergeRequest {
         template,
+        expected_template: None,
         checked_attachments: vec![],
         account: rig.account,
         identity: None,
@@ -509,6 +515,7 @@ fn merge_receipt_survives_final_announcement_failure_and_a_delivery_before_readb
             receipt: Some(receipt.clone()),
             request: MergeRequest {
                 template,
+                expected_template: None,
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
@@ -525,6 +532,42 @@ fn merge_receipt_survives_final_announcement_failure_and_a_delivery_before_readb
         assert!(outbox(&rig).is_empty());
         let delivered = sent.all().len();
         assert_eq!(delivered, if fail_at_end { 2 } else { 1 });
+        let Response::MergeHistory(Some(history)) = rig
+            .engine
+            .query(Query::MergeHistory {
+                account: rig.account,
+                before: None,
+            })
+            .unwrap()
+        else {
+            panic!("committed batch missing")
+        };
+        assert_eq!(history.rows.len(), delivered);
+        assert!(history.rows.iter().all(
+            |row| row.status == fluxmail_proto::MergeStatus::Sent && row.confirmed_at.is_none()
+        ));
+        let confirm = Command::ConfirmMergeDelivery {
+            account: rig.account,
+            id: history.batch,
+            previous: None,
+            confirmed: true,
+        };
+        rig.engine.execute(confirm.clone()).unwrap();
+        assert!(rig.engine.execute(confirm).is_err());
+        let latest = rig
+            .engine
+            .merge_history(rig.account, None)
+            .unwrap()
+            .unwrap();
+        assert!(latest.rows.first().unwrap().confirmed_at.is_some());
+        assert!(!latest.rows.first().unwrap().receipt);
+        assert!(
+            latest
+                .rows
+                .iter()
+                .skip(1)
+                .all(|row| row.confirmed_at.is_none())
+        );
         let events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
         let sent_ids = events
             .iter()
@@ -569,6 +612,7 @@ fn a_worker_can_finish_the_first_merge_row_before_the_next_row_fails() {
         rig.engine
             .template_draft(&TemplateRequest {
                 template,
+                expected_template: None,
                 account: rig.account,
                 compose: ComposeId(number),
                 identity: None,
@@ -593,6 +637,118 @@ fn a_worker_can_finish_the_first_merge_row_before_the_next_row_fails() {
 }
 
 #[test]
+fn default_jmap_evidence_keeps_batch_history_and_confirmation_in_the_actual_mailbox() {
+    use crate::testing::{Fixture, manual_sync, open_jmap_mailbox};
+    let fx = Fixture::new();
+    let engine = crate::Engine::new(fx.services(), manual_sync(50));
+    let mut db = fx.storage.clone();
+    let id = fx.account("ada@example.org").id;
+    let template = db.insert_template("Training", &greeting()).unwrap().id;
+    let original = open_jmap_mailbox(&mut db, id, None, Some("A"));
+    let request = Command::SendMerge {
+        receipt: None,
+        request: MergeRequest {
+            template,
+            expected_template: Some(greeting().merge_text_fingerprint()),
+            checked_attachments: Vec::new(),
+            account: id,
+            identity: None,
+            expected_sender: Some(original.address.to_string()),
+            expected_mailbox: Some(original.mailbox_fingerprint()),
+            compose: ComposeId(100),
+            rows: vec![row("ann@example.org", &[])],
+        },
+    };
+    engine.execute(request.clone()).unwrap();
+    let history = || engine.merge_history(id, None).unwrap();
+    let batch = history().unwrap().batch;
+    db.finish_outbox(batch, fluxmail_proto::MergeStatus::Sent)
+        .unwrap();
+    let confirm = Command::ConfirmMergeDelivery {
+        account: id,
+        id: batch,
+        previous: None,
+        confirmed: true,
+    };
+    open_jmap_mailbox(&mut db, id, Some("B"), Some("B"));
+    assert!(history().is_none());
+    let current = open_jmap_mailbox(&mut db, id, None, Some("C"));
+    assert_eq!(
+        original.mailbox_fingerprint(),
+        current.mailbox_fingerprint()
+    );
+    assert!(
+        history().is_none(),
+        "the new default exposed A's recipients"
+    );
+    assert!(engine.execute(confirm.clone()).is_err());
+    engine.execute(request.clone()).unwrap();
+    let other = history().unwrap();
+    assert!(!other.has_older);
+    assert_ne!(batch, other.batch);
+    db.finish_outbox(other.batch, fluxmail_proto::MergeStatus::Sent)
+        .unwrap();
+
+    open_jmap_mailbox(&mut db, id, Some("A"), None);
+    assert_eq!(history().unwrap().batch, batch);
+    engine.execute(confirm.clone()).unwrap();
+    open_jmap_mailbox(&mut db, id, None, None);
+    assert!(engine.merge_history(id, None).is_err());
+    assert!(engine.execute(request).is_err());
+    assert!(db.outbox(None).unwrap().is_empty());
+    open_jmap_mailbox(&mut db, id, None, Some("A"));
+    let back = history().unwrap();
+    assert_eq!(back.batch, batch);
+    assert!(back.rows.first().unwrap().confirmed_at.is_some());
+}
+
+#[test]
+fn default_jmap_evidence_cannot_split_one_batch_across_two_default_mailboxes() {
+    use crate::testing::{Fixture, manual_sync, open_jmap_mailbox};
+    let fx = Fixture::new();
+    let engine = crate::Engine::new(fx.services(), manual_sync(50));
+    let mut db = fx.storage.clone();
+    let account = fx.account("ada@example.org").id;
+    let template = db.insert_template("Training", &greeting()).unwrap().id;
+    let reviewed = open_jmap_mailbox(&mut db, account, None, Some("A"));
+    let drafts = [100, 101].into_iter().map(|number| {
+        let mut draft = engine
+            .template_draft(&TemplateRequest {
+                template,
+                expected_template: Some(greeting().merge_text_fingerprint()),
+                account,
+                compose: ComposeId(number),
+                identity: None,
+                values: BTreeMap::new(),
+            })
+            .unwrap();
+        draft.expected_mailbox = Some(reviewed.mailbox_fingerprint());
+        if number == 101 {
+            // A running worker finished the first item. There is now
+            // nothing in the outbox to prevent an explicit switch.
+            let first = db.outbox(None).unwrap().first().unwrap().item.id;
+            db.finish_outbox(first, fluxmail_proto::MergeStatus::Sent)
+                .unwrap();
+            open_jmap_mailbox(&mut db, account, Some("B"), Some("B"));
+            open_jmap_mailbox(&mut db, account, None, Some("C"));
+        }
+        draft
+    });
+    let mut queued = Vec::new();
+    assert!(matches!(
+        engine.send_all(account, drafts, None, &mut queued),
+        Err(Error::OutgoingServerChanged)
+    ));
+    assert_eq!(queued.len(), 1);
+    assert!(db.outbox(None).unwrap().is_empty());
+    assert!(engine.merge_history(account, None).unwrap().is_none());
+    open_jmap_mailbox(&mut db, account, Some("A"), Some("A"));
+    let back = engine.merge_history(account, None).unwrap().unwrap();
+    assert_eq!(Some(&back.batch), queued.first());
+    assert_eq!(back.rows.len(), 1);
+}
+
+#[test]
 fn a_mail_merge_keeps_the_reviewed_mailbox_on_each_row() {
     let (rig, _) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();
@@ -604,6 +760,7 @@ fn a_mail_merge_keeps_the_reviewed_mailbox_on_each_row() {
             receipt: Some(Bytes(vec![7; MergeRequest::RECEIPT_BYTES])),
             request: MergeRequest {
                 template: templates(&rig).first().unwrap().id,
+                expected_template: Some(greeting().merge_text_fingerprint()),
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
@@ -634,6 +791,7 @@ fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
             receipt: None,
             request: MergeRequest {
                 template,
+                expected_template: None,
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
@@ -649,6 +807,190 @@ fn a_mail_merge_rejects_a_changed_sender_before_queuing_any_row() {
 }
 
 #[test]
+fn a_merge_refuses_unreviewed_bodies_even_with_the_same_personal_files_and_placeholders() {
+    let (rig, sent) = Rig::sending(rig::server());
+    add(&rig, "Statements", &greeting()).unwrap();
+    let approved = templates(&rig).remove(0);
+    let mut ada = row("ada@example.org", &[("name", "Ada")]);
+    ada.personal_file = Some(fluxmail_proto::MergeFile {
+        address: ada.to.address.clone(),
+        name: "ada.pdf".into(),
+        data: Bytes(vec![3; 17]),
+    });
+    let request = MergeRequest {
+        template: approved.id,
+        expected_template: Some(approved.draft.merge_text_fingerprint()),
+        checked_attachments: Vec::new(),
+        account: rig.account,
+        identity: None,
+        expected_sender: None,
+        expected_mailbox: None,
+        compose: ComposeId(505),
+        rows: vec![ada],
+    };
+    let reject = |request| {
+        let error = rig
+            .engine
+            .execute(Command::SendMerge {
+                request,
+                receipt: Some(Bytes(vec![9; MergeRequest::RECEIPT_BYTES])),
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::MergeTemplateChanged));
+        assert!(rig.drain().iter().any(|event| matches!(
+            event, Event::MergeQueued { queued, rows: 1, .. } if queued.is_empty()
+        )));
+        assert!(outbox(&rig).is_empty());
+        assert!(sent.all().is_empty());
+    };
+    reject(MergeRequest {
+        expected_template: None,
+        ..request.clone()
+    });
+    for draft in [
+        TemplateDraft {
+            subject: "New {{name}}".into(),
+            ..greeting()
+        },
+        TemplateDraft {
+            text: Some("Changed {{ name }}, {{code}}. {{unknown}}".into()),
+            ..greeting()
+        },
+        TemplateDraft {
+            html: Some("<p>Changed {{name}}</p>".into()),
+            ..greeting()
+        },
+    ] {
+        rig.engine
+            .execute(Command::UpdateTemplate {
+                id: approved.id,
+                name: approved.name.clone(),
+                draft,
+            })
+            .unwrap();
+        reject(request.clone());
+        assert!(matches!(
+            rig.engine.query(Query::TemplateDraft {
+                request: TemplateRequest {
+                    template: approved.id,
+                    expected_template: request.expected_template.clone(),
+                    account: rig.account,
+                    compose: ComposeId(506),
+                    identity: None,
+                    values: values(&[("name", "Ada")]),
+                },
+            }),
+            Err(Error::MergeTemplateChanged)
+        ));
+        let mut regular = request.clone();
+        regular.rows.first_mut().unwrap().personal_file = None;
+        reject(regular);
+    }
+}
+
+#[test]
+fn a_merge_rejects_a_private_file_renamed_and_attached_to_every_message() {
+    let (rig, sent) = Rig::sending(rig::server());
+    let mut draft = greeting();
+    draft.attachments.push(NewAttachment {
+        name: "guide.pdf".to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        content_id: None,
+        content: AttachmentContent::Bytes(Bytes(vec![2; 17])),
+    });
+    add(&rig, "Statements", &draft).unwrap();
+    let rows = [("ada", 1), ("ben", 2)]
+        .into_iter()
+        .map(|(name, byte)| {
+            let mut item = row(&format!("{name}@example.org"), &[]);
+            item.personal_file = Some(fluxmail_proto::MergeFile {
+                address: item.to.address.clone(),
+                name: format!("{name}.pdf"),
+                data: Bytes(vec![byte; 17]),
+            });
+            item
+        })
+        .collect();
+    let result = rig.engine.execute(Command::SendMerge {
+        receipt: None,
+        request: MergeRequest {
+            template: templates(&rig).first().unwrap().id,
+            expected_template: Some(draft.merge_text_fingerprint()),
+            checked_attachments: draft.attachments,
+            account: rig.account,
+            identity: None,
+            expected_sender: None,
+            expected_mailbox: None,
+            compose: ComposeId(510),
+            rows,
+        },
+    });
+    assert!(matches!(result, Err(Error::InvalidTemplate(_))));
+    assert!(outbox(&rig).is_empty());
+    assert!(sent.all().is_empty());
+}
+
+#[test]
+fn mail_merge_binds_personal_files_before_queuing_and_never_crosses_recipients() {
+    let (rig, sent) = Rig::sending(rig::server());
+    add(&rig, "Statements", &greeting()).unwrap();
+    let file_row = |address: &str, name: &str, value: u8| {
+        let mut item = row(address, &[]);
+        item.personal_file = Some(fluxmail_proto::MergeFile {
+            address: address.into(),
+            name: name.into(),
+            data: Bytes(vec![value; 17]),
+        });
+        item
+    };
+    let ada = file_row("ada@example.org", "ada.pdf", 7);
+    let ben = file_row("ben@example.org", "ben.pdf", 5);
+    let queue = |other| {
+        rig.engine.execute(Command::SendMerge {
+            receipt: None,
+            request: MergeRequest {
+                template: templates(&rig).first().unwrap().id,
+                expected_template: Some(greeting().merge_text_fingerprint()),
+                checked_attachments: vec![],
+                account: rig.account,
+                identity: None,
+                expected_sender: None,
+                expected_mailbox: None,
+                compose: ComposeId(505),
+                rows: vec![ada.clone(), other],
+            },
+        })
+    };
+    let mut changed = ben.clone();
+    changed.to = person("new@example.org");
+    for invalid in [
+        changed,
+        row("ben@example.org", &[]),
+        file_row("ben@example.org", "ADA.pdf", 3),
+        file_row("ADA@example.org", "ben.pdf", 4),
+        file_row("ben@example.org", "../b.pdf", 4),
+    ] {
+        assert!(queue(invalid).is_err());
+    }
+    assert!(sent.all().is_empty());
+    queue(ben).unwrap();
+    rig.sync();
+    let all = sent.all();
+    assert_eq!(all.len(), 2);
+    for (envelope, raw) in &all {
+        let recipient = envelope.recipients.first().unwrap();
+        let is_ada = recipient == "ada@example.org";
+        assert_eq!(raw.contains("ada.pdf"), is_ada);
+        assert_eq!(raw.contains("ben.pdf"), !is_ada);
+        let message = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .unwrap();
+        let attachment = message.attachments().next().unwrap();
+        assert_eq!(attachment.decoded(), vec![if is_ada { 7 } else { 5 }; 17]);
+    }
+}
+
+#[test]
 fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
     let (rig, sent) = Rig::sending(rig::server());
     add(&rig, "welcome", &greeting()).unwrap();
@@ -659,6 +1001,7 @@ fn a_mail_merge_queues_one_message_per_row_and_the_outbox_sends_them() {
             receipt: None,
             request: MergeRequest {
                 template,
+                expected_template: None,
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
@@ -730,6 +1073,7 @@ fn a_mail_merge_announces_the_outbox_once_for_all_its_rows() {
             receipt: None,
             request: MergeRequest {
                 template,
+                expected_template: None,
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,
@@ -761,6 +1105,7 @@ fn a_mail_merge_that_cannot_run_as_a_whole_queues_nothing() {
             receipt: None,
             request: MergeRequest {
                 template,
+                expected_template: None,
                 checked_attachments: Vec::new(),
                 account: rig.account,
                 identity: None,

@@ -3742,6 +3742,8 @@ fn a_move_that_merges_copies_announces_the_events_that_follow() {
         };
         storage
             .insert_calendar_event(&fluxmail_proto::CalendarEvent {
+                schedule: None,
+                transparent: false,
                 id: fluxmail_proto::CalendarEventId::new(0),
                 calendar: calendar.id,
                 uid: "meeting@example.org".to_owned(),

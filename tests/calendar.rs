@@ -102,6 +102,8 @@ fn at(hour: i64) -> EventTime {
 /// An event of `calendar` that takes an hour, `hour` hours after New Year.
 fn hour_long(calendar: CalendarId, summary: &str, hour: i64) -> CalendarEvent {
     CalendarEvent {
+        schedule: None,
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar,
         uid: format!("{summary}@example.org"),
@@ -398,6 +400,51 @@ fn find_a_time_uses_real_gaps_between_overnight_events_and_invitations() {
 }
 
 #[test]
+fn an_event_marked_free_stays_on_the_calendar_but_leaves_its_hour_open() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    app.press("role:switch[Show as free]").unwrap();
+    save(&mut app);
+    app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for("Free").unwrap();
+    app.press("role:button[Edit event]").unwrap();
+    let toggle = "role:switch[Show as free]";
+    app.wait_for(toggle).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(toggle).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    save(&mut app);
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Planning").unwrap();
+    app.press("role:button[Find a time]").unwrap();
+    let time = "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 10:00 AM]";
+    app.wait_for(time).unwrap();
+    app.press(time).unwrap();
+    save(&mut app);
+    drop(app);
+    let rows = stored(dir.path());
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|event| event.start.seconds == at(9).seconds)
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e.summary == "Review" && e.transparent && !e.reminders.is_empty())
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e.summary == "Planning" && !e.transparent)
+    );
+}
+
+#[test]
 fn find_a_time_on_a_phone_handles_all_day_blocks_and_rapid_week_changes() {
     let dir = tempdir().unwrap();
     let mut db = database(dir.path());
@@ -465,6 +512,7 @@ fn find_a_time_ignores_only_the_edited_instance_and_honours_moved_and_skipped_da
     let local = personal(&mut db);
     db.insert_calendar_event(&CalendarEvent {
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(24 + 9),
             start: Some(at(24 + 10)),
             end: Some(at(24 + 12)),
@@ -1105,6 +1153,7 @@ fn reuse_event_copies_the_overnight_exception_and_its_reminders_without_the_seri
             description: Some("Base description".to_owned()),
             location: Some("Office".to_owned()),
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(23)),
                 end: Some(at(25)),
@@ -2205,6 +2254,7 @@ fn weekly_standup(dir: &Path) {
 fn moved_to_a_room(week: i64) -> EventOverride {
     let usual = week * 7 * 24 + 9;
     EventOverride {
+        transparent: None,
         recurrence_id: at(usual),
         start: Some(at(usual + 1)),
         end: Some(at(usual + 2)),
@@ -2620,6 +2670,7 @@ fn event_zone_in_the_card_follows_a_moved_occurrence_and_names_both_dates() {
         start: new_york(4),
         end: new_york(5),
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: new_york(28),
             start: Some(EventTime {
                 zone: EventZone::Named("Asia/Tokyo".to_owned()),
@@ -2699,6 +2750,7 @@ fn a_series_dragged_to_whole_days_takes_its_changed_ones_along() {
     let week = 7 * 24;
     db.insert_calendar_event(&CalendarEvent {
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(week + 9),
             start: Some(at(week + 9)),
             end: Some(at(week + 10)),
@@ -2869,6 +2921,92 @@ fn a_series_of_another_zone_keeps_its_days_through_an_edit() {
     assert_eq!(event.recurrence.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO"));
 }
 
+/// Both local Monday starts fall on a different weekday in UTC.
+fn rename_floating_shift(zone: &str, days: &str) {
+    let (start, end, time) = match zone {
+        "GMT+05:30" => ("003000", "013000", "12:30 AM"),
+        "GMT-03:30" => ("220000", "230000", "10:00 PM"),
+        _ => panic!("unexpected test zone"),
+    };
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("shifts.ics");
+    let rule = format!("FREQ=WEEKLY;BYDAY={days};COUNT=3");
+    std::fs::write(
+        &file,
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:shift@example.org\r\n\
+         SUMMARY:Desk duty\r\nDTSTART:20300107T{start}\r\nDTEND:20300107T{end}\r\n\
+         RRULE:{rule}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        ),
+    )
+    .unwrap();
+    let mut cfg = config(dir.path(), 1200.0, 800.0, zone);
+    cfg.clock =
+        Clock::manual(UNIX_EPOCH + Duration::from_secs((NEW_YEAR + 12 * HOUR).unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for("role:button[Actions for Personal]").unwrap();
+    app.on_open_dialog(vec![file]).unwrap();
+    app.answer_dialogs_myself();
+    app.press("role:button[Actions for Personal]").unwrap();
+    app.press("Import .ics file…").unwrap();
+    app.wait_until("weekly shift", TIMEOUT, |s| !s.dialogs().is_empty())
+        .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".into()))
+        .unwrap();
+    app.wait_for("Imported 1 event").unwrap();
+    let original = stored(dir.path()).pop().unwrap();
+    assert_eq!(original.start.zone, EventZone::Floating);
+    assert_eq!(original.recurrence.as_deref(), Some(rule.as_str()));
+    edit(
+        &mut app,
+        &format!("role:button[/^{time} .*Desk duty, Personal, Monday, Jan 7, 2030/]"),
+    );
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("role:button[Edit: All events]").unwrap();
+    app.clear("label:Title").unwrap();
+    app.type_text("label:Title", "Reception").unwrap();
+    app.wait_for("Upcoming starts · local time").unwrap();
+    let preview = app.screen().texts().join("\n");
+    save(&mut app);
+    drop(app);
+    let event = database(dir.path())
+        .calendar_event(original.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.summary, "Reception");
+    assert_eq!(event.start, original.start);
+    assert_eq!(event.end, original.end);
+    assert_eq!(event.recurrence, original.recurrence, "{zone}\n{preview}");
+    let dates = if days == "MO" {
+        ["Monday, Jan 7", "Monday, Jan 14", "Monday, Jan 21"]
+    } else {
+        ["Monday, Jan 7", "Wednesday, Jan 9", "Monday, Jan 14"]
+    };
+    for date in dates {
+        assert!(
+            preview.contains(&format!("{date}, 2030, {time}")),
+            "{zone}\n{preview}"
+        );
+    }
+}
+
+#[test]
+fn a_floating_monday_series_keeps_its_weekday_east_and_west_of_utc() {
+    for zone in ["GMT+05:30", "GMT-03:30"] {
+        rename_floating_shift(zone, "MO");
+    }
+}
+
+#[test]
+fn a_floating_multi_day_series_keeps_its_local_first_weekday() {
+    for zone in ["GMT-03:30", "GMT+05:30"] {
+        rename_floating_shift(zone, "MO,WE");
+    }
+}
+
 #[test]
 fn an_event_of_another_zone_begins_to_repeat_by_the_clocks_here() {
     for (typed, hour) in [(None, 9), (Some("800"), 8)] {
@@ -2943,6 +3081,7 @@ fn whole_days_of_one_event_give_all_of_them_their_own_hours() {
         let own = personal(&mut db);
         db.insert_calendar_event(&CalendarEvent {
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(week + usual),
                 start: Some(at(week + moved)),
                 end: Some(at(week + moved + 1)),
@@ -3483,6 +3622,7 @@ fn open_moved_support_meeting(dir: &Path) -> (Headless, CalendarEvent) {
                 person("series-only@example.org", ParticipationStatus::Accepted),
             ],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(15)),
                 end: Some(at(17)),
@@ -4065,6 +4205,7 @@ fn an_invitation_says_whether_the_person_goes() {
         organizer: Some(person("ada@example.org", ParticipationStatus::Accepted)),
         attendees: vec![person("bo@example.org", ParticipationStatus::Accepted)],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(11),
             start: None,
             end: None,
@@ -4152,6 +4293,119 @@ fn the_calendar_comes_back_as_it_was_left() {
     let mut cfg_app = open_titled(dir.path(), "Dec 30, 2029 – Jan 5, 2030");
     cfg_app.wait_for("Week 1").unwrap();
     assert!(!has(&cfg_app, "id:calendar-day-2030-01-05"));
+}
+
+fn roster_file(path: &Path, items: &[(&str, &str)]) {
+    let events=items.iter().map(|(uid,day)| format!("BEGIN:VEVENT\r\nUID:{uid}@office\r\nSUMMARY:Shift {uid}\r\nDTSTART:203001{day}T090000Z\r\nDTEND:203001{day}T110000Z\r\nEND:VEVENT")).collect::<Vec<_>>().join("\r\n");
+    std::fs::write(
+        path,
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{events}\r\nEND:VCALENDAR\r\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn reimporting_one_schedule_rechecks_the_preview_and_applies_only_a_chosen_shift() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("source.ics");
+    roster_file(&path, &[("A", "02"), ("B", "05"), ("C", "07")]);
+    let mut app = open(dir.path());
+    let import = |app: &mut Headless, path: &Path| {
+        app.on_open_dialog(vec![path.to_owned()]).unwrap();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    import(&mut app, &path);
+    app.wait_until("review schedule", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+        .unwrap();
+    app.wait_for("Imported 3 events").unwrap();
+    let find = |title: &str| {
+        stored(dir.path())
+            .into_iter()
+            .find(|event| event.summary == title)
+            .unwrap()
+    };
+    let mut a = find("Shift A");
+    let b = find("Shift B");
+    let c = find("Shift C");
+    roster_file(&path, &[("A", "03"), ("B", "06")]);
+    let other = dir.path().join("other.ics");
+    roster_file(&other, &[("A", "03"), ("B", "06")]);
+    import(&mut app, &other);
+    app.wait_for("No events added. 2 already present, 0 invalid or unsupported.")
+        .unwrap();
+    import(&mut app, &path);
+    app.wait_for("text:/^2 changed/").unwrap();
+    app.wait_for("text:/Wednesday, Jan 2, 2030/").unwrap();
+    app.wait_for("text:/Thursday, Jan 3, 2030/").unwrap();
+    assert!(!app.screen().enabled("role:button[Apply (0)]").unwrap());
+    press_option(&mut app, "role:switch[Apply this change]");
+    a.reminders = vec![EventReminder { minutes_before: 45 }];
+    database(dir.path()).update_calendar_event(&a).unwrap();
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("text:/^Nothing was saved/").unwrap();
+    assert_eq!(find("Shift A"), a);
+    app.press("role:button[Cancel]").unwrap();
+    import(&mut app, &path);
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Next schedule item]");
+    app.wait_for("text:/^ID · B@office/").unwrap();
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let moved = find("Shift A");
+    assert_eq!(moved.id, a.id);
+    assert_eq!(moved.start.seconds, a.start.seconds + DAY);
+    assert_eq!(moved.reminders, a.reminders);
+    assert_eq!(find("Shift B"), b);
+    assert_eq!(find("Shift C"), c);
+}
+
+#[test]
+fn a_phone_uses_a_named_schedule_for_renamed_downloads() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.idiom = Idiom::Phone;
+    cfg.environment.os = Os::Android;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    for (name, day, action) in [
+        ("week.ics", "02", "Add this event"),
+        ("new-name.ics", "03", "Apply this change"),
+    ] {
+        let path = dir.path().join(name);
+        roster_file(&path, &[("D", day)]);
+        app.on_open_dialog(vec![path]).unwrap();
+        press_option(&mut app, "role:button[Actions for Personal]");
+        app.press("Import or update a schedule…").unwrap();
+        app.wait_for("label:Schedule name").unwrap();
+        if day == "02" {
+            app.type_text("label:Schedule name", "Duty roster").unwrap();
+        } else {
+            press_option(&mut app, "role:button[Choose an existing schedule]");
+            app.press("role:menuitemradio[Duty roster]").unwrap();
+        }
+        press_option(&mut app, "role:button[Choose file]");
+        press_option(&mut app, &format!("role:switch[{action}]"));
+        press_option(&mut app, "role:button[Apply (1)]");
+        app.wait_for_gone("role:button[Apply (1)]", TIMEOUT)
+            .unwrap();
+    }
+    drop(app);
+    let events = stored(dir.path());
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events.first().unwrap().start.seconds,
+        at(2 * 24 + 9).seconds
+    );
 }
 
 #[test]
@@ -4425,6 +4679,136 @@ fn biweekly_meetings_validate_the_count_and_keep_it_through_a_series_edit() {
 }
 
 #[test]
+fn a_foreign_series_can_end_on_its_own_first_date_even_when_it_is_already_tomorrow_here() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    let own = personal(&mut db);
+    let evening = |hour: i64| EventTime {
+        zone: EventZone::Named("America/New_York".to_owned()),
+        ..at(7 * 24 + hour)
+    };
+    let original = db
+        .insert_calendar_event(&CalendarEvent {
+            start: evening(2),
+            end: evening(3),
+            ..series(own, "Late review", 0, "FREQ=WEEKLY;BYDAY=MO,TH")
+        })
+        .unwrap();
+    drop(db);
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "Asia/Shanghai");
+    app.wait_for("Welcome to FluxMail").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let call = "role:button[10:00 AM – 11:00 AM, Late review, Personal, Tuesday, Jan 8, 2030]";
+    edit(&mut app, call);
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("Weekdays and the end date use America/New_York. The preview shows local times.")
+        .unwrap();
+    press_option(&mut app, "label:End date");
+    let date = "role:button[2030-01-07]";
+    assert!(app.screen().enabled(date).unwrap());
+    app.press(date).unwrap();
+    app.wait_for("text:/^Tuesday, Jan 8, 2030, 10:00 AM/")
+        .unwrap();
+    save(&mut app);
+    drop(app);
+    let saved = database(dir.path())
+        .calendar_event(original.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.start, original.start);
+    assert_eq!(
+        saved.recurrence.as_deref(),
+        Some("FREQ=WEEKLY;BYDAY=MO,TH;UNTIL=20300108T045959Z")
+    );
+}
+
+#[test]
+fn selected_weekdays_preview_and_keep_the_last_day_through_a_series_edit() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.type_text("label:Title", "Support round").unwrap();
+    app.press("role:button[Repeat: Does not repeat]").unwrap();
+    app.press("Selected weekdays").unwrap();
+    for day in ["Monday", "Wednesday", "Friday", "Tuesday"] {
+        press_option(&mut app, &format!("role:switch[{day}]"));
+    }
+    press_option(&mut app, "role:button[Start on Wednesday, Jan 2, 2030]");
+    press_option(&mut app, "label:End date");
+    app.press("role:button[2030-01-11]").unwrap();
+    app.wait_for("text:/^Friday, Jan 11, 2030, 9:00 AM/")
+        .unwrap();
+    save(&mut app);
+    let row = "role:button[/^9:00 AM – 10:00 AM, Support round, Personal, /]";
+    app.wait_until("all five dates including the end date", TIMEOUT, |screen| {
+        screen.count(row).is_ok_and(|count| count == 5)
+    })
+    .unwrap();
+    edit(&mut app, &format!("{row} >> nth=1"));
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    app.wait_for("role:button[Repeat: Selected weekdays]")
+        .unwrap();
+    app.wait_for("text:/^Friday, Jan 11, 2030, 9:00 AM/")
+        .unwrap();
+    app.type_text("label:Location", "Studio").unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Support round")
+        .unwrap();
+    assert_eq!(event.start.seconds, NEW_YEAR + DAY + 9 * HOUR);
+    assert_eq!(
+        event.recurrence.as_deref(),
+        Some("FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20300111T235959Z")
+    );
+}
+
+#[test]
+fn a_phone_can_preview_and_save_a_last_friday_meeting() {
+    let dir = tempdir().unwrap();
+    let mut db = database(dir.path());
+    db.insert_account_with_identity(&NewAccount {
+        display_name: "Bo".to_owned(),
+        address: EmailAddress::parse("bo@example.org").unwrap(),
+    })
+    .unwrap();
+    personal(&mut db);
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    app.wait_for(NEW).unwrap();
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Monthly wrap-up").unwrap();
+    press_option(&mut app, "role:button[Repeat: Does not repeat]");
+    app.press("Monthly by weekday").unwrap();
+    press_option(&mut app, "role:button[In the month: First]");
+    app.press("Last").unwrap();
+    press_option(&mut app, "role:button[Day of the week: Tuesday]");
+    app.press("Friday").unwrap();
+    press_option(&mut app, "role:button[Start on Friday, Jan 25, 2030]");
+    app.wait_for("text:/^Friday, Feb 22, 2030, 9:00 AM/")
+        .unwrap();
+    save(&mut app);
+    drop(app);
+    let events = stored(dir.path());
+    let event = events
+        .iter()
+        .find(|e| e.summary == "Monthly wrap-up")
+        .unwrap();
+    assert_eq!(event.start.seconds, NEW_YEAR + 24 * DAY + 9 * HOUR);
+    assert_eq!(event.recurrence.as_deref(), Some("FREQ=MONTHLY;BYDAY=-1FR"));
+}
+
+#[test]
 fn weekday_meeting_skips_the_weekend_and_counts_the_first_day() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path());
@@ -4612,6 +4996,7 @@ fn editing_a_moved_meetings_roster_never_replaces_the_series_list() {
     db.insert_calendar_event(&CalendarEvent {
         attendees: vec![ada.clone()],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(24 + 9),
             start: Some(at(24 + 11)),
             end: None,
@@ -4725,6 +5110,7 @@ fn a_new_invitation_reviews_a_moved_local_meeting_without_sending_or_changing_th
             organizer: Some(person("chair@example.org", ParticipationStatus::Accepted)),
             attendees: vec![person("master@example.org", ParticipationStatus::Accepted)],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(15)),
                 end: Some(at(17)),
@@ -5264,6 +5650,7 @@ fn unverified_check_in_claim(dir: &Path) -> CalendarEvent {
         organizer: Some(person("support@example.org", ParticipationStatus::Accepted)),
         attendees: vec![attendee("series-only@example.org")],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(9),
             start: Some(at(14)),
             end: Some(at(15)),
@@ -5351,6 +5738,10 @@ mod meeting_submission {
     }
 
     pub(super) fn check_in_meeting(dir: &Path) -> CalendarEvent {
+        sent_meeting(dir, false)
+    }
+
+    pub(super) fn sent_meeting(dir: &Path, keep_route: bool) -> CalendarEvent {
         let mut db = database(dir);
         let (account, _) = db
             .insert_account_with_identity(&NewAccount {
@@ -5493,16 +5884,19 @@ mod meeting_submission {
         }
         assert!(db.put_invitation(&record).unwrap());
         assert!(db.update_calendar_event(&event).unwrap());
-        // The subsequent headless composer has no configured credentials.
-        db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
-            .unwrap();
+        // The headless client has no credentials. Older check-in tests
+        // deliberately reopen with another route. Formal updates must not.
+        if !keep_route {
+            db.set_account_settings(account.id, &ServerSettings::Gmail(GmailSettings::default()))
+                .unwrap();
+        }
         event
     }
 }
 
 use meeting_submission::check_in_meeting;
 
-fn open_meeting_mail(app: &mut Headless) {
+fn open_meeting_card(app: &mut Headless) {
     app.wait_for("role:tab[Calendar]").unwrap();
     // A desktop with an open draft also has a Calendar workspace tab.
     let rail = "role:tablist[Places] >> role:tab[Calendar]";
@@ -5516,7 +5910,251 @@ fn open_meeting_mail(app: &mut Headless) {
     app.wait_for(meeting).unwrap();
     app.press(meeting).unwrap();
     app.wait_for("role:button[Email participants]").unwrap();
+}
+
+fn open_meeting_mail(app: &mut Headless) {
+    open_meeting_card(app);
     app.press("role:button[Email participants]").unwrap();
+}
+
+const MANAGE_MEETING: &str = "role:button[Update or cancel meeting]";
+const CHANGE_MEETING: &str = "role:button[Review update]";
+const CANCEL_MEETING: &str = "role:button[Cancel meeting…]";
+
+fn open_organizer(app: &mut Headless) {
+    open_meeting_card(app);
+    press_option(app, MANAGE_MEETING);
+    app.wait_for(CHANGE_MEETING).unwrap();
+    app.wait_for("Organizer · support@example.org · ada@example.org")
+        .unwrap();
+}
+
+fn check_queued_revision(
+    dir: &Path,
+    original: &CalendarEvent,
+    method: fluxmail_proto::InvitationMethod,
+) -> fluxmail_proto::Invitation {
+    let db = database(dir);
+    let outbox = db.outbox(None).unwrap();
+    let [mail] = outbox.as_slice() else {
+        panic!("expected only the reviewed change: {outbox:?}")
+    };
+    assert!(!mail.item.accepted);
+    assert_eq!(mail.item.compose, fluxmail_proto::ComposeId(0));
+    assert_eq!(mail.envelope.from, "support@example.org");
+    assert_eq!(mail.envelope.recipients.len(), original.attendees.len());
+    for guest in &original.attendees {
+        assert!(mail.envelope.recipients.contains(&guest.address));
+    }
+    let raw = db.outbox_raw(mail.item.id).unwrap().unwrap();
+    let parsed = fluxmail_engine::parse::invitation(&raw).unwrap();
+    let body = fluxmail_engine::parse::body(fluxmail_proto::MessageId::new(0), &raw);
+    assert!(!body.text.unwrap().contains("Private appointment"));
+    assert_eq!(parsed.summary.as_deref(), Some("Launch review"));
+    assert_eq!(parsed.method, method);
+    assert_eq!(parsed.uid, original.uid);
+    assert_eq!(parsed.sequence, 1);
+    assert_eq!(parsed.description, original.description);
+    assert_eq!(
+        db.calendar_event(original.id).unwrap().as_ref(),
+        Some(original)
+    );
+    parsed
+}
+
+#[test]
+fn a_meeting_update_reviews_the_original_list_and_queues_only_the_final_choice() {
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut db = database(dir.path());
+    let local = db
+        .calendars()
+        .unwrap()
+        .into_iter()
+        .find(|calendar| calendar.kind == CalendarKind::Local)
+        .map_or_else(|| personal(&mut db), |calendar| calendar.id);
+    db.insert_calendar_event(&hour_long(local, "Private appointment", 16))
+        .unwrap();
+    drop(db);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    open_organizer(&mut app);
+    app.press(CHANGE_MEETING).unwrap();
+    app.wait_for("Change the time or location to review an update.")
+        .unwrap();
+    app.press("label:Starts").unwrap();
+    app.wait_for("label:Time").unwrap();
+    app.type_text("label:Time", "330").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("label:Time", TIMEOUT).unwrap();
+    app.type_text("label:Location", "Studio").unwrap();
+    app.press(CHANGE_MEETING).unwrap();
+    let send = "role:button[Send update]";
+    app.wait_for(send).unwrap();
+    app.wait_for("Original guests · 5").unwrap();
+    app.wait_for("Updated location · Studio").unwrap();
+    app.wait_for("text:/Overlaps “Private appointment”/")
+        .unwrap();
+    app.wait_for("text:/^Updated · Tuesday, Jan 1, 2030, 3:30 PM/")
+        .unwrap();
+    app.wait_for("text:Confidential").unwrap();
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    app.press_key("escape").unwrap();
+    app.wait_for(CHANGE_MEETING).unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Location").unwrap(),
+        Some("Studio")
+    );
+    app.press(CHANGE_MEETING).unwrap();
+    press_option(&mut app, send);
+    app.wait_for_gone(send, TIMEOUT).unwrap();
+    drop(app);
+    let update = check_queued_revision(
+        dir.path(),
+        &original,
+        fluxmail_proto::InvitationMethod::Request,
+    );
+    assert_eq!(update.start.unwrap().seconds, NEW_YEAR + 15 * HOUR + 1800);
+    assert_eq!(update.end.unwrap().seconds, NEW_YEAR + 16 * HOUR + 1800);
+    assert_eq!(update.location.as_deref(), Some("Studio"));
+    let mut outbox = start(dir.path(), 1200.0, 800.0);
+    outbox.wait_for("role:button[Outbox]").unwrap();
+    outbox.press("role:button[Outbox]").unwrap();
+    outbox.wait_for("Meeting update · Launch review").unwrap();
+    drop(outbox);
+    let mut again = start(dir.path(), 1200.0, 800.0);
+    open_meeting_card(&mut again);
+    again.wait_for("text:/A change is in the Outbox/").unwrap();
+    assert!(!has(&again, MANAGE_MEETING));
+}
+
+#[test]
+fn phone_cancellation_requires_confirmation_and_keeps_the_meeting_while_offline() {
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "Asia/Tokyo");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    open_organizer(&mut app);
+    app.wait_for("text:/Original · Tuesday, Jan 1, 2030, 11:00 PM/")
+        .unwrap();
+    press_option(&mut app, CANCEL_MEETING);
+    let send = "role:button[Send cancellation]";
+    app.wait_for(send).unwrap();
+    app.wait_for("Original guests · 5").unwrap();
+    press_option(&mut app, "role:button[Back]");
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+    press_option(&mut app, CANCEL_MEETING);
+    app.wait_for(send).unwrap();
+    let layout = app.screen().layout(send).unwrap().unwrap();
+    assert!(layout.bounds.right() <= px(360.0) && !layout.clipped);
+    app.press(send).unwrap();
+    app.wait_for_gone(send, TIMEOUT).unwrap();
+    drop(app);
+    let cancel = check_queued_revision(
+        dir.path(),
+        &original,
+        fluxmail_proto::InvitationMethod::Cancel,
+    );
+    assert_eq!(cancel.start, Some(original.start));
+    assert_eq!(cancel.end, Some(original.end));
+}
+
+#[test]
+fn a_cancellation_that_may_have_arrived_has_no_retry_and_explains_removal() {
+    use fluxmail_proto::{Failure, FailureKind, OutboxState};
+
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    open_organizer(&mut app);
+    press_option(&mut app, CANCEL_MEETING);
+    let send = "role:button[Send cancellation]";
+    app.wait_for(send).unwrap();
+    press_option(&mut app, send);
+    app.wait_for_gone(send, TIMEOUT).unwrap();
+    drop(app);
+
+    let mut db = database(dir.path());
+    let rows = db.outbox(None).unwrap();
+    let [row] = rows.as_slice() else {
+        panic!("expected one cancellation")
+    };
+    let id = row.item.id;
+    db.set_outbox_progress(
+        id,
+        Some(&OutboxState::Failed(Failure::new(
+            FailureKind::Unconfirmed,
+            "no answer",
+        ))),
+        Some(&fluxmail_engine::OutboxPhase::Submitting),
+    )
+    .unwrap();
+    drop(db);
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.os = Os::Android;
+    cfg.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(cfg).unwrap();
+    app.answer_dialogs_myself();
+    app.wait_for("role:button[More mailbox actions]").unwrap();
+    app.press("role:button[More mailbox actions]").unwrap();
+    app.press("role:menuitem[Outbox…]").unwrap();
+    app.wait_for("Meeting cancellation · Launch review")
+        .unwrap();
+    app.wait_for("Sending not confirmed").unwrap();
+    app.wait_for("text:/Guests may already have this notice/")
+        .unwrap();
+    assert!(!has(&app, "role:button[Retry]"));
+    assert!(!has(&app, "role:button[Edit]"));
+    let remove = "role:button[Remove…]";
+    app.wait_for(remove).unwrap();
+    choose_reply(
+        &mut app,
+        remove,
+        "Remove “Meeting cancellation · Launch review” from the outbox?",
+        "no longer be able to update or cancel",
+        "Cancel",
+    );
+    assert!(database(dir.path()).outbox_entry(id).unwrap().is_some());
+    app.wait_until("ready to review removal again", TIMEOUT, |screen| {
+        screen.enabled(remove) == Ok(true)
+    })
+    .unwrap();
+    choose_reply(
+        &mut app,
+        remove,
+        "Remove “Meeting cancellation · Launch review” from the outbox?",
+        "won’t recall it",
+        "Remove from outbox",
+    );
+    app.wait_for_gone(remove, TIMEOUT).unwrap();
+    drop(app);
+    let db = database(dir.path());
+    assert!(db.outbox_entry(id).unwrap().is_none());
+    assert_eq!(db.calendar_event(original.id).unwrap(), Some(original));
+}
+
+#[test]
+fn a_newer_version_while_reviewing_a_meeting_blocks_its_cancellation() {
+    let dir = tempdir().unwrap();
+    let original = meeting_submission::sent_meeting(dir.path(), true);
+    let mut app = start(dir.path(), 1200.0, 800.0);
+    open_organizer(&mut app);
+    press_option(&mut app, CANCEL_MEETING);
+    let send = "role:button[Send cancellation]";
+    app.wait_for(send).unwrap();
+    let mut db = database(dir.path());
+    let account = db.accounts().unwrap().first().unwrap().id;
+    let mut changed = db.invitation(account, &original.uid, "").unwrap().unwrap();
+    changed.sequence += 1;
+    db.put_invitation(&changed).unwrap();
+    drop(db);
+    app.press(send).unwrap();
+    app.wait_for(
+        "The meeting or sending account changed. Reopen the meeting to check the latest details.",
+    )
+    .unwrap();
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
 }
 
 fn start_check_in(app: &mut Headless) {
@@ -6186,6 +6824,430 @@ fn save_times(mut app: Headless, dir: &Path, phone: bool, from: &str) -> String 
     message.body_text(0).unwrap().into_owned()
 }
 
+fn reserve_two_options(dir: &Path) -> CalendarId {
+    let calendar = offer_calendar(dir, false);
+    let mut app = offering_times(config(dir, 1200.0, 800.0, "UTC"), true);
+    press_option(
+        &mut app,
+        "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(
+        &mut app,
+        "role:button[Use Wednesday, Jan 2, 2030, 9:00 AM – 9:30 AM]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    press_option(&mut app, "role:switch[Hold these times on this device]");
+    app.type_text("label:Private label", "Private review ID")
+        .unwrap();
+    press_option(&mut app, "role:button[Hold and draft]");
+    app.wait_for("label:Subject").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Meeting time options")
+    );
+    assert!(!app.screen().texts().join(" ").contains("Private review ID"));
+    drop(app);
+    let db = database(dir);
+    let held = db.calendar_holds(NEW_YEAR).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held.first().unwrap().slots.len(), 2);
+    assert!(db.outbox(None).unwrap().is_empty());
+    assert!(
+        db.calendar_events(NEW_YEAR, NEW_YEAR + 7 * DAY)
+            .unwrap()
+            .is_empty()
+    );
+    calendar
+}
+
+#[test]
+fn an_open_series_drops_an_underway_start_and_expired_reservation_in_the_second_local_hour() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    // New York has two 01:30s. A 01:45 EDT meeting is still running
+    // at the second 01:30, but its temporary reservation has expired.
+    let first = NEW_YEAR + 306 * DAY + 5 * HOUR + 1800;
+    let start = first + 900;
+    {
+        let mut db = database(dir.path());
+        let prior = db.calendar_holds(NEW_YEAR).unwrap().pop().unwrap();
+        let mut expiring = prior.clone();
+        expiring.expires = first + 1200;
+        for (slot, time) in expiring.slots.iter_mut().zip([start, start + DAY]) {
+            slot.start = time;
+            slot.end = time + 1800;
+        }
+        assert!(
+            db.change_calendar_hold(NEW_YEAR, Some(&prior), Some(&expiring))
+                .unwrap()
+        );
+        db.insert_calendar_event(&CalendarEvent {
+            start: EventTime {
+                seconds: start,
+                ..at(0)
+            },
+            end: EventTime {
+                seconds: start + 2 * HOUR,
+                ..at(0)
+            },
+            ..series(calendar, "Fall review", 0, "FREQ=DAILY;COUNT=2")
+        })
+        .unwrap();
+    }
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "America/New_York");
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(first.unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    edit(&mut app, "role:button[/, Fall review, /] >> nth=0");
+    app.press("role:button[Edit: This event]").unwrap();
+    app.press("All events").unwrap();
+    let underway = "text:Sunday, Nov 3, 2030, 1:45 AM (UTC-04:00)";
+    let upcoming = "text:Monday, Nov 4, 2030, 12:45 AM (UTC-05:00)";
+    let overlap = "Conflicts with a time reserved in Offer times by email.";
+    app.wait_for(underway).unwrap();
+    app.wait_for(upcoming).unwrap();
+    app.wait_for(overlap).unwrap();
+    app.fast_forward(Duration::from_secs(3600)).unwrap();
+    assert!(
+        database(dir.path())
+            .calendar_holds(first + HOUR)
+            .unwrap()
+            .is_empty()
+    );
+    app.wait_for_gone(underway, TIMEOUT).unwrap();
+    app.wait_for_gone(overlap, TIMEOUT).unwrap();
+    app.wait_for(upcoming).unwrap();
+    assert!(!has(&app, underway));
+    assert!(!has(&app, overlap));
+    assert!(has(&app, SAVE));
+}
+
+#[test]
+fn review_probe_open_invitation_drops_expired_conflicts() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    let now = NEW_YEAR + 8 * HOUR;
+    {
+        let mut db = database(dir.path());
+        let prior = db.calendar_holds(now).unwrap().pop().unwrap();
+        let mut expiring = prior.clone();
+        expiring.expires = now + 120;
+        assert!(
+            db.change_calendar_hold(now, Some(&prior), Some(&expiring))
+                .unwrap()
+        );
+        db.insert_calendar_event(&CalendarEvent {
+            attendees: vec![person(
+                "guest@example.org",
+                ParticipationStatus::NeedsAction,
+            )],
+            ..hour_long(calendar, "Roadmap", 9)
+        })
+        .unwrap();
+    }
+    let mut cfg = config(dir.path(), 1200.0, 800.0, "UTC");
+    cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(now.unsigned_abs()));
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Roadmap, /]";
+    app.wait_for(event).unwrap();
+    app.right_click(event).unwrap();
+    app.press("role:menuitem[New invitation]").unwrap();
+    app.wait_for("role:button[Open draft]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    let edit = "role:button[Edit meeting]";
+    let conflict = "Other events at this time on your visible calendars · 1";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for(conflict).unwrap();
+    app.fast_forward(Duration::from_secs(60)).unwrap();
+    assert!(has(&app, conflict));
+    app.fast_forward(Duration::from_secs(180)).unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    assert!(
+        database(dir.path())
+            .calendar_holds(now + 240)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !has(&app, conflict),
+        "Meeting editor still shows the expired reservation as a conflict"
+    );
+    app.wait_for("text:/^No other overlaps on your visible calendars/")
+        .unwrap();
+}
+
+#[test]
+fn private_time_holds_reopen_on_phone_and_keep_only_the_reviewed_unsent_meeting() {
+    let dir = tempdir().unwrap();
+    reserve_two_options(dir.path());
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), true);
+    app.wait_for("role:button[Use Tuesday, Jan 1, 2030, 9:30 AM – 10:00 AM]")
+        .unwrap();
+    press_option(&mut app, "role:button[Reserved times (1)]");
+    app.wait_for("text:/^Private review ID/").unwrap();
+    press_option(&mut app, "role:button[/^Review time Wednesday,/]");
+    press_option(&mut app, "role:button[Choose and draft invitation]");
+    app.wait_for("role:button[Edit meeting]").unwrap();
+    assert_eq!(
+        app.screen().input_text("label:Subject").unwrap(),
+        Some("Meeting invitation")
+    );
+    app.press("role:button[Edit meeting]").unwrap();
+    app.wait_for("text:/^No other overlaps on your visible calendars/")
+        .unwrap();
+    drop(app);
+    let db = database(dir.path());
+    let kept = db
+        .calendar_holds(NEW_YEAR)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(kept.slots.len(), 1);
+    assert_eq!(kept.slots.first().unwrap().start, NEW_YEAR + DAY + 9 * HOUR);
+    assert!(db.outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn a_new_overlap_keeps_every_option_until_the_user_releases_them() {
+    let dir = tempdir().unwrap();
+    let calendar = reserve_two_options(dir.path());
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "UTC"), false);
+    press_option(&mut app, "role:button[Reserved times (1)]");
+    press_option(&mut app, "role:button[/^Review time Tuesday,/]");
+    let original = database(dir.path())
+        .insert_calendar_event(&hour_long(calendar, "New booking", 9))
+        .unwrap();
+    press_option(&mut app, "role:button[Choose and draft invitation]");
+    app.wait_for("text:/^Couldn’t reserve this time/").unwrap();
+    assert!(!has(&app, "label:Subject"));
+    assert_eq!(
+        database(dir.path())
+            .calendar_holds(NEW_YEAR)
+            .unwrap()
+            .first()
+            .unwrap()
+            .slots
+            .len(),
+        2
+    );
+    press_option(&mut app, "role:button[Release reservation…]");
+    press_option(&mut app, "role:button[Release times]");
+    app.wait_for_gone("role:button[Reserved times (1)]", TIMEOUT)
+        .unwrap();
+    app.wait_for("role:button[Use Wednesday, Jan 2, 2030, 9:00 AM – 9:30 AM]")
+        .unwrap();
+    drop(app);
+    assert!(
+        database(dir.path())
+            .calendar_holds(NEW_YEAR)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(stored(dir.path()), [original]);
+}
+
+#[test]
+fn london_can_offer_an_overnight_hour_to_shanghai_with_both_dates_in_the_draft() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "Europe/London"), false);
+    press_option(&mut app, "role:button[Duration: 30 min]");
+    app.press("role:menuitemradio[60 min]").unwrap();
+    app.wait_for_gone("role:menuitemradio[60 min]", TIMEOUT)
+        .unwrap();
+    press_option(&mut app, "role:switch[Compare working hours]");
+    app.clear("label:Your hours").unwrap();
+    app.type_text("label:Your hours", "00:00-02:00,22:00-24:00")
+        .unwrap();
+    app.clear("label:Their hours").unwrap();
+    app.type_text("label:Their hours", "07:30-08:30").unwrap();
+    let first = "role:button[/^Use Europe.London.*Tuesday, Jan 1, 2030, 11:30 PM.*Wednesday, Jan 2, 2030, 12:30 AM.*Asia.Shanghai.*7:30 AM.*8:30 AM/]";
+    press_option(&mut app, first);
+    app.wait_for_gone(first, TIMEOUT).unwrap();
+    press_option(
+        &mut app,
+        "role:button[/^Use Europe.London.*Wednesday, Jan 2, 2030, 11:30 PM.*Thursday, Jan 3, 2030, 12:30 AM/]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    let text = save_times(app, dir.path(), false, "ada@example.org");
+    assert_eq!(text.matches("Europe/London").count(), 2, "{text}");
+    assert_eq!(text.matches("Asia/Shanghai").count(), 2, "{text}");
+    // Unfold the draft's format=flowed soft breaks within each date.
+    let text = text.replace(" \r\n", " ");
+    assert!(
+        text.contains(
+            "Tuesday, Jan 1, 2030, 11:30 PM – Wednesday, Jan 2, 2030, 12:30 AM (UTC+00:00)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("Wednesday, Jan 2, 2030, 7:30 AM (UTC+08:00) – Wednesday, Jan 2, 2030, 8:30 AM (UTC+08:00)"), "{text}");
+}
+
+#[test]
+fn fixed_viewer_invitation_checks_a_floating_shift_at_its_local_time() {
+    let dir = tempdir().unwrap();
+    let calendar = offer_calendar(dir.path(), false);
+    {
+        let mut db = database(dir.path());
+        let mut shift = hour_long(calendar, "Local support shift", 9);
+        shift.start.zone = EventZone::Floating;
+        shift.end.zone = EventZone::Floating;
+        db.insert_calendar_event(&shift).unwrap();
+        // A separate UTC appointment at 03:30 occupies 09:00 on this device.
+        let mut event = hour_long(calendar, "Roadmap", 3);
+        event.start.seconds += 1_800;
+        event.end.seconds += 1_800;
+        event.attendees.push(person(
+            "guest@example.org",
+            ParticipationStatus::NeedsAction,
+        ));
+        db.insert_calendar_event(&event).unwrap();
+    }
+    let mut app = start_in(dir.path(), 1200.0, 800.0, "GMT+05:30");
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    let event = "role:button[/, Roadmap, /]";
+    app.wait_for(event).unwrap();
+    app.right_click(event).unwrap();
+    app.press("role:menuitem[New invitation]").unwrap();
+    app.wait_for("role:button[Open draft]").unwrap();
+    app.press("role:button[Open draft]").unwrap();
+    let edit = "role:button[Edit meeting]";
+    app.wait_for(edit).unwrap();
+    app.press(edit).unwrap();
+    app.wait_for("Other events at this time on your visible calendars · 1")
+        .unwrap();
+    assert!(has(&app, "text:/Times are in UTC\\+05:30/"));
+    assert!(database(dir.path()).outbox(None).unwrap().is_empty());
+}
+
+#[test]
+fn fixed_viewer_offsets_keep_floating_shifts_out_of_android_time_offers() {
+    for (zone, offset) in [("GMT+05:30", 19_800), ("GMT-03:30", -12_600)] {
+        let dir = tempdir().unwrap();
+        let calendar = offer_calendar(dir.path(), false);
+        let mut shift = hour_long(calendar, "Local shift", 9);
+        shift.start.zone = EventZone::Floating;
+        shift.end.zone = EventZone::Floating;
+        shift.recurrence = Some("FREQ=DAILY;COUNT=2".into());
+        database(dir.path()).insert_calendar_event(&shift).unwrap();
+        let mut cfg = config(dir.path(), 360.0, 640.0, zone);
+        let midnight = NEW_YEAR - offset;
+        cfg.clock = Clock::manual(UNIX_EPOCH + Duration::from_secs(midnight.unsigned_abs()));
+        let mut app = offering_times(cfg, true);
+        let free = "role:button[Use Tuesday, Jan 1, 2030, 10:00 AM – 10:30 AM]";
+        app.wait_for(free).unwrap();
+        assert!(!has(
+            &app,
+            "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 9:30 AM]"
+        ));
+        press_option(&mut app, free);
+        press_option(
+            &mut app,
+            "role:button[Use Wednesday, Jan 2, 2030, 10:00 AM – 10:30 AM]",
+        );
+        press_option(&mut app, "role:button[Review (2/5)]");
+        press_option(&mut app, "role:switch[Hold these times on this device]");
+        press_option(&mut app, "role:button[Hold and draft]");
+        app.wait_for("label:Subject").unwrap();
+        drop(app);
+        let db = database(dir.path());
+        let holds = db.calendar_holds(midnight).unwrap();
+        let slots = &holds.first().unwrap().slots;
+        assert_eq!(slots.first().unwrap().start, midnight + 10 * HOUR);
+        assert_eq!(slots.last().unwrap().start, midnight + DAY + 10 * HOUR);
+        assert!(db.outbox(None).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn an_android_offset_zone_labels_both_overnight_dates_without_claiming_the_local_clock_is_utc() {
+    for (offset, hours, london) in [
+        ("+05:30", "18:15-18:45", "Tuesday, Jan 1, 2030, 6:15 PM"),
+        ("-03:30", "03:15-03:45", "Wednesday, Jan 2, 2030, 3:15 AM"),
+    ] {
+        let dir = tempdir().unwrap();
+        offer_calendar(dir.path(), false);
+        let cfg = config(dir.path(), 1200.0, 800.0, &format!("GMT{offset}"));
+        let mut app = offering_times(cfg, true);
+        press_option(&mut app, "role:switch[Compare working hours]");
+        app.clear("label:Your hours").unwrap();
+        app.type_text("label:Your hours", "00:00-02:00,22:00-24:00")
+            .unwrap();
+        app.clear("label:Their hours").unwrap();
+        app.type_text("label:Their hours", hours).unwrap();
+        app.wait_for("role:button[/^Use .*Europe.London/]").unwrap();
+        let screen = app.screen().texts().join(" ");
+        assert!(
+            screen.contains(&format!("Your time zone is UTC{offset}.")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("Times are in UTC{offset}.")),
+            "{screen}"
+        );
+        let local = format!(
+            "UTC{offset} · Tuesday, Jan 1, 2030, 11:45 PM (UTC{offset}) – Wednesday, Jan 2, 2030, 12:15 AM (UTC{offset})"
+        );
+        assert!(screen.contains(&local), "{screen}");
+        press_option(
+            &mut app,
+            "role:button[/^Use UTC.*Tuesday, Jan 1, 2030, 11:45 PM.*Wednesday, Jan 2, 2030, 12:15 AM.*Europe.London/]",
+        );
+        press_option(
+            &mut app,
+            "role:button[/^Use UTC.*Wednesday, Jan 2, 2030, 11:45 PM.*Thursday, Jan 3, 2030, 12:15 AM.*Europe.London/]",
+        );
+        press_option(&mut app, "role:button[Review (2/5)]");
+        let draft = save_times(app, dir.path(), true, "ada@example.org").replace(" \r\n", " ");
+        let first = format!(
+            "1. UTC{offset} · Tuesday, Jan 1, 2030, 11:45 PM – Wednesday, Jan 2, 2030, 12:15 AM (UTC{offset})"
+        );
+        assert!(draft.contains(&first), "{draft}");
+        assert!(
+            draft.contains(&format!("Europe/London · {london} (UTC+00:00)")),
+            "{draft}"
+        );
+    }
+}
+
+#[test]
+fn two_offices_on_a_phone_share_both_local_times_but_no_calendar_details() {
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let mut app = offering_times(config(dir.path(), 1200.0, 800.0, "Asia/Shanghai"), true);
+    press_option(&mut app, "role:switch[Compare working hours]");
+    app.clear("label:Other time zone").unwrap();
+    app.type_text("label:Other time zone", "Nowhere/Zone")
+        .unwrap();
+    app.wait_for("text:/^Enter a different time zone/").unwrap();
+    assert!(!has(&app, "role:button[/^Use Tuesday/]"));
+    app.clear("label:Other time zone").unwrap();
+    app.type_text("label:Other time zone", "Europe/London")
+        .unwrap();
+    press_option(
+        &mut app,
+        "role:button[/^Use Tuesday, Jan 1, 2030, 5:00 PM.*Europe.London.*9:00 AM/]",
+    );
+    press_option(
+        &mut app,
+        "role:button[/^Use Wednesday, Jan 2, 2030, 5:00 PM.*Europe.London.*9:00 AM/]",
+    );
+    press_option(&mut app, "role:button[Review (2/5)]");
+    let text = save_times(app, dir.path(), true, "ada@example.org");
+    assert_eq!(text.matches("Asia/Shanghai").count(), 2);
+    assert_eq!(text.matches("Europe/London").count(), 2);
+    assert!(text.contains("5:00 PM") && text.contains("UTC+08:00"));
+    assert!(text.contains("9:00 AM") && text.contains("UTC+00:00"));
+    assert!(text.contains("haven’t checked your calendar"));
+    assert!(stored(dir.path()).is_empty());
+}
+
 #[test]
 fn time_options_cross_weeks_and_share_only_the_reviewed_times_from_the_chosen_sender() {
     for phone in [false, true] {
@@ -6686,4 +7748,527 @@ fn the_agenda_names_the_actual_end_after_a_short_spring_day() {
         .unwrap();
     app.wait_for("text:Until Mon, 12:15 AM").unwrap();
     assert!(!has(&app, "text:Until 12:15 AM"));
+}
+
+fn review_reissued_schedule(dir: &Path, original: &str, revised: &str) -> Headless {
+    let path = dir.join("weekly.ics");
+    let mut app = open(dir);
+    let import = |app: &mut Headless, raw: &str| {
+        std::fs::write(&path, raw).unwrap();
+        app.on_open_dialog(vec![path.to_owned()]).unwrap();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    import(&mut app, original);
+    app.wait_until("schedule review", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+        .unwrap();
+    app.wait_for("Imported 1 event").unwrap();
+    import(&mut app, revised);
+    app.wait_for("role:switch[Apply this change]").unwrap();
+    app
+}
+
+#[test]
+fn a_reissued_shift_exposes_a_subminute_exclusion_in_its_own_zone() {
+    let dir = tempdir().unwrap();
+    let file = |second: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:desk-shift@office\r\n\
+             SUMMARY:Reception\r\nDTSTART;TZID=Asia/Kolkata:20300102T090000\r\n\
+             DTEND;TZID=Asia/Kolkata:20300102T100000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n\
+             EXDATE;TZID=Asia/Kolkata:20300109T0900{second}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file("00"), &file("30"));
+    let before = stored(dir.path()).pop().unwrap();
+    let shown = app.screen().texts().join(" ");
+    // The first exclusion removes the actual shift. The new one does not.
+    assert_eq!(
+        before.exdates.first().unwrap().seconds,
+        before.start.seconds + 7 * DAY
+    );
+    assert!(
+        shown.contains(
+            "No longer excluded · Wednesday, Jan 9, 2030, 9:00 AM (UTC+05:30) · Asia/Kolkata"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Excluded · Wednesday, Jan 9, 2030, 9:00:30 AM (UTC+05:30) · Asia/Kolkata"),
+        "{shown}"
+    );
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.start, before.start);
+    assert_eq!(
+        after.exdates.first().unwrap().seconds,
+        after.start.seconds + 7 * DAY + 30
+    );
+}
+
+#[test]
+fn a_reissued_shift_displays_both_changed_seconds_without_turning_floating_times_into_utc() {
+    let dir = tempdir().unwrap();
+    let file = |start: &str, end: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:desk-shift@office\r\n\
+             SUMMARY:Reception\r\nDTSTART:20300102T1305{start}\r\nDTEND:20300102T1405{end}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file("00", "00"), &file("56", "07"));
+    let shown = app.screen().texts().join(" ");
+    for clock in ["1:05 PM", "2:05 PM", "1:05:56 PM", "2:05:07 PM"] {
+        assert!(
+            shown.contains(&format!("{clock} · Local time wherever you are")),
+            "{shown}"
+        );
+    }
+    assert!(!app.screen().enabled("role:button[Apply (0)]").unwrap());
+    press_option(&mut app, "role:button[Cancel]");
+    app.set_environment("setHourCycle(h23)", |environment| {
+        environment.locale_settings.hour_cycle = nsh_core::platform::HourCycle::H23;
+    })
+    .unwrap();
+    app.on_open_dialog(vec![dir.path().join("weekly.ics")])
+        .unwrap();
+    app.press("role:button[Actions for Personal]").unwrap();
+    app.press("Import .ics file…").unwrap();
+    app.wait_for("role:switch[Apply this change]").unwrap();
+    let shown = app.screen().texts().join(" ");
+    for clock in ["13:05", "14:05", "13:05:56", "14:05:07"] {
+        assert!(
+            shown.contains(&format!("{clock} · Local time wherever you are")),
+            "{shown}"
+        );
+    }
+    let original = stored(dir.path()).pop().unwrap();
+    assert_eq!(original.start.seconds.rem_euclid(60), 0);
+    assert_eq!(original.end.seconds.rem_euclid(60), 0);
+}
+
+#[test]
+fn reissued_shifts_distinguish_a_tentative_schedule_from_a_confirmed_one() {
+    let dir = tempdir().unwrap();
+    let file = |status: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:on-call@office\r\n\
+             SUMMARY:On call\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             STATUS:{status}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file("TENTATIVE"), &file("CONFIRMED"));
+    let before = stored(dir.path()).pop().unwrap();
+    assert_eq!(before.status, EventStatus::Tentative);
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file").unwrap();
+    assert!(old.contains("Shift status: Tentative"), "{shown}");
+    assert!(incoming.contains("Shift status: Confirmed"), "{shown}");
+    assert!(!app.screen().enabled("role:button[Apply (0)]").unwrap());
+    press_option(&mut app, "role:button[Cancel]");
+    app.set_environment("setLocale(zh-Hans-CN)", |environment| {
+        environment.locale = Locale::parse("zh-Hans-CN").unwrap();
+        environment.locale_settings.languages = Languages::parse(["zh-Hans-CN"]).unwrap();
+    })
+    .unwrap();
+    app.on_open_dialog(vec![dir.path().join("weekly.ics")])
+        .unwrap();
+    app.wait_for("role:button[Personal 的操作]").unwrap();
+    app.press("role:button[Personal 的操作]").unwrap();
+    app.press("导入 .ics 文件…").unwrap();
+    app.wait_for("role:switch[应用这项变更]").unwrap();
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("文件中的日程").unwrap();
+    assert!(old.contains("排班状态：暂定"), "{shown}");
+    assert!(incoming.contains("排班状态：已确认"), "{shown}");
+    press_option(&mut app, "role:switch[应用这项变更]");
+    press_option(&mut app, "role:button[应用（1）]");
+    app.wait_for("排班表已更新，已应用 1 项").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.status, EventStatus::Confirmed);
+}
+
+#[test]
+fn reissued_shifts_distinguish_the_same_words_in_a_location_and_a_description() {
+    let dir = tempdir().unwrap();
+    let file = |field: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:on-call@office\r\n\
+             SUMMARY:On call\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             {field}:Floor 2\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file("LOCATION"), &file("DESCRIPTION"));
+    let before = stored(dir.path()).pop().unwrap();
+    assert_eq!(before.location.as_deref(), Some("Floor 2"));
+    assert!(before.description.is_none());
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file").unwrap();
+    assert!(old.contains("Location: Floor 2"), "{shown}");
+    assert!(incoming.contains("Description: Floor 2"), "{shown}");
+    assert!(!incoming.contains("Location: Floor 2"));
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert!(after.location.is_none());
+    assert_eq!(after.description.as_deref(), Some("Floor 2"));
+}
+
+fn review_shift_fields(dir: &Path, old: &str, new: &str) -> Headless {
+    let file = |fields: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:desk@office\r\n\
+             SUMMARY:Reception\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             {fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    review_reissued_schedule(dir, &file(old), &file(new))
+}
+
+#[test]
+fn reissued_shift_text_cannot_create_a_second_field() {
+    let dir = tempdir().unwrap();
+    let mut app = review_shift_fields(
+        dir.path(),
+        "LOCATION:Floor 2\\nDescription: Bring ID",
+        "LOCATION:Floor 2\r\nDESCRIPTION:Bring ID",
+    );
+    let before = stored(dir.path()).pop().unwrap();
+    assert_eq!(
+        before.location.as_deref(),
+        Some("Floor 2\nDescription: Bring ID")
+    );
+    assert!(before.description.is_none());
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file").unwrap();
+    assert!(
+        old.contains("Location: Floor 2[U+000A]Description: Bring ID"),
+        "{shown}"
+    );
+    assert!(!old.contains("\nDescription: Bring ID"));
+    assert!(
+        incoming.contains("Location: Floor 2\nDescription: Bring ID"),
+        "{shown}"
+    );
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.location.as_deref(), Some("Floor 2"));
+    assert_eq!(after.description.as_deref(), Some("Bring ID"));
+}
+
+#[test]
+fn reissued_shift_escapes_only_in_preview_and_saves_the_exact_description() {
+    let dir = tempdir().unwrap();
+    let mut app = review_shift_fields(
+        dir.path(),
+        "DESCRIPTION:Desk[U+000A]Room [U+202E]12",
+        "DESCRIPTION:Desk\\nRoom \u{202E}12",
+    );
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file").unwrap();
+    assert!(
+        old.contains("Description: Desk[U+005B]U+000A]Room [U+005B]U+202E]12"),
+        "{shown}"
+    );
+    assert!(
+        incoming.contains("Description: Desk[U+000A]Room [U+202E]12"),
+        "{shown}"
+    );
+    assert!(!shown.contains('\u{202E}'));
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.description.as_deref(), Some("Desk\nRoom \u{202E}12"));
+}
+
+#[test]
+fn reissued_shift_distinguishes_clearing_one_occurrence_from_a_literal_value() {
+    let dir = tempdir().unwrap();
+    let fields = |room: &str, notes: &str| {
+        format!(
+            "RRULE:FREQ=WEEKLY;COUNT=3\r\nLOCATION:Main hall\r\nDESCRIPTION:Sign in\r\n\
+             END:VEVENT\r\nBEGIN:VEVENT\r\nUID:desk@office\r\nRECURRENCE-ID:20300109T090000Z\r\n\
+             LOCATION:{room}\r\nDESCRIPTION:{notes}"
+        )
+    };
+    let mut app = review_shift_fields(dir.path(), &fields("", "Cleared"), &fields("Cleared", ""));
+    let before = stored(dir.path()).pop().unwrap();
+    let prior = before.overrides.first().unwrap();
+    assert_eq!(prior.location.as_deref(), Some(""));
+    assert_eq!(prior.description.as_deref(), Some("Cleared"));
+    let shown = app.screen().texts().join(" ");
+    let (old, incoming) = shown.split_once("In the file · ").unwrap();
+    assert!(
+        old.contains("Location cleared\nDescription: Cleared"),
+        "{shown}"
+    );
+    assert!(
+        incoming.contains("Location: Cleared\nDescription cleared"),
+        "{shown}"
+    );
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.location, before.location);
+    assert_eq!(after.description, before.description);
+    let occurrence = after.overrides.first().unwrap();
+    assert_eq!(occurrence.location.as_deref(), Some("Cleared"));
+    assert_eq!(occurrence.description.as_deref(), Some(""));
+}
+
+#[test]
+fn reissued_weekly_shifts_distinguish_the_time_zone_even_when_the_first_offsets_match() {
+    let file = |zone: &str, suffix: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:shifts@office\r\n\
+         SUMMARY:Reception\r\nDTSTART{zone}:20300102T090000{suffix}\r\nDTEND{zone}:20300102T100000{suffix}\r\n\
+         RRULE:FREQ=WEEKLY;COUNT=32\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    for (suffix, label, zone) in [
+        ("Z", "9:00 AM (UTC+00:00) · UTC", EventZone::Utc),
+        (
+            "",
+            "9:00 AM · Local time wherever you are",
+            EventZone::Floating,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut app = review_reissued_schedule(
+            dir.path(),
+            &file(";TZID=Europe/London", ""),
+            &file("", suffix),
+        );
+        let shown = app.screen().texts().join(" ");
+        assert!(
+            shown.contains("9:00 AM (UTC+00:00) · Europe/London"),
+            "{shown}"
+        );
+        assert!(shown.contains(label), "{shown}");
+        let before = stored(dir.path()).pop().unwrap();
+        assert_eq!(
+            before.start.zone,
+            EventZone::Named("Europe/London".to_owned())
+        );
+        press_option(&mut app, "role:switch[Apply this change]");
+        press_option(&mut app, "role:button[Apply (1)]");
+        app.wait_for("Schedule updated · 1 applied").unwrap();
+        drop(app);
+        let after = stored(dir.path()).pop().unwrap();
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.start.seconds, before.start.seconds);
+        assert_eq!(after.start.zone, zone);
+        assert_eq!(after.end.zone, zone);
+    }
+}
+
+#[test]
+fn reissued_shift_lists_show_changed_roles_answers_and_the_scope_of_replacements() {
+    let dir = tempdir().unwrap();
+    let file = |revised: bool| {
+        let (source, guest, clear) = if revised {
+            // An external calendar lists all participants on this occurrence.
+            (
+                "Other calendar",
+                "ROLE=OPT-PARTICIPANT;PARTSTAT=DECLINED",
+                "X-FLUXMAIL-REPLACE-ATTENDEES:TRUE\r\n",
+            )
+        } else {
+            // An exported status-only update keeps unlisted participants.
+            (
+                "-//FluxMail//Calendar//EN",
+                "ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE",
+                "",
+            )
+        };
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:{source}\r\nBEGIN:VEVENT\r\nUID:staff@office\r\n\
+             SUMMARY:Reception\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             RRULE:FREQ=WEEKLY;COUNT=4\r\nORGANIZER:mailto:lead@example.org\r\n\
+             ATTENDEE:mailto:lee@example.org\r\nATTENDEE:mailto:kai@example.org\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:staff@office\r\nRECURRENCE-ID:20300109T090000Z\r\n\
+             ATTENDEE;{guest}:mailto:lee@example.org\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:staff@office\r\nRECURRENCE-ID:20300116T090000Z\r\n\
+             LOCATION:Hall\r\n{clear}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let mut app = review_reissued_schedule(dir.path(), &file(false), &file(true));
+    let shown = app.screen().texts().join(" ");
+    for detail in [
+        "Organizer: lead@example.org",
+        "Changes only · other series participants stay",
+        "lee@example.org · Required · Accepted · Reply requested",
+        "lee@example.org · Optional · Declined",
+        "Same participants as the series",
+        "Full participant list for this occurrence\nCleared",
+    ] {
+        assert!(shown.contains(detail), "{detail} missing in {shown}");
+    }
+    let before = stored(dir.path()).pop().unwrap();
+    assert!(before.overrides.iter().all(|item| !item.replace_attendees));
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    drop(app);
+    let after = stored(dir.path()).pop().unwrap();
+    assert_eq!(after.attendees, before.attendees);
+    assert_eq!(after.overrides.len(), 2);
+    assert!(after.overrides.iter().all(|item| item.replace_attendees));
+    let guest = after.overrides.first().unwrap().attendees.first().unwrap();
+    assert_eq!(guest.address, "lee@example.org");
+    assert_eq!(guest.role, ParticipantRole::Optional);
+    assert_eq!(guest.status, ParticipationStatus::Declined);
+    assert!(!guest.rsvp);
+    assert!(after.overrides.last().unwrap().attendees.is_empty());
+}
+
+#[test]
+fn review_probe_schedule_change_identifies_the_excluded_shift() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("roster.ics");
+    let write = |day: &str| {
+        let file = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:review@office\r\n\
+             SUMMARY:Weekly desk shift\r\nDTSTART:20300102T090000Z\r\nDTEND:20300102T100000Z\r\n\
+             RRULE:FREQ=WEEKLY;COUNT=6\r\nEXDATE:203001{day}T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        std::fs::write(&path, file).unwrap();
+    };
+    write("09");
+    let mut app = open(dir.path());
+    let import = |app: &mut Headless| {
+        app.on_open_dialog(vec![path.to_owned()]).unwrap();
+        app.press("role:button[Actions for Personal]").unwrap();
+        app.press("Import .ics file…").unwrap();
+    };
+    app.answer_dialogs_myself();
+    import(&mut app);
+    app.wait_until("schedule review", TIMEOUT, |screen| {
+        !screen.dialogs().is_empty()
+    })
+    .unwrap();
+    app.answer_dialog(DialogAnswer::Press("Import new events".to_owned()))
+        .unwrap();
+    app.wait_for("Imported 1 event").unwrap();
+    let before = stored(dir.path()).first().unwrap().clone();
+    assert_eq!(before.exdates.len(), 1);
+    write("16");
+    import(&mut app);
+    app.wait_for("role:switch[Apply this change]").unwrap();
+    let shown = app.screen().texts().join(" ");
+    press_option(&mut app, "role:switch[Apply this change]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for("Schedule updated · 1 applied").unwrap();
+    let after = stored(dir.path()).first().unwrap().clone();
+    assert_ne!(before.exdates, after.exdates);
+    assert!(
+        shown.contains("Jan 9") && shown.contains("Jan 16"),
+        "Skip dates updated but hidden in the preview: {shown}"
+    );
+    assert!(shown.contains("No longer excluded · Wednesday, Jan 9"));
+    assert!(shown.contains("Excluded · Wednesday, Jan 16"));
+}
+
+#[test]
+fn a_phone_can_compare_changed_shift_details_beyond_the_eighth_exception() {
+    use std::fmt::Write as _;
+
+    let dir = tempdir().unwrap();
+    offer_calendar(dir.path(), false);
+    let path = dir.path().join("desk.ics");
+    let write = |updated| {
+        let mut data = String::from(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:desk@office\r\n\
+             SUMMARY:Desk shifts\r\nDTSTART:20300101T090000Z\r\nDTEND:20300101T100000Z\r\n\
+             RRULE:FREQ=DAILY;COUNT=12\r\nEND:VEVENT\r\n",
+        );
+        for day in 2..=10 {
+            let start = format!("203001{day:02}T090000Z");
+            write!(
+                data,
+                "BEGIN:VEVENT\r\nUID:desk@office\r\nRECURRENCE-ID:{start}\r\n"
+            )
+            .unwrap();
+            if updated && day == 2 {
+                data.push_str("STATUS:CANCELLED\r\n");
+            } else {
+                let room = if updated { "East" } else { "West" };
+                let hour = if updated && day == 10 { 11 } else { 10 };
+                write!(data, "DTSTART:{start}\r\nDTEND:203001{day:02}T{hour}0000Z\r\nLOCATION:{room} {day}\r\n").unwrap();
+            }
+            data.push_str("END:VEVENT\r\n");
+        }
+        data.push_str("END:VCALENDAR\r\n");
+        std::fs::write(&path, data).unwrap();
+    };
+
+    let mut cfg = config(dir.path(), 360.0, 640.0, "UTC");
+    cfg.environment.idiom = Idiom::Phone;
+    cfg.environment.os = Os::Android;
+    let mut app = Headless::start(cfg).unwrap();
+    app.wait_for("role:tab[Calendar]").unwrap();
+    app.press("role:tab[Calendar]").unwrap();
+    press_option(&mut app, "role:button[Date and calendars]");
+    let import = |app: &mut Headless| {
+        app.on_open_dialog(vec![path.clone()]).unwrap();
+        press_option(app, "role:button[Actions for Personal]");
+        app.press("Import or update a schedule…").unwrap();
+        app.wait_for("label:Schedule name").unwrap();
+        app.type_text("label:Schedule name", "Reception").unwrap();
+        press_option(app, "role:button[Choose file]");
+    };
+    write(false);
+    import(&mut app);
+    press_option(&mut app, "role:switch[Add this event]");
+    press_option(&mut app, "role:button[Apply (1)]");
+    app.wait_for_gone("role:button[Apply (1)]", TIMEOUT)
+        .unwrap();
+    let original = stored(dir.path());
+    assert_eq!(original.first().unwrap().overrides.len(), 9);
+
+    write(true);
+    import(&mut app);
+    app.wait_for("Exceptions · 1 of 3").unwrap();
+    assert!(
+        app.screen()
+            .texts()
+            .join(" ")
+            .contains("In the file · Cancelled")
+    );
+    let next = "role:button[Next page of exceptions]";
+    press_option(&mut app, next);
+    press_option(&mut app, next);
+    app.wait_for("Exceptions · 3 of 3").unwrap();
+    let shown = app.screen().texts().join(" ");
+    for detail in ["West 10", "East 10", "10:00 AM", "11:00 AM"] {
+        assert!(shown.contains(detail), "{detail} missing in {shown}");
+    }
+    press_option(&mut app, "role:button[Previous page of exceptions]");
+    app.wait_for("Exceptions · 2 of 3").unwrap();
+    assert!(!app.screen().texts().join(" ").contains("East 10"));
+    press_option(&mut app, "role:button[Cancel]");
+    assert_eq!(stored(dir.path()), original);
 }

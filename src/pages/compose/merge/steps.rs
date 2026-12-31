@@ -90,6 +90,8 @@ impl Merge {
         match step {
             // These steps scroll by themselves.
             Step::Template => self.template_step(fill),
+            Step::History => self.history_step(fill),
+            Step::Delivery => self.delivery_step(fill),
             Step::Results => self.results_step(fill),
             Step::RetryPeople => self.retry_people_step(fill),
             Step::Team | Step::Groups | Step::People => self.directory_step(step, fill),
@@ -321,8 +323,20 @@ impl Merge {
                                 mapping.values.insert(key.clone(), column);
                             },
                         )
+                    }))
+                    .child((!contacts).then(|| {
+                        self.column(
+                            nsh_core::t!("compose.merge.individual.field").into(),
+                            true,
+                            |mapping| mapping.attachment,
+                            Mapping::choose_attachment,
+                        )
                     })),
             )
+            .child(when(
+                move || self.mapping.with(|m| m.attachment.is_some()),
+                || ui::note(tr("compose.merge.individual.hint")),
+            ))
             .into_element()
     }
 
@@ -405,12 +419,11 @@ impl Merge {
             let at = self.shown.get();
             preview.set(None);
             let request = untracked(|| {
-                let template = self
-                    .template
-                    .with(|template| template.as_ref().map(|template| template.id))?;
+                let (template, reviewed) = self.reviewed_template()?;
                 let sender = self.sender.get();
                 Some(TemplateRequest {
                     template,
+                    expected_template: Some(reviewed),
                     account: sender.account,
                     compose: reserve_compose_ids(1),
                     identity: Some(sender.identity),
@@ -422,13 +435,40 @@ impl Merge {
             let Some(request) = request else { return };
             // Dropped when another message is shown first.
             spawn(async move {
-                let result = self.store.template_draft(request).await.map(|draft| {
+                let result = self.store.template_draft(request).await;
+                // A changed template may already be on disk while its event
+                // is still in flight. Never preview an unreviewed version.
+                if matches!(result, Err(Message::Conflict | Message::NotFound))
+                    || result.as_ref().is_ok_and(|draft| {
+                        self.template.with_untracked(|selected| {
+                            selected.as_ref().is_none_or(|template| {
+                                template.draft.attachments != draft.attachments
+                            })
+                        })
+                    })
+                {
+                    batch(|| {
+                        self.template.set(None);
+                        self.templates.set(None);
+                        self.go(Step::Template);
+                        self.issue
+                            .set(Some(nsh_core::t!("office.review.merge_changed").into()));
+                    });
+                    self.load();
+                    return;
+                }
+                let result = result.map(|draft| {
                     let body = RichDocSession::new(None);
                     body.load_template_body(draft.text.as_deref(), draft.html.as_deref());
                     Preview {
                         subject: draft.subject,
                         body: body.to_plain_text(),
-                        attachments: draft.attachments.len(),
+                        attachments: draft.attachments.len()
+                            + usize::from(self.plan.with(|plan| {
+                                plan.rows
+                                    .get(at)
+                                    .is_some_and(|row| row.personal_file.is_some())
+                            })),
                     }
                 });
                 preview.set(Some(result));
@@ -460,6 +500,18 @@ impl Merge {
         view()
             .gap_4()
             .children(self.warnings())
+            .child(
+                self.plan
+                    .with_untracked(|plan| plan.files.skipped())
+                    .then(|| {
+                        ui::switch_row(
+                            "compose.merge.individual.skip",
+                            None,
+                            move || self.skip_missing.get(),
+                            move |yes| self.skip_missing.set(yes),
+                        )
+                    }),
+            )
             .child(
                 view()
                     .flex_row()
@@ -510,6 +562,16 @@ impl Merge {
                             .text_color(move || nsh_base::theme().muted_foreground),
                     )
                     .child(dynamic(move || {
+                        self.plan.with(|plan| {
+                            let file = plan.rows.get(self.shown.get())?.personal_file.as_ref()?;
+                            Some(ui::group_heading(nsh_core::t!(
+                                "compose.merge.individual.preview",
+                                name = file.name,
+                                bytes = file.data.0.len()
+                            )))
+                        })
+                    }))
+                    .child(dynamic(move || {
                         Some(match preview.get() {
                             None => {
                                 ui::loading_banner("compose.merge.preview.loading").into_element()
@@ -543,6 +605,12 @@ impl Merge {
                 (&plan.unusable, "compose.merge.warning.unusable"),
                 (&plan.repeated, "compose.merge.warning.repeated"),
                 (&plan.blank, "compose.merge.warning.blank"),
+                (&plan.files.missing, "compose.merge.individual.missing"),
+                (&plan.files.ambiguous, "compose.merge.individual.ambiguous"),
+                (
+                    &plan.files.unreadable,
+                    "compose.merge.individual.unreadable",
+                ),
             ]
             .into_iter()
             .filter(|(lines, _)| !lines.is_empty())
@@ -608,6 +676,11 @@ impl Merge {
                 Some(ui::note(move || super::merge_summary(&review)))
             }))
             .children(self.warnings())
+            .child(
+                self.plan
+                    .with_untracked(|plan| plan.rows.iter().any(|row| row.personal_file.is_some()))
+                    .then(|| ui::note(tr("compose.merge.individual.confirm"))),
+            )
             // The merge has no protection to carry. Whoever turned it on for
             // the draft beside it must not take these to be encrypted too.
             .child(if self.draft_is_encrypted() {
@@ -772,6 +845,8 @@ impl Merge {
     fn footer(self, step: Step) -> impl IntoElement {
         let back = match step {
             Step::Template | Step::Results => None,
+            Step::History => Some(self.history.back.get_untracked()),
+            Step::Delivery => Some(Step::History),
             Step::RetryPeople => Some(Step::Results),
             Step::Table => Some(Step::Template),
             Step::Team | Step::Groups => Some(Step::Table),
@@ -784,6 +859,8 @@ impl Merge {
         let next =
             |label: &'static str| ui::sized_button(Variant::Primary, ButtonSize::Md, tr(label));
         let forward = match step {
+            Step::History => self.history_controls(),
+            Step::Delivery => self.delivery_controls(),
             Step::Template => next("compose.merge.next")
                 .disabled(move || self.template.with(Option::is_none))
                 .on_press(move || self.go(Step::Table))
@@ -806,11 +883,21 @@ impl Merge {
             }
             Step::People => self.use_contacts_button(),
             Step::RetryPeople => self.retry_people_button(),
-            Step::Columns => next("compose.merge.preview.open")
-                .disabled(move || !self.mapping.with(Mapping::complete))
-                .on_press(move || self.prepare())
-                .into_element(),
+            Step::Columns => ui::sized_button(Variant::Primary, ButtonSize::Md, move || {
+                tr(if self.mapping.with(|m| m.attachment.is_some()) {
+                    "compose.merge.individual.choose"
+                } else {
+                    "compose.merge.preview.open"
+                })()
+            })
+            .disabled(move || self.busy.get() || !self.mapping.with(Mapping::complete))
+            .busy(self.busy)
+            .on_press(move || self.prepare())
+            .into_element(),
             Step::Preview => next("compose.merge.next")
+                .disabled(move || {
+                    self.plan.with(|plan| plan.files.skipped()) && !self.skip_missing.get()
+                })
                 .on_press(move || self.go(Step::Confirm))
                 .into_element(),
             Step::Confirm => {
@@ -823,6 +910,8 @@ impl Merge {
                 ui::sized_button(Variant::Primary, ButtonSize::Md, move || {
                     nsh_core::t!(key, count = count)
                 })
+                .disabled(self.busy)
+                .busy(self.busy)
                 .on_press(move || self.send())
                 .into_element()
             }
@@ -883,6 +972,12 @@ impl Merge {
                 .justify_end()
                 .flex_1()
                 .gap_2()
+                .child(matches!(step, Step::Template | Step::Results).then(|| {
+                    ui::sized_button(Variant::Outline, ButtonSize::Md, tr("compose.history.open"))
+                        .disabled(self.busy)
+                        .on_press(move || self.open_history(step))
+                        .into_element()
+                }))
                 .child(back.map(|step| {
                     ui::sized_button(Variant::Outline, ButtonSize::Md, tr("compose.merge.back"))
                         .disabled(self.busy)

@@ -1,6 +1,7 @@
 use fluxmail_proto::{
     AttachmentContent, Bytes, DeliverBy, DeliverByMode, DraftSource, EditableDraft, NewAttachment,
-    Priority, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, ScheduledSend, SignaturePosition,
+    Priority, QuoteKind, QuoteLabels, QuoteRequest, QuoteStyle, ReplyActivity, ReplySource,
+    ReplyTiming, ScheduledSend, SignaturePosition,
 };
 
 use super::*;
@@ -289,6 +290,14 @@ fn a_saved_forward_sent_as_someone_else_carries_only_their_signature() {
     }
 }
 
+fn reviewed(engine: &Engine, source: ReplySource) -> ReplyActivity {
+    let Response::ReplyActivity(activity) = engine.query(Query::ReplyActivity { source }).unwrap()
+    else {
+        panic!("expected reply evidence");
+    };
+    activity
+}
+
 #[test]
 fn an_answer_saved_without_its_original_here_stays_in_its_thread() {
     let (fixture, _, smtp) = setup();
@@ -305,10 +314,16 @@ In-Reply-To: <original@example.org>\r\nReferences: <older@example.org> <original
     let edited = edit(&engine, DraftSource::Message(saved)).unwrap();
     assert_eq!((edited.text.as_str(), &edited.html), ("My answer", &None));
     assert_eq!(edited.draft.reply_of, None);
+    let review = reviewed(&engine, ReplySource::SavedDraft(saved));
+    assert!(review.is_reply());
+    assert_eq!(review.parent.as_deref(), Some("original@example.org"));
+    assert!(!review.comparable);
     engine
-        .execute(Command::SendMessage {
+        .execute(Command::SendReviewedReply {
             draft: unchanged(&edited),
             replaces: edited.replaces,
+            reviewed: Box::new(review),
+            timing: ReplyTiming::Now,
         })
         .unwrap();
     until(&events, |event| matches!(event, Event::MessageSent { .. }));
@@ -325,10 +340,154 @@ In-Reply-To: <original@example.org>\r\nReferences: <older@example.org> <original
 }
 
 #[test]
+fn reviewed_saved_reply_retries_once_after_a_refused_outbox_snapshot() {
+    let (fixture, account, smtp) = setup();
+    fixture.server.deliver_raw(
+        "Drafts",
+        b"From: ada@example.com\r\nTo: bob@example.org\r\nSubject: Re: Plans\r\n\
+In-Reply-To: <original@example.org>\r\n\r\nMy answer\r\n",
+        seen(),
+    );
+    let (engine, _events) = start(&fixture, &smtp, Http::default());
+    let saved = latest(&engine, MailboxRole::Drafts);
+    let edited = edit(&engine, DraftSource::Message(saved)).unwrap();
+    let now = fixture.clock.now();
+    let at = now + 3600;
+    // A clock change can put a new entry between two older entries.
+    for (compose, time) in [(41, now), (42, now + 1)] {
+        fixture.clock.set(time);
+        engine
+            .execute(Command::SendLater {
+                draft: Draft {
+                    compose: ComposeId(compose),
+                    ..draft(account)
+                },
+                replaces: None,
+                at,
+                server_hold: false,
+            })
+            .unwrap();
+        settled(&engine, account);
+    }
+    fixture.clock.set(now);
+    let before = outbox(&engine);
+    let review = reviewed(&engine, ReplySource::SavedDraft(saved));
+    let submit = || {
+        engine.execute(Command::SendReviewedReply {
+            draft: unchanged(&edited),
+            replaces: edited.replaces,
+            reviewed: Box::new(review.clone()),
+            timing: ReplyTiming::Later {
+                at,
+                server_hold: false,
+            },
+        })
+    };
+    let events = engine.subscribe();
+    fixture.storage.fail_next_outbox_read();
+    let result = submit();
+    assert!(matches!(result, Err(Error::Storage(_))), "{result:?}");
+    assert_eq!(outbox(&engine), before);
+    assert!(fixture.storage.message_location(saved).unwrap().is_some());
+    let notice = || {
+        std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            Event::OutboxChanged(items) => Some(items),
+            _ => None,
+        })
+    };
+    assert!(notice().is_none());
+    submit().unwrap();
+    // The worker may immediately announce its own progress. The first
+    // notification must already contain the complete, ordered queue.
+    let queued = notice().unwrap();
+    let [earlier, reply, later] = queued.as_slice() else {
+        panic!("expected both previous entries and one reviewed reply");
+    };
+    assert_eq!(
+        [earlier, later],
+        [before.first().unwrap(), before.last().unwrap()]
+    );
+    assert_eq!(reply.compose, edited.draft.compose);
+    assert_eq!(reply.queued_at, earlier.queued_at);
+    assert!(reply.id > earlier.id);
+    assert_eq!(reply.state, OutboxState::Queued);
+    assert_eq!(outbox(&engine).len(), 3);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
+fn restored_reply_catches_new_sent_copies_and_saved_answers_even_before_the_parent_syncs() {
+    let (fixture, account, smtp) = setup();
+    let deliver = |key: &str, parent: &str| {
+        fixture.server.deliver_raw(
+            "Drafts",
+            format!("From: ada@example.com\r\nTo: bob@example.org\r\nMessage-ID: <{key}@example.org>\r\nSubject: Plans\r\nIn-Reply-To: <{parent}@example.org>\r\n\r\nMy answer\r\n").as_bytes(),
+            seen(),
+        );
+    };
+    deliver("first", "original");
+    let (engine, events) = start(&fixture, &smtp, Http::default());
+    let first = latest(&engine, MailboxRole::Drafts);
+    let edited = edit(&engine, DraftSource::Message(first)).unwrap();
+    let read = |id| reviewed(&engine, ReplySource::SavedDraft(id));
+    let baseline = read(first);
+    assert!(baseline.sent.is_empty() && baseline.queued.is_empty() && !baseline.comparable);
+    let submit = |reviewed| {
+        engine.execute(Command::SendReviewedReply {
+            draft: unchanged(&edited),
+            replaces: edited.replaces,
+            reviewed: Box::new(reviewed),
+            timing: ReplyTiming::Later {
+                at: 1_900_000_000,
+                server_hold: false,
+            },
+        })
+    };
+    deliver("second", "original");
+    fixture.server.deliver_raw(
+        "Sent",
+        b"Message-ID: <done@example.org>\r\nIn-Reply-To: <original@example.org>\r\nSubject: Resolved\r\n\r\nDone",
+        seen(),
+    );
+    sync(&engine, &events, account);
+    let second = latest(&engine, MailboxRole::Drafts);
+    assert_ne!(first, second);
+    assert!(matches!(submit(baseline), Err(Error::ReplyActivityChanged)));
+    assert!(matches!(
+        submit(read(second)),
+        Err(Error::ReplyActivityChanged)
+    ));
+    assert!(outbox(&engine).is_empty());
+    let fresh = read(first);
+    assert_eq!(fresh.sent.len(), 1);
+    assert!(!fresh.comparable);
+    submit(fresh).unwrap();
+    let id = outbox(&engine).first().unwrap().id;
+    assert_eq!(read(second).queued, [id]);
+    deliver("other", "different");
+    fixture.server.deliver_raw("INBOX", ORIGINAL, unseen());
+    sync(&engine, &events, account);
+    let unrelated = latest(&engine, MailboxRole::Drafts);
+    assert!(read(unrelated).queued.is_empty() && read(unrelated).sent.is_empty());
+    assert!(read(second).comparable);
+    let original = ReplySource::Original(latest(&engine, MailboxRole::Inbox));
+    assert_eq!(reviewed(&engine, original).queued, [id]);
+    fixture
+        .storage
+        .clone()
+        .set_outbox_progress(id, Some(&OutboxState::Returned), Some(&OutboxPhase::Ready))
+        .unwrap();
+    assert!(read(second).queued.is_empty());
+    assert!(reviewed(&engine, original).queued.is_empty());
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
+
+#[test]
 fn a_queued_or_returned_replacement_keeps_the_same_draft_from_being_sent_twice() {
     let (fixture, account, smtp) = setup();
     let (engine, events) = start(&fixture, &smtp, Http::default());
     let saved = save(&engine, &events, draft(account), None);
+    assert!(!reviewed(&engine, ReplySource::SavedDraft(saved)).is_reply());
     let mut newer = draft(account);
     newer.subject = "Revised plans".to_owned();
     engine

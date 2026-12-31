@@ -30,6 +30,7 @@ fn seed_actions(data: &Path, multiple_accounts: bool) {
                 title: "Confirm rates".to_owned(),
                 person: if train { "Lee" } else { "" }.to_owned(),
                 done: false,
+                ..Default::default()
             },
             TaskStep {
                 title: "Reserve seat".to_owned(),

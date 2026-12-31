@@ -1,6 +1,8 @@
 //! Organizer-only assistance requires a local, fully accepted, newly
 //! authored meeting. Neither a message's location nor its headers prove it.
 
+pub(in crate::engine::outgoing) mod revision;
+
 use fluxmail_proto::{
     AccountId, CalendarEvent, CalendarEventId, CalendarKind, EventStatus, EventTime, EventZone,
     IdentityId, Invitation, InvitationMethod, OutboxKind, Participant, ParticipantRole,
@@ -46,15 +48,20 @@ fn same_recipients(guests: &[Participant], addresses: impl Iterator<Item = Strin
 }
 
 impl<'a> Meeting<'a> {
-    fn outgoing(account: AccountId, request: &'a Invitation) -> Option<Self> {
-        if request.method != InvitationMethod::Request
+    fn outgoing(account: AccountId, request: &'a Invitation, cancel: bool) -> Option<Self> {
+        let method = if cancel {
+            InvitationMethod::Cancel
+        } else {
+            InvitationMethod::Request
+        };
+        if request.method != method
             || request.recurrence.is_some()
             || request.recurrence_id.is_some()
             || !request.exceptions.is_empty()
             || !request.exdates.is_empty()
             || request.sent_by.is_some()
-            || invites::withdraws(request)
-            || request.attendees.iter().any(|guest| !guest.rsvp)
+            || invites::withdraws(request) != cancel
+            || (!cancel && request.attendees.iter().any(|guest| !guest.rsvp))
         {
             return None;
         }
@@ -120,8 +127,7 @@ impl<'a> Meeting<'a> {
                 time.zone == EventZone::Utc
             }
         };
-        if self.sequence != 0
-            || self.uid.trim().is_empty()
+        if self.uid.trim().is_empty()
             || self.summary.trim().is_empty()
             || !valid_time(self.start)
             || !valid_time(self.end)
@@ -174,6 +180,8 @@ impl<'a> Meeting<'a> {
         Some(InvitationProof {
             identity,
             digest: Sha256::digest(data).into(),
+            origin: None,
+            revision: None,
         })
     }
 }
@@ -182,13 +190,36 @@ pub(in crate::engine::outgoing) fn queued(
     account: AccountId,
     identity: IdentityId,
     prepared: &invites::Prepared,
+    origin: Option<[u8; 32]>,
+    revision: Option<(&fluxmail_proto::CalendarMeetingReview, i64)>,
 ) -> Option<InvitationProof> {
     // Use the normalized spelling the calendar reader will see.
     let request = parse::ical::read(prepared.ics.as_bytes(), None)?;
     if request.uid != prepared.invitation.uid {
         return None;
     }
-    Meeting::outgoing(account, &request)?.fingerprint(identity, None)
+    let cancel = request.method == InvitationMethod::Cancel;
+    let revision = match revision {
+        Some((expected, stamp))
+            if expected.sequence.checked_add(1)? == request.sequence && origin.is_some() =>
+        {
+            Some(crate::InvitationRevision {
+                event: expected.event,
+                instance: expected.instance,
+                version: expected.version,
+                prior_stamp: Some(stamp),
+                start: request.start.as_ref()?.seconds,
+                cancel,
+            })
+        }
+        None if request.sequence == 0 && !cancel => None,
+        _ => return None,
+    };
+    Some(InvitationProof {
+        origin,
+        revision,
+        ..Meeting::outgoing(account, &request, cancel)?.fingerprint(identity, None)?
+    })
 }
 
 pub(in crate::engine::outgoing) fn ready(entry: &OutboxEntry, now: i64) -> bool {
@@ -212,7 +243,8 @@ pub(in crate::engine::outgoing) fn submitted(
     if !ready(entry, now) {
         return None;
     }
-    let meeting = Meeting::outgoing(entry.item.account, request)?;
+    let cancel = queued.revision.is_some_and(|change| change.cancel);
+    let meeting = Meeting::outgoing(entry.item.account, request, cancel)?;
     (invites::same_address(meeting.organizer, &entry.envelope.from)
         && same_recipients(
             meeting.guests,
@@ -222,7 +254,7 @@ pub(in crate::engine::outgoing) fn submitted(
                 .iter()
                 .map(|to| invites::address_key(to)),
         )
-        && meeting.fingerprint(queued.identity, None)? == queued)
+        && meeting.fingerprint(queued.identity, None)?.digest == queued.digest)
         .then_some(queued)
 }
 
@@ -248,17 +280,60 @@ pub(super) fn confirm(
     let Some(meeting) = Meeting::held(record, &event) else {
         return Ok(());
     };
-    if meeting.fingerprint(submitted.identity, None) != Some(submitted)
+    if meeting
+        .fingerprint(submitted.identity, None)
+        .is_none_or(|proof| proof.digest != submitted.digest)
         || !matches_identity(storage, &meeting, submitted.identity)?
     {
         return Ok(());
     }
-    if let Some(proof) = meeting.fingerprint(submitted.identity, Some(event.id))
-        && storage.invitation_proof(record.account, &record.uid, "")? != Some(proof)
-    {
-        storage.confirm_invitation(record, proof)?;
+    if let Some(mut proof) = meeting.fingerprint(submitted.identity, Some(event.id)) {
+        proof.origin = revision::accepted_origin(storage, record.account, &submitted)?;
+        if storage.invitation_proof(record.account, &record.uid, "")? != Some(proof) {
+            storage.confirm_invitation(record, proof)?;
+        }
     }
     Ok(())
+}
+
+fn verified(
+    storage: &Locked<'_>,
+    account: AccountId,
+    id: CalendarEventId,
+    instance: i64,
+    visible: bool,
+) -> Result<Option<(CalendarEvent, InvitationRecord, InvitationProof)>, Error> {
+    let Some(event) = storage.calendar_event(id)? else {
+        return Ok(None);
+    };
+    if event.start.seconds != instance
+        || !storage.calendars()?.iter().any(|calendar| {
+            calendar.id == event.calendar
+                && calendar.kind == CalendarKind::Invitations
+                && calendar.account == Some(account)
+                && (!visible || calendar.enabled)
+        })
+    {
+        return Ok(None);
+    }
+    let Some(proof) = storage.invitation_proof(account, &event.uid, "")? else {
+        return Ok(None);
+    };
+    let Some(record) = storage.invitation(account, &event.uid, "")? else {
+        return Ok(None);
+    };
+    let Some(meeting) = Meeting::held(&record, &event) else {
+        return Ok(None);
+    };
+    if proof.revision.is_some()
+        || meeting
+            .fingerprint(proof.identity, Some(id))
+            .is_none_or(|p| p.digest != proof.digest)
+        || !matches_identity(storage, &meeting, proof.identity)?
+    {
+        return Ok(None);
+    }
+    Ok(Some((event, record, proof)))
 }
 
 impl Engine {
@@ -269,32 +344,12 @@ impl Engine {
         instance: i64,
     ) -> Result<Option<IdentityId>, Error> {
         let storage = self.shared.lock()?;
-        let Some(event) = storage.calendar_event(id)? else {
+        let Some((_, _, proof)) = verified(&storage, account, id, instance, true)? else {
             return Ok(None);
         };
-        if event.start.seconds != instance
-            || !storage.calendars()?.iter().any(|calendar| {
-                calendar.id == event.calendar
-                    && calendar.kind == CalendarKind::Invitations
-                    && calendar.account == Some(account)
-                    && calendar.enabled
-            })
-        {
+        if revision::pending(&storage, account, id, &proof, None)?.is_some() {
             return Ok(None);
         }
-        let Some(proof) = storage.invitation_proof(account, &event.uid, "")? else {
-            return Ok(None);
-        };
-        let Some(record) = storage.invitation(account, &event.uid, "")? else {
-            return Ok(None);
-        };
-        let Some(meeting) = Meeting::held(&record, &event) else {
-            return Ok(None);
-        };
-        Ok(
-            (meeting.fingerprint(proof.identity, Some(id)) == Some(proof)
-                && matches_identity(&storage, &meeting, proof.identity)?)
-            .then_some(proof.identity),
-        )
+        Ok(Some(proof.identity))
     }
 }

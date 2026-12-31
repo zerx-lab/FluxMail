@@ -454,6 +454,7 @@ impl Engine {
             Vec::new(),
             &[],
             None,
+            None,
             |storage| {
                 if let Some(target) = &target {
                     target.check(storage, account, message, &identity, &invitation)?;
@@ -572,6 +573,18 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
     let now = ctx.shared.clock.now();
     let submitted = organizer::submitted(entry, &invitation, now);
     let mut storage = ctx.lock()?;
+    if entry.meeting.is_some_and(|proof| proof.revision.is_some()) && submitted.is_none() {
+        // Never portray a split, abandoned change as delivered to all.
+        organizer::revision::abandon(&mut storage, entry)?;
+        return Ok(());
+    }
+    let recovery = match &submitted {
+        Some(proof) => organizer::revision::recovery(&storage, ctx.account, &invitation, proof)?,
+        None => organizer::revision::Recovery::Record,
+    };
+    if matches!(recovery, organizer::revision::Recovery::Skip) {
+        return Ok(());
+    }
     let record = remember(
         &mut storage,
         ctx.account,
@@ -581,6 +594,17 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
         now,
     )?;
     if let (Some(record), Some(proof)) = (record, submitted) {
+        if matches!(recovery, organizer::revision::Recovery::Repair) {
+            mirror_invitation(
+                &mut storage,
+                ctx.account,
+                None,
+                &invitation,
+                &[],
+                &record,
+                now,
+            )?;
+        }
         organizer::confirm(&mut storage, &record, proof)?;
     }
     Ok(())

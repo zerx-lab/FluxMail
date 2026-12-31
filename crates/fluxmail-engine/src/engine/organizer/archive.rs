@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use fluxmail_proto::{
     AccountId, Bytes, EmailAddress, Event, MailboxId, MailboxRole, MessageRecord,
     RECORD_ARCHIVE_LIMIT, RecordAddition, RecordArchive, RecordImport, RecordState,
-    RecordStateCounts, ReplyReminder, ServerSettings,
+    RecordStateCounts, ReplyReminder, ServerSettings, TransferDelegate, TransferMailbox,
 };
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,10 @@ struct Archive {
     address: EmailAddress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jmap_mailbox: Option<String>,
+    // Older clients reject unknown fields. Never let them silently attach
+    // a shared inbox's private records to the signed-in person's own mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    graph_mailbox: Option<EmailAddress>,
     entries: Vec<Entry>,
     // Local review information. Do not include a count or an identifier
     // from another mailbox in a file, copied part or imported plan.
@@ -35,25 +39,34 @@ struct Archive {
     mailbox: Option<String>,
 }
 
-// Different devices can have different defaults for the very same login.
-// Reuse the archive's existing mailbox ID field, never the internal key
-// (which also contains the session URL and the username).
-fn mailbox(
-    storage: &dyn Storage,
-    account: &fluxmail_proto::Account,
-) -> Result<Option<String>, Error> {
-    match &account.settings {
-        Some(ServerSettings::Jmap(settings)) => {
-            let selected = match &settings.account_id {
-                Some(named) => Some(named.clone()),
-                None => crate::driver::jmap::selected(storage, account.id, settings)?,
-            };
-            selected
-                .filter(|id| !id.is_empty())
-                .map(Some)
-                .ok_or(Error::RecordMailboxUnknown)
-        }
-        _ => Ok(None),
+impl Engine {
+    /// Different devices can have different defaults for the same login.
+    /// Resolve one target for records, email imports and views. The internal
+    /// key containing the session URL and username stays on this device.
+    pub(in crate::engine) fn transfer_target(
+        storage: &dyn Storage,
+        account: &fluxmail_proto::Account,
+    ) -> Result<TransferMailbox, Error> {
+        let delegate = match &account.settings {
+            Some(ServerSettings::Graph(settings)) => {
+                settings.mailbox.clone().map(TransferDelegate::Graph)
+            }
+            Some(ServerSettings::Jmap(settings)) => {
+                let selected = match &settings.account_id {
+                    Some(named) => Some(named.clone()),
+                    None => crate::driver::jmap::selected(storage, account.id, settings)?,
+                };
+                let id = selected
+                    .filter(|id| !id.is_empty())
+                    .ok_or(Error::RecordMailboxUnknown)?;
+                Some(TransferDelegate::Jmap(id))
+            }
+            _ => None,
+        };
+        Ok(TransferMailbox {
+            address: account.address.clone(),
+            delegate,
+        })
     }
 }
 
@@ -74,6 +87,13 @@ struct Entry {
     /// Require a reader that preserves action items, including other copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     task_steps: bool,
+    /// Refuse a downgrade that silently drops deadlines, activity or reviews.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_details: bool,
+    /// Prevent readers predating independent invoices from silently
+    /// discarding additional lines or the names of their originals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    invoices: bool,
     record: MessageRecord,
     /// Old readers reject unknown entry fields rather than silently
     /// dropping actions. A notes-only archive keeps its original format.
@@ -81,11 +101,13 @@ struct Entry {
     state: RecordState,
 }
 
-fn valid_state(state: RecordState) -> bool {
-    [state.snoozed_until, state.reply_due]
-        .into_iter()
-        .flatten()
-        .all(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
+fn valid_state(state: &RecordState) -> bool {
+    (state.required.is_empty() || state.reply_due.is_some())
+        && reminders::valid_required(&state.required)
+        && [state.snoozed_until, state.reply_due]
+            .into_iter()
+            .flatten()
+            .all(|at| (-62_135_596_800..=253_402_300_799).contains(&at))
 }
 
 #[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -150,23 +172,48 @@ fn folders(storage: &dyn Storage, account: AccountId) -> Result<HashMap<MailboxI
 }
 
 impl Archive {
+    fn target(&self) -> TransferMailbox {
+        TransferMailbox {
+            address: self.address.clone(),
+            delegate: self
+                .jmap_mailbox
+                .clone()
+                .map(TransferDelegate::Jmap)
+                .or_else(|| self.graph_mailbox.clone().map(TransferDelegate::Graph)),
+        }
+    }
+
     fn parse(data: &Bytes) -> Result<Self, Error> {
         if count(data.0.len())? > RECORD_ARCHIVE_LIMIT {
             return Err(invalid());
         }
         let file: Self = serde_json::from_slice(&data.0).map_err(|_| invalid())?;
-        if file.fluxmail_records != FORMAT || count(file.entries.len())? > MAX_RECORDS {
+        if file.fluxmail_records != FORMAT
+            || count(file.entries.len())? > MAX_RECORDS
+            || (file.jmap_mailbox.is_some() && file.graph_mailbox.is_some())
+        {
             return Err(invalid());
         }
         for entry in &file.entries {
             if !entry.key.valid()
                 || entry.folder.is_empty()
                 || (entry.record == MessageRecord::default() && entry.state.is_empty())
-                || !valid_state(entry.state)
+                || !valid_state(&entry.state)
             {
                 return Err(invalid());
             }
             validate(&entry.record)?;
+            if entry
+                .record
+                .expense
+                .iter()
+                .chain(&entry.record.other_expenses)
+                .flat_map(|bundle| bundle.lines())
+                .flat_map(|line| &line.originals)
+                .any(|file| file.source.is_some())
+            {
+                return Err(invalid());
+            }
         }
         Ok(file)
     }
@@ -182,7 +229,8 @@ impl Archive {
             skipped,
             parked: self.parked,
             mailbox: self.mailbox.clone(),
-            states: RecordStateCounts::of(self.entries.iter().map(|entry| entry.state)),
+            delegate: self.target().delegate,
+            states: RecordStateCounts::of(self.entries.iter().map(|entry| entry.state.clone())),
         })
     }
 
@@ -240,6 +288,17 @@ impl Archive {
 }
 
 impl Engine {
+    pub(in crate::engine) fn transfer_mailbox(
+        &self,
+        account: AccountId,
+    ) -> Result<TransferMailbox, Error> {
+        let storage = self.shared.lock()?;
+        let who = storage
+            .account(account)?
+            .ok_or(Error::AccountNotFound(account))?;
+        Self::transfer_target(&*storage, &who)
+    }
+
     pub(in crate::engine) fn record_archive(
         &self,
         account: AccountId,
@@ -257,7 +316,7 @@ impl Engine {
     }
 
     fn collect_records(&self, account: AccountId) -> Result<(Archive, u32), Error> {
-        let (jmap_mailbox, address, mailbox, parked, folders, sources, candidates) = {
+        let (target, mailbox, parked, folders, sources, candidates) = {
             let storage = self.shared.lock()?;
             let who = storage
                 .account(account)?
@@ -278,8 +337,7 @@ impl Engine {
                 .collect();
             let candidates = candidate_sources(&*storage, account, &ids)?;
             (
-                mailbox(&*storage, &who)?,
-                who.address.clone(),
+                Self::transfer_target(&*storage, &who)?,
                 Some(who.mailbox_fingerprint()),
                 storage.parked_record_count(account)?,
                 folders,
@@ -290,7 +348,7 @@ impl Engine {
         let total = count(sources.len())?;
         let copies = by_key(&candidates, &folders);
         let mut entries = Vec::new();
-        for source in sources {
+        for mut source in sources {
             let (Some(key), Some(folder)) = (Key::of(&source), folders.get(&source.mailbox)) else {
                 continue;
             };
@@ -298,7 +356,7 @@ impl Engine {
                 continue;
             };
             if folder.path.is_empty()
-                || !valid_state(source.state)
+                || !valid_state(&source.state)
                 || group
                     .resolve(&folder.path, false)
                     .is_none_or(|row| row.message != source.message)
@@ -306,7 +364,26 @@ impl Engine {
                 continue;
             }
             validate(&source.record)?;
+            let mut invoices = false;
+            for bundle in source
+                .record
+                .expense
+                .iter_mut()
+                .chain(&mut source.record.other_expenses)
+            {
+                invoices |= !bundle.additional.is_empty() || !bundle.originals.is_empty();
+                for file in bundle.originals.iter_mut().chain(
+                    bundle
+                        .additional
+                        .iter_mut()
+                        .flat_map(|invoice| &mut invoice.originals),
+                ) {
+                    // Attachment IDs and MIME generations are device-local.
+                    file.source = None;
+                }
+            }
             entries.push(Entry {
+                invoices,
                 key,
                 folder: folder.path.clone(),
                 require_folder: group.distinct_objects,
@@ -322,16 +399,35 @@ impl Engine {
                     .iter()
                     .chain(&source.record.other_tasks)
                     .any(|task| !task.steps.is_empty()),
+                task_details: source
+                    .record
+                    .task
+                    .iter()
+                    .chain(&source.record.other_tasks)
+                    .any(|task| {
+                        !task.reviews.is_empty()
+                            || !task.activity.is_empty()
+                            || task
+                                .steps
+                                .iter()
+                                .any(|action| action.due.is_some() || action.remind_at.is_some())
+                    }),
                 record: source.record,
                 state: source.state,
             });
         }
         let skipped = total - count(entries.len())?;
+        let (jmap_mailbox, graph_mailbox) = match target.delegate {
+            Some(TransferDelegate::Jmap(id)) => (Some(id), None),
+            Some(TransferDelegate::Graph(address)) => (None, Some(address)),
+            None => (None, None),
+        };
         Ok((
             Archive {
                 fluxmail_records: FORMAT,
-                address,
+                address: target.address,
                 jmap_mailbox,
+                graph_mailbox,
                 entries,
                 parked,
                 mailbox,
@@ -521,6 +617,7 @@ fn by_key<'a>(
 }
 
 fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
+    let target = file.target();
     let mut matching = storage.accounts()?.into_iter().filter(|a| {
         a.address
             .as_str()
@@ -528,7 +625,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     });
     let account = if let Some(who) = matching.next()
         && matching.next().is_none()
-        && mailbox(storage, &who)? == file.jmap_mailbox
+        && Engine::transfer_target(storage, &who)?.same_as(&target)
     {
         Some(who.id)
     } else {
@@ -536,6 +633,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
     };
     let mut preview = RecordImport {
         address: file.address,
+        delegate: target.delegate,
         account,
         additions: Vec::new(),
         kept: 0,
@@ -543,6 +641,7 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
         expired_reminders: 0,
         answered: 0,
         outside_sent: 0,
+        unverified_recipients: 0,
     };
     let mut changes = Vec::new();
     let Some(account) = account else {
@@ -583,13 +682,10 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             extra.other_expenses.clear();
             preview.kept += 1;
         }
-        if let Some(task) = &mut extra.task
-            && task.remind_at.is_some_and(|at| at <= now)
-        {
-            task.remind_at = None;
-            preview.expired_reminders += 1;
+        if let Some(task) = &mut extra.task {
+            preview.expired_reminders += task.clear_alarms_through(now);
         }
-        let mut state = entry.state;
+        let mut state = entry.state.clone();
         if occupied.set_aside && state.set_aside {
             state.set_aside = false;
             preview.kept += 1;
@@ -620,12 +716,26 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
                     due,
                     fired: false,
                 };
-                if reminders::replied(storage, &reminder, &mut own)? {
-                    preview.answered += 1;
+                let answered = if state.required.is_empty() {
+                    Some(reminders::replied(storage, &reminder, &mut own)?)
                 } else {
-                    state.reply_due = Some(due);
+                    let review = reminders::audience(storage, found.message)?;
+                    reminders::restored_recipients(&review, &state.required).map(|required| {
+                        state.required = required;
+                        reminders::confirmed(&review, &state.required)
+                    })
+                };
+                match answered {
+                    Some(true) => preview.answered += 1,
+                    Some(false) => state.reply_due = Some(due),
+                    // Alias and membership can differ between devices. Skip
+                    // only this reminder, including its entire private list.
+                    None => preview.unverified_recipients += 1,
                 }
             }
+        }
+        if state.reply_due.is_none() {
+            state.required.clear();
         }
         if extra == MessageRecord::default() && state.is_empty() {
             continue;
@@ -635,11 +745,11 @@ fn plan(storage: &dyn Storage, file: Archive, now: i64) -> Result<Plan, Error> {
             message: found.message,
             task: extra.task.is_some(),
             expense: extra.expense.is_some(),
-            state,
+            state: state.clone(),
             reminder: extra
                 .task
                 .as_ref()
-                .is_some_and(|task| task.remind_at.is_some()),
+                .is_some_and(|task| task.next_alarm().is_some()),
         });
         changes.push(RecordChange {
             message: found.message,

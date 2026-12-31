@@ -16,6 +16,9 @@ pub(super) fn validate(rows: &[OrganizerItem]) -> Result<AccountId, Message> {
         if receipt.status != ExpenseStatus::Pending {
             return Err(Message::Label("office.claim.pending"));
         }
+        if receipt.hundredths == Some(0) {
+            return Err(Message::Label("office.claim.zero"));
+        }
         if receipt.hundredths.is_none() || receipt.currency.trim().is_empty() {
             return Err(Message::Label("office.claim.missing"));
         }
@@ -33,6 +36,7 @@ pub(super) fn warning(rows: &[OrganizerItem]) -> Option<String> {
 pub(super) fn sources(
     rows: &[OrganizerItem],
     notes_included: bool,
+    counts: &std::collections::HashMap<fluxmail_proto::MessageId, usize>,
 ) -> std::rc::Rc<[crate::nav::ReceiptSource]> {
     rows.iter()
         .filter_map(|row| {
@@ -42,9 +46,11 @@ pub(super) fn sources(
             }
             Some(crate::nav::ReceiptSource {
                 message: row.message.id,
+                invoice_count: counts.get(&row.message.id).copied().unwrap_or(1),
                 date: row.message.date,
                 receipt,
                 notes_included,
+                supplement: false,
             })
         })
         .collect()

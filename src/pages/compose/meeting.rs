@@ -110,7 +110,7 @@ pub(super) fn review(draft: &Draft, invitation: &NewInvitation) -> String {
     lines.join("\n")
 }
 
-pub(super) type Source = (fluxmail_proto::CalendarEventId, i64);
+pub(super) type Source = crate::nav::MeetingSource;
 
 #[derive(Clone, Copy)]
 pub(super) struct Control {

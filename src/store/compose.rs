@@ -14,10 +14,10 @@ use std::{
 
 use fluxmail_proto::{
     AccountId, Command, ComposeId, DiscoveredKey, Draft, DraftSource, EditableDraft, EmailAddress,
-    EncryptionRecommendation, Event, IdentityId, KeyInfo, MailboxRole, MergeRequest, MessageId,
-    OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, QuotedBody, Response,
-    ScheduledSend, ServerSettings, SubmissionCapabilities, Template, TemplateDraft, TemplateId,
-    TemplateRequest,
+    EncryptionRecommendation, Event, IdentityId, KeyInfo, Mailbox, MailboxRole, MergeRequest,
+    MessageId, OutboxId, OutboxItem, OutboxKind, OutboxState, Query, QuoteRequest, QuotedBody,
+    Response, ScheduledSend, ServerSettings, SubmissionCapabilities, Template, TemplateDraft,
+    TemplateId, TemplateRequest,
 };
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use nsh_core::prelude::{SharedString, timer};
@@ -87,6 +87,10 @@ pub(super) fn offset_minutes_in(zone: &TimeZone, date: i64) -> i32 {
 #[derive(Debug, Default)]
 pub(super) struct SessionDraft {
     saved: Option<MessageId>,
+    /// An explicit adoption (including detaching from a mailbox) starts
+    /// a different chain. Removing the old message during a save does not.
+    adoption: u64,
+    confirmed: bool,
     /// The message itself was queued: no draft of it is to stay.
     sent: bool,
     /// The time the message being edited was scheduled for.
@@ -94,6 +98,24 @@ pub(super) struct SessionDraft {
 }
 
 pub(super) type SessionDrafts = HashMap<ComposeId, SessionDraft>;
+
+/// Identifies a saved draft in this window without retaining mail headers.
+#[derive(Clone, Copy)]
+pub(crate) struct DraftStamp {
+    compose: ComposeId,
+    adoption: u64,
+    message: MessageId,
+    confirmed: bool,
+}
+
+impl DraftStamp {
+    /// Only the worker's DraftSaved can vouch for a replacement message.
+    pub(crate) fn follows(self, first: Self) -> bool {
+        self.compose == first.compose
+            && self.adoption == first.adoption
+            && (self.message == first.message || self.confirmed)
+    }
+}
 
 /// What to do with a finished composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,11 +145,15 @@ pub(crate) struct ComposeSender {
 
 impl Store {
     pub(super) fn retire_senders(self, account: AccountId) {
+        self.primary_mailboxes.update(|known| {
+            known.remove(&account);
+        });
         self.sender_epochs.update(|epochs| {
             let epoch = epochs.entry(account).or_default();
             *epoch = epoch.wrapping_add(1);
         });
         self.retire_invitation_calendar(account);
+        self.retire_claims(account);
     }
 
     pub(crate) fn sender_epoch(self, account: AccountId) -> u64 {
@@ -276,6 +302,110 @@ impl Store {
         }
     }
 
+    /// The saved message can be the only local record of the parent header.
+    pub(crate) fn reply_source(
+        self,
+        compose: ComposeId,
+        original: Option<MessageId>,
+    ) -> Option<fluxmail_proto::ReplySource> {
+        original
+            .map(fluxmail_proto::ReplySource::Original)
+            .or_else(|| {
+                let _ = self.draft_revision.get();
+                self.session_drafts
+                    .with(|drafts| drafts.get(&compose).and_then(|draft| draft.saved))
+                    .map(fluxmail_proto::ReplySource::SavedDraft)
+            })
+    }
+
+    pub(crate) fn draft_stamp(
+        self,
+        compose: ComposeId,
+        source: fluxmail_proto::ReplySource,
+    ) -> Option<DraftStamp> {
+        let fluxmail_proto::ReplySource::SavedDraft(message) = source else {
+            return None;
+        };
+        self.session_drafts.with(|drafts| {
+            let draft = drafts.get(&compose)?;
+            (!draft.sent && draft.saved == Some(message)).then_some(DraftStamp {
+                compose,
+                adoption: draft.adoption,
+                message,
+                confirmed: draft.confirmed,
+            })
+        })
+    }
+
+    /// Only headers on this device, including direct replies in Sent.
+    pub(crate) async fn reply_activity(
+        self,
+        source: fluxmail_proto::ReplySource,
+    ) -> Result<fluxmail_proto::ReplyActivity, Message> {
+        match self.request(Query::ReplyActivity { source }).await? {
+            Response::ReplyActivity(review) if review.source == source => Ok(review),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    /// A local Sent folder can exist before its headers finish syncing.
+    /// Both the composer and a notification must treat that gap as unknown.
+    pub(crate) fn can_compare_replies(self, activity: &fluxmail_proto::ReplyActivity) -> bool {
+        activity.comparable
+            && activity.history_gap.is_none()
+            && self
+                .account_sync(activity.account)
+                .is_some_and(|sync| sync.state == fluxmail_proto::SyncState::Idle)
+    }
+
+    /// A different sender can reply to the same original. Keep only IDs
+    /// and skip header reads for draft autosaves and delivery progress.
+    pub(crate) fn reply_queue_changed(self, previous: &mut Vec<OutboxId>) -> bool {
+        self.outbox.with(|items| {
+            let active = items.iter().filter_map(|item| {
+                (item.kind == OutboxKind::Send && item.state != OutboxState::Returned)
+                    .then_some(item.id)
+            });
+            if active.clone().eq(previous.iter().copied()) {
+                return false;
+            }
+            previous.clear();
+            previous.extend(active);
+            true
+        })
+    }
+
+    /// Subscribers still see the previous folder list. Compare Sent coverage
+    /// on the original's account, even when replying via another account.
+    /// A first sync can finish without changing any counts.
+    pub(crate) fn reply_history_changed(self, event: &Event, owner: Option<AccountId>) -> bool {
+        let watches = |id| owner.is_none_or(|account| account == id);
+        match event {
+            Event::SyncStateChanged(sync) => {
+                watches(sync.account) && sync.state == fluxmail_proto::SyncState::Idle
+            }
+            Event::AccountRemoved { id } => watches(*id),
+            Event::MailboxesChanged { account, mailboxes } if watches(*account) => {
+                let coverage = |folders: &[Mailbox]| {
+                    let mut sent = folders
+                        .iter()
+                        .filter(|m| m.account == *account && m.role == MailboxRole::Sent)
+                        .map(|m| {
+                            let readable =
+                                m.selectable && m.rights.is_none_or(|rights| rights.read);
+                            (m.id, readable, m.has_older, m.total)
+                        })
+                        .collect::<Vec<_>>();
+                    sent.sort_unstable();
+                    sent
+                };
+                self.mailboxes
+                    .with_untracked(|known| coverage(known) != coverage(mailboxes))
+            }
+            _ => false,
+        }
+    }
+
     /// Queues a composition in place of the draft its session saved before.
     /// Acceptance means the work is in the outbox.
     pub(crate) async fn queue_composition(
@@ -284,6 +414,7 @@ impl Store {
         submission: Submission,
         sender: &ComposeSender,
         reviewed: Option<&RecipientPolicy>,
+        activity: Option<fluxmail_proto::ReplyActivity>,
     ) -> Result<(), Message> {
         draft.expected_sender = Some(sender.address.to_string());
         // Older engines also check the address on files from the mailbox.
@@ -322,23 +453,43 @@ impl Store {
                 reviewed.ok_or(Message::Label("office.domains.changed"))?,
             )?;
         }
-        self.send(match submission {
-            Submission::SaveDraft => Command::SaveDraft { draft, replaces },
-            Submission::Send => Command::SendMessage { draft, replaces },
-            Submission::SendWithUndo => Command::SendWithUndo {
+        let checked = activity.is_some();
+        let command = if let Some(reviewed) = activity {
+            let timing = match submission {
+                Submission::Send => fluxmail_proto::ReplyTiming::Now,
+                Submission::SendWithUndo => fluxmail_proto::ReplyTiming::WithUndo {
+                    seconds: UNDO_SECONDS,
+                },
+                Submission::Later { at, server_hold } => {
+                    fluxmail_proto::ReplyTiming::Later { at, server_hold }
+                }
+                Submission::SaveDraft => return Err(Message::MailOperation),
+            };
+            Command::SendReviewedReply {
                 draft,
                 replaces,
-                seconds: UNDO_SECONDS,
-            },
-            Submission::Later { at, server_hold } => Command::SendLater {
-                draft,
-                replaces,
-                at,
-                server_hold,
-            },
-        })
-        .await
-        .map_err(|error| match error {
+                timing,
+                reviewed: Box::new(reviewed),
+            }
+        } else {
+            match submission {
+                Submission::SaveDraft => Command::SaveDraft { draft, replaces },
+                Submission::Send => Command::SendMessage { draft, replaces },
+                Submission::SendWithUndo => Command::SendWithUndo {
+                    draft,
+                    replaces,
+                    seconds: UNDO_SECONDS,
+                },
+                Submission::Later { at, server_hold } => Command::SendLater {
+                    draft,
+                    replaces,
+                    at,
+                    server_hold,
+                },
+            }
+        };
+        self.send(command).await.map_err(|error| match error {
+            Message::Conflict if checked => Message::Label("compose.replies.changed"),
             Message::Conflict if replaces.is_some() => Message::Label("compose.edit.busy"),
             other => other,
         })?;
@@ -395,8 +546,13 @@ impl Store {
 
     /// Makes `draft` the one that `compose` replaces when it saves or sends.
     pub(crate) fn adopt_draft(self, compose: ComposeId, draft: Option<MessageId>) {
-        self.session_drafts
-            .with(|drafts| drafts.entry(compose).or_default().saved = draft);
+        self.session_drafts.with(|drafts| {
+            let entry = drafts.entry(compose).or_default();
+            entry.saved = draft;
+            entry.adoption = entry.adoption.wrapping_add(1);
+            entry.confirmed = false;
+        });
+        self.draft_revision.update(|n| *n = n.wrapping_add(1));
     }
 
     pub(crate) fn edits_draft(self, compose: ComposeId, id: MessageId) -> bool {
@@ -592,21 +748,30 @@ impl Store {
             if draft.sent {
                 return Some(message);
             }
+            draft.confirmed = true;
             draft.saved.replace(message).filter(|last| *last != message)
         });
+        self.draft_revision.update(|n| *n = n.wrapping_add(1));
         if let Some(id) = left {
             self.discard_draft(id);
         }
     }
 
     pub(super) fn drafts_removed(self, ids: &[MessageId]) {
-        self.session_drafts.with(|drafts| {
+        let changed = self.session_drafts.with(|drafts| {
+            let mut changed = false;
             for draft in drafts.values_mut() {
                 if draft.saved.is_some_and(|saved| ids.contains(&saved)) {
                     draft.saved = None;
+                    draft.confirmed = false;
+                    changed = true;
                 }
             }
+            changed
         });
+        if changed {
+            self.draft_revision.update(|n| *n = n.wrapping_add(1));
+        }
     }
 
     /// The account that holds `id`, while it is still a draft: one moved
@@ -802,6 +967,42 @@ impl Store {
         }
     }
 
+    pub(crate) async fn merge_history(
+        self,
+        sender: &ComposeSender,
+        before: Option<OutboxId>,
+    ) -> Result<Option<fluxmail_proto::MergeHistory>, Message> {
+        let mailbox = self.sender_fingerprint(sender)?;
+        let result = self
+            .request(Query::MergeHistory {
+                account: sender.account,
+                before,
+            })
+            .await?;
+        if self.sender_fingerprint(sender)? != mailbox {
+            return Err(Message::Label("compose.mailbox.changed"));
+        }
+        match result {
+            Response::MergeHistory(history) => Ok(history),
+            _ => Err(Message::MailOperation),
+        }
+    }
+
+    pub(crate) async fn confirm_merge(
+        self,
+        sender: &ComposeSender,
+        row: &fluxmail_proto::MergeDelivery,
+    ) -> Result<(), Message> {
+        self.sender_fingerprint(sender)?;
+        self.send(Command::ConfirmMergeDelivery {
+            account: sender.account,
+            id: row.id,
+            previous: row.confirmed_at,
+            confirmed: row.confirmed_at.is_none(),
+        })
+        .await
+    }
+
     pub(crate) async fn templates(self) -> Result<Vec<Template>, Message> {
         match self.request(Query::Templates).await? {
             Response::Templates(templates) => Ok(templates),
@@ -837,13 +1038,23 @@ impl Store {
 
     /// Queues a send held for `seconds` so it can be canceled with
     /// [`Self::cancel_outgoing`].
-    pub(crate) async fn send_with_undo(self, draft: Draft, seconds: u32) -> Result<(), Message> {
-        self.send(Command::SendWithUndo {
+    pub(crate) async fn send_reviewed_reply(
+        self,
+        draft: Draft,
+        seconds: u32,
+        reviewed: fluxmail_proto::ReplyActivity,
+    ) -> Result<(), Message> {
+        self.send(Command::SendReviewedReply {
             draft,
             replaces: None,
-            seconds,
+            timing: fluxmail_proto::ReplyTiming::WithUndo { seconds },
+            reviewed: Box::new(reviewed),
         })
         .await
+        .map_err(|error| match error {
+            Message::Conflict => Message::Label("compose.replies.changed"),
+            other => other,
+        })
     }
 
     /// Sends now what this device still holds for its undo window.
@@ -892,4 +1103,39 @@ impl Store {
             error => error,
         }
     }
+}
+
+#[test]
+fn only_a_save_in_the_same_editor_can_confirm_a_new_draft_id() {
+    let old = DraftStamp {
+        compose: ComposeId(1),
+        adoption: 1,
+        message: MessageId::new(6),
+        confirmed: false,
+    };
+    let other = DraftStamp {
+        message: MessageId::new(7),
+        ..old
+    };
+    let saved = DraftStamp {
+        confirmed: true,
+        ..other
+    };
+    assert!(old.follows(old));
+    assert!(!other.follows(old));
+    assert!(saved.follows(old));
+    assert!(
+        !DraftStamp {
+            compose: ComposeId(2),
+            ..saved
+        }
+        .follows(old)
+    );
+    assert!(
+        !DraftStamp {
+            adoption: 2,
+            ..saved
+        }
+        .follows(old)
+    );
 }

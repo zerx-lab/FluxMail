@@ -5,7 +5,10 @@ mod actions;
 mod cleanup;
 mod export;
 mod handoff;
+mod history;
+mod invoices;
 mod model;
+mod monthly;
 mod progress;
 mod receipts;
 mod schedule;
@@ -68,6 +71,8 @@ struct Center {
     draft: Signal<String>,
     term: Signal<String>,
     month: Signal<Option<receipts::Month>>,
+    monthly: Signal<Option<monthly::Request>>,
+    history: Signal<Option<(AccountId, u64)>>,
     cursors: Signal<Vec<OrganizerCursor>>,
     page: Signal<Rc<OrganizerPage>>,
     /// The query and reload count that `page` answers.
@@ -120,6 +125,8 @@ impl Center {
             draft: signal(String::new()),
             term: signal(String::new()),
             month: signal(None),
+            monthly: signal(None),
+            history: signal(None),
             cursors: signal(Vec::new()),
             page: signal(Rc::new(OrganizerPage::default())),
             chosen: signal(HashSet::new()),
@@ -734,6 +741,8 @@ fn panel(state: Center) -> impl IntoElement {
         .child(team::dialog(state))
         .child(views::dialog(state))
         .child(progress::dialog(state))
+        .child(monthly::dialog(state))
+        .child(history::dialog(state))
         .child(handoff::dialog(state))
         .child(triage::dialog(state))
         .child(cleanup::dialog(state))
@@ -1017,7 +1026,10 @@ fn rows(state: Center) -> impl IntoElement {
                     .map(|(label, _)| label)
                     .or_else(|| {
                         row.get().map(|item| {
-                            let text = model::detail(state.section.get(), &item, state.grouped());
+                            let text = state.answered.with(|snapshot| {
+                                let view = snapshot.as_ref().map(|(query, _)| &query.view);
+                                model::detail(state.section.get(), &item, state.grouped(), view)
+                            });
                             if state.section.get() == Section::Tasks
                                 && model::overdue(&item, state.now.get())
                             {

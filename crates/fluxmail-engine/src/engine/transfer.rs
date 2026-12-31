@@ -24,6 +24,7 @@ mod export;
 mod maildir;
 mod mbox;
 mod retry;
+mod reviewed;
 #[cfg(test)]
 mod tests;
 
@@ -76,6 +77,7 @@ struct Prepared {
 struct Tally {
     request: Option<Bytes>,
     local_inbox: Option<MailboxId>,
+    reviewed: Option<fluxmail_proto::ImportDestination>,
     resume: retry::Resume,
     stored: u32,
     skipped: u32,
@@ -273,6 +275,9 @@ impl Engine {
             // looked at again until nothing is left to fetch.
             let mut storage = loop {
                 let storage = self.shared.lock()?;
+                if let Some(target) = &tally.reviewed {
+                    reviewed::verify(&*storage, target)?;
+                }
                 if tally.local_inbox.is_some()
                     && import_target(&*storage, mailbox)? != (account, Placement::Local)
                 {

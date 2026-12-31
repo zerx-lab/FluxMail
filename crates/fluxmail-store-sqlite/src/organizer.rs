@@ -8,11 +8,14 @@ use fluxmail_proto::{
     OrganizerPage, OrganizerQuery, OrganizerView, ReplyReminder, RetentionPolicy, SearchScope,
     SubscriptionKey, TaskFilter, TaskLabelField, sender_key,
 };
-use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, sea_query::Value};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, QueryResult, TransactionTrait, sea_query::Value,
+};
+use sha2::{Digest, Sha256};
 
 use crate::{
-    convert::{decode, encode, role_text},
-    db::{column, exec, placeholders, query, write},
+    convert::{Refused, decode, encode, role_text},
+    db::{CHUNK, backend, column, exec, placeholders, query, write},
     entity::message_link,
     marks::key_sql,
     messages::{same_server_message_sql, summaries_in_order},
@@ -103,7 +106,7 @@ fn put(
     id: MessageId,
     record: &MessageRecord,
 ) -> Result<bool, StorageError> {
-    let alarm = record.task.as_ref().and_then(|task| task.remind_at);
+    let alarm = record.task.as_ref().and_then(|task| task.next_alarm());
     Ok(exec(
         db,
         "INSERT INTO message_records(message_id, record, remind_at)
@@ -324,6 +327,7 @@ pub(crate) fn sources(
         "SELECT m.id, m.mailbox_id, l.link, m.remote_id, m.email_id, m.sender_address, m.date, m.draft, r.record,
                 m.set_aside, m.snoozed_until, m.returned_at IS NOT NULL AS returned,
                 CASE WHEN rr.fired = 0 THEN rr.due END AS reply_due,
+                CASE WHEN rr.fired = 0 THEN rr.required_replies END AS required_replies,
                 (rr.message_id IS NOT NULL OR m.follow_up_due IS NOT NULL OR m.follow_up_done IS NOT NULL)
                   AS has_follow_up
          {source} LIMIT ?"
@@ -347,6 +351,8 @@ pub(crate) fn sources(
                     set_aside: column(row, "set_aside")?,
                     snoozed_until: column(row, "snoozed_until")?,
                     reply_due: column(row, "reply_due")?,
+                    required: column::<Option<String>>(row, "required_replies")?
+                        .map_or_else(|| Ok(Vec::new()), |data| decode(&data))?,
                 },
                 returned: column(row, "returned")?,
                 has_follow_up: column(row, "has_follow_up")?,
@@ -375,7 +381,7 @@ pub(crate) fn add_records(
                     return Err(StorageError::Duplicate);
                 }
             }
-            let state = change.state;
+            let state = &change.state;
             if state.is_empty() {
                 continue;
             }
@@ -402,10 +408,10 @@ pub(crate) fn add_records(
             if let Some(due) = state.reply_due {
                 exec(
                     txn,
-                    "INSERT INTO reply_reminders(message_id, account_id, due, fired)
-                     SELECT m.id, b.account_id, ?, 0 FROM messages m
+                    "INSERT INTO reply_reminders(message_id, account_id, due, fired, required_replies)
+                     SELECT m.id, b.account_id, ?, 0, ? FROM messages m
                      JOIN mailboxes b ON b.id = m.mailbox_id WHERE m.id = ?",
-                    vec![due.into(), id.get().into()],
+                    vec![due.into(), (!state.required.is_empty()).then(||encode(&state.required)).transpose()?.into(), id.get().into()],
                 )?;
             }
             changed.push(id.get());
@@ -573,10 +579,13 @@ fn task_filter(filter: TaskFilter, values: &mut Vec<Value>) -> String {
             format!("{TASK} IN ('open','waiting') AND {DUE} > ?")
         }
         TaskFilter::Week { start, end } => {
-            values.extend([start, end, start, end].map(Value::from));
+            values.extend([start, end, start, end, start, end].map(Value::from));
             format!(
                 "json_extract(r.record,'$.task.status') IS NOT NULL
-                 AND ((m.date >= ? AND m.date < ?) OR ({DUE} >= ? AND {DUE} < ?))"
+                 AND ((m.date >= ? AND m.date < ?) OR ({DUE} >= ? AND {DUE} < ?)
+                   OR EXISTS (SELECT 1 FROM json_each(r.record,'$.task.activity') AS event
+                              WHERE json_extract(event.value,'$.at') >= ?
+                                AND json_extract(event.value,'$.at') < ?))"
             )
         }
         TaskFilter::Undated => format!("{TASK} IN ('open','waiting') AND {DUE} IS NULL"),
@@ -636,19 +645,21 @@ fn expense_filter(
             if filter == ExpenseFilter::Unreviewed {
                 suggestion
             } else {
-                format!("({EXPENSE} IN ('pending','submitted','reimbursed') OR {suggestion})")
+                format!(
+                    "({EXPENSE} IN ('pending','submitted','reimbursed') OR
+                    EXISTS(SELECT 1 FROM json_each(r.record,'$.expense.additional')
+                    WHERE json_extract(value, '$.status') IN ('pending','submitted','reimbursed'))
+                    OR {suggestion})"
+                )
             }
         }
-        ExpenseFilter::Duplicates => "refs.others > 0".to_owned(),
+        ExpenseFilter::Duplicates => "refs.highest > 0".to_owned(),
         ExpenseFilter::SameNumber { except } => {
             if request.account.is_none() {
                 return "0".to_owned();
             }
-            values.extend([
-                Value::from(Expense::number_key(&request.text)),
-                except.get().into(),
-            ]);
-            "refs.number = ? AND m.id <> ?".to_owned()
+            values.push(except.get().into());
+            "refs.matched > 0 AND m.id <> ?".to_owned()
         }
         ExpenseFilter::Status(status) => {
             let status = match status {
@@ -657,7 +668,8 @@ fn expense_filter(
                 ExpenseStatus::Reimbursed => "reimbursed",
                 ExpenseStatus::Ignored => "ignored",
             };
-            format!("{EXPENSE} = '{status}'")
+            format!("({EXPENSE} = '{status}' OR EXISTS(SELECT 1 FROM json_each(r.record, '$.expense.additional')
+                WHERE json_extract(value, '$.status') = '{status}'))")
         }
     }
 }
@@ -674,13 +686,22 @@ fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'stat
         OrganizerView::Expenses(_) => "LEFT JOIN",
         _ => return ("0", String::new()),
     };
+    let matched = if matches!(
+        request.view,
+        OrganizerView::Expenses(ExpenseFilter::SameNumber { .. })
+    ) {
+        values.insert(0, Expense::number_key(&request.text).into());
+        "count(*) FILTER (WHERE active AND number <> '' AND number = ?)"
+    } else {
+        "0"
+    };
     let scope = if let Some(account) = request.account {
         values.insert(0, account.get().into());
         "AND owner.account_id = ?"
     } else {
         ""
     };
-    let mut number = "lower(json_extract(source.record,'$.expense.number'))".to_owned();
+    let mut number = "lower(json_extract(invoice,'$.number'))".to_owned();
     for ch in Expense::NUMBER_SPACING.chars() {
         number = format!("replace({number},char({}),'')", u32::from(ch));
     }
@@ -688,25 +709,44 @@ fn receipt_numbers(request: &OrganizerQuery, values: &mut Vec<Value>) -> (&'stat
         request.view,
         OrganizerView::Expenses(ExpenseFilter::Status(ExpenseStatus::Ignored))
     ) {
-        ""
+        "1"
     } else {
-        "AND active"
+        "active"
     };
+    // Compute counts per invoice across the whole account, then collapse
+    // by message before applying the mail cursor. Never fan out mail rows
+    // or include historical versions. Preserve zeroes and invoice order.
     let sql = format!(
         "{join} (
-            WITH receipts AS MATERIALIZED (
-                SELECT source.message_id, owner.account_id, {number} AS number,
-                       json_extract(source.record,'$.expense.status')
-                           IN ('pending','submitted','reimbursed') AS active
+            WITH sources AS MATERIALIZED (
+                SELECT source.message_id, owner.account_id, json_extract(source.record,'$.expense') AS main
                 FROM message_records source
                 CROSS JOIN messages msg ON msg.id = source.message_id
                 JOIN mailboxes owner ON owner.id = msg.mailbox_id
                 WHERE msg.draft = 0 AND owner.role NOT IN ('junk','trash','drafts')
-                  AND json_extract(source.record,'$.expense.number') IS NOT NULL
-                  {scope}
+                  AND json_extract(source.record,'$.expense') IS NOT NULL {scope}
+            ), invoices AS (
+                SELECT message_id, account_id, 0 AS position, main AS invoice FROM sources
+                UNION ALL
+                SELECT message_id, account_id, extra.key + 1, extra.value
+                FROM sources CROSS JOIN json_each(main, '$.additional') extra
+            ), receipts AS MATERIALIZED (
+                SELECT message_id, account_id, position, {number} AS number,
+                       json_extract(invoice,'$.status') IN ('pending','submitted','reimbursed') AS active
+                FROM invoices
+            ), counted AS (
+                SELECT message_id, position, number, active,
+                    CASE WHEN number <> '' AND {eligible}
+                    THEN sum(active) OVER (PARTITION BY account_id, number) - active
+                    ELSE 0 END AS others
+                FROM receipts
             )
-            SELECT message_id, number, sum(active) OVER (PARTITION BY account_id, number) - active AS others
-            FROM receipts WHERE number <> '' {eligible}
+            SELECT message_id,
+                max(CASE WHEN position = 0 THEN others ELSE 0 END) AS others,
+                max(others) AS highest,
+                {matched} AS matched,
+                json_group_array(others ORDER BY position) FILTER (WHERE position > 0) AS additional
+            FROM counted GROUP BY message_id
         ) refs ON refs.message_id = m.id"
     );
     ("coalesce(refs.others,0)", sql)
@@ -860,7 +900,11 @@ fn criteria(request: &OrganizerQuery) -> (String, Vec<Value>) {
             OrganizerView::Expenses(_) => {
                 " OR instr(lower(json_extract(r.record, '$.expense.note')),needle)
                 OR instr(lower(json_extract(r.record, '$.expense.number')),needle)
-                OR instr(lower(json_extract(r.record, '$.expense.currency')),needle)"
+                OR instr(lower(json_extract(r.record, '$.expense.currency')),needle)
+                OR EXISTS(SELECT 1 FROM json_each(r.record, '$.expense.additional')
+                     WHERE instr(lower(json_extract(value,'$.number')),needle)
+                        OR instr(lower(json_extract(value,'$.note')),needle)
+                        OR instr(lower(json_extract(value,'$.currency')),needle))"
             }
             _ => "",
         };
@@ -998,8 +1042,24 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
         ""
     };
     let (matches, numbers) = receipt_numbers(request, &mut values);
+    let additional = if numbers.is_empty() {
+        "NULL"
+    } else {
+        "refs.additional"
+    };
+    // Only the filtered mail contributes to the total: the open draft's
+    // original number must not count, even when the editor just changed it.
+    let receipts = if matches!(
+        request.view,
+        OrganizerView::Expenses(ExpenseFilter::SameNumber { .. })
+    ) {
+        "sum(refs.matched) OVER ()"
+    } else {
+        "0"
+    };
     let sql = format!(
-        "SELECT m.id, {sort} AS ranking, {fields}, {matches} AS expense_matches
+        "SELECT m.id, {sort} AS ranking, {fields}, {matches} AS expense_matches,
+                {additional} AS additional_matches, {receipts} AS matching_receipts
          FROM messages m JOIN mailboxes b ON b.id = m.mailbox_id
          LEFT JOIN message_records r ON r.message_id = m.id
          LEFT JOIN reply_reminders rem ON rem.message_id = m.id
@@ -1009,13 +1069,148 @@ fn ranked(request: &OrganizerQuery) -> (String, Vec<Value>) {
 }
 
 pub(crate) fn page(
-    db: &impl ConnectionTrait,
+    db: &DatabaseConnection,
     request: &OrganizerQuery,
 ) -> Result<OrganizerPage, StorageError> {
     if !request.task_week_is_scoped() || !request.step_owner_is_scoped() {
         return Ok(OrganizerPage::default());
     }
-    let (ranked, mut values) = ranked(request);
+    if let (Some(account), Some((from, to)), OrganizerView::Expenses(ExpenseFilter::All)) =
+        (request.account, request.dated, &request.view)
+        && request.text.is_empty()
+    {
+        // Keep the version check, duplicate counts and hydrated page in
+        // one SQLite read snapshot, including writes by other connections.
+        let tx = db.begin_with_options(Default::default()).map_err(backend)?;
+        let token = expense_month(&tx, request, account, from, to)?;
+        let page = read_page(&tx, request, token)?;
+        tx.commit().map_err(backend)?;
+        return Ok(page);
+    }
+    read_page(db, request, None)
+}
+
+const TOTALS: &str = "count(*) OVER () AS row_count, sum(volume) OVER () AS mail_count,
+                      sum(bytes) OVER () AS all_bytes, sum(unknown_sizes) OVER () AS unknown_count";
+
+/// Keep just one month's numeric ranking and duplicate counts on this
+/// connection. Never retain records, numbers, subjects or attachment names.
+fn expense_month(
+    db: &impl ConnectionTrait,
+    request: &OrganizerQuery,
+    account: AccountId,
+    from: i64,
+    to: i64,
+) -> Result<Option<String>, StorageError> {
+    exec(
+        db,
+        "CREATE TEMP TABLE IF NOT EXISTS expense_snapshot AS
+         SELECT randomblob(16) AS salt, NULL AS account, NULL AS since, NULL AS until,
+                NULL AS writes, NULL AS version, NULL AS token",
+        vec![],
+    )?;
+    let mut scope = vec![account.get().into(), from.into(), to.into()];
+    // Reading the main schema pins the main database before checking
+    // data_version. total_changes() also covers this connection's writes.
+    let cached = query(
+        db,
+        "SELECT salt, CASE WHEN account = ? AND since = ? AND until = ?
+           AND writes = total_changes() AND EXISTS (SELECT 1 FROM main.sqlite_schema)
+           AND version = (SELECT data_version FROM pragma_data_version)
+           THEN token END AS token FROM temp.expense_snapshot",
+        scope.clone(),
+    )?;
+    let prior = cached
+        .first()
+        .ok_or_else(|| StorageError::backend(Refused("missing expense snapshot")))?;
+    if let Some(token) = column(prior, "token")? {
+        return Ok(Some(token));
+    }
+    exec(db, "DROP TABLE IF EXISTS temp.expense_month", vec![])?;
+    let (ranked, values) = ranked(request);
+    let limit = OrganizerQuery::MAX_MONTH_ITEMS;
+    exec(
+        db,
+        &format!(
+            "CREATE TEMP TABLE expense_month AS
+             SELECT ranked.*, {TOTALS} FROM ({ranked}) ranked
+             ORDER BY ranking DESC, id DESC LIMIT {limit}"
+        ),
+        values,
+    )?;
+    let totals = query(
+        db,
+        "SELECT row_count FROM temp.expense_month LIMIT 1",
+        vec![],
+    )?;
+    let count = totals
+        .first()
+        .map_or(Ok(0), |row| column::<i64>(row, "row_count"))?;
+    if count > i64::try_from(limit).map_err(StorageError::backend)? {
+        // The review dialog rejects oversized reports. Ordinary callers
+        // can still page beyond that bound without caching the whole set.
+        exec(db, "DROP TABLE temp.expense_month", vec![])?;
+        exec(db, "DROP TABLE temp.expense_snapshot", vec![])?;
+        return Ok(None);
+    }
+    exec(
+        db,
+        "CREATE UNIQUE INDEX temp.expense_order ON expense_month(ranking, id)",
+        vec![],
+    )?;
+    // A busy mailbox can invalidate the cache between every two pages.
+    // Only changes to the claim itself should interrupt the user.
+    let token = claim_token(db, column(prior, "salt")?, count, account, from, to)?;
+    scope.push(token.clone().into());
+    exec(
+        db,
+        "UPDATE temp.expense_snapshot SET account = ?, since = ?, until = ?,
+            writes = total_changes() + 1, version = (SELECT data_version FROM pragma_data_version),
+            token = ?",
+        scope,
+    )?;
+    Ok(Some(token))
+}
+
+/// The fields checked by same_claim, in deterministic month order.
+/// Read bounded chunks and retain only the digest, salted per connection.
+fn claim_token(
+    db: &impl ConnectionTrait,
+    salt: Vec<u8>,
+    count: i64,
+    account: AccountId,
+    from: i64,
+    to: i64,
+) -> Result<String, StorageError> {
+    let mut digest = Sha256::new().chain_update(salt);
+    for value in [account.get(), from, to] {
+        digest.update(value.to_be_bytes());
+    }
+    let sql = format!(
+        "SELECT json_array(e.id, e.ranking, m.subject, m.sender, r.record,
+                           e.expense_matches, e.additional_matches) AS claim
+         FROM temp.expense_month e JOIN messages m ON m.id = e.id
+         LEFT JOIN message_records r ON r.message_id = e.id
+         WHERE e.rowid > ? ORDER BY e.rowid LIMIT {CHUNK}"
+    );
+    for offset in (0..count).step_by(CHUNK) {
+        for row in query(db, &sql, vec![offset.into()])? {
+            digest.update(column::<String>(&row, "claim")?);
+        }
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn read_page(
+    db: &impl ConnectionTrait,
+    request: &OrganizerQuery,
+    expense_snapshot: Option<String>,
+) -> Result<OrganizerPage, StorageError> {
+    let (ranked, mut values) = if expense_snapshot.is_some() {
+        (String::new(), Vec::new())
+    } else {
+        ranked(request)
+    };
     let rest = if let Some(cursor) = request.after {
         values.extend([cursor.rank.into(), cursor.id.get().into()]);
         "WHERE (chosen.ranking, chosen.id) < (?,?)"
@@ -1081,12 +1276,17 @@ pub(crate) fn page(
         )
     };
     values.push((i64::from(request.limit) + 1).into());
+    let source = if expense_snapshot.is_some() {
+        "chosen AS (SELECT * FROM temp.expense_month)".to_owned()
+    } else {
+        format!(
+            "ranked AS ({ranked}), chosen AS (
+               SELECT ranked.*, {TOTALS} FROM ({qualified}) ranked
+             )"
+        )
+    };
     let sql = format!(
-        "WITH ranked AS ({ranked}), chosen AS (
-           SELECT ranked.*, count(*) OVER () AS row_count, sum(volume) OVER () AS mail_count,
-                  sum(bytes) OVER () AS all_bytes, sum(unknown_sizes) OVER () AS unknown_count
-           FROM ({qualified}) ranked
-         ), slice AS (
+        "WITH {source}, slice AS (
            SELECT * FROM chosen {rest} ORDER BY ranking DESC, id DESC LIMIT ?
          )
          SELECT slice.*, r.record, rem.due, rem.fired, {file} AS file, {requested_at} AS requested_at
@@ -1107,8 +1307,10 @@ pub(crate) fn page(
         .map(|row| column(row, "id"))
         .collect::<Result<Vec<i64>, _>>()?;
     let mut page = OrganizerPage {
+        expense_snapshot,
         rows: column(first, "row_count")?,
         messages: column(first, "mail_count")?,
+        matching_receipts: column(first, "matching_receipts")?,
         bytes: size(first, "all_bytes")?,
         unknown_sizes: column(first, "unknown_count")?,
         ..OrganizerPage::default()
@@ -1135,6 +1337,8 @@ pub(crate) fn page(
             unsubscribe_requested_at: column(row, "requested_at")?,
             record: read_record(row)?,
             expense_matches: column(row, "expense_matches")?,
+            additional_matches: column::<Option<String>>(row, "additional_matches")?
+                .map_or_else(|| Ok(Vec::new()), |text| decode(&text))?,
             count: column(row, "volume")?,
             unread: column(row, "unread")?,
             bytes: size(row, "bytes")?,
@@ -1230,6 +1434,20 @@ mod tests {
             ..MessageRecord::default()
         };
         db.set_message_record(second.id, &alarm).unwrap();
+        let mut with_step = alarm.clone();
+        with_step
+            .task
+            .as_mut()
+            .unwrap()
+            .steps
+            .push(fluxmail_proto::TaskStep {
+                title: "Early action".into(),
+                remind_at: Some(1100),
+                ..Default::default()
+            });
+        db.set_message_record(second.id, &with_step).unwrap();
+        assert_eq!(db.next_task_reminder().unwrap(), Some((second.id, 1100)));
+        db.set_message_record(second.id, &alarm).unwrap();
         // Fail after the first INSERT, where returning Ok(false) instead
         // of rolling back would leave two copies of the alarm.
         db.worker
@@ -1252,5 +1470,135 @@ mod tests {
         assert_eq!(db.message_record(first.id).unwrap(), Some(empty));
         assert_eq!(db.message_record(second.id).unwrap(), Some(alarm));
         assert_eq!(db.next_task_reminder().unwrap(), Some((second.id, 1200)));
+    }
+
+    #[test]
+    fn monthly_pages_share_counts_until_either_connection_changes_a_receipt() {
+        use fluxmail_proto::{
+            Expense, ExpenseFilter, ExpenseStatus, OrganizerQuery, OrganizerView,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("receipts.sqlite");
+        let mut db = SqliteStorage::open(&path).unwrap();
+        let account = db
+            .insert_account(&NewAccount {
+                address: EmailAddress::parse("ada@example.org").unwrap(),
+                display_name: String::new(),
+            })
+            .unwrap();
+        let folder = db
+            .create_local_mailbox(account.id, vec!["Work".into()], MailboxRole::Other)
+            .unwrap();
+        let inserted = db
+            .insert_messages(
+                folder.mailbox.id,
+                [99, 100, 199, 200]
+                    .into_iter()
+                    .map(|date| NewMessage {
+                        date,
+                        subject: format!("Document {date}"),
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let [previous, early, late, next] = inserted.added.as_slice() else {
+            panic!("expected four messages");
+        };
+        let invoice = |number: &str| Expense {
+            number: number.into(),
+            hundredths: Some(100),
+            currency: "CNY".into(),
+            ..Default::default()
+        };
+        let record = |expense| MessageRecord {
+            expense: Some(expense),
+            ..Default::default()
+        };
+        db.set_message_record(previous.id, &record(invoice("A")))
+            .unwrap();
+        db.set_message_record(
+            early.id,
+            &record(Expense {
+                additional: vec![invoice("B"), invoice("")],
+                ..invoice("a")
+            }),
+        )
+        .unwrap();
+        db.set_message_record(late.id, &record(invoice("C")))
+            .unwrap();
+        db.set_message_record(next.id, &record(invoice("b")))
+            .unwrap();
+        let mut query = OrganizerQuery {
+            account: Some(account.id),
+            view: OrganizerView::Expenses(ExpenseFilter::All),
+            dated: Some((100, 200)),
+            text: String::new(),
+            after: None,
+            limit: 1,
+        };
+        let first = db.organizer(&query).unwrap();
+        assert_eq!(first.rows, 2);
+        assert_eq!(first.items.first().unwrap().message.id, late.id);
+        assert!(first.expense_snapshot.is_some());
+        query.after = first.next;
+        let second = db.organizer(&query).unwrap();
+        assert_eq!(second.expense_snapshot, first.expense_snapshot);
+        let row = second.items.first().unwrap();
+        assert_eq!(row.message.id, early.id);
+        assert_eq!(row.expense_matches, 1);
+        assert_eq!(row.additional_matches, vec![1, 0]);
+        db.set_message_record(late.id, &record(invoice("A")))
+            .unwrap();
+        let edited = db.organizer(&query).unwrap();
+        assert_ne!(edited.expense_snapshot, second.expense_snapshot);
+        assert_eq!(edited.items.first().unwrap().expense_matches, 2);
+        let mut writer = SqliteStorage::open(&path).unwrap();
+        writer
+            .set_message_record(
+                previous.id,
+                &record(Expense {
+                    status: ExpenseStatus::Ignored,
+                    ..invoice("a")
+                }),
+            )
+            .unwrap();
+        let updated = db.organizer(&query).unwrap();
+        assert_ne!(updated.expense_snapshot, edited.expense_snapshot);
+        assert_eq!(updated.items.first().unwrap().expense_matches, 1);
+        assert_eq!(
+            updated.items.first().unwrap().additional_matches,
+            vec![1, 0]
+        );
+        let mut unrelated = writer.message_record(previous.id).unwrap().unwrap();
+        unrelated.task = Some(MailTask {
+            project: "Other".into(),
+            ..Default::default()
+        });
+        writer.set_message_record(previous.id, &unrelated).unwrap();
+        assert_eq!(db.organizer(&query).unwrap(), updated);
+        writer
+            .set_message_record(
+                late.id,
+                &record(Expense {
+                    hundredths: Some(201),
+                    ..invoice("A")
+                }),
+            )
+            .unwrap();
+        let changed = db.organizer(&query).unwrap();
+        assert_eq!(changed.items, updated.items);
+        assert_ne!(changed.expense_snapshot, updated.expense_snapshot);
+        drop(db);
+        let reopened = SqliteStorage::open(&path).unwrap();
+        let fresh = reopened.organizer(&query).unwrap();
+        assert_ne!(fresh.expense_snapshot, changed.expense_snapshot);
+        assert_eq!(fresh.items, updated.items);
+        query.after = None;
+        query.dated = Some((200, 300));
+        let other = reopened.organizer(&query).unwrap();
+        assert_eq!(other.rows, 1);
+        assert_eq!(other.items.first().unwrap().message.id, next.id);
+        assert_eq!(other.items.first().unwrap().expense_matches, 1);
     }
 }

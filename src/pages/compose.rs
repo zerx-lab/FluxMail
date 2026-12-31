@@ -11,6 +11,7 @@ mod merge;
 mod options;
 mod preflight;
 mod recipients;
+mod replies;
 mod security;
 mod sender;
 mod templates;
@@ -189,6 +190,7 @@ struct ComposeState {
     importing: Signal<bool>,
     saved_notice: Signal<bool>,
     waiting: Signal<Option<Waiting>>,
+    reply_history: Stored<replies::History>,
     merge: Stored<Option<Merge>>,
 }
 
@@ -289,6 +291,7 @@ impl ComposeTabCache {
             importing: signal(false),
             saved_notice: signal(false),
             waiting: signal(None),
+            reply_history: stored(Default::default()),
             merge: stored(None),
         });
         self.states.with(|map| *map.entry(id).or_insert(state))
@@ -579,6 +582,7 @@ struct ComposeSession {
     importing: Signal<bool>,
     saved_notice: Signal<bool>,
     waiting: Signal<Option<Waiting>>,
+    reply_history: Stored<replies::History>,
     editor_mode: Signal<EditorMode>,
     md_preview: Signal<bool>,
     selection_rev: Signal<u64>,
@@ -652,6 +656,8 @@ impl ComposeSession {
             importing: state.map_or_else(|| signal(false), |state| state.importing),
             saved_notice: state.map_or_else(|| signal(false), |state| state.saved_notice),
             waiting: state.map_or_else(|| signal(None), |state| state.waiting),
+            reply_history: state
+                .map_or_else(|| stored(Default::default()), |state| state.reply_history),
             editor_mode: signal(editor_mode_init),
             md_preview: signal(md_preview_init),
             selection_rev: signal(0),
@@ -1112,6 +1118,8 @@ enum Wait {
     Files,
     /// The keys of the recipients are being looked at.
     Keys,
+    /// Compare the replies on this device with the opening snapshot.
+    Replies,
     /// The draft saved before is on its way to the server.
     Draft,
 }
@@ -1157,6 +1165,7 @@ enum Issue {
     /// The account or selected address changed while the editor was open.
     SenderMissing,
     MailboxChanged,
+    ReplyReview(&'static str),
     ChooseQuoteSender,
     /// Every file of the last pick that could not be attached, or the one
     /// that could not be sent.
@@ -1192,6 +1201,7 @@ impl Issue {
             }
             Self::SenderMissing => nsh_core::t!("compose.files.sender_missing"),
             Self::MailboxChanged => nsh_core::t!("compose.mailbox.changed"),
+            Self::ReplyReview(key) => nsh_core::t!(*key),
             Self::ChooseQuoteSender => nsh_core::t!("compose.quote.choose_sender"),
             Self::Files(problems) => problems
                 .iter()
@@ -1224,6 +1234,7 @@ impl Issue {
             self,
             Self::NoRecipient
                 | Self::MailboxChanged
+                | Self::ReplyReview(_)
                 | Self::InvalidAddress(_)
                 | Self::AlreadyBlind(_)
                 | Self::Meeting(meeting::BLIND | meeting::SELF | meeting::DUPLICATE)
@@ -1548,11 +1559,11 @@ fn compose_surface(
                                                 && draft.forward_of.is_none()
                                                 && (draft.text.is_some() || draft.html.is_some()),
                                         );
-                                        if let crate::nav::ReviewSource::Meeting(id, instance) =
+                                        if let crate::nav::ReviewSource::Meeting(source) =
                                             &edited.source
                                             && edited.draft.invitation.is_some()
                                         {
-                                            fields.meeting_source.set(Some((*id, *instance)));
+                                            fields.meeting_source.set(Some(*source));
                                         }
                                     }
                                     files::receive_handoff(&s, &fields);
@@ -1659,6 +1670,8 @@ fn compose_editor_body(
     let compose = session.compose;
     let quote = fields.quote;
     let cache = session.cache;
+    let owner = cache.map_or_else(Owner::current, |cache| cache.owner_of(compose.0));
+    let replies = replies::Replies::watch(store, compose, quote, session.reply_history, owner);
     let senders = sender_choices(store, prepared.senders);
     let sender = fields.sender;
     // The selected sender belongs to the writer's snapshot. Refreshing
@@ -1736,7 +1749,7 @@ fn compose_editor_body(
     let templates_open = signal(false);
     let receipts = match &*session.request.borrow() {
         ComposeRequest::Edit(edited) => match &edited.source {
-            crate::nav::ReviewSource::Receipts(rows) => Some((
+            crate::nav::ReviewSource::Receipts(rows, _) => Some((
                 edited.draft.account,
                 edited.mailbox,
                 stored(Rc::clone(rows)),
@@ -1977,6 +1990,36 @@ fn compose_editor_body(
                 stop(Issue::MailboxChanged);
                 return;
             }
+            // Leave even a queued draft save untouched when the writer
+            // decides to consult the other answer or keep working.
+            let activity = if action.sends()
+                && let Some(source) = store.reply_source(compose, draft.reply_of)
+            {
+                wait_for(Wait::Replies);
+                let reviewed = replies
+                    .review(store, source, draft.account, waiting, &called_off)
+                    .await;
+                if called_off.get() {
+                    return;
+                }
+                match reviewed {
+                    Ok(replies::Review::Send(activity)) => activity,
+                    Ok(replies::Review::Keep) => {
+                        end_submission();
+                        return;
+                    }
+                    Err(_) => {
+                        stop(Issue::ReplyReview("compose.replies.unavailable"));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            if past() {
+                stop(Issue::SchedulePast);
+                return;
+            }
             // One still being saved would arrive after the message is gone.
             wait_for(Wait::Draft);
             if store.withdraw_draft_saves(compose, &sender).await {
@@ -1997,9 +2040,20 @@ fn compose_editor_body(
                 return;
             }
             let protected = draft.protection.is_some();
+            if submission != Submission::SaveDraft
+                && let ComposeRequest::Edit(edited) = &*session.request.borrow()
+                && let crate::nav::ReviewSource::Receipts(_, Some(track)) = &edited.source
+                && edited.draft.account == sender.account
+                && edited.mailbox == sender.mailbox
+            {
+                store.start_claim_delivery(track.clone(), &draft, &sender);
+            }
             let result = store
-                .queue_composition(draft, submission, &sender, policy.as_ref())
+                .queue_composition(draft, submission, &sender, policy.as_ref(), activity)
                 .await;
+            if result.is_err() && submission != Submission::SaveDraft {
+                store.abort_claim_delivery(compose);
+            }
             drop(leases);
             batch(|| {
                 end_submission();
@@ -2022,6 +2076,13 @@ fn compose_editor_body(
                             saved_notice.try_set(true);
                         }
                     },
+                    Err(Message::Label("compose.replies.changed")) => {
+                        let problem = Issue::ReplyReview("compose.replies.changed");
+                        if let Some(cache) = cache {
+                            cache.store_issue(compose.0, problem.clone());
+                        }
+                        issue.try_set(Some(problem));
+                    }
                     Err(error) if protected => {
                         let problem = if sealed {
                             log::warn!("the draft could not be encrypted: {}", error.text());
@@ -3045,6 +3106,7 @@ fn compose_editor_body(
                     text(move || {
                         match waiting.with(|waiting| waiting.as_ref().map(|waiting| waiting.wait)) {
                             Some(Wait::Files) => nsh_core::t!("compose.waiting.files"),
+                            Some(Wait::Replies) => nsh_core::t!("compose.waiting.replies"),
                             Some(Wait::Draft) => nsh_core::t!("compose.waiting.draft"),
                             _ => nsh_core::t!("compose.security.checking"),
                         }
@@ -3198,6 +3260,7 @@ fn compose_editor_body(
                     importing_band().into_element(),
                     sender_row().into_element(),
                     recipient_rows().into_element(),
+                    replies.banner(store, quote).into_element(),
                     issue_row(true).into_element(),
                     security.row(false).into_element(),
                     subject_row().into_element(),
@@ -3247,6 +3310,7 @@ fn compose_editor_body(
                             )
                             .child(sender_row())
                             .child(recipient_rows())
+                            .child(replies.banner(store, quote))
                             .child(security.row(true))
                             .child(subject_row())
                             .child(meeting.row())

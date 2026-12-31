@@ -12,6 +12,77 @@ id! {
     OutboxId
 }
 
+/// A reply can be restored before the original message has synced. In that
+/// case the saved draft's first In-Reply-To is the key used when sending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySource {
+    Original(MessageId),
+    SavedDraft(MessageId),
+}
+
+/// A known gap in the local Sent history. Direct copies already held in
+/// readable folders can still be shown while the history is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyHistoryGap {
+    NoSent,
+    Unreadable,
+    NotSynced,
+    OlderMessages,
+}
+
+/// Only local evidence directly linked to one original. A subject match,
+/// a reply to a different branch, and saving a draft do not count.
+#[derive(derive_more::Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyActivity {
+    pub source: ReplySource,
+    /// The direct parent header, also bound to the final review.
+    #[debug(skip)]
+    pub parent: Option<String>,
+    pub account: AccountId,
+    pub sent: Vec<SentReply>,
+    pub queued: Vec<OutboxId>,
+    /// Locally confirmed submissions via another account, tied to this
+    /// exact original. Never expose that account's recipients or messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_elsewhere: Vec<OutboxId>,
+    /// The original and its Message-ID are held here, and all Sent folders
+    /// are readable with no known gaps in their synchronized headers.
+    /// Callers still check the account's current sync state separately.
+    pub comparable: bool,
+    /// Absent on older snapshots and when there is no known Sent gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_gap: Option<ReplyHistoryGap>,
+}
+
+impl ReplyActivity {
+    pub fn has_replies(&self) -> bool {
+        !self.sent.is_empty() || !self.queued.is_empty() || !self.sent_elsewhere.is_empty()
+    }
+
+    /// A plain saved draft has no parent. A new reply may have been
+    /// composed directly from an original with no usable Message-ID.
+    pub fn is_reply(&self) -> bool {
+        matches!(self.source, ReplySource::Original(_)) || self.parent.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentReply {
+    pub id: MessageId,
+    pub mailbox: crate::MailboxId,
+    pub date: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ReplyTiming {
+    Now,
+    WithUndo { seconds: u32 },
+    Later { at: i64, server_hold: bool },
+}
+
 /// A compose window's own id, chosen by the client (any value unique among
 /// its open compose windows). The engine echoes it in the outbox and in
 /// [`Event::DraftSaved`](crate::Event::DraftSaved), so a window recognizes
@@ -517,6 +588,15 @@ pub struct InvitationReply {
     pub response: crate::InvitationResponse,
 }
 
+/// A formal change to an existing meeting, not a new invitation or an
+/// attendee's reply. Only the operation is public, never the internal proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingNotice {
+    Update,
+    Cancel,
+}
+
 /// A message waiting to be sent or stored as a draft. Messages are queued
 /// first, so writing works offline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -553,6 +633,19 @@ pub struct OutboxItem {
     pub undelivered: Vec<BlindCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invitation_reply: Option<InvitationReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_notice: Option<MeetingNotice>,
+}
+
+impl OutboxItem {
+    /// A meeting change can only be sent once per sequence. A lost answer
+    /// must not enable retry. A confirmed send may still need its sent copy.
+    pub fn unconfirmed_meeting(&self) -> bool {
+        self.meeting_notice.is_some()
+            && !self.accepted
+            && matches!(&self.state, OutboxState::Failed(failure)
+                if failure.kind == crate::FailureKind::Unconfirmed)
+    }
 }
 
 /// A `Bcc` recipient whose copy is sent apart from the message.

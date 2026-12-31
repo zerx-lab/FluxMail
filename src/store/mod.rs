@@ -16,6 +16,8 @@ mod archive;
 pub(crate) mod attachment_filters;
 mod attachment_leases;
 pub(crate) mod attachment_retention;
+pub(crate) mod claims;
+pub(crate) mod view_transfer;
 pub(crate) use attachment_leases::{RetentionLease, StagedFile};
 mod attachments;
 #[cfg(test)]
@@ -50,7 +52,7 @@ mod notification_tests;
 mod notifications;
 mod organization;
 mod organizer;
-pub(crate) use organizer::views as task_views;
+pub(crate) use organizer::{templates as task_templates, views as task_views};
 mod preferences;
 mod reader_actions;
 #[cfg(test)]
@@ -61,6 +63,7 @@ mod rules;
 mod workflows;
 pub(crate) use workflows::{Workflow, WorkflowEnd};
 mod saved_searches;
+pub(crate) mod search_groups;
 pub(crate) mod security;
 #[cfg(test)]
 pub(crate) mod security_tests;
@@ -103,7 +106,8 @@ pub(crate) use cloud::{
 };
 pub(crate) use columns::{ColumnLayout, ColumnWidths};
 pub(crate) use compose::{
-    ComposeSender, Submission, UndoSend, next_compose_id, quote_offset_minutes, reserve_compose_ids,
+    ComposeSender, DraftStamp, Submission, UndoSend, next_compose_id, quote_offset_minutes,
+    reserve_compose_ids,
 };
 pub(crate) use contact_tools::{can_join_group, fits_group};
 pub(crate) use contacts::ContactSuggestion;
@@ -125,6 +129,7 @@ pub(crate) use preferences::{
     ThemeMode, TranslationTarget, use_preferences,
 };
 pub(crate) use residency::{Residency, try_use_residency};
+pub(crate) use transfer::preview as import_preview;
 pub(crate) use transfer::{
     BackupFile, ExportSource, ImportFailure, ImportSource, MailExport, TransferJob,
     TransferOutcome, TransferResult, write_file, write_private,
@@ -268,6 +273,10 @@ pub(crate) struct Store {
     certificate_check: Signal<Option<CertificateCheck>>,
     load: Signal<Load>,
     accounts: Signal<Vec<Account>>,
+    // The resolved JMAP default is held only in memory. Device preferences
+    // use the same mailbox digest as an explicit selection of that target.
+    primary_mailboxes: Signal<HashMap<AccountId, String>>,
+    office_accounts: Memo<Vec<Account>>,
     sender_epochs: Signal<HashMap<AccountId, u64>>,
     mailboxes: Signal<Vec<Mailbox>>,
     /// One older page per account worker, shared by the list and history dialog.
@@ -279,6 +288,7 @@ pub(crate) struct Store {
     invitation_replies: Memo<calendar::ReplyIndex>,
     known_outbox: Stored<HashMap<OutboxId, (SharedString, SharedString)>>,
     session_drafts: Stored<compose::SessionDrafts>,
+    draft_revision: Signal<u64>,
     /// Unsent quick-reply text by message. Every reader of a message edits
     /// the same text, which outlives the pane or tab it was typed in.
     quick_replies: Signal<HashMap<MessageId, String>>,
@@ -297,7 +307,11 @@ pub(crate) struct Store {
     check_in_drafts: Stored<calendar::CheckInDrafts>,
     contact_prefs: Signal<contacts::ContactPreferences>,
     attachment_filters: Signal<attachment_filters::Book>,
+    search_groups: Signal<search_groups::Book>,
     task_views: Signal<task_views::Book>,
+    task_templates: Signal<task_templates::Book>,
+    claims: Signal<claims::Register>,
+    claim_monitor: Stored<claims::Monitor>,
     organization_domains: Signal<organization::Book>,
     /// Whether the last save of `contact_prefs` failed.
     contact_prefs_unsaved: Stored<bool>,
@@ -355,6 +369,8 @@ impl Store {
     /// A store that opens its backend with `open` on the engine thread's
     /// executor and keeps following it until the current owner ends.
     pub(crate) fn start(open: Open) -> Self {
+        let accounts = signal(Vec::<Account>::new());
+        let primary_mailboxes = signal(HashMap::<AccountId, String>::new());
         let (requests, retries) = async_channel::bounded(1);
         let (gmail_requests, gmail_jobs) = async_channel::unbounded();
         let outbox = signal(Vec::<OutboxItem>::new());
@@ -373,7 +389,13 @@ impl Store {
             network: signal(None),
             certificate_check: signal(None),
             load: signal(Load::Loading),
-            accounts: signal(Vec::new()),
+            accounts,
+            primary_mailboxes,
+            office_accounts: computed(move || {
+                accounts.with(|rows| {
+                    primary_mailboxes.with(|primary| mailbox_scope::resolved(rows, primary))
+                })
+            }),
             sender_epochs: signal(HashMap::new()),
             mailboxes: signal(Vec::new()),
             history_reads: signal(HashMap::new()),
@@ -385,6 +407,7 @@ impl Store {
             }),
             known_outbox: stored(HashMap::new()),
             session_drafts: stored(HashMap::new()),
+            draft_revision: signal(0),
             quick_replies: signal(HashMap::new()),
             recent_tasks: signal(Vec::new()),
             next_task_id: stored(1),
@@ -400,7 +423,11 @@ impl Store {
             check_in_drafts: stored(calendar::CheckInDrafts::default()),
             contact_prefs: signal(contacts::ContactPreferences::load()),
             attachment_filters: signal(attachment_filters::Book::load()),
+            search_groups: signal(search_groups::Book::load()),
             task_views: signal(task_views::Book::load()),
+            task_templates: signal(task_templates::Book::load()),
+            claims: signal(claims::Register::default()),
+            claim_monitor: stored(claims::Monitor::default()),
             organization_domains: signal(organization::Book::load()),
             contact_prefs_unsaved: stored(false),
             sender_logos: signal(HashMap::new()),
@@ -707,6 +734,7 @@ impl Store {
                 });
                 self.prune_attachment_filters();
                 self.prune_task_views();
+                self.prune_task_templates();
                 self.prune_organization_domains();
             }
             Ok(_) => {
@@ -792,6 +820,16 @@ impl Store {
             self.network.set(None);
         });
         self.backend.replace(Some(backend));
+        // This is a local lookup only. The first sync will retry if a
+        // default could not be identified yet on this device.
+        for account in self
+            .accounts
+            .get_untracked()
+            .iter()
+            .filter(|a| mailbox_scope::needs_default(a))
+        {
+            drop(self.transfer_mailbox(account.id).await);
+        }
         self.push_site_icons();
         self.load.set(Load::Ready);
         while let Ok(event) = events.recv().await {
@@ -804,6 +842,7 @@ impl Store {
     }
 
     fn apply(self, event: Event) {
+        self.observe_claims(&event);
         // An earlier listener can replace the open reader, disposing its
         // signals and unsubscribing it before its turn in this same event.
         let callbacks = self.event_listeners.with(|listeners| {
@@ -821,6 +860,7 @@ impl Store {
             // An update replaces the account like a re-announced add does; an
             // update for an account this store never saw adds it.
             Event::AccountAdded(account) | Event::AccountUpdated(account) => batch(|| {
+                let id = account.id;
                 if account.settings.is_some()
                     && self
                         .first_setup
@@ -857,7 +897,9 @@ impl Store {
                 });
                 self.prune_attachment_filters();
                 self.prune_task_views();
+                self.prune_task_templates();
                 self.prune_organization_domains();
+                self.refresh_primary(id);
             }),
             Event::AccountRemoved { id } => batch(|| {
                 self.retire_senders(id);
@@ -878,6 +920,7 @@ impl Store {
                     .update(|accounts| accounts.retain(|known| known.id != id));
                 self.prune_attachment_filters();
                 self.prune_task_views();
+                self.prune_task_templates();
                 self.prune_organization_domains();
                 self.mailboxes
                     .update(|folders| folders.retain(|folder| folder.account != id));
@@ -897,6 +940,7 @@ impl Store {
                 self.mail_changed();
             }),
             Event::MailboxesChanged { account, mailboxes } => batch(|| {
+                self.refresh_primary(account);
                 self.mailboxes.update(|known| {
                     known.retain(|folder| folder.account != account);
                     known.extend(mailboxes);
@@ -932,6 +976,7 @@ impl Store {
             Event::SyncStateChanged(state) => batch(|| {
                 self.report_sync_failure(&state);
                 if state.state == SyncState::Idle {
+                    self.refresh_primary(state.account);
                     self.synced.update(|synced| {
                         synced.insert(state.account);
                     });
@@ -947,7 +992,7 @@ impl Store {
                 });
             }),
             Event::OutboxChanged(outbox) => self.update_outbox(outbox),
-            Event::MergeQueued { .. } => {}
+            Event::MergeQueued { .. } | Event::MergeHistoryChanged { .. } => {}
             Event::PendingOperationsChanged {
                 account,
                 operations,
@@ -1132,9 +1177,23 @@ impl Store {
     }
 
     fn update_outbox(self, items: Vec<OutboxItem>) {
-        compose::pass_compose_ids(&items);
+        let active = |id| {
+            items
+                .iter()
+                .any(|item| item.id == id && item.state != OutboxState::Returned)
+        };
+        self.outbox_failures
+            .with(|known| known.retain(|id, _| active(*id)));
+        self.notifications.clear_outbox(|id| !active(id));
+        self.observe_outbox(&items);
+        self.outbox.set(items);
+    }
+
+    fn observe_outbox(self, items: &[OutboxItem]) {
+        self.observe_claim_queue(items);
+        compose::pass_compose_ids(items);
         self.known_outbox.with(|known| {
-            for item in &items {
+            for item in items {
                 let recipients: String = item
                     .to
                     .iter()
@@ -1150,15 +1209,7 @@ impl Store {
                 );
             }
         });
-        let active = |id| {
-            items
-                .iter()
-                .any(|item| item.id == id && item.state != OutboxState::Returned)
-        };
-        self.outbox_failures
-            .with(|known| known.retain(|id, _| active(*id)));
-        self.notifications.clear_outbox(|id| !active(id));
-        for item in &items {
+        for item in items {
             if let OutboxState::Failed(failure) = &item.state {
                 let reason = if item.invitation_reply.is_some() && !item.accepted {
                     describe(failure).for_invitation_reply()
@@ -1180,7 +1231,6 @@ impl Store {
                 }
             }
         }
-        self.outbox.set(items);
     }
 
     fn report_pending_failures(self, account: AccountId, operations: &[PendingOperation]) {

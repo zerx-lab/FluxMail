@@ -162,6 +162,10 @@ pub enum Query {
         text: String,
     },
     MessageRecord(MessageId),
+    /// Review versions and locally available evidence for the sent request.
+    ReviewRegister(MessageId),
+    /// The selected mailbox from local state, without connecting to a server.
+    TransferMailbox(AccountId),
     RecordArchive(AccountId),
     /// Independently importable JSON documents of at most 240 KiB each.
     /// Keeps all folders of a message together under the usual account limit.
@@ -369,6 +373,10 @@ pub enum Query {
     /// The current local summary of a single message.
     MessageSummary {
         id: MessageId,
+    },
+    /// Check only downloaded Sent headers and local outgoing replies.
+    ReplyActivity {
+        source: crate::ReplySource,
     },
     /// An account's local junk filter: whether it is on and how much it has
     /// learned.
@@ -613,6 +621,25 @@ pub enum Query {
     /// Every calendar: the local ones and each account's invitation calendar,
     /// oldest first.
     Calendars,
+    /// Current local options for the active mailbox of each account.
+    CalendarHolds,
+    /// Up to five upcoming occurrences with the same rules and exceptions
+    /// as the saved calendar. Does not create an event or arm reminders.
+    /// The viewer's zone is an IANA name or a fixed ±HH:MM offset.
+    CalendarRepeatPreview {
+        pattern: Box<crate::CalendarPattern>,
+        from: i64,
+        zone: String,
+    },
+    /// Review a reusable schedule without changing its local copy.
+    CalendarSchedule {
+        calendar: CalendarId,
+        source: crate::ScheduleSource,
+        data: Bytes,
+    },
+    CalendarScheduleNames {
+        calendar: CalendarId,
+    },
     /// Read an iCalendar file without changing a calendar or sending invitations.
     CalendarImportPreview {
         calendar: CalendarId,
@@ -632,6 +659,13 @@ pub enum Query {
         #[serde(default)]
         include_location: bool,
     },
+    /// Formal changes are available only for a verified single meeting in
+    /// the same mailbox and with the same identity and participant list.
+    CalendarMeetingReview {
+        account: AccountId,
+        event: CalendarEventId,
+        instance: i64,
+    },
     /// The identity of a locally authored, fully accepted meeting, if its
     /// version, time and guests still match. No addresses or mail needed.
     CalendarOrganizer {
@@ -641,8 +675,8 @@ pub enum Query {
     },
     /// Instances of the events of enabled calendars between `from` and `to`
     /// (seconds since the Unix epoch), with recurring events expanded.
-    /// `zone` is the IANA zone floating times are read in; `None` reads them
-    /// as UTC.
+    /// `zone` is the IANA name or fixed ±HH:MM offset for floating times.
+    /// With `None` they are read as UTC.
     CalendarEvents {
         from: i64,
         to: i64,
@@ -754,6 +788,11 @@ pub enum Query {
     KeyPublications,
     /// The message templates, by name regardless of case.
     Templates,
+    /// Latest local batch for this mailbox, strictly before the cursor if set.
+    MergeHistory {
+        account: AccountId,
+        before: Option<OutboxId>,
+    },
     /// A local group or a team viewed from one sending identity. No
     /// message is created, and no remote directory lookup is performed.
     ContactMergeReview {
@@ -768,6 +807,8 @@ pub enum Query {
     },
     /// The reply reminders, soonest first.
     ReplyReminders,
+    /// Visible To recipients and local reply evidence on one sent message.
+    ReplyAudience(MessageId),
     /// The retention policies, by folder.
     RetentionPolicies,
     /// A read-only run of the same selection used for scheduled cleanup.
@@ -945,6 +986,7 @@ pub enum Response {
     Correspondence(crate::CorrespondencePage),
     CorrespondenceStats(Vec<crate::CorrespondenceStats>),
     MessageSummary(MessageSummary),
+    ReplyActivity(crate::ReplyActivity),
     JunkFilter(JunkFilter),
     SyncStates(Vec<AccountSync>),
     PendingOperations(Vec<PendingOperation>),
@@ -990,9 +1032,14 @@ pub enum Response {
     CardDav(Option<CardDavSettings>),
     DiscoverCardDav(Option<CardDavSettings>),
     Calendars(Vec<Calendar>),
+    CalendarHolds(Vec<crate::CalendarHold>),
     CalendarImportPreview(crate::CalendarImport),
+    CalendarRepeatPreview(Vec<crate::CalendarPreviewTime>),
+    CalendarSchedule(crate::CalendarSchedule),
+    CalendarScheduleNames(Vec<String>),
     CalendarExport(Bytes),
     CalendarShare(Bytes),
+    CalendarMeetingReview(Option<crate::CalendarMeetingReview>),
     CalendarOrganizer(Option<IdentityId>),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
@@ -1019,9 +1066,11 @@ pub enum Response {
     Keyservers(Vec<Keyserver>),
     KeyPublications(Vec<KeyPublication>),
     Templates(Vec<Template>),
+    MergeHistory(Option<crate::MergeHistory>),
     ContactMergeReview(#[debug(skip)] crate::ContactMergeReview),
     TemplateDraft(Draft),
     ReplyReminders(Vec<ReplyReminder>),
+    ReplyAudience(crate::ReplyAudience),
     RetentionPolicies(Vec<RetentionPolicy>),
     RetentionPreview {
         count: u32,
@@ -1040,6 +1089,8 @@ pub enum Response {
     Organizer(crate::OrganizerPage),
     TaskLabels(Vec<String>),
     MessageRecord(crate::MessageRecord),
+    ReviewRegister(crate::ReviewRegister),
+    TransferMailbox(crate::TransferMailbox),
     RecordArchive(crate::RecordArchive),
     RecordArchiveParts(Vec<crate::RecordArchive>),
     RecordImportPreview(crate::RecordImport),
@@ -1078,7 +1129,9 @@ pub enum Command {
     /// account then syncs. `secret` is the password or token the settings'
     /// [`Auth`](crate::Auth) takes, and must be `None` for OAuth 2.0, whose
     /// grant [`Command::Authorize`] obtained first. Also how a changed
-    /// password is given.
+    /// password is given. Switching a Microsoft delegate returns
+    /// [`FailureKind::Conflict`](crate::FailureKind) when the account still
+    /// holds folders or pending changes belonging to the previous mailbox.
     ConfigureAccount {
         id: AccountId,
         settings: ServerSettings,
@@ -1311,6 +1364,11 @@ pub enum Command {
         messages: Vec<MessageId>,
         until: Option<i64>,
     },
+    /// Add a version or explicitly record an individual decision.
+    SaveMailReview {
+        expected: Box<crate::ReviewRegister>,
+        change: crate::ReviewEdit,
+    },
     /// Keep private notes, task state and receipt details on this device.
     /// Reject stale edits instead of overwriting a change from another window.
     SetMessageRecord {
@@ -1318,11 +1376,26 @@ pub enum Command {
         expected: Box<crate::MessageRecord>,
         record: Box<crate::MessageRecord>,
     },
+    /// Save edited follow-up versions after choosing a primary or dropping
+    /// alternatives. Each retained task names its original position (zero
+    /// for the former primary), always relative to this exact snapshot.
+    SaveTaskVersions {
+        message: MessageId,
+        #[debug(skip)]
+        expected: Box<crate::MessageRecord>,
+        #[debug(skip)]
+        record: Box<crate::MessageRecord>,
+        origins: Vec<u32>,
+    },
     /// Apply or undo a local follow-up on one reviewed message. Recheck
     /// its account, folder, private record and inherited dates atomically.
     SetSelectedTask {
         expected: Box<crate::OrganizerItem>,
         task: Option<crate::MailTask>,
+        /// Only for a first follow-up opened directly on a draft, spam
+        /// or trash message. A normal selection never has this exception.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hidden_folder: Option<crate::MailboxRole>,
     },
     /// Update only the reviewed open actions in a single account. Reject
     /// the entire selection if any of the source records changed.
@@ -1486,6 +1559,13 @@ pub enum Command {
     SendMessage {
         draft: Draft,
         replaces: Option<MessageId>,
+    },
+    /// Compare the exact set of replies again under the queue insertion lock.
+    SendReviewedReply {
+        draft: Draft,
+        replaces: Option<MessageId>,
+        timing: crate::ReplyTiming,
+        reviewed: Box<crate::ReplyActivity>,
     },
     /// Queues a send with an undo window of 1 through 86400 seconds.
     /// A capable JMAP server can hold the submission; other accounts hold it locally.
@@ -1902,13 +1982,15 @@ pub enum Command {
         expected: Bytes,
         replace_existing: bool,
     },
-    /// Commit the exact preview in one local transaction. Existing cards and
-    /// mail history stay untouched unless the person opted into filling gaps.
+    /// Commit the exact preview in one local transaction. Replacing work
+    /// details requires per-row approval independent of filling empty fields.
     ImportContactRoster {
         #[debug(skip)]
         rows: Vec<crate::ContactRosterRow>,
         expected: Bytes,
         fill_empty: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replace_rows: Vec<usize>,
     },
     /// Keeps the account's CardDAV server, or forgets it with `None` (the
     /// contacts synced from it go too). `password` is kept in the secret
@@ -1947,6 +2029,38 @@ pub enum Command {
     /// invitation calendars stay; refusing the rest.
     DeleteCalendar {
         id: CalendarId,
+    },
+    /// Queue one reviewed REQUEST or CANCEL. The calendar changes only
+    /// once submission to all recipients is confirmed.
+    ReviseCalendarMeeting {
+        expected: Box<crate::CalendarMeetingReview>,
+        #[debug(skip)]
+        change: crate::CalendarMeetingChange,
+    },
+    /// Reserve alternatives locally, without sending or adding calendar events.
+    /// Recheck in the same viewer zone as CalendarEvents.
+    HoldCalendarTimes {
+        hold: Box<crate::CalendarHold>,
+        zone: String,
+    },
+    /// Retain just the selected opening after a fresh availability check.
+    /// Use the same viewer zone as CalendarEvents.
+    ChooseCalendarTime {
+        expected: Box<crate::CalendarHold>,
+        start: i64,
+        zone: String,
+    },
+    ReleaseCalendarTimes {
+        expected: Box<crate::CalendarHold>,
+    },
+    /// Commit only reviewed UIDs from this file. Missing events stay put.
+    ApplyCalendarSchedule {
+        calendar: CalendarId,
+        source: crate::ScheduleSource,
+        data: Bytes,
+        revision: String,
+        #[debug(skip)]
+        selected: Vec<String>,
     },
     /// Adds new UIDs to a writable local calendar in one transaction.
     /// A changed preview refuses the write. Existing events are never replaced.
@@ -2259,6 +2373,13 @@ pub enum Command {
     RemoveTemplate {
         id: TemplateId,
     },
+    /// Record or undo a manual confirmation using the value last reviewed.
+    ConfirmMergeDelivery {
+        account: AccountId,
+        id: OutboxId,
+        previous: Option<i64>,
+        confirmed: bool,
+    },
     /// Sends a template to many people, one message each: for every row the
     /// template's subject and bodies are filled with the row's values, and
     /// the message goes to the row's address alone (the template's own
@@ -2300,6 +2421,14 @@ pub enum Command {
     SetReplyReminder {
         message: MessageId,
         due: i64,
+    },
+    /// Set or explicitly replace the reviewed audience. An empty list
+    /// restores the ordinary any-reply mode.
+    SetReplyAudience {
+        expected: Box<crate::ReplyAudience>,
+        due: i64,
+        #[debug(skip)]
+        required: Vec<String>,
     },
     /// Takes back a reminder, and the follow-up date it set. Refused when
     /// the message has no reminder. Answered with
@@ -2735,6 +2864,9 @@ pub enum Event {
     /// The message templates after a change made here, by name, replacing
     /// what was known.
     TemplatesChanged(Vec<Template>),
+    MergeHistoryChanged {
+        account: AccountId,
+    },
     /// The reply reminders after a change made here, replacing what was
     /// known.
     ReplyRemindersChanged(Vec<ReplyReminder>),
@@ -3182,6 +3314,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_formal_meeting_changes_add_a_notice_to_the_outbox() {
+        let mut item = outbox_item();
+        let legacy = serde_json::to_value(&item).unwrap();
+        assert!(legacy.get("meeting_notice").is_none());
+        assert_eq!(serde_json::from_value::<OutboxItem>(legacy).unwrap(), item);
+        for notice in [crate::MeetingNotice::Update, crate::MeetingNotice::Cancel] {
+            item.meeting_notice = Some(notice);
+            let json = serde_json::to_value(&item).unwrap();
+            assert_eq!(serde_json::from_value::<OutboxItem>(json).unwrap(), item);
+        }
+    }
+
     fn outbox_item() -> OutboxItem {
         OutboxItem {
             id: OutboxId::new(5),
@@ -3207,6 +3352,7 @@ mod tests {
             }),
             accepted: true,
             partial: true,
+            meeting_notice: None,
             invitation_reply: None,
             undelivered: vec![
                 crate::BlindCopy {
@@ -3811,6 +3957,7 @@ mod tests {
                 references: vec!["m0@example.org".to_owned()],
             })),
             invitation: Some(Box::new(crate::Invitation {
+                transparent: None,
                 method: crate::InvitationMethod::Request,
                 uid: "event-1@example.com".to_owned(),
                 sequence: 2,
@@ -5434,12 +5581,14 @@ mod tests {
         assert!(!format!("{review:?}").contains("private@example.org"));
         round_trip(&Response::ContactRosterReview(crate::ContactRosterReview {
             outcomes: vec![crate::ContactRosterAction::Add],
+            work_changes: Default::default(),
             version: Bytes(vec![1]),
         }));
         let commit = Command::ImportContactRoster {
             rows,
             expected: Bytes(vec![1]),
             fill_empty: false,
+            replace_rows: vec![],
         };
         round_trip(&commit);
         assert!(!format!("{commit:?}").contains("private@example.org"));
@@ -5650,6 +5799,42 @@ mod tests {
     }
 
     #[test]
+    fn local_calendar_holds_round_trip_without_logging_private_labels() {
+        let hold = crate::CalendarHold {
+            id: 1,
+            account: AccountId::new(7),
+            identity: IdentityId::new(3),
+            sender: crate::EmailAddress::parse("ada@example.org").unwrap(),
+            mailbox: "fingerprint".to_owned(),
+            label: "Private topic".to_owned(),
+            expires: 1234,
+            slots: vec![crate::CalendarSlot {
+                start: 1000,
+                end: 1600,
+                before: 300,
+                after: 0,
+            }],
+        };
+        round_trip(&Query::CalendarHolds);
+        round_trip(&Response::CalendarHolds(vec![hold.clone()]));
+        let command = Command::HoldCalendarTimes {
+            hold: Box::new(hold.clone()),
+            zone: "Europe/London".to_owned(),
+        };
+        round_trip(&command);
+        let log = format!("{command:?}");
+        assert!(!log.contains("Private topic") && !log.contains("ada@example.org"));
+        round_trip(&Command::ChooseCalendarTime {
+            expected: Box::new(hold.clone()),
+            start: 1000,
+            zone: "UTC".to_owned(),
+        });
+        round_trip(&Command::ReleaseCalendarTimes {
+            expected: Box::new(hold),
+        });
+    }
+
+    #[test]
     fn calendar_queries_commands_and_events_round_trip() {
         use crate::{
             Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
@@ -5671,6 +5856,8 @@ mod tests {
             read_only: false,
         };
         let event = CalendarEvent {
+            schedule: None,
+            transparent: false,
             id: CalendarEventId::new(9),
             calendar: calendar.id,
             uid: "fluxmail-1@fluxmail".to_owned(),
@@ -5685,6 +5872,7 @@ mod tests {
             recurrence: Some("FREQ=WEEKLY;BYDAY=MO,TU".to_owned()),
             exdates: vec![time.clone()],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: time.clone(),
                 start: None,
                 end: None,
@@ -5733,12 +5921,49 @@ mod tests {
         });
         round_trip(&Response::CalendarOrganizer(None));
         round_trip(&Response::CalendarOrganizer(Some(IdentityId::new(5))));
+        let meeting = crate::CalendarMeetingReview {
+            account: AccountId::new(2),
+            event: event.id,
+            instance: time.seconds,
+            identity: IdentityId::new(5),
+            sequence: 2,
+            version: [1; 32],
+            state: crate::CalendarMeetingState::Ready,
+        };
+        round_trip(&Query::CalendarMeetingReview {
+            account: meeting.account,
+            event: meeting.event,
+            instance: meeting.instance,
+        });
+        round_trip(&Response::CalendarMeetingReview(Some(meeting.clone())));
+        for change in [
+            crate::CalendarMeetingChange::Update {
+                start: time.seconds,
+                end: time.seconds + 3600,
+                location: Some("Meeting room".to_owned()),
+            },
+            crate::CalendarMeetingChange::Cancel,
+        ] {
+            let command = Command::ReviseCalendarMeeting {
+                expected: Box::new(meeting.clone()),
+                change,
+            };
+            assert!(!format!("{command:?}").contains("Meeting room"));
+            round_trip(&command);
+        }
+        assert!(
+            serde_json::from_str::<crate::CalendarMeetingChange>(
+                r#"{"Update":{"start":0,"end":1,"attendees":["unreviewed@example.org"]}}"#
+            )
+            .is_err()
+        );
         round_trip(&Query::CalendarReminder {
             token: "notice".to_owned(),
         });
         round_trip(&Response::CalendarReminder(None));
         round_trip(&Response::Calendars(vec![calendar.clone()]));
         let occurrence = CalendarOccurrence {
+            transparent: false,
             event: event.id,
             calendar: calendar.id,
             uid: event.uid.clone(),
@@ -5780,8 +6005,53 @@ mod tests {
                 response: InvitationResponse::Tentative,
             });
         }
+        round_trip(&Query::CalendarRepeatPreview {
+            pattern: Box::new(crate::CalendarPattern {
+                start: event.start.clone(),
+                end: event.end.clone(),
+                rule: "FREQ=MONTHLY;BYDAY=-1FR".to_owned(),
+                exdates: vec![],
+                exceptions: vec![crate::PatternException {
+                    instance: event.start.clone(),
+                    start: None,
+                    end: None,
+                    cancelled: true,
+                }],
+            }),
+            zone: "Europe/London".to_owned(),
+            from: event.start.seconds,
+        });
+        round_trip(&Response::CalendarRepeatPreview(vec![
+            crate::CalendarPreviewTime {
+                start: event.start.seconds,
+                end: event.end.seconds,
+                all_day: false,
+            },
+        ]));
+        let source = crate::ScheduleSource::Named("Team rota".to_owned());
+        let data = Bytes(b"BEGIN:VCALENDAR".to_vec());
+        round_trip(&Query::CalendarSchedule {
+            calendar: calendar.id,
+            source: source.clone(),
+            data: data.clone(),
+        });
+        round_trip(&Response::CalendarSchedule(crate::CalendarSchedule {
+            entries: vec![crate::ScheduleChange {
+                previous: None,
+                incoming: Box::new(event.clone()),
+            }],
+            ..Default::default()
+        }));
+        round_trip(&Command::ApplyCalendarSchedule {
+            calendar: calendar.id,
+            source,
+            data,
+            revision: "revision".into(),
+            selected: vec![event.uid.clone()],
+        });
         round_trip(&Response::CalendarEvent(Some(Box::new(event.clone()))));
         let draft = CalendarEventDraft {
+            transparent: None,
             id: Some(event.id),
             recurrence_id: None,
             calendar: calendar.id,
@@ -6109,6 +6379,63 @@ mod tests {
     }
 
     #[test]
+    fn direct_reply_activity_and_reviewed_timing_round_trip() {
+        let original = MessageId::new(2);
+        let evidence = crate::ReplyActivity {
+            source: crate::ReplySource::Original(original),
+            parent: Some("ticket@example.org".to_owned()),
+            account: AccountId::new(1),
+            comparable: true,
+            history_gap: None,
+            sent_elsewhere: vec![],
+            queued: vec![OutboxId::new(5)],
+            sent: vec![crate::SentReply {
+                id: MessageId::new(4),
+                mailbox: MailboxId::new(3),
+                date: 100,
+            }],
+        };
+        for source in [
+            evidence.source,
+            crate::ReplySource::SavedDraft(MessageId::new(3)),
+        ] {
+            round_trip(&Query::ReplyActivity { source });
+        }
+        round_trip(&Response::ReplyActivity(evidence.clone()));
+        let legacy = serde_json::to_value(&evidence).unwrap();
+        assert!(legacy.get("history_gap").is_none());
+        assert!(legacy.get("sent_elsewhere").is_none());
+        assert_eq!(
+            serde_json::from_value::<crate::ReplyActivity>(legacy).unwrap(),
+            evidence
+        );
+        round_trip(&Response::ReplyActivity(crate::ReplyActivity {
+            comparable: false,
+            history_gap: Some(crate::ReplyHistoryGap::OlderMessages),
+            sent_elsewhere: vec![OutboxId::new(7)],
+            ..evidence.clone()
+        }));
+        for timing in [
+            crate::ReplyTiming::Now,
+            crate::ReplyTiming::WithUndo { seconds: 15 },
+            crate::ReplyTiming::Later {
+                at: 210,
+                server_hold: true,
+            },
+        ] {
+            round_trip(&Command::SendReviewedReply {
+                draft: Draft {
+                    reply_of: Some(original),
+                    ..draft()
+                },
+                replaces: None,
+                timing,
+                reviewed: Box::new(evidence.clone()),
+            });
+        }
+    }
+
+    #[test]
     fn templates_reminders_and_retention_round_trip() {
         use crate::{Correspondent, MergeRow, RetentionAction, TemplateDraft};
         use std::collections::BTreeMap;
@@ -6141,6 +6468,7 @@ mod tests {
             .collect();
         let request = TemplateRequest {
             template: template.id,
+            expected_template: None,
             account: AccountId::new(1),
             compose: ComposeId(7),
             identity: None,
@@ -6150,6 +6478,12 @@ mod tests {
         round_trip(&Response::Templates(vec![template.clone()]));
         round_trip(&Query::TemplateDraft {
             request: request.clone(),
+        });
+        round_trip(&Query::TemplateDraft {
+            request: TemplateRequest {
+                expected_template: Some(template.draft.merge_text_fingerprint()),
+                ..request.clone()
+            },
         });
         round_trip(&Response::TemplateDraft(draft()));
         round_trip(&Command::AddTemplate {
@@ -6164,13 +6498,18 @@ mod tests {
         round_trip(&Command::RemoveTemplate { id: template.id });
         let merge = crate::MergeRequest {
             template: template.id,
+            expected_template: None,
             checked_attachments: template.draft.attachments.clone(),
             account: AccountId::new(1),
             identity: Some(IdentityId::new(2)),
             expected_sender: Some("ada@example.org".into()),
             expected_mailbox: None,
             compose: ComposeId(100),
-            rows: vec![MergeRow { to: ada, values }],
+            rows: vec![MergeRow {
+                to: ada,
+                values,
+                personal_file: None,
+            }],
         };
         let legacy = Command::SendMerge {
             request: merge.clone(),
@@ -6180,11 +6519,17 @@ mod tests {
         assert!(
             !serde_json::to_string(&legacy)
                 .unwrap()
+                .contains("\"expected_template\"")
+        );
+        assert!(
+            !serde_json::to_string(&legacy)
+                .unwrap()
                 .contains("\"receipt\"")
         );
         let token = Bytes(vec![5; MergeRequest::RECEIPT_BYTES]);
         round_trip(&Command::SendMerge {
             request: crate::MergeRequest {
+                expected_template: Some(template.draft.merge_text_fingerprint()),
                 expected_mailbox: Some("reviewed-mailbox".into()),
                 ..merge.clone()
             },

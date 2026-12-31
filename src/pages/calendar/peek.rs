@@ -798,7 +798,10 @@ pub(super) fn facts(
                         view()
                             .child(ui::card_text(move || when.date_text()))
                             .child((!hours.is_empty()).then(|| ui::card_detail(hours)))
-                            .child(elsewhere),
+                            .child(elsewhere)
+                            .child(occurrence.transparent.then(|| {
+                                ui::card_detail(nsh_core::t!("calendar.available.badge"))
+                            })),
                     )),
                 )
                 .child(super::followup::button(planner, occurrence))
@@ -808,6 +811,7 @@ pub(super) fn facts(
         .child(recurring.then(|| ui::card_row(Icon::Repeat, ui::card_text(repeats))))
         .child(place.map(|place| place_row(store, place)))
         .child(super::team::action(planner, occurrence))
+        .child(super::team::revision::action(planner, occurrence))
         .child((!reminders.is_empty()).then(|| ui::card_row(Icon::Bell, ui::card_text(reminders))))
         .child(occurrence.organizer.as_ref().map(|organizer| {
             ui::card_row(
@@ -922,7 +926,7 @@ fn named(participant: &Participant) -> String {
         .map_or_else(|| participant.address.clone(), str::to_owned)
 }
 
-fn person(participant: &Participant) -> String {
+pub(super) fn person(participant: &Participant) -> String {
     let name = named(participant);
     if name == participant.address {
         name

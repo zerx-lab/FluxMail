@@ -5,6 +5,7 @@ use nsh_core::prelude::*;
 
 use super::{Center, Filters, styled, tr, ui};
 use crate::{
+    mail_security::{has_review_codes, review_text},
     store::attachment_filters::{LIMIT, Preset, Scope},
     ui::{ButtonSize, Icon, Variant},
 };
@@ -91,15 +92,27 @@ impl Editor {
             let agreed = if old.is_none() {
                 Ok(true)
             } else if saving {
+                let mut detail = nsh_core::t!("attachment_preset.replace_body");
+                if let (Some(previous), Some(next)) = (&old, &new)
+                    && previous.query != next.query
+                    && (has_review_codes(&previous.query) || has_review_codes(&next.query))
+                {
+                    detail.push_str("\n\n");
+                    detail.push_str(&nsh_core::t!(
+                        "attachment_preset.search_change",
+                        before = review_text(&previous.query),
+                        after = review_text(&next.query)
+                    ));
+                }
                 ui::confirm_text(
-                    nsh_core::t!("attachment_preset.replace_title", name = &name),
-                    nsh_core::t!("attachment_preset.replace_body"),
+                    nsh_core::t!("attachment_preset.replace_title", name = review_text(&name)),
+                    detail,
                     "attachment_preset.replace",
                 )
                 .await
             } else {
                 ui::confirm_destructive_text(
-                    nsh_core::t!("attachment_preset.remove_title", name = &name),
+                    nsh_core::t!("attachment_preset.remove_title", name = review_text(&name)),
                     nsh_core::t!("attachment_preset.remove_body"),
                     "attachment_preset.remove",
                 )
@@ -145,8 +158,9 @@ impl Editor {
             move || presets.with(Vec::len),
             move |at| {
                 let row = computed(move || presets.with(|items| items.get(at.index()).cloned()));
-                let name =
-                    move || row.with(|p| p.as_ref().map(|p| p.name.clone()).unwrap_or_default());
+                let name = move || {
+                    row.with(|p| p.as_ref().map(|p| review_text(&p.name)).unwrap_or_default())
+                };
                 let disabled =
                     move || self.changed() || self.busy.get() || row.with(Option::is_none);
                 view()

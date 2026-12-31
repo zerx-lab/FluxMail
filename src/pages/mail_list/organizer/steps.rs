@@ -3,7 +3,7 @@
 
 use fluxmail_proto::{MailTask, OrganizerItem};
 
-use super::handoff;
+use super::{export, handoff};
 
 pub(super) fn present(rows: &[OrganizerItem]) -> bool {
     rows.iter().any(|row| {
@@ -37,6 +37,13 @@ pub(super) fn details(task: &MailTask) -> String {
                 "organizer.team.action_owner_line",
                 owner = person
             ));
+        }
+        // The action's deadline belongs with the shared work. A local
+        // alarm is a private preference and never appears in a handoff.
+        let time = export::date_time(step.due);
+        if !time.is_empty() {
+            line.push_str(" · ");
+            line.push_str(&nsh_core::t!("office.step_time.triage_due", time = time));
         }
         lines.push(line);
     }

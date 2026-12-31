@@ -47,6 +47,7 @@ fn record(reminder: i64) -> MessageRecord {
             currency: "CNY".to_owned(),
             number: "R12".to_owned(),
             note: "Travel".to_owned(),
+            ..Expense::default()
         }),
         ..Default::default()
     }
@@ -277,10 +278,12 @@ fn record_parts_include_repeated_headers_in_the_combined_transfer_limit() {
             },
             folder: template.folder.clone(),
             record: template.record.clone(),
-            state: template.state,
+            state: template.state.clone(),
             require_folder: false,
             task_labels: template.task_labels,
             task_steps: template.task_steps,
+            task_details: template.task_details,
+            invoices: template.invoices,
         });
     }
     // The original file fits comfortably even though the sum of the parts
@@ -564,6 +567,7 @@ fn archived_versions_stay_inactive_and_keep_their_own_details() {
             title: "Review price".into(),
             person: "Xu".into(),
             done: false,
+            ..Default::default()
         });
     version.expense.as_mut().unwrap().number = "Other vendor reference".into();
     combined.merge_copies(&version);
@@ -911,6 +915,7 @@ fn action_mail(fx: &Fixture, sent_role: MailboxRole) -> (AccountId, [MessageId; 
                 uid: 1,
                 date: 300,
                 from: Some(person(None, ADDRESS)),
+                to: vec![person(None, "customer@example.org")],
                 links: ThreadLinks {
                     message_id: Some("request@example.org".to_owned()),
                     ..ThreadLinks::default()
@@ -922,6 +927,114 @@ fn action_mail(fx: &Fixture, sent_role: MailboxRole) -> (AccountId, [MessageId; 
         .added[0]
         .id;
     (owner, [held, later, waiting])
+}
+
+#[test]
+fn a_new_local_identity_skips_only_the_unverifiable_reminder_and_rechecks_before_commit() {
+    let old = Fixture::new();
+    old.clock.set(1000);
+    let (who, [aside, _, id]) = action_mail(&old, MailboxRole::Sent);
+    let engine = Engine::new(old.services(), manual_sync(50));
+    engine.set_aside(vec![aside], true).unwrap();
+    let mut original = record(2000);
+    original
+        .task
+        .as_mut()
+        .unwrap()
+        .steps
+        .push(fluxmail_proto::TaskStep {
+            title: "Confirm the rate".into(),
+            remind_at: Some(1750),
+            ..Default::default()
+        });
+    engine
+        .set_message_record(id, &MessageRecord::default(), &original)
+        .unwrap();
+    engine
+        .save_mail_review(
+            &engine.review_register(id).unwrap(),
+            fluxmail_proto::ReviewEdit::Start {
+                name: "Revision 2".into(),
+                people: vec!["customer@example.org".into()],
+            },
+        )
+        .unwrap();
+    let saved = engine.message_record(id).unwrap();
+    let expected = engine.reply_audience(id).unwrap();
+    let required = vec!["customer@example.org".to_owned()];
+    engine
+        .set_reply_audience(id, 1500, Some((&expected, &required)))
+        .unwrap();
+    let data = engine.record_archive(who).unwrap().data;
+    let target = Fixture::new();
+    target.clock.set(1100);
+    let (_, [new_aside, _, new_id]) = action_mail(&target, MailboxRole::Sent);
+    let new = Engine::new(target.services(), manual_sync(50));
+    let before = new.record_import_preview(data.clone()).unwrap();
+    assert_eq!(before.unverified_recipients, 0);
+    target.account("customer@example.org");
+    assert!(matches!(
+        new.import_records(data.clone(), before),
+        Err(Error::RecordChanged)
+    ));
+    assert_eq!(
+        new.message_record(new_id).unwrap(),
+        MessageRecord::default()
+    );
+
+    let plan = new.record_import_preview(data.clone()).unwrap();
+    assert_eq!(plan.unverified_recipients, 1);
+    assert_eq!(plan.additions.len(), 2);
+    let addition = plan.additions.iter().find(|a| a.message == new_id).unwrap();
+    assert!(addition.task && addition.expense && addition.reminder && addition.state.is_empty());
+    new.import_records(data.clone(), plan).unwrap();
+    assert_eq!(new.message_record(new_id).unwrap(), saved);
+    assert!(
+        target
+            .storage
+            .summaries(&[new_aside])
+            .unwrap()
+            .first()
+            .unwrap()
+            .set_aside
+    );
+    assert!(target.storage.reply_reminders().unwrap().is_empty());
+    assert!(target.storage.required_replies(new_id).unwrap().is_empty());
+    assert_eq!(
+        target.storage.next_task_reminder().unwrap(),
+        Some((new_id, 1750))
+    );
+    let repeated = new.record_import_preview(data).unwrap();
+    assert!(repeated.additions.is_empty());
+    assert_eq!(repeated.unverified_recipients, 1);
+}
+
+#[test]
+fn a_named_reply_reminder_keeps_its_audience_on_the_new_device() {
+    let old = Fixture::new();
+    old.clock.set(1000);
+    let (who, [_, _, id]) = action_mail(&old, MailboxRole::Sent);
+    let engine = Engine::new(old.services(), manual_sync(50));
+    let expected = engine.reply_audience(id).unwrap();
+    let required = vec!["customer@example.org".to_owned()];
+    engine
+        .set_reply_audience(id, 1500, Some((&expected, &required)))
+        .unwrap();
+    let archive = engine.record_archive(who).unwrap();
+    let target = Fixture::new();
+    target.clock.set(1100);
+    let (_, [_, _, new_id]) = action_mail(&target, MailboxRole::Sent);
+    let new = Engine::new(target.services(), manual_sync(50));
+    let checked = new.record_import_preview(archive.data.clone()).unwrap();
+    assert_eq!(checked.additions[0].state.required, required);
+    new.import_records(archive.data.clone(), checked).unwrap();
+    assert_eq!(target.storage.required_replies(new_id).unwrap(), required);
+    assert!(
+        new.record_import_preview(archive.data)
+            .unwrap()
+            .additions
+            .is_empty()
+    );
 }
 
 fn action_archive() -> RecordArchive {
@@ -969,7 +1082,7 @@ fn migrate_local_actions_once_without_sending_or_rearming_a_reply_reminder() {
     assert_eq!(preview.account, Some(owner));
     assert_eq!(preview.additions.len(), 3);
     assert_eq!(
-        RecordStateCounts::of(preview.additions.iter().map(|a| a.state)),
+        RecordStateCounts::of(preview.additions.iter().map(|a| a.state.clone())),
         file.states
     );
     assert_eq!(fx.storage.next_snooze().unwrap(), None);
@@ -1116,4 +1229,206 @@ fn expired_imports_and_mail_outside_sent_never_raise_a_new_alarm() {
             .remind_at,
         None
     );
+}
+
+#[test]
+fn independent_invoices_survive_transfer_without_local_original_ids() {
+    use fluxmail_proto::{AttachmentRef, ExpenseFile, PartId};
+    let fx = Fixture::new();
+    let account = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let inbox = db.seed_mailbox(account, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "trip@vendor", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let mut row = record(5000);
+    let src = AttachmentRef {
+        message: id,
+        generation: 77,
+        part: PartId("opaque-private-part".to_owned()),
+    };
+    row.expense.as_mut().unwrap().additional.push(Expense {
+        number: "HOTEL-02".to_owned(),
+        originals: vec![ExpenseFile {
+            name: "hotel.pdf".to_owned(),
+            source: Some(src.clone()),
+        }],
+        ..Expense::default()
+    });
+    assert!(matches!(
+        engine.set_message_record(id, &MessageRecord::default(), &row),
+        Err(Error::RecordChanged)
+    ));
+    db.set_message_record(id, &row).unwrap();
+    let data = engine.record_archive(account).unwrap().data;
+    assert!(
+        !std::str::from_utf8(&data)
+            .unwrap()
+            .contains("opaque-private-part")
+    );
+    let mut archive = Archive::parse(&data).unwrap();
+    let entry = archive.entries.first_mut().unwrap();
+    assert!(entry.invoices);
+    let ticket = entry
+        .record
+        .expense
+        .as_mut()
+        .unwrap()
+        .additional
+        .first_mut()
+        .unwrap();
+    assert_eq!(ticket.number, "HOTEL-02");
+    let file = ticket.originals.first_mut().unwrap();
+    assert_eq!(file.name, "hotel.pdf");
+    assert!(file.source.is_none());
+    file.source = Some(src);
+    assert!(Archive::parse(&archive.encode(0).unwrap().data).is_err());
+    let bundle = row.expense.as_mut().unwrap();
+    bundle
+        .additional
+        .first_mut()
+        .unwrap()
+        .additional
+        .push(Expense::default());
+    assert!(validate(&row).is_err());
+    row.expense.as_mut().unwrap().additional = vec![Expense::default(); Expense::MAX_LINES];
+    assert!(validate(&row).is_err());
+}
+
+#[test]
+fn transfer_mailbox_uses_only_local_resolved_targets_and_never_exports_login_settings() {
+    let fx = Fixture::new();
+    let who = fx.account(ADDRESS).id;
+    let mut db = fx.storage.clone();
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let target = || {
+        let Response::TransferMailbox(actual) = engine.query(Query::TransferMailbox(who)).unwrap()
+        else {
+            panic!("expected a transfer identity")
+        };
+        actual
+    };
+    let ordinary = target();
+    assert_eq!(ordinary.address.as_str(), ADDRESS);
+    assert!(ordinary.delegate.is_none());
+    let settings = fluxmail_proto::JmapSettings {
+        session_url: "https://private-host.example.org/jmap".to_owned(),
+        username: "private-login".to_owned(),
+        auth: fluxmail_proto::Auth::Password,
+        account_id: None,
+    };
+    db.set_account_settings(who, &ServerSettings::Jmap(settings.clone()))
+        .unwrap();
+    assert!(matches!(
+        engine.query(Query::TransferMailbox(who)),
+        Err(Error::RecordMailboxUnknown)
+    ));
+    let name = |id| crate::driver::jmap::mailbox_name(&settings, id);
+    db.set_opened_mailbox(who, &name("TEAM")).unwrap();
+    let team = target();
+    let json = serde_json::to_string(&team).unwrap();
+    assert!(json.contains("TEAM") && !json.contains("private-"));
+    db.set_opened_mailbox(who, &name("team")).unwrap();
+    assert!(!team.same_as(&target()));
+    assert!(!target().same_as(&ordinary));
+    db.set_account_settings(
+        who,
+        &ServerSettings::Jmap(fluxmail_proto::JmapSettings {
+            account_id: Some("TEAM".to_owned()),
+            ..settings
+        }),
+    )
+    .unwrap();
+    assert!(target().same_as(&team));
+    let graph = |address| {
+        ServerSettings::Graph(fluxmail_proto::GraphSettings {
+            mailbox: Some(EmailAddress::parse(address).unwrap()),
+        })
+    };
+    db.set_account_settings(who, &graph("team@example.org"))
+        .unwrap();
+    let team = target();
+    assert!(!ordinary.same_as(&team));
+    db.set_account_settings(who, &graph("Team@example.org"))
+        .unwrap();
+    assert!(team.same_as(&target()));
+    db.set_account_settings(who, &graph("finance@example.org"))
+        .unwrap();
+    assert!(!team.same_as(&target()));
+}
+
+#[test]
+fn record_transfer_matches_the_graph_delegate_again_at_commit() {
+    let fx = Fixture::new();
+    fx.clock.set(1000);
+    let who = fx.account(ADDRESS).id;
+    let inbox = fx.storage.seed_mailbox(who, "INBOX", MailboxRole::Inbox, 1);
+    let id = issue(&fx, inbox, 1, "shared@example.org", 100);
+    let engine = Engine::new(fx.services(), manual_sync(50));
+    let open = |address: Option<&str>| {
+        let mailbox = address.map(|value| EmailAddress::parse(value).unwrap());
+        fx.storage
+            .clone()
+            .set_account_settings(
+                who,
+                &ServerSettings::Graph(fluxmail_proto::GraphSettings { mailbox }),
+            )
+            .unwrap();
+    };
+    open(Some("legal@example.org"));
+    engine
+        .set_message_record(id, &MessageRecord::default(), &record(1500))
+        .unwrap();
+    let data = engine.record_archive(who).unwrap().data;
+    let mut old = Archive::parse(&data).unwrap();
+    assert_eq!(
+        old.graph_mailbox.as_ref().unwrap().as_str(),
+        "legal@example.org"
+    );
+    old.jmap_mailbox = Some("invalid".into());
+    assert!(Archive::parse(&old.encode(0).unwrap().data).is_err());
+    old.jmap_mailbox = None;
+    old.graph_mailbox = None;
+    let legacy = old.encode(0).unwrap().data;
+
+    fx.storage
+        .clone()
+        .set_message_record(id, &MessageRecord::default())
+        .unwrap();
+    let preview = || engine.record_import_preview(data.clone()).unwrap();
+    assert!(
+        engine
+            .record_import_preview(legacy.clone())
+            .unwrap()
+            .account
+            .is_none()
+    );
+    let reviewed = preview();
+    assert_eq!(reviewed.additions.len(), 1);
+    assert_eq!(
+        reviewed.delegate,
+        Some(TransferDelegate::Graph(
+            EmailAddress::parse("legal@example.org").unwrap()
+        ))
+    );
+    assert_eq!(
+        engine.record_archive(who).unwrap().delegate,
+        reviewed.delegate
+    );
+    for other in [Some("sales@example.org"), None] {
+        open(other);
+        assert_eq!(preview().account, None);
+        assert!(matches!(
+            engine.import_records(data.clone(), reviewed.clone()),
+            Err(Error::RecordChanged)
+        ));
+        assert_eq!(engine.message_record(id).unwrap(), MessageRecord::default());
+    }
+    assert_eq!(
+        engine.record_import_preview(legacy).unwrap().account,
+        Some(who)
+    );
+    open(Some("LEGAL@example.org"));
+    assert_eq!(preview(), reviewed);
+    engine.import_records(data, reviewed).unwrap();
+    assert_eq!(engine.message_record(id).unwrap(), record(1500));
 }

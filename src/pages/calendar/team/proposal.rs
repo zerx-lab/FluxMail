@@ -120,7 +120,7 @@ impl Proposal {
                         original,
                         move || busy.get(),
                         move |slot| {
-                            if let Some(time) = meeting_time(slot.when) {
+                            if let Some(time) = option_time(&slot) {
                                 batch(|| {
                                     error.set(None);
                                     chosen.set(Some((slot, time)));
@@ -165,7 +165,7 @@ impl Proposal {
                     }
                     if revision != store.calendar_revision()
                         || ui::now_seconds().is_none_or(|now| now >= original.start)
-                        || meeting_time(slot.when).as_deref() != Some(time.as_str())
+                        || option_time(&slot).as_deref() != Some(time.as_str())
                     {
                         return Err(CHANGED);
                     }
@@ -187,6 +187,7 @@ impl Proposal {
                     current = snapshot.time.clone(),
                     proposed = time
                 );
+                let text = time_note(text, slot.other_time().is_some());
                 batch(|| {
                     planner.meeting_mail.set(None);
                     nav.open_work_draft(from, vec![to], subject, text, Vec::new());

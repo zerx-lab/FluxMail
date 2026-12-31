@@ -8,6 +8,7 @@ mod model;
 mod older;
 mod presets;
 mod retention;
+mod versions;
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -173,6 +174,7 @@ struct Center {
     pending: Signal<Option<Pending>>,
     select_failed: Signal<bool>,
     comparing: Signal<bool>,
+    versions: Signal<bool>,
     finding: Signal<bool>,
     records: Records,
     /// Selected files a save did not find any more, as of a revision.
@@ -433,6 +435,7 @@ impl Center {
             }
             Action::Original(id) => self.nav.open_attachment_message(id),
             Action::CompareSelected => self.comparing.set(true),
+            Action::CompareVersions => self.versions.set(true),
             Action::FindInSelected => self.finding.set(true),
             Action::TrackExpense | Action::TrackTask => {
                 let kind = if matches!(action, Action::TrackExpense) {
@@ -658,6 +661,7 @@ fn center(
         pending: signal(None),
         select_failed: signal(false),
         comparing: signal(false),
+        versions: signal(false),
         finding: signal(false),
         records: Records::ensure(),
         gone: signal_with(None, SignalEquals::Never),
@@ -716,6 +720,7 @@ fn center(
             presets_open.set(false);
             center.finding.set(false);
             center.comparing.set(false);
+            center.versions.set(false);
         }
     });
     let active = computed(move || {
@@ -723,6 +728,7 @@ fn center(
             && !advanced_open.get()
             && !presets_open.get()
             && !center.comparing.get()
+            && !center.versions.get()
             && !center.finding.get()
             && !choosing.get()
             && !actions.previewing()
@@ -825,6 +831,7 @@ fn center(
             if changed {
                 prior.replace(question.clone());
                 center.comparing.set(false);
+                center.versions.set(false);
                 center.finding.set(false);
                 center.pending.set(None);
                 center.select_failed.set(false);
@@ -1230,6 +1237,10 @@ fn center(
         .child(when(
             move || center.comparing.get(),
             move || compare::dialog(center),
+        ))
+        .child(when(
+            move || center.versions.get(),
+            move || versions::dialog(center),
         ))
         .child(when(
             move || center.finding.get(),

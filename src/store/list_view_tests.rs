@@ -69,14 +69,17 @@ struct HoldingBackend(SharedBackend);
 
 impl Backend for HoldingBackend {
     fn request(&self, query: Query) -> BoxFuture<Result<Response, Failure>> {
+        if let Some(answer) = server::groups::default_target(&query) {
+            return answer;
+        }
         if let Some(answer) = team::reading::response(&query) {
             return Box::pin(async move { Ok(answer) });
         }
         if let Some(answer) = team::calendar::response(&query) {
             return answer;
         }
-        if matches!(&query, Query::Organizer(_)) {
-            team::before_page();
+        if let Query::Organizer(request) = &query {
+            team::before_page(request);
             if ARRIVED.get() {
                 let answer = self.0.request(query);
                 return Box::pin(async move {
@@ -90,6 +93,12 @@ impl Backend for HoldingBackend {
         }
         if matches!(&query, Query::ValidateAttachments { files } if files.len() == 2) {
             team::attachments::before_commit();
+        }
+        if let Query::Search(search) = &query
+            && !search.remote
+            && server::groups::probe(search)
+        {
+            return Box::pin(async { Err(Failure::new(FailureKind::Unavailable, "offline")) });
         }
         let remote = match &query {
             Query::SearchChecked {
@@ -403,6 +412,10 @@ fn start_messages(data: &Path, messages: Vec<NewMessage>, idiom: Idiom) -> Headl
     }
     drop(storage);
 
+    reopen_list(data, idiom)
+}
+
+fn reopen_list(data: &Path, idiom: Idiom) -> Headless {
     let mut config = EngineConfig::new(crate::configure_root(Root::of::<ListApp>()));
     config.data_dir = Some(data.to_owned());
     config.environment.idiom = idiom;

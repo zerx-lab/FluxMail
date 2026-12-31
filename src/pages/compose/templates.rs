@@ -758,6 +758,7 @@ impl<E: Fn() + Copy + 'static> Dialog<E> {
                 let sender = context.fields.sender.get_untracked();
                 TemplateRequest {
                     template: id,
+                    expected_template: None,
                     account: sender.account,
                     compose: context.compose,
                     identity: Some(sender.identity),

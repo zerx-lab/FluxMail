@@ -101,6 +101,54 @@ fn roster_file_reviews_the_frozen_utf16_table_and_only_fills_local_gaps_by_choic
 }
 
 #[test]
+fn changing_departments_requires_approval_even_when_filling_missing_details() {
+    let dir = tempdir().unwrap();
+    save(
+        dir.path(),
+        [ContactFields {
+            name: "Ada".into(),
+            emails: vec![ContactEmail {
+                address: "ada@example.org".into(),
+                label: None,
+            }],
+            organization: "Acme".into(),
+            department: Some("Sales".into()),
+            title: "Lead".into(),
+            notes: "Private note".into(),
+            ..Default::default()
+        }],
+    );
+    let mut app = open(dir.path(), false);
+    app.wait_for("Private note").unwrap();
+    app.set_clipboard(Some(
+        "Name,Email,Department\nAda,ada@example.org,Procurement".into(),
+    ));
+    roster(&mut app);
+    app.press(PASTE).unwrap();
+    app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for("Department · Sales → Procurement").unwrap();
+    app.press("role:radio[Job changes]").unwrap();
+    app.wait_for("Add 0 · Update 0 · Skip 1").unwrap();
+    let adopt = "role:button[Use new details for line 2]";
+    app.press(adopt).unwrap();
+    app.wait_for("Add 0 · Update 1 · Skip 0").unwrap();
+    app.press("role:button[Keep current details for line 2]")
+        .unwrap();
+    app.wait_for("Add 0 · Update 0 · Skip 1").unwrap();
+    app.press(adopt).unwrap();
+    app.press("role:button[Save locally (1)]").unwrap();
+    app.wait_for_gone(adopt, GONE).unwrap();
+    app.wait_for_gone("Review staff directory", GONE).unwrap();
+    drop(app);
+    let contacts = database(dir.path()).contacts(&[]).unwrap();
+    let saved = &contacts.first().unwrap().contact.fields;
+    assert_eq!(saved.department.as_deref(), Some("Procurement"));
+    assert_eq!(saved.title, "Lead");
+    assert_eq!(saved.notes, "Private note");
+}
+
+#[test]
 fn roster_phone_paste_requires_an_explicit_email_column_and_keeps_only_that_clipboard_snapshot() {
     let dir = tempdir().unwrap();
     let mut app = open(dir.path(), true);

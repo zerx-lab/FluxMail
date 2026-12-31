@@ -47,6 +47,11 @@ impl Values {
     }
 
     pub(super) fn summary(&self) -> Option<String> {
+        let lines = self.lines();
+        (!lines.is_empty()).then(|| lines.join(" · "))
+    }
+
+    pub(super) fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         // Keep the action owner visible even when the remaining labels
         // have to truncate on a phone.
@@ -70,7 +75,7 @@ impl Values {
                 nsh_core::t!("organizer.team.person_line", person = person)
             });
         }
-        (!lines.is_empty()).then(|| lines.join(" · "))
+        lines
     }
 }
 

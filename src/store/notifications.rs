@@ -444,6 +444,13 @@ impl Notifications {
         self.enqueue(self.notice(title, subject, message));
     }
 
+    /// An automatic retry may have succeeded before the error became visible.
+    pub(super) fn clear_claim_history_error(self) {
+        self.queue.update(|queue| {
+            queue.retain(|notice| notice.title != "finance.history.title");
+        });
+    }
+
     /// The outbox entry `id` failed. The reason it gave before no longer
     /// holds, and hands over its place.
     pub(super) fn push_outbox(
