@@ -376,18 +376,25 @@ fn an_install_reports_once_a_day_and_is_forgotten_when_turned_off() {
     app.run_for(Duration::from_secs(60)).unwrap();
     assert!(app.shows("1 reports, 1 ids"));
     // A lost report is sent again.
-    app.run_for(HOUR).unwrap();
+    app.fast_forward(HOUR).unwrap();
     assert!(app.shows("2 reports, 1 ids"));
-    // Past midnight the next one is due, and only that one.
-    app.run_for(HOUR * 3).unwrap();
-    assert!(app.shows("3 reports, 1 ids"));
+    // Cross midnight, then check each following hour separately so
+    // fast-forward never combines two due checks into a single tick.
+    for _ in 0..3 {
+        app.fast_forward(HOUR).unwrap();
+        assert!(app.shows("3 reports, 1 ids"));
+    }
 
     app.press(SWITCH).unwrap();
-    app.run_for(HOUR * 2).unwrap();
-    assert!(app.shows("3 reports, 1 ids"));
+    for _ in 0..2 {
+        app.fast_forward(HOUR).unwrap();
+        assert!(app.shows("3 reports, 1 ids"));
+    }
     app.press(SWITCH).unwrap();
-    app.run_for(HOUR * 2).unwrap();
-    assert!(app.shows("4 reports, 2 ids"));
+    for _ in 0..2 {
+        app.fast_forward(HOUR).unwrap();
+        assert!(app.shows("4 reports, 2 ids"));
+    }
 }
 
 #[test]
