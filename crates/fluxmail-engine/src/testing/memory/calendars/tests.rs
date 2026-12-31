@@ -53,6 +53,8 @@ fn remember(db: &mut MemoryStorage, account: AccountId, version: u8) -> Invitati
     let proof = InvitationProof {
         identity: IdentityId::new(1),
         digest: [version; 32],
+        origin: None,
+        revision: None,
     };
     assert!(db.put_invitation(&record).unwrap());
     assert!(db.confirm_invitation(&record, proof).unwrap());

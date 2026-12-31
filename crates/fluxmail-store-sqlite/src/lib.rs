@@ -2153,6 +2153,16 @@ impl Storage for SqliteStorage {
             .run(move |db| invitations::proof(db, account, &uid, &instance))
     }
 
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError> {
+        let uid = uid.to_owned();
+        self.worker
+            .run(move |db| invitations::forget_proof(db, account, &uid))
+    }
+
     fn confirm_invitation(
         &mut self,
         record: &InvitationRecord,

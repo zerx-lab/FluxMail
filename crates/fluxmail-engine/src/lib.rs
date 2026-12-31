@@ -109,7 +109,6 @@ pub use services::{
 pub use shared::Abandon;
 pub use sieve::{SieveCapabilities, SieveConnector, SieveSession};
 pub use storage::CalendarReminderFire;
-pub use storage::InvitationProof;
 pub use storage::{
     ARCHIVE_LIMIT, ARCHIVED_BY_DATE, ArchiveCoverage, ArchivedFiles, AttachmentListing,
     AutocryptPeer, BodyState, CopyState, DirectoryFields, DirtyMessage, DkimSetup, Filing,
@@ -122,6 +121,7 @@ pub use storage::{
     StoredMailbox, StoredNetwork, StoredSmimeTrust, ThreadLinks, TokenCounts, accepted, partial,
     undelivered,
 };
+pub use storage::{InvitationProof, InvitationRevision};
 pub use store_remote::{
     ArchivePage, BackfillPage, Delta, Lookup, PubSub, RemoteEdit, RemoteFolder, RemoteItem,
     RemoteReceipt, SearchHits, ServerIdentity, ServerRule, StoreConnector, StoreFeatures,

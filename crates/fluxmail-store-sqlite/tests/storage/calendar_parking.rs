@@ -114,6 +114,8 @@ fn parked_invitation_ids_answers_proofs_and_reminders_follow_the_actual_mailbox(
     let proof = engine::InvitationProof {
         identity: IdentityId::new(2),
         digest: [9; 32],
+        origin: None,
+        revision: None,
     };
     assert!(db.confirm_invitation(&record, proof).unwrap());
     assert!(

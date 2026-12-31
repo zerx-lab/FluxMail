@@ -6846,6 +6846,22 @@ impl Storage for MemoryStorage {
             .copied())
     }
 
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError> {
+        let mut data = locked(&self.0);
+        if data
+            .invitation_proofs
+            .remove(&(account, uid.to_owned(), String::new()))
+            .is_some()
+        {
+            data.writes += 1;
+        }
+        Ok(())
+    }
+
     fn confirm_invitation(
         &mut self,
         record: &InvitationRecord,

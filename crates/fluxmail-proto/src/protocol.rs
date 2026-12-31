@@ -650,6 +650,13 @@ pub enum Query {
         #[serde(default)]
         include_location: bool,
     },
+    /// Formal changes are available only for a verified single meeting in
+    /// the same mailbox and with the same identity and participant list.
+    CalendarMeetingReview {
+        account: AccountId,
+        event: CalendarEventId,
+        instance: i64,
+    },
     /// The identity of a locally authored, fully accepted meeting, if its
     /// version, time and guests still match. No addresses or mail needed.
     CalendarOrganizer {
@@ -1015,6 +1022,7 @@ pub enum Response {
     CalendarScheduleNames(Vec<String>),
     CalendarExport(Bytes),
     CalendarShare(Bytes),
+    CalendarMeetingReview(Option<crate::CalendarMeetingReview>),
     CalendarOrganizer(Option<IdentityId>),
     CalendarEvents(Vec<CalendarOccurrence>),
     CalendarEvent(Option<Box<CalendarEvent>>),
@@ -1969,6 +1977,13 @@ pub enum Command {
     /// invitation calendars stay; refusing the rest.
     DeleteCalendar {
         id: CalendarId,
+    },
+    /// Queue one reviewed REQUEST or CANCEL. The calendar changes only
+    /// once submission to all recipients is confirmed.
+    ReviseCalendarMeeting {
+        expected: Box<crate::CalendarMeetingReview>,
+        #[debug(skip)]
+        change: crate::CalendarMeetingChange,
     },
     /// Reserve alternatives locally, without sending or adding calendar events.
     HoldCalendarTimes {
@@ -5818,6 +5833,42 @@ mod tests {
         });
         round_trip(&Response::CalendarOrganizer(None));
         round_trip(&Response::CalendarOrganizer(Some(IdentityId::new(5))));
+        let meeting = crate::CalendarMeetingReview {
+            account: AccountId::new(2),
+            event: event.id,
+            instance: time.seconds,
+            identity: IdentityId::new(5),
+            sequence: 2,
+            version: [1; 32],
+            state: crate::CalendarMeetingState::Ready,
+        };
+        round_trip(&Query::CalendarMeetingReview {
+            account: meeting.account,
+            event: meeting.event,
+            instance: meeting.instance,
+        });
+        round_trip(&Response::CalendarMeetingReview(Some(meeting.clone())));
+        for change in [
+            crate::CalendarMeetingChange::Update {
+                start: time.seconds,
+                end: time.seconds + 3600,
+                location: Some("Meeting room".to_owned()),
+            },
+            crate::CalendarMeetingChange::Cancel,
+        ] {
+            let command = Command::ReviseCalendarMeeting {
+                expected: Box::new(meeting.clone()),
+                change,
+            };
+            assert!(!format!("{command:?}").contains("Meeting room"));
+            round_trip(&command);
+        }
+        assert!(
+            serde_json::from_str::<crate::CalendarMeetingChange>(
+                r#"{"Update":{"start":0,"end":1,"attendees":["unreviewed@example.org"]}}"#
+            )
+            .is_err()
+        );
         round_trip(&Query::CalendarReminder {
             token: "notice".to_owned(),
         });

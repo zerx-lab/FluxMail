@@ -38,6 +38,11 @@ pub(super) use relay::smtp_username;
 
 const MDN_SENT: &str = "$MDNSent";
 
+enum DraftCheck<'a> {
+    Merge(&'a mut super::contacts::MergeCheck),
+    Revision(&'a fluxmail_proto::CalendarMeetingReview),
+}
+
 enum Cancellation {
     Irreversible,
     RequestRemote,
@@ -450,7 +455,14 @@ impl Engine {
         queued: &mut Vec<OutboxId>,
     ) -> Result<(), Error> {
         let result = drafts.into_iter().try_for_each(|draft| {
-            let id = self.store_draft(draft, None, OutboxKind::Send, None, None, check.as_mut())?;
+            let id = self.store_draft(
+                draft,
+                None,
+                OutboxKind::Send,
+                None,
+                None,
+                check.as_mut().map(DraftCheck::Merge),
+            )?;
             // Record the committed prefix even when the final announcement
             // fails, or a worker has already filed and removed this entry.
             queued.push(id);
@@ -560,14 +572,14 @@ impl Engine {
         kind: OutboxKind,
         hold: Option<Hold>,
         engine_header: Option<DraftHeader>,
-        merge: Option<&mut super::contacts::MergeCheck>,
+        check: Option<DraftCheck<'_>>,
     ) -> Result<OutboxId, Error> {
         let sending = kind == OutboxKind::Send;
         let known = self
             .shared
             .submissions
             .smtp_features(draft.account, self.shared.clock.now());
-        let (identity, reply, can_reuse, original_settings) = {
+        let (identity, reply, can_reuse, original_settings, origin) = {
             let mut storage = self.shared.lock()?;
             let account = configured(&*storage, draft.account)?;
             // The settings event can still be on its way to the editor.
@@ -607,14 +619,26 @@ impl Engine {
             {
                 return Err(Error::MessageNotFound(id));
             }
+            let identity = choose_identity(&mut storage, &account, draft.identity)?;
+            let origin = if sending
+                && draft.invitation.is_some()
+                && draft.protection.is_none()
+                && draft.reply_to.is_none()
+                && !draft.require_tls
+            {
+                invitation::organizer::revision::route(&account, &identity)
+            } else {
+                None
+            };
             (
-                choose_identity(&mut storage, &account, draft.identity)?,
+                identity,
                 reply,
                 sending
                     && draft.protection.is_none()
                     && matches!(account.settings, Some(ServerSettings::Imap(_)))
                     && known.is_none_or(|features| features.burl_imap),
                 account.settings,
+                origin,
             )
         };
 
@@ -838,20 +862,24 @@ impl Engine {
                 &resolve,
             )?
         };
-        // Only a new, authored request can establish who organized the
-        // meeting. Ordinary calendar attachments and explicit UIDs cannot.
+        // Only a new, authored request or an engine-generated successor
+        // can establish who organized a meeting. A user-supplied UID cannot.
+        let revision = match &check {
+            Some(DraftCheck::Revision(review)) => Some(*review),
+            _ => None,
+        };
         let meeting = if sending
             && draft
                 .invitation
                 .as_ref()
-                .is_some_and(|new| new.uid.is_none())
+                .is_some_and(|new| new.uid.is_none() || revision.is_some())
             && draft.reply_of.is_none()
             && draft.forward_of.is_none()
             && outgoing.bcc.is_empty()
             && copies.is_empty()
         {
             prepared.as_ref().and_then(|request| {
-                invitation::organizer::queued(draft.account, identity.id, request)
+                invitation::organizer::queued(draft.account, identity.id, request, origin, revision)
             })
         } else {
             None
@@ -910,13 +938,24 @@ impl Engine {
                 {
                     return Err(sender_changed());
                 }
-                if let Some(check) = &merge {
-                    check.check(storage)?;
+                match &check {
+                    Some(DraftCheck::Merge(check)) => check.check(storage)?,
+                    Some(DraftCheck::Revision(expected)) => {
+                        if meeting.is_none() {
+                            return Err(Error::CalendarChanged);
+                        }
+                        invitation::organizer::revision::check_queue(
+                            storage,
+                            expected,
+                            self.shared.clock.now(),
+                        )?;
+                    }
+                    None => {}
                 }
                 Ok(None)
             },
         )?;
-        if let Some(check) = merge {
+        if let Some(DraftCheck::Merge(check)) = check {
             check.queued(&storage);
         }
         Ok(id)
@@ -1057,6 +1096,7 @@ impl Engine {
             Cancellation::Undo | Cancellation::Discard => {
                 give_up_filing(storage, &entry)?;
                 reopen_receipt(storage, &entry)?;
+                invitation::organizer::revision::abandon(storage, &entry)?;
                 storage.delete_outbox(id)?;
                 announce_outbox(storage)
             }
@@ -1100,7 +1140,7 @@ impl Engine {
     pub(super) fn retry_outgoing(&self, id: OutboxId) -> Result<(), Error> {
         let mut storage = self.shared.lock()?;
         let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
-        deliver::verify_submission(&storage, &entry)?;
+        deliver::verify_submission(&storage, &entry, self.shared.clock.now())?;
         // The retry gives up the checkpoint that tells so.
         let unanswered = unanswered(&entry);
         let phase = match retry_plan(
@@ -1597,6 +1637,7 @@ fn finish_cancel(storage: &mut Locked<'_>, entry: &OutboxEntry) -> Result<(), Er
     let id = entry.item.id;
     give_up_filing(storage, entry)?;
     reopen_receipt(storage, entry)?;
+    invitation::organizer::revision::abandon(storage, entry)?;
     // A failed read after deletion would lose the writer's only copy and
     // leave a caller thinking the cancellation failed. The lock keeps the
     // rest of the snapshot current through deletion and publication.

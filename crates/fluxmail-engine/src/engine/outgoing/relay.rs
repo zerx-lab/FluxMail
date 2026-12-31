@@ -138,6 +138,24 @@ impl Relay {
             })?;
             let take = kept.features.group_len(rest);
             let (group, later) = rest.split_at_checked(take).unwrap_or((rest, &[]));
+            // A formal update has exactly one confirmed version for all
+            // guests. Never send half a cancellation to fit an SMTP limit.
+            if !later.is_empty() && rest.len() == envelope.recipients.len() {
+                let check = || -> Result<(), Error> {
+                    let storage = route.ctx.lock()?;
+                    let entry = storage.outbox_entry(id)?.ok_or(Error::OutboxNotFound(id))?;
+                    if entry.meeting.is_some_and(|proof| proof.revision.is_some()) {
+                        return Err(super::invalid(
+                            "the server cannot take all meeting attendees at once",
+                        ));
+                    }
+                    Ok(())
+                };
+                check().map_err(|error| Failed {
+                    error,
+                    safe_to_retry: true,
+                })?;
+            }
             let outcome = if group.len() == envelope.recipients.len() {
                 kept.send(envelope, raw, url)
             } else {

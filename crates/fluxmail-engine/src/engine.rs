@@ -397,6 +397,13 @@ impl Engine {
             } => self
                 .calendar_share(&occurrence, zone.as_deref(), include_location)
                 .map(Response::CalendarShare),
+            Query::CalendarMeetingReview {
+                account,
+                event,
+                instance,
+            } => self
+                .calendar_meeting_review(account, event, instance)
+                .map(Response::CalendarMeetingReview),
             Query::CalendarOrganizer {
                 account,
                 event,
@@ -787,6 +794,9 @@ impl Engine {
             } => self
                 .calendar_import(calendar, &data.0, Some(expected))
                 .map(drop),
+            Command::ReviseCalendarMeeting { expected, change } => {
+                self.revise_calendar_meeting(&expected, change)
+            }
             Command::HoldCalendarTimes { hold, zone } => self.hold_calendar_times(*hold, &zone),
             Command::ChooseCalendarTime {
                 expected,

@@ -95,7 +95,8 @@ pub use autocrypt::{AutocryptPreference, DiscoveredKey, EncryptionRecommendation
 pub use bytes::Bytes;
 pub use calendar::{
     CALENDAR_UNDO_SECONDS, Calendar, CalendarEvent, CalendarEventDraft, CalendarEventId,
-    CalendarHold, CalendarId, CalendarImport, CalendarKind, CalendarOccurrence, CalendarPattern,
+    CalendarHold, CalendarId, CalendarImport, CalendarKind, CalendarMeetingChange,
+    CalendarMeetingReview, CalendarMeetingState, CalendarOccurrence, CalendarPattern,
     CalendarPreviewTime, CalendarReplyScope, CalendarSchedule, CalendarSlot, EventOverride,
     EventReminder, EventStatus, EventTime, EventZone, Invitation, InvitationMethod,
     InvitationResponse, InvitationState, MAX_CALENDAR_BYTES, NewInvitation, Participant,

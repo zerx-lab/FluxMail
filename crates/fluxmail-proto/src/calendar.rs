@@ -512,6 +512,42 @@ impl CalendarOccurrence {
     }
 }
 
+/// An organizer's view of one accepted, single meeting. The version binds
+/// the review to that exact meeting and sending mailbox. It is not authority:
+/// the engine reconstructs the actual sender, recipients and UID itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarMeetingReview {
+    pub account: AccountId,
+    pub event: CalendarEventId,
+    pub instance: i64,
+    pub identity: crate::IdentityId,
+    pub sequence: u32,
+    pub version: [u8; 32],
+    pub state: CalendarMeetingState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CalendarMeetingState {
+    Ready,
+    /// A change to this version is still in the outbox.
+    Pending,
+    /// Some or all recipients may already have the change.
+    Unconfirmed,
+}
+
+/// Only the time and place are editable. Times are UTC seconds for a
+/// timed meeting, or midnight civil dates (exclusive end) for all-day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CalendarMeetingChange {
+    Update {
+        start: i64,
+        end: i64,
+        location: Option<String>,
+    },
+    Cancel,
+}
+
 /// An invitation or a cancellation a draft sends as the organizer, from the
 /// draft's identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

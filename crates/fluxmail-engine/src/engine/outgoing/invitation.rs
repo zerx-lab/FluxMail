@@ -572,6 +572,11 @@ pub(super) fn remember_sent_invitation(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Re
     let now = ctx.shared.clock.now();
     let submitted = organizer::submitted(entry, &invitation, now);
     let mut storage = ctx.lock()?;
+    if entry.meeting.is_some_and(|proof| proof.revision.is_some()) && submitted.is_none() {
+        // Never portray a split, abandoned change as delivered to all.
+        organizer::revision::abandon(&mut storage, entry)?;
+        return Ok(());
+    }
     let record = remember(
         &mut storage,
         ctx.account,

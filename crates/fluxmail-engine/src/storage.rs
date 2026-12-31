@@ -1930,6 +1930,14 @@ pub trait Storage: Send {
         proof: InvitationProof,
     ) -> Result<bool, StorageError>;
 
+    /// Retire organizer actions if a change may have reached some guests
+    /// but an abandoned submission can no longer be reconciled.
+    fn forget_invitation_proof(
+        &mut self,
+        account: AccountId,
+        uid: &str,
+    ) -> Result<(), StorageError>;
+
     // Calendars
 
     /// Unexpired local holds, oldest first. The engine additionally scopes
@@ -2317,6 +2325,22 @@ pub struct CalendarReminderFire {
 pub struct InvitationProof {
     pub identity: IdentityId,
     pub digest: [u8; 32],
+    /// Only a known original mailbox can submit formal revisions. Neither
+    /// legacy metadata nor a protected message to be sent in clear qualifies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[u8; 32]>,
+    /// Only present in the outgoing queue, never on a confirmed version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<InvitationRevision>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitationRevision {
+    pub event: fluxmail_proto::CalendarEventId,
+    pub instance: i64,
+    pub version: [u8; 32],
+    pub start: i64,
+    pub cancel: bool,
 }
 
 /// What an account remembers of one calendar event, or one instance of a

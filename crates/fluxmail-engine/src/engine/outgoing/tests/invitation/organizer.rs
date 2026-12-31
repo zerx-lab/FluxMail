@@ -1,5 +1,7 @@
 use fluxmail_proto::{CalendarEventId, EmailAddress, IdentityFields, IdentityId, OutboxState};
 
+mod revision;
+
 use super::*;
 use crate::{OutboxPhase, RemoteErrorKind};
 

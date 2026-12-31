@@ -8088,6 +8088,25 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
     let proof = engine::InvitationProof {
         identity: identity.id,
         digest: [7; 32],
+        origin: None,
+        revision: None,
+    };
+    let legacy = serde_json::to_string(&proof).unwrap();
+    assert!(!legacy.contains("origin") && !legacy.contains("revision"));
+    assert_eq!(
+        serde_json::from_str::<engine::InvitationProof>(&legacy).unwrap(),
+        proof
+    );
+    let proof = engine::InvitationProof {
+        origin: Some([3; 32]),
+        revision: Some(engine::InvitationRevision {
+            event: fluxmail_proto::CalendarEventId::new(4),
+            instance: 90,
+            version: [2; 32],
+            start: 100,
+            cancel: true,
+        }),
+        ..proof
     };
     let event = invitation_record(ada.id, "");
     let theirs = invitation_record(bob.id, "");
@@ -8116,6 +8135,7 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
         None
     );
     let confirmed = engine::InvitationProof {
+        revision: None,
         digest: [8; 32],
         ..proof
     };
@@ -8137,6 +8157,18 @@ fn invitation_proofs_survive_restart_but_never_move_between_accounts_versions_or
         storage.invitation_proof(bob.id, &theirs.uid, "").unwrap(),
         None
     );
+
+    storage.forget_invitation_proof(bob.id, &event.uid).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        Some(confirmed)
+    );
+    storage.forget_invitation_proof(ada.id, &event.uid).unwrap();
+    assert_eq!(
+        storage.invitation_proof(ada.id, &event.uid, "").unwrap(),
+        None
+    );
+    assert!(storage.confirm_invitation(&event, confirmed).unwrap());
 
     let mut updated = event.clone();
     updated.attendees.first_mut().unwrap().participant.status = ParticipationStatus::Accepted;
