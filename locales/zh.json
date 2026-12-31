@@ -1608,6 +1608,7 @@
   "compose.replies.recent": "最近的已发副本 · %{date} %{time}",
   "compose.replies.keep_hint": "可先查看已有回复，或保留当前草稿。确实需要再次回复时再继续。",
   "compose.replies.view": "查看最近回复",
+  "compose.replies.other_account": "另一个账户里有对这封邮件的回复。请到发件箱查看详情。",
   "compose.replies.pending": "查看待发回复",
   "compose.replies.keep": "保留草稿",
   "compose.replies.send": "仍要回复",

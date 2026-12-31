@@ -70,12 +70,23 @@ pub(super) fn read(storage: &dyn Storage, source: ReplySource) -> Result<ReplyAc
         }
     }
     review.sent.sort_by_key(|row| (row.date, row.id));
-    for entry in storage.outbox(Some(account))? {
+    // An explicit reply can use another account's sending identity.
+    // A replacement draft, in contrast, belongs to its own account.
+    let scope = matches!(source, ReplySource::SavedDraft(_)).then_some(account);
+    for entry in storage.outbox(scope)? {
         if entry.item.kind != OutboxKind::Send
             || entry.item.state == OutboxState::Returned
             || entry.receipt_for.is_some()
             || entry.dispatch.is_some()
         {
+            continue;
+        }
+        if entry.item.account != account {
+            // Only a direct link to this local row crosses accounts.
+            // Message-IDs and their copies are never compared across them.
+            if source == ReplySource::Original(id) && entry.reply_of == Some(id) {
+                review.queued.push(entry.item.id);
+            }
             continue;
         }
         // Mirror store_draft: a restored answer can have no local reply_of

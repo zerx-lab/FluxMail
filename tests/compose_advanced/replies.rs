@@ -84,6 +84,15 @@ fn shared_reply_keeps_the_draft_and_opens_the_new_sent_copy() {
 
 #[test]
 fn shared_reply_checks_a_local_queued_copy_and_requires_explicit_continuation() {
+    check_queued(false);
+}
+
+#[test]
+fn a_different_sender_still_prompts_without_showing_their_outbox_details() {
+    check_queued(true);
+}
+
+fn check_queued(other_account: bool) {
     let dir = tempdir().unwrap();
     let mut app = begin(dir.path());
     let mut db = storage(dir.path());
@@ -91,13 +100,25 @@ fn shared_reply_checks_a_local_queued_copy_and_requires_explicit_continuation() 
         .messages(MessageScope::Role(MailboxRole::Inbox), None, 1)
         .unwrap()
         .remove(0);
+    let (account, sender) = if other_account {
+        let address = "partner@example.org";
+        let (owner, _) = db
+            .insert_account_with_identity(&NewAccount {
+                address: EmailAddress::parse(address).unwrap(),
+                display_name: "Partner".into(),
+            })
+            .unwrap();
+        (owner.id, address)
+    } else {
+        (original.account, "ada@example.org")
+    };
     db.enqueue_outbox(NewOutbox {
         compose: ComposeId(300),
-        account: original.account,
+        account,
         kind: OutboxKind::Send,
         subject: "Pending reply".into(),
         raw: b"Subject: Pending reply\r\n\r\nOK".to_vec(),
-        envelope: Envelope::new("ada@example.org", vec!["grace@example.org".into()]),
+        envelope: Envelope::new(sender, vec!["grace@example.org".into()]),
         to: vec![],
         replaces: None,
         reply_of: Some(original.id),
@@ -115,14 +136,15 @@ fn shared_reply_checks_a_local_queued_copy_and_requires_explicit_continuation() 
     choose(&mut app, "View queued replies");
     app.wait_until("queued copy", GONE, |s| s.dialogs().len() > previous)
         .unwrap();
-    assert!(
-        app.pending_dialog()
-            .unwrap()
-            .message
-            .as_deref()
-            .unwrap()
-            .contains("Pending reply")
-    );
+    let detail = app.pending_dialog().unwrap().message.as_deref().unwrap();
+    if other_account {
+        assert_eq!(
+            detail,
+            "Another account has a reply to this message. Check Outbox for details."
+        );
+    } else {
+        assert!(detail.contains("Pending reply"));
+    }
     choose(&mut app, "Keep draft");
     app.wait_until("review again", GONE, |s| s.enabled(SEND) == Ok(true))
         .unwrap();

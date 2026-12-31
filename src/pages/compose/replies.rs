@@ -159,17 +159,19 @@ impl Replies {
                         .open_reader(reply.id, nsh_core::t!("compose.replies.copy").into());
                 } else {
                     let mut details = Vec::new();
-                    for item in store
-                        .current_outbox()
-                        .await?
-                        .into_iter()
-                        .filter(|item| {
-                            item.account == current.account
-                                && item.state != OutboxState::Returned
-                                && current.queued.contains(&item.id)
-                        })
-                        .take(5)
-                    {
+                    let mut other_account = false;
+                    for item in store.current_outbox().await?.into_iter().filter(|item| {
+                        item.state != OutboxState::Returned && current.queued.contains(&item.id)
+                    }) {
+                        // An explicit local reply can be queued with another
+                        // sender. Leave that account's details in its outbox.
+                        if item.account != current.account {
+                            other_account = true;
+                            continue;
+                        }
+                        if details.len() >= 5 {
+                            continue;
+                        }
                         let at = item
                             .scheduled
                             .map_or(item.queued_at, |schedule| schedule.at);
@@ -184,6 +186,9 @@ impl Replies {
                             time = ui::day_time(at),
                             subject = item.subject
                         ));
+                    }
+                    if other_account {
+                        details.push(nsh_core::t!("compose.replies.other_account"));
                     }
                     if details.is_empty() {
                         details.push(nsh_core::t!("compose.replies.changed"));

@@ -1608,6 +1608,7 @@
   "compose.replies.recent": "Latest sent copy · %{date} %{time}",
   "compose.replies.keep_hint": "Review the other reply or keep your draft here. Continue only if another reply is needed.",
   "compose.replies.view": "View latest reply",
+  "compose.replies.other_account": "Another account has a reply to this message. Check Outbox for details.",
   "compose.replies.pending": "View queued replies",
   "compose.replies.keep": "Keep draft",
   "compose.replies.send": "Reply anyway",

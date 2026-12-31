@@ -3828,3 +3828,72 @@ fn sending_collects_the_recipients_and_the_sender_answered_as_contacts() {
     assert!(!bob.collected);
     assert_eq!(bob.uses, 2);
 }
+
+#[test]
+fn review_probe_outbox_cross_account_reply() {
+    let (fixture, account, smtp) = setup();
+    let second = fixture.configured_account("other@example.org").id;
+    fixture.server.deliver_raw("INBOX", b"From: Bob <bob@example.org>\r\nMessage-ID: <ticket@example.org>\r\nSubject: Help\r\n\r\nquestion", unseen());
+    let (engine, _) = start(&fixture, &smtp, Http::default());
+    // Both accounts see the same Message-ID on the scripted server.
+    // Their local rows must not be confused, even with the same recipient.
+    settled(&engine, account);
+    settled(&engine, second);
+    let original = latest(&engine, MailboxRole::Inbox);
+    let read = || {
+        engine
+            .reply_activity(fluxmail_proto::ReplySource::Original(original))
+            .unwrap()
+    };
+    let baseline = read();
+    let owner = baseline.account;
+    let alternate = if owner == account { second } else { account };
+    assert_ne!(owner, alternate);
+    assert!(baseline.comparable && baseline.queued.is_empty());
+    let submit = |id, compose, reviewed| {
+        engine.execute(Command::SendReviewedReply {
+            draft: Draft {
+                reply_of: Some(original),
+                compose: ComposeId(compose),
+                to: vec![person(None, "bob@example.org")],
+                bcc: vec![],
+                ..draft(id)
+            },
+            replaces: None,
+            timing: fluxmail_proto::ReplyTiming::Later {
+                at: 1_900_000_000,
+                server_hold: false,
+            },
+            reviewed: Box::new(reviewed),
+        })
+    };
+    submit(alternate, 100, baseline.clone()).unwrap();
+    assert_eq!(outbox(&engine).len(), 1);
+    let activity = read();
+    let outcome = submit(owner, 101, baseline);
+    assert!(
+        matches!(outcome, Err(Error::ReplyActivityChanged)),
+        "First direct reply has queued evidence {:?}; second submission {outcome:?}, pending messages {}",
+        activity.queued,
+        outbox(&engine).len()
+    );
+    assert_eq!(outbox(&engine).len(), 1);
+    assert_eq!(activity.queued, [outbox(&engine).first().unwrap().id]);
+    let unrelated = fixture
+        .storage
+        .messages(MessageScope::Role(MailboxRole::Inbox), None, 2)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.account == alternate)
+        .unwrap();
+    let other = engine
+        .reply_activity(fluxmail_proto::ReplySource::Original(unrelated.id))
+        .unwrap();
+    assert_eq!(other.parent, activity.parent);
+    assert!(other.queued.is_empty());
+    // The user can still deliberately continue after seeing the new entry.
+    submit(owner, 102, activity).unwrap();
+    assert_eq!(read().queued.len(), 2);
+    assert_eq!(outbox(&engine).len(), 2);
+    assert!(smtp.0.lock().unwrap().sends.is_empty());
+}
