@@ -457,6 +457,7 @@
   "calendar.file.format": "iCalendar 日历文件",
   "calendar.file.limit": "请选择不超过 8 MB 的日历文件。",
   "calendar.file.review": "导入到“%{name}”？",
+  "calendar.file.alarms_skipped": "另有 %{count} 个无法保留的提醒。",
   "calendar.file.detail": "将新增 %{add} 项，保留已有的 %{duplicates} 项，跳过 %{skipped} 项无效或不支持的日程。重复日程按整个系列计数。只写入本机，不发送邀请。",
   "calendar.file.confirm": "导入新日程",
   "calendar.file.no_changes": "没有新增日程。已有 %{duplicates} 项，跳过 %{skipped} 项无效或不支持的日程。",

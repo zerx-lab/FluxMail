@@ -23,7 +23,7 @@ use jiff::tz::TimeZone;
 use crate::{InvitationAttendee, InvitationRecord};
 
 /// `PRODID` of the objects the engine writes.
-const PRODID: &str = "-//FluxMail//Calendar//EN";
+pub(crate) const PRODID: &str = "-//FluxMail//Calendar//EN";
 
 /// The `METHOD` an iTIP object (and the `method` parameter of its part)
 /// names the method with.

@@ -661,6 +661,75 @@ fn period_starts_after(rule: &Rule, start: Date, step: i64, limit: Date) -> bool
     date.is_none_or(|date| date > limit)
 }
 
+/// The first period that can hold an instance at or after `since`: the ones
+/// before need no look, as a period says nothing of the next. A `COUNT` is
+/// counted from the start.
+fn first_step(rule: &Rule, start: Date, since: i64, zone: &TimeZone) -> i64 {
+    if rule.count.is_some() {
+        return 0;
+    }
+    // A wall clock and its instant are less than two days apart, in any zone
+    // and across any change of one.
+    let Some(date) = Timestamp::from_second(since).ok().and_then(|stamp| {
+        let day = stamp.to_zoned_datetime(zone.clone()).date();
+        date_from_ordinal(date_ordinal(day) - 2)
+    }) else {
+        return 0;
+    };
+    let days = date_ordinal(date) - date_ordinal(start);
+    let month = |date: Date| i64::from(date.year()) * 12 + i64::from(date.month());
+    let passed = match rule.freq {
+        Freq::Daily => days,
+        Freq::Weekly => {
+            let shift = (weekday_code(start.weekday()) - weekday_code(rule.wkst)).rem_euclid(7);
+            (days + shift).div_euclid(7)
+        }
+        Freq::Monthly => month(date) - month(start),
+        Freq::Yearly => i64::from(date.year()) - i64::from(start.year()),
+    };
+    passed.div_euclid(rule.interval).max(0)
+}
+
+/// How many days, at most, one period of the rule looks at.
+fn period_days(rule: &Rule) -> usize {
+    let picks_days = !rule.byday.is_empty() || !rule.bymonthday.is_empty();
+    match rule.freq {
+        Freq::Daily => 1,
+        Freq::Weekly => 7,
+        Freq::Monthly if picks_days => 31,
+        Freq::Monthly => 1,
+        Freq::Yearly if !picks_days => rule.bymonth.len().max(1),
+        Freq::Yearly if rule.bymonth.is_empty() => 366,
+        Freq::Yearly => 31 * rule.bymonth.len(),
+    }
+}
+
+/// The days that reading the instances of `event` in `[from, to)` looks at
+/// for its rule, counting no further than `limit`.
+pub(crate) fn work(event: &CalendarEvent, from: i64, to: i64, limit: usize) -> usize {
+    let reader = TimeZone::UTC;
+    let (Some(rule), Some(start_wall)) = (
+        event.recurrence.as_deref().and_then(parse_rule),
+        wall_of(&event.start, &reader),
+    ) else {
+        return 0;
+    };
+    let duration = instant(&event.end, &reader)
+        .saturating_sub(instant(&event.start, &reader))
+        .max(0);
+    let days = period_days(&rule);
+    each_instance(
+        &rule,
+        start_wall,
+        event.start.all_day,
+        &zone_of(&event.start, &reader),
+        (from.saturating_sub(duration), to),
+        limit.div_ceil(days).min(MAX_STEPS),
+        |_| {},
+    )
+    .saturating_mul(days)
+}
+
 fn until_allows(rule: &Rule, wall: DateTime, instant: i64) -> bool {
     match rule.until {
         None => true,
@@ -671,15 +740,17 @@ fn until_allows(rule: &Rule, wall: DateTime, instant: i64) -> bool {
 }
 
 /// Calls `visit` with the start of each instance `rule` gives an event that
-/// starts at `start_wall` in `zone`, in order, at least up to `to`.
+/// starts at `start_wall` in `zone`, in order, at least from `since` up to
+/// `to`. Returns the periods it looked at, at most `max_steps`.
 fn each_instance(
     rule: &Rule,
     start_wall: DateTime,
     all_day: bool,
     zone: &TimeZone,
-    to: i64,
+    (since, to): (i64, i64),
+    max_steps: usize,
     mut visit: impl FnMut(i64),
-) {
+) -> usize {
     let time: Time = start_wall.time();
     let until_date = match rule.until {
         Some(Until::Date(date)) => date,
@@ -711,9 +782,10 @@ fn each_instance(
         until_date
     };
     let mut yielded: u64 = 0;
-    let mut step = 0i64;
+    let mut visited = None;
+    let mut step = first_step(rule, start_wall.date(), since, zone);
     let mut steps = 0usize;
-    while steps < MAX_STEPS {
+    while steps < max_steps {
         steps += 1;
         if step > 0 && period_starts_after(rule, start_wall.date(), step, last_date) {
             break;
@@ -735,12 +807,16 @@ fn each_instance(
                 break;
             }
             yielded += 1;
-            visit(original);
+            // A day a zone left out resolves to the instant of the next.
+            if visited.replace(original) != Some(original) {
+                visit(original);
+            }
         }
         if rule.count.is_some_and(|count| yielded >= u64::from(count)) {
             break;
         }
     }
+    steps
 }
 
 /// Whether two times name the same instance.
@@ -830,8 +906,19 @@ pub(crate) fn expand(
     // A rule that cannot be read leaves the start as the one instance of the
     // series; what was removed or changed of it still applies.
     let rule = parse_rule(rule);
-    let instances = |to: i64, visit: &mut dyn FnMut(i64)| match &rule {
-        Some(rule) => each_instance(rule, start_wall, all_day, &event_zone, to, visit),
+    let instances = |since: i64, to: i64, visit: &mut dyn FnMut(i64)| match &rule {
+        Some(rule) => {
+            let span = (since, to);
+            each_instance(
+                rule,
+                start_wall,
+                all_day,
+                &event_zone,
+                span,
+                MAX_STEPS,
+                visit,
+            );
+        }
         None => visit(start_instant),
     };
 
@@ -846,54 +933,51 @@ pub(crate) fn expand(
             .entry(instant(&change.recurrence_id, reader))
             .or_insert(change);
     }
-    instances(to, &mut |original| {
-        let change = changes.get(&original).copied();
-        if exdates.contains(&original) || change.is_some_and(|change| change.cancelled) {
-            return;
-        }
+    // The instance the rule has at `original`, if it falls in the range.
+    let shown_at = |original: i64, change: Option<&EventOverride>| {
         let moved = change.and_then(|change| change.start.as_ref());
         let start = moved.map_or(original, |time| instant(time, reader));
         let end = change.and_then(|change| change.end.as_ref()).map_or_else(
             || start.saturating_add(duration),
             |time| instant(time, reader),
         );
-        if falls_in(start, end, from, to) {
+        falls_in(start, end, from, to).then(|| {
             let all_day = moved.map_or(all_day, |time| time.all_day);
             let mut item = occurrence(event, start, end, original, all_day, true);
             if let Some(change) = change {
                 apply_override(&mut item, change);
             }
-            occurrences.push(item);
+            item
+        })
+    };
+    instances(from.saturating_sub(duration), to, &mut |original| {
+        let change = changes.get(&original).copied();
+        if exdates.contains(&original) || change.is_some_and(|change| change.cancelled) {
+            return;
         }
+        occurrences.extend(shown_at(original, change));
     });
     // A single instance moved from outside the expanded range still shows in
     // the range it was moved to, when the rule has it.
     let shown: HashSet<i64> = occurrences.iter().map(|item| item.instance).collect();
     let mut moved_in: HashMap<i64, CalendarOccurrence> = HashMap::new();
     for (&original, &change) in &changes {
-        if change.cancelled || exdates.contains(&original) || shown.contains(&original) {
+        if change.cancelled
+            || exdates.contains(&original)
+            || shown.contains(&original)
+            || (change.start.is_none() && change.end.is_none())
+        {
             continue;
         }
-        let Some(start_time) = change.start.as_ref().or(change.end.as_ref()) else {
-            continue;
-        };
-        let moved_start = change
-            .start
-            .as_ref()
-            .map_or(original, |time| instant(time, reader));
-        let moved_end = change.end.as_ref().map_or_else(
-            || moved_start.saturating_add(duration),
-            |time| instant(time, reader),
-        );
-        if falls_in(moved_start, moved_end, from, to) {
-            let all_day = start_time.all_day;
-            let mut item = occurrence(event, moved_start, moved_end, original, all_day, true);
-            apply_override(&mut item, change);
+        if let Some(item) = shown_at(original, Some(change)) {
             moved_in.insert(original, item);
         }
     }
-    if let Some(last) = moved_in.keys().max().copied() {
-        instances(last, &mut |original| {
+    if let (Some(first), Some(last)) = (
+        moved_in.keys().min().copied(),
+        moved_in.keys().max().copied(),
+    ) {
+        instances(first, last, &mut |original| {
             occurrences.extend(moved_in.remove(&original));
         });
     }
@@ -1709,5 +1793,139 @@ mod tests {
                 stamp("2026-03-31T12:00:00Z")
             ]
         );
+    }
+
+    #[test]
+    fn a_series_from_long_ago_is_read_without_walking_up_to_the_range() {
+        let start = stamp("0001-01-01T09:00:00Z");
+        let event = event(utc(start), utc(start + 3600), Some("FREQ=DAILY"));
+        let from = stamp("2026-06-01T00:00:00Z");
+        let found = expand(&event, from, from + 30 * 86_400, &TimeZone::UTC);
+        assert_eq!(found.len(), 30);
+        assert_eq!(found.first().unwrap().start, from + 9 * 3600);
+    }
+
+    /// Skipping to the range gives what walking from the start gives.
+    #[test]
+    fn a_range_shows_what_the_whole_series_has_in_it() {
+        let rules = [
+            "FREQ=DAILY",
+            "FREQ=DAILY;INTERVAL=3",
+            "FREQ=DAILY;BYMONTH=2;BYMONTHDAY=28,29",
+            "FREQ=DAILY;UNTIL=20240229T120000Z",
+            "FREQ=WEEKLY",
+            "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;WKST=SU",
+            "FREQ=WEEKLY;INTERVAL=5;BYDAY=TU,TH;BYSETPOS=-1",
+            "FREQ=MONTHLY",
+            "FREQ=MONTHLY;INTERVAL=5",
+            "FREQ=MONTHLY;BYDAY=-1SU",
+            "FREQ=MONTHLY;INTERVAL=7;BYDAY=MO,FR;BYSETPOS=-1",
+            "FREQ=YEARLY",
+            "FREQ=YEARLY;INTERVAL=3;UNTIL=20280301",
+            "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=-1",
+            "FREQ=YEARLY;BYDAY=20MO",
+        ];
+        let wall = |text: &str, name: &str| {
+            let at = TimeZone::get(name)
+                .unwrap()
+                .to_timestamp(text.parse::<DateTime>().unwrap())
+                .unwrap();
+            EventTime {
+                seconds: at.as_second(),
+                zone: EventZone::Named(name.to_owned()),
+                all_day: false,
+            }
+        };
+        let starts = [
+            // A time the spring change skips and the autumn one repeats.
+            wall("2019-01-31T02:30:00", "America/New_York"),
+            // The day before the one Samoa left out.
+            wall("2011-12-29T10:00:00", "Pacific/Apia"),
+            EventTime {
+                seconds: stamp("2020-02-29T00:00:00Z"),
+                zone: EventZone::Floating,
+                all_day: true,
+            },
+            EventTime {
+                seconds: stamp("2021-12-31T23:30:00Z"),
+                zone: EventZone::Floating,
+                all_day: false,
+            },
+        ];
+        let reader = TimeZone::get("Europe/Berlin").unwrap();
+        for start in &starts {
+            for rule in rules {
+                let length = if start.all_day { 86_400 } else { 5_400 };
+                let end = EventTime {
+                    seconds: start.seconds + length,
+                    ..start.clone()
+                };
+                let mut event = event(start.clone(), end, Some(rule));
+                let until = start.seconds + 6 * 366 * 86_400;
+                // A window from before all of it is walked from the start.
+                let plain = expand(&event, i64::MIN, until, &reader);
+                // Instances moved far later, far earlier and made longer.
+                let moved = |at: usize, begin: Option<i64>, end: Option<i64>| {
+                    let item = plain.get(at)?;
+                    let time = |seconds| EventTime {
+                        seconds,
+                        zone: EventZone::Utc,
+                        all_day: item.all_day,
+                    };
+                    Some(EventOverride {
+                        recurrence_id: EventTime {
+                            seconds: item.instance,
+                            ..start.clone()
+                        },
+                        start: begin.map(|by| time(item.start + by * 86_400)),
+                        end: end.map(|by| time(item.end + by * 86_400)),
+                        summary: None,
+                        location: None,
+                        description: None,
+                        reminders: None,
+                        cancelled: false,
+                        attendees: Vec::new(),
+                        replace_attendees: false,
+                        inherit_answers: false,
+                        invited_addresses: Vec::new(),
+                        message: None,
+                    })
+                };
+                event.overrides = [
+                    moved(1, Some(400), Some(400)),
+                    moved(3, None, Some(300)),
+                    moved(plain.len().saturating_sub(2), Some(-500), Some(-500)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let whole = expand(&event, i64::MIN, until, &reader);
+                let check = |from: i64, to: i64| {
+                    let expected: Vec<_> = whole
+                        .iter()
+                        .filter(|item| falls_in(item.start, item.end, from, to))
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        expand(&event, from, to, &reader),
+                        expected,
+                        "{rule} from {start:?}, range {from}..{to}"
+                    );
+                };
+                for item in whole.iter().step_by(whole.len() / 200 + 1) {
+                    for edge in [item.start, item.end] {
+                        if edge < until {
+                            check(edge - 1, edge);
+                            check(edge, edge + 1);
+                        }
+                    }
+                }
+                let mut from = start.seconds - 3 * 86_400;
+                while from + 40 * 86_400 < until {
+                    check(from, from + 40 * 86_400);
+                    from += 37 * 86_400 + 3_601;
+                }
+            }
+        }
     }
 }

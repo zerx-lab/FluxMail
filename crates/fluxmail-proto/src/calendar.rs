@@ -450,6 +450,9 @@ pub struct CalendarImport {
     pub add: u32,
     pub duplicates: u32,
     pub skipped: u32,
+    /// The alarms of the added series that FluxMail cannot keep as reminders.
+    #[serde(default)]
+    pub alarms_skipped: u32,
 }
 
 /// Keep the in-process iCalendar preview and transfer bounded.

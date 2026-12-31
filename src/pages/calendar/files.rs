@@ -66,14 +66,22 @@ async fn load(store: Store, calendar: Calendar) -> Result<(), Message> {
         ));
         return Ok(());
     }
+    let mut detail = nsh_core::t!(
+        "calendar.file.detail",
+        add = report.add,
+        duplicates = report.duplicates,
+        skipped = report.skipped
+    );
+    if report.alarms_skipped > 0 {
+        detail.push('\n');
+        detail.push_str(&nsh_core::t!(
+            "calendar.file.alarms_skipped",
+            count = report.alarms_skipped
+        ));
+    }
     if ui::confirm_text(
         nsh_core::t!("calendar.file.review", name = calendar.name),
-        nsh_core::t!(
-            "calendar.file.detail",
-            add = report.add,
-            duplicates = report.duplicates,
-            skipped = report.skipped
-        ),
+        detail,
         "calendar.file.confirm",
     )
     .await?

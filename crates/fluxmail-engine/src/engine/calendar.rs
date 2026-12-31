@@ -589,15 +589,14 @@ fn unchanged(recurrence_id: EventTime) -> EventOverride {
 fn normalize_attendees(
     attendees: Vec<fluxmail_proto::Participant>,
 ) -> Vec<fluxmail_proto::Participant> {
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     let mut kept = Vec::new();
     for mut attendee in attendees {
         attendee.address = attendee.address.trim().to_owned();
         let key = attendee.address.to_ascii_lowercase();
-        if key.is_empty() || seen.contains(&key) {
+        if key.is_empty() || !seen.insert(key) {
             continue;
         }
-        seen.push(key);
         kept.push(attendee);
     }
     kept

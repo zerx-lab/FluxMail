@@ -1,52 +1,78 @@
 //! Bulk files use the invitation parser's time-zone resolver, but process
 //! each UID independently. An .ics file cannot issue an iTIP instruction.
 
-use super::{Component, Line, MAX_EXCEPTIONS, Zones, components, duration, read_event};
+use super::{
+    Component, Line, MAX_EXCEPTIONS, Zones, components, duration, naive_seconds, parse_written,
+    read_event,
+};
+use crate::invites::PRODID;
 use fluxmail_proto::{
     EventReminder, EventTime, EventZone, Invitation, InvitationMethod, MAX_CALENDAR_BYTES,
 };
 use std::collections::BTreeMap;
 
+/// The most guests an event of a file may name.
+const MAX_ATTENDEES: usize = 5_000;
+
 type AlarmList = Option<Vec<EventReminder>>;
+/// A series: the event with its reminders, each exception with its own and
+/// whether its guests replace the series', and the number of alarms that no
+/// reminder can stand for.
 pub(crate) type FileSeries = (
     Invitation,
     Vec<EventReminder>,
     Vec<(Invitation, AlarmList, bool)>,
+    u32,
 );
 
-fn alarms(event: &Component) -> AlarmList {
-    let mut kept = Vec::new();
-    for alarm in event.children("VALARM") {
-        let Some(action) = alarm.line("ACTION") else {
-            continue;
-        };
-        if !action.value.eq_ignore_ascii_case("DISPLAY") {
-            continue;
-        }
-        let Some(trigger) = alarm.line("TRIGGER") else {
-            continue;
-        };
+/// How long before the start `alarm` fires. An absolute trigger counts
+/// against `once`, the one instant the event starts at, when it has one.
+fn minutes_before(alarm: &Component, once: Option<&EventTime>) -> Option<u32> {
+    let trigger = alarm.line("TRIGGER")?;
+    let seconds = if let Some(offset) = duration(&trigger.value) {
         if trigger
             .param("RELATED")
             .is_some_and(|value| !value.eq_ignore_ascii_case("START"))
         {
+            return None;
+        }
+        offset.checked_neg()?
+    } else {
+        let at = parse_written(&trigger.value).filter(|at| at.utc)?;
+        // A whole day or a floating time is no instant.
+        let start = once.filter(|at| !at.all_day && at.zone != EventZone::Floating)?;
+        start.seconds.checked_sub(naive_seconds(at.time)?)?
+    };
+    if seconds % 60 != 0 {
+        return None;
+    }
+    u32::try_from(seconds / 60)
+        .ok()
+        .filter(|minutes| *minutes <= 4 * 7 * 24 * 60)
+}
+
+/// The reminders of `event`, and how many of its alarms are not among them.
+fn alarms(event: &Component, once: Option<&EventTime>) -> (AlarmList, u32) {
+    let mut kept = Vec::new();
+    let mut dropped = 0_u32;
+    for alarm in event.children("VALARM") {
+        let action = alarm.line("ACTION").map(|line| line.value.trim());
+        // Some calendars write `NONE` to say there is no alarm.
+        if action.is_some_and(|action| action.eq_ignore_ascii_case("NONE")) {
             continue;
         }
-        let Some(seconds) = duration(&trigger.value).and_then(i64::checked_neg) else {
-            continue;
-        };
-        if seconds % 60 != 0 {
-            continue;
-        }
-        if let Ok(minutes_before) = u32::try_from(seconds / 60)
-            && minutes_before <= 4 * 7 * 24 * 60
-        {
-            kept.push(EventReminder { minutes_before });
+        let shown = action.is_some_and(|action| {
+            action.eq_ignore_ascii_case("DISPLAY") || action.eq_ignore_ascii_case("AUDIO")
+        });
+        match shown.then(|| minutes_before(alarm, once)).flatten() {
+            Some(minutes_before) => kept.push(EventReminder { minutes_before }),
+            None => dropped = dropped.saturating_add(1),
         }
     }
     kept.sort_by_key(|alarm| alarm.minutes_before);
     kept.dedup();
-    (!kept.is_empty() || event.line("X-FLUXMAIL-NO-ALARMS").is_some()).then_some(kept)
+    let kept = (!kept.is_empty() || event.line("X-FLUXMAIL-NO-ALARMS").is_some()).then_some(kept);
+    (kept, dropped)
 }
 
 fn zone_resolved(line: &Line, at: &EventTime) -> bool {
@@ -56,6 +82,10 @@ fn zone_resolved(line: &Line, at: &EventTime) -> bool {
 /// Avoid quietly converting an unknown named zone to a floating event, or
 /// importing part of a recurrence as if that were the entire series.
 fn read(event: &Component, zones: &Zones) -> Option<Invitation> {
+    let guests = event.lines.iter().filter(|line| line.name == "ATTENDEE");
+    if guests.count() > MAX_ATTENDEES {
+        return None;
+    }
     let mut read = read_event(event, InvitationMethod::Publish, zones)?;
     if event.line("RDATE").is_some()
         || event.line("EXRULE").is_some()
@@ -123,6 +153,9 @@ pub(crate) fn read_file(raw: &[u8]) -> Option<(Vec<FileSeries>, u32)> {
     {
         found = true;
         let zones = Zones::of(calendar);
+        let own = calendar
+            .line("PRODID")
+            .is_some_and(|line| line.value.trim() == PRODID);
         let mut groups = BTreeMap::<String, Vec<&Component>>::new();
         for component in calendar.children("VEVENT") {
             if let Some(uid) = component.text("UID") {
@@ -150,23 +183,33 @@ pub(crate) fn read_file(raw: &[u8]) -> Option<(Vec<FileSeries>, u32)> {
                 skipped += 1;
                 continue;
             };
+            let mut dropped = 0_u32;
             let changes = components
                 .iter()
                 .filter(|e| e.line("RECURRENCE-ID").is_some())
                 .map(|e| {
-                    // This private marker has meaning only in a local file,
-                    // never while processing a mailed invitation or reply.
-                    let replace = e
-                        .line("X-FLUXMAIL-REPLACE-ATTENDEES")
-                        .is_some_and(|line| line.value.trim().eq_ignore_ascii_case("TRUE"));
-                    Some((read(e, &zones)?, alarms(e), replace))
+                    let change = read(e, &zones)?;
+                    // Other calendars list all the guests of an exception.
+                    // FluxMail's may list only those it changes, and marks a
+                    // whole list. The private marker has meaning only in a
+                    // local file, never in a mailed invitation or reply.
+                    let replace = (!own && !change.attendees.is_empty())
+                        || e.line("X-FLUXMAIL-REPLACE-ATTENDEES")
+                            .is_some_and(|line| line.value.trim().eq_ignore_ascii_case("TRUE"));
+                    let once = change.start.as_ref().or(change.recurrence_id.as_ref());
+                    let (reminders, lost) = alarms(e, once);
+                    dropped = dropped.saturating_add(lost);
+                    Some((change, reminders, replace))
                 })
                 .collect::<Option<Vec<_>>>();
             let Some(changes) = changes else {
                 skipped += 1;
                 continue;
             };
-            output.push((base, alarms(event).unwrap_or_default(), changes));
+            let once = base.start.as_ref().filter(|_| base.recurrence.is_none());
+            let (reminders, lost) = alarms(event, once);
+            dropped = dropped.saturating_add(lost);
+            output.push((base, reminders.unwrap_or_default(), changes, dropped));
         }
     }
     found.then_some((output, skipped))

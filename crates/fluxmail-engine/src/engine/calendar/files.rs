@@ -6,22 +6,39 @@ use super::*;
 use crate::parse::ical::{FileSeries, read_file};
 use fluxmail_proto::{Bytes, CalendarImport, MAX_CALENDAR_BYTES};
 
+/// Every read of the calendar walks each series anew. The most days the rules
+/// of one file may make that look at, over the range reminders are read in.
+const MAX_IMPORT_WORK: usize = 1_000_000;
+
 fn valid_time(at: &EventTime) -> bool {
     validate_time(at).is_ok() && invites::time_value(at).is_some()
 }
 
+/// Whether the range can be stored. A time of day may end as it starts.
 fn valid_range(start: &EventTime, end: &EventTime) -> bool {
     valid_time(start)
         && valid_time(end)
-        && end.seconds > start.seconds
         && end.all_day == start.all_day
+        && (end.seconds > start.seconds || (!start.all_day && end.seconds == start.seconds))
+}
+
+/// The end a file gives. Some producers write a one-day event as ending the
+/// day it starts.
+fn written_end(start: &EventTime, end: EventTime) -> EventTime {
+    if start.all_day && end.all_day && end.seconds == start.seconds {
+        default_end(start)
+    } else {
+        end
+    }
 }
 
 fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<CalendarEvent> {
-    let (base, reminders, changes) = series;
+    let (base, reminders, changes, _) = series;
     let summary = base.summary?.trim().to_owned();
     let start = base.start?;
-    let end = base.end.unwrap_or_else(|| default_end(&start));
+    let end = base
+        .end
+        .map_or_else(|| default_end(&start), |end| written_end(&start, end));
     let status = base.status.unwrap_or(EventStatus::Confirmed);
     if base.uid.trim().is_empty()
         || base.uid.chars().any(char::is_control)
@@ -43,13 +60,15 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
     let mut overrides = Vec::with_capacity(changes.len());
     for (change, alarms, replace_attendees) in changes {
         let instance = change.recurrence_id?;
+        let end = change
+            .end
+            .map(|end| written_end(change.start.as_ref().unwrap_or(&instance), end));
         if change.recurrence.is_some()
             || !change.exdates.is_empty()
             || instance.all_day != start.all_day
             || !valid_time(&instance)
             || change.start.as_ref().is_some_and(|at| !valid_time(at))
-            || change
-                .end
+            || end
                 .as_ref()
                 .is_some_and(|end| !valid_range(change.start.as_ref().unwrap_or(&instance), end))
             || change
@@ -65,7 +84,7 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
         overrides.push(EventOverride {
             recurrence_id: instance,
             start: change.start,
-            end: change.end,
+            end,
             summary: change.summary,
             location: change.location,
             description: change.description,
@@ -172,9 +191,20 @@ impl Engine {
             ..CalendarImport::default()
         };
         let mut events = Vec::with_capacity(series.len());
+        let (from, to) = (
+            now.saturating_sub(2 * 86_400),
+            now.saturating_add(370 * 86_400),
+        );
+        let mut work = MAX_IMPORT_WORK;
         for entry in series {
-            if let Some(event) = local_event(calendar, entry, now) {
-                events.push(event);
+            let dropped = entry.3;
+            let fits = local_event(calendar, entry, now).and_then(|event| {
+                let cost = recurrence::work(&event, from, to, work.saturating_add(1));
+                work = work.checked_sub(cost)?;
+                Some(event)
+            });
+            if let Some(event) = fits {
+                events.push((event, dropped));
             } else {
                 report.skipped += 1;
             }
@@ -194,9 +224,10 @@ impl Engine {
             .filter(|event| event.calendar == calendar)
             .map(|event| event.uid)
             .collect::<HashSet<_>>();
-        events.retain(|event| {
+        events.retain(|(event, dropped)| {
             if known.insert(event.uid.clone()) {
                 report.add += 1;
+                report.alarms_skipped = report.alarms_skipped.saturating_add(*dropped);
                 true
             } else {
                 report.duplicates += 1;
@@ -208,6 +239,7 @@ impl Engine {
                 return Err(Error::CalendarChanged);
             }
             if !events.is_empty() {
+                let events: Vec<_> = events.into_iter().map(|(event, _)| event).collect();
                 storage.import_calendar_events(&events)?;
                 storage.publish(Event::CalendarEventsChanged);
                 drop(storage);

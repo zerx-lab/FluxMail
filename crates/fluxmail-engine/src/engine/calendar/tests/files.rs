@@ -148,7 +148,8 @@ fn preview_is_read_only_and_a_stale_confirmation_cannot_duplicate_a_series() {
         CalendarImport {
             add: 1,
             skipped: 3,
-            duplicates: 0
+            duplicates: 0,
+            ..CalendarImport::default()
         }
     );
     assert!(occurrences(&engine, 1_767_225_600, 1_798_761_600).is_empty());
@@ -166,7 +167,8 @@ fn preview_is_read_only_and_a_stale_confirmation_cannot_duplicate_a_series() {
         CalendarImport {
             add: 0,
             skipped: 3,
-            duplicates: 1
+            duplicates: 1,
+            ..CalendarImport::default()
         }
     );
     let events = occurrences(&engine, 1_767_225_600, 1_798_761_600);
@@ -215,6 +217,7 @@ fn import_skips_unreadable_series_without_changing_the_other_meetings() {
             add: 1,
             skipped: 4,
             duplicates: 0,
+            ..CalendarImport::default()
         }
     );
     engine
@@ -303,6 +306,8 @@ fn file_round_trip_keeps_wall_times_exclusions_exceptions_and_local_reminders() 
         expected,
         CalendarImport {
             add: 1,
+            // A reminder cannot send mail.
+            alarms_skipped: 1,
             ..CalendarImport::default()
         }
     );
@@ -326,8 +331,12 @@ fn file_round_trip_keeps_wall_times_exclusions_exceptions_and_local_reminders() 
     assert!(text.lines().all(|line| line.len() <= 75));
     let (_other_fx, other) = super::engine();
     let target = local_calendar(&other);
+    let written = CalendarImport {
+        alarms_skipped: 0,
+        ..expected
+    };
     other
-        .calendar_import(target, &exported.0, Some(expected))
+        .calendar_import(target, &exported.0, Some(written))
         .unwrap();
     let dates = occurrences(&other, 1_767_225_600, 1_798_761_600);
     assert_eq!(events, dates);
@@ -344,7 +353,8 @@ fn local_rosters_follow_each_original_slot_through_a_move_clear_and_file_round_t
     let (_fx, app) = engine();
     let calendar = local_calendar(&app);
     let source = file(
-        "BEGIN:VEVENT\nUID:roster\nSUMMARY:Planning\nDTSTART:20260301T090000Z\n\
+        "PRODID:-//FluxMail//Calendar//EN\n\
+         BEGIN:VEVENT\nUID:roster\nSUMMARY:Planning\nDTSTART:20260301T090000Z\n\
          RRULE:FREQ=DAILY;COUNT=4\nATTENDEE;CN=Ada:mailto:ada@example.org\nEND:VEVENT\n\
          BEGIN:VEVENT\nUID:roster\nRECURRENCE-ID:20260302T090000Z\n\
          DTSTART:20260302T233000Z\nDTEND:20260303T003000Z\nSUMMARY:Later\n\
@@ -423,4 +433,175 @@ fn local_rosters_follow_each_original_slot_through_a_move_clear_and_file_round_t
     let (_other, reopened) = engine();
     import(&reopened, local_calendar(&reopened), &output);
     check(&reopened);
+}
+
+/// Imports `data` as reviewed.
+fn import(engine: &Engine, calendar: CalendarId, data: &Bytes) -> CalendarImport {
+    let review = preview(engine, calendar, data);
+    engine
+        .calendar_import(calendar, &data.0, Some(review))
+        .unwrap();
+    review
+}
+
+/// Every instance of 2026.
+fn of_2026(engine: &Engine) -> Vec<CalendarOccurrence> {
+    occurrences(engine, 1_767_225_600, 1_798_761_600)
+}
+
+#[test]
+fn a_file_brings_only_as_many_series_as_the_calendar_can_be_read_with() {
+    let (_fx, engine) = engine();
+    let series = |uid: &str, rule: &str| {
+        format!(
+            "BEGIN:VEVENT\nUID:{uid}\nSUMMARY:Old\nDTSTART:00010101T000000Z\n\
+             RRULE:{rule}\nEND:VEVENT\n"
+        )
+    };
+    // Each counted series has to be walked from the year 1.
+    let counted: String = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|uid| series(uid, "FREQ=DAILY;COUNT=4000000"))
+        .collect();
+    let review = preview(&engine, local_calendar(&engine), &file(&counted));
+    assert_eq!((review.add, review.skipped), (5, 1));
+    // One without a count starts at the range.
+    let open: String = (0..50)
+        .map(|uid| series(&format!("open-{uid}"), "FREQ=WEEKLY"))
+        .collect();
+    let review = preview(&engine, local_calendar(&engine), &file(&open));
+    assert_eq!((review.add, review.skipped), (50, 0));
+}
+
+#[test]
+fn import_refuses_a_guest_list_too_long_to_be_a_meeting() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let meeting = |uid: &str, guests: usize| {
+        let list: String = (0..guests)
+            .map(|n| format!("ATTENDEE:mailto:g{n}@example.org\n"))
+            .collect();
+        format!(
+            "BEGIN:VEVENT\nUID:{uid}\nSUMMARY:All hands\nDTSTART:20260301T090000Z\n\
+             {list}END:VEVENT\n"
+        )
+    };
+    let data = file(&(meeting("fits", 5_000) + &meeting("over", 5_001)));
+    let review = import(&engine, calendar, &data);
+    assert_eq!((review.add, review.skipped), (1, 1));
+    let events = of_2026(&engine);
+    assert_eq!(events.first().unwrap().attendees.len(), 5_000);
+}
+
+#[test]
+fn events_without_length_are_imported_and_shared() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let data = file(
+        "BEGIN:VEVENT\nUID:moment\nSUMMARY:Deadline\nDTSTART:20260301T090000Z\n\
+         DTEND:20260301T090000Z\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:day\nSUMMARY:Holiday\nDTSTART;VALUE=DATE:20260302\n\
+         DTEND;VALUE=DATE:20260302\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:day\nRECURRENCE-ID;VALUE=DATE:20260303\n\
+         DTSTART;VALUE=DATE:20260305\nDTEND;VALUE=DATE:20260305\nEND:VEVENT",
+    );
+    let review = import(&engine, calendar, &data);
+    assert_eq!((review.add, review.skipped), (2, 0));
+    let events = of_2026(&engine);
+    let lengths: Vec<_> = events.iter().map(|event| event.end - event.start).collect();
+    assert_eq!(lengths, [0, 86_400, 86_400]);
+    let shared = engine.query(share(events.first().unwrap(), false)).unwrap();
+    assert!(matches!(shared, Response::CalendarShare(_)));
+}
+
+#[test]
+fn import_keeps_the_alarms_it_can_and_counts_the_ones_it_cannot() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let alarm = |action: &str, trigger: &str| {
+        format!("BEGIN:VALARM\nACTION:{action}\nTRIGGER{trigger}\nEND:VALARM\n")
+    };
+    let once = [
+        alarm("AUDIO", ":-PT5M"),
+        alarm("DISPLAY", ";VALUE=DATE-TIME:20260301T084500Z"),
+        alarm("DISPLAY", ":PT9H"),
+        alarm("EMAIL", ":-PT1H"),
+        alarm("NONE", ";VALUE=DATE-TIME:19760401T005545Z"),
+    ]
+    .concat();
+    // An instant says nothing of the dates of a series but of one of them.
+    let absolute = alarm("DISPLAY", ";VALUE=DATE-TIME:20260301T084500Z");
+    let data = file(&format!(
+        "BEGIN:VEVENT\nUID:once\nSUMMARY:Once\nDTSTART:20260301T090000Z\n{once}END:VEVENT\n\
+         BEGIN:VEVENT\nUID:series\nSUMMARY:Series\nDTSTART:20260310T090000Z\n\
+         RRULE:FREQ=DAILY;COUNT=2\n{absolute}END:VEVENT"
+    ));
+    let review = import(&engine, calendar, &data);
+    assert_eq!((review.add, review.alarms_skipped), (2, 3));
+    let events = of_2026(&engine);
+    let reminders: Vec<Vec<u32>> = events
+        .iter()
+        .map(|event| event.reminders.iter().map(|r| r.minutes_before).collect())
+        .collect();
+    assert_eq!(reminders, [vec![5, 15], vec![], vec![]]);
+}
+
+#[test]
+fn another_calendars_exception_lists_all_its_guests() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let data = file(
+        "PRODID:-//Example//Calendar//EN\n\
+         BEGIN:VEVENT\nUID:team\nSUMMARY:Planning\nDTSTART:20260301T090000Z\n\
+         RRULE:FREQ=DAILY;COUNT=2\nATTENDEE:mailto:ada@example.org\n\
+         ATTENDEE:mailto:bo@example.org\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:team\nRECURRENCE-ID:20260302T090000Z\nDTSTART:20260302T090000Z\n\
+         ATTENDEE:mailto:ada@example.org\nEND:VEVENT",
+    );
+    import(&engine, calendar, &data);
+    let events = of_2026(&engine);
+    let guests: Vec<Vec<&str>> = events
+        .iter()
+        .map(|event| event.attendees.iter().map(|a| a.address.as_str()).collect())
+        .collect();
+    assert_eq!(
+        guests,
+        [
+            vec!["ada@example.org", "bo@example.org"],
+            vec!["ada@example.org"]
+        ]
+    );
+}
+
+#[test]
+fn an_exported_file_defines_the_zones_it_names() {
+    let (_fx, engine) = engine();
+    let calendar = local_calendar(&engine);
+    let data = file(
+        "BEGIN:VEVENT\nUID:weekly\nSUMMARY:Planning\nDTSTART;TZID=Europe/Berlin:20260315T093000\n\
+         DTEND;TZID=Europe/Berlin:20260315T103000\nRRULE:FREQ=WEEKLY;COUNT=40\n\
+         EXDATE;TZID=Europe/Berlin:20261025T093000\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:china\nSUMMARY:Call\nDTSTART;TZID=Asia/Shanghai:20260601T090000\n\
+         DTEND;TZID=Asia/Shanghai:20260601T100000\nEND:VEVENT",
+    );
+    import(&engine, calendar, &data);
+    let exported = engine.calendar_export(calendar, None).unwrap();
+    let text = String::from_utf8(exported.0).unwrap();
+    assert_eq!(text.matches("BEGIN:VTIMEZONE").count(), 2);
+    assert!(text.find("END:VTIMEZONE").unwrap() < text.find("BEGIN:VEVENT").unwrap());
+    // A reader that has only the definitions to go by gets the same times.
+    let renamed = text
+        .replace("Europe/Berlin", "Custom/West")
+        .replace("Asia/Shanghai", "Custom/East");
+    let (_other_fx, other) = super::engine();
+    let target = local_calendar(&other);
+    let review = import(&other, target, &Bytes(renamed.into_bytes()));
+    assert_eq!((review.add, review.skipped), (2, 0));
+    let times = |engine: &Engine| {
+        of_2026(engine)
+            .iter()
+            .map(|event| (event.uid.clone(), event.start, event.end))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times(&other), times(&engine));
 }
