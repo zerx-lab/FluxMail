@@ -47,6 +47,7 @@ fn series(
         all_day: false,
     };
     let exception = |day: i64, message| EventOverride {
+        transparent: None,
         recurrence_id: at(3600 + 86_400 * day),
         start: Some(at(7200 + 86_400 * day)),
         end: None,
@@ -62,6 +63,7 @@ fn series(
         message,
     };
     db.insert_calendar_event(&CalendarEvent {
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,
         uid: "daily@example.org".to_owned(),

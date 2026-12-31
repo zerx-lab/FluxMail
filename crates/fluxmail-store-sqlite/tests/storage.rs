@@ -7985,6 +7985,7 @@ fn outbox_replaces_only_an_unsent_reply_to_the_same_invitation_after_restart() {
         identity: identity.id,
         attendee: record.attendees.first().unwrap().participant.clone(),
         request: Box::new(fluxmail_proto::Invitation {
+            transparent: None,
             method: fluxmail_proto::InvitationMethod::Request,
             uid: record.uid.clone(),
             sequence: record.sequence,
@@ -12767,6 +12768,7 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         all_day: false,
     };
     let event = CalendarEvent {
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: calendar.id,
         uid: "uid-1@example.org".to_owned(),
@@ -12778,6 +12780,7 @@ fn calendars_and_events_persist_range_filtered_events_and_overrides() {
         recurrence: Some("FREQ=DAILY;COUNT=3".to_owned()),
         exdates: vec![at(1_000)],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(86_400 + 1_000),
             start: Some(at(86_400 + 2_000)),
             end: None,
@@ -13152,6 +13155,7 @@ fn an_account_deletion_takes_its_calendars_along_or_not_at_all() {
             .unwrap();
         storage
             .insert_calendar_event(&CalendarEvent {
+                transparent: false,
                 id: CalendarEventId::new(0),
                 calendar: calendar.id,
                 uid: "meet@example.org".to_owned(),

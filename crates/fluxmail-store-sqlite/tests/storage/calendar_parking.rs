@@ -24,6 +24,7 @@ fn meeting(cal: &Calendar, summary: &str) -> CalendarEvent {
         all_day: false,
     };
     CalendarEvent {
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar: cal.id,
         uid: "event-1@example.org".into(),

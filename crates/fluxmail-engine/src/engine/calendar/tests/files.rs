@@ -380,6 +380,7 @@ fn local_rosters_follow_each_original_slot_through_a_move_clear_and_file_round_t
         |meeting: &CalendarOccurrence, shift: i64, roster: Option<(i64, Vec<Participant>)>| {
             app.execute(Command::SaveCalendarEvent {
                 draft: CalendarEventDraft {
+                    transparent: None,
                     id: Some(meeting.event),
                     calendar,
                     recurrence_id: Some(at(meeting.instance)),
@@ -447,6 +448,45 @@ fn import(engine: &Engine, calendar: CalendarId, data: &Bytes) -> CalendarImport
 /// Every instance of 2026.
 fn of_2026(engine: &Engine) -> Vec<CalendarOccurrence> {
     occurrences(engine, 1_767_225_600, 1_798_761_600)
+}
+
+#[test]
+fn transparent_times_and_opaque_exceptions_round_trip_without_removing_alarms() {
+    let (_fx, calendar_engine) = engine();
+    let calendar = local_calendar(&calendar_engine);
+    let data = file(
+        "BEGIN:VEVENT\nUID:shift\nDTSTART:20260301T080000Z\nDTEND:20260301T090000Z\n\
+         RRULE:FREQ=DAILY;COUNT=3\nSUMMARY:Office notices\nTRANSP:transparent\n\
+         BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT10M\nEND:VALARM\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:shift\nRECURRENCE-ID:20260302T080000Z\nTRANSP:OPAQUE\n\
+         DTSTART:20260302T100000Z\nDTEND:20260302T110000Z\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:shift\nRECURRENCE-ID:20260303T080000Z\nSUMMARY:Other notices\nEND:VEVENT",
+    );
+    assert_eq!(import(&calendar_engine, calendar, &data).add, 1);
+    let check = |engine: &Engine| {
+        let events = of_2026(engine);
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e.blocks_time(None))
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert!(events.iter().all(|e| e.reminders.len() == 1));
+        assert!(
+            events
+                .iter()
+                .all(|e| !e.blocks_time(Some(ParticipationStatus::Declined)))
+        );
+    };
+    check(&calendar_engine);
+    let output = calendar_engine.calendar_export(calendar, None).unwrap();
+    let text = std::str::from_utf8(&output.0).unwrap();
+    assert_eq!(text.matches("TRANSP:TRANSPARENT").count(), 1);
+    assert_eq!(text.matches("TRANSP:OPAQUE").count(), 1);
+    let (_, fresh) = engine();
+    assert_eq!(import(&fresh, local_calendar(&fresh), &output).add, 1);
+    check(&fresh);
 }
 
 #[test]
@@ -683,6 +723,7 @@ fn an_event_without_length_reminds_at_its_start_once_and_can_be_edited() {
     let save = |end: i64| {
         engine.execute(Command::SaveCalendarEvent {
             draft: CalendarEventDraft {
+                transparent: None,
                 id: Some(held.id),
                 recurrence_id: None,
                 calendar,

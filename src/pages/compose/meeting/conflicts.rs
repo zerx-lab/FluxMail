@@ -1,7 +1,7 @@
 //! Look only at the writer's visible calendars. Do not disclose titles or
 //! notes of an overlapping event in the confirmation or the outgoing message.
 
-use fluxmail_proto::{CalendarEventId, CalendarOccurrence, EventTime, ParticipationStatus};
+use fluxmail_proto::{CalendarEventId, CalendarOccurrence, EventTime};
 use jiff::tz::TimeZone;
 use nsh_core::prelude::*;
 
@@ -90,8 +90,7 @@ impl Window {
             .iter()
             .filter(|event| {
                 self.overlaps(event)
-                    && calendar_answer(event, &calendars, &addresses)
-                        != Some(ParticipationStatus::Declined)
+                    && event.blocks_time(calendar_answer(event, &calendars, &addresses))
             })
             .count();
         Ok(if self.revision != store.calendar_revision() {

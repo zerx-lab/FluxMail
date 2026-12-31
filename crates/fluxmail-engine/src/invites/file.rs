@@ -312,6 +312,17 @@ fn event(
             property(out, name, &[], &escape(value));
         }
     }
+    // A missing property on an exception keeps following the series.
+    if let Some(free) = change.map_or(Some(base.transparent), |c| c.transparent) {
+        fold(
+            if free {
+                "TRANSP:TRANSPARENT"
+            } else {
+                "TRANSP:OPAQUE"
+            },
+            out,
+        );
+    }
     let status = if change.is_some_and(|c| c.cancelled) {
         EventStatus::Cancelled
     } else {

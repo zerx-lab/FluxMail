@@ -41,6 +41,7 @@ fn meeting(harness: &Harness, title: &str, alarm: bool) -> CalendarEvent {
         .storage
         .clone()
         .insert_calendar_event(&CalendarEvent {
+            transparent: false,
             id: CalendarEventId::new(0),
             calendar: invitations(harness).id,
             uid: "same-uid@example.org".to_owned(),

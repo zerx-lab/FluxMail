@@ -102,6 +102,7 @@ fn at(hour: i64) -> EventTime {
 /// An event of `calendar` that takes an hour, `hour` hours after New Year.
 fn hour_long(calendar: CalendarId, summary: &str, hour: i64) -> CalendarEvent {
     CalendarEvent {
+        transparent: false,
         id: CalendarEventId::new(0),
         calendar,
         uid: format!("{summary}@example.org"),
@@ -398,6 +399,51 @@ fn find_a_time_uses_real_gaps_between_overnight_events_and_invitations() {
 }
 
 #[test]
+fn an_event_marked_free_stays_on_the_calendar_but_leaves_its_hour_open() {
+    let dir = tempdir().unwrap();
+    let mut app = open(dir.path());
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Review").unwrap();
+    app.press("role:switch[Show as free]").unwrap();
+    save(&mut app);
+    app.wait_for(REVIEW).unwrap();
+    app.press(REVIEW).unwrap();
+    app.wait_for("Free").unwrap();
+    app.press("role:button[Edit event]").unwrap();
+    let toggle = "role:switch[Show as free]";
+    app.wait_for(toggle).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(toggle).unwrap().checked,
+        Some(nsh_core::Checked::True)
+    );
+    save(&mut app);
+    app.press(NEW).unwrap();
+    app.wait_for("label:Title").unwrap();
+    app.type_text("label:Title", "Planning").unwrap();
+    app.press("role:button[Find a time]").unwrap();
+    let time = "role:button[Use Tuesday, Jan 1, 2030, 9:00 AM – 10:00 AM]";
+    app.wait_for(time).unwrap();
+    app.press(time).unwrap();
+    save(&mut app);
+    drop(app);
+    let rows = stored(dir.path());
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|event| event.start.seconds == at(9).seconds)
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e.summary == "Review" && e.transparent && !e.reminders.is_empty())
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e.summary == "Planning" && !e.transparent)
+    );
+}
+
+#[test]
 fn find_a_time_on_a_phone_handles_all_day_blocks_and_rapid_week_changes() {
     let dir = tempdir().unwrap();
     let mut db = database(dir.path());
@@ -465,6 +511,7 @@ fn find_a_time_ignores_only_the_edited_instance_and_honours_moved_and_skipped_da
     let local = personal(&mut db);
     db.insert_calendar_event(&CalendarEvent {
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(24 + 9),
             start: Some(at(24 + 10)),
             end: Some(at(24 + 12)),
@@ -1105,6 +1152,7 @@ fn reuse_event_copies_the_overnight_exception_and_its_reminders_without_the_seri
             description: Some("Base description".to_owned()),
             location: Some("Office".to_owned()),
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(23)),
                 end: Some(at(25)),
@@ -2205,6 +2253,7 @@ fn weekly_standup(dir: &Path) {
 fn moved_to_a_room(week: i64) -> EventOverride {
     let usual = week * 7 * 24 + 9;
     EventOverride {
+        transparent: None,
         recurrence_id: at(usual),
         start: Some(at(usual + 1)),
         end: Some(at(usual + 2)),
@@ -2620,6 +2669,7 @@ fn event_zone_in_the_card_follows_a_moved_occurrence_and_names_both_dates() {
         start: new_york(4),
         end: new_york(5),
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: new_york(28),
             start: Some(EventTime {
                 zone: EventZone::Named("Asia/Tokyo".to_owned()),
@@ -2699,6 +2749,7 @@ fn a_series_dragged_to_whole_days_takes_its_changed_ones_along() {
     let week = 7 * 24;
     db.insert_calendar_event(&CalendarEvent {
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(week + 9),
             start: Some(at(week + 9)),
             end: Some(at(week + 10)),
@@ -2943,6 +2994,7 @@ fn whole_days_of_one_event_give_all_of_them_their_own_hours() {
         let own = personal(&mut db);
         db.insert_calendar_event(&CalendarEvent {
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(week + usual),
                 start: Some(at(week + moved)),
                 end: Some(at(week + moved + 1)),
@@ -3483,6 +3535,7 @@ fn open_moved_support_meeting(dir: &Path) -> (Headless, CalendarEvent) {
                 person("series-only@example.org", ParticipationStatus::Accepted),
             ],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(15)),
                 end: Some(at(17)),
@@ -4065,6 +4118,7 @@ fn an_invitation_says_whether_the_person_goes() {
         organizer: Some(person("ada@example.org", ParticipationStatus::Accepted)),
         attendees: vec![person("bo@example.org", ParticipationStatus::Accepted)],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(11),
             start: None,
             end: None,
@@ -4612,6 +4666,7 @@ fn editing_a_moved_meetings_roster_never_replaces_the_series_list() {
     db.insert_calendar_event(&CalendarEvent {
         attendees: vec![ada.clone()],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(24 + 9),
             start: Some(at(24 + 11)),
             end: None,
@@ -4725,6 +4780,7 @@ fn a_new_invitation_reviews_a_moved_local_meeting_without_sending_or_changing_th
             organizer: Some(person("chair@example.org", ParticipationStatus::Accepted)),
             attendees: vec![person("master@example.org", ParticipationStatus::Accepted)],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: at(9),
                 start: Some(at(15)),
                 end: Some(at(17)),
@@ -5264,6 +5320,7 @@ fn unverified_check_in_claim(dir: &Path) -> CalendarEvent {
         organizer: Some(person("support@example.org", ParticipationStatus::Accepted)),
         attendees: vec![attendee("series-only@example.org")],
         overrides: vec![EventOverride {
+            transparent: None,
             recurrence_id: at(9),
             start: Some(at(14)),
             end: Some(at(15)),

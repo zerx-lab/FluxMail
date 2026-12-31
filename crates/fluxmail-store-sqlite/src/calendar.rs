@@ -75,6 +75,7 @@ fn event_row(row: &sea_orm::QueryResult) -> Result<CalendarEvent, StorageError> 
     let reminders: String = column(row, "reminders")?;
     let message: Option<i64> = column(row, "message_id")?;
     Ok(CalendarEvent {
+        transparent: column::<i64>(row, "transparent")? != 0,
         id: CalendarEventId::new(column(row, "id")?),
         calendar: CalendarId::new(column(row, "calendar_id")?),
         uid: column(row, "uid")?,
@@ -98,7 +99,7 @@ fn event_row(row: &sea_orm::QueryResult) -> Result<CalendarEvent, StorageError> 
 
 const EVENT_COLUMNS: &str = "id, calendar_id, uid, summary, description, location, start_json, \
      end_json, recurrence, exdates, overrides, status, organizer, attendees, reminders, \
-     message_id, created, updated";
+     message_id, created, updated, transparent";
 
 pub(crate) fn calendars(db: &impl ConnectionTrait) -> Result<Vec<Calendar>, StorageError> {
     query(
@@ -276,13 +277,14 @@ fn event_values(event: &CalendarEvent) -> Result<Vec<Value>, StorageError> {
         Value::BigInt(event.message.map(MessageId::get)),
         event.created.into(),
         event.updated.into(),
+        i64::from(event.transparent).into(),
     ])
 }
 
 const INSERT_EVENT: &str = "INSERT INTO calendar_events (calendar_id, uid, summary, description, location, \
              start_json, end_json, start_seconds, end_seconds, recurrence, exdates, overrides, \
-             status, organizer, attendees, reminders, message_id, created, updated) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+             status, organizer, attendees, reminders, message_id, created, updated, transparent) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 fn active_calendar(db: &impl ConnectionTrait, id: CalendarId) -> Result<bool, StorageError> {
     Ok(!query(
@@ -358,7 +360,7 @@ pub(crate) fn update_calendar_event(
                 "UPDATE calendar_events SET calendar_id = ?, uid = ?, summary = ?, description = ?, \
              location = ?, start_json = ?, end_json = ?, start_seconds = ?, end_seconds = ?, \
              recurrence = ?, exdates = ?, overrides = ?, status = ?, organizer = ?, \
-             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ? WHERE id = ? AND {ACTIVE_EVENT}"
+             attendees = ?, reminders = ?, message_id = ?, created = ?, updated = ?, transparent = ? WHERE id = ? AND {ACTIVE_EVENT}"
             ),
             values.clone(),
         )?;

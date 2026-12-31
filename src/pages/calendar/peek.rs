@@ -798,7 +798,10 @@ pub(super) fn facts(
                         view()
                             .child(ui::card_text(move || when.date_text()))
                             .child((!hours.is_empty()).then(|| ui::card_detail(hours)))
-                            .child(elsewhere),
+                            .child(elsewhere)
+                            .child(occurrence.transparent.then(|| {
+                                ui::card_detail(nsh_core::t!("calendar.available.badge"))
+                            })),
                     )),
                 )
                 .child(super::followup::button(planner, occurrence))

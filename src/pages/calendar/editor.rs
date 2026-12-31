@@ -11,7 +11,6 @@ use std::rc::Rc;
 use fluxmail_proto::{
     CalendarEvent, CalendarEventDraft, CalendarEventId, CalendarId, CalendarKind,
     CalendarOccurrence, EventOverride, EventReminder, EventTime, EventZone, MessageId, Participant,
-    ParticipationStatus,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nsh_core::prelude::*;
@@ -53,6 +52,7 @@ pub(super) enum Edit {
         title: String,
         location: String,
         description: String,
+        transparent: bool,
         reminders: Vec<EventReminder>,
     },
     /// The whole event, and the occurrence of it that was pressed.
@@ -218,6 +218,7 @@ struct Fields {
     end: Option<i64>,
     all_day: bool,
     calendar: Option<CalendarId>,
+    transparent: bool,
     reminders: Rc<Vec<EventReminder>>,
     repeat: Repeat,
     count: String,
@@ -432,6 +433,7 @@ fn carried_start(
 /// Returns a move or a change to one occurrence to its previous state.
 pub(super) fn restored(event: &CalendarEvent) -> CalendarEventDraft {
     CalendarEventDraft {
+        transparent: None,
         id: Some(event.id),
         recurrence_id: None,
         calendar: event.calendar,
@@ -474,6 +476,7 @@ impl Fields {
                     end: None,
                     all_day: false,
                     calendar: chosen.or(calendar),
+                    transparent: false,
                     reminders: Rc::new(vec![EventReminder { minutes_before: 10 }]),
                     repeat: Repeat::Never,
                     count: String::new(),
@@ -481,6 +484,7 @@ impl Fields {
                 if let Edit::Reuse {
                     title,
                     location,
+                    transparent,
                     description,
                     reminders,
                     ..
@@ -489,6 +493,7 @@ impl Fields {
                     fields.title.clone_from(title);
                     fields.location.clone_from(location);
                     fields.description.clone_from(description);
+                    fields.transparent = *transparent;
                     fields.reminders = Rc::new(reminders.clone());
                 }
                 fields.take(*when);
@@ -509,6 +514,7 @@ impl Fields {
             end: instant(&event.end),
             all_day: false,
             calendar: Some(event.calendar),
+            transparent: event.transparent,
             reminders: Rc::new(event.reminders.clone()),
             repeat: Repeat::Never,
             count: String::new(),
@@ -551,6 +557,7 @@ impl Fields {
             location: occurrence.location.clone().unwrap_or_default(),
             description: occurrence.description.clone().unwrap_or_default(),
             attendees: Rc::new(occurrence.attendees.clone()),
+            transparent: occurrence.transparent,
             reminders: Rc::new(occurrence.reminders.clone()),
             ..Self::of(event)
         };
@@ -585,6 +592,7 @@ impl Fields {
             end,
             all_day,
             calendar: next.calendar,
+            transparent: kept(self.transparent, &old.transparent, &next.transparent),
             reminders: Rc::clone(&next.reminders),
             repeat: next.repeat,
             count: next.count.clone(),
@@ -784,6 +792,7 @@ impl Fields {
             let mut overrides = Vec::new();
             if self.attendees != initial.attendees {
                 overrides.push(EventOverride {
+                    transparent: None,
                     recurrence_id: instance.clone(),
                     start: None,
                     end: None,
@@ -800,6 +809,7 @@ impl Fields {
                 });
             }
             return Ok(CalendarEventDraft {
+                transparent: (self.transparent != initial.transparent).then_some(self.transparent),
                 id: Some(event.id),
                 recurrence_id: Some(instance),
                 calendar: event.calendar,
@@ -868,6 +878,7 @@ impl Fields {
             (!value.is_empty()).then(|| value.to_owned())
         };
         Ok(CalendarEventDraft {
+            transparent: Some(self.transparent),
             id: event.map(|event| event.id),
             recurrence_id: None,
             calendar,
@@ -1098,7 +1109,7 @@ fn blocks(planner: Planner, own: Option<Editing>, event: &CalendarOccurrence) ->
         event.event == own.id
             && (own.scope.get() == Scope::Series || event.instance == own.instance)
     });
-    !same && planner.answer(event) != Some(ParticipationStatus::Declined)
+    !same && event.blocks_time(planner.answer(event))
 }
 
 /// The clock, visible calendars and events can all change while the form
@@ -1209,6 +1220,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
     let start = signal(opening.start);
     let end = signal(opening.end);
     let all_day = signal(opening.all_day);
+    let transparent = signal(opening.transparent);
     let calendar = signal(opening.calendar);
     let reminders = signal(Rc::clone(&opening.reminders));
     let alarms = reminders::Panel::new(reminders);
@@ -1223,6 +1235,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
         end: end.get(),
         all_day: all_day.get(),
         calendar: calendar.get(),
+        transparent: transparent.get(),
         reminders: reminders.get(),
         repeat: repeat.get(),
         count: count.get(),
@@ -1289,6 +1302,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 end.set(fields.end);
                 all_day.set(fields.all_day);
                 calendar.set(fields.calendar);
+                transparent.set(fields.transparent);
                 reminders.set(fields.reminders);
                 repeat.set(fields.repeat);
                 count.set(fields.count);
@@ -1516,6 +1530,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
             end: end.get(),
             all_day: all_day.get(),
             calendar: None,
+            transparent: transparent.get(),
             reminders: Rc::default(),
             repeat: Repeat::Never,
             count: String::new(),
@@ -1655,7 +1670,7 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 ),
         )
         .child(when(
-            move || conflict.with(Option::is_some),
+            move || !transparent.get() && conflict.with(Option::is_some),
             move || ui::caution(move || conflict.get().unwrap_or_default()),
         ))
         .child(when(
@@ -1681,6 +1696,18 @@ fn form(planner: Planner, edit: Rc<Edit>) -> impl IntoElement {
                 .optional()
                 .disabled(locked)
                 .on_edit(edited),
+        )
+        .child(
+            ui::switch_row(
+                "calendar.available.toggle",
+                Some("calendar.available.hint"),
+                move || transparent.get(),
+                move |value| {
+                    transparent.set(value);
+                    edited();
+                },
+            )
+            .disabled(locked),
         )
         .child(roster.button(locked))
         .child(calendar_select(planner, calendar, move || {
@@ -1915,7 +1942,7 @@ fn choice_field(
 
 #[test]
 fn rebasing_keeps_guest_alert_and_count_edits_without_overwriting_a_new_answer() {
-    use fluxmail_proto::ParticipantRole;
+    use fluxmail_proto::{ParticipantRole, ParticipationStatus};
 
     let guest = Participant {
         address: "pat@example.org".into(),
@@ -1933,6 +1960,7 @@ fn rebasing_keeps_guest_alert_and_count_edits_without_overwriting_a_new_answer()
         end: None,
         all_day: false,
         calendar: None,
+        transparent: false,
         reminders: Rc::default(),
         repeat: Repeat::Weekly,
         count: "3".into(),

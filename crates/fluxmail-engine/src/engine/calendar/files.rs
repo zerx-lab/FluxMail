@@ -85,6 +85,7 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
             return None;
         }
         overrides.push(EventOverride {
+            transparent: change.transparent,
             recurrence_id: instance,
             start: change.start,
             end,
@@ -101,6 +102,7 @@ fn local_event(calendar: CalendarId, series: FileSeries, now: i64) -> Option<Cal
         });
     }
     Some(CalendarEvent {
+        transparent: base.transparent.unwrap_or_default(),
         id: CalendarEventId::new(0),
         calendar,
         uid: base.uid,
@@ -146,6 +148,7 @@ impl Engine {
             all_day: current.all_day,
         };
         let event = CalendarEvent {
+            transparent: current.transparent,
             id: current.event,
             calendar: current.calendar,
             uid: crate::compose::new_message_id("calendar@fluxmail"),

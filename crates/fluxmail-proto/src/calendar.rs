@@ -175,6 +175,10 @@ pub struct InvitationState {
 /// part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
+    /// The explicit iCalendar TRANSP property. Omission on an exception
+    /// inherits the series and an omitted edit keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
     pub method: InvitationMethod,
     /// The event's identity (`UID`), the same in every message about it.
     pub uid: String,
@@ -259,6 +263,10 @@ pub struct EventReminder {
 /// instance it replaces (`RECURRENCE-ID`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventOverride {
+    /// The explicit iCalendar TRANSP property. Omission on an exception
+    /// inherits the series and an omitted edit keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
     pub recurrence_id: EventTime,
     #[serde(default)]
     pub start: Option<EventTime>,
@@ -302,6 +310,9 @@ pub struct EventOverride {
 /// An event as a calendar holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEvent {
+    /// Show the event and deliver its reminders without reserving the time.
+    #[serde(default)]
+    pub transparent: bool,
     pub id: CalendarEventId,
     pub calendar: CalendarId,
     /// The iCalendar `UID`, the same across edits and in invitations.
@@ -340,6 +351,10 @@ pub struct CalendarEvent {
 /// makes a new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarEventDraft {
+    /// The explicit iCalendar TRANSP property. Omission on an exception
+    /// inherits the series and an omitted edit keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent: Option<bool>,
     #[serde(default)]
     pub id: Option<CalendarEventId>,
     /// The start of the instance an edit changes instead of the event; the
@@ -376,6 +391,9 @@ pub struct CalendarEventDraft {
 /// One instance of an event in a time range, recurring ones expanded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarOccurrence {
+    /// Show the event and deliver its reminders without reserving the time.
+    #[serde(default)]
+    pub transparent: bool,
     pub event: CalendarEventId,
     pub calendar: CalendarId,
     pub uid: String,
@@ -404,6 +422,15 @@ pub struct CalendarOccurrence {
     /// The reminders this occurrence uses.
     #[serde(default)]
     pub reminders: Vec<EventReminder>,
+}
+
+impl CalendarOccurrence {
+    /// Used by both the calendar planner and the invitation composer.
+    pub fn blocks_time(&self, answer: Option<ParticipationStatus>) -> bool {
+        !self.transparent
+            && self.status != EventStatus::Cancelled
+            && answer != Some(ParticipationStatus::Declined)
+    }
 }
 
 /// An invitation or a cancellation a draft sends as the organizer, from the

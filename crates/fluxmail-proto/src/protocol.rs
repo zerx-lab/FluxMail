@@ -3811,6 +3811,7 @@ mod tests {
                 references: vec!["m0@example.org".to_owned()],
             })),
             invitation: Some(Box::new(crate::Invitation {
+                transparent: None,
                 method: crate::InvitationMethod::Request,
                 uid: "event-1@example.com".to_owned(),
                 sequence: 2,
@@ -5671,6 +5672,7 @@ mod tests {
             read_only: false,
         };
         let event = CalendarEvent {
+            transparent: false,
             id: CalendarEventId::new(9),
             calendar: calendar.id,
             uid: "fluxmail-1@fluxmail".to_owned(),
@@ -5685,6 +5687,7 @@ mod tests {
             recurrence: Some("FREQ=WEEKLY;BYDAY=MO,TU".to_owned()),
             exdates: vec![time.clone()],
             overrides: vec![EventOverride {
+                transparent: None,
                 recurrence_id: time.clone(),
                 start: None,
                 end: None,
@@ -5739,6 +5742,7 @@ mod tests {
         round_trip(&Response::CalendarReminder(None));
         round_trip(&Response::Calendars(vec![calendar.clone()]));
         let occurrence = CalendarOccurrence {
+            transparent: false,
             event: event.id,
             calendar: calendar.id,
             uid: event.uid.clone(),
@@ -5782,6 +5786,7 @@ mod tests {
         }
         round_trip(&Response::CalendarEvent(Some(Box::new(event.clone()))));
         let draft = CalendarEventDraft {
+            transparent: None,
             id: Some(event.id),
             recurrence_id: None,
             calendar: calendar.id,
