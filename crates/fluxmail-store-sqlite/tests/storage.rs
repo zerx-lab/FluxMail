@@ -9837,6 +9837,39 @@ fn a_search_across_folders_lists_one_copy_of_a_message_on_every_page() {
 }
 
 #[test]
+fn short_search_chooses_a_matching_copy_before_paging_across_labels() {
+    let (mut storage, ada, inbox) = with_inbox();
+    let all = add_mailbox(&mut storage, ada.id, "All Mail", MailboxRole::All);
+    let rows = |subject: &str| {
+        [("g1", "a发票"), ("g2", subject), ("g3", "发函")]
+            .map(|(id, subject)| NewMessage {
+                subject: subject.to_owned(),
+                ..remote_message(id, 900)
+            })
+            .to_vec()
+    };
+    let archived = storage.insert_messages(all, rows("A发票")).unwrap().added;
+    let received = storage.insert_messages(inbox, rows("收据")).unwrap().added;
+    let [_, only, _]: &[_; 3] = archived.as_slice().try_into().unwrap();
+    let [both, _, letter]: &[_; 3] = received.as_slice().try_into().unwrap();
+    for scope in [SearchScope::All, SearchScope::Account(ada.id)] {
+        for needle in ["发票", "a发", "A发"] {
+            let expected = [both.id, only.id];
+            assert_eq!(paged(&storage, scope, &text(needle), 1).concat(), expected);
+            assert_eq!(storage.search_ids(scope, &text(needle)).unwrap(), expected);
+        }
+        assert_eq!(
+            find(&storage, scope, text("发")),
+            [letter.id, both.id, only.id]
+        );
+    }
+    assert_eq!(
+        find(&storage, SearchScope::Mailbox(inbox), text("发票")),
+        [both.id]
+    );
+}
+
+#[test]
 fn search_checks_originals_before_selecting_a_copy_and_applying_page_limits() {
     let (mut db, ada, inbox) = with_inbox();
     let archived = add_mailbox(&mut db, ada.id, "All Mail", MailboxRole::All);
