@@ -1,6 +1,8 @@
 //! A named rota can be picked from different downloads. Standard desktop
 //! imports retain only the digest of the selected file path. Confirm changes
 //! individually and never treat missing events as deletions.
+mod instances;
+
 use super::super::{Planner, editor, model};
 use crate::{
     i18n::tr,
@@ -265,19 +267,22 @@ fn stamp(time: &EventTime) -> Option<String> {
     ))
 }
 
-fn describe(event: &CalendarEvent) -> String {
-    let mut end = event.end.clone();
+fn range(start: &EventTime, end: &EventTime) -> String {
+    let mut end = end.clone();
     if end.all_day {
         end.seconds = end.seconds.saturating_sub(86_400);
     }
-    let first = stamp(&event.start).unwrap_or_default();
+    let first = stamp(start).unwrap_or_default();
     let last = stamp(&end).unwrap_or_default();
-    let time = if event.start.all_day && first == last {
+    if start.all_day && first == last {
         first
     } else {
         nsh_core::t!("calendar.range", start = first, end = last)
-    };
-    let mut lines = vec![event.summary.clone(), time];
+    }
+}
+
+fn describe(event: &CalendarEvent) -> String {
+    let mut lines = vec![event.summary.clone(), range(&event.start, &event.end)];
     if let Some(location) = &event.location {
         lines.push(location.clone());
     }
@@ -309,22 +314,6 @@ fn describe(event: &CalendarEvent) -> String {
             exceptions = event.overrides.len(),
             skipped = event.exdates.len()
         ));
-        for item in event.overrides.iter().take(8) {
-            let current = stamp(&item.recurrence_id).unwrap_or_default();
-            let to = if item.cancelled {
-                nsh_core::t!("calendar.schedule.cancelled")
-            } else {
-                item.start
-                    .as_ref()
-                    .and_then(stamp)
-                    .unwrap_or_else(|| current.clone())
-            };
-            lines.push(nsh_core::t!(
-                "calendar.schedule.moved",
-                old = current,
-                new = to
-            ));
-        }
     }
     // File text must not reorder the surrounding confirmation.
     lines.join("\n").replace(['\u{202e}', '\u{202d}'], "")
@@ -454,6 +443,7 @@ fn review(control: Control, state: Rc<Review>) -> impl IntoElement {
                                 .disabled(busy),
                             )
                             .child(ui::caption(uid))
+                            .child(instances::review(&plan, position, control.busy))
                             .child(old.map(|event| {
                                 view()
                                     .gap_1()
