@@ -1011,21 +1011,45 @@ fn a_broken_header_does_not_keep_an_archive_out_and_what_is_no_mail_is_counted()
     };
     assert_eq!((report.stored, report.left_out), (2, 1));
     assert!(report.failure.is_none());
+}
 
-    let separator = "From - Mon Dec  1 00:00:00 2025\r\n";
-    let file = format!(
-        "{separator}{}\r\n{separator}{BROKEN_HEADER}\r\n{separator}plain text\r\n",
-        with_id("first@x", "First")
-    );
+#[test]
+fn an_unquoted_from_line_of_a_body_stays_in_its_message_where_a_chunk_ends() {
+    let fx = Fixture::new();
+    let (_, mailbox) = local_archive(&fx, "ada@example.com");
+    let engine = Engine::new(fx.services(), crate::testing::manual_sync(50));
+    let separator = "From - Mon Dec  1 00:00:00 2025\n";
+    // Twenty messages are stored at a time: the last of them has the line.
+    let file: String = (0..22)
+        .map(|index| {
+            let tail = if index == 19 {
+                format!("\n{separator}the rest of it\n")
+            } else {
+                String::new()
+            };
+            format!("{separator}Subject: Mail {index}\n\nHello\n{tail}\n")
+        })
+        .collect();
+
     let reports = imports(&engine, || {
         import(&engine, mailbox, MessageFormat::Mbox, file.as_bytes()).unwrap();
     });
+
     let [report] = reports.as_slice() else {
         panic!("one report expected: {reports:?}");
     };
-    assert_eq!(report.left_out, 1);
-    assert_eq!(report.stored + report.skipped, 2);
-    assert!(report.failure.is_none());
+    assert_eq!((report.stored, report.left_out), (22, 0));
+    let listed = fx.storage.listing(mailbox);
+    let cut = listed
+        .iter()
+        .find(|message| message.subject == "Mail 19")
+        .unwrap();
+    let raw = fx.storage.message_body(cut.id).unwrap().unwrap();
+    assert!(
+        raw.ends_with(b"Hello\r\n\r\nFrom - Mon Dec  1 00:00:00 2025\r\nthe rest of it\r\n"),
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
 }
 
 #[test]

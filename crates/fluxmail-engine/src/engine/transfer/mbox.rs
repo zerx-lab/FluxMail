@@ -138,16 +138,21 @@ fn is_status_header(line: &[u8]) -> bool {
 }
 
 /// The messages of an mbox file, in order. The first one tells whether the
-/// file is mail at all; a later one that names no mail field is `None`, to be
-/// left out while the others come in.
-pub(super) fn read(data: &[u8]) -> Result<Vec<Option<Imported>>, Error> {
+/// file is mail at all. A later `From ` line starts a message only when a
+/// mail field follows it: some writers leave such a line of a body unquoted.
+pub(super) fn read(data: &[u8]) -> Result<Vec<Imported>, Error> {
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let mut messages: Vec<Vec<u8>> = Vec::new();
     let mut current: Option<Vec<u8>> = None;
     let mut after_blank = true;
+    let mut rest = data;
     for line in data.split_inclusive(|byte| *byte == b'\n') {
+        rest = rest.get(line.len()..).unwrap_or_default();
         let line = without_eol(line);
-        if after_blank && MessageFormat::is_mbox_separator(line) {
+        if after_blank
+            && MessageFormat::is_mbox_separator(line)
+            && (current.is_none() || MessageFormat::names_mail_field(rest))
+        {
             finish(&mut messages, current.replace(Vec::new()));
         } else if let Some(message) = current.as_mut() {
             push_line(message, unquote(line));
@@ -159,16 +164,16 @@ pub(super) fn read(data: &[u8]) -> Result<Vec<Option<Imported>>, Error> {
         after_blank = line.is_empty();
     }
     finish(&mut messages, current);
-    messages
-        .into_iter()
-        .enumerate()
-        .map(|(index, raw)| {
-            if index == 0 {
-                check_message(&raw)?;
-            }
-            Ok(is_member(&raw)?.then(|| imported(raw)))
-        })
-        .collect()
+    if messages
+        .first()
+        .is_some_and(|first| !MessageFormat::names_mail_field(first))
+    {
+        return Err(unrecognized());
+    }
+    for raw in &messages {
+        check_size(raw)?;
+    }
+    Ok(messages.into_iter().map(imported).collect())
 }
 
 fn check_size(raw: &[u8]) -> Result<(), Error> {
@@ -182,7 +187,7 @@ fn check_size(raw: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether `raw`, of an mbox file or a Maildir, is taken for a message.
+/// Whether `raw`, a file of a Maildir, is taken for a message.
 pub(super) fn is_member(raw: &[u8]) -> Result<bool, Error> {
     check_size(raw)?;
     Ok(MessageFormat::names_mail_field(raw))
@@ -192,11 +197,13 @@ pub(super) fn is_member(raw: &[u8]) -> Result<bool, Error> {
 fn check_message(raw: &[u8]) -> Result<(), Error> {
     check_size(raw)?;
     if !MessageFormat::has_mail_headers(raw) {
-        return Err(Error::InvalidTransfer(
-            "no recognizable mail headers".to_owned(),
-        ));
+        return Err(unrecognized());
     }
     Ok(())
+}
+
+fn unrecognized() -> Error {
+    Error::InvalidTransfer("no recognizable mail headers".to_owned())
 }
 
 /// The one message of an eml file.

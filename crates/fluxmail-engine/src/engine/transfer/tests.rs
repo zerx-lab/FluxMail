@@ -18,15 +18,6 @@ fn exported(sender: Option<&str>, raw: &[u8]) -> Vec<u8> {
     exported_with(sender, MessageFlags::default(), raw)
 }
 
-/// The messages of an mbox file none of which is left out.
-fn messages(file: &[u8]) -> Vec<mbox::Imported> {
-    mbox::read(file)
-        .unwrap()
-        .into_iter()
-        .map(Option::unwrap)
-        .collect()
-}
-
 #[test]
 fn a_message_starts_with_its_sender_and_date_and_says_its_flags() {
     let file = exported(Some("ada@example.org"), b"Subject: Hi\r\n\r\nHello\r\n");
@@ -71,7 +62,7 @@ fn every_combination_of_flags_survives_writing_and_reading() {
             flags,
             b"Subject: Hi\r\n\r\nHello\r\n",
         );
-        let read = messages(&file);
+        let read = mbox::read(&file).unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].flags, flags, "{bits:05b}");
     }
@@ -91,7 +82,7 @@ fn status_headers_the_message_carries_give_way_to_the_current_flags() {
         ),
         "{text}"
     );
-    let read = messages(text.as_bytes());
+    let read = mbox::read(text.as_bytes()).unwrap();
     assert_eq!(read[0].flags, answered);
 }
 
@@ -113,7 +104,7 @@ fn from_lines_are_quoted_one_level_deeper_and_read_back_exactly() {
     );
     assert_eq!(text.matches("\nFrom ").count() + 1, 2, "{text}");
 
-    let read = messages(&file);
+    let read = mbox::read(&file).unwrap();
     assert_eq!(read.len(), 2);
     // What was written is what comes back, behind the status headers.
     assert_eq!(read[0].raw, [UNFLAGGED, first].concat());
@@ -125,7 +116,7 @@ fn an_mboxo_file_reads_alike() {
     // mboxo quotes only the lines that are `From `, and a writer that does
     // not quote at all leaves a line that is no separator where it is.
     let file = b"From a@example.org Mon Dec  1 00:00:00 2025\nSubject: One\n\n>From quoted\nFrom the beginning of time\n\nFrom b@example.org Mon Dec  1 00:00:01 2025\nSubject: Two\n\nbody\n";
-    let read = messages(file);
+    let read = mbox::read(file).unwrap();
     assert_eq!(read.len(), 2);
     assert_eq!(
         read[0].raw,
@@ -141,7 +132,7 @@ Subject: Original\n\n\
 From now on at 10:30 check your mail.\n\n\
 From sample 10:30\nSubject: Example only\n\n\
 From a@x Thu, 1 Jul 1999 13:00:00 +0200\nSubject: Next\n\nDone\n";
-    let messages = messages(file);
+    let messages = mbox::read(file).unwrap();
     assert_eq!(messages.len(), 2);
     assert_eq!(
         messages.first().unwrap().raw,
@@ -167,7 +158,7 @@ fn status_headers_give_the_flags_and_deleted_is_dropped() {
         let file = format!(
             "From a@example.org Mon Dec  1 00:00:00 2025\n{headers}Subject: x\n\nStatus: R\n"
         );
-        messages(file.as_bytes()).remove(0).flags
+        mbox::read(file.as_bytes()).unwrap().remove(0).flags
     };
     let flags = read("Status: RO\n");
     assert!(flags.seen && !flags.answered && !flags.flagged);
@@ -188,22 +179,31 @@ fn legacy_headers_are_preserved_and_mislabeled_documents_are_not_mail() {
     let mut archive =
         b"\xef\xbb\xbfFrom - Wed Jan  1 10:00:00 2025\nSubject: One\n\nFrom now on: follow up.\n"
             .to_vec();
-    let read = messages(&archive);
-    assert_eq!(read.len(), 1);
+    let messages = mbox::read(&archive).unwrap();
+    assert_eq!(messages.len(), 1);
     assert!(
-        read.first()
+        messages
+            .first()
             .unwrap()
             .raw
             .ends_with(b"From now on: follow up.\r\n")
     );
-    // A later member that is no mail is left out, not the whole file.
+    // An unquoted `From ` line of the body does not cut the message short.
     archive.extend_from_slice(b"\nFrom - Wed Jan  1 11:00:00 2025\n%PDF-1.7\n");
-    let read = mbox::read(&archive).unwrap();
-    assert!(matches!(read.as_slice(), [Some(_), None]));
-    // The first one decides whether the file is mail.
+    let messages = mbox::read(&archive).unwrap();
+    assert_eq!(messages.len(), 1);
     assert!(
-        mbox::read(b"From - Wed Jan  1 10:00:00 2025\nSubject: One\nlost its indent\n").is_err()
+        messages
+            .first()
+            .unwrap()
+            .raw
+            .ends_with(b"\r\n\r\nFrom - Wed Jan  1 11:00:00 2025\r\n%PDF-1.7\r\n")
     );
+    // One broken header line of the first message does not refuse the file;
+    // a text without any mail field is still no mbox.
+    let broken = b"From - Wed Jan  1 10:00:00 2025\nSubject: One\nlost its indent\n";
+    assert_eq!(mbox::read(broken).unwrap().len(), 1);
+    assert!(mbox::read(b"From - Wed Jan  1 10:00:00 2025\nplain notes\n").is_err());
 }
 
 #[test]

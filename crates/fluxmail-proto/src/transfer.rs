@@ -340,8 +340,8 @@ pub struct ImportReport {
     /// Only an explicit retry can skip a message without a Message-ID,
     /// when it still has the same original in the same folder.
     pub skipped: u32,
-    /// Messages of an mbox file or a Maildir left out because none of their
-    /// header lines is a mail field.
+    /// Files of a Maildir left out because none of their header lines is a
+    /// mail field.
     #[serde(default)]
     pub left_out: u32,
     /// Messages among the [`stored`](Self::stored) that may be in the folder

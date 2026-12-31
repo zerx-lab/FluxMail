@@ -142,7 +142,7 @@ impl Engine {
         let (account, placement) = import_target(&*self.shared.lock()?, mailbox)?;
         let files = match format {
             MessageFormat::Mbox => mbox::read(data)?,
-            MessageFormat::Eml => vec![Some(mbox::read_eml(data)?)],
+            MessageFormat::Eml => vec![mbox::read_eml(data)?],
         };
         if files.is_empty() {
             return Err(Error::InvalidTransfer(
@@ -150,7 +150,7 @@ impl Engine {
             ));
         }
         // Refuse the whole file before any of it is stored.
-        for file in files.iter().flatten() {
+        for file in &files {
             let size = u64::try_from(file.raw.len()).unwrap_or(u64::MAX);
             if size > MAX_IMPORT_MESSAGE {
                 return Err(Error::TooLarge {
@@ -163,7 +163,7 @@ impl Engine {
             account,
             mailbox,
             placement,
-            files.into_iter().map(Ok),
+            files.into_iter().map(|file| Ok(Some(file))),
             &mut tally,
         );
         self.conclude_import(account, Some(mailbox), tally, done)
