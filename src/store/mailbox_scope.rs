@@ -69,6 +69,14 @@ impl Store {
                 known.insert(id, target.to_owned());
             });
         });
+        // Startup loads the queue before resolving a JMAP default. Resume
+        // only this account's still-present, matching deliveries once its
+        // actual mailbox is known. Never replay across a target change.
+        if previous.is_none() {
+            self.outbox.with_untracked(|items| {
+                self.observe_claim_queue(items.iter().filter(|item| item.account == id));
+            });
+        }
     }
 }
 

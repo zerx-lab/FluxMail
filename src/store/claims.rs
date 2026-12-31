@@ -471,8 +471,9 @@ impl Store {
         }
     }
 
-    pub(super) fn observe_claim_queue(self, items: &[OutboxItem]) {
-        if items.is_empty() {
+    pub(super) fn observe_claim_queue<'a>(self, items: impl IntoIterator<Item = &'a OutboxItem>) {
+        let mut items = items.into_iter().peekable();
+        if items.peek().is_none() {
             return;
         }
         let changed = self.claims.with_untracked(|book| {
