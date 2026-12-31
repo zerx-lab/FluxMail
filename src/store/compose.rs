@@ -869,13 +869,23 @@ impl Store {
 
     /// Queues a send held for `seconds` so it can be canceled with
     /// [`Self::cancel_outgoing`].
-    pub(crate) async fn send_with_undo(self, draft: Draft, seconds: u32) -> Result<(), Message> {
-        self.send(Command::SendWithUndo {
+    pub(crate) async fn send_reviewed_reply(
+        self,
+        draft: Draft,
+        seconds: u32,
+        reviewed: fluxmail_proto::ReplyActivity,
+    ) -> Result<(), Message> {
+        self.send(Command::SendReviewedReply {
             draft,
             replaces: None,
-            seconds,
+            timing: fluxmail_proto::ReplyTiming::WithUndo { seconds },
+            reviewed: Box::new(reviewed),
         })
         .await
+        .map_err(|error| match error {
+            Message::Conflict => Message::Label("compose.replies.changed"),
+            other => other,
+        })
     }
 
     /// Sends now what this device still holds for its undo window.

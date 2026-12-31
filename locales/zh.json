@@ -1199,6 +1199,7 @@
   "compose.replies.scheduled": "计划于 %{date} %{time} 发送 · %{subject}",
   "compose.replies.queued": "入队于 %{date} %{time} · %{subject}",
   "compose.replies.changed": "核对期间回复有变化。本次未发送，请查看最新回复后再试。",
+  "compose.replies.quick": "发送前请核对已有回复。已将输入的内容保留在写信窗口。",
   "compose.replies.unavailable": "暂时无法核对原信的回复。当前草稿已保留，请同步后再试。",
   "compose.mailbox.source_changed": "读取邮件时邮箱已切换，请核对原邮件后再试。",
   "compose.mailbox.title": "在所选邮箱中继续编辑这封草稿？",

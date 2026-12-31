@@ -1199,6 +1199,7 @@
   "compose.replies.scheduled": "Scheduled for %{date} %{time} · %{subject}",
   "compose.replies.queued": "Queued %{date} %{time} · %{subject}",
   "compose.replies.changed": "Replies changed during review. Nothing was sent. Check the latest replies and try again.",
+  "compose.replies.quick": "Check earlier replies before sending. Your text is in the composer.",
   "compose.replies.unavailable": "Couldn’t check the original message for replies. Your draft is still here. Sync and try again.",
   "compose.mailbox.source_changed": "The mailbox changed while the message was loading. Check the original message before trying again.",
   "compose.mailbox.title": "Keep this draft in the selected mailbox?",
