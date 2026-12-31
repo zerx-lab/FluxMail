@@ -105,6 +105,32 @@ async fn verify(store: Store) {
         account: ACCOUNT,
     });
     assert!(stage() == Stage::Sent);
+    // The same local row number can be reused when switching databases.
+    // A saved draft is not the send we previously verified.
+    let fourth = send(94);
+    let mut saved = fourth.clone();
+    saved.kind = OutboxKind::SaveDraft;
+    store.apply(Event::OutboxChanged(vec![saved]));
+    store.apply(Event::OutgoingCanceled {
+        id: fourth.id,
+        account: ACCOUNT,
+    });
+    assert!(stage() == Stage::Queued);
+
+    // Even within one batch the terminal event belongs to the specific
+    // queued version we last saw, not the newest reuse of its row id.
+    let prior = send(95);
+    store.apply(Event::OutboxChanged(Vec::new()));
+    let recent = send(95);
+    assert_ne!(prior.compose, recent.compose);
+    store.apply(Event::OutboxChanged(vec![prior]));
+    store.apply(Event::MessageSent {
+        id: recent.id,
+        account: ACCOUNT,
+    });
+    let log = latest();
+    assert!(log.deliveries.iter().rev().nth(1).unwrap().stage == Stage::Sent);
+    assert!(stage() == Stage::Queued);
     let third = send(93);
     let mut replacement = third.clone();
     replacement.queued_at += 1;

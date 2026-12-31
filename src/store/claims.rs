@@ -8,7 +8,10 @@ use fluxmail_proto::{
 use nsh_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use super::{ComposeSender, Message, Store, mailbox_scope::MailboxKey};
 
@@ -158,12 +161,17 @@ struct Attempt {
     existing: HashSet<OutboxId>,
 }
 
+struct Verified {
+    batch: String,
+    signature: Vec<u8>,
+}
+
 #[derive(Default)]
 pub(super) struct Monitor {
     attempts: HashMap<ComposeId, Attempt>,
     // Only items verified during this app session may receive a
     // terminal event. An absent queue row is never proof of sending.
-    verified: HashMap<(AccountId, OutboxId), String>,
+    verified: HashMap<(AccountId, OutboxId), Verified>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,16 +195,21 @@ impl Book {
     }
 
     fn record(
-        &mut self,
+        book: &mut Cow<'_, Self>,
         item: &OutboxItem,
         scope: &MailboxKey,
         watch: &mut Monitor,
         epoch: u64,
-    ) -> bool {
-        if item.kind != OutboxKind::Send {
-            return false;
-        }
+    ) {
         let key = (item.account, item.id);
+        // A different row, including a saved draft, can reuse an outbox id.
+        // Revoke the prior association before considering this snapshot.
+        watch.verified.remove(&key);
+        if item.kind != OutboxKind::Send {
+            return;
+        }
+        let signature = signature(item);
+        let stage = Stage::of(item);
         let attempt = watch.attempts.get(&item.compose).filter(|a| {
             a.sender.account == item.account
                 && a.sender.mailbox == epoch
@@ -204,7 +217,7 @@ impl Book {
                 && a.subject == item.subject
         });
         if let Some(attempt) = attempt
-            && let Some(batch) = self.0.iter_mut().find(|b| {
+            && let Some(batch) = book.to_mut().0.iter_mut().find(|b| {
                 b.id == attempt.track.id && &b.scope == scope && b.account == item.account
             })
         {
@@ -214,40 +227,57 @@ impl Book {
                 from: attempt.sender.address.to_string(),
                 subject: item.subject.clone(),
                 files: attempt.names.clone(),
-                stage: Stage::of(item),
+                stage,
                 supplement: attempt.track.supplement,
                 invoices: attempt.track.invoices.clone(),
-                signature: signature(item),
+                signature: signature.clone(),
             });
-            if Stage::of(item).active() {
-                watch.verified.insert(key, batch.id.clone());
+            if stage.active() {
+                watch.verified.insert(
+                    key,
+                    Verified {
+                        batch: batch.id.clone(),
+                        signature,
+                    },
+                );
             }
             watch.attempts.remove(&item.compose);
-            return true;
+            return;
         }
-        watch.verified.remove(&key);
-        for batch in self
+        for (i, batch) in book
             .0
-            .iter_mut()
+            .iter()
+            .enumerate()
             .rev()
-            .filter(|b| b.account == item.account && &b.scope == scope)
+            .filter(|(_, b)| b.account == item.account && &b.scope == scope)
         {
-            let Some(row) = batch.deliveries.iter_mut().rev().find(|d| {
-                d.outbox == item.id && d.stage.active() && d.signature == signature(item)
-            }) else {
+            let Some((j, row)) =
+                batch.deliveries.iter().enumerate().rev().find(|(_, d)| {
+                    d.outbox == item.id && d.stage.active() && d.signature == signature
+                })
+            else {
                 continue;
             };
-            let stage = Stage::of(item);
             if stage.active() {
-                watch.verified.insert(key, batch.id.clone());
+                watch.verified.insert(
+                    key,
+                    Verified {
+                        batch: batch.id.clone(),
+                        signature,
+                    },
+                );
             }
-            if stage != row.stage {
-                row.stage = stage;
-                return true;
+            if stage != row.stage
+                && let Some(line) = book
+                    .to_mut()
+                    .0
+                    .get_mut(i)
+                    .and_then(|batch| batch.deliveries.get_mut(j))
+            {
+                line.stage = stage;
             }
-            return false;
+            return;
         }
-        false
     }
 }
 
@@ -325,7 +355,14 @@ impl Store {
             return Err(CHANGED);
         };
         book.0.remove(index);
-        book.save(self)
+        book.save(self)?;
+        self.claim_monitor.with(|watch| {
+            watch.verified.retain(|_, item| item.batch != prior.id);
+            watch
+                .attempts
+                .retain(|_, attempt| attempt.track.id != prior.id);
+        });
+        Ok(())
     }
 
     pub(crate) fn start_claim_delivery(
@@ -387,7 +424,7 @@ impl Store {
                 }
             }
             Event::MessageSent { id, account } | Event::OutgoingCanceled { id, account } => {
-                let Some(batch) = self
+                let Some(verified) = self
                     .claim_monitor
                     .with(|watch| watch.verified.remove(&(*account, *id)))
                 else {
@@ -401,14 +438,13 @@ impl Store {
                     .iter_mut()
                     .find(|b| {
                         b.account == *account
-                            && b.id == batch
+                            && b.id == verified.batch
                             && self.task_scope(*account).as_ref() == Some(&b.scope)
                     })
                     .and_then(|b| {
-                        b.deliveries
-                            .iter_mut()
-                            .rev()
-                            .find(|d| d.outbox == *id && d.stage.active())
+                        b.deliveries.iter_mut().rev().find(|d| {
+                            d.outbox == *id && d.stage.active() && d.signature == verified.signature
+                        })
                     })
                 else {
                     return;
@@ -425,25 +461,47 @@ impl Store {
     }
 
     pub(super) fn observe_claim_queue(self, items: &[OutboxItem]) {
-        if items.is_empty()
-            || self
-                .claims
-                .with_untracked(|b| b.as_ref().is_none_or(|b| b.0.is_empty()))
-        {
+        if items.is_empty() {
             return;
         }
-        let Some(mut book) = self.claims.get_untracked() else {
-            return;
-        };
-        let mut changed = false;
-        self.claim_monitor.with(|watch| {
-            for item in items {
-                if let Some(scope) = self.task_scope(item.account) {
-                    changed |= book.record(item, &scope, watch, self.sender_epoch(item.account));
+        let changed = self.claims.with_untracked(|book| {
+            let source = book.as_ref().filter(|b| !b.0.is_empty())?;
+            // A long claim register may contain thousands of invoices.
+            // Unrelated jobs and unchanged progress must not copy or save it.
+            let pending: HashSet<_> = source
+                .0
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .deliveries
+                        .iter()
+                        .filter(|d| d.stage.active())
+                        .map(move |d| (batch.account, d.outbox))
+                })
+                .collect();
+            let mut next = Cow::Borrowed(source);
+            self.claim_monitor.with(|watch| {
+                for item in items {
+                    if (pending.contains(&(item.account, item.id))
+                        || watch.attempts.contains_key(&item.compose))
+                        && let Some(scope) = self.task_scope(item.account)
+                    {
+                        Book::record(
+                            &mut next,
+                            item,
+                            &scope,
+                            watch,
+                            self.sender_epoch(item.account),
+                        );
+                    }
                 }
+            });
+            match next {
+                Cow::Owned(book) => Some(book),
+                Cow::Borrowed(_) => None,
             }
         });
-        if changed {
+        if let Some(book) = changed {
             self.save_observation(book);
         }
     }
