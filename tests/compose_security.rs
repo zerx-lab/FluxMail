@@ -6,6 +6,8 @@
 
 #[path = "compose_security/directory.rs"]
 mod directory;
+#[path = "compose_security/history.rs"]
+mod history;
 #[path = "compose_security/meeting.rs"]
 mod meeting;
 

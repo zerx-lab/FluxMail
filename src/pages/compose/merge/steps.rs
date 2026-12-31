@@ -90,6 +90,8 @@ impl Merge {
         match step {
             // These steps scroll by themselves.
             Step::Template => self.template_step(fill),
+            Step::History => self.history_step(fill),
+            Step::Delivery => self.delivery_step(fill),
             Step::Results => self.results_step(fill),
             Step::RetryPeople => self.retry_people_step(fill),
             Step::Team | Step::Groups | Step::People => self.directory_step(step, fill),
@@ -822,6 +824,8 @@ impl Merge {
     fn footer(self, step: Step) -> impl IntoElement {
         let back = match step {
             Step::Template | Step::Results => None,
+            Step::History => Some(self.history.back.get_untracked()),
+            Step::Delivery => Some(Step::History),
             Step::RetryPeople => Some(Step::Results),
             Step::Table => Some(Step::Template),
             Step::Team | Step::Groups => Some(Step::Table),
@@ -834,6 +838,8 @@ impl Merge {
         let next =
             |label: &'static str| ui::sized_button(Variant::Primary, ButtonSize::Md, tr(label));
         let forward = match step {
+            Step::History => self.history_controls(),
+            Step::Delivery => self.delivery_controls(),
             Step::Template => next("compose.merge.next")
                 .disabled(move || self.template.with(Option::is_none))
                 .on_press(move || self.go(Step::Table))
@@ -945,6 +951,12 @@ impl Merge {
                 .justify_end()
                 .flex_1()
                 .gap_2()
+                .child(matches!(step, Step::Template | Step::Results).then(|| {
+                    ui::sized_button(Variant::Outline, ButtonSize::Md, tr("compose.history.open"))
+                        .disabled(self.busy)
+                        .on_press(move || self.open_history(step))
+                        .into_element()
+                }))
                 .child(back.map(|step| {
                     ui::sized_button(Variant::Outline, ButtonSize::Md, tr("compose.merge.back"))
                         .disabled(self.busy)

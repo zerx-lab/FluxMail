@@ -3,6 +3,7 @@
 //! reads nor changes; only the sender is shared.
 
 mod directory;
+mod history;
 mod individual;
 mod plan;
 mod run;
@@ -34,6 +35,8 @@ const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Step {
     Template,
+    History,
+    Delivery,
     Table,
     Team,
     Groups,
@@ -56,6 +59,7 @@ pub(super) struct Merge {
     protection: Signal<Option<Protection>>,
     open: Signal<bool>,
     step: Signal<Step>,
+    history: history::History,
     templates: Signal<Option<Vec<Template>>>,
     template: Signal<Option<Template>>,
     pasted: Signal<String>,
@@ -90,6 +94,7 @@ impl Merge {
             protection: signal(protection),
             open: signal(false),
             step: signal(Step::Template),
+            history: history::History::new(),
             templates: signal(None),
             template: signal(None),
             pasted: signal(String::new()),
@@ -191,7 +196,11 @@ impl Merge {
         });
         batch(|| {
             self.templates.set(Some(templates));
-            if stale && !self.busy.get_untracked() && !self.has_results() {
+            if stale
+                && !self.busy.get_untracked()
+                && !self.has_results()
+                && !matches!(self.step.get_untracked(), Step::History | Step::Delivery)
+            {
                 self.template.set(None);
                 self.step.set(Step::Template);
             }
@@ -211,6 +220,10 @@ impl Merge {
 
     fn close(self) {
         if !self.busy.get_untracked() {
+            if matches!(self.step.get_untracked(), Step::History | Step::Delivery) {
+                self.go(self.history.back.get_untracked());
+                self.history.clear();
+            }
             self.open.set(false);
         }
     }
@@ -401,6 +414,39 @@ impl Merge {
             self.review_retry();
             return;
         }
+        // Reopening the dialog starts a background template read. A fast
+        // click on Retry must never rely on the previous editor's snapshot.
+        self.busy.set(true);
+        self.spawn(async move {
+            let result = self.store.templates().await;
+            self.busy.set(false);
+            match result {
+                Ok(templates) => {
+                    self.accept(templates);
+                    if self.stored_template().is_none()
+                        || self.stored_template() != self.template.get_untracked()
+                    {
+                        let message = if self
+                            .stored_template()
+                            .is_some_and(|template| !run.fills(&placeholders(&template.draft)))
+                        {
+                            nsh_core::t!("compose.merge.template.changed")
+                        } else {
+                            nsh_core::t!("office.review.merge_changed")
+                        };
+                        self.issue.set(Some(message.into()));
+                        return;
+                    }
+                    if let Some(latest) = self.run.get_untracked() {
+                        self.retry_with_sender(latest);
+                    }
+                }
+                Err(error) => self.issue.set(Some(error.text().into())),
+            }
+        });
+    }
+
+    fn retry_with_sender(self, run: Run) {
         let sender = self.sender.get_untracked();
         if run.uses_sender(&sender) {
             self.check_files(run);

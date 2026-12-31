@@ -63,6 +63,7 @@ fn authored_draft(sender: &ComposeSender) -> Draft {
 pub(crate) enum ReviewSource {
     Letter,
     FollowUp(MessageId),
+    MergeFollowUp(fluxmail_proto::OutboxId),
     /// Exclude the original occurrence from conflict warnings.
     Meeting(fluxmail_proto::CalendarEventId, i64),
     Receipts(Rc<[ReceiptSource]>),
@@ -1475,9 +1476,43 @@ impl Nav {
         subject: String,
         text: String,
     ) {
+        self.open_follow_up(
+            ReviewSource::FollowUp(message),
+            sender,
+            address,
+            subject,
+            text,
+        );
+    }
+
+    pub(crate) fn open_merge_follow_up(
+        self,
+        id: fluxmail_proto::OutboxId,
+        sender: ComposeSender,
+        address: String,
+        subject: String,
+        text: String,
+    ) {
+        self.open_follow_up(
+            ReviewSource::MergeFollowUp(id),
+            sender,
+            address,
+            subject,
+            text,
+        );
+    }
+
+    fn open_follow_up(
+        self,
+        source: ReviewSource,
+        sender: ComposeSender,
+        address: String,
+        subject: String,
+        text: String,
+    ) {
         let same = |request: &ComposeRequest| {
             matches!(request, ComposeRequest::Edit(edit)
-                if edit.source == ReviewSource::FollowUp(message)
+                if edit.source == source
                     && edit.draft.account == sender.account
                     && edit.mailbox == sender.mailbox
                     && edit.draft.identity == Some(sender.identity)
@@ -1506,13 +1541,7 @@ impl Nav {
             }],
             ..authored_draft(&sender)
         };
-        self.open_review(
-            draft,
-            None,
-            text,
-            sender.mailbox,
-            ReviewSource::FollowUp(message),
-        );
+        self.open_review(draft, None, text, sender.mailbox, source);
     }
 
     /// No addresses or original files are inferred from a claim.
