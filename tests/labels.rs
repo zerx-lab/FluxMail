@@ -533,11 +533,20 @@ fn advanced_search_validates_dates_reopens_and_saves_the_same_criteria() {
     app.wait_for("text:/Local copies in this scope: 3/")
         .unwrap();
     app.type_text("label:Subject", "Alpha").unwrap();
-    app.type_text("label:Start date", "2025-02-29").unwrap();
+    // Days are picked: nothing to type, and a reversed range is refused.
+    for (field, day) in [
+        ("label:Start date", "role:button[2027-01-15]"),
+        ("label:End date", "role:button[2027-01-14]"),
+    ] {
+        app.press(field).unwrap();
+        app.press(day).unwrap();
+        app.wait_for_gone(day, GONE).unwrap();
+    }
     app.press(run).unwrap();
-    app.wait_for("Enter a valid date in YYYY-MM-DD format.")
+    app.wait_for("End date can’t be earlier than start date.")
         .unwrap();
-    app.clear("label:Start date").unwrap();
+    app.press("role:button[Clear] >> nth=1").unwrap();
+    app.press("role:button[Clear]").unwrap();
     app.press(run).unwrap();
     app.wait_for("Advanced filters · on this device").unwrap();
     expect_message(&mut app, "Alpha report").unwrap();
@@ -590,8 +599,12 @@ fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() {
     app.press(when).unwrap();
     app.press("role:menuitemradio[Date filed in folder]")
         .unwrap();
-    app.type_text(date, "2027-01-15").unwrap();
-    app.type_text("label:End date", "2027-01-15").unwrap();
+    let day = "role:button[2027-01-15]";
+    for field in [date, "label:End date"] {
+        app.press(field).unwrap();
+        app.press(day).unwrap();
+        app.wait_for_gone(day, GONE).unwrap();
+    }
     app.press("role:button[Run search]").unwrap();
     app.wait_for("Advanced filters · on this device").unwrap();
     expect_message(&mut app, "Old document").unwrap();
@@ -599,7 +612,7 @@ fn advanced_search_switches_from_filing_date_to_a_rolling_smart_folder() {
         .unwrap();
     app.press(advanced).unwrap();
     app.wait_for("text:Date filed in folder").unwrap();
-    assert_eq!(app.screen().input_text(date).unwrap(), Some("2027-01-15"));
+    assert_eq!(app.screen().count("text:Jan 15"), Ok(2));
     app.press(when).unwrap();
     app.press("role:menuitemradio[Last 7 days]").unwrap();
     app.wait_for_gone(date, GONE).unwrap();

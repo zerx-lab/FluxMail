@@ -112,7 +112,7 @@ pub(super) fn dialog(
     let media = signal(criteria.attachment_type.clone().unwrap_or_default());
     let keyword = signal(criteria.keyword.clone().unwrap_or_default());
     let zone = ui::local_zone();
-    let dates = DateFilter::new(&criteria, &zone);
+    let dates = DateFilter::new(&criteria);
     let unread = signal(criteria.unread);
     let starred = signal(criteria.flagged);
     let attachments = signal(criteria.has_attachments);

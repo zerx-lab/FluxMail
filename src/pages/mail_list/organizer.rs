@@ -20,7 +20,7 @@ use crate::{
     i18n::tr,
     mail_security::format_file_size,
     nav::Nav,
-    pages::records::{Kind, Records, step_back},
+    pages::records::{Kind, Records, end_of_day, step_back},
     store::{Message, Preferences, Store, use_preferences},
     ui::{self, ButtonSize, FilterTab, Icon, Variant},
 };
@@ -144,7 +144,7 @@ impl Center {
             stop: signal(false),
             reload: signal(0),
             now: signal(now),
-            through: signal(schedule::end_of_day(now, &untracked(ui::local_zone)).unwrap_or(now)),
+            through: signal(end_of_day(now, &untracked(ui::local_zone)).unwrap_or(now)),
         }
     }
 
@@ -225,7 +225,7 @@ impl Center {
     /// Recomputing *both* cutoffs in a new zone misses a travel-day change
     /// even if the device wakes at precisely the same instant.
     fn tick(self, now: i64, zone: &jiff::tz::TimeZone) {
-        let through = schedule::end_of_day(now, zone).unwrap_or(now);
+        let through = end_of_day(now, zone).unwrap_or(now);
         batch(|| {
             if through != self.through.get_untracked() {
                 if matches!(self.filter.get_untracked(), Filter::Today | Filter::Future) {

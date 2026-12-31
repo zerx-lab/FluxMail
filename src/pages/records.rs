@@ -15,7 +15,7 @@ use fluxmail_proto::{
     AccountId, Expense, ExpenseStatus, MailTask, MessageId, MessageRecord, MessageSummary,
     OrganizerCursor, OrganizerPage, TaskLabelField, TaskStatus, TaskStep,
 };
-use jiff::{Timestamp, civil::Date};
+use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
 
 use super::message_actions::Targets;
@@ -374,27 +374,33 @@ pub(super) fn date_text(seconds: i64) -> String {
         .unwrap_or_default()
 }
 
-fn due_date(text: &str, original: Option<i64>) -> Result<Option<i64>, Message> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    if original.is_some_and(|at| date_text(at) == text) {
-        return Ok(original);
-    }
+/// The last second of the day `at` falls on in `zone`, which is when
+/// something due on that day is late.
+pub(super) fn end_of_day(at: i64, zone: &TimeZone) -> Result<i64, Message> {
     let invalid = || Message::Label("mail.advanced.invalid_date");
-    let date = text.parse::<Date>().map_err(|_| invalid())?;
-    if date.to_string() != text {
-        return Err(invalid());
-    }
+    let date = Timestamp::from_second(at)
+        .map_err(|_| invalid())?
+        .to_zoned_datetime(zone.clone())
+        .date();
     let end = date
         .at(23, 59, 59, 0)
-        .to_zoned_datetime(ui::local_zone())
+        .to_zoned_datetime(zone.clone())
         .map_err(|_| invalid())?;
     if end.date() != date {
         return Err(invalid());
     }
-    Ok(Some(end.timestamp().as_second()))
+    Ok(end.timestamp().as_second())
+}
+
+/// The deadline for a picked day: its last second. An untouched value keeps
+/// the exact time it was saved with.
+fn due_date(picked: Option<i64>, original: Option<i64>) -> Result<Option<i64>, Message> {
+    if picked == original {
+        return Ok(original);
+    }
+    picked
+        .map(|at| end_of_day(at, &ui::local_zone()))
+        .transpose()
 }
 
 #[derive(Clone, Copy)]
@@ -403,7 +409,7 @@ struct Fields {
     project: Signal<String>,
     person: Signal<String>,
     steps: Signal<Vec<TaskStep>>,
-    due: Signal<String>,
+    due: Signal<Option<i64>>,
     alarm: Signal<Option<i64>>,
     expense: Signal<ExpenseStatus>,
     number: Signal<String>,
@@ -419,7 +425,7 @@ impl Fields {
             project: signal(String::new()),
             person: signal(String::new()),
             steps: signal(Vec::new()),
-            due: signal(String::new()),
+            due: signal(None),
             alarm: signal(None),
             expense: signal(ExpenseStatus::Pending),
             number: signal(String::new()),
@@ -439,7 +445,7 @@ impl Fields {
                     self.project.set(task.project.clone());
                     self.person.set(task.person.clone());
                     self.steps.set(task.steps.clone());
-                    self.due.set(task.due.map(date_text).unwrap_or_default());
+                    self.due.set(task.due);
                     self.alarm.set(task.remind_at);
                     self.note.set(task.note.clone());
                 }
@@ -478,7 +484,7 @@ impl Fields {
             }
             (Kind::Task, false) => {
                 let due = due_date(
-                    &self.due.get_untracked(),
+                    self.due.get_untracked(),
                     record.task.as_ref().and_then(|t| t.due),
                 )?;
                 let status = self.task.get_untracked();
@@ -665,9 +671,10 @@ fn form(
             .child(from_replies.then(|| ui::note(tr("office.replies.checklist.draft"))))
             .child(steps_button)
             .child(
-                ui::text_field("organizer.task.due", fields.due)
-                    .optional()
-                    .code()
+                ui::date_time_field("organizer.task.due", fields.due, "calendar.pick_time")
+                    .date_only(|| true)
+                    .past()
+                    .clearable()
                     .disabled(locked),
             )
             .child(when(

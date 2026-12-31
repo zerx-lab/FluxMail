@@ -277,11 +277,6 @@ fn server_search_requires_an_explicit_run_and_never_repeats_on_arrival() {
     app.wait_for("Enter a search term or choose a filter before searching the server.")
         .unwrap();
     app.type_text(SUBJECT_FIELD, "Dome").unwrap();
-    app.type_text("label:Start date", "2025-02-29").unwrap();
-    app.press(SERVER).unwrap();
-    app.wait_for("Enter a valid date in YYYY-MM-DD format.")
-        .unwrap();
-    app.clear("label:Start date").unwrap();
     account(&mut app, "Ben");
     app.wait_for(LOCAL).unwrap();
     assert!(app.screen().enabled(INCLUDE).unwrap());

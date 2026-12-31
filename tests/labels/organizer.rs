@@ -24,8 +24,8 @@ fn add_complete_and_reopen_a_task_from_the_reader() {
     app.press("role:menuitem[Edit follow-up…]").unwrap();
     app.wait_for(SAVE).unwrap();
     app.type_text("label:Note", "Confirm shipment").unwrap();
-    app.type_text("label:Due date (YYYY-MM-DD)", "2026-10-09")
-        .unwrap();
+    app.press("label:Due date").unwrap();
+    app.press("role:button[2027-01-15]").unwrap();
     save(&mut app).unwrap();
     app.press(OPEN).unwrap();
     app.wait_for(ROWS).unwrap();
@@ -54,6 +54,7 @@ fn add_complete_and_reopen_a_task_from_the_reader() {
         app.screen().input_text("label:Note").unwrap(),
         Some("Confirm shipment")
     );
+    assert!(app.screen().matches("text:Jan 15").unwrap());
 }
 
 #[test]
@@ -527,7 +528,9 @@ fn a_custom_workflow_survives_restart_and_can_be_edited_and_run() -> Result<(), 
     let end = "role:button[Final step]";
     let label = app.screen().layout("text:Final step")?.unwrap().bounds;
     let control = app.screen().layout(end)?.unwrap().bounds;
-    assert!(label.right() <= control.origin.x, "{label:?} {control:?}");
+    if label.right() > control.origin.x {
+        return Err(format!("{label:?} {control:?}"));
+    }
     app.type_text("label:Action name", "Next shift")?;
     app.press("role:button[Save action]")?;
     app.wait_for("Choose at least one step.")?;
@@ -2674,12 +2677,7 @@ fn follow_up_versions_keep_unsaved_edits_and_do_not_reactivate_a_past_alarm() {
         app.screen().input_text("label:Note").unwrap(),
         Some("Confirm lunch")
     );
-    assert_eq!(
-        app.screen()
-            .input_text("label:Due date (YYYY-MM-DD)")
-            .unwrap(),
-        Some("2030-03-17")
-    );
+    assert!(app.screen().matches("text:Mar 17, 2030").unwrap());
     save(&mut app).unwrap();
     drop(app);
     let db = SqliteStorage::open(&dir.path().join("fluxmail.sqlite")).unwrap();

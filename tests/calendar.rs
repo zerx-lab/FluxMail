@@ -5688,8 +5688,8 @@ fn meetings_with_the_same_mail_share_one_follow_up_and_keep_the_saved_project() 
     app.wait_for(SAVE_FOLLOW_UP).unwrap();
     app.type_text("label:Project", "Launch").unwrap();
     app.type_text("label:Owner or contact", "Lee").unwrap();
-    app.type_text("label:Due date (YYYY-MM-DD)", "2030-01-12")
-        .unwrap();
+    app.press("label:Due date").unwrap();
+    app.press("role:button[2030-01-12]").unwrap();
     app.type_text("label:Note", "Share the estimate").unwrap();
     app.press(SAVE_FOLLOW_UP).unwrap();
     app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
@@ -5708,11 +5708,11 @@ fn meetings_with_the_same_mail_share_one_follow_up_and_keep_the_saved_project() 
     for (field, expected) in [
         ("label:Project", "Launch"),
         ("label:Owner or contact", "Lee"),
-        ("label:Due date (YYYY-MM-DD)", "2030-01-12"),
         ("label:Note", "Share the estimate"),
     ] {
         assert_eq!(app.screen().input_text(field).unwrap(), Some(expected));
     }
+    assert!(app.screen().matches("text:Jan 12").unwrap());
     assert!(!app.screen().matches("role:button[Close]").unwrap());
     app.press("role:button[Cancel]").unwrap();
     drop(app);
@@ -6009,9 +6009,8 @@ fn day_plan_shows_only_visible_meetings_and_edits_the_original_scoped_follow_up(
         app.screen().input_text("label:Note").unwrap(),
         Some("Internal budget")
     );
-    let due = "label:Due date (YYYY-MM-DD)";
-    app.clear(due).unwrap();
-    app.type_text(due, "2030-01-02").unwrap();
+    app.press("label:Due date").unwrap();
+    app.press("role:button[2030-01-02]").unwrap();
     app.press(SAVE_FOLLOW_UP).unwrap();
     app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
     app.wait_for("Mail due later today · 0").unwrap();
@@ -6606,9 +6605,10 @@ fn day_plan_distinguishes_reply_and_server_deadlines_from_the_saved_local_date()
     app.press("role:button[/^Edit local follow-up for Travel .*Server follow-up/]")
         .unwrap();
     app.wait_for(SAVE_FOLLOW_UP).unwrap();
-    let due = "label:Due date (YYYY-MM-DD)";
-    assert_eq!(app.screen().input_text(due).unwrap(), Some(""));
-    app.type_text(due, "2030-01-02").unwrap();
+    // No deadline yet: the field asks for a day.
+    let due = "label:Due date";
+    app.press(due).unwrap();
+    app.press("role:button[2030-01-02]").unwrap();
     app.press(SAVE_FOLLOW_UP).unwrap();
     app.wait_for_gone(SAVE_FOLLOW_UP, TIMEOUT).unwrap();
     app.wait_for("Mail due later today · 2").unwrap();

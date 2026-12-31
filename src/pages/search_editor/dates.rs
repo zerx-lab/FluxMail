@@ -3,7 +3,7 @@
 
 use crate::{i18n::tr, store::Message, ui};
 use fluxmail_proto::SearchCriteria;
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use jiff::{Timestamp, tz::TimeZone};
 use nsh_core::prelude::*;
 
 const DAY: u32 = 86_400;
@@ -88,12 +88,12 @@ impl Period {
 #[derive(Clone, Copy)]
 pub(super) struct DateFilter {
     selected: Signal<Period>,
-    since: Signal<String>,
-    through: Signal<String>,
+    since: Signal<Option<i64>>,
+    through: Signal<Option<i64>>,
 }
 
 impl DateFilter {
-    pub(super) fn new(c: &SearchCriteria, zone: &TimeZone) -> Self {
+    pub(super) fn new(c: &SearchCriteria) -> Self {
         let initial = Period::from_criteria(c);
         let bounds = if initial == Period::Filed {
             (c.saved_since, c.saved_before)
@@ -102,8 +102,8 @@ impl DateFilter {
         };
         Self {
             selected: signal(initial),
-            since: signal(date_label(bounds.0, false, zone)),
-            through: signal(date_label(bounds.1, true, zone)),
+            since: signal(shown(bounds.0, false)),
+            through: signal(shown(bounds.1, true)),
         }
     }
 
@@ -116,7 +116,7 @@ impl DateFilter {
                 (c.since, c.before)
             };
             range(
-                (&self.since.get_untracked(), &self.through.get_untracked()),
+                (self.since.get_untracked(), self.through.get_untracked()),
                 original,
                 zone,
             )?
@@ -161,10 +161,13 @@ impl DateFilter {
         );
         let fixed = move || chosen.get().fixed();
         let bound = move |label, value| {
-            ui::text_field(label, value)
+            ui::date_time_field(label, value, "calendar.pick_time")
                 .inline()
-                .code()
+                .date_only(|| true)
+                .past()
+                .clearable()
                 .disabled(move || busy.get())
+                .on_edit(move || issue.set(None))
         };
         view()
             .gap_1p5()
@@ -175,54 +178,42 @@ impl DateFilter {
                     .row_when(fixed, move || bound("mail.advanced.through", self.through)),
             )
             .child(dynamic(move || {
-                let active = chosen.get();
-                if active.fixed() {
-                    view()
-                        .gap_1p5()
-                        .child(ui::caption(tr("mail.advanced.days")))
-                        .child(
-                            (active == Period::Filed)
-                                .then(|| ui::caption(tr("mail.advanced.filed_hint"))),
-                        )
-                        .into_element()
-                } else {
-                    let key = if active == Period::Keep {
-                        "mail.advanced.keep_hint"
-                    } else {
-                        "mail.advanced.rolling_hint"
-                    };
-                    ui::caption(tr(key)).into_element()
-                }
+                let key = match chosen.get() {
+                    Period::Sent => return None,
+                    Period::Filed => "mail.advanced.filed_hint",
+                    Period::Keep => "mail.advanced.keep_hint",
+                    _ => "mail.advanced.rolling_hint",
+                };
+                Some(ui::caption(tr(key)))
             }))
     }
 }
 
-fn date_label(boundary: Option<i64>, exclusive: bool, zone: &TimeZone) -> String {
-    boundary
-        .and_then(|at| at.checked_sub(i64::from(exclusive)))
-        .and_then(|at| Timestamp::from_second(at).ok())
-        .map(|ts| ts.to_zoned_datetime(zone.clone()).date().to_string())
-        .unwrap_or_default()
+/// The moment a bound's picker shows: an end is exclusive, so its day is the
+/// one before.
+fn shown(boundary: Option<i64>, exclusive: bool) -> Option<i64> {
+    boundary.and_then(|at| at.checked_sub(i64::from(exclusive)))
 }
 
 type Dates = (Option<i64>, Option<i64>);
 
-fn range(entered: (&str, &str), existing: Dates, zone: &TimeZone) -> Result<Dates, &'static str> {
-    let parse = |value: &str, original: Option<i64>, exclusive: bool| {
-        let value = value.trim();
-        if value == date_label(original, exclusive, zone) {
+/// Whole local days for the picked moments: the first from its start, the
+/// last to its end.
+fn range(picked: Dates, existing: Dates, zone: &TimeZone) -> Result<Dates, &'static str> {
+    let bound = |picked: Option<i64>, original: Option<i64>, exclusive: bool| {
+        if picked == shown(original, exclusive) {
             // Keep a saved search with a sub-day cutoff precise when editing
             // a different criterion, also after a change of time zone.
             return Ok(original);
         }
-        if value.is_empty() {
+        let Some(picked) = picked else {
             return Ok(None);
-        }
+        };
         let invalid = "mail.advanced.invalid_date";
-        let mut date = value.parse::<Date>().map_err(|_| invalid)?;
-        if date.to_string() != value {
-            return Err(invalid);
-        }
+        let mut date = Timestamp::from_second(picked)
+            .map_err(|_| invalid)?
+            .to_zoned_datetime(zone.clone())
+            .date();
         if exclusive {
             date = date.tomorrow().map_err(|_| invalid)?;
         }
@@ -235,8 +226,8 @@ fn range(entered: (&str, &str), existing: Dates, zone: &TimeZone) -> Result<Date
         }
         Ok(Some(at.timestamp().as_second()))
     };
-    let start = parse(entered.0, existing.0, false)?;
-    let end = parse(entered.1, existing.1, true)?;
+    let start = bound(picked.0, existing.0, false)?;
+    let end = bound(picked.1, existing.1, true)?;
     if start.zip(end).is_some_and(|(first, last)| first >= last) {
         return Err("mail.advanced.reversed");
     }
@@ -246,6 +237,7 @@ fn range(entered: (&str, &str), existing: Dates, zone: &TimeZone) -> Result<Date
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::{Date, date};
 
     #[test]
     fn date_modes_replace_only_dates_and_keep_nonstandard_windows_until_changed() {
@@ -279,26 +271,31 @@ mod tests {
         }
     }
 
+    fn noon(day: Date, zone: &TimeZone) -> Option<i64> {
+        let at = day.at(12, 0, 0, 0).to_zoned_datetime(zone.clone()).unwrap();
+        Some(at.timestamp().as_second())
+    }
+
     #[test]
     fn calendar_bounds_follow_the_local_day_and_preserve_precise_saved_cutoffs() {
         let zone = TimeZone::get("America/New_York").unwrap();
-        for (day, hours) in [("2026-03-08", 23), ("2026-11-01", 25)] {
-            let dates = range((day, day), (None, None), &zone).unwrap();
+        for (day, hours) in [(date(2026, 3, 8), 23), (date(2026, 11, 1), 25)] {
+            let picked = noon(day, &zone);
+            let dates = range((picked, picked), (None, None), &zone).unwrap();
             assert_eq!(dates.1.unwrap() - dates.0.unwrap(), hours * 3600);
-            assert_eq!(date_label(dates.1, true, &zone), day);
-            let existing = (dates.0.map(|t| t + 1234), dates.1);
-            assert_eq!(range((day, day), existing, &zone).unwrap(), existing);
+            let existing = (dates.0.map(|t| t + 1234), dates.1.map(|t| t - 1234));
+            let untouched = (existing.0, shown(existing.1, true));
+            assert_eq!(range(untouched, existing, &zone).unwrap(), existing);
         }
     }
 
     #[test]
-    fn invalid_and_reversed_ranges_do_not_silently_broaden_a_search() {
-        for dates in [
-            ("2026-02-29", ""),
-            ("2026-10-01", "2026-09-30"),
-            ("2026-01-01T00:00", ""),
-        ] {
-            assert!(range(dates, (None, None), &TimeZone::UTC).is_err());
-        }
+    fn a_reversed_range_does_not_silently_broaden_a_search() {
+        let first = noon(date(2026, 9, 30), &TimeZone::UTC);
+        let second = noon(date(2026, 10, 1), &TimeZone::UTC);
+        assert_eq!(
+            range((second, first), (None, None), &TimeZone::UTC),
+            Err("mail.advanced.reversed")
+        );
     }
 }

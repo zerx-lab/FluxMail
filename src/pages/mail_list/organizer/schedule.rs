@@ -7,6 +7,7 @@ pub(super) use editor::{button, dialog};
 
 use super::{Center, Kind, Section, model, scope};
 use crate::{
+    pages::records::end_of_day,
     store::Message,
     ui::{self, ButtonSize, Variant},
 };
@@ -47,18 +48,6 @@ fn local(at: i64, zone: &TimeZone) -> Result<jiff::ZonedDateTime, Message> {
     Ok(Timestamp::from_second(at)
         .map_err(|_| BAD_DATE)?
         .to_zoned_datetime(zone.clone()))
-}
-
-pub(super) fn end_of_day(at: i64, zone: &TimeZone) -> Result<i64, Message> {
-    let date = local(at, zone)?.date();
-    let end = date
-        .at(23, 59, 59, 0)
-        .to_zoned_datetime(zone.clone())
-        .map_err(|_| BAD_DATE)?;
-    if end.date() != date {
-        return Err(BAD_DATE);
-    }
-    Ok(end.timestamp().as_second())
 }
 
 impl Plan {
