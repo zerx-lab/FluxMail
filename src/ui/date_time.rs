@@ -297,7 +297,9 @@ impl IntoElement for DateTimeField {
             .separator_class("text-sm text-muted-foreground")
             .trigger(trigger(value, placeholder, clearable, date_only));
         if inline {
-            return setting(tr(label)).field(picker).into_element();
+            // A date with its year does not fit the width a phone's selects
+            // share.
+            return setting(tr(label)).text_field(picker).into_element();
         }
         view()
             .gap_1()
